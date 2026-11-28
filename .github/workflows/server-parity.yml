@@ -1499,8 +1499,12 @@ jobs:
           mkdir -p cargo-home rust-target parity-evidence pg-state
           chmod 0777 parity-evidence
           docker network create "$RESOURCE_SCOPE"
+          case "$DW_PARITY_PART" in
+            native-tests|native-tests-b) database_cpus=2 ;;
+            *) database_cpus=1 ;;
+          esac
           docker run -d --name "$RESOURCE_SCOPE-db" --network "$RESOURCE_SCOPE" --network-alias=parity-pg \
-            --user="$(id -u):$(id -g)" --cpus=1 --memory=512m --memory-swap=512m \
+            --user="$(id -u):$(id -g)" --cpus="$database_cpus" --memory=512m --memory-swap=512m \
             -e POSTGRES_USER=parity -e POSTGRES_PASSWORD=parity-disposable-password -e POSTGRES_DB=php_ref \
             -v "$PWD/pg-state:/var/lib/postgresql/data" "$POSTGRES_IMAGE"
           ready=0
