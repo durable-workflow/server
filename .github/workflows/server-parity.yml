@@ -1499,24 +1499,41 @@ jobs:
           mkdir -p cargo-home rust-target parity-evidence pg-state
           chmod 0777 parity-evidence
           docker network create "$RESOURCE_SCOPE"
+          execution_host=parity-pg
           case "$DW_PARITY_PART" in
-            native-tests|native-tests-b) database_cpus=2 ;;
+            native-tests|native-tests-b)
+              database_cpus=2
+              execution_host=parity-execution-pg
+              ;;
             *) database_cpus=1 ;;
           esac
           docker run -d --name "$RESOURCE_SCOPE-db" --network "$RESOURCE_SCOPE" --network-alias=parity-pg \
             --user="$(id -u):$(id -g)" --cpus="$database_cpus" --memory=512m --memory-swap=512m \
             -e POSTGRES_USER=parity -e POSTGRES_PASSWORD=parity-disposable-password -e POSTGRES_DB=php_ref \
             -v "$PWD/pg-state:/var/lib/postgresql/data" "$POSTGRES_IMAGE"
-          ready=0
-          for attempt in $(seq 1 30); do
-            if docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" \
-              --entrypoint pg_isready "$POSTGRES_IMAGE" -h parity-pg -U parity -d php_ref; then
-              ready=1
-              break
-            fi
-            sleep 1
+          postgres_hosts=(parity-pg)
+          if [[ "$execution_host" != parity-pg ]]; then
+            # Each execution test creates and drops its own database. Schema
+            # qualification, TLS and restart checks keep the disk-backed fixture.
+            docker run -d --name "$RESOURCE_SCOPE-execution-db" --network "$RESOURCE_SCOPE" --network-alias="$execution_host" \
+              --user="$(id -u):$(id -g)" --cpus=2 --memory=2g --memory-swap=2g \
+              --tmpfs "/var/lib/postgresql/data:rw,nosuid,nodev,size=1536m,uid=$(id -u),gid=$(id -g),mode=0700" \
+              -e POSTGRES_USER=parity -e POSTGRES_PASSWORD=parity-disposable-password -e POSTGRES_DB=php_ref \
+              "$POSTGRES_IMAGE"
+            postgres_hosts+=("$execution_host")
+          fi
+          for postgres_host in "${postgres_hosts[@]}"; do
+            ready=0
+            for attempt in $(seq 1 30); do
+              if docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" \
+                --entrypoint pg_isready "$POSTGRES_IMAGE" -h "$postgres_host" -U parity -d php_ref; then
+                ready=1
+                break
+              fi
+              sleep 1
+            done
+            test "$ready" = 1
           done
-          test "$ready" = 1
           docker run --rm --user="$(id -u):$(id -g)" --network=none --entrypoint postgres \
             "$POSTGRES_IMAGE" --version > parity-evidence/postgres-version.txt
           docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" \
@@ -1534,7 +1551,7 @@ jobs:
           docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" --cpus=2 --memory=8g --memory-swap=8g \
             -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS=2 -e DW_PARITY_PART -e DW_EXECUTION_SHARDS \
             -e DW_TEST_POSTGRES_URL=postgres://parity:parity-disposable-password@parity-pg:5432/php_ref \
-            -e DW_EXECUTION_POSTGRES_URL=postgres://parity:parity-disposable-password@parity-pg:5432/php_ref \
+            -e "DW_EXECUTION_POSTGRES_URL=postgres://parity:parity-disposable-password@$execution_host:5432/php_ref" \
             -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -v "$PWD/rust-target:/target" \
             -v "$PWD/parity-evidence:/evidence" -w /source/rust --entrypoint bash \
             "${NATIVE_RUST_IMAGE}" -c \
@@ -2129,6 +2146,7 @@ jobs:
             docker rm -f "$RESOURCE_SCOPE-role-$target" || true
           done
           docker rm -f "$RESOURCE_SCOPE-php" "$RESOURCE_SCOPE-php-maintenance" "$RESOURCE_SCOPE-native-a" "$RESOURCE_SCOPE-native-b" "$RESOURCE_SCOPE-recovered" "$RESOURCE_SCOPE-db" || true
+          docker rm -f "$RESOURCE_SCOPE-execution-db" || true
           docker network rm "$RESOURCE_SCOPE" || true
       - name: Summarize PostgreSQL storage evidence
         if: always()
