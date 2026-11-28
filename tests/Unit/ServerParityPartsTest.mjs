@@ -149,6 +149,18 @@ test('the database bootstraps run the native suites only in the native-tests par
   assert.match(mysql.text, /'case "\$DW_PARITY_PART" in native-tests\) shard=1 suffix= ;; native-tests-b\) shard=2 suffix=-b ;; \*\) shard= ;; esac; set -o pipefail; if \[ "\$DW_PARITY_PART" = native-tests \]; then cargo test [^']*runtime::mysql::[^']* > \/evidence\/mysql-tests\.txt \|\| exit 1; fi; if \[ -n "\$shard" \]; then [^']*cargo test --locked --offline --test execution -- --exact --nocapture --test-threads=2 \$\(cat \/evidence\/execution-shard\$suffix\.txt\) > \/evidence\/mysql-execution-tests\$suffix\.txt \|\| exit 1; fi; case "\$DW_PARITY_PART" in native-tests\|native-tests-b\) cargo build --locked --offline ;; \*\) test -x \/target\/debug\/durable-workflow-server ;; esac'/);
 });
 
+test('PostgreSQL uses temporary storage only for the execution shard database', () => {
+  const postgres = steps(job('postgres-storage'));
+  const bootstrap = postgres.find(step => step.name.startsWith('Bootstrap published ')).text;
+  assert.match(bootstrap, /execution_host=parity-pg\n\s+case "\$DW_PARITY_PART" in\n\s+native-tests\|native-tests-b\)[^;]*execution_host=parity-execution-pg\s+;;\n\s+\*\) database_cpus=1 ;;/);
+  assert.match(bootstrap, /--name "\$RESOURCE_SCOPE-db".*--network-alias=parity-pg[^]*-v "\$PWD\/pg-state:\/var\/lib\/postgresql\/data"/);
+  assert.match(bootstrap, /if \[\[ "\$execution_host" != parity-pg \]\]; then[^]*--name "\$RESOURCE_SCOPE-execution-db"[^]*--tmpfs "\/var\/lib\/postgresql\/data:[^\n]*"/);
+  assert.match(bootstrap, /-e DW_TEST_POSTGRES_URL=\S+@parity-pg:5432\/php_ref/);
+  assert.match(bootstrap, /-e "DW_EXECUTION_POSTGRES_URL=\S+@\$execution_host:5432\/php_ref"/);
+  const cleanup = postgres.find(step => step.name.startsWith('Collect logs and clean')).text;
+  assert.match(cleanup, /docker rm -f "\$RESOURCE_SCOPE-execution-db"[^\n]*\n\s+docker network rm/);
+});
+
 for (const [family, sharded] of [
   ['mysql-execution', ['mysql-8.0', 'existing-php-mysql-matrix', 'mariadb-10.11']],
   ['postgres-storage', ['existing-php-matrix', 'postgres-17']],
