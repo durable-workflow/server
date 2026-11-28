@@ -332,11 +332,29 @@ pub(super) struct AllHistory {
     groups: BTreeMap<String, Group>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CancelRemainingPlan {
+    FirstFailure {
+        failed_member_index: usize,
+        siblings: Vec<CancellationSibling>,
+    },
+    LateOutcome,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct CancellationSibling {
+    pub(super) index: usize,
+    pub(super) sequence: i64,
+    pub(super) kind: &'static str,
+    pub(super) identity: String,
+}
+
 struct Group {
     size: usize,
     indices: BTreeSet<usize>,
     members: BTreeMap<String, Member>,
     terminal_count: usize,
+    failed: bool,
 }
 
 struct Member {
@@ -346,6 +364,7 @@ struct Member {
     occurrence: Option<String>,
     terminal: bool,
     reopenable: bool,
+    can_cancel: bool,
 }
 
 impl AllHistory {
@@ -353,6 +372,56 @@ impl AllHistory {
         self.groups
             .values()
             .all(|group| group.members.len() == group.size)
+    }
+
+    /// Read the group immediately before the reported outcome. The earliest
+    /// failure owns the enclosing uniform group, including any inner group.
+    pub(super) fn cancel_remaining_plan(
+        &self,
+        metadata: &Value,
+        failed: bool,
+    ) -> Result<Option<CancelRemainingPlan>> {
+        let Some(entry) = metadata["parallel_group_path"]
+            .as_array()
+            .and_then(|path| path.first())
+            .filter(|entry| entry[POLICY] == "cancel_remaining")
+        else {
+            return Ok(None);
+        };
+        let incomplete = || refuse(StatusCode::CONFLICT, "parallel_group_cancellation_history_incomplete");
+        let group_id = entry["parallel_group_id"].as_str().ok_or_else(incomplete)?;
+        let group = self.groups.get(group_id).ok_or_else(incomplete)?;
+        if group.members.len() != group.size {
+            return Err(incomplete());
+        }
+        if group.failed {
+            return Ok(Some(CancelRemainingPlan::LateOutcome));
+        }
+        if !failed {
+            return Ok(None);
+        }
+        let failed_member_index = group_index(entry).ok_or_else(incomplete)?;
+        let mut siblings = Vec::new();
+        for (identity, member) in &group.members {
+            if member.terminal || !member.can_cancel {
+                continue;
+            }
+            let index = member.metadata["parallel_group_path"]
+                .as_array()
+                .and_then(|path| path.iter().find(|entry| entry["parallel_group_id"] == group_id))
+                .and_then(group_index)
+                .ok_or_else(incomplete)?;
+            if index != failed_member_index {
+                siblings.push(CancellationSibling {
+                    index,
+                    sequence: member.sequence,
+                    kind: member.kind,
+                    identity: identity.clone(),
+                });
+            }
+        }
+        siblings.sort_unstable_by_key(|sibling| sibling.index);
+        Ok(Some(CancelRemainingPlan::FirstFailure { failed_member_index, siblings }))
     }
 
     pub(super) fn apply(&mut self, event: &str, payload: &Value) -> bool {
@@ -437,6 +506,7 @@ impl AllHistory {
                     occurrence: Some(occurrence.to_owned()),
                     terminal: false,
                     reopenable: false,
+                    can_cancel: cancellable_member(kind, payload),
                 });
                 return true;
             }
@@ -445,6 +515,7 @@ impl AllHistory {
                 indices: BTreeSet::new(),
                 members: BTreeMap::new(),
                 terminal_count: 0,
+                failed: false,
             });
             if group.size != size
                 || group.members.contains_key(identity)
@@ -461,6 +532,7 @@ impl AllHistory {
                     occurrence: occurrence.map(str::to_owned),
                     terminal: false,
                     reopenable: false,
+                    can_cancel: cancellable_member(kind, payload),
                 },
             );
             return true;
@@ -496,6 +568,14 @@ impl AllHistory {
                 | "ConditionWaitCancelled"
         ) {
             member.terminal = true;
+            if entry[POLICY] == "cancel_remaining" {
+                group.failed |= matches!(
+                    event,
+                    "ActivityFailed" | "ActivityTimedOut" | "ActivityCancelled"
+                        | "TimerCancelled" | "ConditionWaitTimedOut" | "ConditionWaitCancelled"
+                        | "ChildRunFailed" | "ChildRunCancelled" | "ChildRunTerminated"
+                );
+            }
             member.reopenable = event == "ConditionWaitSatisfied" && member.occurrence.is_some();
             group.terminal_count += 1;
             if group.terminal_count == size && !group.members.values().any(|member| member.reopenable) {
@@ -506,9 +586,64 @@ impl AllHistory {
     }
 }
 
+fn group_index(entry: &Value) -> Option<usize> {
+    entry["parallel_group_index"].as_u64().and_then(|index| usize::try_from(index).ok())
+}
+
+fn cancellable_member(kind: &str, payload: &Value) -> bool {
+    match kind {
+        "activity" => payload["activity"]["cancellation_policy"].as_str().unwrap_or("try_cancel") == "try_cancel",
+        "child" => payload["cancellation_policy"] == "try_cancel",
+        "timer" | "condition" => true,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_remaining_vectors_choose_only_open_cancellable_siblings_in_member_order() {
+        let fixtures: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/parallel-group-policy-fixtures-v1.json"
+        )).unwrap();
+        let mut checked = 0;
+        for case in fixtures["cases"].as_array().unwrap() {
+            if !case["id"].as_str().unwrap().starts_with("cancel-remaining-") {
+                continue;
+            }
+            let expected = &case["expected"];
+            let mut history = AllHistory::default();
+            for event in case["history"].as_array().unwrap() {
+                let sequence = &event["sequence"];
+                let payload = &event["payload"];
+                if sequence == &expected["failure_event_sequence"] {
+                    let plan = history.cancel_remaining_plan(payload, true).unwrap();
+                    let Some(CancelRemainingPlan::FirstFailure { failed_member_index, siblings }) = plan
+                    else {
+                        panic!("expected the first failure in {}", case["id"]);
+                    };
+                    assert_eq!(json!(failed_member_index), expected["failure_member_index"], "{}", case["id"]);
+                    let targets: Vec<_> = siblings.iter()
+                        .map(|sibling| json!({"member_index": sibling.index, "sequence": sibling.sequence}))
+                        .collect();
+                    assert_eq!(json!(targets), expected["cancellation_requests"], "{}", case["id"]);
+                    checked += 1;
+                }
+                if expected["late_sibling_event_sequences"].as_array().is_some_and(|late| late.contains(sequence)) {
+                    assert_eq!(
+                        history.cancel_remaining_plan(payload, false).unwrap(),
+                        Some(CancelRemainingPlan::LateOutcome),
+                        "{}",
+                        case["id"],
+                    );
+                }
+                assert!(history.apply(event["event_type"].as_str().unwrap(), payload), "{event}");
+            }
+        }
+        assert!(checked >= 8, "the current shared corpus has at least eight producer cases");
+    }
 
     fn frame(base: i64, size: i64, index: i64, policy: Option<Value>) -> Value {
         let mut frame = json!({"parallel_group_id":format!("parallel-activities:{base}:{size}"),

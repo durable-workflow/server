@@ -426,10 +426,10 @@ fn has(history: &Value, kind: &str, timer: Option<&str>) -> bool {
         .any(|event| event["event_type"] == kind && timer.is_none_or(|timer| timer_kind(event) == timer))
 }
 
-fn mixed(index: i64, size: i64, mut command: Value) -> Value {
+fn mixed(index: i64, size: i64, policy: &str, mut command: Value) -> Value {
     let frame = json!({"parallel_group_id": format!("parallel-calls:1:{size}"), "parallel_group_kind": "mixed",
         "parallel_group_base_sequence": 1, "parallel_group_size": size, "parallel_group_index": index,
-        "parallel_group_policy": "propagate"});
+        "parallel_group_policy": policy});
     for (field, value) in frame.as_object().unwrap() {
         command[field] = value.clone();
     }
@@ -449,10 +449,10 @@ async fn every_event_of_a_mixed_group_with_a_condition_member_keeps_the_policy()
     let run = start(&app, "mixed-policy").await;
     let task = poll(&app, "policy-worker", "workflow").await;
     let commands = json!([
-        mixed(0, 3, json!({"type": "schedule_activity", "activity_type": "echo_activity",
+        mixed(0, 3, "propagate", json!({"type": "schedule_activity", "activity_type": "echo_activity",
             "arguments": envelope(Payload::Array(vec![]))})),
-        mixed(1, 3, json!({"type": "start_timer", "delay_seconds": 1})),
-        mixed(2, 3, json!({"type": "open_condition_wait", "condition_key": "approval",
+        mixed(1, 3, "propagate", json!({"type": "start_timer", "delay_seconds": 1})),
+        mixed(2, 3, "propagate", json!({"type": "open_condition_wait", "condition_key": "approval",
             "condition_wait_occurrence_id": "condition-wait:0", "timeout_seconds": 600})),
     ]);
     let admitted = finish_task(&app, &task, commands).await;
@@ -782,6 +782,205 @@ async fn settle_wakes_once_every_member_has_an_outcome() {
     assert!(poll(&app, "settle-worker", "workflow").await.is_null(), "one wake");
     second.close().await;
     database.remove().await;
+}
+
+// .github#232: the initiating failure settles every cancellable sibling in
+// authored order, then wakes the parent. Replay keeps this boundary after a
+// restart, even when an abandoned sibling reports another outcome.
+#[tokio::test]
+async fn cancel_remaining_records_open_siblings_before_the_only_wake() {
+    let database = TestDatabase::new().await;
+    let first = database.open().await.unwrap();
+    let app = router(first.clone());
+    let policy = "cancel_remaining";
+    let worker = "cancel-siblings";
+    register_policies(&app, worker, Some(&[policy])).await;
+
+    let run = start(&app, "cancel-group-open-siblings").await;
+    let initial = poll(&app, worker, "workflow").await;
+    let activity = || json!({"type": "schedule_activity", "activity_type": "echo_activity",
+        "arguments": envelope(Payload::Array(vec![])), "start_to_close_timeout": 600});
+    let mut retry = activity();
+    retry["retry_policy"] = json!({"max_attempts": 2, "backoff_seconds": [600]});
+    let mut abandon = activity();
+    abandon["cancellation_policy"] = json!("abandon");
+    let commands = json!([
+        mixed(0, 7, policy, activity()),
+        mixed(1, 7, policy, json!({"type": "start_timer", "delay_seconds": 600})),
+        mixed(2, 7, policy, activity()),
+        mixed(3, 7, policy, json!({"type": "open_condition_wait", "condition_key": "approval",
+            "condition_wait_occurrence_id": "condition-wait:0", "timeout_seconds": 600})),
+        mixed(4, 7, policy, retry),
+        mixed(5, 7, policy, activity()),
+        mixed(6, 7, policy, abandon),
+    ]);
+    let admitted = finish_task(&app, &initial, commands).await;
+    assert_eq!(admitted.0, StatusCode::OK, "{}", admitted.1);
+
+    let scheduled = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let activities: Vec<_> = scheduled.as_array().unwrap().iter()
+        .filter(|event| event["event_type"] == "ActivityScheduled").collect();
+    let mut leases = Vec::with_capacity(activities.len());
+    for expected in activities {
+        let lease = poll(&app, worker, "activity").await;
+        assert_eq!(lease["activity_execution_id"], expected["payload"]["activity_execution_id"], "{lease}");
+        leases.push(lease);
+    }
+    let [finished, initiator, retrying, running, abandoned] = leases.as_slice() else {
+        panic!("expected five ordered activity leases");
+    };
+    let completed = complete_activity(&app, finished).await;
+    assert_eq!((completed.0, &completed.1["next_task_id"]), (StatusCode::OK, &Value::Null));
+    let retry = fail_retryable(&app, retrying).await;
+    assert_eq!((retry.0, &retry.1["next_task_id"]), (StatusCode::OK, &Value::Null));
+    assert!(poll(&app, worker, "workflow").await.is_null(), "there is no terminal failure yet");
+
+    let failed = fail_activity(&app, initiator).await;
+    assert_eq!(failed.0, StatusCode::OK, "{}", failed.1);
+    let wake = failed.1["next_task_id"].as_str().expect("the initiating failure wakes the parent");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let events = history.as_array().unwrap();
+    let boundary = events.iter().position(|event| event["event_type"] == "ActivityFailed").unwrap();
+    assert_eq!(events[boundary]["payload"]["parallel_group_index"], 2);
+    let failure_sequence = events[boundary]["sequence"].clone();
+    let cancellations: Vec<_> = events[boundary + 1..].iter().map(|event| {
+        assert_recorded_policy(event, policy);
+        let payload = &event["payload"];
+        assert_eq!(payload["parallel_group_cancellation"], json!({
+            "schema": "durable-workflow.parallel-group-cancellation/v1",
+            "policy": policy,
+            "failure_event_sequence": failure_sequence,
+            "failed_member_index": 2,
+        }), "{event}");
+        (event["event_type"].as_str().unwrap(), payload["parallel_group_index"].as_i64().unwrap())
+    }).collect();
+    assert_eq!(cancellations, [("TimerCancelled", 1), ("ConditionWaitCancelled", 3),
+        ("TimerCancelled", 3), ("ActivityCancelled", 4), ("ActivityCancelled", 5)]);
+    assert_eq!(timer_kind(&events[boundary + 3]), "condition_timeout");
+    let stale = complete_activity(&app, running).await;
+    assert_eq!(stale.1["recorded"], false, "a cancelled lease cannot record another outcome: {}", stale.1);
+    assert!(poll(&app, worker, "activity").await.is_null(), "the pending retry was cancelled");
+    drop(app);
+    first.close().await;
+
+    let second = database.open().await.unwrap();
+    let app = router(second.clone());
+    let resumed = poll(&app, worker, "workflow").await;
+    assert_eq!(resumed["task_id"], wake, "{resumed}");
+    let replay = resumed["history_events"].as_array().unwrap();
+    assert!(replay.len() >= events.len());
+    assert_eq!(&replay[..events.len()], events.as_slice(), "replay preserves the failure transaction prefix");
+    let late = complete_activity(&app, abandoned).await;
+    assert_eq!((late.0, &late.1["next_task_id"]), (StatusCode::OK, &Value::Null));
+    let finished = finish_task(&app, &resumed, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
+    assert_eq!(finished.0, StatusCode::OK, "{}", finished.1);
+    assert!(poll(&app, worker, "workflow").await.is_null(), "the late result never creates a second wake");
+    second.close().await;
+    database.remove().await;
+}
+
+// A grouped cancellation asks an active child cooperatively, records a root
+// conflict without replacing the child's request, and leaves abandon alone.
+#[tokio::test]
+async fn cancel_remaining_records_child_request_outcomes_and_suppresses_late_wakes() {
+    let policy = "cancel_remaining";
+    let worker = "cancel-children";
+    let child_worker = "group-child";
+    for existing_root in [false, true] {
+        let database = TestDatabase::new().await;
+        let runtime = database.open().await.unwrap();
+        let app = router(runtime.clone());
+        let declared = json!({"capabilities":[FLAG,"cooperative_cancellation"],
+            "capability_manifest":{(FLAG):{"supported":true,"version":1,"policies":[policy]}}});
+        let registered = register_declared(&app, worker, &declared).await;
+        assert_eq!(registered.0, StatusCode::CREATED, "{}", registered.1);
+        let child_registration = request_protocol(&app, "POST", "/api/worker/register",
+            json!({"worker_id":child_worker, "task_queue":"children", "runtime":"php",
+                "supported_workflow_types":["child"], "supported_activity_types":[],
+                "capabilities":["cooperative_cancellation"]}), "1.20").await;
+        assert_eq!(child_registration.0, StatusCode::CREATED, "{}", child_registration.1);
+
+        let parent = start(&app, "cancel-group-child").await;
+        let initial = poll(&app, worker, "workflow").await;
+        let commands = json!(["try_cancel", "abandon", "abandon"].iter().enumerate().map(|(index, mode)| {
+            let frame = json!({"parallel_group_id": "parallel-children:1:3", "parallel_group_kind": "child",
+                "parallel_group_base_sequence": 1, "parallel_group_size": 3, "parallel_group_index": index,
+                "parallel_group_policy": policy});
+            let mut command = child_command(index as i64);
+            command["queue"] = json!("children");
+            command["cancellation_policy"] = json!(mode);
+            for (field, value) in frame.as_object().unwrap() {
+                command[field] = value.clone();
+            }
+            command["parallel_group_path"] = json!([frame]);
+            command
+        }).collect::<Vec<_>>());
+        let admitted = request_protocol(&app, "POST",
+            &format!("/api/worker/workflow-tasks/{}/complete", initial["task_id"].as_str().unwrap()),
+            json!({"lease_owner":initial["lease_owner"], "workflow_task_attempt":initial["workflow_task_attempt"],
+                "commands":commands}), "1.20").await;
+        assert_eq!(admitted.0, StatusCode::OK, "{}", admitted.1);
+        let child_poll = || async {
+            let (status, body) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll",
+                json!({"worker_id":child_worker, "task_queue":"children", "timeout_seconds":0}), "1.20").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["task"].clone()
+        };
+        let requested = child_poll().await;
+        let abandoned = child_poll().await;
+        let initiator = child_poll().await;
+        let before = run_history(&app, &parent["workflow_id"], &parent["run_id"]).await;
+        let started: Vec<_> = before.as_array().unwrap().iter()
+            .filter(|event| event["event_type"] == "ChildRunStarted").collect();
+        assert_eq!(started.len(), 3);
+        assert_eq!(started[0]["payload"]["child_workflow_run_id"], requested["run_id"]);
+        assert_eq!(started[1]["payload"]["child_workflow_run_id"], abandoned["run_id"]);
+        assert_eq!(started[2]["payload"]["child_workflow_run_id"], initiator["run_id"]);
+        if existing_root {
+            let response = request(&app, "POST", &format!("/api/workflows/{}/runs/{}/request-cancellation",
+                requested["workflow_id"].as_str().unwrap(), requested["run_id"].as_str().unwrap()),
+                json!({"reason":"independent request","cleanup_timeout_seconds":300})).await;
+            assert_eq!(response.0, StatusCode::ACCEPTED, "{}", response.1);
+        }
+        let child_prefix = run_history(&app, &requested["workflow_id"], &requested["run_id"]).await;
+        let failed = finish_task(&app, &initiator, json!([{"type":"fail_workflow", "message":"child failed"}])).await;
+        assert_eq!(failed.0, StatusCode::OK, "{}", failed.1);
+
+        let parent_history = run_history(&app, &parent["workflow_id"], &parent["run_id"]).await;
+        let events = parent_history.as_array().unwrap();
+        let boundary = events.iter().position(|event| event["event_type"] == "ChildRunFailed").unwrap();
+        assert_eq!(events.len(), boundary + 2, "{parent_history}");
+        let child_request = &events[boundary + 1];
+        assert_eq!(child_request["event_type"], "ChildCancellationRequested");
+        assert_recorded_policy(child_request, policy);
+        let payload = &child_request["payload"];
+        assert_eq!(payload["parallel_group_index"], 0);
+        assert_eq!(payload["child_workflow_run_id"], requested["run_id"]);
+        assert_eq!(payload["parallel_group_cancellation"]["failure_event_sequence"], events[boundary]["sequence"]);
+        assert_eq!(payload["parallel_group_cancellation"]["failed_member_index"], 2);
+        assert_eq!(payload["request_outcome"], if existing_root { "rejected" } else { "accepted" });
+        assert_eq!(payload["rejection_reason"], if existing_root { json!("cancellation_root_conflict") } else { Value::Null });
+
+        let child_history = run_history(&app, &requested["workflow_id"], &requested["run_id"]).await;
+        let child_events = child_history.as_array().unwrap();
+        if existing_root {
+            assert_eq!(child_history, child_prefix, "a rejected child request writes no history");
+        } else {
+            assert_eq!(child_events.last().unwrap()["event_type"], "CooperativeCancellationRequested");
+            assert_eq!(child_events.len(), child_prefix.as_array().unwrap().len() + 1);
+        }
+        let abandoned_history = run_history(&app, &abandoned["workflow_id"], &abandoned["run_id"]).await;
+        assert!(!has(&abandoned_history, "CooperativeCancellationRequested", None));
+
+        let resumed = poll(&app, worker, "workflow").await;
+        assert!(resumed["task_id"].is_string(), "{resumed}");
+        let late = finish_task(&app, &abandoned, json!([{"type":"complete_workflow",
+            "result":envelope(Payload::Null)}])).await;
+        assert_eq!(late.0, StatusCode::OK, "{}", late.1);
+        assert!(poll(&app, worker, "workflow").await.is_null(), "late child completion adds no wake");
+        runtime.close().await;
+        database.remove().await;
+    }
 }
 
 // A retried member has no outcome yet: the group waits for its last attempt.
