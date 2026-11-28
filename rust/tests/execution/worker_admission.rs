@@ -172,7 +172,7 @@ async fn parallel_group_policy_registration_preserves_the_canonical_descriptor()
     let canonical = json!({"supported": true, "version": 1, "policies": ["propagate", "settle"]});
     assert_eq!(accepted["capability_manifest"][name], canonical);
     assert_eq!(accepted["capabilities"], json!([name]));
-    assert!(accepted["server_capabilities"].get(name).is_none());
+    assert_eq!(accepted["server_capabilities"][name], canonical);
 
     let mut malformed = vec![
         json!({"capabilities": [name], "capability_manifest": affinity(false, false, false)}),
