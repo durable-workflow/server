@@ -736,7 +736,13 @@ async fn settle_wakes_once_every_member_has_an_outcome() {
     let database = TestDatabase::new().await;
     let first = database.open().await.unwrap();
     let app = router(first.clone());
-    register_policies(&app, "settle-worker", Some(&["propagate", "settle"])).await;
+    let (status, info) = request(&app, "GET", "/api/cluster/info", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{info}");
+    let descriptor = &info["worker_protocol"]["server_capabilities"][FLAG];
+    assert_eq!(descriptor, &json!({"supported": true, "version": 1, "policies": ["propagate", "settle"]}));
+    let declared = json!({"capabilities": [FLAG], "capability_manifest": {(FLAG): descriptor}});
+    let (status, body) = register_declared(&app, "settle-worker", &declared).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
     let run = start(&app, "settle-activities").await;
     let initial = poll(&app, "settle-worker", "workflow").await;
     let admitted = finish_task(&app, &initial, group(&[Some("settle"), Some("settle"), Some("settle")])).await;
