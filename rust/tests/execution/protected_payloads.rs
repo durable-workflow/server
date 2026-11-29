@@ -58,4 +58,7 @@ async fn protected_workflow_frames_survive_admission_delivery_and_completion() {
     assert_eq!(status, StatusCode::OK, "{description}");
     assert_eq!(description["input_envelope"], fixture["input"]);
     assert_eq!(description["output_envelope"], fixture["result"]);
+    for field in ["input", "output"] {
+        assert_eq!(description[field], json!({"$type":"protected","version":1}));
+    }
 }
