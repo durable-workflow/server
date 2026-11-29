@@ -190,11 +190,6 @@ async fn count(database: &TestDatabase, query: impl sqlx::SqlSafeStr) -> i64 {
 #[tokio::test]
 async fn external_workflow_input_retains_one_reference_with_start_and_survives_cold_worker_completion()
  {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("objects");
-    let mut config = ExternalPayloadConfig::default();
-    config.max_bytes = 8 * 1024 * 1024;
-    let (database, runtime, app) = setup(config, &root).await;
     let blob = durable_workflow_server::codec::ValueCodec::new()
         .unwrap()
         .encode(&Payload::Array(vec![
@@ -204,6 +199,22 @@ async fn external_workflow_input_retains_one_reference_with_start_and_survives_c
         ]))
         .unwrap();
     assert!(blob.len() > 3 * 1024 * 1024);
+    check_external_workflow_input_retains_one_reference(blob).await;
+}
+
+#[tokio::test]
+async fn external_protected_workflow_input_retains_the_exact_reference_and_bytes() {
+    let fixture: Value = serde_json::from_str(include_str!("../fixtures/protected-workflow-payloads-v1.json")).unwrap();
+    let blob = fixture["input"]["blob"].as_str().unwrap().to_owned();
+    check_external_workflow_input_retains_one_reference(blob).await;
+}
+
+async fn check_external_workflow_input_retains_one_reference(blob: String) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("objects");
+    let mut config = ExternalPayloadConfig::default();
+    config.max_bytes = 8 * 1024 * 1024;
+    let (database, runtime, app) = setup(config, &root).await;
     let (status, _, bytes) = request(
         &app,
         "POST",

@@ -853,6 +853,24 @@ impl Runtime {
         .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "signal_codec_unavailable"))?
     }
 
+    /// Check an opaque frame where the ordinary route already handles plain values.
+    async fn check_protected_payload(&self, blob: &str) -> Result<bool> {
+        if !crate::codec::protected_prefix(blob.as_bytes()) {
+            return Ok(false);
+        }
+        let blob = blob.to_owned();
+        let permit = self.signal_codec.clone().acquire_owned().await
+            .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "signal_codec_unavailable"))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            crate::codec::validate_protected(blob.as_bytes())
+                .map(|()| true)
+                .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, "payload_envelope_unsupported"))
+        })
+        .await
+        .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "signal_codec_unavailable"))?
+    }
+
     pub(crate) async fn start(&self, body: Value, context: Option<Value>) -> Result<Value> {
         self.start_command(body, context, false).await
     }
@@ -905,7 +923,11 @@ impl Runtime {
         }
         let memo =
             super::memos::prepare_initial(self.signal_codec.clone(), body["memo"].clone()).await?;
-        let external = self.prepare_external(&body["input"]).await?;
+        let external = if bridge {
+            self.prepare_external(&body["input"]).await?
+        } else {
+            self.prepare_protected_boundary_external(&body["input"]).await?
+        };
         Ok((body, memo, external))
     }
     /// `ActivityController::start`: validates like PHP, then starts the
@@ -1145,13 +1167,11 @@ impl Runtime {
         definition.schedule_id = Some(schedule_id);
         if definition.action.get("input").is_some_and(|input| !input.is_null()) {
             let arguments = super::envelope(&definition.action, "input")?;
-            super::queries::decode(
-                self.signal_codec.clone(),
-                arguments,
-                true,
-                "invalid_schedule_arguments",
-            )
-            .await?;
+            if !self.check_protected_payload(&arguments).await? {
+                super::queries::decode(
+                    self.signal_codec.clone(), arguments, true, "invalid_schedule_arguments",
+                ).await?;
+            }
         }
         match &*self.storage {
             Storage::Sqlite(store) => store.create_schedule(definition, created, paused).await,
@@ -1172,7 +1192,20 @@ impl Runtime {
     delegate!(schedule_history(schedule: &str, after: i64, limit: i64) -> Result<Value>);
     delegate!(edit_schedule(schedule: &str, operation: &str, note: Option<String>, context: Value) -> Result<Value>);
     delegate!(trigger_schedule(schedule: &str, overlap: Option<String>, context: Value) -> Result<Value>);
-    delegate!(update_schedule(schedule: &str, changes: super::schedules::Changes, context: Value) -> Result<Value>);
+    pub(crate) async fn update_schedule(
+        &self, schedule: &str, changes: super::schedules::Changes, context: Value,
+    ) -> Result<Value> {
+        if let Some(action) = changes.action.as_ref()
+            && let Some(blob) = action["input"]["blob"].as_str()
+        {
+            self.check_protected_payload(blob).await?;
+        }
+        match &*self.storage {
+            Storage::Sqlite(store) => store.update_schedule(schedule, changes, context).await,
+            Storage::Postgres(store) => store.update_schedule(schedule, changes, context).await,
+            Storage::MySql(store) => store.update_schedule(schedule, changes, context).await,
+        }
+    }
     delegate!(list_schedules(raw: Option<&str>, secret: &str) -> Result<Value>);
     delegate!(backfill_schedule(schedule: &str, range: super::schedule_backfill::Range, context: Value) -> Result<Value>);
     pub(crate) async fn signal(
@@ -2291,6 +2324,21 @@ impl Runtime {
             }
         }
     }
+    async fn prepare_activity_result(
+        &self, body: &Value,
+    ) -> Result<(String, Option<super::external_resolution::PreparedExternal>)> {
+        let external = self.prepare_protected_boundary_external(&body["result"]).await?;
+        let stored = match &external {
+            Some(prepared) => prepared.stored(),
+            None => {
+                let blob = super::envelope(body, "result")?;
+                self.check_protected_payload(&blob).await?;
+                blob
+            }
+        };
+        Ok((stored, external))
+    }
+
     pub(crate) async fn complete_activity(&self, task_id: &str, body: Value, protocol: &str) -> Result<Value> {
         self.complete_activity_continuing(task_id, body, protocol, None).await
     }
@@ -2300,12 +2348,8 @@ impl Runtime {
     pub(crate) async fn complete_activity_continuing(
         &self, task_id: &str, body: Value, protocol: &str, prefix: Option<(i64, &str)>,
     ) -> Result<Value> {
-        let external = self.prepare_external(&body["result"]).await?;
         // `ActivityOutcomeRecorder` measures the result it would store.
-        let stored = match &external {
-            Some(prepared) => prepared.stored(),
-            None => super::envelope(&body, "result")?,
-        };
+        let (stored, external) = self.prepare_activity_result(&body).await?;
         if let Some(exceeded) = super::memo_limits::Exceeded::payload(self.structural.payload_bytes, &stored) {
             let (failure, blob) =
                 super::activity_failures::structural_failure(&exceeded, self.signal_codec.clone()).await?;
@@ -2334,11 +2378,7 @@ impl Runtime {
             Storage::MySql(store) => store.replay_activity_continuation(task_id, &body, polling).await?,
         };
         if let Some(answer) = replay { return Ok(answer); }
-        let external = self.prepare_external(&body["result"]).await?;
-        let result = match &external {
-            Some(prepared) => prepared.stored(),
-            None => super::envelope(&body, "result")?,
-        };
+        let (result, external) = self.prepare_activity_result(&body).await?;
         if super::memo_limits::Exceeded::payload(self.structural.payload_bytes, &result).is_some() {
             return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "continuation_result_exceeds_budget"));
         }
@@ -2363,11 +2403,7 @@ impl Runtime {
         worker: Option<super::runtime_credentials::Principal>, protocol: &str,
     ) -> Result<Value> {
         let polling = super::carried_polls::Config { protocol: Some(protocol), pages: self.history_pages(), default_wait: self.worker_poll_wait() };
-        let external = self.prepare_external(&body["result"]).await?;
-        let result = match &external {
-            Some(prepared) => prepared.stored(),
-            None => super::envelope(&body, "result")?,
-        };
+        let (result, external) = self.prepare_activity_result(&body).await?;
         if super::memo_limits::Exceeded::payload(self.structural.payload_bytes, &result).is_some() {
             return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "continuation_result_exceeds_budget"));
         }

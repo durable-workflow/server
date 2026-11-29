@@ -65,7 +65,9 @@ pub(super) fn checks(body: &Value) -> Vec<Check> {
         for field in *fields {
             let path = format!("commands.{index}.{field}");
             let strict = STRICT.contains(&(kind, *field));
-            let allow_protected = (kind, *field) == ("complete_workflow", "result");
+            let allow_protected = matches!((kind, *field),
+                ("complete_workflow" | "complete_update" | "record_side_effect", "result")
+                | ("schedule_activity" | "start_child_workflow" | "continue_as_new", "arguments"));
             let not_payload = || {
                 Check::Refuse(invalid(
                     &path,

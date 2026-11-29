@@ -7,7 +7,7 @@ use std::io::{self, Read};
 use std::sync::OnceLock;
 mod ordered;
 mod protected;
-pub(crate) use protected::protected_frame;
+pub(crate) use protected::{PROTECTED_PREFIX_LEN, protected_frame, protected_prefix, validate_protected};
 mod validation;
 mod wire_order;
 pub use wire_order::OrderedValue;

@@ -62,7 +62,11 @@ pub(super) fn stored_envelope(blob: &str) -> Option<Value> {
 
 impl Runtime {
     pub(super) async fn prepare_external(&self, value: &Value) -> Result<Option<PreparedExternal>> {
-        self.prepare_external_with_permit(value, None).await
+        self.prepare_external_with_permit(value, None, false).await
+    }
+
+    pub(super) async fn prepare_protected_boundary_external(&self, value: &Value) -> Result<Option<PreparedExternal>> {
+        self.prepare_external_with_permit(value, None, true).await
     }
 
     pub(super) async fn prepare_command_payloads(&self, body: &Value) -> Result<PreparedCommands> {
@@ -103,7 +107,7 @@ impl Runtime {
             let mut prepared = BTreeMap::new();
             for (index, value) in selected {
                 let payload = self
-                    .prepare_external_with_permit(value, Some(permit.clone()))
+                    .prepare_external_with_permit(value, Some(permit.clone()), true)
                     .await?
                     .expect("selected external envelope");
                 prepared.insert(index, payload);
@@ -125,6 +129,7 @@ impl Runtime {
         &self,
         value: &Value,
         permit: Option<Arc<OwnedSemaphorePermit>>,
+        allow_protected: bool,
     ) -> Result<Option<PreparedExternal>> {
         if value.get("external_storage").is_some() {
             return Err(super::external_transport::provider_reference());
@@ -184,14 +189,25 @@ impl Runtime {
             .map_err(super::external_transport::snapshot_error)?;
             tokio::task::spawn_blocking(move || {
                 let mut snapshot = snapshot;
-                crate::codec::ValueCodec::new()
-                    .and_then(|codec| codec.validate_external(&mut snapshot))
-                    .map_err(|_| {
-                        refuse(
-                            StatusCode::UNPROCESSABLE_ENTITY,
-                            "invalid_external_payload_datum",
-                        )
-                    })?;
+                let protected = if allow_protected {
+                    use std::io::{ErrorKind, Read};
+                    let mut prefix = [0; crate::codec::PROTECTED_PREFIX_LEN];
+                    let matches = match snapshot.read_exact(&mut prefix) {
+                        Ok(()) => crate::codec::protected_prefix(&prefix),
+                        Err(error) if error.kind() == ErrorKind::UnexpectedEof => false,
+                        Err(_) => return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "external_payload_unavailable")),
+                    };
+                    snapshot.rewind().map_err(super::external_transport::snapshot_error)?;
+                    matches
+                } else {
+                    false
+                };
+                if protected {
+                    crate::codec::validate_protected(&mut snapshot)
+                } else {
+                    crate::codec::ValueCodec::new().and_then(|codec| codec.validate_external(&mut snapshot))
+                }
+                .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_external_payload_datum"))?;
                 snapshot
                     .rewind()
                     .map_err(super::external_transport::snapshot_error)?;
