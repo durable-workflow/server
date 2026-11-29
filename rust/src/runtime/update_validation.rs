@@ -1561,6 +1561,7 @@ mod tests {
             fresh: true,
             capable: true,
             protected: false,
+            protected_signals: false,
             workflow_types: vec!["t".into()],
             contracts: json!({"t":{"update_validators":["check"]}}),
             build_id: Some("b1".into()),
