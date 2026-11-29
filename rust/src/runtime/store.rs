@@ -4429,7 +4429,7 @@ where
                 }
                 "record_side_effect" => {
                     reject_fields(command, &["type", "result", "payload_codec"])?;
-                    side_effect_result(command)?;
+                    side_effect_result(command, external.get(&index))?;
                 }
                 "upsert_search_attributes" => {
                     reject_fields(command, &["type", "attributes", "attribute_types"])?;
@@ -5045,7 +5045,11 @@ where
         } else if command["type"] == "record_side_effect" {
             // `applyRecordSideEffect`: one authored sequence and its result.
             sequence += 1;
-            let result = side_effect_result(command)?;
+            let prepared = external.get(&index);
+            let result = side_effect_result(command, prepared)?;
+            if let Some(prepared) = prepared {
+                self.claim_external_in(tx, &prepared.reference, &prepared.uri).await?;
+            }
             let payload = json!({"sequence": sequence, "result": wire(&result), "task": Self::task_snapshot(&task)?});
             Self::append(tx, &run_id, "SideEffectRecorded", payload, Some(task_id), None).await?;
         } else if command["type"] == "record_version_marker" {

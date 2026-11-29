@@ -100,8 +100,9 @@ macro_rules! reference {
 pub(super) use reference;
 
 /// The run's payload columns that can hold an external reference, each
-/// value that may hold one. History events repeat these payloads, so they
-/// are not scanned again. Native writes its own stored reference as a whole
+/// value that may hold one. Protected side effects are read separately from
+/// history, where they own a reference of their own. Native writes its other
+/// stored references as a whole
 /// column value (`retention_payloads::native_reference`); any other value
 /// holding a reference marker keeps the run.
 pub(super) const REFERENCE_VALUES: &str = concat!(

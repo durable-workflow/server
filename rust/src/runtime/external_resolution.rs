@@ -80,7 +80,7 @@ impl Runtime {
             .enumerate()
             .filter_map(|(index, command)| {
                 let value = match command["type"].as_str() {
-                    Some("complete_workflow" | "complete_update") => &command["result"],
+                    Some("complete_workflow" | "complete_update" | "record_side_effect") => &command["result"],
                     Some("schedule_activity") => &command["arguments"],
                     _ => return None,
                 };

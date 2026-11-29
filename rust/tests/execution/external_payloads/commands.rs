@@ -332,6 +332,105 @@ async fn protected_update_retains_external_argument_and_result_references() {
     database.remove().await;
 }
 
+#[tokio::test]
+async fn protected_side_effect_retains_one_verified_reference_across_completion_retry_and_replay() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../fixtures/protected-workflow-payloads-v1.json"
+    )).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("objects");
+    let (database, runtime, app) = setup(ExternalPayloadConfig::default(), &root).await;
+    let worker = "effect-worker";
+    let workflow = "protected-external-effect";
+    let (status, body) = json_request(&app, "POST", "/api/worker/register", "worker-token",
+        json!({"worker_id":worker,"task_queue":workflow,"runtime":"python",
+            "supported_workflow_types":["echo"],"supported_activity_types":[]})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, run) = json_request(&app, "POST", "/api/workflows", "operator-token",
+        json!({"workflow_id":workflow,"workflow_type":"echo","task_queue":workflow,"input":fixture["input"]})).await;
+    assert_eq!(status, StatusCode::CREATED, "{run}");
+
+    let poll = || json_request(&app, "POST", "/api/worker/workflow-tasks/poll", "worker-token",
+        json!({"worker_id":worker,"task_queue":workflow,"timeout_seconds":0}));
+    let (status, delivery) = poll().await;
+    assert_eq!(status, StatusCode::OK, "{delivery}");
+    let task = &delivery["task"];
+    let complete_path = format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap());
+    let complete = |reference: &Value| json_request(&app, "POST", &complete_path, "worker-token",
+        completion(task, json!([
+            {"type":"record_side_effect","result":{"codec":"avro","external_payload":reference}},
+            {"type":"open_signal_wait","signal_name":"advance"}
+        ])));
+    let plain = upload(&app, &argument("ordinary side effect")).await;
+    let (status, body) = complete(&plain).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(unclaimed(&database).await, 1);
+
+    let original = fixture["side_effect_result"]["blob"].as_str().unwrap();
+    let reference = upload(&app, original).await;
+    for recorded in [true, false] {
+        let (status, body) = complete(&reference).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["recorded"], recorded);
+        if !recorded {
+            assert_eq!(body["reason"], "already_completed");
+        }
+    }
+    assert_eq!(unclaimed(&database).await, 1, "only the protected result is retained");
+    let (status, signaled) = json_request(&app, "POST", &format!("/api/workflows/{workflow}/signal/advance"),
+        "operator-token", json!({"input":fixture["signal_input"]})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{signaled}");
+    let (status, replay) = poll().await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    let history = replay["task"]["history_events"].as_array().expect("replay history");
+    let retained: Vec<_> = history.iter()
+        .filter(|event| event["event_type"] == "SideEffectRecorded").collect();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0]["payload"]["result"], json!({"codec":"avro","external_payload":reference}));
+    let path = format!("/api/external-payloads/v1/{}", reference["reference_id"].as_str().unwrap());
+    let (status, _, bytes) = request(&app, "GET", &path, "worker-token", "default", Some(&reference), Body::empty()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, original.as_bytes());
+
+    let finish = json!({"type":"complete_workflow","result":fixture["result"]});
+    let replay = &replay["task"];
+    let (status, body) = json_request(&app, "POST",
+        &format!("/api/worker/workflow-tasks/{}/complete", replay["task_id"].as_str().unwrap()),
+        "worker-token", completion(replay, json!([finish]))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, second) = json_request(&app, "POST", "/api/workflows", "operator-token",
+        json!({"workflow_id":"protected-other-effect","workflow_type":"echo","task_queue":workflow,
+            "input":fixture["input"]})).await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let (status, delivery) = poll().await;
+    assert_eq!(status, StatusCode::OK, "{delivery}");
+    let task = &delivery["task"];
+    assert_eq!(task["run_id"], second["run_id"]);
+    let (status, body) = json_request(&app, "POST",
+        &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
+        "worker-token", completion(task, json!([
+            {"type":"record_side_effect","result":{"codec":"avro","external_payload":reference}},
+            finish,
+        ]))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let prune = |run_id: Value| super::retention::ns_request(&app, "POST", "/api/system/retention/pass",
+        "default", json!({"run_ids":[run_id]}));
+    let (status, pass) = prune(run["run_id"].clone()).await;
+    assert_eq!(status, StatusCode::OK, "{pass}");
+    assert_eq!(pass["results"][0]["outcome"], "pruned", "{pass}");
+    assert_eq!(pass["results"][0]["external_payloads_deleted"], 0, "{pass}");
+    assert!(super::retention::object(&root, &reference).exists());
+    let (status, pass) = prune(second["run_id"].clone()).await;
+    assert_eq!(status, StatusCode::OK, "{pass}");
+    assert_eq!(pass["results"][0]["outcome"], "pruned", "{pass}");
+    assert_eq!(pass["results"][0]["external_payloads_deleted"], 1, "{pass}");
+    assert!(!super::retention::object(&root, &reference).exists());
+    assert_eq!(super::retention::registered(&database, &reference).await, 0);
+    runtime.close().await;
+    database.remove().await;
+}
+
 /// One described command of `kind`, which must show only metadata.
 async fn described(app: &Router, workflow_id: &str, kind: &str) -> Value {
     let (status, body) = json_request(app, "GET", &format!("/api/workflows/{workflow_id}"), "operator-token", Value::Null).await;

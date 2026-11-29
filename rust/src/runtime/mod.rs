@@ -566,10 +566,16 @@ fn envelope(body: &Value, field: &str) -> Result<String> {
 /// `normalizeRecordSideEffectCommand`: published SDKs send a side effect's
 /// encoded result as a string, with an optional `payload_codec`. An Avro
 /// envelope is accepted too, as PHP's payload resolver does.
-fn side_effect_result(command: &Value) -> Result<String> {
+fn side_effect_result(
+    command: &Value,
+    external: Option<&external_resolution::PreparedExternal>,
+) -> Result<String> {
     let codec = &command["payload_codec"];
     if !codec.is_null() && codec != "avro" {
         return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "unsupported_payload_codec"));
+    }
+    if let Some(prepared) = external.filter(|prepared| prepared.protected) {
+        return Ok(prepared.stored());
     }
     match &command["result"] {
         Value::String(blob)
