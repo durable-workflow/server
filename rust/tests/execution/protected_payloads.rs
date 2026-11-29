@@ -330,6 +330,71 @@ async fn protected_update_result_survives_the_retained_response_and_history() {
     assert_eq!(event["payload"]["result"], fixture["update_result"]);
 }
 
+#[tokio::test]
+async fn protected_update_requires_pre_accept_validation_and_reconciles_after_close() {
+    let fixture: Value = serde_json::from_str(include_str!("../fixtures/protected-workflow-payloads-v1.json")).unwrap();
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    let (status, body) = request(&app, "POST", "/api/worker/register", json!({
+        "worker_id":"private-update-worker","task_queue":"test","runtime":"python","supported_workflow_types":["echo"],
+        "supported_activity_types":[],"capabilities":["workflow_updates","update_validation_tasks","protected_update_tasks_v1"],
+        "workflow_command_contracts":{"echo":{"updates":["set"],"update_validators":[],
+            "update_contracts":[{"name":"set","parameters":[{"name":"value","type":"int","required":true,"allows_null":false}]}]}},
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let workflow = "private-update";
+    let worker = "private-update-worker";
+    let started = super::update_validation::waiting_run(&app, workflow, "test", worker).await;
+    let body = json!({"input":fixture["update_input"],"request_id":"private-update-key","wait_for":"accepted"});
+    let asked = super::update_validation::send_update(&app, workflow, "set", body.clone());
+    let task = super::update_validation::poll_validation(&app, worker, "test").await;
+    assert_eq!(task["protected_update"]["require_validator"], false);
+    assert_eq!(task["protected_update"]["contract"]["parameters"][0]["type"], "int");
+    assert_eq!(task["update_arguments"], fixture["update_input"]);
+    let before = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+    assert!(!before.as_array().unwrap().iter().any(|event| event["event_type"] == "UpdateAccepted"));
+    let (status, approval) = super::update_validation::complete(
+        &app, task["update_id"].as_str().unwrap(), "approve",
+        json!({"lease_owner":worker,"update_validation_attempt":task["update_validation_attempt"]}),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{approval}");
+    let (status, accepted) = asked.await.unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    assert_eq!(accepted["update_id"], task["update_id"]);
+    assert_eq!(accepted["intent_verified"], true);
+
+    let claim = poll(&app, worker, "workflow").await;
+    let (status, refusal) = finish_task(&app, &claim, json!([{
+        "type":"complete_update","update_id":accepted["update_id"],"result":envelope(Payload::Long(7))
+    }])).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refusal}");
+    assert_eq!(refusal["reason"], "protected_update_result_required");
+    let (status, completion) = finish_task(&app, &claim, json!([
+        {"type":"complete_update","update_id":accepted["update_id"],"result":fixture["update_result"]},
+        {"type":"complete_workflow","result":fixture["result"]},
+    ])).await;
+    assert_eq!(status, StatusCode::OK, "{completion}");
+    let path = "/api/workflows/private-update/update/set";
+    let (status, retained) = request(&app, "POST", path, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{retained}");
+    assert_eq!(retained["update_id"], accepted["update_id"]);
+    assert_eq!(retained["retained"], true);
+    assert_eq!(retained["intent_verified"], true);
+    assert_eq!(retained["result_envelope"], fixture["update_result"]);
+    let mut changed = body;
+    changed["input"] = fixture["update_other_input"].clone();
+    let (status, refused) = request(&app, "POST", path, changed).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["reason"], "request_id_conflict");
+    let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+    for event_type in ["UpdateAccepted", "UpdateApplied"] {
+        let events: Vec<_> = history.as_array().unwrap().iter()
+            .filter(|event| event["event_type"] == event_type).collect();
+        assert_eq!(events.len(), 1, "{event_type}");
+        assert_eq!(events[0]["payload"]["arguments"], fixture["update_input"]);
+    }
+}
+
 async fn protected_signal_worker(app: &Router, typed: bool) {
     let mut contract = json!({"signals":["go"]});
     if typed {

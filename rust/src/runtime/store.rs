@@ -3289,7 +3289,7 @@ where
         if kind == "workflow"
             && let Some(update_id) = task_payload["workflow_update_id"].as_str()
         {
-            let update = Self::query("SELECT update_name FROM workflow_updates WHERE id=$1 AND workflow_run_id=$2 AND status='accepted'")
+            let update = Self::query("SELECT update_name,arguments FROM workflow_updates WHERE id=$1 AND workflow_run_id=$2 AND status='accepted'")
                 .bind(update_id).bind(&run_id).fetch_optional(&mut *connection).await?;
             let Some(update) = update else {
                 return Ok(None);
@@ -3298,6 +3298,7 @@ where
                 worker,
                 &DB::string(task, "workflow_type")?,
                 &DB::string(&update, "update_name")?,
+                super::updates::protected_update_arguments(&DB::string(&update, "arguments")?),
             )? {
                 return Ok(None);
             }
@@ -5012,7 +5013,7 @@ where
             // command in the batch takes the following sequence. History
             // does not count update events toward the next turn's sequence.
             sequence += 1;
-            Self::apply_update(tx, &run, &task, command, sequence).await?;
+            Self::apply_update(tx, &run, &task, command, sequence, external.get(&index)).await?;
         } else if command["type"] == super::wait_timeouts::RESOLVE_CONDITION_WAIT {
             let decision = super::wait_timeouts::ConditionDecision::parse(command)?;
             if let Some(next) = Self::record_ordered_condition_decision(tx, run_id, &DB::string(run, "queue")?, task_id, decision).await? {
@@ -7224,7 +7225,7 @@ fn capabilities_template() -> Value {
         "worker_sessions": super::worker_sessions::capability(), "worker_session_verbs": ["create", "heartbeat", "close"],
         "sticky_execution": super::sticky_execution::describe(), "sticky_history_suffix": super::sticky_execution::suffix_capability(), "activity_heartbeat_resume": {"supported": true, "version": 1}, "local_activities": super::local_activities::manifest(), "message_streams": super::message_streams::worker_capability(),
         "update_validation_tasks": true, "synchronous_update_validation": super::update_validation::capability(),
-        "workflow_updates": true, "query_tasks": true, "query_task_authority":true, "query_task_poll_request_idempotency": true,
+        "workflow_updates": true, "protected_update_tasks_v1": true, "query_tasks": true, "query_task_authority":true, "query_task_poll_request_idempotency": true,
         "claimed_task_ready_age": true, "activity_lease_renewal": true, "activity_cancellation_acknowledgement": true,
         "child_workflow_start_turn": true, "condition_wait_idempotent_reopen": true,
         "signal_external_workflow": true,

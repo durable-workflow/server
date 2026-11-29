@@ -54,5 +54,13 @@
   "query_input": {
     "codec": "avro",
     "blob": "wwELpww/1sMRygIseGNoYWNoYTIwcG9seTEzMDUtaWV0Zhh2ZWN0b3Ita2V5LTEwPz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/PmBing9kxrOBroqn0+japPd5PvTfoYoS2CuWQ68GXI0="
+  },
+  "update_input": {
+    "codec": "avro",
+    "blob": "wwELpww/1sMRygIseGNoYWNoYTIwcG9seTEzMDUtaWV0Zhh2ZWN0b3Ita2V5LTEwR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHPrfCHNOZz0tNi/n4iv/4HpAR5DKe7I3C4fwSy5KydUc="
+  },
+  "update_other_input": {
+    "codec": "avro",
+    "blob": "wwELpww/1sMRygIseGNoYWNoYTIwcG9seTEzMDUtaWV0Zhh2ZWN0b3Ita2V5LTEwSEhISEhISEhISEhISEhISEhISEhISEhIPn9/5wwDUEclhk/2jCfFObE2Q93gLyLET7Oz2WLYEbo="
   }
 }

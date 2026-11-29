@@ -1489,23 +1489,29 @@ impl Runtime {
         super::input_envelope::transport(&body)?;
         super::laravel_validation::operation_name(name, "update")?;
         super::command_requests::update(&body)?;
-        // PHP bounds update arguments by its structural payload ceiling,
-        // which rejects them durably, not by a request budget. A runtime
-        // external reference is resolved to its bytes, which the update
-        // keeps inline (`resolveToArray`).
-        let mut external = self.prepare_external(&body["input"]).await?;
+        let mut external = if bridge.is_none() {
+            self.prepare_protected_boundary_external(&body["input"]).await?
+        } else {
+            self.prepare_external(&body["input"]).await?
+        };
         let arguments = match external.as_mut() {
             Some(prepared) => prepared.blob()?,
             None => self.command_arguments(&body).await?,
         };
-        let prepared = super::store::prepare_control_arguments(
-            self.signal_codec.clone(),
-            name.to_owned(),
-            arguments,
-            "invalid_update_arguments",
-            true,
-        )
-        .await?;
+        let prepared = if bridge.is_none() && self.check_protected_payload(&arguments).await? {
+            super::updates::PreparedUpdate::Protected {
+                frame: arguments,
+                stored: external.as_ref().map(|payload| payload.stored()),
+            }
+        } else {
+            super::updates::PreparedUpdate::Plain(super::store::prepare_control_arguments(
+                self.signal_codec.clone(), name.to_owned(), arguments, "invalid_update_arguments", true,
+            ).await?)
+        };
+        // Validation and completion can wait for a worker that needs the
+        // same transfer slot. The verified registry identity is sufficient
+        // for the transaction to claim the original reference.
+        let external = external.map(|payload| (payload.reference, payload.uri));
         match &*self.storage {
             Storage::Sqlite(store) => {
                 store
