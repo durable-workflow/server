@@ -1234,7 +1234,7 @@ impl Runtime {
         context: Option<Value>,
         bridge: Option<&super::bridge_adapters::BridgeKey<'_>>,
     ) -> Result<Value> {
-        let (body, prepared, external) = self.prepare_signal(name, body).await?;
+        let (body, prepared, external) = self.prepare_signal(name, body, bridge.is_none()).await?;
         match &*self.storage {
             Storage::Sqlite(store) => {
                 store
@@ -1292,18 +1292,35 @@ impl Runtime {
         &self,
         name: &str,
         body: Value,
-    ) -> Result<(Value, super::store::PreparedControlArguments, Option<super::external_resolution::PreparedExternal>)> {
+        allow_protected: bool,
+    ) -> Result<(Value, super::signal_payloads::PreparedSignal, Option<super::external_resolution::PreparedExternal>)> {
+        use super::signal_payloads::PreparedSignal;
         let body = super::start_request::normalized(body);
         super::input_envelope::transport(&body)?;
         super::laravel_validation::operation_name(name, "signal")?;
         super::command_requests::signal(&body)?;
         // `AvroPayloadEnvelopeResolver::resolve` with the namespace's storage:
         // a runtime external reference is checked, then kept by reference.
-        let mut external = self.prepare_external(&body["input"]).await?;
+        let mut external = if allow_protected {
+            self.prepare_protected_boundary_external(&body["input"]).await?
+        } else {
+            self.prepare_external(&body["input"]).await?
+        };
+        if let Some(payload) = &external && payload.protected {
+            let prepared = PreparedSignal::Protected {
+                arguments: payload.stored(),
+                identity: payload.reference.sha256.clone(),
+            };
+            return Ok((body, prepared, external));
+        }
         let arguments = match external.as_mut() {
             Some(prepared) => prepared.blob()?,
             None => self.command_arguments(&body).await?,
         };
+        if allow_protected && external.is_none() && self.check_protected_payload(&arguments).await? {
+            let identity = super::command_intent::payload_identity(&arguments);
+            return Ok((body, PreparedSignal::Protected { arguments, identity }, None));
+        }
         let mut prepared = super::store::prepare_control_arguments(
             self.signal_codec.clone(),
             name.to_owned(),
@@ -1315,7 +1332,7 @@ impl Runtime {
         if let Some(external) = &external {
             prepared.arguments = external.stored();
         }
-        Ok((body, prepared, external))
+        Ok((body, PreparedSignal::Plain(prepared), external))
     }
 
     /// `POST /api/workflows/{workflow_id}/signal-with-start/{signal_name}`
@@ -1334,7 +1351,7 @@ impl Runtime {
         let body = super::start_request::normalized(body);
         let intake = super::signal_with_start::Intake::split(workflow_id, &body)?;
         let (start, memo, start_external) = self.prepare_start(intake.start, false).await?;
-        let (signal, mut prepared, signal_external) = self.prepare_signal(name, intake.signal).await?;
+        let (signal, prepared, signal_external) = self.prepare_signal(name, intake.signal, true).await?;
         let request = super::signal_with_start::Request {
             workflow_id,
             name,
@@ -1348,9 +1365,9 @@ impl Runtime {
         };
         let (codec, limits) = (self.transition_codec.clone(), self.structural);
         match &*self.storage {
-            Storage::Sqlite(store) => store.signal_with_start(&request, &mut prepared, codec, limits).await,
-            Storage::Postgres(store) => store.signal_with_start(&request, &mut prepared, codec, limits).await,
-            Storage::MySql(store) => store.signal_with_start(&request, &mut prepared, codec, limits).await,
+            Storage::Sqlite(store) => store.signal_with_start(&request, &prepared, codec, limits).await,
+            Storage::Postgres(store) => store.signal_with_start(&request, &prepared, codec, limits).await,
+            Storage::MySql(store) => store.signal_with_start(&request, &prepared, codec, limits).await,
         }
     }
 

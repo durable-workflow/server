@@ -33,7 +33,8 @@
 //! contract and argument refusals, rolls the whole intake back: nothing is
 //! started, signalled or reserved.
 use super::backend::Backend;
-use super::store::{PreparedControlArguments, Store, id};
+use super::signal_payloads::PreparedSignal;
+use super::store::{Store, id};
 use super::transaction::Transaction;
 use super::{Result, RuntimeError, envelope};
 use axum::http::StatusCode;
@@ -121,11 +122,21 @@ pub(super) struct Request<'a> {
     pub(super) context: &'a Value,
 }
 
-/// The command intent a key binds: the operation, signal name and typed
-/// arguments. The start half is bound separately by the retained start
-/// command's workflow type.
-fn digest(name: &str, prepared: &PreparedControlArguments) -> String {
-    super::command_intent::digest(MODE, name, &prepared.values, None)
+/// Plain intakes keep their retained intent. A protected intake also binds
+/// the start payload, so retrying a different frame cannot return its receipt.
+fn digest(request: &Request<'_>, signal: &PreparedSignal, start: &str) -> String {
+    let intent = signal.digest(MODE, request.name, None);
+    let protected_start = request.start_external.is_some_and(|payload| payload.protected)
+        || crate::codec::protected_prefix(start.as_bytes());
+    if protected_start || matches!(signal, PreparedSignal::Protected { .. }) {
+        let start_identity = match request.start_external {
+            Some(payload) => payload.reference.sha256.clone(),
+            None => super::command_intent::payload_identity(start),
+        };
+        super::command_intent::protected_digest(MODE, request.name, &[&intent, &start_identity], None)
+    } else {
+        intent
+    }
 }
 
 fn refused(status: StatusCode, workflow_id: &str, name: &str, reason: &str, outcome: &str, message: String, extra: Value) -> RuntimeError {
@@ -159,7 +170,7 @@ where
     pub(crate) async fn signal_with_start(
         &self,
         request: &Request<'_>,
-        prepared: &mut PreparedControlArguments,
+        prepared: &PreparedSignal,
         transition_codec: Arc<Semaphore>,
         limits: super::memo_limits::StructuralLimits,
     ) -> Result<(StatusCode, Value)> {
@@ -195,7 +206,7 @@ where
         // Server #934: the signal's key is answered from its receipt before
         // any run gate, including after closure and continuation.
         let key = super::command_intent::caller_key(request.signal);
-        let digest = key.map(|_| digest(name, prepared));
+        let digest = key.map(|_| digest(request, prepared, &start_arguments));
         if let (Some(key), Some(digest), Some(_)) = (key, digest.as_deref(), &instance)
             && let Some((command, retained)) = Self::retained_command(&mut tx, workflow_id, "signal", key).await?
         {

@@ -5,7 +5,8 @@
 //! the outcome as `ExternalSignalDelivered` or `ExternalSignalFailed` at the
 //! same sequence, then gives the sender one turn to read it
 //! (docs/contracts/signal-external-workflow.md).
-use super::store::{PreparedControlArguments, Store, prepare_control_arguments, reject_fields};
+use super::signal_payloads::PreparedSignal;
+use super::store::{Store, prepare_control_arguments, reject_fields};
 use super::transaction::Transaction;
 use super::{Result, RuntimeError, backend::Backend, envelope, refuse, text, wire};
 use axum::http::StatusCode;
@@ -108,8 +109,9 @@ where
         let key = command_key(run_id, sequence);
         // The arguments must be a list (or a non-empty map) of values, as a
         // signal request's are; anything else refuses the completion.
-        let mut prepared = prepare_control_arguments(codec.clone(), name.to_owned(), arguments.clone(), "invalid_signal_arguments", true)
-            .await?;
+        let prepared = PreparedSignal::Plain(prepare_control_arguments(
+            codec.clone(), name.to_owned(), arguments.clone(), "invalid_signal_arguments", true,
+        ).await?);
         Self::append(tx, run_id, "ExternalSignalRequested", json!({"sequence": sequence,
             "target_workflow_instance_id": target, "target_workflow_run_id": requested_run, "signal_name": name,
             "arguments": wire(&arguments), "payload_codec": "avro", "request_id": key}), Some(task_id), None).await?;
@@ -121,7 +123,7 @@ where
             let context = json!({"caller": {"type": "workflow", "label": "Workflow"},
                 "auth": {"status": "not_applicable", "method": "none"},
                 "workflow": {"parent_instance_id": sender, "parent_run_id": run_id, "sequence": sequence}});
-            self.deliver_external(tx, target, requested_run, name, &mut prepared, codec, limits, &context, &key).await?
+            self.deliver_external(tx, target, requested_run, name, &prepared, codec, limits, &context, &key).await?
         };
         let mut payload = json!({"sequence": sequence, "target_workflow_instance_id": target,
             "target_workflow_run_id": resolution.target_run, "signal_name": name, "request_id": key,
@@ -153,7 +155,7 @@ where
         target: &str,
         requested_run: Option<&str>,
         name: &str,
-        prepared: &mut PreparedControlArguments,
+        prepared: &PreparedSignal,
         codec: Arc<Semaphore>,
         limits: super::memo_limits::StructuralLimits,
         context: &Value,
@@ -168,7 +170,7 @@ where
         let current_run = DB::string(&instance, "current_run_id")?;
         // Server #934: the delivery's key is answered from its receipt
         // before any run gate.
-        let digest = super::command_intent::digest("signal", name, &prepared.values, requested_run);
+        let digest = prepared.digest("signal", name, requested_run);
         if let Some((command, retained)) = Self::retained_command(tx, target, "signal", key).await? {
             return match Self::retained_signal(tx, target, name, requested_run, &digest, &command, retained.as_deref()).await {
                 Ok(response) => Ok(self.delivered(tx, &response, true).await?),

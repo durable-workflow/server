@@ -11,6 +11,7 @@ pub(super) const STORED_PREFIX: &str = "dw-native-external-payload-v1:";
 pub(crate) struct PreparedExternal {
     pub(super) reference: Reference,
     pub(super) uri: String,
+    pub(super) protected: bool,
     // Keep verified bytes and bounded transfer capacity until state commits.
     _snapshot: Snapshot,
 }
@@ -214,6 +215,7 @@ impl Runtime {
                 Ok(PreparedExternal {
                     reference,
                     uri: registered.uri,
+                    protected,
                     _snapshot: snapshot,
                 })
             })

@@ -1,4 +1,5 @@
 //! One durable execution state machine for typed database adapters.
+use super::signal_payloads::{PreparedSignal, ResolvedSignalPayload};
 use super::transaction::{ClaimTarget, RunTags, Transaction};
 use super::{Result, backend::Backend, envelope, refuse, side_effect_result, text, wire};
 use axum::http::StatusCode;
@@ -1337,7 +1338,7 @@ where
         run_id: Option<&str>,
         name: &str,
         body: Value,
-        mut prepared: PreparedControlArguments,
+        prepared: PreparedSignal,
         transition_codec: Arc<Semaphore>,
         context: Option<Value>,
         limits: super::memo_limits::StructuralLimits,
@@ -1383,7 +1384,7 @@ where
         // instance. A retry, before or after the run closes or continues as
         // new, is answered from that receipt before any run gate.
         let key = if bridge.is_none() { super::command_intent::caller_key(&body) } else { None };
-        let digest = key.map(|_| super::command_intent::digest("signal", name, &prepared.values, run_id));
+        let digest = key.map(|_| prepared.digest("signal", name, run_id));
         if let (Some(key), Some(digest)) = (key, digest.as_deref())
             && let Some((command, retained)) = Self::retained_command(&mut tx, workflow_id, "signal", key).await?
         {
@@ -1411,7 +1412,7 @@ where
         let token = key.map(|key| super::command_intent::key_token("signal", key));
         let request_id = bridge.map(|key| key.identity.as_str()).or(token.as_deref());
         let admitted = self
-            .admit_signal_in(&mut tx, workflow_id, &current_run, last_message_sequence, name, &mut prepared,
+            .admit_signal_in(&mut tx, workflow_id, &current_run, last_message_sequence, name, &prepared,
                 transition_codec, &context, limits, request_id, digest.as_deref(), true)
             .await?;
         // A refusal commits its durable rejection record.
@@ -1440,7 +1441,7 @@ where
         current_run: &str,
         last_message_sequence: i64,
         name: &str,
-        prepared: &mut PreparedControlArguments,
+        prepared: &PreparedSignal,
         transition_codec: Arc<Semaphore>,
         context: &Value,
         limits: super::memo_limits::StructuralLimits,
@@ -1463,7 +1464,7 @@ where
         current_run: &str,
         last_message_sequence: i64,
         name: &str,
-        prepared: &mut PreparedControlArguments,
+        prepared: &PreparedSignal,
         transition_codec: Arc<Semaphore>,
         context: &Value,
         source: &str,
@@ -1515,7 +1516,7 @@ where
             ))
         } else if !has_parameters {
             None
-        } else {
+        } else if let PreparedSignal::Plain(prepared) = prepared {
             match validate_signal_arguments(&contract, name, &prepared.values) {
                 Ok(()) => None,
                 Err(super::RuntimeError::Refused {
@@ -1531,6 +1532,8 @@ where
                 }
                 Err(error) => return Err(error),
             }
+        } else {
+            return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "protected_signal_contract_validation_unavailable"));
         };
         // `guardPendingSignals`, then `rejectOversizedSignal`: an admissible
         // signal over a structural ceiling is refused durably, without an
@@ -1543,7 +1546,7 @@ where
                 exceeded = super::memo_limits::Exceeded::pending_signals(limits.pending_signals, pending);
             }
             if exceeded.is_none() {
-                exceeded = super::memo_limits::Exceeded::payload(limits.payload_bytes, &prepared.arguments);
+                exceeded = super::memo_limits::Exceeded::payload(limits.payload_bytes, prepared.arguments());
             }
             if exceeded.is_some() {
                 rejection = Some((StatusCode::CONFLICT, "structural_limit_exceeded", None));
@@ -1578,30 +1581,28 @@ where
             if record_rejection {
                 // An oversized signal keeps no arguments: its command carries the
                 // limit instead, and its signal row the limit's message.
-                let (mut row_arguments, mut row_errors) = (prepared.arguments.clone(), validation_errors.clone());
-                let mut command_values = prepared.values.clone();
-                let mut command_errors = validation_errors.clone();
-                let mut command_diagnostics = diagnostics.clone();
-                if let Some(exceeded) = exceeded.as_ref().filter(|exceeded| exceeded.kind == "payload_size") {
-                    command_values = vec![];
-                    command_errors = json!({"arguments":[exceeded.message]});
-                    command_diagnostics = exceeded.fields();
-                    row_arguments = super::queries::empty_arguments(transition_codec.clone()).await?;
-                    row_errors = command_errors.clone();
-                }
-                prepared.command = prepare_rejected_command(
-                    transition_codec,
-                    name.to_owned(),
-                    command_values,
-                    command_errors,
-                    command_diagnostics,
-                    "signal_codec_unavailable",
-                )
-                .await?;
+                let (command, row_arguments, row_errors) =
+                    if let Some(exceeded) = exceeded.as_ref().filter(|exceeded| exceeded.kind == "payload_size") {
+                        let errors = json!({"arguments":[exceeded.message]});
+                        let arguments = super::queries::empty_arguments(transition_codec.clone()).await?;
+                        let command = prepare_rejected_command(
+                            transition_codec, name.to_owned(), vec![], errors.clone(), exceeded.fields(),
+                            "signal_codec_unavailable",
+                        ).await?;
+                        (command, arguments, errors)
+                    } else if let PreparedSignal::Plain(plain) = prepared {
+                        let command = prepare_rejected_command(
+                            transition_codec, name.to_owned(), plain.values.clone(), validation_errors.clone(),
+                            diagnostics.clone(), "signal_codec_unavailable",
+                        ).await?;
+                        (command, plain.arguments.clone(), validation_errors.clone())
+                    } else {
+                        (prepared.command().to_owned(), prepared.arguments().to_owned(), validation_errors.clone())
+                    };
                 let write = SignalWrite { workflow_id, run_id: current_run, workflow_type: &workflow_type, name,
                     command_id: &command_id, signal_id: &signal_id, command_sequence, message_sequence, context,
                     request_id: None };
-                Self::record_rejected_signal(tx, &write, source, outcome, reason, &prepared.command, &row_arguments, &row_errors).await?;
+                Self::record_rejected_signal(tx, &write, source, outcome, reason, &command, &row_arguments, &row_errors).await?;
             }
             let mut response = json!({"workflow_id":workflow_id,"run_id":current_run,"resolved_run_id":current_run,
                 "requested_run_id":null,"signal_name":name,"command_id":command_id,"command_sequence":command_sequence,
@@ -1620,7 +1621,7 @@ where
         let write = SignalWrite { workflow_id, run_id: current_run, workflow_type: &workflow_type, name,
             command_id: &command_id, signal_id: &signal_id, command_sequence, message_sequence, context,
             request_id };
-        Self::record_accepted_signal(tx, &write, source, &prepared.command, &prepared.arguments, &DB::string(&run, "queue")?).await?;
+        Self::record_accepted_signal(tx, &write, source, prepared.command(), prepared.arguments(), &DB::string(&run, "queue")?).await?;
         if let Some(digest) = digest {
             Self::record_command_intent(tx, &command_id, self.namespace.as_ref(), digest).await?;
         }
@@ -2274,15 +2275,22 @@ where
             // Arguments stored by reference were resolved before this
             // transaction, for exactly this reference (Server #979).
             let stored = DB::string(&signal, "arguments")?;
-            let resolved = resolved.filter(|resolved| resolved.signal_id == signal_id && resolved.stored == stored);
-            let prepared = prepare_control_arguments(
-                transition_codec,
-                name.clone(),
-                resolved.map_or(stored, |resolved| resolved.arguments.clone()),
-                "invalid_signal_arguments",
-                false,
-            )
-            .await?;
+            let resolved = resolved.filter(|resolved| resolved.signal_id == signal_id && resolved.stored == stored)
+                .map(|resolved| &resolved.payload);
+            let (inline_value, external_value) = match resolved {
+                Some(ResolvedSignalPayload::Protected) => (stored, None),
+                None if crate::codec::protected_prefix(stored.as_bytes()) => (stored, None),
+                _ => {
+                    let (arguments, value) = match resolved {
+                        Some(ResolvedSignalPayload::Plain { arguments, value }) => (arguments.clone(), value.as_ref()),
+                        _ => (stored, None),
+                    };
+                    let plain = prepare_control_arguments(
+                        transition_codec, name.clone(), arguments, "invalid_signal_arguments", false,
+                    ).await?;
+                    (plain.value, value)
+                }
+            };
             let command_id = DB::string(&signal, "workflow_command_id")?;
             let applied_at = now();
             Self::query("UPDATE workflow_commands SET applied_at=$1 WHERE id=$2 AND workflow_instance_id=$3")
@@ -2323,12 +2331,12 @@ where
                 }
                 // A value above the threshold is recorded by reference, as
                 // `externalizeForNamespace` stores it.
-                let value = match resolved.and_then(|resolved| resolved.value.as_ref()) {
+                let value = match external_value {
                     Some(value) => {
                         Self::claim_external_for(tx, &value.namespace, &value.reference, &value.uri).await?;
                         wire(&value.stored)
                     }
-                    None => wire(&prepared.value),
+                    None => wire(&inline_value),
                 };
                 let mut applied = json!({"workflow_command_id":command_id,"signal_id":signal_id,"signal_name":name,"value":value});
                 if let Some(wait_id) = &wait_id {

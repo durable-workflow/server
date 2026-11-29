@@ -42,5 +42,13 @@
   "update_result": {
     "codec": "avro",
     "blob": "wwELpww/1sMRygIseGNoYWNoYTIwcG9seTEzMDUtaWV0ZhZjb25mb3JtYW5jZTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApolqJ9x5qZNwr90LDKWSkkTIje4aOEm9c6qlEtKxWgYPvUD8EwJWeInexn+1pm1l0pDAHvqg=="
+  },
+  "signal_input": {
+    "codec": "avro",
+    "blob": "wwELpww/1sMRygIseGNoYWNoYTIwcG9seTEzMDUtaWV0Zhh2ZWN0b3Ita2V5LTEwPT09PT09PT09PT09PT09PT09PT09PT09eP33EElNZCSKNiDdMky8jt6r44uXd2cM73CQzNuFHDkHw1e/dd7FjMIuc4OuN/qKySm4++1UMWNQXy9ltg=="
+  },
+  "signal_input_resealed": {
+    "codec": "avro",
+    "blob": "wwELpww/1sMRygIseGNoYWNoYTIwcG9seTEzMDUtaWV0Zhh2ZWN0b3Ita2V5LTEwPj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+eJSD3tpeOLSkValintLvdZqamo2zWuj5nUFFX/4pyB3BuKfz2ElyPneB6fHyDkdF3F+GMZVodvYpyoZ6kg=="
   }
 }

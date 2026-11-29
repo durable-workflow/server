@@ -280,3 +280,113 @@ async fn protected_update_result_survives_the_retained_response_and_history() {
         .unwrap();
     assert_eq!(event["payload"]["result"], fixture["update_result"]);
 }
+
+async fn protected_signal_worker(app: &Router, typed: bool) {
+    let mut contract = json!({"signals":["go"]});
+    if typed {
+        contract["signal_contracts"] = json!([{"name":"go","parameters":[]}]);
+    }
+    let (status, body) = request(app, "POST", "/api/worker/register", json!({
+        "worker_id":"signal-worker","task_queue":"test","runtime":"python","supported_workflow_types":["echo"],
+        "supported_activity_types":[],"workflow_command_contracts":{"echo":contract},
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn protected_signal_deduplicates_exact_ciphertext_and_preserves_both_history_events() {
+    let fixture: Value = serde_json::from_str(include_str!("../fixtures/protected-workflow-payloads-v1.json")).unwrap();
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    protected_signal_worker(&app, false).await;
+    let started = start(&app, "protected-signal").await;
+    let task = poll(&app, "signal-worker", "workflow").await;
+    assert_eq!(
+        finish_task(&app, &task, json!([{"type":"open_signal_wait","signal_name":"go"}])).await.0,
+        StatusCode::OK
+    );
+    let path = "/api/workflows/protected-signal/signal/go";
+    let request_body = |input: &Value| json!({"input":input,"request_id":"protected-signal-key"});
+    let input = &fixture["signal_input"];
+    let (status, original) = request(&app, "POST", path, request_body(input)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{original}");
+    assert_eq!(original["retained"], false);
+
+    for changed in [&fixture["signal_input_resealed"], &envelope(Payload::Array(vec![]))] {
+        let (status, conflict) = request(&app, "POST", path, request_body(changed)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+        assert_eq!(conflict["reason"], "request_id_conflict");
+        assert_eq!(conflict["retained_command_id"], original["command_id"]);
+    }
+
+    let resumed = poll(&app, "signal-worker", "workflow").await;
+    assert_eq!(resumed["signal_arguments"], *input);
+    let (status, body) = finish_task(&app, &resumed, json!([{"type":"complete_workflow","result":fixture["result"]}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, replayed) = request(&app, "POST", path, request_body(input)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replayed}");
+    assert_eq!(replayed["command_id"], original["command_id"]);
+    assert_eq!(replayed["retained"], true);
+
+    let history = run_history(&app, &json!("protected-signal"), &started["run_id"]).await;
+    for (event, field) in [("SignalReceived", "arguments"), ("SignalApplied", "value")] {
+        let values: Vec<_> = history.as_array().unwrap().iter()
+            .filter(|entry| entry["event_type"] == event)
+            .map(|entry| &entry["payload"][field])
+            .collect();
+        assert_eq!(values, vec![input], "{history}");
+    }
+}
+
+#[tokio::test]
+async fn protected_signal_preserves_the_server_argument_contract_gate() {
+    let fixture: Value = serde_json::from_str(include_str!("../fixtures/protected-workflow-payloads-v1.json")).unwrap();
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    protected_signal_worker(&app, true).await;
+    let started = start(&app, "contracted-protected-signal").await;
+    let path = "/api/workflows/contracted-protected-signal/signal/go";
+    let (status, body) = request(&app, "POST", path, json!({
+        "input":fixture["signal_input"],"request_id":"protected-signal-key"
+    })).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["reason"], "protected_signal_contract_validation_unavailable");
+    let history = run_history(&app, &json!("contracted-protected-signal"), &started["run_id"]).await;
+    assert!(!history.as_array().unwrap().iter().any(|event| event["event_type"] == "SignalReceived"));
+
+    let (status, body) = request(&app, "POST", path, json!({
+        "input":envelope(Payload::Array(vec![])),"request_id":"protected-signal-key"
+    })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["retained"], false);
+}
+
+#[tokio::test]
+async fn protected_signal_with_start_binds_the_ciphertext_in_both_halves() {
+    let fixture: Value = serde_json::from_str(include_str!("../fixtures/protected-workflow-payloads-v1.json")).unwrap();
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    protected_signal_worker(&app, false).await;
+    let path = "/api/workflows/protected-intake/signal-with-start/go";
+    let body = json!({"workflow_type":"echo","task_queue":"test","input":fixture["input"],
+        "signal_input":fixture["signal_input"],"request_id":"protected-intake-key"});
+    let (status, original) = request(&app, "POST", path, body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{original}");
+    for (field, changed) in [("input", &fixture["scheduled"]), ("signal_input", &fixture["signal_input_resealed"])] {
+        let mut retry = body.clone();
+        retry[field] = changed.clone();
+        let (status, conflict) = request(&app, "POST", path, retry).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+        assert_eq!(conflict["reason"], "request_id_conflict");
+    }
+    let (status, retained) = request(&app, "POST", path, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{retained}");
+    assert_eq!(retained["run_id"], original["run_id"]);
+    assert_eq!(retained["command_id"], original["command_id"]);
+    assert_eq!(retained["retained"], true);
+    let history = run_history(&app, &json!("protected-intake"), &original["run_id"]).await;
+    let received: Vec<_> = history.as_array().unwrap().iter()
+        .filter(|event| event["event_type"] == "SignalReceived").collect();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0]["payload"]["arguments"], fixture["signal_input"]);
+}

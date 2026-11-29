@@ -240,3 +240,43 @@ async fn a_run_left_waiting_by_3_0_1_applies_its_signal_after_repair() {
     assert_eq!(received, 1, "admitted once");
     runtime.close().await;
 }
+
+#[tokio::test]
+async fn protected_signal_keeps_the_original_external_reference_on_apply() {
+    let fixture: Value = serde_json::from_str(include_str!("../../fixtures/protected-workflow-payloads-v1.json")).unwrap();
+    let blob = fixture["signal_input"]["blob"].as_str().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (database, runtime, app) = setup(ExternalPayloadConfig::default(), &temp.path().join("objects")).await;
+    register(&app).await;
+    let workflow = "protected-reference";
+    let (status, started) = json_request(&app, "POST", "/api/workflows", "operator-token",
+        json!({"workflow_id":workflow,"workflow_type":"echo","task_queue":QUEUE,"input":[]})).await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let task = poll_task(&app).await;
+    assert_eq!(complete(&app, &task, &task["lease_owner"], &task["workflow_task_attempt"],
+        json!([{"type":"open_signal_wait","signal_name":"approve"}])).await.0, StatusCode::OK);
+    let reference = upload(&app, blob).await;
+    let protected = json!({"codec":"avro","external_payload":reference});
+    let path = "/api/workflows/protected-reference/signal/approve";
+    let (status, admitted) = json_request(&app, "POST", path, "operator-token",
+        json!({"input":protected,"request_id":"once"})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{admitted}");
+    assert_eq!((rows(&database).await, unclaimed(&database).await), (1, 0));
+    let task = poll_task(&app).await;
+    assert_eq!(task["signal_arguments"], protected);
+    let (status, body) = complete(&app, &task, &json!("wrong-owner"), &task["workflow_task_attempt"], done()).await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert!(applied(&app, workflow, &started["run_id"]).await.is_empty());
+    assert_eq!(complete(&app, &task, &task["lease_owner"], &task["workflow_task_attempt"], done()).await.0, StatusCode::OK);
+    let outcomes = applied(&app, workflow, &started["run_id"]).await;
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0]["payload"]["value"], protected);
+    assert_eq!((rows(&database).await, unclaimed(&database).await), (1, 0));
+
+    let (status, retained) = json_request(&app, "POST", path, "operator-token",
+        json!({"input":fixture["signal_input"],"request_id":"once"})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{retained}");
+    assert_eq!(retained["command_id"], admitted["command_id"]);
+    assert_eq!(retained["retained"], true);
+    runtime.close().await;
+}
