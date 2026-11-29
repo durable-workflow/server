@@ -153,7 +153,7 @@ store_methods! {
 
     async fn answer(&self, claimed: &Value) {
         self.finish_query(claimed["task"]["query_task_id"].as_str().unwrap(), json!({"lease_owner":WORKER,
-            "query_task_attempt":claimed["task"]["query_task_attempt"],"result":7}), false, &config()).await.unwrap();
+            "query_task_attempt":claimed["task"]["query_task_attempt"],"result":7}), false, &config(), None).await.unwrap();
     }
 
     async fn qualify_lock_free_empty_answer(&self) {
@@ -346,7 +346,7 @@ store_methods! {
             competing.packet_digest = [3; 32];
             assert!(matches!(self.accept_task_offer(&competing, &claim).await.unwrap(), Acceptance::ConflictingOffer));
             assert_eq!(self.raw(&key(first).unwrap()).await.unwrap(), other_before);
-            self.finish_query(selected, json!({"lease_owner":WORKER,"query_task_attempt":1,"result":7}), false, &config).await.unwrap();
+            self.finish_query(selected, json!({"lease_owner":WORKER,"query_task_attempt":1,"result":7}), false, &config, None).await.unwrap();
             assert!(matches!(self.accept_task_offer(&offered, &claim).await.unwrap(), Acceptance::LeaseEnded));
             let mut other_body = body("exact-query-other");
             other_body["registration_token"] = json!(registration_token);
