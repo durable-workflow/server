@@ -737,12 +737,24 @@ jobs:
           mkdir -p cargo-home rust-target parity-evidence mysql-state
           chmod 0777 parity-evidence
           docker network create "$RESOURCE_SCOPE"
-          docker run -d --name "$RESOURCE_SCOPE-db" --network "$RESOURCE_SCOPE" --network-alias=parity-mysql \
-            --user="$(id -u):$(id -g)" --cpus="$DB_CPUS" --memory="$DB_MEMORY" --memory-swap="$DB_MEMORY" \
-            -e MYSQL_ROOT_PASSWORD=parity-disposable-password -e MYSQL_ROOT_HOST=% -e MYSQL_DATABASE=php_ref \
-            -v "$PWD/mysql-state:/var/lib/mysql" -v "$PWD/mysql-tls:/tls:ro" "$MYSQL_IMAGE" \
-            --skip-log-bin --innodb-buffer-pool-size=128M --performance-schema=OFF \
-            --ssl-ca=/tls/ca.crt --ssl-cert=/tls/server.crt --ssl-key=/tls/server.key
+          case "$DW_PARITY_PART" in
+            native-tests|native-tests-b)
+              docker run -d --name "$RESOURCE_SCOPE-db" --network "$RESOURCE_SCOPE" --network-alias=parity-mysql \
+                --user="$(id -u):$(id -g)" --cpus="$DB_CPUS" --memory="$DB_MEMORY" --memory-swap="$DB_MEMORY" \
+                -e MYSQL_ROOT_PASSWORD=parity-disposable-password -e MYSQL_ROOT_HOST=% -e MYSQL_DATABASE=php_ref \
+                --tmpfs="/var/lib/mysql:rw,nosuid,nodev,size=650m,uid=$(id -u),gid=$(id -g),mode=0700" -v "$PWD/mysql-tls:/tls:ro" "$MYSQL_IMAGE" \
+                --skip-log-bin --innodb-buffer-pool-size=128M --performance-schema=OFF \
+                --ssl-ca=/tls/ca.crt --ssl-cert=/tls/server.crt --ssl-key=/tls/server.key
+              ;;
+            *)
+              docker run -d --name "$RESOURCE_SCOPE-db" --network "$RESOURCE_SCOPE" --network-alias=parity-mysql \
+                --user="$(id -u):$(id -g)" --cpus="$DB_CPUS" --memory="$DB_MEMORY" --memory-swap="$DB_MEMORY" \
+                -e MYSQL_ROOT_PASSWORD=parity-disposable-password -e MYSQL_ROOT_HOST=% -e MYSQL_DATABASE=php_ref \
+                -v "$PWD/mysql-state:/var/lib/mysql" -v "$PWD/mysql-tls:/tls:ro" "$MYSQL_IMAGE" \
+                --skip-log-bin --innodb-buffer-pool-size=128M --performance-schema=OFF \
+                --ssl-ca=/tls/ca.crt --ssl-cert=/tls/server.crt --ssl-key=/tls/server.key
+              ;;
+          esac
           ready=0
           for attempt in $(seq 1 60); do
             if docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" --entrypoint mysql \
@@ -1496,17 +1508,24 @@ jobs:
             bash scripts/conformance/server-parity/rust-test-failures.sh
           }
           trap rust_test_failures ERR
-          mkdir -p cargo-home rust-target parity-evidence pg-state
+          mkdir -p cargo-home rust-target parity-evidence pg-state pg-tls
           chmod 0777 parity-evidence
           docker network create "$RESOURCE_SCOPE"
           case "$DW_PARITY_PART" in
-            native-tests|native-tests-b) database_cpus=2 ;;
-            *) database_cpus=1 ;;
+            native-tests|native-tests-b)
+              docker run -d --name "$RESOURCE_SCOPE-db" --network "$RESOURCE_SCOPE" --network-alias=parity-pg \
+                --user="$(id -u):$(id -g)" --cpus=2 --memory=512m --memory-swap=512m \
+                -e POSTGRES_USER=parity -e POSTGRES_PASSWORD=parity-disposable-password -e POSTGRES_DB=php_ref \
+                --tmpfs="/var/lib/postgresql/data:rw,nosuid,nodev,size=448m,uid=$(id -u),gid=$(id -g),mode=0700" \
+                -v "$PWD/pg-tls:/tls:ro" "$POSTGRES_IMAGE"
+              ;;
+            *)
+              docker run -d --name "$RESOURCE_SCOPE-db" --network "$RESOURCE_SCOPE" --network-alias=parity-pg \
+                --user="$(id -u):$(id -g)" --cpus=1 --memory=512m --memory-swap=512m \
+                -e POSTGRES_USER=parity -e POSTGRES_PASSWORD=parity-disposable-password -e POSTGRES_DB=php_ref \
+                -v "$PWD/pg-state:/var/lib/postgresql/data" "$POSTGRES_IMAGE"
+              ;;
           esac
-          docker run -d --name "$RESOURCE_SCOPE-db" --network "$RESOURCE_SCOPE" --network-alias=parity-pg \
-            --user="$(id -u):$(id -g)" --cpus="$database_cpus" --memory=512m --memory-swap=512m \
-            -e POSTGRES_USER=parity -e POSTGRES_PASSWORD=parity-disposable-password -e POSTGRES_DB=php_ref \
-            -v "$PWD/pg-state:/var/lib/postgresql/data" "$POSTGRES_IMAGE"
           ready=0
           for attempt in $(seq 1 30); do
             if docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" \
@@ -2037,25 +2056,27 @@ jobs:
         run: |
           set -euo pipefail
           docker run --rm --user="$(id -u):$(id -g)" --network=none \
-            -v "$PWD/pg-state:/tls" --entrypoint openssl "$POSTGRES_IMAGE" req -x509 -newkey rsa:2048 \
+            -v "$PWD/pg-tls:/tls" --entrypoint openssl "$POSTGRES_IMAGE" req -x509 -newkey rsa:2048 \
             -nodes -sha256 -days 1 -keyout /tls/ca.key -out /tls/ca.crt -subj /CN=development-ca \
             -addext basicConstraints=critical,CA:TRUE > parity-evidence/tls-certificate-generation.txt 2>&1
           docker run --rm --user="$(id -u):$(id -g)" --network=none \
-            -v "$PWD/pg-state:/tls" --entrypoint openssl "$POSTGRES_IMAGE" req -newkey rsa:2048 \
+            -v "$PWD/pg-tls:/tls" --entrypoint openssl "$POSTGRES_IMAGE" req -newkey rsa:2048 \
             -nodes -sha256 -keyout /tls/server.key -out /tls/server.csr -subj /CN=parity-pg \
             -addext subjectAltName=DNS:parity-pg -addext basicConstraints=critical,CA:FALSE \
             -addext extendedKeyUsage=serverAuth >> parity-evidence/tls-certificate-generation.txt 2>&1
           docker run --rm --user="$(id -u):$(id -g)" --network=none \
-            -v "$PWD/pg-state:/tls" --entrypoint openssl "$POSTGRES_IMAGE" x509 -req \
+            -v "$PWD/pg-tls:/tls" --entrypoint openssl "$POSTGRES_IMAGE" x509 -req \
             -in /tls/server.csr -CA /tls/ca.crt -CAkey /tls/ca.key -CAcreateserial -days 1 \
             -copy_extensions copy -out /tls/server.crt >> parity-evidence/tls-certificate-generation.txt 2>&1
-          chmod 0600 pg-state/server.key
+          chmod 0600 pg-tls/server.key
           docker run --rm --user="$(id -u):$(id -g)" --network=none \
-            -v "$PWD/pg-state:/tls" --entrypoint openssl "$POSTGRES_IMAGE" req -x509 -newkey rsa:2048 \
+            -v "$PWD/pg-tls:/tls" --entrypoint openssl "$POSTGRES_IMAGE" req -x509 -newkey rsa:2048 \
             -nodes -sha256 -days 1 -keyout /tls/untrusted.key -out /tls/untrusted.crt -subj /CN=untrusted-development-ca \
             >> parity-evidence/tls-certificate-generation.txt 2>&1
           docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" \
             -e PGPASSWORD=parity-disposable-password --entrypoint psql "$POSTGRES_IMAGE" -h parity-pg -U parity -d native_ref \
+            -c "ALTER SYSTEM SET ssl_cert_file='/tls/server.crt'" \
+            -c "ALTER SYSTEM SET ssl_key_file='/tls/server.key'" \
             -c "ALTER SYSTEM SET ssl='on'" > parity-evidence/tls-configuration.txt
           docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" \
             -e PGPASSWORD=parity-disposable-password --entrypoint psql "$POSTGRES_IMAGE" -h parity-pg -U parity -d native_ref \
@@ -2064,7 +2085,7 @@ jobs:
             -e DW_RUST_EXPERIMENTAL=1 -e DB_CONNECTION=pgsql -e DB_HOST=parity-pg -e DB_DATABASE=native_ref \
             -e DB_USERNAME=parity -e DB_PASSWORD=parity-disposable-password \
             -e DB_SSLMODE=verify-full -e DB_SSLROOTCERT=/tls/ca.crt \
-            -v "$PWD/pg-state/ca.crt:/tls/ca.crt:ro" -v "$PWD/rust-target:/target:ro" \
+            -v "$PWD/pg-tls/ca.crt:/tls/ca.crt:ro" -v "$PWD/rust-target:/target:ro" \
             --entrypoint /target/debug/durable-workflow-server \
             "${NATIVE_RUST_IMAGE}" \
             schema-check > parity-evidence/tls-trusted.json
@@ -2072,7 +2093,7 @@ jobs:
             -e DW_RUST_EXPERIMENTAL=1 -e DB_CONNECTION=pgsql -e DB_HOST=parity-pg -e DB_DATABASE=native_ref \
             -e DB_USERNAME=parity -e DB_PASSWORD=parity-disposable-password \
             -e DB_SSLMODE=verify-full -e DB_SSLROOTCERT=/tls/untrusted.crt \
-            -v "$PWD/pg-state/untrusted.crt:/tls/untrusted.crt:ro" -v "$PWD/rust-target:/target:ro" \
+            -v "$PWD/pg-tls/untrusted.crt:/tls/untrusted.crt:ro" -v "$PWD/rust-target:/target:ro" \
             --entrypoint /target/debug/durable-workflow-server \
             "${NATIVE_RUST_IMAGE}" \
             schema-check > parity-evidence/tls-untrusted.txt 2>&1; then
@@ -2082,7 +2103,7 @@ jobs:
             -e DW_RUST_EXPERIMENTAL=1 -e DB_CONNECTION=pgsql -e DB_HOST="$RESOURCE_SCOPE-db" -e DB_DATABASE=native_ref \
             -e DB_USERNAME=parity -e DB_PASSWORD=parity-disposable-password \
             -e DB_SSLMODE=verify-full -e DB_SSLROOTCERT=/tls/ca.crt \
-            -v "$PWD/pg-state/ca.crt:/tls/ca.crt:ro" -v "$PWD/rust-target:/target:ro" \
+            -v "$PWD/pg-tls/ca.crt:/tls/ca.crt:ro" -v "$PWD/rust-target:/target:ro" \
             --entrypoint /target/debug/durable-workflow-server \
             "${NATIVE_RUST_IMAGE}" \
             schema-check > parity-evidence/tls-wrong-hostname.txt 2>&1; then
