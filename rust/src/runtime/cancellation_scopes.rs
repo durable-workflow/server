@@ -1984,7 +1984,25 @@ store_methods! {
     async fn record_scoped_activity_cancellation(&self, tx: &mut Transaction<'_, DB>, run_id: &str, execution: &DB::Row,
         attempt: Option<&DB::Row>, request_id: &str, metadata: Value) -> Result<Event>
     {
-        let at = now();
+        let (payload, activity_task) = Self::cancel_activity_execution(
+            tx, run_id, execution, attempt, now(), Some((request_id, metadata)),
+        ).await?;
+        let event_id = Self::append_returning(tx, run_id, "ActivityCancelled", payload.clone(), Some(&activity_task), Some(request_id)).await?;
+        Self::scope_progress(tx, run_id).await?;
+        tx.summary_changed(run_id);
+        Ok(Event { id: event_id, sequence: 0, kind: "ActivityCancelled".into(), payload: Arc::new(payload), command_id: Some(request_id.to_owned()) })
+    }
+
+    /// Cancel the execution and the current task. A pending retry's previous
+    /// attempt already ended and keeps its recorded outcome.
+    pub(super) async fn cancel_activity_execution(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        execution: &DB::Row,
+        attempt: Option<&DB::Row>,
+        at: DateTime<Utc>,
+        scope: Option<(&str, Value)>,
+    ) -> Result<(Value, String)> {
         let execution_id = DB::string(execution, "id")?;
         let running = DB::string(execution, "status")? == "running";
         let activity_task = if let (true, Some(attempt)) = (running, attempt) {
@@ -1999,7 +2017,11 @@ store_methods! {
                 }
             }
             let [task] = open.as_slice() else {
-                return Err(no("cancellation_scope_activity_fence_not_recorded"));
+                return Err(no(if scope.is_some() {
+                    "cancellation_scope_activity_fence_not_recorded"
+                } else {
+                    "parallel_group_cancellation_task_not_found"
+                }));
             };
             task.clone()
         };
@@ -2022,18 +2044,19 @@ store_methods! {
             .bind(&activity_task).execute(&mut **tx).await?;
         let cancelled = Self::query("SELECT * FROM activity_executions WHERE id=$1").bind(&execution_id).fetch_one(&mut **tx).await?;
         let mut payload = Self::activity_payload(&cancelled)?;
-        payload["workflow_command_id"] = json!(request_id);
+        if let Some((request_id, _)) = &scope {
+            payload["workflow_command_id"] = json!(request_id);
+        }
         payload["activity_attempt_id"] = attempt.map(|attempt| DB::string(attempt, "id")).transpose()?.map_or(Value::Null, Value::from);
         payload["attempt_number"] = json!(DB::number(&cancelled, "attempt_count")?);
         payload["cancelled_at"] = json!(DB::optional_instant(&cancelled, "closed_at")?.map_or_else(|| iso(at), iso));
         payload["activity_attempt"] = attempt_snapshot;
-        payload["cancellation_scope"] = metadata;
+        if let Some((_, metadata)) = scope {
+            payload["cancellation_scope"] = metadata;
+        }
         let task = Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(&activity_task).fetch_one(&mut **tx).await?;
         payload["task"] = Self::task_snapshot(&task)?;
-        let event_id = Self::append_returning(tx, run_id, "ActivityCancelled", payload.clone(), Some(&activity_task), Some(request_id)).await?;
-        Self::scope_progress(tx, run_id).await?;
-        tx.summary_changed(run_id);
-        Ok(Event { id: event_id, sequence: 0, kind: "ActivityCancelled".into(), payload: Arc::new(payload), command_id: Some(request_id.to_owned()) })
+        Ok((payload, activity_task))
     }
 
     /// `CancellationScopeDescendants::request`: records a request for every

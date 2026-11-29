@@ -702,6 +702,11 @@ where
             None
         };
         let event_id = Self::append_returning(tx, &parent_run, event_type, payload, None, None).await?;
+        if Self::cancel_remaining_siblings(
+            tx, &parent_run, &parallel, matches!(resolution, ChildResolution::Completed(_)),
+        ).await? {
+            return Ok(());
+        }
         // Record the outcome even while the all barrier remains closed. The
         // last successful member observes every committed call under the same
         // parent transition lock; any failed member wakes the parent at once,

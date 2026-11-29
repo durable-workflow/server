@@ -185,6 +185,66 @@ where
             "child_cleanup_deadline_at": child["cleanup_deadline_at"]}))
     }
 
+    /// A group failure asks a try-cancel child to cooperate while the
+    /// parent stays open. The failure event identifies the request's root.
+    pub(super) async fn cancel_group_child(
+        tx: &mut Transaction<'_, DB>,
+        parent_run: &str,
+        sibling: &super::all_groups::CancellationSibling,
+        cause: &Value,
+    ) -> Result<()> {
+        use super::all_groups::cancellation_history_incomplete as incomplete;
+
+        let call = Self::query("SELECT resolved_child_instance_id,resolved_child_run_id,metadata FROM workflow_child_calls WHERE parent_workflow_run_id=$1 AND sequence=$2 AND status IN ('scheduled','started')")
+            .bind(parent_run).bind(sibling.sequence).fetch_optional(&mut **tx).await?.ok_or_else(incomplete)?;
+        let recorded = DB::document_row(&call, "metadata")?;
+        if recorded["child_call_id"] != sibling.identity.as_str() || recorded["cancellation_policy"] != "try_cancel" {
+            return Err(incomplete());
+        }
+        let child_instance = DB::string(&call, "resolved_child_instance_id")?;
+        let child_run = DB::string(&call, "resolved_child_run_id")?;
+        let current = Self::current_child_run(tx, &child_run, &child_instance).await?.ok_or_else(incomplete)?;
+        let boundary = ChildBoundary {
+            child_instance,
+            child_run: DB::string(&current, "id")?,
+            policy: "try_cancel".into(),
+        };
+        let linked = Self::query("SELECT 1 FROM workflow_links WHERE parent_workflow_run_id=$1 AND sequence=$2 AND child_workflow_run_id=$3 AND child_workflow_instance_id=$4 AND link_type='child_workflow'")
+            .bind(parent_run).bind(sibling.sequence).bind(&boundary.child_run).bind(&boundary.child_instance)
+            .fetch_optional(&mut **tx).await?.is_some();
+        if !linked {
+            return Err(incomplete());
+        }
+        let sequence = cause["failure_event_sequence"].as_i64().ok_or_else(incomplete)?;
+        let failure = Self::query("SELECT e.id,e.recorded_at,r.workflow_instance_id FROM workflow_history_events e JOIN workflow_runs r ON r.id=e.workflow_run_id WHERE e.workflow_run_id=$1 AND e.sequence=$2")
+            .bind(parent_run).bind(sequence).fetch_one(&mut **tx).await?;
+        let instance = DB::string(&failure, "workflow_instance_id")?;
+        let origin = DB::string(&failure, "id")?;
+        let at = DB::instant(&failure, "recorded_at")?;
+        let context = json!({"schema": "durable-workflow.cancellation-context/v1", "request_id": origin,
+            "root_request_id": origin, "root_workflow_instance_id": instance, "root_workflow_run_id": parent_run,
+            "parent_request_id": null, "reason": "A member of the parallel group failed.",
+            "requester": {"type": "workflow", "id": instance, "label": "Parallel group"},
+            "source": "parallel_group", "requested_at": timestamp(at),
+            "cleanup_deadline_at": timestamp(at + chrono::Duration::seconds(PARENT_CLOSE_CLEANUP_SECONDS)),
+            "lineage": [{"request_id": origin, "workflow_instance_id": instance, "workflow_run_id": parent_run}]});
+        let caller = json!({"caller": {"type": "workflow", "label": "Workflow"},
+            "auth": {"status": "not_applicable", "method": "none"},
+            "workflow": {"parent_instance_id": instance, "parent_run_id": parent_run,
+                "sequence": sibling.sequence, "child_call_id": sibling.identity}});
+        let result = Self::request_child_cancellation_from_parent(
+            tx, &boundary, &context, Some(&caller), Arc::new(Semaphore::new(1)),
+        ).await?;
+        let mut payload = Self::child_cancellation_payload(tx, sibling.sequence, &boundary, &context).await?;
+        payload["child_call_id"] = json!(sibling.identity);
+        payload["request_outcome"] = json!(result.outcome);
+        payload["rejection_reason"] = json!(result.rejection);
+        payload["cancellation"] = context;
+        super::selections::merge(&mut payload, &sibling.metadata);
+        payload[super::group_cancellation::CAUSE] = cause.clone();
+        Self::append(tx, parent_run, "ChildCancellationRequested", payload, None, None).await
+    }
+
     /// `ParentClosePolicyEnforcer::enforce`: once a parent closes, each child
     /// still open under a policy other than `abandon` is handled in link
     /// order, and the parent records `ParentClosePolicyApplied` or

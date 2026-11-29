@@ -527,6 +527,9 @@ fn summary(
             if payload["shield_parent"] == true { " with parent shielding" } else { "" }
         ),
         "SignalWaitCancelled" => "Signal wait cancelled by its operation scope.".to_owned(),
+        "ConditionWaitCancelled" if payload.get(super::group_cancellation::CAUSE).is_some() => {
+            "Condition wait cancelled after a parallel group failure.".to_owned()
+        }
         "ConditionWaitCancelled" => "Condition wait cancelled by its operation scope.".to_owned(),
         "WorkflowContinuedAsNew" => format!("Continued as new on run {}.", text("continued_to_run_id")),
         "SelectionResolved" => format!(

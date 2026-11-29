@@ -630,6 +630,9 @@ where
         metadata: &Value,
         successful: bool,
     ) -> Result<Option<String>> {
+        if Self::cancel_remaining_siblings(tx, run_id, metadata, successful).await? {
+            return Ok(None);
+        }
         if metadata.get("parallel_group_id").is_some()
             && (successful || super::all_groups::settles(metadata))
             && !is_selection(metadata)
@@ -651,6 +654,9 @@ where
         payload: Value,
         metadata: &Value,
     ) -> Result<Option<String>> {
+        if Self::cancel_remaining_siblings(tx, run_id, metadata, true).await? {
+            return Ok(None);
+        }
         Self::coalesce_group_resume(tx, run_id, queue, payload, metadata).await
     }
 
