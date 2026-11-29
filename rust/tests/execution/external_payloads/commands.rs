@@ -272,6 +272,66 @@ async fn protected_query_releases_the_input_transfer_slot_before_waiting_for_a_r
     database.remove().await;
 }
 
+#[tokio::test]
+async fn protected_update_retains_external_argument_and_result_references() {
+    let fixture: Value = serde_json::from_str(include_str!("../../fixtures/protected-workflow-payloads-v1.json")).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (database, runtime, app) = setup(ExternalPayloadConfig::default(), &temp.path().join("objects")).await;
+    let workflow = "protected-external-update";
+    let worker = "update-worker";
+    waiting_run(&app, workflow, json!({"worker_id":worker,"task_queue":workflow,
+        "runtime":"python","supported_workflow_types":["echo"],"supported_activity_types":[],
+        "capabilities":["workflow_updates","update_validation_tasks","protected_update_tasks_v1"],
+        "workflow_command_contracts":{"echo":{"updates":["set"],"update_validators":[]}}})).await;
+    let input = upload(&app, fixture["update_input"]["blob"].as_str().unwrap()).await;
+    let arguments = json!({"codec":"avro","external_payload":input});
+    let pending = {
+        let app = app.clone();
+        let arguments = arguments.clone();
+        tokio::spawn(async move {
+            json_request(&app, "POST", "/api/workflows/protected-external-update/update/set", "operator-token",
+                json!({"request_id":"external-key","input":arguments})).await
+        })
+    };
+    let (status, polled) = json_request(&app, "POST", "/api/worker/update-validation-tasks/poll", "worker-token",
+        json!({"worker_id":worker,"task_queue":workflow,"timeout_seconds":5})).await;
+    assert_eq!(status, StatusCode::OK, "{polled}");
+    let validation = &polled["task"];
+    assert_eq!(validation["update_arguments"], fixture["update_input"]);
+    let update_id = validation["update_id"].as_str().unwrap();
+    let (status, receipt) = json_request(&app, "POST", &format!("/api/worker/update-validation-tasks/{update_id}/approve"),
+        "worker-token", json!({"lease_owner":worker,"update_validation_attempt":validation["update_validation_attempt"]})).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let (status, receipt) = pending.await.unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+    assert_eq!(unclaimed(&database).await, 0);
+    let (status, polled) = json_request(&app, "POST", "/api/worker/workflow-tasks/poll", "worker-token",
+        json!({"worker_id":worker,"task_queue":workflow,"timeout_seconds":5})).await;
+    assert_eq!(status, StatusCode::OK, "{polled}");
+    let task = &polled["task"];
+    let result = upload(&app, fixture["update_result"]["blob"].as_str().unwrap()).await;
+    let envelope = json!({"codec":"avro","external_payload":result});
+    let (status, body) = json_request(&app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
+        "worker-token", json!({"lease_owner":worker,"workflow_task_attempt":task["workflow_task_attempt"],
+            "commands":[{"type":"complete_update","update_id":update_id,"result":envelope}]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, outcome) = json_request(&app, "GET", &format!("/api/workflows/{workflow}/updates/{update_id}"),
+        "operator-token", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{outcome}");
+    assert_eq!(outcome["result_envelope"], envelope);
+    assert!(outcome["result"].is_null());
+    assert_eq!(unclaimed(&database).await, 0);
+    let path = format!("/api/workflows/{workflow}/runs/{}/history", receipt["run_id"].as_str().unwrap());
+    let (status, history) = json_request(&app, "GET", &path, "operator-token", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    for kind in ["UpdateAccepted", "UpdateApplied"] {
+        let event = history["events"].as_array().unwrap().iter().find(|event| event["event_type"] == kind).unwrap();
+        assert_eq!(event["payload"]["arguments"], arguments);
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
 /// One described command of `kind`, which must show only metadata.
 async fn described(app: &Router, workflow_id: &str, kind: &str) -> Value {
     let (status, body) = json_request(app, "GET", &format!("/api/workflows/{workflow_id}"), "operator-token", Value::Null).await;

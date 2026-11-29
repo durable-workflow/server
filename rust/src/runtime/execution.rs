@@ -2210,10 +2210,10 @@ impl Runtime {
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
         }
         self.check_command_payloads(&body).await?;
-        let external = self.prepare_command_payloads(&body).await?;
-        // A resumed signal is resolved before the transaction that applies
-        // it (Server #979).
+        // Resolve the resumed signal before taking the transfer slot for
+        // command references. Either operation can need that same slot.
         let signal = self.resolve_task_signal(task_id, &body).await?;
+        let external = self.prepare_command_payloads(&body).await?;
         let body = super::completion_rules::canonical_payloads(body)?;
         if let Some(commands) = body["commands"].as_array() {
             for command in commands
@@ -2232,10 +2232,16 @@ impl Runtime {
                     }
                 }
             }
-            for command in commands
-                .iter()
-                .filter(|command| command["type"] == "complete_update")
+            for (index, command) in commands
+                .iter().enumerate()
+                .filter(|(_, command)| command["type"] == "complete_update")
             {
+                if let Some(prepared) = external.get(&index).filter(|prepared| prepared.protected) {
+                    if prepared.reference.size_bytes > super::queries::RESULT_BYTES as i64 {
+                        return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "update_result_exceeds_budget"));
+                    }
+                    continue;
+                }
                 let result = super::envelope(command, "result")?;
                 if result.len() > super::queries::RESULT_BYTES {
                     return Err(refuse(

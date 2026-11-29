@@ -4488,7 +4488,9 @@ where
                 "complete_update" => {
                     reject_fields(command, &["type", "update_id", "result"])?;
                     text(command, "update_id")?;
-                    envelope(command, "result")?;
+                    if !external.get(&index).is_some_and(|prepared| prepared.protected) {
+                        envelope(command, "result")?;
+                    }
                 }
                 "fail_update" => {
                     super::updates::update_failure(command)?;
