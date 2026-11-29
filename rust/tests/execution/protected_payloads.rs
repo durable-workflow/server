@@ -311,6 +311,9 @@ async fn protected_signal_deduplicates_exact_ciphertext_and_preserves_both_histo
     let (status, original) = request(&app, "POST", path, request_body(input)).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{original}");
     assert_eq!(original["retained"], false);
+    assert_eq!(task_retry::rows(&database,
+        "SELECT COUNT(*) FROM dw_command_intents WHERE LENGTH(intent_digest)=68 AND intent_digest LIKE 'pv1:%'"
+    ).await, 1);
 
     for changed in [&fixture["signal_input_resealed"], &envelope(Payload::Array(vec![]))] {
         let (status, conflict) = request(&app, "POST", path, request_body(changed)).await;

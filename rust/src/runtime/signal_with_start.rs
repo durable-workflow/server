@@ -26,10 +26,10 @@
 //!
 //! The instance's namespace and durable workflow type, and an explicit task
 //! queue on reuse, must match. A body `request_id` is the #934 command key on
-//! the signal. It binds the signal name, typed arguments and workflow type
-//! only: a retry matching them returns the original pair of receipts with
-//! nothing written, before any run gate, whatever its start input, queue or
-//! policies; a different name, arguments or type is a typed conflict. Every refusal, including the signal's own
+//! the signal. A plain intake binds the signal name, typed arguments and
+//! workflow type. A protected intake also binds its start input and compares
+//! the protected frame by its bytes. A matching retry returns the original
+//! pair of receipts before any run gate. Every refusal, including the signal's own
 //! contract and argument refusals, rolls the whole intake back: nothing is
 //! started, signalled or reserved.
 use super::backend::Backend;

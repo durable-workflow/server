@@ -44,7 +44,8 @@ pub(super) fn digest(command_type: &str, name: &str, arguments: &[Value], run: O
 /// prefix keeps it distinct from every legacy typed argument list.
 pub(super) fn protected_digest(command_type: &str, name: &str, identities: &[&str], run: Option<&str>) -> String {
     let arguments: Vec<_> = identities.iter().map(|value| Value::String((*value).to_owned())).collect();
-    format!("protected-{}", digest(command_type, name, &arguments, run))
+    // MySQL and MariaDB retain the version and digest in VARCHAR(71).
+    format!("p{}", digest(command_type, name, &arguments, run))
 }
 
 pub(super) fn payload_identity(blob: &str) -> String {
