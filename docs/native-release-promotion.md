@@ -46,15 +46,21 @@ edits a Release or treats it as qualification. Missing historical receipts refus
 
 ## Release checklist
 
-Every step runs from the tag's own workflow files. No commit, branch or
-hand-written evidence file is needed. Run the commands from a checkout of
-`main` with `gh` signed in.
+After tag creation, the publication, qualification and promotion workflows
+use the tag's workflow files. Run the commands with `gh` signed in.
 
-1. Create the final tag at its commit on `main` and set the shared values.
+1. On `main`, check out the merged release commit with the release notes and
+   the matching default image in `docker-compose.published.yml`. Run the
+   dispatch preflight against that commit before creating the immutable tag.
 
    ```sh
    tag=3.6.0
-   commit=$(git rev-parse "$tag^{commit}")
+   commit=$(git rev-parse HEAD)
+   RELEASE_TAG="$tag" RELEASE_COMMIT="$commit" DISPATCH_REF="refs/tags/$tag" \
+     DISPATCH_SHA="$commit" GITHUB_REPOSITORY=durable-workflow/server \
+     scripts/ci/verify-native-release-dispatch.sh
+   git tag "$tag" "$commit"
+   git push origin "refs/tags/$tag"
    ```
 
 2. Publish the tag and wait for the run to succeed, scans included. Note its
