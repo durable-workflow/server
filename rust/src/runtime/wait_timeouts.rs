@@ -617,18 +617,20 @@ where
         if payload["timer_kind"] != kind || payload[key] != wait[key] {
             return Ok(());
         }
+        Self::record_timer_cancellation(tx, run_id, &timer_id, payload, Some(task_id)).await
+    }
+
+    pub(super) async fn record_timer_cancellation(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        timer_id: &str,
+        payload: Value,
+        cause_task_id: Option<&str>,
+    ) -> Result<()> {
         Self::query("UPDATE workflow_run_timers SET status='cancelled' WHERE id=$1")
-            .bind(&timer_id)
-            .execute(&mut **tx)
-            .await?;
-        let tasks = Self::query("SELECT id,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='timer' AND status IN ('ready','leased')")
-            .bind(run_id).fetch_all(&mut **tx).await?;
-        for task in tasks {
-            if DB::document_row(&task, "payload")?["timer_id"] == timer_id {
-                Self::query("UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL WHERE id=$1")
-                    .bind(DB::string(&task,"id")?).execute(&mut **tx).await?;
-            }
-        }
-        Self::append(tx, run_id, "TimerCancelled", payload, Some(task_id), None).await
+            .bind(timer_id).execute(&mut **tx).await?;
+        Self::query(DB::CANCEL_TIMER_TASK_SQL)
+            .bind(run_id).bind(timer_id).execute(&mut **tx).await?;
+        Self::append(tx, run_id, "TimerCancelled", payload, cause_task_id, None).await
     }
 }

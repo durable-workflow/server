@@ -311,6 +311,11 @@ where
             Self::query("UPDATE workflow_run_waits SET status='resolved',source_status='timed_out',summary='Condition timed out.',resolved_at=$1,updated_at=$2 WHERE workflow_run_id=$3 AND wait_id=$4 AND kind='condition' AND status='open'")
                 .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(run_id).bind(wait_id)
                 .execute(&mut **tx).await?;
+        } else if event_type == "ConditionWaitCancelled" && payload.get(super::group_cancellation::CAUSE).is_some() {
+            let wait_id = super::text(payload, "condition_wait_id")?;
+            Self::query("UPDATE workflow_run_waits SET status='cancelled',source_status='cancelled',summary='Condition wait was cancelled after a parallel group failure.',resolved_at=$1,task_backed=FALSE,updated_at=$2 WHERE workflow_run_id=$3 AND wait_id=$4 AND kind='condition' AND status='open'")
+                .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(run_id).bind(wait_id)
+                .execute(&mut **tx).await?;
         } else if payload["timer_kind"] == "condition_timeout"
             && matches!(
                 event_type,

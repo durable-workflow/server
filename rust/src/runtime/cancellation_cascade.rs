@@ -289,9 +289,13 @@ where
                     origin = None;
                 }
                 Some(visible) => {
-                    let (root_context, _) = self.cascade_request(&mut inspection, &visible).await?;
+                    origin = if context.source == "parallel_group" {
+                        self.parallel_group_context(&visible, context).await?.map(|(context, _)| context)
+                    } else {
+                        let (root_context, _) = self.cascade_request(&mut inspection, &visible).await?;
+                        root_context.filter(|root_context| root_context.same_origin(context))
+                    };
                     root = visible;
-                    origin = root_context.filter(|root_context| root_context.same_origin(context));
                     if origin.is_none() {
                         inspection.incomplete("root_request_mismatch", &selected.id);
                     }
@@ -460,9 +464,47 @@ where
         Ok(valid.then_some(context))
     }
 
+    /// A group request is rooted in the parent's durable member failure,
+    /// without putting the parent itself into cooperative cancellation.
+    async fn parallel_group_context(&self, run: &Run, child: &Context) -> Result<Option<(Context, Event)>> {
+        let origin = Self::query(DB::PARALLEL_GROUP_ORIGIN_SQL)
+            .bind(&run.id).bind(&child.root_request_id).fetch_optional(&self.pool).await?;
+        let failure = Self::query("SELECT id,sequence,event_type,workflow_command_id,payload,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND id=$2")
+            .bind(&run.id).bind(&child.root_request_id).fetch_optional(&self.pool).await?;
+        let (Some(origin), Some(failure)) = (origin, failure) else { return Ok(None); };
+        let (origin, failure) = (Self::cascade_event(&origin)?, Self::cascade_event(&failure)?);
+        let Some(context) = Context::parse(&origin.payload["cancellation"]) else { return Ok(None); };
+        let Some(frame) = super::all_groups::cancel_remaining_frame(&failure.payload) else { return Ok(None); };
+        let cause = &origin.payload[super::group_cancellation::CAUSE];
+        let valid = origin.sequence > failure.sequence
+            && origin.command_id.is_none()
+            && cause["schema"] == super::group_cancellation::SCHEMA
+            && cause["policy"] == "cancel_remaining"
+            && cause["failure_event_sequence"] == failure.sequence
+            && cause["failed_member_index"] == frame["parallel_group_index"]
+            && super::all_groups::cancel_remaining_frame(&origin.payload)
+                .is_some_and(|origin_frame| origin_frame["parallel_group_id"] == frame["parallel_group_id"])
+            && matches!(failure.event_type.as_str(), "ActivityFailed" | "ActivityTimedOut"
+                | "ChildRunFailed" | "ChildRunCancelled" | "ChildRunTerminated")
+            && failure.recorded_at.map(|at| at.trunc_subsecs(6)) == Some(context.requested_at)
+            && context.root_run == run.id && context.root_instance == run.instance
+            && context.request_id == context.root_request_id && context.request_id == failure.id
+            && context.lineage.len() == 1 && context.source == "parallel_group"
+            && context.same_origin(child);
+        Ok(valid.then_some((context, origin)))
+    }
+
     /// `node`: one run's request, delivery, cleanup and propagation.
     async fn cascade_node(&self, inspection: &mut Inspection, run: &Run, origin: Option<&Context>) -> Result<Value> {
-        let (mut context, request) = self.cascade_request(inspection, run).await?;
+        let group_origin = origin.filter(|context| context.source == "parallel_group" && context.root_run == run.id);
+        let (mut context, request) = if let Some(group_origin) = group_origin {
+            match self.parallel_group_context(run, group_origin).await? {
+                Some((context, event)) => (Some(context), Some(event)),
+                None => (None, None),
+            }
+        } else {
+            self.cascade_request(inspection, run).await?
+        };
         if let Some(found) = &context
             && self.visible_run(inspection, &found.root_run).await?.is_none()
         {
@@ -483,9 +525,11 @@ where
             events.insert(0, request.clone());
         }
         let request_id = context.as_ref().map(|context| context.request_id.clone());
-        let deliveries: Vec<&Event> = events.iter().filter(|event| event.event_type == "CooperativeCancellationDelivered").collect();
+        let deliveries: Vec<&Event> = events.iter().filter(|event| {
+            group_origin.is_none() && event.event_type == "CooperativeCancellationDelivered"
+        }).collect();
         let mut delivery = deliveries.first().copied();
-        if delivery.is_none() && run.delivery_sequence.is_some() {
+        if group_origin.is_none() && delivery.is_none() && run.delivery_sequence.is_some() {
             inspection.incomplete("delivery_history_unavailable", &run.id);
         }
         if let Some(found) = delivery
@@ -506,9 +550,9 @@ where
         }
         let mut cleanup = terminal
             .map(|terminal| terminal.payload["cancellation_cleanup"].clone())
-            .filter(|cleanup| (cleanup.is_object() || cleanup.is_array()) && context.is_some());
+            .filter(|cleanup| (cleanup.is_object() || cleanup.is_array()) && context.is_some() && group_origin.is_none());
         if let (Some(terminal), Some(found)) = (terminal, &context)
-            && terminal.event_type == "WorkflowCancelled"
+            && group_origin.is_none() && terminal.event_type == "WorkflowCancelled"
             && !cleanup.as_ref().is_some_and(|cleanup| Self::valid_cleanup(run, found, cleanup, delivery))
         {
             inspection.incomplete("cleanup_outcome_unavailable", &run.id);
@@ -532,7 +576,16 @@ where
             if let Some(found) = &context
                 && matches!(event.event_type.as_str(), "ChildCancellationRequested" | "ChildCancellationResolved")
             {
-                if event.command_id.as_deref() != Some(found.request_id.as_str())
+                let is_group_request = event.payload.get(super::group_cancellation::CAUSE).is_some();
+                // A run can have independent group failures and an ordinary
+                // run cancellation. This traversal follows its chosen root.
+                if (is_group_request && (group_origin.is_none() || event.payload["root_request_id"] != found.root_request_id.as_str()))
+                    || (!is_group_request && group_origin.is_some())
+                {
+                    continue;
+                }
+                let expected_command = (!is_group_request).then_some(found.request_id.as_str());
+                if event.command_id.as_deref() != expected_command
                     || event.payload["parent_request_id"] != found.request_id.as_str()
                     || event.payload["root_request_id"] != found.root_request_id.as_str()
                     || event.payload["cleanup_deadline_at"] != timestamp(found.deadline).as_str()
@@ -572,7 +625,7 @@ where
                     "recorded_at": event.recorded_at.map(timestamp), "attempt": attempt}));
             }
         }
-        let lifecycle = Self::cascade_lifecycle(run, context.is_some(), &events, delivery, terminal, cleanup.as_ref());
+        let lifecycle = Self::cascade_lifecycle(run, context.is_some() && group_origin.is_none(), &events, delivery, terminal, cleanup.as_ref());
         let request_metadata = match &context {
             Some(found) => inspection.metadata(found),
             None => Value::Null,

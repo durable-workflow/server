@@ -20,8 +20,9 @@ pub(super) const POLICY: &str = "parallel_group_policy";
 /// this list is refused at admission, before any write, until its runtime
 /// behavior is implemented here; it is never recorded as a legacy group.
 /// `propagate` keeps the fail-fast wake. `settle` wakes the workflow once
-/// every member has an outcome, whatever it is.
-pub(super) const ADMITTED_POLICIES: &[&str] = &["propagate", "settle"];
+/// every member has an outcome, whatever it is. `cancel_remaining`
+/// cancels open siblings before waking for the first failure.
+pub(super) const ADMITTED_POLICIES: &[&str] = &["propagate", "cancel_remaining", "settle"];
 
 /// Whether a member's path contains a `settle` group: its failure does not
 /// wake the workflow until every member of that group has an outcome.
@@ -299,6 +300,14 @@ where
         if requested.is_empty() {
             return Ok(());
         }
+        if requested.contains("cancel_remaining")
+            && commands.iter().any(|command| {
+                explicit_policies(command).contains("cancel_remaining")
+                    && command["cancellation_policy"] == "wait_cancellation_completed"
+            })
+        {
+            return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "parallel_group_wait_cancellation_unqualified"));
+        }
         let worker_id = DB::optional_string(task, "lease_owner")?
             .ok_or_else(|| refuse(StatusCode::CONFLICT, "task_not_leased"))?;
         let worker = Self::query("SELECT capability_manifest,status FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
@@ -345,6 +354,7 @@ pub(super) enum CancelRemainingPlan {
 pub(super) struct CancellationSibling {
     pub(super) index: usize,
     pub(super) sequence: i64,
+    pub(super) metadata: Value,
     pub(super) kind: &'static str,
     pub(super) identity: String,
 }
@@ -381,14 +391,10 @@ impl AllHistory {
         metadata: &Value,
         failed: bool,
     ) -> Result<Option<CancelRemainingPlan>> {
-        let Some(entry) = metadata["parallel_group_path"]
-            .as_array()
-            .and_then(|path| path.first())
-            .filter(|entry| entry[POLICY] == "cancel_remaining")
-        else {
+        let Some(entry) = cancel_remaining_frame(metadata) else {
             return Ok(None);
         };
-        let incomplete = || refuse(StatusCode::CONFLICT, "parallel_group_cancellation_history_incomplete");
+        let incomplete = cancellation_history_incomplete;
         let group_id = entry["parallel_group_id"].as_str().ok_or_else(incomplete)?;
         let group = self.groups.get(group_id).ok_or_else(incomplete)?;
         if group.members.len() != group.size {
@@ -415,6 +421,7 @@ impl AllHistory {
                 siblings.push(CancellationSibling {
                     index,
                     sequence: member.sequence,
+                    metadata: member.metadata.clone(),
                     kind: member.kind,
                     identity: identity.clone(),
                 });
@@ -431,7 +438,9 @@ impl AllHistory {
             return true;
         }
         let condition_timer = event.starts_with("Timer") && payload["timer_kind"] == "condition_timeout";
-        if condition_timer && event != "TimerFired" {
+        if condition_timer
+            && (event != "TimerFired" || super::wait_timeouts::uses_condition_input_order(payload))
+        {
             return true;
         }
         let (kind, key) = if condition_timer || event.starts_with("ConditionWait") {
@@ -571,8 +580,7 @@ impl AllHistory {
             if entry[POLICY] == "cancel_remaining" {
                 group.failed |= matches!(
                     event,
-                    "ActivityFailed" | "ActivityTimedOut" | "ActivityCancelled"
-                        | "TimerCancelled" | "ConditionWaitTimedOut" | "ConditionWaitCancelled"
+                    "ActivityFailed" | "ActivityTimedOut"
                         | "ChildRunFailed" | "ChildRunCancelled" | "ChildRunTerminated"
                 );
             }
@@ -584,6 +592,14 @@ impl AllHistory {
         }
         true
     }
+}
+
+pub(super) fn cancel_remaining_frame(metadata: &Value) -> Option<&Value> {
+    metadata["parallel_group_path"].as_array()?.first().filter(|entry| entry[POLICY] == "cancel_remaining")
+}
+
+pub(super) fn cancellation_history_incomplete() -> super::RuntimeError {
+    refuse(StatusCode::CONFLICT, "parallel_group_cancellation_history_incomplete")
 }
 
 fn group_index(entry: &Value) -> Option<usize> {
