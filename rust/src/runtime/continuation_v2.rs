@@ -208,7 +208,7 @@ store_methods! {
         }
         let updates = Self::scalar("SELECT COUNT(*) FROM workflow_updates WHERE workflow_run_id=$1 AND status='accepted'")
             .bind(run_id.as_str()).fetch_one(&mut **tx).await?;
-        let validations = Self::scalar("SELECT COUNT(*) FROM workflow_update_validation_tasks WHERE workflow_run_id=$1 AND status IN ('pending','leased')")
+        let validations = Self::scalar("SELECT COUNT(*) FROM workflow_update_validation_tasks WHERE workflow_run_id=$1 AND update_name<>'' AND status IN ('pending','leased')")
             .bind(run_id.as_str()).fetch_one(&mut **tx).await?;
         if updates > 0 || validations > 0 {
             return Ok(Some("pending_update"));

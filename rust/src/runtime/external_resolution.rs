@@ -13,7 +13,7 @@ pub(crate) struct PreparedExternal {
     pub(super) uri: String,
     pub(super) protected: bool,
     // Keep verified bytes and bounded transfer capacity until state commits.
-    _snapshot: Snapshot,
+    snapshot: Option<Snapshot>,
 }
 pub(super) type PreparedCommands = BTreeMap<usize, PreparedExternal>;
 
@@ -23,11 +23,19 @@ impl PreparedExternal {
     pub(super) fn blob(&mut self) -> Result<String> {
         use std::io::Read;
         let mut blob = String::new();
-        self._snapshot
-            .read_to_string(&mut blob)
+        let snapshot = self.snapshot.as_mut()
+            .ok_or_else(|| refuse(StatusCode::SERVICE_UNAVAILABLE, "external_payload_unavailable"))?;
+        snapshot.read_to_string(&mut blob)
             .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, "external_payload_unsupported"))?;
-        self._snapshot.rewind().map_err(super::external_transport::snapshot_error)?;
+        snapshot.rewind().map_err(super::external_transport::snapshot_error)?;
         Ok(blob.trim().to_owned())
+    }
+
+    /// After decoding or hashing the payload, the transaction only needs its
+    /// reference and registry URI. Release the transfer slot before another
+    /// half of the request, or the worker validator, needs to fetch bytes.
+    pub(super) fn release_snapshot(&mut self) {
+        self.snapshot = None;
     }
 
     pub(super) fn stored(&self) -> String {
@@ -216,7 +224,7 @@ impl Runtime {
                     reference,
                     uri: registered.uri,
                     protected,
-                    _snapshot: snapshot,
+                    snapshot: Some(snapshot),
                 })
             })
             .await

@@ -658,9 +658,10 @@ where
                         request_id,
                         arguments: prepared.frame(),
                         protected,
+                        signal_contract: None,
                         context: context.as_ref(),
                     };
-                    return match self.validate_update(&request).await? {
+                    return match self.validate_command(&request).await? {
                         super::update_validation::Validation::Approved { task_id, input_hash } => {
                             let mut context = context.clone();
                             if let Some(context) = context.as_mut().filter(|context| context["server"]["metadata"].is_object()) {

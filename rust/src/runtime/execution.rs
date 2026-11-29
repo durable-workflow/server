@@ -244,6 +244,7 @@ fn offer_refresh_failure(error: &super::RuntimeError) -> &'static str {
         super::RuntimeError::Migration(_) => "migration",
         super::RuntimeError::Protocol { .. } => "protocol",
         super::RuntimeError::TransitionQueueTimeout => "transition_queue_timeout",
+        super::RuntimeError::ProtectedSignalValidation(_) => "protected_signal_validation_unavailable",
     }
 }
 
@@ -1234,7 +1235,10 @@ impl Runtime {
         context: Option<Value>,
         bridge: Option<&super::bridge_adapters::BridgeKey<'_>>,
     ) -> Result<Value> {
-        let (body, prepared, external) = self.prepare_signal(name, body, bridge.is_none()).await?;
+        let (body, prepared, mut external) = self.prepare_signal(name, body, bridge.is_none()).await?;
+        if let Some(payload) = &mut external {
+            payload.release_snapshot();
+        }
         match &*self.storage {
             Storage::Sqlite(store) => {
                 store
@@ -1350,8 +1354,14 @@ impl Runtime {
     ) -> Result<(StatusCode, Value)> {
         let body = super::start_request::normalized(body);
         let intake = super::signal_with_start::Intake::split(workflow_id, &body)?;
-        let (start, memo, start_external) = self.prepare_start(intake.start, false).await?;
-        let (signal, prepared, signal_external) = self.prepare_signal(name, intake.signal, true).await?;
+        let (start, memo, mut start_external) = self.prepare_start(intake.start, false).await?;
+        if let Some(payload) = &mut start_external {
+            payload.release_snapshot();
+        }
+        let (signal, prepared, mut signal_external) = self.prepare_signal(name, intake.signal, true).await?;
+        if let Some(payload) = &mut signal_external {
+            payload.release_snapshot();
+        }
         let request = super::signal_with_start::Request {
             workflow_id,
             name,

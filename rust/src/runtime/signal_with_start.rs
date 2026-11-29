@@ -180,6 +180,27 @@ where
         if name.trim().is_empty() || name.len() > 255 {
             return Err(super::refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_signal_name"));
         }
+        let proposed_run_id = matches!(prepared, PreparedSignal::Protected { .. }).then(id);
+        let attempt = self.signal_with_start_attempt(request, prepared, transition_codec.clone(), limits,
+            proposed_run_id.as_deref(), None).await;
+        let Err(RuntimeError::ProtectedSignalValidation(target)) = attempt else {
+            return attempt;
+        };
+        self.validate_protected_signal(workflow_id, name, prepared.arguments(), &target).await?;
+        self.signal_with_start_attempt(request, prepared, transition_codec, limits,
+            proposed_run_id.as_deref(), Some(&target)).await
+    }
+
+    async fn signal_with_start_attempt(
+        &self,
+        request: &Request<'_>,
+        prepared: &PreparedSignal,
+        transition_codec: Arc<Semaphore>,
+        limits: super::memo_limits::StructuralLimits,
+        proposed_run_id: Option<&str>,
+        verified: Option<&super::signal_payloads::ProtectedSignalValidation>,
+    ) -> Result<(StatusCode, Value)> {
+        let (workflow_id, name) = (request.workflow_id, request.name);
         let namespace = self.namespace.clone();
         let mut tx = self.begin().await?;
         // Referenced objects belong to this intake; a refusal rolls the
@@ -225,7 +246,7 @@ where
         context["intake"] = json!({"mode":MODE,"group_id":group});
         let mut closed_run = None;
         let started = match &instance {
-            None => self.started_run(&mut tx, request, &start, search_attributes.as_ref(), &start_arguments, &context, None).await?,
+            None => self.started_run(&mut tx, request, &start, search_attributes.as_ref(), &start_arguments, &context, proposed_run_id, None).await?,
             Some(instance) => {
                 let reserved = DB::string(instance, "workflow_type")?;
                 if reserved != start.workflow_type {
@@ -256,7 +277,7 @@ where
                             json!({"run_id":current,"run_status":status,"closed_run_policy":"reject"})));
                     }
                     let successor = DB::number(instance, "run_count")?.max(DB::number(&run, "run_number")?).max(0) + 1;
-                    let started = self.started_run(&mut tx, request, &start, search_attributes.as_ref(), &start_arguments, &context, Some(successor)).await?;
+                    let started = self.started_run(&mut tx, request, &start, search_attributes.as_ref(), &start_arguments, &context, proposed_run_id, Some(successor)).await?;
                     // Both runs' summaries follow the instance's new current run, as redrive's do.
                     tx.summary_changed(&current);
                     if let Some(run_id) = started["run_id"].as_str() {
@@ -275,8 +296,13 @@ where
         let token = key.map(|key| super::command_intent::key_token("signal", key));
         let admitted = self
             .admit_signal_in(&mut tx, workflow_id, &run_id, DB::number(&sequence, "last_message_sequence")?, name, prepared,
-                transition_codec, &context, limits, token.as_deref(), digest.as_deref(), false)
-            .await?;
+                transition_codec, &context, limits, token.as_deref(), digest.as_deref(), false, verified)
+            .await;
+        if let Err(error @ RuntimeError::ProtectedSignalValidation(_)) = admitted {
+            tx.rollback().await?;
+            return Err(error);
+        }
+        let admitted = admitted?;
         // A refused signal writes nothing and leaves nothing started.
         let mut response = admitted?;
         tx.commit().await?;
@@ -306,6 +332,7 @@ where
 
     /// A new run for the intake: the queue drain gate, then the start.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     async fn started_run(
         &self,
         tx: &mut Transaction<'static, DB>,
@@ -314,6 +341,7 @@ where
         search_attributes: Option<&super::search_attribute_upserts::StartSearchAttributes>,
         arguments: &str,
         context: &Value,
+        proposed_run_id: Option<&str>,
         successor: Option<i64>,
     ) -> Result<Value> {
         let (workflow_id, name) = (request.workflow_id, request.name);
@@ -323,7 +351,7 @@ where
                 Value::Object(block)));
         }
         Self::seed_run_in(tx, request.start, start, workflow_id, &self.namespace, Some(request.memo), search_attributes,
-            arguments, Some(context), self.worker_stale_after_seconds, successor).await
+            arguments, Some(context), proposed_run_id, self.worker_stale_after_seconds, successor).await
     }
 
     /// The intake a key already admitted: its signal and start receipts when

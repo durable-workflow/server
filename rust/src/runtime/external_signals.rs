@@ -197,7 +197,7 @@ where
         let token = super::command_intent::key_token("signal", key);
         let admitted = self
             .admit_signal_from(tx, target, &current_run, DB::number(&instance, "last_message_sequence")?, name, prepared, codec,
-                context, "workflow", limits, Some(&token), Some(&digest), true)
+                context, "workflow", limits, Some(&token), Some(&digest), true, None)
             .await;
         match admitted {
             Ok(Ok(response)) => self.delivered(tx, &response, false).await,

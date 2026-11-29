@@ -466,8 +466,8 @@ async fn protected_signal_preserves_the_server_argument_contract_gate() {
     let (status, body) = request(&app, "POST", path, json!({
         "input":fixture["signal_input"],"request_id":"protected-signal-key"
     })).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert_eq!(body["reason"], "protected_signal_contract_validation_unavailable");
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["reason"], "protected_signal_validation_unavailable");
     let history = run_history(&app, &json!("contracted-protected-signal"), &started["run_id"]).await;
     assert!(!history.as_array().unwrap().iter().any(|event| event["event_type"] == "SignalReceived"));
 
@@ -476,6 +476,117 @@ async fn protected_signal_preserves_the_server_argument_contract_gate() {
     })).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["retained"], false);
+}
+
+async fn typed_signal_validator(app: &Router) {
+    let (status, body) = request(app, "POST", "/api/worker/register", json!({
+        "worker_id":"validator","task_queue":"test","runtime":"python","supported_workflow_types":["echo"],
+        "supported_activity_types":[],"capabilities":["update_validation_tasks","protected_signal_validation_v1"],
+        "workflow_command_contracts":{"echo":{"signals":["go"],"signal_contracts":[{
+            "name":"go","parameters":[{"name":"value","type":"int","required":true,"allows_null":false}]
+        }]}}
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+fn send_protected_signal(app: &Router, path: &str, body: Value) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+    let app = app.clone();
+    let path = path.to_owned();
+    tokio::spawn(async move { request(&app, "POST", &path, body).await })
+}
+
+async fn complete_signal_validation(app: &Router, task: &Value, owner: &str, failure: Option<Value>) -> (StatusCode, Value) {
+    let mut body = json!({"lease_owner":owner,"update_validation_attempt":task["update_validation_attempt"]});
+    let verdict = match failure {
+        Some(failure) => {
+            body["failure"] = failure;
+            "reject"
+        }
+        None => "approve",
+    };
+    super::update_validation::complete(app, task["update_validation_task_id"].as_str().unwrap(), verdict, body).await
+}
+
+#[tokio::test]
+async fn protected_signal_waits_for_the_leased_validator_and_rechecks_the_run() {
+    let fixture: Value = serde_json::from_str(include_str!("../fixtures/protected-workflow-payloads-v1.json")).unwrap();
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    typed_signal_validator(&app).await;
+    let started = start(&app, "typed-protected-signal").await;
+    let path = "/api/workflows/typed-protected-signal/signal/go";
+    let body = json!({"input":fixture["signal_input"],"request_id":"first"});
+    let send = send_protected_signal(&app, path, body.clone());
+    let task = super::update_validation::poll_validation(&app, "validator", "test").await;
+    assert_eq!(task["run_id"], started["run_id"]);
+    assert_eq!(task["namespace"], "default");
+    assert_eq!(task["signal_arguments"], fixture["signal_input"]);
+    assert_eq!(task["protected_signal"]["contract"]["parameters"][0]["type"], "int");
+    assert!(task.get("history_events").is_none());
+    assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_signal_records").await, 0);
+    assert_eq!(complete_signal_validation(&app, &task, "other", None).await.0, StatusCode::CONFLICT);
+    let (status, approval) = complete_signal_validation(&app, &task, "validator", None).await;
+    assert_eq!(status, StatusCode::OK, "{approval}");
+    let (status, admitted) = send.await.unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED, "{admitted}");
+    let (status, retained) = request(&app, "POST", path, body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{retained}");
+    assert_eq!(retained["command_id"], admitted["command_id"]);
+
+    let stale = send_protected_signal(&app, path, json!({"input":fixture["signal_input"],"request_id":"stale"}));
+    let task = super::update_validation::poll_validation(&app, "validator", "test").await;
+    let (status, closed) = request(&app, "POST", "/api/workflows/typed-protected-signal/terminate", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    let (status, successor) = request(&app, "POST", "/api/workflows/typed-protected-signal/signal-with-start/go", json!({
+        "workflow_type":"echo","task_queue":"test","closed_run_policy":"start_new_run",
+        "signal_input":envelope(Payload::Array(vec![Payload::Long(1)])),"request_id":"start-successor"
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{successor}");
+    assert_ne!(successor["run_id"], started["run_id"]);
+    assert_eq!(complete_signal_validation(&app, &task, "validator", None).await.0, StatusCode::OK);
+    let (status, body) = stale.await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["reason"], "protected_signal_validation_stale");
+    assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_signal_records").await, 2);
+}
+
+#[tokio::test]
+async fn protected_typed_signal_with_start_publishes_nothing_before_approval() {
+    let fixture: Value = serde_json::from_str(include_str!("../fixtures/protected-workflow-payloads-v1.json")).unwrap();
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    typed_signal_validator(&app).await;
+    let path = "/api/workflows/typed-intake/signal-with-start/go";
+    let body = json!({"workflow_type":"echo","task_queue":"test","input":fixture["input"],
+        "signal_input":fixture["signal_input"],"request_id":"intake-key"});
+    let send = send_protected_signal(&app, path, body.clone());
+    let task = super::update_validation::poll_validation(&app, "validator", "test").await;
+    assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_runs").await, 0);
+    assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_commands").await, 0);
+    assert_eq!(complete_signal_validation(&app, &task, "validator", Some(json!({
+        "reason":"invalid_signal_arguments","message":"private diagnostic"
+    }))).await.0, StatusCode::OK);
+    let (status, refusal) = send.await.unwrap();
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refusal}");
+    assert_eq!(refusal["reason"], "invalid_signal_arguments");
+    assert!(!refusal.to_string().contains("private diagnostic"));
+    assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_runs").await, 0);
+    assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_update_validation_tasks WHERE rejection_message LIKE '%private diagnostic%'").await, 0);
+
+    let send = send_protected_signal(&app, path, body.clone());
+    let task = super::update_validation::poll_validation(&app, "validator", "test").await;
+    assert_eq!(complete_signal_validation(&app, &task, "validator", None).await.0, StatusCode::OK);
+    let (status, started) = send.await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    assert_eq!(started["run_id"], task["run_id"]);
+    let (status, retained) = request(&app, "POST", path, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{retained}");
+    assert_eq!(retained["command_id"], started["command_id"]);
+    let history = run_history(&app, &json!("typed-intake"), &started["run_id"]).await;
+    let received: Vec<_> = history.as_array().unwrap().iter()
+        .filter(|event| event["event_type"] == "SignalReceived").collect();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0]["payload"]["arguments"], fixture["signal_input"]);
 }
 
 #[tokio::test]

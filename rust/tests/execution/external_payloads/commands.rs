@@ -10,6 +10,53 @@ async fn upload(router: &Router, blob: &str) -> Value {
     serde_json::from_slice::<Value>(&body).unwrap()["reference"].clone()
 }
 
+#[tokio::test]
+async fn both_protected_signal_with_start_references_share_one_transfer_slot() {
+    let fixture: Value = serde_json::from_str(include_str!("../../fixtures/protected-workflow-payloads-v1.json")).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (_database, _runtime, app) = setup(ExternalPayloadConfig::default(), &temp.path().join("objects")).await;
+    let (status, body) = json_request(&app, "POST", "/api/worker/register", "worker-token", json!({
+        "worker_id":"validator","task_queue":"typed","runtime":"python","supported_workflow_types":["echo"],
+        "supported_activity_types":[],"capabilities":["update_validation_tasks","protected_signal_validation_v1"],
+        "workflow_command_contracts":{"echo":{"signals":["go"],"signal_contracts":[{"name":"go","parameters":[]}]}}
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let input = upload(&app, fixture["input"]["blob"].as_str().unwrap()).await;
+    let signal = upload(&app, fixture["signal_input"]["blob"].as_str().unwrap()).await;
+    let external = |reference: &Value| json!({"codec":"avro","external_payload":reference});
+    let body = json!({"workflow_type":"echo","task_queue":"typed","input":external(&input),
+        "signal_input":external(&signal),"request_id":"same-slot"});
+    let intake = tokio::spawn({
+        let app = app.clone();
+        async move { json_request(&app, "POST", "/api/workflows/typed/signal-with-start/go", "operator-token", body).await }
+    });
+    let task = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let (status, poll) = json_request(&app, "POST", "/api/worker/workflow-tasks/poll", "worker-token", json!({
+                "worker_id":"validator","task_queue":"typed","timeout_seconds":1,"task_kinds":["update_validation"]
+            })).await;
+            assert_eq!(status, StatusCode::OK, "{poll}");
+            if poll["task"].is_object() {
+                break poll["task"].clone();
+            }
+        }
+    }).await.expect("the two verified inputs leave the transfer slot available");
+    assert_eq!(task["signal_arguments"], external(&signal));
+    let download = format!("/api/external-payloads/v1/{}", signal["reference_id"].as_str().unwrap());
+    let (status, _, bytes) = tokio::time::timeout(Duration::from_secs(3),
+        request(&app, "GET", &download, "worker-token", "default", Some(&signal), Body::empty())).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+    assert_eq!(bytes.as_slice(), fixture["signal_input"]["blob"].as_str().unwrap().as_bytes());
+    let approve = format!("/api/worker/update-validation-tasks/{}/approve", task["update_validation_task_id"].as_str().unwrap());
+    let (status, body) = json_request(&app, "POST", &approve, "worker-token", json!({
+        "lease_owner":"validator","update_validation_attempt":task["update_validation_attempt"]
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, admitted) = intake.await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{admitted}");
+    assert_eq!(admitted["run_id"], task["run_id"]);
+}
+
 fn argument(value: &str) -> String {
     durable_workflow_server::codec::ValueCodec::new()
         .unwrap()

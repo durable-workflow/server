@@ -44,6 +44,22 @@ impl PreparedSignal {
     }
 }
 
+/// The unchanged target and contract a worker has to validate. A provisional
+/// start reserves its run ID for both attempts of the same atomic intake.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProtectedSignalValidation {
+    pub(super) run_id: String,
+    pub(super) workflow_type: String,
+    pub(super) task_queue: String,
+    pub(super) compatibility: Option<String>,
+    pub(super) fingerprint: Option<String>,
+    pub(super) contract: Value,
+}
+
+pub(super) fn stale_validation() -> super::RuntimeError {
+    refuse(StatusCode::CONFLICT, "protected_signal_validation_stale")
+}
+
 /// A signal's stored arguments, resolved for the transaction that applies it.
 pub(crate) struct ResolvedSignal {
     pub(super) signal_id: String,
