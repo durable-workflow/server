@@ -57,7 +57,7 @@ struct CheckedQueryPoll<'a> {
     proof: &'a str,
 }
 
-pub(super) const QUERY_WORKER_PROOF_SQL: &str = "SELECT w.worker_id,w.namespace,w.last_heartbeat_at,i.token,i.worker_id AS incarnation_worker_id,i.namespace AS incarnation_namespace FROM workflow_worker_registrations w JOIN dw_worker_registration_incarnations i ON i.worker_id=w.worker_id AND i.namespace=w.namespace AND i.status='active' WHERE w.namespace=$1 AND w.worker_id=$2 AND w.status='active' LIMIT 2";
+pub(super) const QUERY_WORKER_PROOF_SQL: &str = "SELECT w.worker_id,w.namespace,w.last_heartbeat_at,w.capabilities,w.build_id,w.workflow_definition_fingerprints,i.token,i.worker_id AS incarnation_worker_id,i.namespace AS incarnation_namespace FROM workflow_worker_registrations w JOIN dw_worker_registration_incarnations i ON i.worker_id=w.worker_id AND i.namespace=w.namespace AND i.status='active' WHERE w.namespace=$1 AND w.worker_id=$2 AND w.status='active' LIMIT 2";
 
 const LEASED_WORKFLOW_TASKS: &str = "SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='leased' AND (lease_expires_at IS NULL OR lease_expires_at>$2)";
 
@@ -203,6 +203,12 @@ pub(super) enum QueryArguments {
     Decoded(super::query_contract::Arguments),
     Undecodable,
     NotAList,
+    /// A supported ProtectedValue frame. Only the worker opens its arguments.
+    Protected,
+}
+
+pub(super) fn supports_protected_queries(capabilities: &Value) -> bool {
+    capabilities.as_array().is_some_and(|values| values.iter().any(|v| v == "protected_query_tasks_v1"))
 }
 
 /// Decodes a query's arguments without refusing them.
@@ -315,6 +321,7 @@ fn check_query_contract(
     };
     let arguments = match arguments {
         QueryArguments::Decoded(arguments) => arguments,
+        QueryArguments::Protected => return Ok(None),
         QueryArguments::Undecodable => return Err(refused(format!("Workflow query [{name}] arguments could not be decoded."),
             json!({"arguments": ["Query arguments could not be decoded."]}))),
         QueryArguments::NotAList => return Err(refused(format!("Workflow query [{name}] arguments must decode to an array."),
@@ -767,9 +774,11 @@ where
         };
         // The worker receives a declared query's normalized arguments, encoded
         // again (`Serializer::serializeWithCodec`).
-        let normalized = check_query_contract(&DB::document_row(&contract, "payload")?, workflow_id, &run_id, name, values)?;
+        let started = DB::document_row(&contract, "payload")?;
+        let normalized = check_query_contract(&started, workflow_id, &run_id, name, values)?;
         let arguments = routed_arguments(normalized, arguments)?;
-        let route = self.query_route(&run, config.worker_stale_after_seconds).await?;
+        let protected = matches!(values, QueryArguments::Protected);
+        let route = self.query_route(&run, config.worker_stale_after_seconds, protected).await?;
         if !route.servable {
             return Ok(QueryAttempt::Unroutable { run_id, route });
         }
@@ -828,6 +837,18 @@ where
             "history_observed_sequence":observed,"history_cutoff_sequence":cutoff,
             "query_admitted_at":authority::wire(admitted),"query_deadline_at":authority::wire(deadline),
             "receipt_expires_at":authority::wire(retained_until)});
+        if protected {
+            let parameters = started["declared_query_contracts"].as_array()
+                .and_then(|contracts| contracts.iter().find(|entry| entry["name"] == name));
+            let build = DB::optional_string(&run, "compatibility")?;
+            let build = super::query_route::trimmed(build.as_deref());
+            task["protected_query"] = json!({
+                "contract": parameters,
+                "require_build_match": build.is_some() || super::query_route::declares_queries(&started),
+                "build": build,
+                "fingerprint": super::query_route::trimmed(started["workflow_definition_fingerprint"].as_str()),
+            });
+        }
         // `WorkflowQueryTaskBroker`: the task keeps the request's command
         // context and its principal, which the worker and the answer receive.
         if let Some(command) = command {
@@ -952,7 +973,7 @@ where
         let status = task["status"].as_str().unwrap_or("unknown");
         let (reason, message) = match status {
             "pending" => {
-                let route = self.query_route(run, config.worker_stale_after_seconds).await?;
+                let route = self.query_route(run, config.worker_stale_after_seconds, task["protected_query"].is_object()).await?;
                 if !route.servable {
                     return Ok(route_refusal(workflow_id, run_id, name, &route));
                 }
@@ -1122,7 +1143,17 @@ where
     where
         E: Executor<'e, Database = DB>,
     {
-        let rows = Self::query(QUERY_WORKER_PROOF_SQL)
+        Ok(Self::query_worker_registration(executor, namespace, owner, config).await?
+            .map(|(_, proof)| proof))
+    }
+
+    async fn query_worker_registration<'e, E>(
+        executor: E, namespace: &str, owner: &str, config: &QueryTaskConfig,
+    ) -> Result<Option<(DB::Row, String)>>
+    where
+        E: Executor<'e, Database = DB>,
+    {
+        let mut rows = Self::query(QUERY_WORKER_PROOF_SQL)
             .bind(namespace.to_owned()).bind(owner.to_owned()).fetch_all(executor).await?;
         if rows.len() != 1 {
             return Ok(None);
@@ -1145,7 +1176,7 @@ where
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        Ok(Some(digest))
+        Ok(rows.pop().map(|row| (row, digest)))
     }
 
     fn query_delivery(task: &Value) -> Value {
@@ -1200,13 +1231,11 @@ where
         let owner = text(body, "worker_id")?;
         // The claim refuses a replaced, removed or stale registration, and
         // ends a poll a newer request from the same worker has replaced.
-        if Self::query_worker_proof(&mut *connection, self.namespace.as_ref(), owner, config)
-            .await?
-            .as_deref()
-            != Some(proof)
-        {
+        let Some((worker, _)) = Self::query_worker_registration(&mut *connection, self.namespace.as_ref(), owner, config)
+            .await?.filter(|(_, current)| current == proof)
+        else {
             return Ok(true);
-        }
+        };
         if let Some(keys) = keys
             && self.poll_request_superseded_on(&mut *connection, keys).await?
         {
@@ -1229,7 +1258,9 @@ where
                 continue;
             };
             let task: Value = serde_json::from_str(&DB::string(&row, "value")?)?;
-            if Self::query_hold(&mut read, &task).await? != Some("workflow_task_leased") {
+            if Self::protected_query_worker(&task, &worker)?
+                && Self::query_hold(&mut read, &task).await? != Some("workflow_task_leased")
+            {
                 ready = true;
                 break;
             }
@@ -1263,6 +1294,29 @@ where
             && types.as_array().is_some_and(|types| types.contains(&task["workflow_type"]))
     }
 
+    fn protected_query_worker(task: &Value, worker: &DB::Row) -> Result<bool> {
+        let protected = &task["protected_query"];
+        if !protected.is_object() {
+            return Ok(true);
+        }
+        let capabilities = DB::optional_document_row(worker, "capabilities")?.unwrap_or_default();
+        if !supports_protected_queries(&capabilities) {
+            return Ok(false);
+        }
+        let build = DB::optional_string(worker, "build_id")?;
+        if protected["require_build_match"] == true
+            && super::query_route::trimmed(build.as_deref()) != protected["build"].as_str()
+        {
+            return Ok(false);
+        }
+        let fingerprints = DB::optional_document_row(worker, "workflow_definition_fingerprints")?
+            .unwrap_or_default();
+        let workflow_type = task["workflow_type"].as_str().unwrap_or_default();
+        Ok(protected["fingerprint"].as_str().is_none_or(|expected| {
+            super::query_route::trimmed(fingerprints[workflow_type].as_str()) == Some(expected)
+        }))
+    }
+
     async fn query_has_live_lease(
         &self, connection: &mut DB::Connection, task: &Value, config: &QueryTaskConfig,
     ) -> Result<bool> {
@@ -1277,12 +1331,15 @@ where
     }
 
     fn query_offer_digest(task: &Value) -> Result<[u8; 32]> {
-        let fields: Vec<_> = [
+        let mut fields: Vec<_> = [
             "query_task_id", "namespace", "task_queue", "workflow_id", "run_id", "workflow_type",
             "query_name", "query_task_attempt", "status", "lease_owner", "lease_expires_at",
             "registration_incarnation", "query_admitted_at", "query_deadline_at", "history_observed_sequence",
             "history_cutoff_sequence", "last_history_sequence", "run_status", "receipt_expires_at", "query_arguments",
         ].into_iter().map(|field| &task[field]).collect();
+        if let Some(protected) = task.get("protected_query") {
+            fields.push(protected);
+        }
         super::task_offer_seal::authority_digest("query_eligibility", &fields)
     }
 
@@ -1310,6 +1367,7 @@ where
                 }
                 let mut task: Value = serde_json::from_str(&DB::string(&row, "value")?)?;
                 if task["query_task_id"] != task_id || !self.query_matches_poll(&task, queue, &types)
+                    || !Self::protected_query_worker(&task, &worker)?
                     || !Self::group_policies_supported(&mut *read, &worker, task["run_id"].as_str().unwrap_or_default()).await?
                     || self.query_has_live_lease(&mut *read, &task, config).await?
                     || Self::query_hold(&mut *read, &task).await?.is_some()
@@ -1432,7 +1490,7 @@ where
         };
         let mut held = None;
         for (key, mut task) in entries {
-            if !self.query_matches_poll(&task, queue, &types) {
+            if !self.query_matches_poll(&task, queue, &types) || !Self::protected_query_worker(&task, &worker)? {
                 continue;
             }
             // A query replays the run's history: the worker must register
@@ -1698,7 +1756,7 @@ where
         failed: bool,
         config: &QueryTaskConfig,
     ) -> Result<Option<Value>> {
-        self.query_outcome(id, body, failed, config, false).await
+        self.query_outcome(id, body, failed, config, false, None).await
     }
 
     pub(super) async fn finish_query(
@@ -1707,8 +1765,9 @@ where
         body: Value,
         failed: bool,
         config: &QueryTaskConfig,
+        protected_result: Option<&str>,
     ) -> Result<Value> {
-        self.query_outcome(task_id, &body, failed, config, true)
+        self.query_outcome(task_id, &body, failed, config, true, protected_result)
             .await?
             .ok_or_else(|| refuse(StatusCode::SERVICE_UNAVAILABLE, "query_outcome_unavailable"))
     }
@@ -1720,6 +1779,7 @@ where
         failed: bool,
         config: &QueryTaskConfig,
         commit: bool,
+        protected_result: Option<&str>,
     ) -> Result<Option<Value>> {
         if serde_json::to_vec(&body)?.len() > 512 * 1024 {
             return Err(refuse(
@@ -1787,7 +1847,7 @@ where
             tx.rollback().await?;
             return Ok(None);
         }
-        let reason: Option<String>;
+        let mut reason: Option<String>;
         let failure;
         let result;
         let mut plain = None;
@@ -1806,13 +1866,31 @@ where
                     .unwrap_or("query_rejected")
                     .to_owned(),
             );
-            failure = Some(supplied.clone());
+            // A protected handler can put argument values into its error
+            // message or stack. Keep only protocol-owned failure details.
+            failure = Some(if task["protected_query"].is_object() {
+                let (code, message) = match reason.as_deref() {
+                    Some("invalid_query_arguments") => ("invalid_query_arguments", "Protected query argument validation failed."),
+                    Some("query_payload_decode_failed") => ("query_payload_decode_failed", "Protected query payload could not be decoded."),
+                    Some("rejected_unknown_query") => ("rejected_unknown_query", "The protected query is not registered."),
+                    _ => ("query_rejected", "Protected query execution failed."),
+                };
+                reason = Some(code.to_owned());
+                json!({"message":message})
+            } else {
+                supplied.clone()
+            });
             result = None;
         } else {
             // `completeQueryTask`: a worker may also send the plain `result`,
             // which published PHP returns to the caller beside the envelope.
             plain = body.get("result").filter(|value| !value.is_null()).cloned();
-            let supplied = if plain.is_none() || body.get("result_envelope").is_some_and(|value| !value.is_null()) {
+            if task["protected_query"].is_object() && protected_result.is_none() {
+                return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "protected_query_result_required"));
+            }
+            let supplied = if let Some(protected) = protected_result {
+                Some(protected.to_owned())
+            } else if plain.is_none() || body.get("result_envelope").is_some_and(|value| !value.is_null()) {
                 Some(envelope(body, "result_envelope")?)
             } else {
                 None

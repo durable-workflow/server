@@ -238,6 +238,55 @@ async fn protected_query_result_refuses_a_plain_projection_before_recording() {
 }
 
 #[tokio::test]
+async fn protected_query_uses_a_compatible_worker_and_records_only_the_opaque_result() {
+    let fixture: Value = serde_json::from_str(include_str!("../fixtures/protected-workflow-payloads-v1.json")).unwrap();
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    query_worker(&app, "legacy-query").await;
+    let (status, body) = request(&app, "POST", "/api/worker/register", json!({
+        "worker_id":"protected-query","task_queue":"test","runtime":"python","supported_workflow_types":["echo"],
+        "supported_activity_types":[],"capabilities":["query_tasks","protected_query_tasks_v1"],
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    start(&app, "protected-query-input").await;
+    let (status, body) = request(&app, "POST", "/api/workflows/protected-query-input/query/typo",
+        json!({"input":fixture["query_input"]})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["reason"], "rejected_unknown_query");
+
+    let caller = app.clone();
+    let input = fixture["query_input"].clone();
+    let query = tokio::spawn(async move {
+        request(&caller, "POST", "/api/workflows/protected-query-input/query/state", json!({"input":input})).await
+    });
+    let claimed = await_query(&app, "protected-query").await;
+    assert!(poll(&app, "legacy-query", "query").await.is_null());
+    assert_eq!(claimed["query_arguments"], fixture["query_input"]);
+    assert_eq!(claimed["protected_query"]["contract"]["parameters"][0]["type"], "int");
+    let path = format!("/api/worker/query-tasks/{}/complete", claimed["query_task_id"].as_str().unwrap());
+    let mut completion = json!({"lease_owner":"protected-query","query_task_attempt":claimed["query_task_attempt"],"result":7});
+    let (status, body) = request(&app, "POST", &path, completion.clone()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["reason"], "protected_query_result_required");
+    completion.as_object_mut().unwrap().remove("result");
+    completion["result_envelope"] = fixture["query_result"].clone();
+    let (status, receipt) = request(&app, "POST", &path, completion.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let (status, retained) = request(&app, "POST", &path, completion).await;
+    assert_eq!(status, StatusCode::OK, "{retained}");
+    assert_eq!(receipt["recorded"], true);
+    assert_eq!(retained["recorded"], false);
+    for key in ["query_task_id", "query_task_attempt", "outcome"] {
+        assert_eq!(retained[key], receipt[key], "{key}");
+    }
+    let (status, answer) = query.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(answer["result"].is_null());
+    assert!(answer["control_plane"]["result"].is_null());
+    assert_eq!(answer["result_envelope"], fixture["query_result"]);
+}
+
+#[tokio::test]
 async fn protected_update_result_survives_the_retained_response_and_history() {
     let fixture: Value = serde_json::from_str(include_str!(
         "../fixtures/protected-workflow-payloads-v1.json"

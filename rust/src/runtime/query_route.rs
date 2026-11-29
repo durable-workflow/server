@@ -45,6 +45,12 @@ pub(super) fn trimmed(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|text| !text.is_empty())
 }
 
+pub(super) fn declares_queries(started: &Value) -> bool {
+    started["declared_queries"].as_array().is_some_and(|items| !items.is_empty())
+        || started["declared_query_contracts"].as_array().is_some_and(|items| !items.is_empty())
+        || started["declared_query_contracts"].as_object().is_some_and(|items| !items.is_empty())
+}
+
 /// The route for a run, given its queue, type, compatibility and
 /// `WorkflowStarted` payload, over the queue's active registrations.
 pub(super) fn route(
@@ -87,10 +93,7 @@ pub(super) fn route(
     }
     // `queryTaskCompatibilityScope`: an unversioned run with declared queries
     // is served only by unversioned workers.
-    let declares_queries = started["declared_queries"].as_array().is_some_and(|items| !items.is_empty())
-        || started["declared_query_contracts"].as_array().is_some_and(|items| !items.is_empty())
-        || started["declared_query_contracts"].as_object().is_some_and(|items| !items.is_empty());
-    let unversioned = compatibility.is_none() && declares_queries;
+    let unversioned = compatibility.is_none() && declares_queries(started);
     let built: Vec<_> = typed
         .iter()
         .filter(|worker| match compatibility {

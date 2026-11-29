@@ -1553,9 +1553,10 @@ impl Runtime {
         }
         // Like PHP's AvroPayloadEnvelopeResolver, plain values are encoded
         // as the query's arguments. A runtime external reference is claimed
-        // and resolved to its bytes, which the query carries inline.
+        // for a plain query. A query copies only bounded, verified bytes into
+        // its transient task. A protected upload keeps its staging expiry.
         let mut external = match input {
-            Some(_) => self.prepare_external(&body["input"]).await?,
+            Some(_) => self.prepare_protected_boundary_external(&body["input"]).await?,
             None => None,
         };
         let arguments = match (input, external.as_mut()) {
@@ -1563,7 +1564,10 @@ impl Runtime {
             (Some(_), Some(prepared)) => prepared.blob()?,
             (Some(_), None) => self.command_arguments(&body).await?,
         };
-        if let Some(prepared) = &external {
+        let protected = self.check_protected_payload(&arguments).await?;
+        if let Some(prepared) = &external
+            && !protected
+        {
             match &*self.storage {
                 Storage::Sqlite(store) => store.claim_external(prepared).await?,
                 Storage::Postgres(store) => store.claim_external(prepared).await?,
@@ -1576,9 +1580,12 @@ impl Runtime {
                 "query_arguments_exceed_budget",
             ));
         }
-        // Read, not refused: only a declared query contract needs them
-        // (`validateContractedQueryArguments`).
-        let values = super::queries::read_arguments(self.signal_codec.clone(), arguments.clone()).await?;
+        let values = if protected {
+            super::queries::QueryArguments::Protected
+        } else {
+            // Only a declared contract needs the server's decoded arguments.
+            super::queries::read_arguments(self.signal_codec.clone(), arguments.clone()).await?
+        };
         match &*self.storage {
             Storage::Sqlite(store) => {
                 store
@@ -1824,8 +1831,17 @@ impl Runtime {
         // A plain `result` without an envelope needs no decoding.
         let plain_only = body.get("result").is_some_and(|value| !value.is_null())
             && body.get("result_envelope").is_none_or(Value::is_null);
+        let mut protected_result = None;
         if !plain_only {
-            let result = super::envelope(&body, "result_envelope")?;
+            let mut external = if body["result_envelope"].get("external_payload").is_some() {
+                self.prepare_protected_boundary_external(&body["result_envelope"]).await?
+            } else {
+                None
+            };
+            let result = match &mut external {
+                Some(prepared) if prepared.protected => prepared.blob()?,
+                _ => super::envelope(&body, "result_envelope")?,
+            };
             if result.len() > super::queries::RESULT_BYTES {
                 return Err(refuse(
                     StatusCode::PAYLOAD_TOO_LARGE,
@@ -1836,11 +1852,12 @@ impl Runtime {
                 if body.get("result").is_some_and(|value| !value.is_null()) {
                     return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "payload_plaintext_projection_forbidden"));
                 }
+                protected_result = Some(result);
             } else {
                 super::queries::decode(self.signal_codec.clone(), result, false, "invalid_query_result").await?;
             }
         }
-        self.finish_query(task_id, body, false).await
+        self.record_query_outcome(task_id, body, false, protected_result.as_deref()).await
     }
     pub(crate) async fn finish_query(
         &self,
@@ -1848,20 +1865,30 @@ impl Runtime {
         body: Value,
         failed: bool,
     ) -> Result<Value> {
+        self.record_query_outcome(task_id, body, failed, None).await
+    }
+
+    async fn record_query_outcome(
+        &self,
+        task_id: &str,
+        body: Value,
+        failed: bool,
+        protected_result: Option<&str>,
+    ) -> Result<Value> {
         match &*self.storage {
             Storage::Sqlite(store) => {
                 store
-                    .finish_query(task_id, body, failed, &self.queries)
+                    .finish_query(task_id, body, failed, &self.queries, protected_result)
                     .await
             }
             Storage::Postgres(store) => {
                 store
-                    .finish_query(task_id, body, failed, &self.queries)
+                    .finish_query(task_id, body, failed, &self.queries, protected_result)
                     .await
             }
             Storage::MySql(store) => {
                 store
-                    .finish_query(task_id, body, failed, &self.queries)
+                    .finish_query(task_id, body, failed, &self.queries, protected_result)
                     .await
             }
         }

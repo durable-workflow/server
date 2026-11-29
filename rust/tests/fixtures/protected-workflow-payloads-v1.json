@@ -50,5 +50,9 @@
   "signal_input_resealed": {
     "codec": "avro",
     "blob": "wwELpww/1sMRygIseGNoYWNoYTIwcG9seTEzMDUtaWV0Zhh2ZWN0b3Ita2V5LTEwPj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+Pj4+eJSD3tpeOLSkValintLvdZqamo2zWuj5nUFFX/4pyB3BuKfz2ElyPneB6fHyDkdF3F+GMZVodvYpyoZ6kg=="
+  },
+  "query_input": {
+    "codec": "avro",
+    "blob": "wwELpww/1sMRygIseGNoYWNoYTIwcG9seTEzMDUtaWV0Zhh2ZWN0b3Ita2V5LTEwPz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/Pz8/PmBing9kxrOBroqn0+japPd5PvTfoYoS2CuWQ68GXI0="
   }
 }

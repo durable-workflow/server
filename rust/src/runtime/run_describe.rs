@@ -80,10 +80,10 @@ where
 {
     /// The registered query route for a run row, with workers whose
     /// heartbeat is newer than `stale_after` seconds.
-    pub(super) async fn query_route(&self, run: &DB::Row, stale_after: i64) -> Result<super::query_route::QueryRoute> {
+    pub(super) async fn query_route(&self, run: &DB::Row, stale_after: i64, protected: bool) -> Result<super::query_route::QueryRoute> {
         let mut connection = self.pool.acquire().await?;
         let started = Self::started_payload(&mut connection, &DB::string(run, "id")?).await?;
-        self.query_route_in(&mut connection, run, &started, stale_after).await
+        self.query_route_in(&mut connection, run, &started, stale_after, protected).await
     }
 
     /// The run's `WorkflowStarted` payload, or null when it has none.
@@ -99,7 +99,7 @@ where
 
     /// `query_route` on a given connection with the run's start payload.
     pub(super) async fn query_route_in(
-        &self, connection: &mut DB::Connection, run: &DB::Row, started: &Value, stale_after: i64,
+        &self, connection: &mut DB::Connection, run: &DB::Row, started: &Value, stale_after: i64, protected: bool,
     ) -> Result<super::query_route::QueryRoute> {
         let task_queue = super::query_route::trimmed(DB::optional_string(run, "queue")?.as_deref()).unwrap_or("default").to_owned();
         let workflow_type = DB::optional_string(run, "workflow_type")?;
@@ -116,8 +116,12 @@ where
             if !DB::optional_instant(&row, "last_heartbeat_at")?.is_some_and(|heartbeat| heartbeat >= fresh_after) {
                 continue;
             }
+            let capabilities = DB::optional_document_row(&row, "capabilities")?.unwrap_or(Value::Null);
+            if protected && !super::queries::supports_protected_queries(&capabilities) {
+                continue;
+            }
             workers.push(super::query_route::Worker {
-                capabilities: super::query_route::strings(&DB::optional_document_row(&row, "capabilities")?.unwrap_or(Value::Null)),
+                capabilities: super::query_route::strings(&capabilities),
                 workflow_types: super::query_route::strings(&DB::optional_document_row(&row, "supported_workflow_types")?.unwrap_or(Value::Null)),
                 build_id: super::query_route::trimmed(DB::optional_string(&row, "build_id")?.as_deref()).map(str::to_owned),
                 fingerprints: DB::optional_document_row(&row, "workflow_definition_fingerprints")?.unwrap_or_else(|| json!({})),
@@ -296,7 +300,7 @@ where
         let query_servable = current
             && !started.is_null()
             && DB::optional_instant(run, "details_pruned_at")?.is_none()
-            && self.query_route_in(&mut **tx, run, &started, stale_after).await?.servable;
+            && self.query_route_in(&mut **tx, run, &started, stale_after, false).await?.servable;
         let archived = DB::optional_instant(run, "archived_at")?.is_some();
         let (input_omitted, output_omitted) = (oversized(input), oversized(output));
         let mut fields = Map::new();
