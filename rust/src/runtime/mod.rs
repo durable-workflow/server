@@ -36,6 +36,7 @@ mod activity_metadata_read;
 mod activity_results;
 mod activity_summary;
 mod all_groups;
+mod group_cancellation;
 mod backend;
 mod bridge_adapters;
 mod bundle_verifier;
