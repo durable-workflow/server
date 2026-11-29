@@ -226,6 +226,52 @@ async fn signal_update_and_query_input_resolve_runtime_references_like_php() {
     database.remove().await;
 }
 
+#[tokio::test]
+async fn protected_query_releases_the_input_transfer_slot_before_waiting_for_a_result() {
+    let fixture: Value = serde_json::from_str(include_str!("../../fixtures/protected-workflow-payloads-v1.json")).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (database, runtime, app) = setup(ExternalPayloadConfig::default(), &temp.path().join("objects")).await;
+    waiting_run(&app, "protected-external-query", json!({
+        "worker_id":"query-worker","task_queue":"protected-external-query","runtime":"python",
+        "supported_workflow_types":["echo"],"supported_activity_types":[],
+        "capabilities":["query_tasks","protected_query_tasks_v1"],
+    })).await;
+    let input = upload(&app, fixture["query_input"]["blob"].as_str().unwrap()).await;
+    let asked = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            json_request(&app, "POST", "/api/workflows/protected-external-query/query/look", "operator-token",
+                json!({"input":{"codec":"avro","external_payload":input}})).await
+        })
+    };
+    let task = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (status, body) = json_request(&app, "POST", "/api/worker/query-tasks/poll", "worker-token",
+                json!({"worker_id":"query-worker","task_queue":"protected-external-query","timeout_seconds":0})).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            if !body["task"].is_null() {
+                break body["task"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("protected query task");
+    assert_eq!(task["query_arguments"], fixture["query_input"]);
+    let result = tokio::time::timeout(Duration::from_secs(2), upload(&app, fixture["query_result"]["blob"].as_str().unwrap()))
+        .await.expect("the waiting query must release the single transfer slot");
+    let (status, body) = json_request(&app, "POST",
+        &format!("/api/worker/query-tasks/{}/complete", task["query_task_id"].as_str().unwrap()),
+        "worker-token", json!({"lease_owner":"query-worker","query_task_attempt":task["query_task_attempt"],
+            "result_envelope":{"codec":"avro","external_payload":result}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, answer) = asked.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["result_envelope"], fixture["query_result"]);
+    assert!(answer["result"].is_null());
+    assert_eq!(unclaimed(&database).await, 2, "query bytes are retained inline until the task expires");
+    runtime.close().await;
+    database.remove().await;
+}
+
 /// One described command of `kind`, which must show only metadata.
 async fn described(app: &Router, workflow_id: &str, kind: &str) -> Value {
     let (status, body) = json_request(app, "GET", &format!("/api/workflows/{workflow_id}"), "operator-token", Value::Null).await;

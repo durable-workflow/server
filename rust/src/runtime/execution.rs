@@ -1574,6 +1574,9 @@ impl Runtime {
                 Storage::MySql(store) => store.claim_external(prepared).await?,
             }
         }
+        // The worker may need this same transfer slot to load its replay
+        // snapshot or upload the result while this request waits for it.
+        drop(external);
         if arguments.len() > super::queries::ARGUMENT_BYTES {
             return Err(refuse(
                 StatusCode::PAYLOAD_TOO_LARGE,
