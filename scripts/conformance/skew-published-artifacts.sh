@@ -41,6 +41,8 @@ Environment overrides:
                                Defaults to the runner container hostname when containerized.
   DW_SKEW_DISABLE_PHP_CONTAINER_NETWORK=1
                                Disable the container-network PHP probe strategy.
+  DW_SKEW_PHP_LOOPBACK_ONLY=1 Run PHP probes on host networking and bind the
+                               recording proxy to loopback (Linux Docker).
   DW_SKEW_DOCKER_HOST_GATEWAY_NAME
                                Host name Dockerized PHP probes use to reach the recording proxy.
                                Defaults to host.docker.internal with a host-gateway mapping.
@@ -336,7 +338,7 @@ if (outcome === 'pass' && !runnerBlocked) {
   process.exit(0);
 }
 
-process.exit(fallbackStatus);
+process.exit(fallbackExit);
 NODE
 }
 
@@ -348,12 +350,12 @@ fi
 if [[ -z "$server_url" ]]; then
   if ! require_command docker; then
     write_blocked_result 'skew conformance runner requires docker unless DW_SKEW_SERVER_URL points at an already running published server'
-    exit 0
+    exit 1
   fi
 
   if ! docker compose version >/dev/null 2>&1; then
     write_blocked_result 'skew conformance runner requires docker compose to start the published server topology'
-    exit 0
+    exit 1
   fi
 
   server_port="${DW_SKEW_SERVER_PORT:-$(free_port)}"
@@ -362,25 +364,25 @@ if [[ -z "$server_url" ]]; then
   if [[ -z "$server_image" ]]; then
     if [[ -z "${DW_SERVER_VERSION:-}" ]]; then
       write_blocked_result 'DW_SERVER_VERSION or DW_SERVER_IMAGE is required so skew conformance can run an exact published server artifact'
-      exit 0
+      exit 1
     fi
     server_image="durableworkflow/server:${DW_SERVER_VERSION}"
   fi
 
   if [[ "$server_image" == *@sha256:* && -z "${DW_SERVER_VERSION:-}" ]]; then
     write_blocked_result 'DW_SERVER_VERSION is required when DW_SERVER_IMAGE is digest-pinned so the run record carries a concrete server artifact version'
-    exit 0
+    exit 1
   fi
 
   if [[ "$server_image" != *@sha256:* ]]; then
     image_tag="${server_image##*:}"
     if [[ "$image_tag" == "$server_image" ]] || ! is_exact_semver "$image_tag"; then
       write_blocked_result "DW_SERVER_IMAGE must use an exact SemVer tag or an image digest; got ${server_image}"
-      exit 0
+      exit 1
     fi
     if [[ -n "${DW_SERVER_VERSION:-}" && "${DW_SERVER_VERSION}" != "$image_tag" ]]; then
       write_blocked_result "DW_SERVER_VERSION ${DW_SERVER_VERSION} does not match DW_SERVER_IMAGE tag ${image_tag}"
-      exit 0
+      exit 1
     fi
     export DW_SERVER_VERSION="${DW_SERVER_VERSION:-$image_tag}"
   fi
@@ -389,7 +391,7 @@ if [[ -z "$server_url" ]]; then
 
   if ! docker image pull "$server_image" >"$result_dir/docker-image-pull.log" 2>&1; then
     write_blocked_result "published server image pull failed for ${server_image}; see docker-image-pull.log"
-    exit 0
+    exit 1
   fi
 
   docker image inspect "$server_image" >"$result_dir/docker-image-inspect.json" 2>&1 || true
@@ -400,13 +402,13 @@ if [[ -z "$server_url" ]]; then
     DW_AUTH_TOKEN="${DW_SKEW_AUTH_TOKEN:-dev-token}" \
     docker compose -p "$compose_project" -f "$repo_root/docker-compose.php.yml" up -d server worker >"$result_dir/docker-compose-up.log" 2>&1; then
     write_blocked_result "published server failed to start from ${server_image}; see docker-compose-up.log"
-    exit 0
+    exit 1
   fi
   server_started=1
 
   if ! wait_for_server "$server_url"; then
     write_blocked_result "published server did not become ready at ${server_url}/api/ready"
-    exit 0
+    exit 1
   fi
 
   server_queue_worker_id=""
@@ -424,7 +426,7 @@ if [[ -z "$server_url" ]]; then
   if [[ -z "$server_queue_worker_id" ]]; then
     docker compose -p "$compose_project" -f "$repo_root/docker-compose.php.yml" logs worker >"$result_dir/server-queue-worker.log" 2>&1 || true
     write_blocked_result "published server queue worker failed to start; sdk-php compatible skew evidence requires queue-backed workflow task fixture polling; see server-queue-worker.log"
-    exit 0
+    exit 1
   fi
 fi
 

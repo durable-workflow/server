@@ -983,7 +983,7 @@ final class SkewRefusalMatrixContractTest extends TestCase
             'the generated Python worker probe must use the SDK fail_workflow_task failure_type keyword',
         );
         $this->assertStringContainsString(
-            'commands=[{"type": "complete_workflow", "result": None}]',
+            'commands=[CompleteWorkflow(None).to_server_command("skew-conformance")]',
             $runner,
             'inside-window Python complete probes must send a server-valid workflow completion command',
         );
@@ -1188,9 +1188,9 @@ PHP,
             'a pass record without runner-blocked evidence must force a successful process exit',
         );
         $this->assertStringContainsString(
-            'process.exit(fallbackStatus)',
+            'process.exit(fallbackExit)',
             $shell,
-            'non-pass records must keep the runner status chosen by their existing evidence path',
+            'non-pass records must return a failure exit even when the evidence writer returned zero',
         );
         $this->assertStringContainsString(
             'exit "$code"',
@@ -1199,7 +1199,7 @@ PHP,
         );
     }
 
-    public function test_shell_wrapper_accepts_pass_record_despite_nonzero_runner_and_cleanup_status(): void
+    public function test_shell_wrapper_uses_the_record_outcome_for_its_exit_status(): void
     {
         $repoRoot = dirname(__DIR__, 2);
         $nodeBinary = trim((string) shell_exec('command -v node 2>/dev/null'));
@@ -1243,13 +1243,13 @@ fi
 if [[ "${1:-}" == *"/skew-published-artifacts.mjs" ]]; then
   mkdir -p "$DW_SKEW_RUN_ROOT"
   printf '%s\n' 'temporary runner marker' > "$DW_SKEW_RUN_ROOT/marker"
-  cat > "$DW_SKEW_RESULT_DIR/skew-record.json" <<'JSON'
+  cat > "$DW_SKEW_RESULT_DIR/skew-record.json" <<JSON
 {
   "schema": "durable-workflow.v2.skew-refusal-matrix.record",
-  "outcome": "pass",
+  "outcome": "$DW_FAKE_SKEW_OUTCOME",
   "runnerBlocked": false,
   "record": {
-    "outcome": "pass",
+    "outcome": "$DW_FAKE_SKEW_OUTCOME",
     "runner_blocked": false
   }
 }
@@ -1281,46 +1281,53 @@ SH
         chmod($fakeRm, 0777);
 
         try {
-            $process = proc_open(
-                [
-                    $repoRoot.'/scripts/conformance/skew-published-artifacts.sh',
-                    '--result-dir',
-                    $resultDir,
-                ],
-                [
-                    1 => ['pipe', 'w'],
-                    2 => ['pipe', 'w'],
-                ],
-                $pipes,
-                $repoRoot,
-                [
-                    'PATH' => $fakeBin.':'.(getenv('PATH') ?: '/usr/bin:/bin'),
-                    'DW_SKEW_RUN_ROOT' => $runRoot,
-                    'DW_SKEW_SERVER_URL' => 'http://127.0.0.1:1',
-                    'DW_FAKE_SKEW_NODE_STATUS' => '1',
-                ],
-            );
+            foreach ([['pass', '1', 0], ['fail', '0', 1]] as [$outcome, $runnerStatus, $expectedStatus]) {
+                $process = proc_open(
+                    [
+                        $repoRoot.'/scripts/conformance/skew-published-artifacts.sh',
+                        '--result-dir',
+                        $resultDir,
+                    ],
+                    [
+                        1 => ['pipe', 'w'],
+                        2 => ['pipe', 'w'],
+                    ],
+                    $pipes,
+                    $repoRoot,
+                    [
+                        'PATH' => $fakeBin.':'.(getenv('PATH') ?: '/usr/bin:/bin'),
+                        'DW_SKEW_RUN_ROOT' => $runRoot,
+                        'DW_SKEW_SERVER_URL' => 'http://127.0.0.1:1',
+                        'DW_FAKE_SKEW_OUTCOME' => $outcome,
+                        'DW_FAKE_SKEW_NODE_STATUS' => $runnerStatus,
+                    ],
+                );
 
-            $this->assertIsResource($process);
-            $stdout = stream_get_contents($pipes[1]);
-            $stderr = stream_get_contents($pipes[2]);
-            fclose($pipes[1]);
-            fclose($pipes[2]);
-            $exitCode = proc_close($process);
+                $this->assertIsResource($process);
+                $stdout = stream_get_contents($pipes[1]);
+                $stderr = stream_get_contents($pipes[2]);
+                fclose($pipes[1]);
+                fclose($pipes[2]);
+                $exitCode = proc_close($process);
 
-            $this->assertSame(0, $exitCode, $stdout.$stderr);
+                $this->assertSame($expectedStatus, $exitCode, $stdout.$stderr);
 
-            $record = json_decode(
-                (string) file_get_contents($resultDir.'/skew-record.json'),
-                true,
-                512,
-                JSON_THROW_ON_ERROR,
-            );
+                $record = json_decode(
+                    (string) file_get_contents($resultDir.'/skew-record.json'),
+                    true,
+                    512,
+                    JSON_THROW_ON_ERROR,
+                );
 
-            $this->assertSame('pass', $record['outcome']);
-            $this->assertFalse($record['runnerBlocked']);
-            $this->assertDirectoryExists($runRoot);
-            $this->assertStringContainsString('unable to remove skew conformance run root', $stderr);
+                $this->assertSame($outcome, $record['outcome']);
+                $this->assertFalse($record['runnerBlocked']);
+                $this->assertDirectoryExists($runRoot);
+                if ($outcome === 'pass') {
+                    $this->assertStringContainsString('unable to remove skew conformance run root', $stderr);
+                } else {
+                    $this->assertStringNotContainsString('unable to remove skew conformance run root', $stderr);
+                }
+            }
         } finally {
             $this->removeDirectory($baseDir);
         }
@@ -1762,7 +1769,7 @@ SH
             'a refused artifact invocation must attach the guard request/response it actually sent',
         );
         $this->assertStringContainsString(
-            "selected_proxy_capture_kind: guardCaptureUsed ? 'guard_refusal_preflight' : 'advertised_operation'",
+            "guardCaptureUsed ? 'guard_refusal_preflight' : 'advertised_operation'",
             $runner,
             'guarded refusals must be distinguishable from exact advertised-operation captures',
         );

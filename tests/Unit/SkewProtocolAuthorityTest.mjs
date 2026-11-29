@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   assertPythonSdkProbeCapabilityManifest,
   classifyEvidenceStatus,
+  cliDiscoveryRefusalCapture,
   compareRefusalMutationStates,
   deriveProtocolAuthority,
   loudRefusalContext,
@@ -352,4 +353,47 @@ test('silent acceptance, register-and-drop, and mutation-before-refusal remain b
     'worker_lifecycle',
     mutatedState,
   ), 'register_and_drop');
+});
+
+
+test('structured CLI discovery refusal binds the selected versions before operations', () => {
+  const manifest = clusterInfo();
+  const protocolAuthority = deriveProtocolAuthority(manifest);
+  const pairing = pairingClassesForAuthority(protocolAuthority).forward_skew;
+  const context = {
+    artifactVersions: { cli: '2.13.0' },
+    observedServerVersion: manifest.version,
+    protocolAuthority,
+  };
+  const capture = {
+    request: {
+      method: 'GET',
+      path: '/api/cluster/info',
+      headers: { 'X-Test-Control-Plane': '7' },
+    },
+    response: { status: 200, body: manifest },
+  };
+  const result = { exitCode: 8, timedOut: false };
+  const output = {
+    exit_code: 8,
+    compatibility: {
+      cli_version: '2.13.0',
+      server_version: manifest.version,
+      control_plane: { client_version: pairing.controlPlaneVersion, server_version: '7' },
+      worker_protocol: { client_version: pairing.workerProtocolVersion, server_version: '4.12' },
+      compatibility_window: 'control-plane 7; worker protocol same-major <= 4.12',
+      next_step: 'Connect to a compatible Server.',
+    },
+  };
+  assert.equal(cliDiscoveryRefusalCapture([capture], output, result, pairing, context), capture);
+  assert.equal(cliDiscoveryRefusalCapture([], output, result, pairing, context), null);
+  assert.equal(cliDiscoveryRefusalCapture([capture], output, { ...result, timedOut: true }, pairing, context), null);
+  assert.equal(cliDiscoveryRefusalCapture([capture], output, { ...result, exitCode: 0 }, pairing, context), null);
+  const differentVersion = structuredClone(output);
+  differentVersion.compatibility.worker_protocol.client_version = '4.12';
+  assert.equal(cliDiscoveryRefusalCapture([capture], differentVersion, result, pairing, context), null);
+  const unmatched = { ...capture, response: { status: 200, body: { ...manifest, version: '2.0.0' } } };
+  assert.equal(cliDiscoveryRefusalCapture([unmatched], output, result, pairing, context), null);
+  const mutation = { request: { method: 'POST', path: '/api/workflows' }, response: { status: 201 } };
+  assert.equal(cliDiscoveryRefusalCapture([capture, mutation], output, result, pairing, context), null);
 });

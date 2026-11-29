@@ -582,54 +582,60 @@ async function main() {
   const findings = [];
   const findingLinks = {};
 
-  for (const [surfaceName, surface] of Object.entries(surfaces)) {
-    surfaceResults[surfaceName] = {
-      surface: surfaceName,
-      artifact: surface.artifact,
-      component: surface.component,
-      artifact_version: artifactVersions[surface.artifact],
-      artifact_install: artifactInstallSummary(surfaceName),
-      required_pairing_classes: pairingClassNames,
-      protocol_authority: protocolAuthority,
-      operation_groups: surface.operationGroups,
-      status: 'pass',
-    };
-    pairingResults[surfaceName] = {};
-    operationEvidence[surfaceName] = {};
+  const fixtureWorker = startWorkflowFixtureWorker(context);
+  context.workflowFixtureWorker = fixtureWorker;
+  try {
+    for (const [surfaceName, surface] of Object.entries(surfaces)) {
+      surfaceResults[surfaceName] = {
+        surface: surfaceName,
+        artifact: surface.artifact,
+        component: surface.component,
+        artifact_version: artifactVersions[surface.artifact],
+        artifact_install: artifactInstallSummary(surfaceName),
+        required_pairing_classes: pairingClassNames,
+        protocol_authority: protocolAuthority,
+        operation_groups: surface.operationGroups,
+        status: 'pass',
+      };
+      pairingResults[surfaceName] = {};
+      operationEvidence[surfaceName] = {};
 
-    for (const pairingClass of pairingClassNames) {
-      operationEvidence[surfaceName][pairingClass] = {};
-      const rowsForPairing = [];
+      for (const pairingClass of pairingClassNames) {
+        operationEvidence[surfaceName][pairingClass] = {};
+        const rowsForPairing = [];
 
-      for (const operationGroup of surface.operationGroups) {
-        operationEvidence[surfaceName][pairingClass][operationGroup] = [];
+        for (const operationGroup of surface.operationGroups) {
+          operationEvidence[surfaceName][pairingClass][operationGroup] = [];
 
-        for (const requestTemplate of operationGroups[operationGroup].requests) {
-          const row = await probeOperation({
-            surfaceName,
-            surface,
-            pairingClass,
-            operationGroup,
-            requestTemplate,
-            context,
-            clusterInfo,
-          });
+          for (const requestTemplate of operationGroups[operationGroup].requests) {
+            const row = await probeOperation({
+              surfaceName,
+              surface,
+              pairingClass,
+              operationGroup,
+              requestTemplate,
+              context,
+              clusterInfo,
+            });
 
-          operationEvidence[surfaceName][pairingClass][operationGroup].push(row.evidence);
-          requestResponseCaptures.push(row.capture);
-          rowsForPairing.push(row.evidence);
+            operationEvidence[surfaceName][pairingClass][operationGroup].push(row.evidence);
+            requestResponseCaptures.push(row.capture);
+            rowsForPairing.push(row.evidence);
+          }
+        }
+
+        const pairing = summarizePairing(surfaceName, pairingClass, rowsForPairing, context);
+        pairingResults[surfaceName][pairingClass] = pairing;
+
+        const finding = findingForPairing(surfaceName, pairingClass, pairing, rowsForPairing, context);
+        if (finding) {
+          findings.push(finding);
+          findingLinks[`${surfaceName}.${pairingClass}`] = finding.link;
         }
       }
-
-      const pairing = summarizePairing(surfaceName, pairingClass, rowsForPairing, context);
-      pairingResults[surfaceName][pairingClass] = pairing;
-
-      const finding = findingForPairing(surfaceName, pairingClass, pairing, rowsForPairing, context);
-      if (finding) {
-        findings.push(finding);
-        findingLinks[`${surfaceName}.${pairingClass}`] = finding.link;
-      }
     }
+  } finally {
+    await stopWorkflowFixtureWorker(fixtureWorker);
   }
 
   for (const finding of findings) {
@@ -873,7 +879,7 @@ async function probeOperation({
     refusalMutationProbe,
     context,
   );
-  const protocolGap = protocolEvidenceGap(
+  const protocolGap = invocation.cli_discovery_refusal ? null : protocolEvidenceGap(
     operationGroup,
     pairing,
     wireRequest,
@@ -1751,11 +1757,16 @@ async function prepareWorkflowFixture({
   context,
   state,
 }) {
-  if (
-    requestTemplate === 'POST /api/workflows'
-    || workflowWorkerDependentRequests.has(requestTemplate)
-  ) {
+  if (requestTemplate === 'POST /api/workflows') {
     return null;
+  }
+  const needsWorker = pairingClass === 'compatible'
+    && workflowWorkerDependentRequests.has(requestTemplate);
+  if (needsWorker && context.workflowFixtureWorker === null) {
+    return {
+      status: 'runner_blocked',
+      reason: 'Compatible queries and updates require the installed Python SDK workflow fixture worker.',
+    };
   }
 
   const fixtureKey = [
@@ -1781,7 +1792,7 @@ async function prepareWorkflowFixture({
       {
         workflow_type: 'skew_conformance_workflow',
         workflow_id: workflowId,
-        task_queue: 'skew-conformance',
+        task_queue: needsWorker ? context.workflowFixtureWorker.queue : 'skew-conformance',
         input: [],
       },
     );
@@ -1820,10 +1831,71 @@ async function prepareWorkflowFixture({
     return gap;
   }
 
+  if (needsWorker) {
+    const failure = await waitForWorkflowFixture(context, fixture);
+    if (failure !== null) {
+      return failure;
+    }
+  }
+
   context.operationFixtures[fixtureKey] = fixture;
   Object.assign(state, fixture);
 
   return null;
+}
+
+function startWorkflowFixtureWorker(context) {
+  const availability = invocationAvailability('sdk-python');
+  if (!availability.available) {
+    return null;
+  }
+  const queue = `fixture-${context.runId}`;
+  const log = fs.openSync(path.join(resultDir, 'workflow-fixture-worker.log'), 'w', 0o600);
+  try {
+    const child = spawn(availability.python, [
+      '-I', ensurePythonProbeScript(), '--workflow-fixture', context.serverUrl, context.namespace, queue,
+    ], {
+      env: { PATH: process.env.PATH, DW_SKEW_AUTH_TOKEN: envValue('DW_SKEW_AUTH_TOKEN') || 'dev-token' },
+      stdio: ['ignore', log, log],
+    });
+    const stopped = new Promise((resolve) => {
+      child.once('close', resolve);
+      child.once('error', resolve);
+    });
+    return { child, queue, stopped };
+  } finally {
+    fs.closeSync(log);
+  }
+}
+
+async function stopWorkflowFixtureWorker(worker) {
+  if (worker === null || worker.child.exitCode !== null || worker.child.signalCode !== null) {
+    return;
+  }
+  worker.child.kill('SIGTERM');
+  const timer = setTimeout(() => worker.child.kill('SIGKILL'), 5000);
+  try {
+    await worker.stopped;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function waitForWorkflowFixture(context, fixture) {
+  const run = `/api/workflows/${encodeURIComponent(fixture.workflowId)}/runs/${encodeURIComponent(fixture.runId)}`;
+  for (let attempt = 0; attempt < 30 && context.workflowFixtureWorker.child.exitCode === null; attempt += 1) {
+    const response = await requestJson(context.serverUrl, 'GET', `${run}/history`, fixtureHeaders(context));
+    if (Array.isArray(response.body?.events) && response.body.events.some(
+      (event) => (event.event_type ?? event.type) === 'ConditionWaitOpened',
+    )) {
+      return null;
+    }
+    await sleep(200);
+  }
+  return {
+    status: 'runner_blocked',
+    reason: 'The installed workflow fixture did not record its first condition wait. See workflow-fixture-worker.log.',
+  };
 }
 
 async function prepareScheduleFixture({
@@ -1870,7 +1942,6 @@ async function prepareScheduleFixture({
         action: {
           workflow_type: 'skew_conformance_workflow',
           task_queue: 'skew-conformance',
-          input: [],
         },
         overlap_policy: 'skip',
         paused: true,
@@ -2372,7 +2443,11 @@ async function invokePythonSdkOperation({
     args: [script, JSON.stringify(payload)],
     env: {
       DW_SKEW_AUTH_TOKEN: process.env.DW_SKEW_AUTH_TOKEN ?? 'dev-token',
-      DURABLE_WORKFLOW_CONTROL_PLANE_VERSION: pairing.controlPlaneVersion,
+      // A task report can discover payload capabilities before its worker
+      // request. Vary the worker protocol without blocking that discovery.
+      DURABLE_WORKFLOW_CONTROL_PLANE_VERSION: operationGroup === 'worker_lifecycle'
+        ? context.protocolAuthority.control_plane.version
+        : pairing.controlPlaneVersion,
       DURABLE_WORKFLOW_WORKER_PROTOCOL_VERSION: pairing.workerProtocolVersion,
     },
     timeoutMs: Number.parseInt(process.env.DW_SKEW_PYTHON_TIMEOUT_MS ?? '20000', 10),
@@ -2510,6 +2585,9 @@ async function runPhpArtifactWithProxyFallback({
 }
 
 function phpDockerNetworkStrategies() {
+  if (envValue('DW_SKEW_PHP_LOOPBACK_ONLY') === '1') {
+    return [{ kind: 'host-network' }];
+  }
   const strategies = [];
   const containerTarget = phpContainerNetworkTarget();
   if (containerTarget && envValue('DW_SKEW_DISABLE_PHP_CONTAINER_NETWORK') !== '1') {
@@ -2625,8 +2703,9 @@ import os
 import sys
 from typing import Any
 
-from durable_workflow import Client
+from durable_workflow import Client, Worker, workflow
 from durable_workflow.client import PORTABLE_WORKER_AFFINITY_CAPABILITY_MANIFEST, ScheduleAction, ScheduleSpec
+from durable_workflow.workflow import CompleteWorkflow
 
 
 def public(value: Any) -> Any:
@@ -2718,6 +2797,10 @@ async def run(payload: dict[str, Any]) -> dict[str, Any]:
                 task_queue="skew-conformance",
                 supported_workflow_types=["skew_conformance_workflow"],
                 supported_activity_types=[],
+                capabilities=[
+                    name for name, feature in PORTABLE_WORKER_AFFINITY_CAPABILITY_MANIFEST.items()
+                    if feature.get("supported") is True
+                ],
                 capability_manifest=PORTABLE_WORKER_AFFINITY_CAPABILITY_MANIFEST,
             )
         elif op == "POST /api/worker/heartbeat":
@@ -2729,7 +2812,7 @@ async def run(payload: dict[str, Any]) -> dict[str, Any]:
                 task_id=task_id,
                 lease_owner=worker_id,
                 workflow_task_attempt=workflow_task_attempt,
-                commands=[{"type": "complete_workflow", "result": None}],
+                commands=[CompleteWorkflow(None).to_server_command("skew-conformance")],
             )
         elif op == "POST /api/worker/workflow-tasks/{task}/fail":
             result = await client.fail_workflow_task(
@@ -2773,8 +2856,35 @@ async def run(payload: dict[str, Any]) -> dict[str, Any]:
         await client.aclose()
 
 
+@workflow.defn(name="skew_conformance_workflow")
+class FixtureWorkflow:
+    @workflow.query("currentState")
+    def current_state(self):
+        return {"state": "ready"}
+
+    @workflow.update("approve")
+    def approve(self):
+        return {"approved": True}
+
+    def run(self, ctx):
+        yield ctx.wait_condition(lambda: False)
+
+
+async def serve_fixture(base_url, namespace, queue):
+    client = Client(
+        base_url, token=os.environ.get("DW_SKEW_AUTH_TOKEN"), namespace=namespace, timeout=8.0,
+    )
+    try:
+        await Worker(client, task_queue=queue, workflows=[FixtureWorkflow]).run()
+    finally:
+        await client.aclose()
+
+
 if __name__ == "__main__":
-    print(json.dumps(asyncio.run(run(json.loads(sys.argv[1]))), sort_keys=True))
+    if len(sys.argv) == 5 and sys.argv[1] == "--workflow-fixture":
+        asyncio.run(serve_fixture(*sys.argv[2:]))
+    else:
+        print(json.dumps(asyncio.run(run(json.loads(sys.argv[1]))), sort_keys=True))
 `;
 }
 
@@ -3115,16 +3225,19 @@ async function runArtifactWithProxy({
       stdoutJson,
     })
     : null;
-  const guardCapture = artifactRefusal && exactCapture === null
+  const cliDiscoveryRefusal = surfaceName === 'cli' && artifactRefusal !== null
+    ? cliDiscoveryRefusalCapture(proxyResult.captures, stdoutJson, proxyResult.process, pairing, context)
+    : null;
+  const guardCapture = cliDiscoveryRefusal ?? (artifactRefusal && exactCapture === null
     ? selectCompatibilityGuardCapture(
       proxyResult.captures,
       pairing,
       operationGroup,
       context.protocolAuthority,
     )
-    : null;
-  const matchedCapture = exactCapture ?? guardCapture;
-  const guardCaptureUsed = exactCapture === null && guardCapture !== null;
+    : null);
+  const matchedCapture = cliDiscoveryRefusal ?? exactCapture ?? guardCapture;
+  const guardCaptureUsed = cliDiscoveryRefusal !== null || (exactCapture === null && guardCapture !== null);
   const artifactRefusalUsed = artifactRefusal !== null
     && (
       guardCaptureUsed
@@ -3187,6 +3300,7 @@ async function runArtifactWithProxy({
     },
     matched_proxy_capture: matchedCapture,
     guard_proxy_capture: guardCaptureUsed ? guardCapture : null,
+    cli_discovery_refusal: cliDiscoveryRefusal !== null,
     evidence_request: guardCaptureUsed
       ? {
         method,
@@ -3220,7 +3334,9 @@ async function runArtifactWithProxy({
       stderr_excerpt: redactKnownSecrets(proxyResult.process.stderr.slice(0, 4000)),
       matched_proxy_capture: matchedCapture?.id ?? null,
       selected_proxy_capture: matchedCapture?.id ?? null,
-      selected_proxy_capture_kind: guardCaptureUsed ? 'guard_refusal_preflight' : 'advertised_operation',
+      selected_proxy_capture_kind: cliDiscoveryRefusal !== null
+        ? 'cli_discovery_compatibility_refusal'
+        : guardCaptureUsed ? 'guard_refusal_preflight' : 'advertised_operation',
       response_source: responseSource,
       target_url: targetUrl ?? context.serverUrl,
     },
@@ -3307,6 +3423,33 @@ function artifactOutputPayloads(stdoutJson) {
     stdoutJson.error,
     stdoutJson.artifact_response,
   ].filter((payload) => payload && typeof payload === 'object' && !Array.isArray(payload));
+}
+
+// CLI discovery deliberately uses the current control-plane header. Its
+// structured refusal binds the requested versions before it sends an operation.
+export function cliDiscoveryRefusalCapture(captures, output, result, pairing, context) {
+  const compatibility = output?.compatibility;
+  const authority = context.protocolAuthority;
+  if (result.timedOut || result.exitCode !== 8 || output?.exit_code !== 8
+    || compatibility?.cli_version !== context.artifactVersions.cli
+    || compatibility.server_version !== context.observedServerVersion
+    || compatibility.control_plane?.client_version !== pairing.controlPlaneVersion
+    || compatibility.control_plane?.server_version !== authority.control_plane.version
+    || compatibility.worker_protocol?.client_version !== pairing.workerProtocolVersion
+    || compatibility.worker_protocol?.server_version !== authority.worker_protocol.version
+    || !stringValue(compatibility.compatibility_window)
+    || !stringValue(compatibility.next_step)
+    || !captures.every(({ request }) => normalizeOperationRequest(
+      `${request.method} ${request.path}`,
+    ) === 'GET /api/cluster/info')
+  ) {
+    return null;
+  }
+
+  return captures.find(({ request, response }) => response.status === 200
+    && extractServerVersion(response.body) === context.observedServerVersion
+    && headerValue(request.headers, authority.control_plane.header) === authority.control_plane.version
+  ) ?? null;
 }
 
 function selectCompatibilityGuardCapture(captures, pairing, operationGroup, protocolAuthority) {
