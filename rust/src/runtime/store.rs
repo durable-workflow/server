@@ -4391,7 +4391,8 @@ where
                     }
                 }
                 "continue_as_new" => {
-                    super::continuations::validate(command, protocol)?;
+                    let protected = external.get(&index).is_some_and(|payload| payload.protected);
+                    super::continuations::validate(command, protocol, protected)?;
                 }
                 "schedule_activity" => {
                     super::selections::fields(
@@ -4418,7 +4419,8 @@ where
                     super::activity_failures::retry_policy(command)?;
                 }
                 "start_child_workflow" => {
-                    super::children::validate_child(command)?;
+                    let protected = external.get(&index).is_some_and(|payload| payload.protected);
+                    super::children::validate_child(command, protected)?;
                 }
                 "start_timer" => {
                     super::selections::fields(command, &["type", "delay_seconds"])?;
@@ -4815,7 +4817,8 @@ where
                     Self::query("UPDATE workflow_runs SET status='waiting' WHERE id=$1").bind(&run_id).execute(&mut *tx).await?;
                 } else {
                     let build = continued_build.as_ref().expect("resolved continue-as-new build");
-                    created.push(self.continue_run(&mut tx, &run, &task, command, sequence, build).await?);
+                    let prepared = external.get(&index).filter(|payload| payload.protected);
+                    created.push(self.continue_run(&mut tx, &run, &task, command, sequence, build, prepared).await?);
                 }
             } else if command["type"] != "complete_workflow" {
                 self.apply_non_terminal(&mut tx, &apply, index, command, &mut sequence, &mut created)
@@ -5024,7 +5027,8 @@ where
         } else if command["type"] == "start_child_workflow" {
             Self::guard_pending(tx, &run_id, super::memo_limits::Pending::Children, &limits, task_id, attempt).await?;
             sequence += 1;
-            let started = Self::start_child(tx, &run, task_id, command, sequence, self.worker_stale_after_seconds).await?;
+            let prepared = external.get(&index).filter(|payload| payload.protected);
+            let started = Self::start_child(tx, &run, task_id, command, sequence, self.worker_stale_after_seconds, prepared).await?;
             created.push(started.task);
             if command["await"] == super::children::AWAIT_STARTED {
                 let mut turn = start_turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

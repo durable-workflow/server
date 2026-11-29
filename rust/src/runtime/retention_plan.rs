@@ -30,7 +30,7 @@ use super::laravel_validation::{Rule, failure_messages, rule_errors};
 use super::namespaces::{requested_retention, resolved_retention};
 use super::operator_metrics::{ABANDONED_ACTIVITY_EVENTS, abandoned_activity_held, time};
 use super::retention::{self, Policy};
-use super::retention_payloads::{SideEffectOwner, native_reference};
+use super::retention_payloads::{HistoryPayloadOwner, native_reference};
 use super::store::now;
 use super::transaction::Transaction;
 use super::{Result, RuntimeError};
@@ -567,7 +567,7 @@ store_methods! {
         for _ in 0..retention::REFERENCE_VALUE_BINDS {
             query = query.bind(run_id);
         }
-        let Some(mut references) = Self::side_effect_references(tx, SideEffectOwner::Run(run_id)).await? else {
+        let Some(mut references) = Self::history_payload_references(tx, HistoryPayloadOwner::Run(run_id)).await? else {
             return Ok(Some(Hold::PayloadCleanupUnavailable));
         };
         for row in query.fetch_all(&mut **tx).await? {

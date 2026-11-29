@@ -2216,10 +2216,14 @@ impl Runtime {
         let external = self.prepare_command_payloads(&body).await?;
         let body = super::completion_rules::canonical_payloads(body)?;
         if let Some(commands) = body["commands"].as_array() {
-            for command in commands
+            for (index, command) in commands
                 .iter()
-                .filter(|command| command["type"] == "continue_as_new")
+                .enumerate()
+                .filter(|(_, command)| command["type"] == "continue_as_new")
             {
+                if external.get(&index).is_some_and(|payload| payload.protected) {
+                    continue;
+                }
                 if command
                     .get("arguments")
                     .is_some_and(|value| !value.is_null())

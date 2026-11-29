@@ -6,7 +6,7 @@ use super::transaction::Transaction;
 use super::{
     Result,
     backend::Backend,
-    envelope, refuse,
+    envelope, external_resolution::PreparedExternal, refuse,
     store::{Store, id, now, reject_fields},
     wire,
 };
@@ -61,7 +61,11 @@ pub(super) fn validate_target_build(command: &Value, protocol: Option<&str>) -> 
     Ok(())
 }
 
-pub(super) fn validate(command: &Value, protocol: Option<&str>) -> Result<()> {
+pub(super) fn validate(
+    command: &Value,
+    protocol: Option<&str>,
+    protected_arguments: bool,
+) -> Result<()> {
     validate_target_build(command, protocol)?;
     reject_fields(command, &["type", "arguments", "workflow_type", "queue", "target_build"])?;
     for field in ["workflow_type", "queue"] {
@@ -69,10 +73,7 @@ pub(super) fn validate(command: &Value, protocol: Option<&str>) -> Result<()> {
             super::text(command, field)?;
         }
     }
-    if command
-        .get("arguments")
-        .is_some_and(|value| !value.is_null())
-    {
+    if !protected_arguments && command.get("arguments").is_some_and(|value| !value.is_null()) {
         envelope(command, "arguments")?;
     }
     Ok(())
@@ -358,6 +359,7 @@ where
         Ok(ContinuedBuild { compatibility, transition })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn continue_run(
         &self,
         tx: &mut Transaction<'_, DB>,
@@ -366,6 +368,7 @@ where
         command: &Value,
         sequence: i64,
         build: &ContinuedBuild,
+        prepared: Option<&PreparedExternal>,
     ) -> Result<String> {
         let old = DB::string(run, "id")?;
         let workflow = DB::string(run, "workflow_instance_id")?;
@@ -418,10 +421,10 @@ where
                     .ok_or_else(|| refuse(StatusCode::CONFLICT, "invalid_stored_run_timeout"))
             })
             .transpose()?;
-        let arguments = if command
-            .get("arguments")
-            .is_some_and(|value| !value.is_null())
-        {
+        let arguments = if let Some(prepared) = prepared {
+            self.claim_external_in(tx, &prepared.reference, &prepared.uri).await?;
+            prepared.stored()
+        } else if command.get("arguments").is_some_and(|value| !value.is_null()) {
             envelope(command, "arguments")?
         } else {
             DB::string(run, "arguments")?

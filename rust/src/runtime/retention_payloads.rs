@@ -51,13 +51,13 @@ pub(super) fn native_reference(value: &str) -> Option<Reference> {
     Reference::validate(&serde_json::from_str::<Value>(json).ok()?).ok()
 }
 
-/// A protected side effect holds its external object in history alone.
-pub(super) enum SideEffectOwner<'a> {
+/// An external side-effect or child result can be held by history alone.
+pub(super) enum HistoryPayloadOwner<'a> {
     Run(&'a str),
     Namespace(&'a str),
 }
 
-impl<'a> SideEffectOwner<'a> {
+impl<'a> HistoryPayloadOwner<'a> {
     fn query_scope(self) -> (usize, &'a str) {
         match self {
             Self::Run(id) => (0, id),
@@ -67,13 +67,13 @@ impl<'a> SideEffectOwner<'a> {
 }
 
 store_methods! {
-    pub(super) async fn side_effect_references(
+    pub(super) async fn history_payload_references(
         tx: &mut Transaction<'_, DB>,
-        owner: SideEffectOwner<'_>,
+        owner: HistoryPayloadOwner<'_>,
     ) -> Result<Option<Vec<Reference>>> {
         let (scope, value) = owner.query_scope();
         let mut references = Vec::new();
-        for row in Self::query(DB::SIDE_EFFECT_EXTERNAL_QUERIES[0][scope]).bind(value).fetch_all(&mut **tx).await? {
+        for row in Self::query(DB::HISTORY_EXTERNAL_PAYLOAD_QUERIES[0][scope]).bind(value).fetch_all(&mut **tx).await? {
             let payload = DB::document_row(&row, "payload")?;
             let Ok(reference) = Reference::validate(&payload["result"]["external_payload"]) else {
                 return Ok(None);
@@ -83,13 +83,13 @@ store_methods! {
         Ok(Some(references))
     }
 
-    pub(super) async fn side_effect_retained_elsewhere(
+    pub(super) async fn history_payload_retained_elsewhere(
         tx: &mut Transaction<'_, DB>,
-        owner: SideEffectOwner<'_>,
+        owner: HistoryPayloadOwner<'_>,
         reference_id: &str,
     ) -> Result<bool> {
         let (scope, value) = owner.query_scope();
-        Ok(Self::scalar(DB::SIDE_EFFECT_EXTERNAL_QUERIES[1][scope])
+        Ok(Self::scalar(DB::HISTORY_EXTERNAL_PAYLOAD_QUERIES[1][scope])
             .bind(value).bind(reference_id).fetch_one(&mut **tx).await? > 0)
     }
 
@@ -105,7 +105,7 @@ store_methods! {
         for _ in 0..retention::REFERENCE_VALUE_BINDS {
             query = query.bind(run_id);
         }
-        let Some(mut references) = Self::side_effect_references(tx, SideEffectOwner::Run(run_id)).await? else {
+        let Some(mut references) = Self::history_payload_references(tx, HistoryPayloadOwner::Run(run_id)).await? else {
             return Ok(Err(Outcome::Skipped("external_payload_cleanup_unavailable")));
         };
         for row in query.fetch_all(&mut **tx).await? {
@@ -217,7 +217,7 @@ store_methods! {
                 query = if run { query.bind(run_id) } else { query.bind(pattern.as_str()) };
             }
             if query.fetch_one(&mut **tx).await? > 0
-                || Self::side_effect_retained_elsewhere(tx, SideEffectOwner::Run(run_id), &id).await?
+                || Self::history_payload_retained_elsewhere(tx, HistoryPayloadOwner::Run(run_id), &id).await?
             {
                 return Ok(true);
             }

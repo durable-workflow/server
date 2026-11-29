@@ -19,7 +19,7 @@
 use super::external_registry::{object_bucket, uri_hash};
 use super::external_transport::typed_error;
 use super::retention::reference;
-use super::retention_payloads::{SideEffectOwner, native_reference};
+use super::retention_payloads::{HistoryPayloadOwner, native_reference};
 use super::transaction::Transaction;
 use super::{Result, RuntimeError};
 use crate::external_payload::Reference;
@@ -299,7 +299,7 @@ store_methods! {
         for _ in 0..REFERENCE_VALUE_BINDS {
             query = query.bind(name);
         }
-        let Some(mut references) = Self::side_effect_references(tx, SideEffectOwner::Namespace(name)).await? else {
+        let Some(mut references) = Self::history_payload_references(tx, HistoryPayloadOwner::Namespace(name)).await? else {
             return Err(unsettled(name));
         };
         for row in query.fetch_all(&mut **tx).await? {
@@ -392,7 +392,7 @@ store_methods! {
                 query = if namespace { query.bind(name) } else { query.bind(pattern.as_str()) };
             }
             if query.fetch_one(&mut **tx).await? > 0
-                || Self::side_effect_retained_elsewhere(tx, SideEffectOwner::Namespace(name), &id).await?
+                || Self::history_payload_retained_elsewhere(tx, HistoryPayloadOwner::Namespace(name), &id).await?
             {
                 return Ok(true);
             }

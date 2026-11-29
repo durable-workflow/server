@@ -431,6 +431,127 @@ async fn protected_side_effect_retains_one_verified_reference_across_completion_
     database.remove().await;
 }
 
+#[tokio::test]
+async fn protected_child_and_continue_as_new_keep_external_payloads_for_replay() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../fixtures/protected-workflow-payloads-v1.json"
+    )).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("objects");
+    let (database, runtime, app) = setup(ExternalPayloadConfig::default(), &root).await;
+    let worker = "protected-successor-worker";
+    let queue = "protected-successors";
+    let (status, body) = json_request(&app, "POST", "/api/worker/register", "worker-token",
+        json!({"worker_id":worker,"task_queue":queue,"runtime":"python",
+            "supported_workflow_types":["echo","child"],"supported_activity_types":[]})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, parent) = json_request(&app, "POST", "/api/workflows", "operator-token",
+        json!({"workflow_id":"protected-parent","workflow_type":"echo","task_queue":queue,"input":fixture["input"]})).await;
+    assert_eq!(status, StatusCode::CREATED, "{parent}");
+
+    async fn take(app: &Router, worker: &str, queue: &str) -> Value {
+        let (status, reply) = json_request(app, "POST", "/api/worker/workflow-tasks/poll", "worker-token",
+            json!({"worker_id":worker,"task_queue":queue,"timeout_seconds":0})).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert!(reply["task"].is_object(), "missing workflow task");
+        reply["task"].clone()
+    }
+
+    async fn finish(app: &Router, task: &Value, command: Value) -> (StatusCode, Value) {
+        json_request(app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
+            "worker-token", completion(task, json!([command]))).await
+    }
+
+    let external = |reference: &Value| json!({"codec":"avro","external_payload":reference});
+    let child_command = |arguments: Value| json!({"type":"start_child_workflow","workflow_type":"child",
+        "workflow_id":"protected-child","arguments":arguments,"retry_policy":{"max_attempts":2,"backoff_seconds":[0]}});
+    let prune = |run_id: &Value| super::retention::ns_request(&app, "POST", "/api/system/retention/pass",
+        "default", json!({"run_ids":[run_id]}));
+    let task = take(&app, worker, queue).await;
+    assert_eq!(task["run_id"], parent["run_id"]);
+
+    let plain = upload(&app, &argument("plain arguments")).await;
+    let (status, body) = finish(&app, &task, child_command(external(&plain))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let input = upload(&app, fixture["child_input"]["blob"].as_str().unwrap()).await;
+    let mut stale = task.clone();
+    stale["workflow_task_attempt"] = json!(task["workflow_task_attempt"].as_i64().unwrap() + 1);
+    let (status, body) = finish(&app, &stale, child_command(external(&input))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(unclaimed(&database).await, 2);
+
+    let (status, body) = finish(&app, &task, child_command(external(&input))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let first_child = take(&app, worker, queue).await;
+    assert_eq!(first_child["workflow_id"], "protected-child");
+    assert_eq!(first_child["arguments"], external(&input));
+    let (status, body) = finish(&app, &first_child, json!({"type":"fail_workflow","message":"retry",
+        "exception_type":"Retryable","exception_class":"Retryable","non_retryable":false})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let retry = take(&app, worker, queue).await;
+    assert_ne!(retry["run_id"], first_child["run_id"]);
+    assert_eq!(retry["workflow_id"], first_child["workflow_id"]);
+    assert_eq!(retry["arguments"], external(&input));
+    let (status, body) = prune(&first_child["run_id"]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"][0]["external_payloads_deleted"], 0, "{body}");
+    assert!(super::retention::object(&root, &input).exists());
+
+    let result_blob = fixture["child_result"]["blob"].as_str().unwrap();
+    let result = upload(&app, result_blob).await;
+    let (status, body) = finish(&app, &retry, json!({"type":"complete_workflow","result":external(&result)})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = prune(&retry["run_id"]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"][0]["external_payloads_deleted"], 1, "{body}");
+    assert!(!super::retention::object(&root, &input).exists());
+    let resumed = take(&app, worker, queue).await;
+    assert_eq!(resumed["run_id"], parent["run_id"]);
+    let completed = resumed["history_events"].as_array().unwrap().iter()
+        .find(|event| event["event_type"] == "ChildRunCompleted").unwrap();
+    assert_eq!(completed["payload"]["result"], external(&result));
+    assert_eq!(completed["payload"]["output"], external(&result));
+    let path = format!("/api/external-payloads/v1/{}", result["reference_id"].as_str().unwrap());
+    let (status, _, bytes) = request(&app, "GET", &path, "worker-token", "default", Some(&result), Body::empty()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, result_blob.as_bytes());
+
+    let (status, body) = finish(&app, &resumed, json!({"type":"continue_as_new","arguments":external(&plain)})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let replacement = upload(&app, fixture["continued_input"]["blob"].as_str().unwrap()).await;
+    let (status, body) = finish(&app, &resumed, json!({"type":"continue_as_new",
+        "arguments":external(&replacement)})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let successor = take(&app, worker, queue).await;
+    assert_eq!(successor["workflow_id"], "protected-parent");
+    assert_ne!(successor["run_id"], parent["run_id"]);
+    assert_eq!(successor["arguments"], external(&replacement));
+    let (status, body) = prune(&parent["run_id"]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"][0]["external_payloads_deleted"], 1, "{body}");
+    assert!(!super::retention::object(&root, &result).exists());
+
+    let (status, body) = finish(&app, &successor, json!({"type":"continue_as_new"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let inherited = take(&app, worker, queue).await;
+    assert_eq!(inherited["workflow_id"], successor["workflow_id"]);
+    assert_ne!(inherited["run_id"], successor["run_id"]);
+    assert_eq!(inherited["arguments"], external(&replacement));
+    let (status, body) = prune(&successor["run_id"]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"][0]["external_payloads_deleted"], 0, "{body}");
+    assert!(super::retention::object(&root, &replacement).exists());
+    let (status, body) = finish(&app, &inherited, json!({"type":"complete_workflow","result":fixture["result"]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = prune(&inherited["run_id"]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"][0]["external_payloads_deleted"], 1, "{body}");
+    assert!(!super::retention::object(&root, &replacement).exists());
+    assert_eq!(unclaimed(&database).await, 1, "only the refused plain arguments remain unclaimed");
+    runtime.close().await;
+    database.remove().await;
+}
+
 /// One described command of `kind`, which must show only metadata.
 async fn described(app: &Router, workflow_id: &str, kind: &str) -> Value {
     let (status, body) = json_request(app, "GET", &format!("/api/workflows/{workflow_id}"), "operator-token", Value::Null).await;

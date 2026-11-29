@@ -81,7 +81,7 @@ impl Runtime {
             .filter_map(|(index, command)| {
                 let value = match command["type"].as_str() {
                     Some("complete_workflow" | "complete_update" | "record_side_effect") => &command["result"],
-                    Some("schedule_activity") => &command["arguments"],
+                    Some("schedule_activity" | "start_child_workflow" | "continue_as_new") => &command["arguments"],
                     _ => return None,
                 };
                 (value.get("external_payload").is_some() || value.get("external_storage").is_some())
