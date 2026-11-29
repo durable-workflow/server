@@ -802,8 +802,13 @@ impl Runtime {
                 .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "signal_codec_unavailable"))?;
             for check in checks {
                 match check {
-                    Check::Decode { field, blob } if codec.decode(&blob).is_err() => return Err(invalid(&field, UNDECODABLE)),
-                    Check::Decode { .. } => {}
+                    Check::Decode { field, blob, allow_protected } => {
+                        if allow_protected && let Some(protected) = crate::codec::protected_frame(&blob) {
+                            protected.map_err(|error| invalid(&field, &error.to_string()))?;
+                        } else if codec.decode(&blob).is_err() {
+                            return Err(invalid(&field, UNDECODABLE));
+                        }
+                    }
                     Check::Refuse(error) => return Err(error),
                 }
             }
@@ -829,7 +834,7 @@ impl Runtime {
     }
 
     /// Refuses an envelope blob the codec cannot decode, with PHP's message.
-    async fn decodable(&self, blob: &Value) -> Result<()> {
+    async fn decodable(&self, blob: &Value, allow_protected: bool) -> Result<()> {
         let Some(blob) = blob.as_str().map(str::to_owned) else {
             return Ok(());
         };
@@ -837,6 +842,9 @@ impl Runtime {
             .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "signal_codec_unavailable"))?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            if allow_protected && let Some(protected) = crate::codec::protected_frame(&blob) {
+                return protected.map_err(|error| super::input_envelope::undecodable(&blob, &error));
+            }
             let codec = crate::codec::ValueCodec::new()
                 .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "signal_codec_unavailable"))?;
             codec.decode(&blob).map(drop).map_err(|error| super::input_envelope::undecodable(&blob, &error))
@@ -893,7 +901,7 @@ impl Runtime {
             Some(blob) => body["input"] = json!({"codec": "avro", "blob": blob}),
             // PHP 2.5.14 answers an undecodable start blob with a 500
             // (server#601); native refuses it as PHP's signal does.
-            None => self.decodable(&body["input"]["blob"]).await?,
+            None => self.decodable(&body["input"]["blob"], !bridge).await?,
         }
         let memo =
             super::memos::prepare_initial(self.signal_codec.clone(), body["memo"].clone()).await?;
@@ -916,7 +924,7 @@ impl Runtime {
                 None => {
                     external = self.prepare_external(&body["input"]).await?;
                     if external.is_none() {
-                        self.decodable(&body["input"]["blob"]).await?;
+                        self.decodable(&body["input"]["blob"], false).await?;
                     }
                 }
             }
@@ -1051,7 +1059,7 @@ impl Runtime {
                     "reason":"message_stream_external_payload_unavailable"}),
             });
         }
-        self.decodable(&body["input"]["blob"]).await?;
+        self.decodable(&body["input"]["blob"], false).await?;
         super::envelope(body, "input")
     }
 

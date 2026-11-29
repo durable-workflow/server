@@ -1,0 +1,10 @@
+{
+  "input": {
+    "codec": "avro",
+    "blob": "wwELpww/1sMRygIseGNoYWNoYTIwcG9seTEzMDUtaWV0ZhZjb25mb3JtYW5jZTAAAQIDBAUGBwgJCgsMDQ4PEBESExQVFhduXcPt3K0t2C4RcyrKwUjOgTMzXdeY9nSFD29LssJSCqah+UkbvmYJQiZ7/aJ1FrWHjOnV5CH6hQ=="
+  },
+  "result": {
+    "codec": "avro",
+    "blob": "wwELpww/1sMRygIseGNoYWNoYTIwcG9seTEzMDUtaWV0ZhZjb25mb3JtYW5jZTAYGRobHB0eHyAhIiMkJSYnKCkqKywtLi+KAZMLmX9Qh5LG88uKiw7JbYe1l6dSqtl2sYWQzPPu8t/y79dnNjMPPaA3IVJA4XBvzpDhm9CyqZ9mgxHiMiIbdfK2X78I9A=="
+  }
+}
