@@ -6,7 +6,7 @@ use super::transaction::{ChildSummaryChange, Transaction};
 use super::{
     Result,
     backend::Backend,
-    envelope, refuse,
+    envelope, external_resolution::PreparedExternal, refuse,
     store::{Store, id, now},
     text, wire,
 };
@@ -60,7 +60,7 @@ fn requested_id(command: &Value) -> Result<Option<&str>> {
     })
 }
 
-pub(super) fn validate_child(command: &Value) -> Result<()> {
+pub(super) fn validate_child(command: &Value, protected_arguments: bool) -> Result<()> {
     super::selections::fields(
         command,
         &[
@@ -105,7 +105,9 @@ pub(super) fn validate_child(command: &Value) -> Result<()> {
         ));
     }
     policies(command)?;
-    envelope(command, "arguments")?;
+    if !protected_arguments {
+        envelope(command, "arguments")?;
+    }
     // A deadline or backoff too far away for a timestamp is refused, as a
     // timer delay or an activity backoff is (PHP's Carbon wraps it).
     let now = now();
@@ -355,6 +357,7 @@ where
         command: &Value,
         sequence: i64,
         stale_after: i64,
+        prepared: Option<&PreparedExternal>,
     ) -> Result<StartedChild> {
         let parent_run = DB::string(parent, "id")?;
         let parent_instance = DB::string(parent, "workflow_instance_id")?;
@@ -369,7 +372,6 @@ where
             .map_or(Ok(DB::string(parent, "queue")?), |_| {
                 text(command, "queue").map(str::to_owned)
             })?;
-        let arguments = envelope(command, "arguments")?;
         let policies = policies(command)?;
         let requested = requested_id(command)?;
         let child_instance = requested.map_or_else(id, str::to_owned);
@@ -399,6 +401,12 @@ where
             }
             Self::assert_timeout_cleanup_worker(tx, namespace.as_deref().unwrap_or("default"), &queue, stale_after).await?;
         }
+        let arguments = if let Some(prepared) = prepared {
+            Self::claim_external_for(tx, namespace.as_deref().unwrap_or("default"), &prepared.reference, &prepared.uri).await?;
+            prepared.stored()
+        } else {
+            envelope(command, "arguments")?
+        };
         let inserted = Self::query("INSERT INTO workflow_instances(id,namespace,workflow_type,workflow_class,current_run_id,run_count,started_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,1,$6,$7,$8)")
             .bind(&child_instance).bind(namespace.as_deref()).bind(workflow_type).bind(workflow_type).bind(&child_run).bind(DB::bind_time(started_at)).bind(DB::bind_time(started_at)).bind(DB::bind_time(started_at)).execute(&mut **tx).await;
         match inserted {

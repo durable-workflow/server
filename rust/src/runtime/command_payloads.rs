@@ -37,7 +37,7 @@ pub(super) fn invalid(field: &str, message: &str) -> RuntimeError {
 
 /// One check, in PHP's order: a blob to decode, or a refusal already known.
 pub(super) enum Check {
-    Decode { field: String, blob: String },
+    Decode { field: String, blob: String, allow_protected: bool },
     Refuse(RuntimeError),
 }
 
@@ -65,6 +65,9 @@ pub(super) fn checks(body: &Value) -> Vec<Check> {
         for field in *fields {
             let path = format!("commands.{index}.{field}");
             let strict = STRICT.contains(&(kind, *field));
+            let allow_protected = matches!((kind, *field),
+                ("complete_workflow" | "complete_update" | "record_side_effect", "result")
+                | ("schedule_activity" | "start_child_workflow" | "continue_as_new", "arguments"));
             let not_payload = || {
                 Check::Refuse(invalid(
                     &path,
@@ -73,7 +76,7 @@ pub(super) fn checks(body: &Value) -> Vec<Check> {
             };
             match &command[*field] {
                 Value::Null => {}
-                Value::String(blob) => checks.push(Check::Decode { field: path.clone(), blob: blob.clone() }),
+                Value::String(blob) => checks.push(Check::Decode { field: path.clone(), blob: blob.clone(), allow_protected }),
                 Value::Object(envelope) if envelope.contains_key("codec") => {
                     if let Some(message) = codec_refusal(&envelope["codec"]) {
                         checks.push(Check::Refuse(invalid(&format!("{path}.codec"), &message)));
@@ -100,7 +103,7 @@ pub(super) fn checks(body: &Value) -> Vec<Check> {
                         checks.push(Check::Refuse(invalid(&format!("{path}.blob"), "The payload envelope blob must be a string.")));
                         return checks;
                     };
-                    checks.push(Check::Decode { field: format!("{path}.blob"), blob: blob.to_owned() });
+                    checks.push(Check::Decode { field: format!("{path}.blob"), blob: blob.to_owned(), allow_protected });
                 }
                 _ if strict => {
                     checks.push(not_payload());
@@ -122,7 +125,7 @@ mod tests {
         checks(&body)
             .into_iter()
             .map(|check| match check {
-                Check::Decode { field, blob } => format!("decode {field} {blob}"),
+                Check::Decode { field, blob, .. } => format!("decode {field} {blob}"),
                 Check::Refuse(RuntimeError::Protocol { response, .. }) => format!("refuse {}", response["errors"]),
                 Check::Refuse(other) => panic!("{other:?}"),
             })

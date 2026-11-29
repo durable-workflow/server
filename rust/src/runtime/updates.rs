@@ -16,13 +16,67 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+/// The intact frame is used for pre-accept validation. After admission the
+/// original reference, when present, keeps that frame in durable history.
+pub(super) enum PreparedUpdate {
+    Plain(PreparedControlArguments),
+    Protected { frame: String, stored: Option<String> },
+}
+
+pub(super) type UpdateExternalClaim = (crate::external_payload::Reference, String);
+
+pub(super) fn protected_update_arguments(arguments: &str) -> bool {
+    arguments.starts_with(super::external_resolution::STORED_PREFIX)
+        || crate::codec::protected_prefix(arguments.as_bytes())
+}
+
+impl PreparedUpdate {
+    fn frame(&self) -> &str {
+        match self {
+            Self::Plain(plain) => &plain.arguments,
+            Self::Protected { frame, .. } => frame,
+        }
+    }
+
+    fn arguments(&self) -> &str {
+        match self {
+            Self::Protected { stored: Some(stored), .. } => stored,
+            _ => self.frame(),
+        }
+    }
+
+    fn command(&self) -> &str {
+        match self {
+            Self::Plain(plain) => &plain.command,
+            _ => self.arguments(),
+        }
+    }
+
+    fn plain_values(&self) -> Option<&[crate::codec::Value]> {
+        match self {
+            Self::Plain(plain) => Some(&plain.values),
+            _ => None,
+        }
+    }
+
+    fn digest(&self, name: &str, run: Option<&str>) -> String {
+        match self.plain_values() {
+            Some(values) => super::command_intent::digest("update", name, values, run),
+            None => super::command_intent::protected_digest(
+                "update", name, &[&super::command_intent::payload_identity(self.frame())], run,
+            ),
+        }
+    }
+}
+
 /// What `rejectUpdateCommand` records for one refused update.
 struct UpdateRejection<'a, R> {
     workflow_id: &'a str,
     instance: &'a R,
     run: &'a R,
     name: &'a str,
-    prepared: &'a PreparedControlArguments,
+    prepared: &'a PreparedUpdate,
+    intent: Option<&'a str>,
     request_id: Option<&'a str>,
     context: Option<Value>,
     reason: &'static str,
@@ -342,11 +396,11 @@ where
         selected_run: Option<&str>,
         name: &str,
         body: Value,
-        prepared: PreparedControlArguments,
+        prepared: PreparedUpdate,
         context: Option<Value>,
         codec: Arc<Semaphore>,
         limits: super::memo_limits::StructuralLimits,
-        external: Option<&super::external_resolution::PreparedExternal>,
+        external: Option<&UpdateExternalClaim>,
         bridge: Option<&super::bridge_adapters::BridgeKey<'_>>,
     ) -> Result<(StatusCode, Value)> {
         self.admit_update(workflow_id, selected_run, name, body, prepared, context, codec, limits, external, None, bridge)
@@ -362,11 +416,11 @@ where
         selected_run: Option<&str>,
         name: &str,
         body: Value,
-        prepared: PreparedControlArguments,
+        prepared: PreparedUpdate,
         context: Option<Value>,
         codec: Arc<Semaphore>,
         limits: super::memo_limits::StructuralLimits,
-        external: Option<&super::external_resolution::PreparedExternal>,
+        external: Option<&UpdateExternalClaim>,
         approval: Option<Approval>,
         bridge: Option<&super::bridge_adapters::BridgeKey<'_>>,
     ) -> Result<(StatusCode, Value)> {
@@ -394,7 +448,11 @@ where
         // caller may send.
         let request_id = bridge.map(|key| key.identity.as_str()).or_else(|| request["request_id"].as_str());
         let key = if bridge.is_none() { super::command_intent::caller_key(&request) } else { None };
-        let digest = key.map(|_| super::command_intent::digest("update", name, &prepared.values, selected_run));
+        let protected = prepared.plain_values().is_none();
+        let digest = key.map(|_| prepared.digest(name, selected_run));
+        if protected && key.is_none() {
+            return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "update_validation_request_id_required"));
+        }
         // PHP waits for acceptance unless the request asks for completion.
         let wait_for = request["wait_for"].as_str().unwrap_or("accepted");
         let timeout = super::laravel_validation::integer(&request["wait_timeout_seconds"]);
@@ -414,10 +472,13 @@ where
             None => None,
         };
         // A retained answer must not acquire the retry's payload reference.
-        if keyed.is_none()
-            && let Some(prepared) = external
+        if !protected && keyed.is_none()
+            && let Some((reference, uri)) = external
         {
-            self.claim_external_in(&mut tx, &prepared.reference, &prepared.uri).await?;
+            self.claim_external_in(&mut tx, reference, uri).await?;
+        }
+        if protected && matches!(keyed, Some((_, None))) {
+            return Err(super::command_intent::ambiguous_key(workflow_id));
         }
         if let (Some((command, retained)), Some(digest)) = (&keyed, digest.as_deref())
             && super::command_intent::compare(retained.as_deref(), digest) == super::command_intent::Intent::Different
@@ -547,25 +608,31 @@ where
             // `ValidatedExternalWorkflowUpdateAdmission::preAdmissionValidation`:
             // a live run's declared update on a durable contract checks its
             // validator declaration before anything is recorded.
-            if active && declared && approval.is_none() && super::update_validation::durable_contract(&contract) {
+            let payload_limit = super::memo_limits::Exceeded::payload(limits.payload_bytes, prepared.frame());
+            if active && declared && approval.is_none()
+                && (protected && payload_limit.is_none() || !protected && super::update_validation::durable_contract(&contract))
+            {
                 let Some(validators) = contract.get("declared_update_validators") else {
                     let failure = super::update_validation::admission_failure(workflow_id, &run_id, name,
                         "update_validator_contract_missing",
                         "The durable workflow contract does not state whether this update has a validator.", false, None);
                     return Ok((StatusCode::CONFLICT, validation_response(failure, wait_for, context.as_ref(), name)));
                 };
-                if super::query_route::strings(validators).iter().any(|validator| validator == name) {
-                    match validate_arguments(&contract, "declared_update_contracts", name, &prepared.values,
-                        "unsupported_update_contract", "invalid_update_arguments")
-                    {
-                        Ok(()) => {}
-                        Err(super::RuntimeError::Refused { reason: "invalid_update_arguments", .. }) => {
-                            let failure = super::update_validation::admission_failure(workflow_id, &run_id, name,
-                                "invalid_update_arguments", &format!("Workflow update [{name}] argument validation failed."),
-                                false, Some(update_argument_errors(&contract, name, &prepared.values)));
-                            return Ok((StatusCode::UNPROCESSABLE_ENTITY, validation_response(failure, wait_for, context.as_ref(), name)));
+                let has_validator = super::query_route::strings(validators).iter().any(|validator| validator == name);
+                if protected || has_validator {
+                    if let Some(values) = prepared.plain_values() {
+                        match validate_arguments(&contract, "declared_update_contracts", name, values,
+                            "unsupported_update_contract", "invalid_update_arguments")
+                        {
+                            Ok(()) => {}
+                            Err(super::RuntimeError::Refused { reason: "invalid_update_arguments", .. }) => {
+                                let failure = super::update_validation::admission_failure(workflow_id, &run_id, name,
+                                    "invalid_update_arguments", &format!("Workflow update [{name}] argument validation failed."),
+                                    false, Some(update_argument_errors(&contract, name, values)));
+                                return Ok((StatusCode::UNPROCESSABLE_ENTITY, validation_response(failure, wait_for, context.as_ref(), name)));
+                            }
+                            Err(error) => return Err(error),
                         }
-                        Err(error) => return Err(error),
                     }
                     let Some(request_id) = request_id else {
                         let failure = super::update_validation::admission_failure(workflow_id, &run_id, name,
@@ -589,10 +656,12 @@ where
                         fingerprint,
                         name,
                         request_id,
-                        arguments: &prepared.arguments,
+                        arguments: prepared.frame(),
+                        protected,
+                        signal_contract: None,
                         context: context.as_ref(),
                     };
-                    return match self.validate_update(&request).await? {
+                    return match self.validate_command(&request).await? {
                         super::update_validation::Validation::Approved { task_id, input_hash } => {
                             let mut context = context.clone();
                             if let Some(context) = context.as_mut().filter(|context| context["server"]["metadata"].is_object()) {
@@ -607,7 +676,8 @@ where
                         super::update_validation::Validation::Rejected { failure, validation_errors } => {
                             let timeout = super::laravel_validation::integer(&request_body_timeout(&body));
                             self.record_validator_rejection(workflow_id, &run_id, name, &prepared, request_id,
-                                context.clone(), codec, failure, validation_errors, wait_for, timeout)
+                                context.clone(), codec, failure, validation_errors, wait_for, timeout,
+                                if protected { digest.as_deref() } else { None }, if protected { external } else { None })
                                 .await
                         }
                         super::update_validation::Validation::Failed(status, failure) => {
@@ -622,12 +692,12 @@ where
                 Some(("run_not_active", Some("rejected_not_active"), json!([])))
             } else if !declared {
                 Some(("unknown_update", Some("rejected_unknown_update"), json!([])))
-            } else {
+            } else if let Some(values) = prepared.plain_values() {
                 match validate_arguments(
                     &contract,
                     "declared_update_contracts",
                     name,
-                    &prepared.values,
+                    values,
                     "unsupported_update_contract",
                     "invalid_update_arguments",
                 ) {
@@ -638,16 +708,22 @@ where
                     }) => Some((
                         "invalid_update_arguments",
                         Some("rejected_invalid_arguments"),
-                        update_argument_errors(&contract, name, &prepared.values),
+                        update_argument_errors(&contract, name, values),
                     )),
                     Err(error) => return Err(error),
                 }
+            } else {
+                None
             };
             // `guardPendingUpdates`, then `guardPayloadSize` on the
             // serialized arguments: an admissible update over a structural
             // ceiling is rejected durably with the limit's message.
             let mut exceeded = None;
-            if rejection.is_none() {
+            if rejection.is_some() {
+                if protected {
+                    exceeded = payload_limit;
+                }
+            } else {
                 if limits.pending_updates.is_some() {
                     let pending = Self::scalar("SELECT COUNT(*) FROM workflow_updates WHERE workflow_run_id=$1 AND status='accepted'")
                         .bind(&run_id).fetch_one(&mut *tx).await
@@ -655,11 +731,16 @@ where
                     exceeded = super::memo_limits::Exceeded::pending_updates(limits.pending_updates, pending);
                 }
                 if exceeded.is_none() {
-                    exceeded = super::memo_limits::Exceeded::payload(limits.payload_bytes, &prepared.arguments);
+                    exceeded = payload_limit;
                 }
                 if let Some(exceeded) = &exceeded {
                     rejection = Some(("structural_limit_exceeded", None, json!({"arguments":[exceeded.message]})));
                 }
+            }
+            if protected && exceeded.is_none()
+                && let Some((reference, uri)) = external
+            {
+                self.claim_external_in(&mut tx, reference, uri).await?;
             }
             if let Some((reason, outcome, validation_errors)) = rejection {
                 let update_id = Self::reject_update(
@@ -671,6 +752,7 @@ where
                         run: &run,
                         name,
                         prepared: &prepared,
+                        intent: if protected { digest.as_deref() } else { None },
                         request_id,
                         context: context.clone(),
                         reason,
@@ -721,7 +803,7 @@ where
             let accepted_at = now();
             Self::query("INSERT INTO workflow_commands(id,workflow_instance_id,workflow_run_id,resolved_workflow_run_id,command_type,source,status,workflow_type,payload_codec,payload,command_sequence,message_sequence,accepted_at,context,request_id) VALUES ($1,$2,$3,$4,'update','control_plane','accepted',$5,'avro',$6,$7,$8,$9,$10,$11)")
                 .bind(&command_id).bind(workflow_id).bind(&run_id).bind(&run_id).bind(DB::string(&run, "workflow_type")?)
-                .bind(&prepared.command).bind(command_sequence).bind(message_sequence).bind(DB::bind_time(accepted_at))
+                .bind(prepared.command()).bind(command_sequence).bind(message_sequence).bind(DB::bind_time(accepted_at))
                 .bind(DB::document(&context.clone().unwrap_or_else(|| json!({"request":{"request_id":request_id},"update_name":name}))))
                 .bind(key.map(|key| super::command_intent::key_token("update", key)).as_deref().or(request_id)).execute(&mut *tx).await?;
             if let Some(digest) = digest.as_deref() {
@@ -729,7 +811,7 @@ where
             }
             Self::query("INSERT INTO workflow_updates(id,workflow_command_id,workflow_instance_id,workflow_run_id,resolved_workflow_run_id,update_name,status,command_sequence,payload_codec,arguments,accepted_at) VALUES ($1,$2,$3,$4,$5,$6,'accepted',$7,'avro',$8,$9)")
                 .bind(&update_id).bind(&command_id).bind(workflow_id).bind(&run_id).bind(&run_id).bind(name).bind(command_sequence)
-                .bind(&prepared.arguments).bind(DB::bind_time(accepted_at)).execute(&mut *tx).await?;
+                .bind(prepared.arguments()).bind(DB::bind_time(accepted_at)).execute(&mut *tx).await?;
             Self::query("UPDATE workflow_runs SET last_command_sequence=$1 WHERE id=$2")
                 .bind(command_sequence)
                 .bind(&run_id)
@@ -746,7 +828,7 @@ where
             };
             let mut accepted = json!({
                 "workflow_command_id":command_id,"update_id":update_id,"workflow_instance_id":workflow_id,
-                "workflow_run_id":run_id,"update_name":name,"arguments":wire(&prepared.arguments),
+                "workflow_run_id":run_id,"update_name":name,"arguments":wire(prepared.arguments()),
                 "ordering_state":if blocking.is_some() {"queued"} else {"ready"},
                 "queued_behind_command_id":queued_id,"queued_behind_command_sequence":queued_sequence,
                 "queued_behind_command_type":if blocking.is_some() {json!("signal")} else {Value::Null},
@@ -869,7 +951,7 @@ where
         workflow_id: &str,
         run_id: &str,
         name: &str,
-        prepared: &PreparedControlArguments,
+        prepared: &PreparedUpdate,
         request_id: &str,
         context: Option<Value>,
         codec: Arc<Semaphore>,
@@ -877,8 +959,15 @@ where
         validation_errors: Value,
         wait_for: &str,
         timeout: Option<i64>,
+        intent: Option<&str>,
+        external: Option<&UpdateExternalClaim>,
     ) -> Result<(StatusCode, Value)> {
         let task_id = failure["update_id"].as_str().unwrap_or_default().to_owned();
+        let rejection_reason = if failure["reason"] == "invalid_update_arguments" {
+            "invalid_update_arguments"
+        } else {
+            super::update_validation::VALIDATOR_REJECTED
+        };
         let mut tx = self.begin().await?;
         let instance = Self::query("SELECT current_run_id,last_message_sequence FROM workflow_instances WHERE id=$1 AND namespace=$2")
             .bind(workflow_id).bind(self.namespace.as_ref()).fetch_optional(&mut *tx).await?;
@@ -887,11 +976,21 @@ where
                 "The workflow run changed before the validator rejection could be recorded.");
             return Ok((status, validation_response(failure, wait_for, context.as_ref(), name)));
         };
+        if let Some(intent) = intent
+            && let Some((command, retained)) = Self::retained_command(&mut tx, workflow_id, "update", request_id).await?
+            && super::command_intent::compare(retained.as_deref(), intent) != super::command_intent::Intent::Same
+        {
+            return Err(super::command_intent::conflict(workflow_id, "update", &DB::string(&command, "id")?,
+                DB::optional_string(&command, "outcome")?.as_deref(), vec!["arguments"]));
+        }
         let recorded = Self::query("SELECT workflow_command_id FROM workflow_updates WHERE id=$1")
             .bind(&task_id).fetch_optional(&mut *tx).await?;
         let command_id = match recorded {
             Some(recorded) => DB::string(&recorded, "workflow_command_id")?,
             None => {
+                if let Some((reference, uri)) = external {
+                    self.claim_external_in(&mut tx, reference, uri).await?;
+                }
                 let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1").bind(run_id).fetch_one(&mut *tx).await?;
                 Self::reject_update(
                     &mut tx,
@@ -902,9 +1001,10 @@ where
                         run: &run,
                         name,
                         prepared,
+                        intent,
                         request_id: Some(request_id),
                         context: context.clone(),
-                        reason: super::update_validation::VALIDATOR_REJECTED,
+                        reason: rejection_reason,
                         outcome: Some("rejected_invalid_arguments"),
                         validation_errors,
                         exceeded: None,
@@ -927,12 +1027,16 @@ where
             ("outcome", json!("rejected_invalid_arguments")),
             ("update_id", json!(task_id)),
             ("update_status", json!("rejected")),
-            ("rejection_reason", json!(super::update_validation::VALIDATOR_REJECTED)),
+            ("rejection_reason", json!(rejection_reason)),
             ("wait_for", json!(wait_for)),
             ("wait_timed_out", json!(false)),
             ("wait_timeout_seconds", json!(timeout)),
         ] {
             failure[field] = value;
+        }
+        if intent.is_some() {
+            failure["request_id"] = json!(request_id);
+            failure["intent_verified"] = json!(true);
         }
         Ok((StatusCode::UNPROCESSABLE_ENTITY, validation_response(failure, wait_for, context.as_ref(), name)))
     }
@@ -950,6 +1054,7 @@ where
             run,
             name,
             prepared,
+            intent,
             request_id,
             context,
             reason,
@@ -965,17 +1070,15 @@ where
                 exceeded.fields(),
                 super::queries::empty_arguments(codec.clone()).await?,
             ),
-            None => (prepared.values.clone(), json!({}), prepared.arguments.clone()),
+            None => (prepared.plain_values().unwrap_or_default().to_vec(), json!({}), prepared.arguments().to_owned()),
         };
-        let payload = super::store::prepare_rejected_command(
-            codec,
-            name.to_owned(),
-            values,
-            validation_errors.clone(),
-            diagnostics,
-            "update_codec_unavailable",
-        )
-        .await?;
+        let payload = if exceeded.is_none() && prepared.plain_values().is_none() {
+            prepared.command().to_owned()
+        } else {
+            super::store::prepare_rejected_command(
+                codec, name.to_owned(), values, validation_errors.clone(), diagnostics, "update_codec_unavailable",
+            ).await?
+        };
         let command_id = id();
         let update_id = update_id.unwrap_or_else(id);
         let command_sequence = DB::number(run, "last_command_sequence")?
@@ -986,10 +1089,16 @@ where
             .ok_or_else(|| refuse(StatusCode::CONFLICT, "message_sequence_exhausted"))?;
         let rejected_at = now();
         let context = context.unwrap_or_else(|| json!({"request":{"request_id":request_id},"update_name":name}));
+        let key_token = intent.and(request_id).map(|key| super::command_intent::key_token("update", key));
         Self::query("INSERT INTO workflow_commands(id,workflow_instance_id,workflow_run_id,resolved_workflow_run_id,command_type,source,status,outcome,workflow_type,payload_codec,payload,rejection_reason,command_sequence,message_sequence,rejected_at,context,request_id) VALUES ($1,$2,$3,$4,'update','control_plane','rejected',$5,$6,'avro',$7,$8,$9,$10,$11,$12,$13)")
             .bind(&command_id).bind(workflow_id).bind(&run_id).bind(&run_id).bind(outcome).bind(DB::string(run, "workflow_type")?)
             .bind(&payload).bind(reason).bind(command_sequence).bind(message_sequence).bind(DB::bind_time(rejected_at))
-            .bind(DB::document(&context)).bind(request_id).execute(&mut **tx).await?;
+            .bind(DB::document(&context))
+            .bind(key_token.as_deref().or(request_id))
+            .execute(&mut **tx).await?;
+        if let Some(intent) = intent {
+            Self::record_command_intent(tx, &command_id, &DB::string(run, "namespace")?, intent).await?;
+        }
         Self::query("INSERT INTO workflow_updates(id,workflow_command_id,workflow_instance_id,workflow_run_id,resolved_workflow_run_id,update_name,status,outcome,command_sequence,payload_codec,arguments,validation_errors,rejection_reason,rejected_at,closed_at) VALUES ($1,$2,$3,$4,$5,$6,'rejected',$7,$8,'avro',$9,$10,$11,$12,$13)")
             .bind(&update_id).bind(&command_id).bind(workflow_id).bind(&run_id).bind(&run_id).bind(name).bind(outcome)
             .bind(command_sequence).bind(&arguments).bind(DB::document(&validation_errors)).bind(reason)
@@ -1126,6 +1235,7 @@ where
         worker: &DB::Row,
         workflow_type: &str,
         name: &str,
+        protected: bool,
     ) -> Result<bool> {
         let capabilities =
             DB::optional_document_row(worker, "capabilities")?.unwrap_or(Value::Null);
@@ -1139,6 +1249,7 @@ where
             && capabilities
                 .as_array()
                 .is_some_and(|names| names.iter().any(|value| value == "workflow_updates"))
+            && (!protected || super::update_validation::supports_protected_updates(&capabilities))
             && contracts[workflow_type]["updates"]
                 .as_array()
                 .is_some_and(|names| names.iter().any(|value| value == name)))
@@ -1165,6 +1276,7 @@ where
         task: &DB::Row,
         command: &Value,
         sequence: i64,
+        external: Option<&super::external_resolution::PreparedExternal>,
     ) -> Result<()> {
         let failure = (command["type"] == "fail_update")
             .then(|| update_failure(command))
@@ -1188,7 +1300,9 @@ where
         let worker = Self::query("SELECT status,last_heartbeat_at,supported_workflow_types,capabilities,workflow_command_contracts FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
             .bind(DB::string(task, "namespace")?).bind(DB::string(task,"lease_owner")?).fetch_optional(&mut **tx).await?
             .ok_or_else(|| refuse(StatusCode::CONFLICT, "update_worker_unavailable"))?;
-        if !Self::update_worker_supported(&worker, &DB::string(run, "workflow_type")?, &name)? {
+        let arguments = DB::string(&update, "arguments")?;
+        let protected = protected_update_arguments(&arguments);
+        if !Self::update_worker_supported(&worker, &DB::string(run, "workflow_type")?, &name, protected)? {
             return Err(refuse(StatusCode::CONFLICT, "update_worker_unavailable"));
         }
         let workflow_id = DB::string(run, "workflow_instance_id")?;
@@ -1225,6 +1339,12 @@ where
             "workflow_run_id":run_id,"update_name":name,"sequence":sequence
         });
         if let Some(failure) = failure {
+            let failure = if protected {
+                UpdateFailure { message: "Protected update execution failed.", exception_class: "ProtectedUpdateFailed",
+                    exception_type: None, ..failure }
+            } else {
+                failure
+            };
             let failure_id = id();
             let closed_at = now();
             Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,exception_class,message,non_retryable,handled,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'workflow_command',$3,'update',$4,$5,$6,CASE WHEN $7='true' THEN TRUE ELSE FALSE END,FALSE,'',0,'',$8,$9)")
@@ -1262,9 +1382,18 @@ where
             .execute(&mut **tx)
             .await?;
         } else {
-            let result = envelope(command, "result")?;
+            let result = if let Some(external) = external.filter(|payload| payload.protected) {
+                Self::claim_external_for(tx, &DB::string(run, "namespace")?, &external.reference, &external.uri).await?;
+                external.stored()
+            } else {
+                let result = envelope(command, "result")?;
+                if protected && !crate::codec::protected_prefix(result.as_bytes()) {
+                    return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "protected_update_result_required"));
+                }
+                result
+            };
             let mut applied = payload.clone();
-            applied["arguments"] = wire(&DB::string(&update, "arguments")?);
+            applied["arguments"] = wire(&arguments);
             Self::append(
                 tx,
                 &run_id,

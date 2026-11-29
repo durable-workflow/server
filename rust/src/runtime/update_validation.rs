@@ -18,6 +18,11 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 pub(super) const CAPABILITY: &str = "update_validation_tasks";
+pub(super) const PROTECTED_SIGNAL_CAPABILITY: &str = "protected_signal_validation_v1";
+pub(super) fn supports_protected_updates(capabilities: &Value) -> bool {
+    capabilities.as_array().is_some_and(|names| names.iter().any(|name| name == "protected_update_tasks_v1"))
+}
+
 const CONTRACT_FIELD: &str = "update_validators";
 const TERMINAL: [&str; 4] = ["approved", "rejected", "failed", "timed_out"];
 pub(super) const VALIDATOR_REJECTED: &str = "update_validator_rejected";
@@ -209,7 +214,7 @@ pub(super) enum Validation {
     Failed(StatusCode, Value),
 }
 
-/// The update a caller asked to validate.
+/// The command a caller asked to validate.
 pub(super) struct ValidationRequest<'a> {
     pub(super) workflow_id: &'a str,
     pub(super) run_id: &'a str,
@@ -220,7 +225,18 @@ pub(super) struct ValidationRequest<'a> {
     pub(super) name: &'a str,
     pub(super) request_id: &'a str,
     pub(super) arguments: &'a str,
+    pub(super) protected: bool,
     pub(super) context: Option<&'a Value>,
+    pub(super) signal_contract: Option<&'a Value>,
+}
+
+impl ValidationRequest<'_> {
+    fn matches(&self, worker: &Registration) -> bool {
+        match self.signal_contract {
+            Some(contract) => worker.serves_signal(self.workflow_type, self.compatibility, self.fingerprint, contract),
+            None => worker.serves(self.workflow_type, self.name, self.compatibility, self.fingerprint, self.protected),
+        }
+    }
 }
 
 /// `inputHash`: the codec and serialized arguments.
@@ -233,6 +249,8 @@ struct Registration {
     worker_id: String,
     fresh: bool,
     capable: bool,
+    protected: bool,
+    protected_signals: bool,
     workflow_types: Vec<String>,
     contracts: Value,
     build_id: Option<String>,
@@ -242,12 +260,23 @@ struct Registration {
 impl Registration {
     /// `workerMatchesRun` and the type, contract, build and fingerprint
     /// parts of `workerMatchesTask`.
-    fn serves(&self, workflow_type: &str, name: &str, compatibility: Option<&str>, fingerprint: Option<&str>) -> bool {
-        self.workflow_types.iter().any(|kind| kind == workflow_type)
+    fn serves(&self, workflow_type: &str, name: &str, compatibility: Option<&str>, fingerprint: Option<&str>, protected: bool) -> bool {
+        let command_field = if protected { "updates" } else { CONTRACT_FIELD };
+        (!protected || self.protected)
+            && self.workflow_types.iter().any(|kind| kind == workflow_type)
             && self.contracts[workflow_type].is_object()
-            && string_list(&self.contracts[workflow_type][CONTRACT_FIELD]).iter().any(|declared| declared == name)
+            && string_list(&self.contracts[workflow_type][command_field]).iter().any(|declared| declared == name)
             && compatibility.is_none_or(|required| self.build_id.as_deref() == Some(required))
             && fingerprint.is_none_or(|recorded| self.fingerprints[workflow_type].as_str() == Some(recorded))
+    }
+
+    fn serves_signal(&self, workflow_type: &str, compatibility: Option<&str>, fingerprint: Option<&str>, contract: &Value) -> bool {
+        self.protected_signals
+            && self.workflow_types.iter().any(|kind| kind == workflow_type)
+            && self.build_id.as_deref() == compatibility
+            && fingerprint.is_none_or(|recorded| self.fingerprints[workflow_type].as_str() == Some(recorded))
+            && self.contracts[workflow_type]["signal_contracts"].as_array()
+                .is_some_and(|entries| entries.contains(contract))
     }
 }
 
@@ -273,6 +302,8 @@ where
             worker_id: DB::string(row, "worker_id")?,
             fresh,
             capable: capabilities.as_array().is_some_and(|names| names.iter().any(|name| name == CAPABILITY)),
+            protected: supports_protected_updates(&capabilities),
+            protected_signals: capabilities.as_array().is_some_and(|names| names.iter().any(|name| name == PROTECTED_SIGNAL_CAPABILITY)),
             workflow_types: string_list(&DB::optional_document_row(row, "supported_workflow_types")?.unwrap_or(Value::Null)),
             contracts: DB::optional_document_row(row, "workflow_command_contracts")?.unwrap_or(Value::Null),
             build_id: DB::optional_string(row, "build_id")?.filter(|build| !build.is_empty()),
@@ -317,9 +348,12 @@ where
             return Ok(Some(("update_validation_capability_unsupported",
                 "Active workers do not advertise synchronous pre-accept update validation.", false)));
         }
-        if !workers.iter().any(|worker| worker.serves(request.workflow_type, request.name, request.compatibility, request.fingerprint)) {
+        if !workers.iter().any(|worker| request.matches(worker)) {
             return Ok(Some(("update_validator_worker_incompatible",
                 "Active workers do not advertise a validator-capable implementation matching this workflow run.", true)));
+        }
+        if request.signal_contract.is_some() {
+            return Ok(None);
         }
         // .github#232: a validator replays the run, so it must also register
         // every explicit parallel group policy the run's history records.
@@ -327,7 +361,7 @@ where
         for row in &rows {
             let worker = self.registration(row)?;
             if worker.fresh && worker.capable
-                && worker.serves(request.workflow_type, request.name, request.compatibility, request.fingerprint)
+                && request.matches(&worker)
                 && Self::group_policies_supported(&mut *connection, row, request.run_id).await?
             {
                 return Ok(None);
@@ -337,10 +371,52 @@ where
             "Active validator workers do not register every parallel group policy this workflow run's history records.", true)))
     }
 
+    pub(super) async fn validate_protected_signal(
+        &self, workflow_id: &str, name: &str, arguments: &str,
+        target: &super::signal_payloads::ProtectedSignalValidation,
+    ) -> Result<()> {
+        // The signal intake owns its retained command key. This round trip
+        // validates one immutable candidate and has no application effects.
+        let request_id = id();
+        let request = ValidationRequest {
+            workflow_id,
+            run_id: &target.run_id,
+            workflow_type: &target.workflow_type,
+            task_queue: &target.task_queue,
+            compatibility: target.compatibility.as_deref(),
+            fingerprint: target.fingerprint.as_deref(),
+            name,
+            request_id: &request_id,
+            arguments,
+            protected: true,
+            context: None,
+            signal_contract: Some(&target.contract),
+        };
+        if self.validation_route(&request).await?.is_some() {
+            return Err(refuse(StatusCode::CONFLICT, "protected_signal_validation_unavailable"));
+        }
+        match self.validate_command(&request).await? {
+            Validation::Approved { input_hash: hash, .. } if hash == input_hash(arguments) => Ok(()),
+            Validation::Approved { .. } => Err(super::signal_payloads::stale_validation()),
+            Validation::Rejected { .. } => Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_signal_arguments")),
+            Validation::Failed(status, _) => Err(refuse(status, "protected_signal_validation_failed")),
+        }
+    }
+
     /// `findOrCreateTask`: one task per run, update name and request id.
     async fn validation_task(&self, request: &ValidationRequest<'_>, input_hash: &str) -> Result<DB::Row> {
-        let key = sha256(&[self.namespace.as_ref(), request.run_id, request.name, request.request_id].join("\0"));
+        // An empty update name is reserved for Native's signal-validation
+        // rows. Update names must be non-empty, so earlier brokers cannot
+        // offer these rows to update validators.
+        let stored_name = if request.signal_contract.is_some() { "" } else { request.name };
+        let key = sha256(&[self.namespace.as_ref(), request.run_id, stored_name, request.request_id].join("\0"));
         let mut tx = self.begin().await?;
+        if request.signal_contract.is_some() {
+            let expired = now() - chrono::Duration::seconds(timeouts().0.max(timeouts().1).max(60));
+            Self::query("DELETE FROM workflow_update_validation_tasks WHERE namespace=$1 AND task_queue=$2 AND update_name='' AND created_at<$3")
+                .bind(self.namespace.as_ref()).bind(request.task_queue).bind(DB::bind_time(expired))
+                .execute(&mut *tx).await?;
+        }
         let existing = Self::query("SELECT * FROM workflow_update_validation_tasks WHERE idempotency_key=$1")
             .bind(&key)
             .fetch_optional(&mut *tx)
@@ -354,8 +430,8 @@ where
         Self::query("INSERT INTO workflow_update_validation_tasks(id,idempotency_key,namespace,workflow_instance_id,workflow_run_id,workflow_type,task_queue,compatibility,workflow_definition_fingerprint,update_name,request_id,input_hash,payload_codec,arguments,command_context,status,attempt_count,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'avro',$13,$14,'pending',0,$15,$16)")
             .bind(&task_id).bind(&key).bind(self.namespace.as_ref()).bind(request.workflow_id).bind(request.run_id)
             .bind(request.workflow_type).bind(request.task_queue).bind(request.compatibility).bind(request.fingerprint)
-            .bind(request.name).bind(request.request_id).bind(input_hash).bind(request.arguments)
-            .bind(request.context.map(DB::document)).bind(DB::bind_time(at)).bind(DB::bind_time(at))
+            .bind(stored_name).bind(request.request_id).bind(input_hash).bind(request.arguments)
+            .bind(request.signal_contract.or(request.context).map(DB::document)).bind(DB::bind_time(at)).bind(DB::bind_time(at))
             .execute(&mut *tx)
             .await?;
         let row = Self::query("SELECT * FROM workflow_update_validation_tasks WHERE id=$1")
@@ -367,7 +443,7 @@ where
     }
 
     /// `WorkflowUpdateValidationTaskBroker::validate`.
-    pub(super) async fn validate_update(&self, request: &ValidationRequest<'_>) -> Result<Validation> {
+    pub(super) async fn validate_command(&self, request: &ValidationRequest<'_>) -> Result<Validation> {
         let hash = input_hash(request.arguments);
         let task = self.validation_task(request, &hash).await?;
         let task_id = DB::string(&task, "id")?;
@@ -377,7 +453,7 @@ where
                 "The update request ID was already used with different arguments.", Map::new(), &task_id, false)));
         }
         if !TERMINAL.contains(&DB::string(&task, "status")?.as_str()) {
-            if let Some((reason, message, retryable)) = self.validation_route(request).await? {
+            if request.signal_contract.is_none() && let Some((reason, message, retryable)) = self.validation_route(request).await? {
                 return Ok(Validation::Failed(StatusCode::CONFLICT, broker_failure(
                     request.workflow_id, request.run_id, request.name, reason, message, Map::new(), &task_id, retryable)));
             }
@@ -427,7 +503,8 @@ where
             failure["failure_type"] = json!(kind);
         }
         failure["update_validation_attempt"] = json!(DB::number(task, "attempt_count")?);
-        if status == "rejected" && reason == VALIDATOR_REJECTED {
+        if status == "rejected" && (reason == VALIDATOR_REJECTED || request.protected && reason == "invalid_update_arguments"
+            || request.signal_contract.is_some() && reason == "invalid_signal_arguments") {
             return Ok(Validation::Rejected { failure, validation_errors: Value::Object(errors) });
         }
         let http = match status.as_str() {
@@ -489,7 +566,7 @@ where
         run_id: &str,
         input_hash: &str,
     ) -> Result<bool> {
-        Ok(Self::query("SELECT id FROM workflow_update_validation_tasks WHERE id=$1 AND workflow_run_id=$2 AND input_hash=$3 AND status='approved'")
+        Ok(Self::query("SELECT id FROM workflow_update_validation_tasks WHERE id=$1 AND workflow_run_id=$2 AND input_hash=$3 AND status='approved' AND update_name<>''")
             .bind(task_id).bind(run_id).bind(input_hash)
             .fetch_optional(&mut **tx)
             .await?
@@ -506,24 +583,33 @@ where
     }
 
     async fn validation_claim_candidates(
-        &self, tx: &mut Transaction<'_, DB>, queue: &str, at: chrono::DateTime<chrono::Utc>,
+        &self, tx: &mut Transaction<'_, DB>, queue: &str, at: chrono::DateTime<chrono::Utc>, supports_signal: bool,
         task_id: Option<&str>,
     ) -> Result<Vec<DB::Row>> {
+        let signals = i64::from(supports_signal);
+        let cutoff = DB::bind_time(at - chrono::Duration::seconds(timeouts().0));
         Ok(match task_id {
-            Some(id) => Self::query("SELECT * FROM workflow_update_validation_tasks WHERE namespace=$1 AND task_queue=$2 AND (status='pending' OR (status='leased' AND lease_expires_at<=$3)) AND id=$4")
+            Some(id) => Self::query("SELECT * FROM workflow_update_validation_tasks WHERE namespace=$1 AND task_queue=$2 AND (status='pending' OR (status='leased' AND lease_expires_at<=$3)) AND (update_name<>'' OR ($4=1 AND created_at>$5)) AND id=$6")
                 .bind(self.namespace.as_ref()).bind(queue).bind(DB::bind_time(at))
-                .bind(id).fetch_all(&mut **tx).await?,
-            None => Self::query("SELECT * FROM workflow_update_validation_tasks WHERE namespace=$1 AND task_queue=$2 AND (status='pending' OR (status='leased' AND lease_expires_at<=$3)) ORDER BY created_at,id LIMIT 25")
+                .bind(signals).bind(cutoff).bind(id).fetch_all(&mut **tx).await?,
+            None => Self::query("SELECT * FROM workflow_update_validation_tasks WHERE namespace=$1 AND task_queue=$2 AND (status='pending' OR (status='leased' AND lease_expires_at<=$3)) AND (update_name<>'' OR ($4=1 AND created_at>$5)) ORDER BY created_at,id LIMIT 25")
                 .bind(self.namespace.as_ref()).bind(queue).bind(DB::bind_time(at))
-                .fetch_all(&mut **tx).await?,
+                .bind(signals).bind(cutoff).fetch_all(&mut **tx).await?,
         })
     }
 
     fn validator_matches_task(worker: &Registration, task: &DB::Row) -> Result<bool> {
         let compatibility = DB::optional_string(task, "compatibility")?;
         let fingerprint = DB::optional_string(task, "workflow_definition_fingerprint")?;
-        Ok(worker.serves(&DB::string(task, "workflow_type")?, &DB::string(task, "update_name")?,
-            compatibility.as_deref(), fingerprint.as_deref()))
+        let workflow_type = DB::string(task, "workflow_type")?;
+        let name = DB::string(task, "update_name")?;
+        if name.is_empty() {
+            let contract = DB::document_row(task, "command_context")?;
+            return Ok(worker.serves_signal(&workflow_type, compatibility.as_deref(), fingerprint.as_deref(), &contract));
+        }
+        Ok(worker.serves(&workflow_type, &name,
+            compatibility.as_deref(), fingerprint.as_deref(),
+            super::updates::protected_update_arguments(&DB::string(task, "arguments")?)))
     }
 
     fn validation_offer_digest(task: &DB::Row) -> Result<[u8; 32]> {
@@ -547,9 +633,10 @@ where
         }
         let worker = self.registration(&row)?;
         if worker.fresh && worker.capable {
-            for task in self.validation_claim_candidates(&mut read, queue, now(), None).await? {
+            for task in self.validation_claim_candidates(&mut read, queue, now(), worker.protected_signals, None).await? {
                 if !Self::validator_matches_task(&worker, &task)?
-                    || !Self::group_policies_supported(&mut *read, &row, &DB::string(&task, "workflow_run_id")?).await?
+                    || !DB::string(&task, "update_name")?.is_empty()
+                        && !Self::group_policies_supported(&mut *read, &row, &DB::string(&task, "workflow_run_id")?).await?
                 {
                     continue;
                 }
@@ -590,11 +677,13 @@ where
         }
         let at = now();
         let target = tx.claim_only.clone();
-        let tasks = self.validation_claim_candidates(tx, task_queue, at, target.as_ref().map(|scope| scope.task_id.as_str())).await?;
+        let tasks = self.validation_claim_candidates(tx, task_queue, at, worker.protected_signals,
+            target.as_ref().map(|scope| scope.task_id.as_str())).await?;
         for task in tasks {
             // A validator replays the run (.github#232 policy eligibility).
             if !Self::validator_matches_task(&worker, &task)?
-                || !Self::group_policies_supported(&mut **tx, &row, &DB::string(&task, "workflow_run_id")?).await?
+                || !DB::string(&task, "update_name")?.is_empty()
+                    && !Self::group_policies_supported(&mut **tx, &row, &DB::string(&task, "workflow_run_id")?).await?
             {
                 continue;
             }
@@ -611,7 +700,14 @@ where
             }
             let task_id = DB::string(&task, "id")?;
             let attempt = attempt.saturating_add(1);
-            let expires = at + chrono::Duration::seconds(timeouts().1);
+            let lease_expires = at + chrono::Duration::seconds(timeouts().1);
+            let expires = if DB::string(&task, "update_name")?.is_empty() {
+                DB::optional_instant(&task, "created_at")?
+                    .map_or(at, |created| created + chrono::Duration::seconds(timeouts().0))
+                    .min(lease_expires)
+            } else {
+                lease_expires
+            };
             Self::query("UPDATE workflow_update_validation_tasks SET status='leased',attempt_count=$1,lease_owner=$2,lease_expires_at=$3,updated_at=$4 WHERE id=$5")
                 .bind(attempt).bind(&worker.worker_id)
                 .bind(DB::bind_time(expires))
@@ -734,6 +830,18 @@ where
             .fetch_one(&mut *connection)
             .await?;
         let run_id = DB::string(&task, "workflow_run_id")?;
+        if DB::string(&task, "update_name")?.is_empty() {
+            let contract = DB::document_row(&task, "command_context")?;
+            return Ok(json!({"task_kind":"update_validation","update_validation_task_id":task_id,
+                "update_validation_attempt":DB::number(&task, "attempt_count")?,
+                "workflow_id":DB::string(&task, "workflow_instance_id")?,"run_id":run_id,
+                "namespace":DB::string(&task, "namespace")?,"workflow_type":DB::string(&task, "workflow_type")?,
+                "task_queue":DB::string(&task, "task_queue")?,"payload_codec":"avro",
+                "signal_name":contract["name"],"protected_signal":{"contract":contract},
+                "signal_arguments":wire(&DB::string(&task, "arguments")?),
+                "lease_owner":DB::optional_string(&task, "lease_owner")?,
+                "lease_expires_at":super::task_queues::json_time(DB::optional_instant(&task, "lease_expires_at")?)}));
+        }
         // .github#215: the key is always present; null means no proved start.
         let mut payload = json!({"replay_clock":null});
         if let Some(run) = Self::query("SELECT id,workflow_instance_id,started_at,workflow_class,arguments,status,last_history_sequence FROM workflow_runs WHERE id=$1")
@@ -760,11 +868,24 @@ where
             // .github#215: the run's entry instant, as its workflow tasks carry it.
             payload["replay_clock"] = Self::replay_clock(&mut *connection, &run).await?.unwrap_or(Value::Null);
         }
+        let arguments = DB::string(&task, "arguments")?;
+        if super::updates::protected_update_arguments(&arguments) {
+            let started = Self::started_payload(connection, &run_id).await?;
+            let bound = if super::update_contracts::captured(&started) { None }
+                else { Self::bound_contract(connection, &run_id).await? };
+            let contract = super::update_contracts::effective(&started, bound.as_ref());
+            let name = DB::string(&task, "update_name")?;
+            let parameters = contract["declared_update_contracts"].as_array()
+                .and_then(|contracts| contracts.iter().find(|entry| entry["name"] == name));
+            payload["protected_update"] = json!({"contract":parameters,
+                "require_validator":string_list(&contract["declared_update_validators"]).iter().any(|validator| validator == &name)});
+            payload["namespace"] = json!(DB::string(&task, "namespace")?);
+        }
         let fields = json!({"task_kind":"update_validation","update_validation_task_id":task_id,"update_id":task_id,
             "update_validation_attempt":DB::number(&task, "attempt_count")?,
             "workflow_id":DB::string(&task, "workflow_instance_id")?,"run_id":run_id,
             "workflow_type":DB::string(&task, "workflow_type")?,"compatibility":DB::optional_string(&task, "compatibility")?,
-            "update_name":DB::string(&task, "update_name")?,"update_arguments":wire(&DB::string(&task, "arguments")?),
+            "update_name":DB::string(&task, "update_name")?,"update_arguments":wire(&arguments),
             "payload_codec":DB::string(&task, "payload_codec")?,"task_queue":DB::string(&task, "task_queue")?,
             "lease_owner":DB::optional_string(&task, "lease_owner")?,
             "lease_expires_at":super::task_queues::json_time(DB::optional_instant(&task, "lease_expires_at")?)});
@@ -801,6 +922,7 @@ where
         let status = DB::string(&task, "status")?;
         let current = DB::number(&task, "attempt_count")?;
         let lease_owner = DB::optional_string(&task, "lease_owner")?;
+        let signal = DB::string(&task, "update_name")?.is_empty();
         let guard = if TERMINAL.contains(&status.as_str()) {
             Some(if current != attempt || lease_owner.as_deref() != Some(owner) {
                 ("stale_update_validation_completion", "Update validation completion belongs to a stale delivery attempt.")
@@ -813,7 +935,10 @@ where
             Some(("update_validation_lease_owner_mismatch", "Update validation lease is owned by another worker."))
         } else if current != attempt {
             Some(("stale_update_validation_completion", "Update validation completion belongs to a stale delivery attempt."))
-        } else if DB::optional_instant(&task, "lease_expires_at")?.is_none_or(|expires| expires <= now()) {
+        } else if DB::optional_instant(&task, "lease_expires_at")?.is_none_or(|expires| expires <= now())
+            || signal && DB::optional_instant(&task, "created_at")?.is_none_or(|created| {
+                created + chrono::Duration::seconds(timeouts().0) <= now()
+            }) {
             Some(("update_validation_lease_expired", "Update validation task lease has expired."))
         } else {
             let worker = Self::query("SELECT * FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
@@ -821,8 +946,12 @@ where
                 .bind(owner)
                 .fetch_optional(&mut *tx)
                 .await?;
+            let protected = super::updates::protected_update_arguments(&DB::string(&task, "arguments")?);
             let fresh = match worker {
-                Some(worker) => self.registration(&worker)?.fresh,
+                Some(worker) => {
+                    let worker = self.registration(&worker)?;
+                    worker.fresh && (!(protected || signal) || worker.capable && Self::validator_matches_task(&worker, &task)?)
+                }
                 None => false,
             };
             (!fresh).then_some(("update_validator_worker_lost", "The validator worker is no longer active."))
@@ -842,19 +971,36 @@ where
                 answer["outcome"] = json!("approved");
             }
             Some(failure) => {
-                let reason = string_value(&failure["reason"]).unwrap_or(VALIDATOR_REJECTED).to_owned();
-                let rejected = reason == VALIDATOR_REJECTED;
-                let message = string_value(&failure["message"]).map(str::to_owned).unwrap_or_else(|| {
-                    if rejected { "The update validator rejected the request." } else { "Update validation failed." }.to_owned()
-                });
-                let errors = Value::Object(validation_errors(&failure["validation_errors"]));
+                let protected = super::updates::protected_update_arguments(&DB::string(&task, "arguments")?);
+                let supplied = string_value(&failure["reason"]).unwrap_or(VALIDATOR_REJECTED);
+                let (reason, message, failure_type, errors) = if signal {
+                    let (reason, message) = match supplied {
+                        "invalid_signal_arguments" => ("invalid_signal_arguments", "Protected signal argument validation failed."),
+                        _ => ("protected_signal_validation_failed", "Protected signal validation failed."),
+                    };
+                    (reason, message.to_owned(), None, Value::Object(Map::new()))
+                } else if protected {
+                    let (reason, message) = match supplied {
+                        VALIDATOR_REJECTED => (VALIDATOR_REJECTED, "The protected update validator rejected the request."),
+                        "invalid_update_arguments" => ("invalid_update_arguments", "Protected update argument validation failed."),
+                        _ => ("update_validation_worker_failed", "Protected update validation failed."),
+                    };
+                    (reason, message.to_owned(), None, Value::Object(Map::new()))
+                } else {
+                    let message = string_value(&failure["message"]).map(str::to_owned).unwrap_or_else(|| {
+                        if supplied == VALIDATOR_REJECTED { "The update validator rejected the request." } else { "Update validation failed." }.to_owned()
+                    });
+                    (supplied, message, string_value(&failure["type"]), Value::Object(validation_errors(&failure["validation_errors"])))
+                };
+                let rejected = reason == VALIDATOR_REJECTED || protected && reason == "invalid_update_arguments"
+                    || signal && reason == "invalid_signal_arguments";
                 let sql = if rejected {
                     "UPDATE workflow_update_validation_tasks SET status='rejected',rejection_reason=$1,rejection_message=$2,failure_type=$3,validation_errors=$4,rejected_at=$5,failed_at=NULL,lease_expires_at=NULL,updated_at=$6 WHERE id=$7"
                 } else {
                     "UPDATE workflow_update_validation_tasks SET status='failed',rejection_reason=$1,rejection_message=$2,failure_type=$3,validation_errors=$4,rejected_at=NULL,failed_at=$5,lease_expires_at=NULL,updated_at=$6 WHERE id=$7"
                 };
                 Self::query(sql)
-                    .bind(reason.as_str()).bind(message).bind(string_value(&failure["type"]))
+                    .bind(reason).bind(message).bind(failure_type)
                     .bind(DB::document(&errors)).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(task_id)
                     .execute(&mut *tx)
                     .await?;
@@ -1414,16 +1560,18 @@ mod tests {
             worker_id: "w".into(),
             fresh: true,
             capable: true,
+            protected: false,
+            protected_signals: false,
             workflow_types: vec!["t".into()],
             contracts: json!({"t":{"update_validators":["check"]}}),
             build_id: Some("b1".into()),
             fingerprints: json!({"t":"sha256:f"}),
         };
-        assert!(worker.serves("t", "check", None, None));
-        assert!(worker.serves("t", "check", Some("b1"), Some("sha256:f")));
-        assert!(!worker.serves("t", "other", None, None));
-        assert!(!worker.serves("u", "check", None, None));
-        assert!(!worker.serves("t", "check", Some("b2"), None));
-        assert!(!worker.serves("t", "check", None, Some("sha256:g")));
+        assert!(worker.serves("t", "check", None, None, false));
+        assert!(worker.serves("t", "check", Some("b1"), Some("sha256:f"), false));
+        assert!(!worker.serves("t", "other", None, None, false));
+        assert!(!worker.serves("u", "check", None, None, false));
+        assert!(!worker.serves("t", "check", Some("b2"), None, false));
+        assert!(!worker.serves("t", "check", None, Some("sha256:g"), false));
     }
 }

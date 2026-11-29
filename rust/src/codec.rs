@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::sync::OnceLock;
 mod ordered;
+mod protected;
+pub(crate) use protected::{PROTECTED_PREFIX_LEN, protected_frame, protected_prefix, validate_protected};
 mod validation;
 mod wire_order;
 pub use wire_order::OrderedValue;
@@ -96,6 +98,8 @@ pub enum CodecError {
     InvalidValue,
     #[error("non_finite_float: Avro Value doubles must be finite")]
     NonFiniteDouble,
+    #[error("payload_envelope_unsupported: malformed ProtectedValue frame")]
+    UnsupportedProtectedEnvelope,
 }
 
 /// The writer schema fingerprint of a Value single-object frame.
@@ -104,6 +108,9 @@ const VALUE_FINGERPRINT: [u8; 8] = [0xe2, 0xa3, 0x3d, 0xff, 0x55, 0x80, 0x22, 0x
 /// Published PHP's `CodecDecodeException` message for a blob that
 /// [`ValueCodec::decode`] refused: what the decoder saw, then a remediation.
 pub fn ingress_diagnosis(blob: &str, error: &CodecError) -> String {
+    if matches!(error, CodecError::UnsupportedProtectedEnvelope) {
+        return error.to_string();
+    }
     const SCHEMA: &str = "Provide a schema-conformant Avro Value datum.";
     let (detail, remediation) = match php_base64(blob) {
         Err(_) if looks_like_json(blob) => (

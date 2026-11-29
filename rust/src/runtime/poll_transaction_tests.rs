@@ -521,7 +521,7 @@ store_methods! {
                     assert_eq!(self.count_get(), 1);
                 }
                 self.finish_query(claimed["task"]["query_task_id"].as_str().unwrap(), json!({"lease_owner":"count-worker",
-                    "query_task_attempt":claimed["task"]["query_task_attempt"],"result":7}), false, &config).await.unwrap();
+                    "query_task_attempt":claimed["task"]["query_task_attempt"],"result":7}), false, &config, None).await.unwrap();
             };
             let (answer, ()) = tokio::join!(original, worker);
             let (status, answer) = answer.unwrap();

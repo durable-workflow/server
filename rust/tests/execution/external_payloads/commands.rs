@@ -10,6 +10,53 @@ async fn upload(router: &Router, blob: &str) -> Value {
     serde_json::from_slice::<Value>(&body).unwrap()["reference"].clone()
 }
 
+#[tokio::test]
+async fn both_protected_signal_with_start_references_share_one_transfer_slot() {
+    let fixture: Value = serde_json::from_str(include_str!("../../fixtures/protected-workflow-payloads-v1.json")).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (_database, _runtime, app) = setup(ExternalPayloadConfig::default(), &temp.path().join("objects")).await;
+    let (status, body) = json_request(&app, "POST", "/api/worker/register", "worker-token", json!({
+        "worker_id":"validator","task_queue":"typed","runtime":"python","supported_workflow_types":["echo"],
+        "supported_activity_types":[],"capabilities":["update_validation_tasks","protected_signal_validation_v1"],
+        "workflow_command_contracts":{"echo":{"signals":["go"],"signal_contracts":[{"name":"go","parameters":[]}]}}
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let input = upload(&app, fixture["input"]["blob"].as_str().unwrap()).await;
+    let signal = upload(&app, fixture["signal_input"]["blob"].as_str().unwrap()).await;
+    let external = |reference: &Value| json!({"codec":"avro","external_payload":reference});
+    let body = json!({"workflow_type":"echo","task_queue":"typed","input":external(&input),
+        "signal_input":external(&signal),"request_id":"same-slot"});
+    let intake = tokio::spawn({
+        let app = app.clone();
+        async move { json_request(&app, "POST", "/api/workflows/typed/signal-with-start/go", "operator-token", body).await }
+    });
+    let task = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let (status, poll) = json_request(&app, "POST", "/api/worker/workflow-tasks/poll", "worker-token", json!({
+                "worker_id":"validator","task_queue":"typed","timeout_seconds":1,"task_kinds":["update_validation"]
+            })).await;
+            assert_eq!(status, StatusCode::OK, "{poll}");
+            if poll["task"].is_object() {
+                break poll["task"].clone();
+            }
+        }
+    }).await.expect("the two verified inputs leave the transfer slot available");
+    assert_eq!(task["signal_arguments"], external(&signal));
+    let download = format!("/api/external-payloads/v1/{}", signal["reference_id"].as_str().unwrap());
+    let (status, _, bytes) = tokio::time::timeout(Duration::from_secs(3),
+        request(&app, "GET", &download, "worker-token", "default", Some(&signal), Body::empty())).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+    assert_eq!(bytes.as_slice(), fixture["signal_input"]["blob"].as_str().unwrap().as_bytes());
+    let approve = format!("/api/worker/update-validation-tasks/{}/approve", task["update_validation_task_id"].as_str().unwrap());
+    let (status, body) = json_request(&app, "POST", &approve, "worker-token", json!({
+        "lease_owner":"validator","update_validation_attempt":task["update_validation_attempt"]
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, admitted) = intake.await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{admitted}");
+    assert_eq!(admitted["run_id"], task["run_id"]);
+}
+
 fn argument(value: &str) -> String {
     durable_workflow_server::codec::ValueCodec::new()
         .unwrap()
@@ -222,6 +269,332 @@ async fn signal_update_and_query_input_resolve_runtime_references_like_php() {
         assert_eq!(body["control_plane"]["reason"], reason, "{body}");
     }
     assert_eq!(unclaimed(&database).await, 1);
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn protected_query_releases_the_input_transfer_slot_before_waiting_for_a_result() {
+    let fixture: Value = serde_json::from_str(include_str!("../../fixtures/protected-workflow-payloads-v1.json")).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (database, runtime, app) = setup(ExternalPayloadConfig::default(), &temp.path().join("objects")).await;
+    waiting_run(&app, "protected-external-query", json!({
+        "worker_id":"query-worker","task_queue":"protected-external-query","runtime":"python",
+        "supported_workflow_types":["echo"],"supported_activity_types":[],
+        "capabilities":["query_tasks","protected_query_tasks_v1"],
+    })).await;
+    let input = upload(&app, fixture["query_input"]["blob"].as_str().unwrap()).await;
+    let asked = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            json_request(&app, "POST", "/api/workflows/protected-external-query/query/look", "operator-token",
+                json!({"input":{"codec":"avro","external_payload":input}})).await
+        })
+    };
+    let task = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (status, body) = json_request(&app, "POST", "/api/worker/query-tasks/poll", "worker-token",
+                json!({"worker_id":"query-worker","task_queue":"protected-external-query","timeout_seconds":0})).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            if !body["task"].is_null() {
+                break body["task"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("protected query task");
+    assert_eq!(task["query_arguments"], fixture["query_input"]);
+    let result = tokio::time::timeout(Duration::from_secs(2), upload(&app, fixture["query_result"]["blob"].as_str().unwrap()))
+        .await.expect("the waiting query must release the single transfer slot");
+    let (status, body) = json_request(&app, "POST",
+        &format!("/api/worker/query-tasks/{}/complete", task["query_task_id"].as_str().unwrap()),
+        "worker-token", json!({"lease_owner":"query-worker","query_task_attempt":task["query_task_attempt"],
+            "result_envelope":{"codec":"avro","external_payload":result}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, answer) = asked.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["result_envelope"], fixture["query_result"]);
+    assert!(answer["result"].is_null());
+    assert_eq!(unclaimed(&database).await, 2, "query bytes are retained inline until the task expires");
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn protected_update_retains_external_argument_and_result_references() {
+    let fixture: Value = serde_json::from_str(include_str!("../../fixtures/protected-workflow-payloads-v1.json")).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (database, runtime, app) = setup(ExternalPayloadConfig::default(), &temp.path().join("objects")).await;
+    let workflow = "protected-external-update";
+    let worker = "update-worker";
+    waiting_run(&app, workflow, json!({"worker_id":worker,"task_queue":workflow,
+        "runtime":"python","supported_workflow_types":["echo"],"supported_activity_types":[],
+        "capabilities":["workflow_updates","update_validation_tasks","protected_update_tasks_v1"],
+        "workflow_command_contracts":{"echo":{"updates":["set"],"update_validators":[]}}})).await;
+    let input = upload(&app, fixture["update_input"]["blob"].as_str().unwrap()).await;
+    let arguments = json!({"codec":"avro","external_payload":input});
+    let pending = {
+        let app = app.clone();
+        let arguments = arguments.clone();
+        tokio::spawn(async move {
+            json_request(&app, "POST", "/api/workflows/protected-external-update/update/set", "operator-token",
+                json!({"request_id":"external-key","input":arguments})).await
+        })
+    };
+    let (status, polled) = json_request(&app, "POST", "/api/worker/update-validation-tasks/poll", "worker-token",
+        json!({"worker_id":worker,"task_queue":workflow,"timeout_seconds":5})).await;
+    assert_eq!(status, StatusCode::OK, "{polled}");
+    let validation = &polled["task"];
+    assert_eq!(validation["update_arguments"], fixture["update_input"]);
+    let update_id = validation["update_id"].as_str().unwrap();
+    let (status, receipt) = json_request(&app, "POST", &format!("/api/worker/update-validation-tasks/{update_id}/approve"),
+        "worker-token", json!({"lease_owner":worker,"update_validation_attempt":validation["update_validation_attempt"]})).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let (status, receipt) = pending.await.unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+    assert_eq!(unclaimed(&database).await, 0);
+    let (status, polled) = json_request(&app, "POST", "/api/worker/workflow-tasks/poll", "worker-token",
+        json!({"worker_id":worker,"task_queue":workflow,"timeout_seconds":5})).await;
+    assert_eq!(status, StatusCode::OK, "{polled}");
+    let task = &polled["task"];
+    let result = upload(&app, fixture["update_result"]["blob"].as_str().unwrap()).await;
+    let envelope = json!({"codec":"avro","external_payload":result});
+    let (status, body) = json_request(&app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
+        "worker-token", json!({"lease_owner":worker,"workflow_task_attempt":task["workflow_task_attempt"],
+            "commands":[{"type":"complete_update","update_id":update_id,"result":envelope}]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, outcome) = json_request(&app, "GET", &format!("/api/workflows/{workflow}/updates/{update_id}"),
+        "operator-token", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{outcome}");
+    assert_eq!(outcome["result_envelope"], envelope);
+    assert!(outcome["result"].is_null());
+    assert_eq!(unclaimed(&database).await, 0);
+    let path = format!("/api/workflows/{workflow}/runs/{}/history", receipt["run_id"].as_str().unwrap());
+    let (status, history) = json_request(&app, "GET", &path, "operator-token", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    for kind in ["UpdateAccepted", "UpdateApplied"] {
+        let event = history["events"].as_array().unwrap().iter().find(|event| event["event_type"] == kind).unwrap();
+        assert_eq!(event["payload"]["arguments"], arguments);
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn protected_side_effect_retains_one_verified_reference_across_completion_retry_and_replay() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../fixtures/protected-workflow-payloads-v1.json"
+    )).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("objects");
+    let (database, runtime, app) = setup(ExternalPayloadConfig::default(), &root).await;
+    let worker = "effect-worker";
+    let workflow = "protected-external-effect";
+    let (status, body) = json_request(&app, "POST", "/api/worker/register", "worker-token",
+        json!({"worker_id":worker,"task_queue":workflow,"runtime":"python",
+            "supported_workflow_types":["echo"],"supported_activity_types":[]})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, run) = json_request(&app, "POST", "/api/workflows", "operator-token",
+        json!({"workflow_id":workflow,"workflow_type":"echo","task_queue":workflow,"input":fixture["input"]})).await;
+    assert_eq!(status, StatusCode::CREATED, "{run}");
+
+    let poll = || json_request(&app, "POST", "/api/worker/workflow-tasks/poll", "worker-token",
+        json!({"worker_id":worker,"task_queue":workflow,"timeout_seconds":0}));
+    let (status, delivery) = poll().await;
+    assert_eq!(status, StatusCode::OK, "{delivery}");
+    let task = &delivery["task"];
+    let complete_path = format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap());
+    let complete = |reference: &Value| json_request(&app, "POST", &complete_path, "worker-token",
+        completion(task, json!([
+            {"type":"record_side_effect","result":{"codec":"avro","external_payload":reference}},
+            {"type":"open_signal_wait","signal_name":"advance"}
+        ])));
+    let plain = upload(&app, &argument("ordinary side effect")).await;
+    let (status, body) = complete(&plain).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(unclaimed(&database).await, 1);
+
+    let original = fixture["side_effect_result"]["blob"].as_str().unwrap();
+    let reference = upload(&app, original).await;
+    for recorded in [true, false] {
+        let (status, body) = complete(&reference).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["recorded"], recorded);
+        if !recorded {
+            assert_eq!(body["reason"], "already_completed");
+        }
+    }
+    assert_eq!(unclaimed(&database).await, 1, "only the protected result is retained");
+    let (status, signaled) = json_request(&app, "POST", &format!("/api/workflows/{workflow}/signal/advance"),
+        "operator-token", json!({"input":fixture["signal_input"]})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{signaled}");
+    let (status, replay) = poll().await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    let history = replay["task"]["history_events"].as_array().expect("replay history");
+    let retained: Vec<_> = history.iter()
+        .filter(|event| event["event_type"] == "SideEffectRecorded").collect();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0]["payload"]["result"], json!({"codec":"avro","external_payload":reference}));
+    let path = format!("/api/external-payloads/v1/{}", reference["reference_id"].as_str().unwrap());
+    let (status, _, bytes) = request(&app, "GET", &path, "worker-token", "default", Some(&reference), Body::empty()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, original.as_bytes());
+
+    let finish = json!({"type":"complete_workflow","result":fixture["result"]});
+    let replay = &replay["task"];
+    let (status, body) = json_request(&app, "POST",
+        &format!("/api/worker/workflow-tasks/{}/complete", replay["task_id"].as_str().unwrap()),
+        "worker-token", completion(replay, json!([finish]))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, second) = json_request(&app, "POST", "/api/workflows", "operator-token",
+        json!({"workflow_id":"protected-other-effect","workflow_type":"echo","task_queue":workflow,
+            "input":fixture["input"]})).await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let (status, delivery) = poll().await;
+    assert_eq!(status, StatusCode::OK, "{delivery}");
+    let task = &delivery["task"];
+    assert_eq!(task["run_id"], second["run_id"]);
+    let (status, body) = json_request(&app, "POST",
+        &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
+        "worker-token", completion(task, json!([
+            {"type":"record_side_effect","result":{"codec":"avro","external_payload":reference}},
+            finish,
+        ]))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let prune = |run_id: Value| super::retention::ns_request(&app, "POST", "/api/system/retention/pass",
+        "default", json!({"run_ids":[run_id]}));
+    let (status, pass) = prune(run["run_id"].clone()).await;
+    assert_eq!(status, StatusCode::OK, "{pass}");
+    assert_eq!(pass["results"][0]["outcome"], "pruned", "{pass}");
+    assert_eq!(pass["results"][0]["external_payloads_deleted"], 0, "{pass}");
+    assert!(super::retention::object(&root, &reference).exists());
+    let (status, pass) = prune(second["run_id"].clone()).await;
+    assert_eq!(status, StatusCode::OK, "{pass}");
+    assert_eq!(pass["results"][0]["outcome"], "pruned", "{pass}");
+    assert_eq!(pass["results"][0]["external_payloads_deleted"], 1, "{pass}");
+    assert!(!super::retention::object(&root, &reference).exists());
+    assert_eq!(super::retention::registered(&database, &reference).await, 0);
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn protected_child_and_continue_as_new_keep_external_payloads_for_replay() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../fixtures/protected-workflow-payloads-v1.json"
+    )).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("objects");
+    let (database, runtime, app) = setup(ExternalPayloadConfig::default(), &root).await;
+    let worker = "protected-successor-worker";
+    let queue = "protected-successors";
+    let (status, body) = json_request(&app, "POST", "/api/worker/register", "worker-token",
+        json!({"worker_id":worker,"task_queue":queue,"runtime":"python",
+            "supported_workflow_types":["echo","child"],"supported_activity_types":[]})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, parent) = json_request(&app, "POST", "/api/workflows", "operator-token",
+        json!({"workflow_id":"protected-parent","workflow_type":"echo","task_queue":queue,"input":fixture["input"]})).await;
+    assert_eq!(status, StatusCode::CREATED, "{parent}");
+
+    async fn take(app: &Router, worker: &str, queue: &str) -> Value {
+        let (status, reply) = json_request(app, "POST", "/api/worker/workflow-tasks/poll", "worker-token",
+            json!({"worker_id":worker,"task_queue":queue,"timeout_seconds":0})).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert!(reply["task"].is_object(), "missing workflow task");
+        reply["task"].clone()
+    }
+
+    async fn finish(app: &Router, task: &Value, command: Value) -> (StatusCode, Value) {
+        json_request(app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
+            "worker-token", completion(task, json!([command]))).await
+    }
+
+    let external = |reference: &Value| json!({"codec":"avro","external_payload":reference});
+    let child_command = |arguments: Value| json!({"type":"start_child_workflow","workflow_type":"child",
+        "workflow_id":"protected-child","arguments":arguments,"retry_policy":{"max_attempts":2,"backoff_seconds":[0]}});
+    let prune = |run_id: &Value| super::retention::ns_request(&app, "POST", "/api/system/retention/pass",
+        "default", json!({"run_ids":[run_id]}));
+    let task = take(&app, worker, queue).await;
+    assert_eq!(task["run_id"], parent["run_id"]);
+
+    let plain = upload(&app, &argument("plain arguments")).await;
+    let (status, body) = finish(&app, &task, child_command(external(&plain))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let input = upload(&app, fixture["child_input"]["blob"].as_str().unwrap()).await;
+    let mut stale = task.clone();
+    stale["workflow_task_attempt"] = json!(task["workflow_task_attempt"].as_i64().unwrap() + 1);
+    let (status, body) = finish(&app, &stale, child_command(external(&input))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(unclaimed(&database).await, 2);
+
+    let (status, body) = finish(&app, &task, child_command(external(&input))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let first_child = take(&app, worker, queue).await;
+    assert_eq!(first_child["workflow_id"], "protected-child");
+    assert_eq!(first_child["arguments"], external(&input));
+    let (status, body) = finish(&app, &first_child, json!({"type":"fail_workflow","message":"retry",
+        "exception_type":"Retryable","exception_class":"Retryable","non_retryable":false})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let retry = take(&app, worker, queue).await;
+    assert_ne!(retry["run_id"], first_child["run_id"]);
+    assert_eq!(retry["workflow_id"], first_child["workflow_id"]);
+    assert_eq!(retry["arguments"], external(&input));
+    let (status, body) = prune(&first_child["run_id"]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"][0]["external_payloads_deleted"], 0, "{body}");
+    assert!(super::retention::object(&root, &input).exists());
+
+    let result_blob = fixture["child_result"]["blob"].as_str().unwrap();
+    let result = upload(&app, result_blob).await;
+    let (status, body) = finish(&app, &retry, json!({"type":"complete_workflow","result":external(&result)})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = prune(&retry["run_id"]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"][0]["external_payloads_deleted"], 1, "{body}");
+    assert!(!super::retention::object(&root, &input).exists());
+    let resumed = take(&app, worker, queue).await;
+    assert_eq!(resumed["run_id"], parent["run_id"]);
+    let completed = resumed["history_events"].as_array().unwrap().iter()
+        .find(|event| event["event_type"] == "ChildRunCompleted").unwrap();
+    assert_eq!(completed["payload"]["result"], external(&result));
+    assert_eq!(completed["payload"]["output"], external(&result));
+    let path = format!("/api/external-payloads/v1/{}", result["reference_id"].as_str().unwrap());
+    let (status, _, bytes) = request(&app, "GET", &path, "worker-token", "default", Some(&result), Body::empty()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, result_blob.as_bytes());
+
+    let (status, body) = finish(&app, &resumed, json!({"type":"continue_as_new","arguments":external(&plain)})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let replacement = upload(&app, fixture["continued_input"]["blob"].as_str().unwrap()).await;
+    let (status, body) = finish(&app, &resumed, json!({"type":"continue_as_new",
+        "arguments":external(&replacement)})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let successor = take(&app, worker, queue).await;
+    assert_eq!(successor["workflow_id"], "protected-parent");
+    assert_ne!(successor["run_id"], parent["run_id"]);
+    assert_eq!(successor["arguments"], external(&replacement));
+    let (status, body) = prune(&parent["run_id"]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"][0]["external_payloads_deleted"], 1, "{body}");
+    assert!(!super::retention::object(&root, &result).exists());
+
+    let (status, body) = finish(&app, &successor, json!({"type":"continue_as_new"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let inherited = take(&app, worker, queue).await;
+    assert_eq!(inherited["workflow_id"], successor["workflow_id"]);
+    assert_ne!(inherited["run_id"], successor["run_id"]);
+    assert_eq!(inherited["arguments"], external(&replacement));
+    let (status, body) = prune(&successor["run_id"]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"][0]["external_payloads_deleted"], 0, "{body}");
+    assert!(super::retention::object(&root, &replacement).exists());
+    let (status, body) = finish(&app, &inherited, json!({"type":"complete_workflow","result":fixture["result"]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = prune(&inherited["run_id"]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"][0]["external_payloads_deleted"], 1, "{body}");
+    assert!(!super::retention::object(&root, &replacement).exists());
+    assert_eq!(unclaimed(&database).await, 1, "only the refused plain arguments remain unclaimed");
     runtime.close().await;
     database.remove().await;
 }

@@ -2,20 +2,63 @@
 //!
 //! A signal whose arguments are above the namespace's external payload
 //! threshold is admitted by reference: native verifies the referenced blob
-//! and stores only the reference. Applying it needs the arguments themselves,
-//! as Core's `signalValueFromRecord` reads them back through
-//! `ExternalPayloads::payloadBlob`. The read happens before the transaction
-//! that applies the signal, because external storage is not reachable inside
-//! it: the blob is fetched and verified against its registered reference, and
-//! the signal value is computed. A value above the threshold is stored by
-//! reference too (`ExternalPayloads::externalizeForNamespace`), and
-//! `SignalApplied` records its envelope.
+//! and stores only the reference. Before applying it, Native verifies the
+//! registered object outside the transaction. Plain arguments are projected
+//! to the signal value and may get their own reference. A protected signal
+//! keeps the original argument envelope for the worker to open.
 use super::external_resolution::STORED_PREFIX;
+use super::store::PreparedControlArguments;
 use super::{Result, Runtime, refuse};
 use crate::external_payload::{REFERENCE_SCHEMA, Reference};
 use axum::http::StatusCode;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+/// An admitted signal's arguments. Native can normalize plain values, while
+/// an authenticated payload belongs to the caller and worker.
+pub(super) enum PreparedSignal {
+    Plain(PreparedControlArguments),
+    Protected { arguments: String, identity: String },
+}
+
+impl PreparedSignal {
+    pub(super) fn arguments(&self) -> &str {
+        match self {
+            Self::Plain(prepared) => &prepared.arguments,
+            Self::Protected { arguments, .. } => arguments,
+        }
+    }
+
+    pub(super) fn command(&self) -> &str {
+        match self {
+            Self::Plain(prepared) => &prepared.command,
+            Self::Protected { arguments, .. } => arguments,
+        }
+    }
+
+    pub(super) fn digest(&self, operation: &str, name: &str, run: Option<&str>) -> String {
+        match self {
+            Self::Plain(prepared) => super::command_intent::digest(operation, name, &prepared.values, run),
+            Self::Protected { identity, .. } => super::command_intent::protected_digest(operation, name, &[identity], run),
+        }
+    }
+}
+
+/// The unchanged target and contract a worker has to validate. A provisional
+/// start reserves its run ID for both attempts of the same atomic intake.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProtectedSignalValidation {
+    pub(super) run_id: String,
+    pub(super) workflow_type: String,
+    pub(super) task_queue: String,
+    pub(super) compatibility: Option<String>,
+    pub(super) fingerprint: Option<String>,
+    pub(super) contract: Value,
+}
+
+pub(super) fn stale_validation() -> super::RuntimeError {
+    refuse(StatusCode::CONFLICT, "protected_signal_validation_stale")
+}
 
 /// A signal's stored arguments, resolved for the transaction that applies it.
 pub(crate) struct ResolvedSignal {
@@ -23,10 +66,12 @@ pub(crate) struct ResolvedSignal {
     /// The stored reference this stands for; apply uses the resolution only
     /// while the signal still holds exactly this reference.
     pub(super) stored: String,
-    /// The verified Avro blob of the signal's arguments.
-    pub(super) arguments: String,
-    /// The signal value by reference, when it is above the threshold.
-    pub(super) value: Option<StoredValue>,
+    pub(super) payload: ResolvedSignalPayload,
+}
+
+pub(super) enum ResolvedSignalPayload {
+    Plain { arguments: String, value: Option<StoredValue> },
+    Protected,
 }
 
 /// A signal value the runtime stored by reference: claimed when it is
@@ -58,6 +103,9 @@ impl Runtime {
             return Ok(None);
         };
         let by_reference = stored.starts_with(STORED_PREFIX);
+        if !by_reference && crate::codec::protected_prefix(stored.as_bytes()) {
+            return Ok(None);
+        }
         let storage = self.value_storage().await?;
         // An inline signal in a namespace that stores nothing by reference is
         // applied as before, without any work here.
@@ -65,7 +113,14 @@ impl Runtime {
             return Ok(None);
         }
         let resolve = async {
-            let arguments = if by_reference { self.read_stored(&stored).await? } else { stored.clone() };
+            let arguments = if by_reference {
+                let Some(arguments) = self.read_stored(&stored).await? else {
+                    return Ok(Some(ResolvedSignal { signal_id, stored, payload: ResolvedSignalPayload::Protected }));
+                };
+                arguments
+            } else {
+                stored.clone()
+            };
             // Applying a signal is transition work: it never waits for read
             // codec capacity.
             let prepared = super::store::prepare_control_arguments(
@@ -80,7 +135,9 @@ impl Runtime {
                 Some((local, threshold)) => self.store_large_value(local, threshold, &prepared.value).await?,
                 None => None,
             };
-            Ok((by_reference || value.is_some()).then(|| ResolvedSignal { signal_id, stored: stored.clone(), arguments, value }))
+            Ok((by_reference || value.is_some()).then(|| ResolvedSignal {
+                signal_id, stored, payload: ResolvedSignalPayload::Plain { arguments, value },
+            }))
         };
         // One deadline covers the read and any write, as for uploads.
         tokio::time::timeout(self.external.timeout, resolve).await.map_err(|_| unavailable())?
@@ -95,33 +152,18 @@ impl Runtime {
             .map(|local| (local, super::payload_discovery::threshold(policy))))
     }
 
-    /// The Avro blob a stored native reference stands for, fetched from the
-    /// namespace's storage and verified against the registered reference.
-    async fn read_stored(&self, stored: &str) -> Result<String> {
-        use std::io::Read;
-        let value: Value = stored
-            .strip_prefix(STORED_PREFIX)
-            .and_then(|json| serde_json::from_str(json).ok())
+    /// Read a verified plain snapshot. A verified protected snapshot is all
+    /// the original reference needs to be reused.
+    async fn read_stored(&self, stored: &str) -> Result<Option<String>> {
+        let envelope = super::external_resolution::stored_envelope(stored)
             .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_signal_arguments"))?;
-        let reference = Reference::validate(&value)
-            .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_signal_arguments"))?;
-        let registered = self.external_payload_for_fetch(&reference).await?;
-        let mut snapshot = self.external_payload_storage(&registered.reference, &registered.uri)
-            .await?
-            .fetch(
-                registered.reference,
-                &registered.uri,
-                self.external.max_bytes,
-                std::env::temp_dir(),
-                self.external.workers.clone(),
-            )
-            .await
-            .map_err(super::external_transport::snapshot_error)?;
-        let mut blob = String::new();
-        snapshot
-            .read_to_string(&mut blob)
-            .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_signal_arguments"))?;
-        Ok(blob.trim().to_owned())
+        let mut payload = self.prepare_protected_boundary_external(&envelope).await?
+            .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_signal_arguments"))?;
+        if payload.protected {
+            Ok(None)
+        } else {
+            payload.blob().map(Some)
+        }
     }
 
     /// `externalizeForNamespace`: a value above the namespace's threshold is

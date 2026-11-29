@@ -40,6 +40,18 @@ pub(super) fn digest(command_type: &str, name: &str, arguments: &[Value], run: O
     format!("{VERSION}:{}", hex(&Sha256::digest(&out)))
 }
 
+/// A native opaque frame is compared by its verified wire bytes. The separate
+/// prefix keeps it distinct from every legacy typed argument list.
+pub(super) fn protected_digest(command_type: &str, name: &str, identities: &[&str], run: Option<&str>) -> String {
+    let arguments: Vec<_> = identities.iter().map(|value| Value::String((*value).to_owned())).collect();
+    // MySQL and MariaDB retain the version and digest in VARCHAR(71).
+    format!("p{}", digest(command_type, name, &arguments, run))
+}
+
+pub(super) fn payload_identity(blob: &str) -> String {
+    hex(&Sha256::digest(blob.as_bytes()))
+}
+
 /// `CommandIntent::canonical` for a protocol value.
 pub(super) fn canonical(value: &Value, out: &mut Vec<u8>) {
     match value {

@@ -1,6 +1,6 @@
 //! JSON display projection matching frozen PHP; Avro envelopes remain authoritative.
 use super::{Result, refuse};
-use crate::codec::{Value as Payload, ValueCodec};
+use crate::codec::{Value as Payload, ValueCodec, protected_frame};
 use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -62,6 +62,11 @@ pub(super) async fn describe(semaphore: Arc<Semaphore>, mut description: Value) 
                     StatusCode::SERVICE_UNAVAILABLE,
                     "stored_payload_exceeds_preview_budget",
                 ));
+            }
+            if let Some(frame) = protected_frame(blob) {
+                frame.map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "invalid_stored_payload"))?;
+                description[field] = json!({"$type":"protected","version":1});
+                continue;
             }
             let value = codec
                 .decode(blob)

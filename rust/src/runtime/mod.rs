@@ -287,6 +287,9 @@ pub enum RuntimeError {
     },
     #[error("protocol operation refused")]
     Protocol { status: StatusCode, response: Value },
+    /// Internal handoff from a rolled-back signal attempt to worker validation.
+    #[error("protected signal requires argument validation")]
+    ProtectedSignalValidation(Box<signal_payloads::ProtectedSignalValidation>),
     /// A transition waited longer than the transition queue deadline for its
     /// turn (Server #1355). Answered like any unavailable storage.
     #[error("transition queue deadline exceeded")]
@@ -329,7 +332,7 @@ impl RuntimeError {
             Self::Json(_) => "json",
             Self::Migration(_) => "migration",
             Self::TransitionQueueTimeout => "transition_queue_timeout",
-            Self::Refused { .. } | Self::Protocol { .. } => return None,
+            Self::Refused { .. } | Self::Protocol { .. } | Self::ProtectedSignalValidation(_) => return None,
         };
         let (code, number) = match self {
             Self::Database(sqlx::Error::Database(error)) => (
@@ -382,6 +385,7 @@ impl IntoResponse for RuntimeError {
                 return external_transport::typed_refusal(status, reason);
             }
             Self::Refused { status, reason } => (status, reason),
+            Self::ProtectedSignalValidation(_) => (StatusCode::CONFLICT, "protected_signal_validation_unavailable"),
             _ => {
                 // Database errors can contain stored payloads. Keep responses
                 // and logs bounded; never emit SQL bindings or auth values.
@@ -566,10 +570,16 @@ fn envelope(body: &Value, field: &str) -> Result<String> {
 /// `normalizeRecordSideEffectCommand`: published SDKs send a side effect's
 /// encoded result as a string, with an optional `payload_codec`. An Avro
 /// envelope is accepted too, as PHP's payload resolver does.
-fn side_effect_result(command: &Value) -> Result<String> {
+fn side_effect_result(
+    command: &Value,
+    external: Option<&external_resolution::PreparedExternal>,
+) -> Result<String> {
     let codec = &command["payload_codec"];
     if !codec.is_null() && codec != "avro" {
         return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "unsupported_payload_codec"));
+    }
+    if let Some(prepared) = external.filter(|prepared| prepared.protected) {
+        return Ok(prepared.stored());
     }
     match &command["result"] {
         Value::String(blob)

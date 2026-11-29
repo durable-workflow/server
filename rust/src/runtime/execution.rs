@@ -244,6 +244,7 @@ fn offer_refresh_failure(error: &super::RuntimeError) -> &'static str {
         super::RuntimeError::Migration(_) => "migration",
         super::RuntimeError::Protocol { .. } => "protocol",
         super::RuntimeError::TransitionQueueTimeout => "transition_queue_timeout",
+        super::RuntimeError::ProtectedSignalValidation(_) => "protected_signal_validation_unavailable",
     }
 }
 
@@ -802,8 +803,13 @@ impl Runtime {
                 .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "signal_codec_unavailable"))?;
             for check in checks {
                 match check {
-                    Check::Decode { field, blob } if codec.decode(&blob).is_err() => return Err(invalid(&field, UNDECODABLE)),
-                    Check::Decode { .. } => {}
+                    Check::Decode { field, blob, allow_protected } => {
+                        if allow_protected && let Some(protected) = crate::codec::protected_frame(&blob) {
+                            protected.map_err(|error| invalid(&field, &error.to_string()))?;
+                        } else if codec.decode(&blob).is_err() {
+                            return Err(invalid(&field, UNDECODABLE));
+                        }
+                    }
                     Check::Refuse(error) => return Err(error),
                 }
             }
@@ -829,7 +835,7 @@ impl Runtime {
     }
 
     /// Refuses an envelope blob the codec cannot decode, with PHP's message.
-    async fn decodable(&self, blob: &Value) -> Result<()> {
+    async fn decodable(&self, blob: &Value, allow_protected: bool) -> Result<()> {
         let Some(blob) = blob.as_str().map(str::to_owned) else {
             return Ok(());
         };
@@ -837,9 +843,30 @@ impl Runtime {
             .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "signal_codec_unavailable"))?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            if allow_protected && let Some(protected) = crate::codec::protected_frame(&blob) {
+                return protected.map_err(|error| super::input_envelope::undecodable(&blob, &error));
+            }
             let codec = crate::codec::ValueCodec::new()
                 .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "signal_codec_unavailable"))?;
             codec.decode(&blob).map(drop).map_err(|error| super::input_envelope::undecodable(&blob, &error))
+        })
+        .await
+        .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "signal_codec_unavailable"))?
+    }
+
+    /// Check an opaque frame where the ordinary route already handles plain values.
+    async fn check_protected_payload(&self, blob: &str) -> Result<bool> {
+        if !crate::codec::protected_prefix(blob.as_bytes()) {
+            return Ok(false);
+        }
+        let blob = blob.to_owned();
+        let permit = self.signal_codec.clone().acquire_owned().await
+            .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "signal_codec_unavailable"))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            crate::codec::validate_protected(blob.as_bytes())
+                .map(|()| true)
+                .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, "payload_envelope_unsupported"))
         })
         .await
         .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "signal_codec_unavailable"))?
@@ -893,11 +920,15 @@ impl Runtime {
             Some(blob) => body["input"] = json!({"codec": "avro", "blob": blob}),
             // PHP 2.5.14 answers an undecodable start blob with a 500
             // (server#601); native refuses it as PHP's signal does.
-            None => self.decodable(&body["input"]["blob"]).await?,
+            None => self.decodable(&body["input"]["blob"], !bridge).await?,
         }
         let memo =
             super::memos::prepare_initial(self.signal_codec.clone(), body["memo"].clone()).await?;
-        let external = self.prepare_external(&body["input"]).await?;
+        let external = if bridge {
+            self.prepare_external(&body["input"]).await?
+        } else {
+            self.prepare_protected_boundary_external(&body["input"]).await?
+        };
         Ok((body, memo, external))
     }
     /// `ActivityController::start`: validates like PHP, then starts the
@@ -916,7 +947,7 @@ impl Runtime {
                 None => {
                     external = self.prepare_external(&body["input"]).await?;
                     if external.is_none() {
-                        self.decodable(&body["input"]["blob"]).await?;
+                        self.decodable(&body["input"]["blob"], false).await?;
                     }
                 }
             }
@@ -1051,7 +1082,7 @@ impl Runtime {
                     "reason":"message_stream_external_payload_unavailable"}),
             });
         }
-        self.decodable(&body["input"]["blob"]).await?;
+        self.decodable(&body["input"]["blob"], false).await?;
         super::envelope(body, "input")
     }
 
@@ -1137,13 +1168,11 @@ impl Runtime {
         definition.schedule_id = Some(schedule_id);
         if definition.action.get("input").is_some_and(|input| !input.is_null()) {
             let arguments = super::envelope(&definition.action, "input")?;
-            super::queries::decode(
-                self.signal_codec.clone(),
-                arguments,
-                true,
-                "invalid_schedule_arguments",
-            )
-            .await?;
+            if !self.check_protected_payload(&arguments).await? {
+                super::queries::decode(
+                    self.signal_codec.clone(), arguments, true, "invalid_schedule_arguments",
+                ).await?;
+            }
         }
         match &*self.storage {
             Storage::Sqlite(store) => store.create_schedule(definition, created, paused).await,
@@ -1164,7 +1193,20 @@ impl Runtime {
     delegate!(schedule_history(schedule: &str, after: i64, limit: i64) -> Result<Value>);
     delegate!(edit_schedule(schedule: &str, operation: &str, note: Option<String>, context: Value) -> Result<Value>);
     delegate!(trigger_schedule(schedule: &str, overlap: Option<String>, context: Value) -> Result<Value>);
-    delegate!(update_schedule(schedule: &str, changes: super::schedules::Changes, context: Value) -> Result<Value>);
+    pub(crate) async fn update_schedule(
+        &self, schedule: &str, changes: super::schedules::Changes, context: Value,
+    ) -> Result<Value> {
+        if let Some(action) = changes.action.as_ref()
+            && let Some(blob) = action["input"]["blob"].as_str()
+        {
+            self.check_protected_payload(blob).await?;
+        }
+        match &*self.storage {
+            Storage::Sqlite(store) => store.update_schedule(schedule, changes, context).await,
+            Storage::Postgres(store) => store.update_schedule(schedule, changes, context).await,
+            Storage::MySql(store) => store.update_schedule(schedule, changes, context).await,
+        }
+    }
     delegate!(list_schedules(raw: Option<&str>, secret: &str) -> Result<Value>);
     delegate!(backfill_schedule(schedule: &str, range: super::schedule_backfill::Range, context: Value) -> Result<Value>);
     pub(crate) async fn signal(
@@ -1193,7 +1235,10 @@ impl Runtime {
         context: Option<Value>,
         bridge: Option<&super::bridge_adapters::BridgeKey<'_>>,
     ) -> Result<Value> {
-        let (body, prepared, external) = self.prepare_signal(name, body).await?;
+        let (body, prepared, mut external) = self.prepare_signal(name, body, bridge.is_none()).await?;
+        if let Some(payload) = &mut external {
+            payload.release_snapshot();
+        }
         match &*self.storage {
             Storage::Sqlite(store) => {
                 store
@@ -1251,18 +1296,35 @@ impl Runtime {
         &self,
         name: &str,
         body: Value,
-    ) -> Result<(Value, super::store::PreparedControlArguments, Option<super::external_resolution::PreparedExternal>)> {
+        allow_protected: bool,
+    ) -> Result<(Value, super::signal_payloads::PreparedSignal, Option<super::external_resolution::PreparedExternal>)> {
+        use super::signal_payloads::PreparedSignal;
         let body = super::start_request::normalized(body);
         super::input_envelope::transport(&body)?;
         super::laravel_validation::operation_name(name, "signal")?;
         super::command_requests::signal(&body)?;
         // `AvroPayloadEnvelopeResolver::resolve` with the namespace's storage:
         // a runtime external reference is checked, then kept by reference.
-        let mut external = self.prepare_external(&body["input"]).await?;
+        let mut external = if allow_protected {
+            self.prepare_protected_boundary_external(&body["input"]).await?
+        } else {
+            self.prepare_external(&body["input"]).await?
+        };
+        if let Some(payload) = &external && payload.protected {
+            let prepared = PreparedSignal::Protected {
+                arguments: payload.stored(),
+                identity: payload.reference.sha256.clone(),
+            };
+            return Ok((body, prepared, external));
+        }
         let arguments = match external.as_mut() {
             Some(prepared) => prepared.blob()?,
             None => self.command_arguments(&body).await?,
         };
+        if allow_protected && external.is_none() && self.check_protected_payload(&arguments).await? {
+            let identity = super::command_intent::payload_identity(&arguments);
+            return Ok((body, PreparedSignal::Protected { arguments, identity }, None));
+        }
         let mut prepared = super::store::prepare_control_arguments(
             self.signal_codec.clone(),
             name.to_owned(),
@@ -1274,7 +1336,7 @@ impl Runtime {
         if let Some(external) = &external {
             prepared.arguments = external.stored();
         }
-        Ok((body, prepared, external))
+        Ok((body, PreparedSignal::Plain(prepared), external))
     }
 
     /// `POST /api/workflows/{workflow_id}/signal-with-start/{signal_name}`
@@ -1292,8 +1354,14 @@ impl Runtime {
     ) -> Result<(StatusCode, Value)> {
         let body = super::start_request::normalized(body);
         let intake = super::signal_with_start::Intake::split(workflow_id, &body)?;
-        let (start, memo, start_external) = self.prepare_start(intake.start, false).await?;
-        let (signal, mut prepared, signal_external) = self.prepare_signal(name, intake.signal).await?;
+        let (start, memo, mut start_external) = self.prepare_start(intake.start, false).await?;
+        if let Some(payload) = &mut start_external {
+            payload.release_snapshot();
+        }
+        let (signal, prepared, mut signal_external) = self.prepare_signal(name, intake.signal, true).await?;
+        if let Some(payload) = &mut signal_external {
+            payload.release_snapshot();
+        }
         let request = super::signal_with_start::Request {
             workflow_id,
             name,
@@ -1307,9 +1375,9 @@ impl Runtime {
         };
         let (codec, limits) = (self.transition_codec.clone(), self.structural);
         match &*self.storage {
-            Storage::Sqlite(store) => store.signal_with_start(&request, &mut prepared, codec, limits).await,
-            Storage::Postgres(store) => store.signal_with_start(&request, &mut prepared, codec, limits).await,
-            Storage::MySql(store) => store.signal_with_start(&request, &mut prepared, codec, limits).await,
+            Storage::Sqlite(store) => store.signal_with_start(&request, &prepared, codec, limits).await,
+            Storage::Postgres(store) => store.signal_with_start(&request, &prepared, codec, limits).await,
+            Storage::MySql(store) => store.signal_with_start(&request, &prepared, codec, limits).await,
         }
     }
 
@@ -1431,23 +1499,29 @@ impl Runtime {
         super::input_envelope::transport(&body)?;
         super::laravel_validation::operation_name(name, "update")?;
         super::command_requests::update(&body)?;
-        // PHP bounds update arguments by its structural payload ceiling,
-        // which rejects them durably, not by a request budget. A runtime
-        // external reference is resolved to its bytes, which the update
-        // keeps inline (`resolveToArray`).
-        let mut external = self.prepare_external(&body["input"]).await?;
+        let mut external = if bridge.is_none() {
+            self.prepare_protected_boundary_external(&body["input"]).await?
+        } else {
+            self.prepare_external(&body["input"]).await?
+        };
         let arguments = match external.as_mut() {
             Some(prepared) => prepared.blob()?,
             None => self.command_arguments(&body).await?,
         };
-        let prepared = super::store::prepare_control_arguments(
-            self.signal_codec.clone(),
-            name.to_owned(),
-            arguments,
-            "invalid_update_arguments",
-            true,
-        )
-        .await?;
+        let prepared = if bridge.is_none() && self.check_protected_payload(&arguments).await? {
+            super::updates::PreparedUpdate::Protected {
+                frame: arguments,
+                stored: external.as_ref().map(|payload| payload.stored()),
+            }
+        } else {
+            super::updates::PreparedUpdate::Plain(super::store::prepare_control_arguments(
+                self.signal_codec.clone(), name.to_owned(), arguments, "invalid_update_arguments", true,
+            ).await?)
+        };
+        // Validation and completion can wait for a worker that needs the
+        // same transfer slot. The verified registry identity is sufficient
+        // for the transaction to claim the original reference.
+        let external = external.map(|payload| (payload.reference, payload.uri));
         match &*self.storage {
             Storage::Sqlite(store) => {
                 store
@@ -1495,9 +1569,10 @@ impl Runtime {
         }
         // Like PHP's AvroPayloadEnvelopeResolver, plain values are encoded
         // as the query's arguments. A runtime external reference is claimed
-        // and resolved to its bytes, which the query carries inline.
+        // for a plain query. A query copies only bounded, verified bytes into
+        // its transient task. A protected upload keeps its staging expiry.
         let mut external = match input {
-            Some(_) => self.prepare_external(&body["input"]).await?,
+            Some(_) => self.prepare_protected_boundary_external(&body["input"]).await?,
             None => None,
         };
         let arguments = match (input, external.as_mut()) {
@@ -1505,22 +1580,31 @@ impl Runtime {
             (Some(_), Some(prepared)) => prepared.blob()?,
             (Some(_), None) => self.command_arguments(&body).await?,
         };
-        if let Some(prepared) = &external {
+        let protected = self.check_protected_payload(&arguments).await?;
+        if let Some(prepared) = &external
+            && !protected
+        {
             match &*self.storage {
                 Storage::Sqlite(store) => store.claim_external(prepared).await?,
                 Storage::Postgres(store) => store.claim_external(prepared).await?,
                 Storage::MySql(store) => store.claim_external(prepared).await?,
             }
         }
+        // The worker may need this same transfer slot to load its replay
+        // snapshot or upload the result while this request waits for it.
+        drop(external);
         if arguments.len() > super::queries::ARGUMENT_BYTES {
             return Err(refuse(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "query_arguments_exceed_budget",
             ));
         }
-        // Read, not refused: only a declared query contract needs them
-        // (`validateContractedQueryArguments`).
-        let values = super::queries::read_arguments(self.signal_codec.clone(), arguments.clone()).await?;
+        let values = if protected {
+            super::queries::QueryArguments::Protected
+        } else {
+            // Only a declared contract needs the server's decoded arguments.
+            super::queries::read_arguments(self.signal_codec.clone(), arguments.clone()).await?
+        };
         match &*self.storage {
             Storage::Sqlite(store) => {
                 store
@@ -1766,23 +1850,33 @@ impl Runtime {
         // A plain `result` without an envelope needs no decoding.
         let plain_only = body.get("result").is_some_and(|value| !value.is_null())
             && body.get("result_envelope").is_none_or(Value::is_null);
+        let mut protected_result = None;
         if !plain_only {
-            let result = super::envelope(&body, "result_envelope")?;
+            let mut external = if body["result_envelope"].get("external_payload").is_some() {
+                self.prepare_protected_boundary_external(&body["result_envelope"]).await?
+            } else {
+                None
+            };
+            let result = match &mut external {
+                Some(prepared) if prepared.protected => prepared.blob()?,
+                _ => super::envelope(&body, "result_envelope")?,
+            };
             if result.len() > super::queries::RESULT_BYTES {
                 return Err(refuse(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "query_result_exceeds_budget",
                 ));
             }
-            super::queries::decode(
-                self.signal_codec.clone(),
-                result,
-                false,
-                "invalid_query_result",
-            )
-            .await?;
+            if self.check_protected_payload(&result).await? {
+                if body.get("result").is_some_and(|value| !value.is_null()) {
+                    return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "payload_plaintext_projection_forbidden"));
+                }
+                protected_result = Some(result);
+            } else {
+                super::queries::decode(self.signal_codec.clone(), result, false, "invalid_query_result").await?;
+            }
         }
-        self.finish_query(task_id, body, false).await
+        self.record_query_outcome(task_id, body, false, protected_result.as_deref()).await
     }
     pub(crate) async fn finish_query(
         &self,
@@ -1790,20 +1884,30 @@ impl Runtime {
         body: Value,
         failed: bool,
     ) -> Result<Value> {
+        self.record_query_outcome(task_id, body, failed, None).await
+    }
+
+    async fn record_query_outcome(
+        &self,
+        task_id: &str,
+        body: Value,
+        failed: bool,
+        protected_result: Option<&str>,
+    ) -> Result<Value> {
         match &*self.storage {
             Storage::Sqlite(store) => {
                 store
-                    .finish_query(task_id, body, failed, &self.queries)
+                    .finish_query(task_id, body, failed, &self.queries, protected_result)
                     .await
             }
             Storage::Postgres(store) => {
                 store
-                    .finish_query(task_id, body, failed, &self.queries)
+                    .finish_query(task_id, body, failed, &self.queries, protected_result)
                     .await
             }
             Storage::MySql(store) => {
                 store
-                    .finish_query(task_id, body, failed, &self.queries)
+                    .finish_query(task_id, body, failed, &self.queries, protected_result)
                     .await
             }
         }
@@ -2116,33 +2220,42 @@ impl Runtime {
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
         }
         self.check_command_payloads(&body).await?;
-        let external = self.prepare_command_payloads(&body).await?;
-        // A resumed signal is resolved before the transaction that applies
-        // it (Server #979).
+        // Resolve the resumed signal before taking the transfer slot for
+        // command references. Either operation can need that same slot.
         let signal = self.resolve_task_signal(task_id, &body).await?;
+        let external = self.prepare_command_payloads(&body).await?;
         let body = super::completion_rules::canonical_payloads(body)?;
         if let Some(commands) = body["commands"].as_array() {
-            for command in commands
+            for (index, command) in commands
                 .iter()
-                .filter(|command| command["type"] == "continue_as_new")
+                .enumerate()
+                .filter(|(_, command)| command["type"] == "continue_as_new")
             {
+                if external.get(&index).is_some_and(|payload| payload.protected) {
+                    continue;
+                }
                 if command
                     .get("arguments")
                     .is_some_and(|value| !value.is_null())
                 {
-                    super::queries::decode(
-                        self.signal_codec.clone(),
-                        super::envelope(command, "arguments")?,
-                        true,
-                        "invalid_continue_as_new_arguments",
-                    )
-                    .await?;
+                    let arguments = super::envelope(command, "arguments")?;
+                    if !self.check_protected_payload(&arguments).await? {
+                        super::queries::decode(
+                            self.signal_codec.clone(), arguments, true, "invalid_continue_as_new_arguments",
+                        ).await?;
+                    }
                 }
             }
-            for command in commands
-                .iter()
-                .filter(|command| command["type"] == "complete_update")
+            for (index, command) in commands
+                .iter().enumerate()
+                .filter(|(_, command)| command["type"] == "complete_update")
             {
+                if let Some(prepared) = external.get(&index).filter(|prepared| prepared.protected) {
+                    if prepared.reference.size_bytes > super::queries::RESULT_BYTES as i64 {
+                        return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "update_result_exceeds_budget"));
+                    }
+                    continue;
+                }
                 let result = super::envelope(command, "result")?;
                 if result.len() > super::queries::RESULT_BYTES {
                     return Err(refuse(
@@ -2150,13 +2263,9 @@ impl Runtime {
                         "update_result_exceeds_budget",
                     ));
                 }
-                super::queries::decode(
-                    self.signal_codec.clone(),
-                    result,
-                    false,
-                    "invalid_update_result",
-                )
-                .await?;
+                if !self.check_protected_payload(&result).await? {
+                    super::queries::decode(self.signal_codec.clone(), result, false, "invalid_update_result").await?;
+                }
             }
         }
         let polling = super::carried_polls::Config { protocol, pages: self.history_pages(), default_wait: self.worker_poll_wait() };
@@ -2283,6 +2392,21 @@ impl Runtime {
             }
         }
     }
+    async fn prepare_activity_result(
+        &self, body: &Value,
+    ) -> Result<(String, Option<super::external_resolution::PreparedExternal>)> {
+        let external = self.prepare_protected_boundary_external(&body["result"]).await?;
+        let stored = match &external {
+            Some(prepared) => prepared.stored(),
+            None => {
+                let blob = super::envelope(body, "result")?;
+                self.check_protected_payload(&blob).await?;
+                blob
+            }
+        };
+        Ok((stored, external))
+    }
+
     pub(crate) async fn complete_activity(&self, task_id: &str, body: Value, protocol: &str) -> Result<Value> {
         self.complete_activity_continuing(task_id, body, protocol, None).await
     }
@@ -2292,12 +2416,8 @@ impl Runtime {
     pub(crate) async fn complete_activity_continuing(
         &self, task_id: &str, body: Value, protocol: &str, prefix: Option<(i64, &str)>,
     ) -> Result<Value> {
-        let external = self.prepare_external(&body["result"]).await?;
         // `ActivityOutcomeRecorder` measures the result it would store.
-        let stored = match &external {
-            Some(prepared) => prepared.stored(),
-            None => super::envelope(&body, "result")?,
-        };
+        let (stored, external) = self.prepare_activity_result(&body).await?;
         if let Some(exceeded) = super::memo_limits::Exceeded::payload(self.structural.payload_bytes, &stored) {
             let (failure, blob) =
                 super::activity_failures::structural_failure(&exceeded, self.signal_codec.clone()).await?;
@@ -2326,11 +2446,7 @@ impl Runtime {
             Storage::MySql(store) => store.replay_activity_continuation(task_id, &body, polling).await?,
         };
         if let Some(answer) = replay { return Ok(answer); }
-        let external = self.prepare_external(&body["result"]).await?;
-        let result = match &external {
-            Some(prepared) => prepared.stored(),
-            None => super::envelope(&body, "result")?,
-        };
+        let (result, external) = self.prepare_activity_result(&body).await?;
         if super::memo_limits::Exceeded::payload(self.structural.payload_bytes, &result).is_some() {
             return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "continuation_result_exceeds_budget"));
         }
@@ -2355,11 +2471,7 @@ impl Runtime {
         worker: Option<super::runtime_credentials::Principal>, protocol: &str,
     ) -> Result<Value> {
         let polling = super::carried_polls::Config { protocol: Some(protocol), pages: self.history_pages(), default_wait: self.worker_poll_wait() };
-        let external = self.prepare_external(&body["result"]).await?;
-        let result = match &external {
-            Some(prepared) => prepared.stored(),
-            None => super::envelope(&body, "result")?,
-        };
+        let (result, external) = self.prepare_activity_result(&body).await?;
         if super::memo_limits::Exceeded::payload(self.structural.payload_bytes, &result).is_some() {
             return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "continuation_result_exceeds_budget"));
         }

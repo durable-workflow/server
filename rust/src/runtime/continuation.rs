@@ -318,7 +318,7 @@ store_methods! {
             .bind(&run_id).fetch_one(&mut *tx).await?;
         let updates = Self::scalar("SELECT COUNT(*) FROM workflow_updates WHERE workflow_run_id=$1 AND status='accepted'")
             .bind(&run_id).fetch_one(&mut *tx).await?;
-        let validations = Self::scalar("SELECT COUNT(*) FROM workflow_update_validation_tasks WHERE workflow_run_id=$1 AND status IN ('pending','leased')")
+        let validations = Self::scalar("SELECT COUNT(*) FROM workflow_update_validation_tasks WHERE workflow_run_id=$1 AND update_name<>'' AND status IN ('pending','leased')")
             .bind(&run_id).fetch_one(&mut *tx).await?;
         let last = DB::number(&run, "last_history_sequence")?;
         let ineligible = |reason: &'static str| json!({"task_id": task_id, "activity_attempt_id": attempt_id,
@@ -395,7 +395,7 @@ store_methods! {
         }
         let updates = Self::scalar("SELECT COUNT(*) FROM workflow_updates WHERE workflow_run_id=$1 AND status='accepted'")
             .bind(run_id).fetch_one(&mut **tx).await?;
-        let validations = Self::scalar("SELECT COUNT(*) FROM workflow_update_validation_tasks WHERE workflow_run_id=$1 AND status IN ('pending','leased')")
+        let validations = Self::scalar("SELECT COUNT(*) FROM workflow_update_validation_tasks WHERE workflow_run_id=$1 AND update_name<>'' AND status IN ('pending','leased')")
             .bind(run_id).fetch_one(&mut **tx).await?;
         if updates > 0 || validations > 0 { return Ok(false); }
         let (events, next) = Self::history_page_connection(tx, run_id, 0, MAX_HISTORY_EVENTS).await?;

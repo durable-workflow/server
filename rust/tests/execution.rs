@@ -123,6 +123,8 @@ mod update_validation;
 mod keyless_condition_waits;
 #[path = "execution/payload_limits.rs"]
 mod payload_limits;
+#[path = "execution/protected_payloads.rs"]
+mod protected_payloads;
 #[path = "execution/start_definition.rs"]
 mod start_definition;
 #[path = "execution/payload_discovery.rs"]

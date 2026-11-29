@@ -319,6 +319,9 @@ pub(super) fn discard_snapshot(task: &mut Value) {
         for field in ["history_events", "workflow_arguments", "query_arguments"] {
             object.remove(field);
         }
+        if let Some(protected) = object.get_mut("protected_query").and_then(Value::as_object_mut) {
+            protected.remove("contract");
+        }
     }
 }
 
