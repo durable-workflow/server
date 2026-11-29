@@ -1815,13 +1815,13 @@ impl Runtime {
                     "query_result_exceeds_budget",
                 ));
             }
-            super::queries::decode(
-                self.signal_codec.clone(),
-                result,
-                false,
-                "invalid_query_result",
-            )
-            .await?;
+            if self.check_protected_payload(&result).await? {
+                if body.get("result").is_some_and(|value| !value.is_null()) {
+                    return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "payload_plaintext_projection_forbidden"));
+                }
+            } else {
+                super::queries::decode(self.signal_codec.clone(), result, false, "invalid_query_result").await?;
+            }
         }
         self.finish_query(task_id, body, false).await
     }
@@ -2171,13 +2171,12 @@ impl Runtime {
                     .get("arguments")
                     .is_some_and(|value| !value.is_null())
                 {
-                    super::queries::decode(
-                        self.signal_codec.clone(),
-                        super::envelope(command, "arguments")?,
-                        true,
-                        "invalid_continue_as_new_arguments",
-                    )
-                    .await?;
+                    let arguments = super::envelope(command, "arguments")?;
+                    if !self.check_protected_payload(&arguments).await? {
+                        super::queries::decode(
+                            self.signal_codec.clone(), arguments, true, "invalid_continue_as_new_arguments",
+                        ).await?;
+                    }
                 }
             }
             for command in commands
@@ -2191,13 +2190,9 @@ impl Runtime {
                         "update_result_exceeds_budget",
                     ));
                 }
-                super::queries::decode(
-                    self.signal_codec.clone(),
-                    result,
-                    false,
-                    "invalid_update_result",
-                )
-                .await?;
+                if !self.check_protected_payload(&result).await? {
+                    super::queries::decode(self.signal_codec.clone(), result, false, "invalid_update_result").await?;
+                }
             }
         }
         let polling = super::carried_polls::Config { protocol, pages: self.history_pages(), default_wait: self.worker_poll_wait() };

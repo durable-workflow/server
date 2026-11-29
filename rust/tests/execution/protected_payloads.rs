@@ -193,3 +193,90 @@ async fn protected_child_and_continuation_frames_reach_their_own_runs() {
     assert_ne!(continued["run_id"], original["run_id"]);
     assert_eq!(continued["arguments"], fixture["continued_input"]);
 }
+
+#[tokio::test]
+async fn protected_query_result_refuses_a_plain_projection_before_recording() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../fixtures/protected-workflow-payloads-v1.json"
+    ))
+    .unwrap();
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    query_worker(&app, "protected-query-worker").await;
+    start(&app, "protected-query").await;
+    let caller = app.clone();
+    let query = tokio::spawn(async move {
+        request(
+            &caller,
+            "POST",
+            "/api/workflows/protected-query/query/state",
+            json!({
+                "input":envelope(Payload::Array(vec![Payload::Long(1)]))
+            }),
+        )
+        .await
+    });
+    let claimed = await_query(&app, "protected-query-worker").await;
+    let path = format!(
+        "/api/worker/query-tasks/{}/complete",
+        claimed["query_task_id"].as_str().unwrap()
+    );
+    let complete = |projection| {
+        json!({"lease_owner":"protected-query-worker",
+        "query_task_attempt":claimed["query_task_attempt"],"result_envelope":fixture["query_result"],"result":projection})
+    };
+    let (status, body) = request(&app, "POST", &path, complete(json!("do not record this"))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["reason"], "payload_plaintext_projection_forbidden");
+    let (status, body) = request(&app, "POST", &path, complete(Value::Null)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, answer) = query.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(answer["result"].is_null());
+    assert!(answer["control_plane"]["result"].is_null());
+    assert_eq!(answer["result_envelope"], fixture["query_result"]);
+}
+
+#[tokio::test]
+async fn protected_update_result_survives_the_retained_response_and_history() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../fixtures/protected-workflow-payloads-v1.json"
+    ))
+    .unwrap();
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    update_worker(&app, "protected-update-worker").await;
+    let started = start(&app, "protected-update").await;
+    open_update_wait(&app, "protected-update-worker").await;
+    let (status, accepted) = request(
+        &app,
+        "POST",
+        "/api/workflows/protected-update/update/set",
+        json!({
+            "input":envelope(Payload::Array(vec![Payload::Long(5)])),"wait_for":"accepted"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let task = poll(&app, "protected-update-worker", "workflow").await;
+    let (status, body) = finish_task(&app, &task, json!([{
+        "type":"complete_update","update_id":accepted["update_id"],"result":fixture["update_result"]
+    }])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let path = format!(
+        "/api/workflows/protected-update/updates/{}",
+        accepted["update_id"].as_str().unwrap()
+    );
+    let (status, answer) = request(&app, "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(answer["result"].is_null());
+    assert_eq!(answer["result_envelope"], fixture["update_result"]);
+    let history = run_history(&app, &json!("protected-update"), &started["run_id"]).await;
+    let event = history
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["event_type"] == "UpdateCompleted")
+        .unwrap();
+    assert_eq!(event["payload"]["result"], fixture["update_result"]);
+}

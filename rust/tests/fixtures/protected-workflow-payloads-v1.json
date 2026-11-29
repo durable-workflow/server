@@ -34,5 +34,13 @@
   "continued_input": {
     "codec": "avro",
     "blob": "wwELpww/1sMRygIseGNoYWNoYTIwcG9seTEzMDUtaWV0ZhZjb25mb3JtYW5jZTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAhQlnWKJzm4pH1SA/+TsT0qumZ9H+VczGXsJGI48Yf1RRc159CMxkVzOw=="
+  },
+  "query_result": {
+    "codec": "avro",
+    "blob": "wwELpww/1sMRygIseGNoYWNoYTIwcG9seTEzMDUtaWV0ZhZjb25mb3JtYW5jZTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAlosozQc9j4q+xnpyEzCjvzKdS93eIAkwH/szgEloldod6KCs+ol/7yiH/tmF5fC/cAXeSHWA=="
+  },
+  "update_result": {
+    "codec": "avro",
+    "blob": "wwELpww/1sMRygIseGNoYWNoYTIwcG9seTEzMDUtaWV0ZhZjb25mb3JtYW5jZTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApolqJ9x5qZNwr90LDKWSkkTIje4aOEm9c6qlEtKxWgYPvUD8EwJWeInexn+1pm1l0pDAHvqg=="
   }
 }
