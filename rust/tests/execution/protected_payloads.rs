@@ -137,7 +137,7 @@ async fn protected_scheduled_and_activity_payloads_retain_the_original_history_f
     );
     assert_eq!(
         payload("SideEffectRecorded")["result"],
-        fixture["side_effect_result"]["blob"]
+        fixture["side_effect_result"]
     );
 }
 
