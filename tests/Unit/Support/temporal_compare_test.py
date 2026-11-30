@@ -166,9 +166,22 @@ class IdlePreflightTest(unittest.TestCase):
             return {"role": host.role, "cpu_busy_fraction": 0.3}
 
         with patch.object(tc, "preflight", side_effect=measure), patch.object(tc.time, "monotonic", side_effect=[0, 0, 18]):
-            with self.assertRaisesRegex(RuntimeError, "did not become idle in 20s.*driver host idle check did not measure CPU"):
+            with self.assertRaisesRegex(RuntimeError, "did not become idle in 20s.*driver host idle sample timed out"):
                 tc.wait_for_idle_hosts(self.probes, self.config, "batch-0-native", self.provenance)
         self.assertEqual("idle sample timed out", self.provenance["preflight"][1]["error"])
+
+    def test_last_timeout_retains_the_latest_measured_host_refusal(self):
+        samples = {"target": iter((0.51, None)), "driver": iter((0.02, 0.03))}
+
+        def measure(host, *unused):
+            fraction = next(samples[host.role])
+            if fraction is None:
+                raise subprocess.TimeoutExpired("docker", 1)
+            return {"role": host.role, "cpu_busy_fraction": fraction}
+
+        with patch.object(tc, "preflight", side_effect=measure), patch.object(tc.time, "monotonic", side_effect=[0, 0, 5, 18]):
+            with self.assertRaisesRegex(RuntimeError, "target host idle sample timed out.*target host is busy: 51.0% CPU"):
+                tc.wait_for_idle_hosts(self.probes, self.config, "batch-0-native", self.provenance)
 
     def test_a_previous_slots_container_still_counts_as_busy(self):
         host = Mock(role="target")
@@ -179,6 +192,7 @@ class IdlePreflightTest(unittest.TestCase):
         with patch.object(tc.time, "monotonic", return_value=0):
             check = tc.preflight(host, "locked-image", "race-idle-target", 5, 20, {"race-idle-target", "race-idle-driver"})
         self.assertEqual(0.1, check["cpu_busy_fraction"])
+        self.assertEqual({"user": 0.1, "kernel": 0.0, "iowait": 0.0}, check["cpu_activity_fraction"])
         self.assertEqual(1, check["running_containers"])
         self.assertIn("target host runs 1 other containers", tc.busy_host_errors(check, 0.1))
         self.assertIn("never", host.run.call_args_list[0].args)
