@@ -229,7 +229,9 @@ def postgres_durability_errors(row: str) -> list[str]:
 
 def busy_host_errors(preflight: dict[str, Any], threshold: float) -> list[str]:
     errors = []
-    if preflight.get("cpu_busy_fraction") is None:
+    if preflight.get("error"):
+        errors.append(f"{preflight.get('role')} host {preflight['error']}")
+    elif preflight.get("cpu_busy_fraction") is None:
         errors.append(f"{preflight.get('role')} host idle check did not measure CPU")
     elif preflight["cpu_busy_fraction"] > threshold:
         errors.append(
@@ -519,6 +521,7 @@ def preflight(docker: DockerHost, image: str, name: str, seconds: int, deadline:
     lines = result.stdout.splitlines()
     busy = None
     steal = None
+    cpu_activity = None
     if len(lines) >= 2 and lines[0].startswith("cpu ") and lines[1].startswith("cpu "):
         first = [int(value) for value in lines[0].split()[1:]]
         second = [int(value) for value in lines[1].split()[1:]]
@@ -528,6 +531,11 @@ def preflight(docker: DockerHost, image: str, name: str, seconds: int, deadline:
         if total > 0:
             busy = round((total - idle) / total, 4)
             steal = round(delta[7] / total, 4)
+            cpu_activity = {
+                "user": round((delta[0] + delta[1]) / total, 4),
+                "kernel": round((delta[2] + delta[5] + delta[6]) / total, 4),
+                "iowait": round(delta[4] / total, 4),
+            }
     containers = docker.run("ps", "--format", "{{.Names}}", timeout=max(0.001, deadline - time.monotonic())).stdout.split()
     # A previous slot's remaining containers are active work too.
     others = [container for container in containers if container not in sample_names]
@@ -537,6 +545,7 @@ def preflight(docker: DockerHost, image: str, name: str, seconds: int, deadline:
         "window_seconds": seconds,
         "cpu_busy_fraction": busy,
         "cpu_steal_fraction": steal,
+        "cpu_activity_fraction": cpu_activity,
         "loadavg": lines[2] if len(lines) > 2 else None,
         "cpu_model": lines[3].split(":", 1)[1].strip() if len(lines) > 3 and ":" in lines[3] else None,
         "running_containers": len(others),
@@ -547,6 +556,7 @@ def wait_for_idle_hosts(probes: list[tuple[DockerHost, str, str]], args: argpars
                         slot: str, provenance: dict[str, Any]) -> None:
     deadline = time.monotonic() + args.idle_wait_seconds
     errors = ["the idle wait expired before both hosts could be sampled"]
+    measured_rejections: dict[str, list[str]] = {}
     attempt = 0
     run_id = uuid4().hex[:12]
     with ThreadPoolExecutor(max_workers=len(probes)) as pool:
@@ -565,13 +575,20 @@ def wait_for_idle_hosts(probes: list[tuple[DockerHost, str, str]], args: argpars
                 provenance["preflight"].append({"slot": slot, "attempt": attempt, **check})
                 if check.get("cpu_model"):
                     provenance["hosts"][host.role].setdefault("cpu_model", check["cpu_model"])
-                errors.extend(busy_host_errors(check, args.idle_cpu_threshold))
+                rejections = busy_host_errors(check, args.idle_cpu_threshold)
+                if check.get("cpu_busy_fraction") is not None:
+                    measured_rejections[host.role] = rejections
+                errors.extend(rejections)
             if not errors:
                 return
             if args.allow_busy_hosts:
                 log("idle check not enforced: " + "; ".join(errors))
                 return
-    raise RuntimeError(f"hosts did not become idle in {args.idle_wait_seconds}s: " + "; ".join(errors))
+    earlier_measurements = [reason for reasons in measured_rejections.values() for reason in reasons if reason not in errors]
+    detail = "; ".join(errors)
+    if earlier_measurements:
+        detail += "; most recent measured refusals: " + "; ".join(earlier_measurements)
+    raise RuntimeError(f"hosts did not become idle in {args.idle_wait_seconds}s: {detail}")
 
 
 def warm_image(docker: DockerHost, image: str, name: str) -> None:
