@@ -557,7 +557,7 @@ DRY-RUN remote steps (no SSH in a dry run):
     python3 scripts/perf/temporal_compare.py run --output ~/race-out --races $RACES --backends $BACKENDS \\
       --reps $REPS --workflows $WORKFLOWS --native-source ~/server-under-test \\
       --target-docker-host ssh://$SSH_USER@$TARGET_PRIVATE --target-bind $TARGET_PRIVATE --target-address $TARGET_PRIVATE \\
-      --target-plan $TARGET_PLAN --driver-plan $DRIVER_PLAN --region $REGION --run-id $GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT
+      --target-plan $TARGET_PLAN --driver-plan $DRIVER_PLAN --region $REGION --run-id $GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT --guest-process-diagnostics
   copy ~/race-out from the driver to $ARTIFACT_DIR
 EOF
   log "Dry run complete; the exit trap now shows the delete and verify calls"
@@ -691,7 +691,7 @@ timeout --signal=TERM --kill-after=60 "$1" python3 scripts/perf/temporal_compare
   --output "$HOME/race-out" --races "$3" --backends "$4" --reps "$5" --workflows "$6" \
   --native-source "$HOME/server-under-test" --target-docker-host "ssh://perf@$2" \
   --target-bind "$2" --target-address "$2" --target-plan "$7" --driver-plan "$8" --region "$9" \
-  --run-id "${10}" --cargo-build-jobs 4
+  --run-id "${10}" --cargo-build-jobs 4 --guest-process-diagnostics
 REMOTE
 race_status=$?
 set -e
