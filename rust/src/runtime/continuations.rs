@@ -201,8 +201,8 @@ where
     /// Read only the first event of an immediate continuation and its
     /// successor. A continued run starts at sequence 1, even when its
     /// predecessor had more events after closing. Inconsistent data can name
-    /// two successors; choose a live one first, then the higher run number,
-    /// then the id, never row order (Server #1425).
+    /// two successors; choose one as Workflow's run resolution does, a live
+    /// run first and then its run order, never by row order (Server #1425).
     pub(super) async fn observed_build_transitions(
         &self, run: &str, started: Option<&Value>, continued: bool,
     ) -> Result<Value> {
@@ -211,13 +211,30 @@ where
             observed_transition(started, id)
         });
         let mut to_successor = None;
-        if continued
-            && let Some(row) = Self::query("SELECT r.id,h.payload FROM workflow_links l JOIN workflow_runs r ON r.id=l.child_workflow_run_id JOIN workflow_history_events h ON h.workflow_run_id=r.id AND h.sequence=1 AND h.event_type='WorkflowStarted' WHERE l.parent_workflow_run_id=$1 AND r.namespace=$2 AND l.link_type='continue_as_new' ORDER BY CASE WHEN r.status IN ('pending','running','waiting') THEN 0 ELSE 1 END,r.run_number DESC,r.id DESC LIMIT 1")
-                .bind(run).bind(self.namespace.as_ref()).fetch_optional(&self.pool).await?
-        {
-            let started = DB::document_row(&row, "payload")?;
-            if started["continued_from_run_id"].as_str() == Some(run) {
-                to_successor = observed_transition(&started, &DB::string(&row, "id")?);
+        if continued {
+            let mut successors = Vec::new();
+            for row in Self::query("SELECT r.id,r.run_number,r.status,r.started_at,r.created_at,h.payload FROM workflow_links l JOIN workflow_runs r ON r.id=l.child_workflow_run_id JOIN workflow_history_events h ON h.workflow_run_id=r.id AND h.sequence=1 AND h.event_type='WorkflowStarted' WHERE l.parent_workflow_run_id=$1 AND r.namespace=$2 AND l.link_type='continue_as_new' ORDER BY r.id LIMIT 64")
+                .bind(run).bind(self.namespace.as_ref()).fetch_all(&self.pool).await?
+            {
+                let started = DB::document_row(&row, "payload")?;
+                if started["continued_from_run_id"].as_str() != Some(run) {
+                    continue;
+                }
+                let created = DB::optional_instant(&row, "created_at")?.map(|at| at.timestamp_millis());
+                let resolved = super::workflow_import::ResolvedRun {
+                    id: DB::string(&row, "id")?,
+                    run_number: DB::number(&row, "run_number")?,
+                    live: matches!(DB::string(&row, "status")?.as_str(), "pending" | "running" | "waiting"),
+                    started: DB::optional_instant(&row, "started_at")?.map(|at| at.timestamp_millis()).or(created).unwrap_or(0),
+                    created: created.unwrap_or(0),
+                    continued_from: vec![run.to_owned()],
+                };
+                successors.push((resolved, started));
+            }
+            if let Some((successor, started)) = successors.iter()
+                .min_by(|(left, _), (right, _)| super::workflow_import::compare_successors(left, right))
+            {
+                to_successor = observed_transition(started, &successor.id);
             }
         }
         Ok(json!({"from_predecessor":from_predecessor,"to_successor":to_successor}))
