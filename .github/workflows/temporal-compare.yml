@@ -118,7 +118,9 @@ jobs:
     needs: plan
     runs-on: ubuntu-latest
     environment: perf-soak
-    if: needs.plan.outputs.plans != '[]'
+    if: >-
+      github.repository == 'durable-workflow/server' && github.ref == 'refs/heads/main' &&
+      needs.plan.outputs.plans != '[]'
     strategy:
       max-parallel: 1
       matrix:
