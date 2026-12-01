@@ -16,6 +16,7 @@ import subprocess
 import sys
 import re
 import tempfile
+from textwrap import dedent
 import unittest
 from unittest.mock import Mock, patch
 
@@ -515,21 +516,110 @@ REMOTE
 
 
 class WorkflowTest(unittest.TestCase):
-    def test_dispatch_only_with_guards(self):
+    def test_dispatch_and_schedule_with_guards(self):
         text = WORKFLOW.read_text()
         on_block = text.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
         self.assertIn("  workflow_dispatch:", on_block)
-        for trigger in ("schedule", "pull_request", "pull_request_target", "push:", "workflow_run"):
+        self.assertIn('cron: "43 22 * * 1-6"', on_block)
+        self.assertIn('cron: "43 22 * * 0"', on_block)
+        for trigger in ("pull_request", "pull_request_target", "push:", "workflow_run"):
             self.assertNotIn(trigger, on_block)
         self.assertIn("permissions:\n  contents: read\n", text)
         self.assertIn("concurrency:\n  group: temporal-compare\n  cancel-in-progress: false\n", text)
-        self.assertIn("if: github.repository == 'durable-workflow/server' && github.ref == 'refs/heads/main'", text)
-        self.assertIn("environment: perf-soak", text)
-        self.assertIn("secrets.VULTR_PERF_API_KEY", text)
-        self.assertIn("retention-days: 90", text)
+        plan, race = text.split("\n  race:\n", 1)
+        self.assertIn("github.repository == 'durable-workflow/server' && github.ref == 'refs/heads/main'", plan)
+        self.assertIn("github.event_name == 'schedule' && vars.DW_TEMPORAL_COMPARE_ENABLED == 'true'", plan)
+        self.assertNotIn("perf-soak", plan)
+        self.assertNotIn("VULTR_PERF_API_KEY", plan)
+        self.assertIn("needs: plan", race)
+        self.assertIn("if: needs.plan.outputs.plans != '[]'", race)
+        self.assertIn("max-parallel: 1", race)
+        self.assertIn("environment: perf-soak", race)
+        self.assertIn("secrets.VULTR_PERF_API_KEY", race)
+        self.assertIn("format('temporal-compare-{0}', matrix.target_plan)", race)
+        self.assertIn("retention-days: 90", race)
+
+    def run_planner(self, event, schedule, history=None, requested_plan="vhp-1c-2gb-amd"):
+        text = WORKFLOW.read_text()
+        plan = text.split("\n  race:\n", 1)[0]
+        body = dedent(plan.split("\n        run: |\n", 1)[1])
+        fake_gh = """gh() {
+          [[ $* == *'event=schedule'* && $* == *'status=success'* &&
+             $* == *'branch=main'* && $* == *"head_sha=$GITHUB_SHA"* ]] || return 2
+          [[ -n $TEST_HISTORY ]] || return 3
+          printf '%s\n' "$TEST_HISTORY"
+        }
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            summary = Path(directory) / "summary"
+            result = subprocess.run(
+                ["bash", "-c", fake_gh + body],
+                env={
+                    **os.environ,
+                    "EVENT": event,
+                    "SCHEDULE": schedule,
+                    "REQUESTED_PLAN": requested_plan,
+                    "GITHUB_REPOSITORY": "durable-workflow/server",
+                    "GITHUB_SHA": "candidate",
+                    "GITHUB_RUN_ID": "42",
+                    "GITHUB_OUTPUT": str(output),
+                    "GITHUB_STEP_SUMMARY": str(summary),
+                    "TEST_HISTORY": json.dumps(history) if history is not None else "",
+                },
+                text=True,
+                capture_output=True,
+            )
+            plans = json.loads(output.read_text().removeprefix("plans=")) if output.exists() else None
+            return result, plans, summary.read_text() if summary.exists() else ""
+
+    def test_manual_and_weekly_plans_do_not_read_run_history(self):
+        result, plans, _ = self.run_planner("workflow_dispatch", "")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(["vhp-1c-2gb-amd"], plans)
+        result, plans, _ = self.run_planner("schedule", "43 22 * * 0")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(["vhp-2c-4gb-amd", "vhp-1c-2gb-amd"], plans)
+
+    def test_nightly_skips_only_an_earlier_successful_nightly_for_the_same_sha(self):
+        success = {
+            "id": 1, "event": "schedule", "conclusion": "success",
+            "head_branch": "main", "head_sha": "candidate",
+            "display_title": "Temporal Compare nightly",
+        }
+        other_runs = [
+            {**success, "id": 42},
+            {**success, "head_sha": "older"},
+            {**success, "head_branch": "other"},
+            {**success, "conclusion": "failure"},
+            {**success, "event": "workflow_dispatch"},
+            {**success, "display_title": "Temporal Compare weekly"},
+            {**success, "display_title": "Temporal Compare disabled"},
+        ]
+        for runs in ([], other_runs):
+            result, plans, _ = self.run_planner("schedule", "43 22 * * 1-6", [{"workflow_runs": runs}])
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual(["vhp-2c-4gb-amd"], plans)
+        history = [{"workflow_runs": other_runs}, {"workflow_runs": [success]}]
+        result, plans, summary = self.run_planner("schedule", "43 22 * * 1-6", history)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual([], plans)
+        self.assertIn("Skipped nightly race on unchanged main SHA candidate", summary)
+
+    def test_invalid_schedule_or_unavailable_run_history_does_not_emit_plans(self):
+        for schedule, history in (
+            ("unexpected", None),
+            ("43 22 * * 1-6", None),
+            ("43 22 * * 1-6", []),
+            ("43 22 * * 1-6", [{}]),
+        ):
+            with self.subTest(schedule=schedule, history=history):
+                result, plans, _ = self.run_planner("schedule", schedule, history)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIsNone(plans)
 
     def test_job_timeout_outlasts_the_vm_lifetime_cap(self):
-        text = WORKFLOW.read_text()
+        text = WORKFLOW.read_text().split("\n  race:\n", 1)[1]
         timeout = int(text.split("timeout-minutes: ", 1)[1].split()[0])
         lifetime = int(text.split('DW_RACE_MAX_VM_MINUTES: "', 1)[1].split('"')[0])
         self.assertGreaterEqual(timeout - lifetime, 20)
