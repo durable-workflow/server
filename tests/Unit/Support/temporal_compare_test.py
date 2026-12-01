@@ -528,7 +528,8 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("concurrency:\n  group: temporal-compare\n  cancel-in-progress: false\n", text)
         plan, race = text.split("\n  race:\n", 1)
         self.assertIn("github.repository == 'durable-workflow/server' && github.ref == 'refs/heads/main'", plan)
-        self.assertIn("github.event_name == 'schedule' && vars.DW_TEMPORAL_COMPARE_ENABLED == 'true'", plan)
+        self.assertIn("github.event_name == 'schedule' && vars.DW_TEMPORAL_COMPARE_ENABLED != ''", plan)
+        self.assertIn("vars.DW_TEMPORAL_COMPARE_ENABLED != 'false'", plan)
         self.assertNotIn("perf-soak", plan)
         self.assertNotIn("VULTR_PERF_API_KEY", plan)
         self.assertIn("needs: plan", race)
@@ -540,26 +541,45 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("format('temporal-compare-{0}', matrix.target_plan)", race)
         self.assertIn("retention-days: 90", race)
 
-    def run_planner(self, event, schedule, history=None, requested_plan="vhp-1c-2gb-amd"):
+    def run_planner(
+        self, event, schedule, history=None, requested_plan="vhp-1c-2gb-amd",
+        *, opt_in="true", today="2026-12-01", jobs=None,
+    ):
         text = WORKFLOW.read_text()
         plan = text.split("\n  race:\n", 1)[0]
         body = dedent(plan.split("\n        run: |\n", 1)[1])
-        fake_gh = """gh() {
-          [[ $* == *'event=schedule'* && $* == *'status=success'* &&
-             $* == *'branch=main'* && $* == *"head_sha=$GITHUB_SHA"* ]] || return 2
-          [[ -n $TEST_HISTORY ]] || return 3
-          printf '%s\n' "$TEST_HISTORY"
+        fixtures = """gh() {
+          case "$6" in
+            */actions/runs/*/jobs)
+              local run_id="${6%/jobs}"
+              jq -ce --arg id "${run_id##*/}" '.[$id]' <<< "$TEST_JOBS"
+              ;;
+            *)
+              [[ $* == *'event=schedule'* && $* == *'status=success'* &&
+                 $* == *'branch=main'* && $* == *"head_sha=$GITHUB_SHA"* ]] || return 2
+              [[ -n $TEST_HISTORY ]] || return 3
+              printf '%s\n' "$TEST_HISTORY"
+              ;;
+          esac
+        }
+        date() {
+          if [[ $* == '-u +%F' ]]; then
+            printf '%s\n' "$TEST_TODAY"
+          else
+            command date "$@"
+          fi
         }
         """
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "output"
             summary = Path(directory) / "summary"
             result = subprocess.run(
-                ["bash", "-c", fake_gh + body],
+                ["bash", "-c", fixtures + body],
                 env={
                     **os.environ,
                     "EVENT": event,
                     "SCHEDULE": schedule,
+                    "SCHEDULE_OPT_IN": opt_in,
                     "REQUESTED_PLAN": requested_plan,
                     "GITHUB_REPOSITORY": "durable-workflow/server",
                     "GITHUB_SHA": "candidate",
@@ -567,6 +587,8 @@ class WorkflowTest(unittest.TestCase):
                     "GITHUB_OUTPUT": str(output),
                     "GITHUB_STEP_SUMMARY": str(summary),
                     "TEST_HISTORY": json.dumps(history) if history is not None else "",
+                    "TEST_JOBS": json.dumps(jobs or {}),
+                    "TEST_TODAY": today,
                 },
                 text=True,
                 capture_output=True,
@@ -575,7 +597,7 @@ class WorkflowTest(unittest.TestCase):
             return result, plans, summary.read_text() if summary.exists() else ""
 
     def test_manual_and_weekly_plans_do_not_read_run_history(self):
-        result, plans, _ = self.run_planner("workflow_dispatch", "")
+        result, plans, _ = self.run_planner("workflow_dispatch", "", opt_in="2026-11-30")
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual(["vhp-1c-2gb-amd"], plans)
         result, plans, _ = self.run_planner("schedule", "43 22 * * 0")
@@ -607,10 +629,37 @@ class WorkflowTest(unittest.TestCase):
             self.assertEqual(0, result.returncode, result.stderr)
             self.assertEqual(["vhp-2c-4gb-amd"], plans)
         history = [{"workflow_runs": other_runs}, {"workflow_runs": [success]}]
-        result, plans, summary = self.run_planner("schedule", "43 22 * * 1-6", history)
+        job = {"name": "Temporal comparison race on vhp-2c-4gb-amd", "conclusion": "success"}
+        result, plans, summary = self.run_planner(
+            "schedule", "43 22 * * 1-6", history, jobs={"1": [{"jobs": [job]}]},
+        )
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual([], plans)
         self.assertIn("Skipped nightly race on unchanged main SHA candidate", summary)
+
+        result, plans, _ = self.run_planner(
+            "schedule", "43 22 * * 1-6", history,
+            jobs={"1": [{"jobs": [{**job, "conclusion": "skipped"}]}]},
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(["vhp-2c-4gb-amd"], plans)
+
+    def test_scheduled_opt_in_stops_at_exclusive_utc_date(self):
+        for cron in ("43 22 * * 1-6", "43 22 * * 0"):
+            result, plans, summary = self.run_planner("schedule", cron, opt_in="2026-12-01")
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual([], plans)
+            self.assertIn("ended at 2026-12-01 00:00 UTC", summary)
+
+        result, plans, _ = self.run_planner("schedule", "43 22 * * 0", opt_in="2026-12-02")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(["vhp-2c-4gb-amd", "vhp-1c-2gb-amd"], plans)
+
+    def test_invalid_scheduled_opt_in_does_not_emit_plans(self):
+        for opt_in in ("enabled", "2026-02-30"):
+            result, plans, _ = self.run_planner("schedule", "43 22 * * 0", opt_in=opt_in)
+            self.assertNotEqual(0, result.returncode)
+            self.assertIsNone(plans)
 
     def test_invalid_schedule_or_unavailable_run_history_does_not_emit_plans(self):
         for schedule, history in (
