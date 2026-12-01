@@ -582,6 +582,11 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual(["vhp-2c-4gb-amd", "vhp-1c-2gb-amd"], plans)
 
+    def test_manual_requires_an_offered_plan(self):
+        result, plans, _ = self.run_planner("workflow_dispatch", "", requested_plan="unknown")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIsNone(plans)
+
     def test_nightly_skips_only_an_earlier_successful_nightly_for_the_same_sha(self):
         success = {
             "id": 1, "event": "schedule", "conclusion": "success",

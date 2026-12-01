@@ -81,7 +81,11 @@ jobs:
           set -euo pipefail
           case "$EVENT:$SCHEDULE" in
             workflow_dispatch:)
-              plans=$(jq -cn --arg plan "$REQUESTED_PLAN" '[$plan]')
+              case "$REQUESTED_PLAN" in
+                vhp-2c-4gb-amd) plans='["vhp-2c-4gb-amd"]' ;;
+                vhp-1c-2gb-amd) plans='["vhp-1c-2gb-amd"]' ;;
+                *) printf 'Unexpected Temporal Compare plan.\n' >&2; exit 1 ;;
+              esac
               ;;
             "schedule:43 22 * * 0")
               plans='["vhp-2c-4gb-amd","vhp-1c-2gb-amd"]'
@@ -91,15 +95,15 @@ jobs:
                 -f event=schedule -f status=success -f branch=main -f head_sha="$GITHUB_SHA" -F per_page=100)
               # A successful enabled nightly either ran the race or found an
               # earlier success for the same SHA. Disabled runs have their own title.
-              prior_successes=$(jq -er --arg sha "$GITHUB_SHA" --arg id "$GITHUB_RUN_ID" '
+              prior_successes=$(printf '%s' "$prior" | jq -er '
                 if length == 0 or any(.[]; (.workflow_runs | type) != "array") then
                   error("Missing workflow run history")
                 else
-                  [.[].workflow_runs[] | select((.id | tostring) != $id and
+                  [.[].workflow_runs[] | select((.id | tostring) != env.GITHUB_RUN_ID and
                     .event == "schedule" and .conclusion == "success" and
-                    .head_branch == "main" and .head_sha == $sha and
+                    .head_branch == "main" and .head_sha == env.GITHUB_SHA and
                     .display_title == "Temporal Compare nightly")] | length
-                end' <<< "$prior")
+                end')
               plans='["vhp-2c-4gb-amd"]'
               if (( prior_successes > 0 )); then
                 plans='[]'
