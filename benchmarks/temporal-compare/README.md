@@ -87,9 +87,11 @@ files and container logs sit next to them.
 
 The `Temporal Compare` workflow
 ([temporal-compare.yml](../../.github/workflows/temporal-compare.yml)) accepts
-manual dispatch from `main`. Recurring runs require the repository variable
-`DW_TEMPORAL_COMPARE_ENABLED=true`. The 22:43 UTC Monday–Saturday run uses
-`vhp-2c-4gb-amd` and skips a SHA with a successful earlier nightly. At
+manual dispatch from `main`. For a bounded trial, set the repository variable
+`DW_TEMPORAL_COMPARE_ENABLED` to its exclusive UTC end date (`YYYY-MM-DD`).
+New scheduled comparisons stop at midnight UTC on that date. For ongoing
+scheduling, set the variable to `true`. The 22:43 UTC Monday–Saturday run uses
+`vhp-2c-4gb-amd` and skips a SHA with a successful earlier nightly race. At
 22:43 UTC on Sundays, the workflow runs both plans serially and uploads a
 separate `temporal-compare-<plan>` artifact for each. The race job runs in
 the `perf-soak` environment with `VULTR_PERF_API_KEY`.
