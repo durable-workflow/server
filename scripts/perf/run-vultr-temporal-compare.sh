@@ -594,6 +594,14 @@ remote_until() {
 remote() {
   remote_until "$WORK_END" "$@"
 }
+remote_bash_until() {
+  local end="$1" host="$2" quoted_arguments
+  shift 2
+  # OpenSSH joins arguments into a command string. The perf user's Bash
+  # login shell must receive the original positional arguments, including empties.
+  printf -v quoted_arguments ' %q' "$@"
+  remote_until "$end" "$host" "bash -s --$quoted_arguments"
+}
 scp_bounded() {
   local left
   left="$(time_left "$WORK_END")" || return 124
@@ -616,7 +624,7 @@ done
 # bring it up by its MAC address.
 ensure_private() {
   local host="$1" address="$2" mac="$3"
-  remote "$host" bash -s -- "$address" "$mac" "$VPC_MASK" <<'REMOTE'
+  remote_bash_until "$WORK_END" "$host" "$address" "$mac" "$VPC_MASK" <<'REMOTE'
 set -euo pipefail
 address="$1" mac="$2" mask="$3"
 if ip -4 -o addr show | grep -qw "$address"; then exit 0; fi
@@ -634,14 +642,14 @@ ensure_private "$DRIVER_IP" "$DRIVER_PRIVATE" "$DRIVER_MAC"
 # are published only on the target's private address; Docker's published
 # ports bypass ufw, so the VPC holding only these two VMs is the boundary.
 log "Admitting SSH from the driver's private address to the target"
-remote "$TARGET_IP" bash -s -- "$DRIVER_PRIVATE" <<'REMOTE'
+remote_bash_until "$WORK_END" "$TARGET_IP" "$DRIVER_PRIVATE" <<'REMOTE'
 set -euo pipefail
 sudo ufw allow from "$1" to any port 22 proto tcp >/dev/null
 REMOTE
 
 log "Giving the driver SSH access to the target's Docker engine"
 scp_bounded "$KEY_FILE" "$SSH_USER@$DRIVER_IP:.ssh/race_target" >/dev/null
-remote "$DRIVER_IP" bash -s -- "$TARGET_PRIVATE" "$SSH_USER" <<'REMOTE'
+remote_bash_until "$WORK_END" "$DRIVER_IP" "$TARGET_PRIVATE" "$SSH_USER" <<'REMOTE'
 set -euo pipefail
 chmod 600 "$HOME/.ssh/race_target"
 cat > "$HOME/.ssh/config" <<EOF
@@ -656,7 +664,7 @@ timeout 60 ssh "$2@$1" docker version --format '{{.Server.Version}}' >/dev/null
 REMOTE
 
 log "Checking out harness $GITHUB_SHA and Server $SERVER_REF on the driver"
-remote "$DRIVER_IP" bash -s -- "$GITHUB_SHA" "$SERVER_REF" <<'REMOTE'
+remote_bash_until "$WORK_END" "$DRIVER_IP" "$GITHUB_SHA" "$SERVER_REF" <<'REMOTE'
 set -euo pipefail
 checkout() {
   mkdir -p "$2" && cd "$2"
@@ -678,7 +686,7 @@ if ((remaining < 600)); then
 fi
 log "Starting the race on the driver (at most ${remaining}s)"
 set +e
-remote_until "$RACE_END" "$DRIVER_IP" bash -s -- "$remaining" "$TARGET_PRIVATE" "$RACES" "$BACKENDS" "$REPS" "$WORKFLOWS" \
+remote_bash_until "$RACE_END" "$DRIVER_IP" "$remaining" "$TARGET_PRIVATE" "$RACES" "$BACKENDS" "$REPS" "$WORKFLOWS" \
   "$TARGET_PLAN" "$DRIVER_PLAN" "$REGION" "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
   "${GITHUB_REPOSITORY:-}" "${GITHUB_REF:-}" "$GITHUB_SHA" "${GITHUB_WORKFLOW:-}" "${GITHUB_EVENT_NAME:-}" \
   "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "${GITHUB_JOB:-}" "vultr-$DRIVER_ID" <<'REMOTE'

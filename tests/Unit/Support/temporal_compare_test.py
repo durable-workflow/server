@@ -461,6 +461,22 @@ class ControllerTest(unittest.TestCase):
         ]
         self.assertEqual([], unbounded)
 
+    def test_remote_bash_preserves_positional_arguments_after_ssh_joins_them(self):
+        controller = CONTROLLER.read_text()
+        helper = controller.split("\nremote_bash_until() {\n", 1)[1].split("\n}\n", 1)[0]
+        script = "remote_bash_until() {\n" + helper + "\n}\n" + r"""
+remote_until() {
+    shift 2
+    bash -c "$*"
+}
+remote_bash_until 60 driver "$@" <<'REMOTE'
+printf '%s\0' "$@"
+REMOTE
+"""
+        arguments = ["Temporal Compare", "workflow_dispatch", "46596384975", "1", "", "driver's label\nsecond line"]
+        result = subprocess.run(["bash", "-c", script, "test", *arguments], capture_output=True, check=True, timeout=5)
+        self.assertEqual(b"".join(argument.encode() + b"\0" for argument in arguments), result.stdout)
+
     def test_refuses_a_race_longer_than_the_lifetime_cap(self):
         result = self.run_controller(DW_RACE_WORKFLOWS="1000", DW_RACE_REPS="9")
         self.assertEqual(2, result.returncode)
