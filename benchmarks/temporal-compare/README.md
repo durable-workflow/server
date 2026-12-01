@@ -68,7 +68,11 @@ set the noise band.
   only when both use at most 10% CPU and neither is running other
   containers. Busy hosts are sampled again for up to 75 seconds per slot,
   inside the controller's existing run deadline. A slot that stays busy is
-  refused. Every sample and attempt is retained in `summary.json`.
+  refused. Every sample and attempt is retained in `summary.json`. The Vultr
+  workflow also records up to five guest process names with the most CPU ticks
+  in each window. The read-only sampler uses Linux process names and CPU
+  counters when the same process is present at both ends of the window.
+  Local stand-in runs leave guest process sampling off by default.
 
 ## Outputs
 

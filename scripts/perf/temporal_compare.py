@@ -81,6 +81,15 @@ DEFAULT_DRIFT_THRESHOLD = 0.10
 DEFAULT_IDLE_CPU_THRESHOLD = 0.10
 DEFAULT_IDLE_WAIT_SECONDS = 75
 IDLE_CLEANUP_SECONDS = 3
+GUEST_PROCESS_SNAPSHOT = r"""
+snapshot() {
+    for stat_file in /proc/[0-9]*/stat; do
+        if IFS= read -r stat_line < "$stat_file"; then
+            printf '%s\n' "$stat_line"
+        fi
+    done 2>/dev/null | LC_ALL=C tr -cd '\11\12\40-\176'
+}
+"""
 DIGEST_REF = re.compile(r"^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$")
 FROM_LINE = re.compile(r"^\s*FROM\s+(?:--platform=\S+\s+)?(?P<ref>\S+)(?:\s+AS\s+(?P<alias>\S+))?\s*$", re.IGNORECASE)
 HARNESS_DOCKERFILES = (
@@ -499,17 +508,52 @@ class Compose:
         return [line for line in result.stdout.splitlines() if line.strip()]
 
 
+def process_ticks(snapshot: str) -> dict[tuple[int, int], tuple[str, int]]:
+    """Keep comm and CPU ticks, keyed by PID and process start time."""
+    processes: dict[tuple[int, int], tuple[str, int]] = {}
+    for line in snapshot.splitlines():
+        prefix, separator, data = line.rpartition(") ")
+        pid, opening, name = prefix.partition(" (")
+        fields = data.split()
+        if not separator or not opening or not pid.isascii() or not pid.isdecimal() or len(fields) < 20:
+            continue
+        try:
+            start, user, system = (int(fields[index]) for index in (19, 11, 12))
+        except ValueError:
+            continue
+        command = re.sub(r"[^A-Za-z0-9._/+ -]", "?", name)[:15]
+        processes[int(pid), start] = (command, user + system)
+    return processes
+
+
+def guest_process_activity(before: str, after: str, total: int) -> list[dict[str, Any]]:
+    starting = process_ticks(before)
+    ticks: dict[str, int] = {}
+    for identity, (command, ending) in process_ticks(after).items():
+        if identity in starting and ending > starting[identity][1]:
+            ticks[command] = ticks.get(command, 0) + ending - starting[identity][1]
+    top = sorted(ticks.items(), key=lambda item: (-item[1], item[0]))[:5]
+    return [{"command": command, "cpu_ticks": count, "host_cpu_fraction": round(count / total, 4) if total > 0 else None}
+            for command, count in top]
+
+
 def preflight(docker: DockerHost, image: str, name: str, seconds: int, deadline: float,
-              sample_names: set[str]) -> dict[str, Any]:
+              sample_names: set[str], guest_process_diagnostics: bool = False) -> dict[str, Any]:
     """CPU use over an idle window, CPU model and other running containers."""
     script = (
         "head -n1 /proc/stat; sleep {s}; head -n1 /proc/stat; cat /proc/loadavg; "
         "grep -m1 'model name' /proc/cpuinfo || true"
     ).format(s=seconds)
+    guest_options = []
+    if guest_process_diagnostics:
+        guest_options = ["--pid", "host", "--user", "65534:65534", "--read-only",
+                         "--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
+        script = (GUEST_PROCESS_SNAPSHOT + "snapshot; printf 'DW_HOST_CPU\n'; " + script
+                  + "; printf 'DW_PROCESS_AFTER\n'; snapshot")
     try:
         result = docker.run("run", "--rm", "--init", "--name", name, "--network", "none", "--pull", "never",
                             "--cpus", "0.25", "--memory", "64m", "--pids-limit", "16",
-                            "--entrypoint", "sh", image, "-c", script,
+                            *guest_options, "--entrypoint", "sh", image, "-c", script,
                             timeout=max(0.001, deadline - time.monotonic() - IDLE_CLEANUP_SECONDS))
     except subprocess.TimeoutExpired:
         # The Docker CLI can time out while the short-lived sampler still exits on the engine.
@@ -518,10 +562,15 @@ def preflight(docker: DockerHost, image: str, name: str, seconds: int, deadline:
         except subprocess.TimeoutExpired:
             pass
         raise
-    lines = result.stdout.splitlines()
+    telemetry = result.stdout
+    if guest_process_diagnostics:
+        before, _, telemetry = telemetry.partition("DW_HOST_CPU\n")
+        telemetry, _, after = telemetry.partition("DW_PROCESS_AFTER\n")
+    lines = telemetry.splitlines()
     busy = None
     steal = None
     cpu_activity = None
+    total = 0
     if len(lines) >= 2 and lines[0].startswith("cpu ") and lines[1].startswith("cpu "):
         first = [int(value) for value in lines[0].split()[1:]]
         second = [int(value) for value in lines[1].split()[1:]]
@@ -539,7 +588,7 @@ def preflight(docker: DockerHost, image: str, name: str, seconds: int, deadline:
     containers = docker.run("ps", "--format", "{{.Names}}", timeout=max(0.001, deadline - time.monotonic())).stdout.split()
     # A previous slot's remaining containers are active work too.
     others = [container for container in containers if container not in sample_names]
-    return {
+    check = {
         "role": docker.role,
         "measured_at": utc_now(),
         "window_seconds": seconds,
@@ -550,6 +599,9 @@ def preflight(docker: DockerHost, image: str, name: str, seconds: int, deadline:
         "cpu_model": lines[3].split(":", 1)[1].strip() if len(lines) > 3 and ":" in lines[3] else None,
         "running_containers": len(others),
     }
+    if guest_process_diagnostics:
+        check["guest_process_activity"] = guest_process_activity(before, after, total)
+    return check
 
 
 def wait_for_idle_hosts(probes: list[tuple[DockerHost, str, str]], args: argparse.Namespace,
@@ -564,7 +616,8 @@ def wait_for_idle_hosts(probes: list[tuple[DockerHost, str, str]], args: argpars
             attempt += 1
             named_probes = [(host, image, f"{name}-{run_id}-{attempt}") for host, image, name in probes]
             sample_names = {name for _, _, name in named_probes}
-            samples = [pool.submit(preflight, host, image, name, args.idle_seconds, deadline, sample_names)
+            samples = [pool.submit(preflight, host, image, name, args.idle_seconds, deadline, sample_names,
+                                   args.guest_process_diagnostics)
                        for host, image, name in named_probes]
             errors = []
             for (host, _, _), sample in zip(probes, samples):
@@ -692,6 +745,7 @@ def run_command(args: argparse.Namespace) -> int:
         "idle_seconds": args.idle_seconds,
         "idle_wait_seconds": args.idle_wait_seconds,
         "idle_preflight_enforced": not args.allow_busy_hosts,
+        "guest_process_diagnostics": args.guest_process_diagnostics,
         "local_stand_in": stand_in,
         "target_plan": args.target_plan,
         "driver_plan": args.driver_plan,
@@ -1121,6 +1175,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     run.add_argument("--idle-seconds", type=int, default=5)
     run.add_argument("--idle-wait-seconds", type=int, default=DEFAULT_IDLE_WAIT_SECONDS, help="maximum idle wait per system slot")
     run.add_argument("--allow-busy-hosts", action="store_true", help="record but do not enforce the idle check (local stand-in only)")
+    run.add_argument("--guest-process-diagnostics", action="store_true", help="sample process CPU on dedicated benchmark guests")
     run.add_argument("--local-stand-in", action="store_true", help="apply the local-*.compose.yml container limits; never publishable")
     run.add_argument("--target-docker-host", default=None, help="DOCKER_HOST for the target, e.g. ssh://perf@10.0.0.2")
     run.add_argument("--driver-docker-host", default=None)

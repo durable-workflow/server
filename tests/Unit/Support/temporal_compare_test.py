@@ -141,7 +141,8 @@ class IdlePreflightTest(unittest.TestCase):
     def setUp(self):
         self.probes = [(tc.DockerHost(role, None), "locked-image", f"race-idle-{role}")
                        for role in ("target", "driver")]
-        self.config = Namespace(idle_seconds=5, idle_wait_seconds=20, idle_cpu_threshold=0.1, allow_busy_hosts=False)
+        self.config = Namespace(idle_seconds=5, idle_wait_seconds=20, idle_cpu_threshold=0.1,
+                                allow_busy_hosts=False, guest_process_diagnostics=False)
         self.provenance = {"hosts": {"target": {}, "driver": {}}, "preflight": []}
 
     def test_both_hosts_must_pass_the_same_attempt(self):
@@ -196,6 +197,43 @@ class IdlePreflightTest(unittest.TestCase):
         self.assertEqual(1, check["running_containers"])
         self.assertIn("target host runs 1 other containers", tc.busy_host_errors(check, 0.1))
         self.assertIn("never", host.run.call_args_list[0].args)
+        self.assertNotIn("--pid", host.run.call_args_list[0].args)
+
+    def test_guest_sample_attributes_active_ticks_and_refuses_pid_reuse(self):
+        def stat(pid, name, start, user, system):
+            fields = ["S"] + ["0"] * 19
+            fields[11] = str(user)
+            fields[12] = str(system)
+            fields[19] = str(start)
+            return f"{pid} ({name}) {' '.join(fields)}\n"
+
+        before = (
+            stat(11, "db) flush", 500, 5, 12)
+            + stat(12, "db) flush", 600, 1, 2)
+            + stat(13, "old", 700, 1, 0)
+            + stat(14, "departed", 800, 50, 30)
+        )
+        after = (
+            stat(11, "db) flush", 500, 23, 22)
+            + stat(12, "db) flush", 600, 15, 10)
+            + stat(13, "new", 900, 40, 20)
+            + "15 (partial process record\n"
+        )
+        host = Mock(role="target")
+        host.run.side_effect = [
+            Mock(stdout=before + "DW_HOST_CPU\ncpu 0 0 0 100 0 0 0 0\ncpu 60 0 0 140 0 0 0 0\n"
+                        "0.00 0.00\nmodel name: test\nDW_PROCESS_AFTER\n" + after),
+            Mock(stdout=""),
+        ]
+        with patch.object(tc.time, "monotonic", return_value=0):
+            check = tc.preflight(host, "locked-image", "race-idle-target", 5, 20, set(), True)
+        self.assertEqual(0.6, check["cpu_busy_fraction"])
+        self.assertEqual([{"command": "db? flush", "cpu_ticks": 50, "host_cpu_fraction": 0.5}],
+                         check["guest_process_activity"])
+        arguments = host.run.call_args_list[0].args
+        self.assertEqual("host", arguments[arguments.index("--pid") + 1])
+        self.assertIn("--read-only", arguments)
+        self.assertEqual("ALL", arguments[arguments.index("--cap-drop") + 1])
 
     def test_a_timed_out_sampler_gets_a_scoped_cleanup_within_the_deadline(self):
         host = Mock(role="target")
