@@ -5,10 +5,9 @@ small VPS that users buy (Server #1081). It runs the same workflow and
 activity code on both sides and reports the slowest native backend against
 Temporal.
 
-Stage 1 is a dispatch-only workflow. Nightly runs, calibration of the noise
-band, regression bisects, the release gate and the public page come later.
-No result from this harness is a publishable claim until calibration has
-set the noise band.
+Stage 1 reports the comparison and retains its evidence. Calibration of the
+noise band, regression bisects, the release gate and the public page come
+later. Results become publishable after calibration sets the noise band.
 
 ## What a run does
 
@@ -87,9 +86,15 @@ files and container logs sit next to them.
 ## Run it on Vultr
 
 The `Temporal Compare` workflow
-([temporal-compare.yml](../../.github/workflows/temporal-compare.yml)) runs
-only on `workflow_dispatch` from `main`, in the `perf-soak` environment with
-`VULTR_PERF_API_KEY`. `scripts/perf/run-vultr-temporal-compare.sh` creates a
+([temporal-compare.yml](../../.github/workflows/temporal-compare.yml)) accepts
+manual dispatch from `main`. Recurring runs require the repository variable
+`DW_TEMPORAL_COMPARE_ENABLED=true`. The 22:43 UTC Monday–Saturday run uses
+`vhp-2c-4gb-amd` and skips a SHA with a successful earlier nightly. At
+22:43 UTC on Sundays, the workflow runs both plans serially and uploads a
+separate `temporal-compare-<plan>` artifact for each. The race job runs in
+the `perf-soak` environment with `VULTR_PERF_API_KEY`.
+
+`scripts/perf/run-vultr-temporal-compare.sh` creates a
 VPC, a target VM (`vhp-2c-4gb-amd` by default, or `vhp-1c-2gb-amd`) and a
 `vhp-4c-8gb-amd` driver. The target's firewall admits SSH only from the
 runner and the driver. The race port is published only on the target's

@@ -1,9 +1,16 @@
 name: Temporal Compare
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' && 'Temporal Compare manual' ||
+      vars.DW_TEMPORAL_COMPARE_ENABLED != 'true' && 'Temporal Compare disabled' ||
+      github.event.schedule == '43 22 * * 0' && 'Temporal Compare weekly' ||
+      'Temporal Compare nightly' }}
 
-# Server #1081 stage 1: races the native Server against Temporal on a fresh
-# Vultr target/driver pair. Dispatch only. Nightly scheduling, calibration,
-# regression bisects and the release gate are later stages.
+# Server #1081. The Sunday matrix replaces Sunday's nightly and leaves time
+# for two serial, bounded jobs before the 07:17 UTC soak.
 on:
+  schedule:
+    - cron: "43 22 * * 1-6"
+    - cron: "43 22 * * 0"
   workflow_dispatch:
     inputs:
       server_ref:
@@ -50,11 +57,78 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  plan:
+    name: Select Temporal race plans
+    runs-on: ubuntu-latest
+    if: >-
+      github.repository == 'durable-workflow/server' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'schedule' && vars.DW_TEMPORAL_COMPARE_ENABLED == 'true'))
+    permissions:
+      actions: read
+    timeout-minutes: 5
+    outputs:
+      plans: ${{ steps.plans.outputs.plans }}
+    steps:
+      - name: Select plans before acquiring provider credentials
+        id: plans
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          REQUESTED_PLAN: ${{ inputs.target_plan }}
+        run: |
+          set -euo pipefail
+          case "$EVENT:$SCHEDULE" in
+            workflow_dispatch:)
+              case "$REQUESTED_PLAN" in
+                vhp-2c-4gb-amd) plans='["vhp-2c-4gb-amd"]' ;;
+                vhp-1c-2gb-amd) plans='["vhp-1c-2gb-amd"]' ;;
+                *) printf 'Unexpected Temporal Compare plan.\n' >&2; exit 1 ;;
+              esac
+              ;;
+            "schedule:43 22 * * 0")
+              plans='["vhp-2c-4gb-amd","vhp-1c-2gb-amd"]'
+              ;;
+            "schedule:43 22 * * 1-6")
+              prior=$(gh api --method GET --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/workflows/temporal-compare.yml/runs" \
+                -f event=schedule -f status=success -f branch=main -f head_sha="$GITHUB_SHA" -F per_page=100)
+              # A successful enabled nightly either ran the race or found an
+              # earlier success for the same SHA. Disabled runs have their own title.
+              prior_successes=$(printf '%s' "$prior" | jq -er '
+                if length == 0 or any(.[]; (.workflow_runs | type) != "array") then
+                  error("Missing workflow run history")
+                else
+                  [.[].workflow_runs[] | select((.id | tostring) != env.GITHUB_RUN_ID and
+                    .event == "schedule" and .conclusion == "success" and
+                    .head_branch == "main" and .head_sha == env.GITHUB_SHA and
+                    .display_title == "Temporal Compare nightly")] | length
+                end')
+              plans='["vhp-2c-4gb-amd"]'
+              if (( prior_successes > 0 )); then
+                plans='[]'
+                printf 'Skipped nightly race on unchanged main SHA %s.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+              fi
+              ;;
+            *)
+              printf 'Unexpected Temporal Compare trigger.\n' >&2
+              exit 1
+              ;;
+          esac
+          printf 'plans=%s\n' "$plans" >> "$GITHUB_OUTPUT"
+
   race:
-    name: Temporal comparison race on a disposable Vultr pair
+    name: Temporal comparison race on ${{ matrix.target_plan }}
+    needs: plan
     runs-on: ubuntu-latest
     environment: perf-soak
-    if: github.repository == 'durable-workflow/server' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'durable-workflow/server' && github.ref == 'refs/heads/main' &&
+      needs.plan.outputs.plans != '[]'
+    strategy:
+      max-parallel: 1
+      matrix:
+        target_plan: ${{ fromJSON(needs.plan.outputs.plans) }}
     # Longer than the controller's 180-minute VM lifetime cap, so its exit
     # trap deletes the VMs before Actions stops the job.
     timeout-minutes: 210
@@ -78,7 +152,7 @@ jobs:
           VULTR_API_KEY: ${{ secrets.VULTR_PERF_API_KEY }}
           VULTR_PERF_REGION: ${{ vars.VULTR_PERF_REGION }}
           VULTR_PERF_OS_ID: "2284"
-          DW_RACE_TARGET_PLAN: ${{ inputs.target_plan }}
+          DW_RACE_TARGET_PLAN: ${{ matrix.target_plan }}
           DW_RACE_SERVER_REF: ${{ inputs.server_ref }}
           DW_RACE_RACES: ${{ inputs.races }}
           DW_RACE_BACKENDS: ${{ inputs.backends }}
@@ -113,7 +187,7 @@ jobs:
         if: ${{ always() && !inputs.cleanup_only }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
         with:
-          name: temporal-compare
+          name: ${{ github.event.schedule == '43 22 * * 0' && format('temporal-compare-{0}', matrix.target_plan) || 'temporal-compare' }}
           path: build/temporal-compare/
           if-no-files-found: warn
           retention-days: 90
