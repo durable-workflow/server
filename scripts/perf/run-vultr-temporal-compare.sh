@@ -157,7 +157,10 @@ KEY_FILE="$WORK_DIR/id_ed25519"
 KNOWN_HOSTS="$WORK_DIR/known_hosts"
 PROVISION_LOG="$ARTIFACT_DIR/provisioning.log"
 mkdir -p "$ARTIFACT_DIR"
-: > "$PROVISION_LOG"
+# The post-race cleanup shares the artifact directory and may append its findings.
+if [[ "$MODE" == race ]]; then
+  : > "$PROVISION_LOG"
+fi
 VPC_ID=""
 INSTANCE_IDS=()
 INSTANCE_LABELS=()

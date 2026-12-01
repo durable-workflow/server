@@ -435,6 +435,25 @@ class ControllerTest(unittest.TestCase):
         self.assertIn("DRY-RUN Vultr API: GET /vpcs?per_page=500", result.stderr)
         self.assertNotIn("POST", result.stderr)
 
+    def test_post_race_cleanup_preserves_provisioning_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            options = {"DW_RACE_ARTIFACT_DIR": directory}
+            result = self.run_controller(**options)
+            self.assertEqual(0, result.returncode, result.stderr)
+            log = Path(directory) / "provisioning.log"
+            race_log = log.read_text()
+            self.assertIn("Creating private VPC", race_log)
+
+            result = self.run_controller("cleanup", DW_RACE_CLEANUP_RUN="42-1", **options)
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual(race_log, log.read_text())
+
+            result = self.run_controller("cleanup", DW_RACE_CLEANUP_RUN="42-1",
+                                         DW_RACE_DRY_RUN_FAIL="GET /instances?", **options)
+            self.assertNotEqual(0, result.returncode, result.stderr)
+            self.assertTrue(log.read_text().startswith(race_log))
+            self.assertIn("Could not list Vultr instances and VPCs", log.read_text()[len(race_log):])
+
     def test_requires_an_api_key_outside_a_dry_run(self):
         result = self.run_controller(DW_RACE_DRY_RUN="0")
         self.assertNotEqual(0, result.returncode)
