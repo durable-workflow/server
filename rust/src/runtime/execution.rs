@@ -2528,7 +2528,8 @@ impl Runtime {
     delegate!(cancel_service_call(names: [&str; 3], id: &str, reason: Option<String>) -> Result<(StatusCode, Value)>);
     delegate!(import_existing_run(run_id: &str) -> Result<Option<super::workflow_import::ExistingRun>>);
     delegate!(import_instance_namespace(instance_id: &str) -> Result<Option<String>>);
-    delegate!(import_write(plan: &super::workflow_import::Plan) -> std::result::Result<super::workflow_import::Rows, String>);
+    delegate!(import_target_preflight(target: &super::workflow_import::Target) -> std::result::Result<Option<super::workflow_import::TargetRefusal>, String>);
+    delegate!(import_write(plan: &super::workflow_import::Plan) -> std::result::Result<super::workflow_import::Rows, super::workflow_import::ImportFailure>);
     delegate!(waterline_existing(workflow_id: &str, run_id: &str) -> Result<super::waterline_import::Existing>);
     delegate!(projected_current_run(workflow_id: &str) -> Result<Option<String>>);
     delegate!(projected_run(workflow_id: &str, run_id: &str) -> Result<Option<String>>);

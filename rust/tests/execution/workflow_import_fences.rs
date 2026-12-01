@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 const FIXTURE: &str = include_str!("../../../tests/Fixtures/ServerParity/workflow-import.json");
 const ROUTE: &str = "/api/workflows/import/embedded-v2";
-const CREATED_AT: &str = "2026-10-24T14:45:59.849817Z";
+pub(super) const CREATED_AT: &str = "2026-10-24T14:45:59.849817Z";
 
 /// PHP's canonical bundle JSON (`json-recursive-ksort-v1` under
 /// `JSON_UNESCAPED_SLASHES`): maps sorted by key, an empty map as `[]`,
@@ -54,7 +54,7 @@ fn canonical(value: &Value) -> String {
 /// label a new lowercase id and each `{U:N}` an uppercase one (unless
 /// `fixed` names it), `{instance}` the given instance, and the checksum
 /// recomputed after `mutate`.
-fn bundle(template: &str, instance: &str, fixed: &[(&str, &str)], mutate: impl FnOnce(&mut Value)) -> Value {
+pub(super) fn bundle(template: &str, instance: &str, fixed: &[(&str, &str)], mutate: impl FnOnce(&mut Value)) -> Value {
     let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
     let text = fixture["workflow_import"]["bundles"][template].to_string();
     let salt = ulid::Ulid::new().to_string()[..12].to_owned();
@@ -79,11 +79,11 @@ fn bundle(template: &str, instance: &str, fixed: &[(&str, &str)], mutate: impl F
     document
 }
 
-fn fresh_id() -> String {
+pub(super) fn fresh_id() -> String {
     ulid::Ulid::new().to_string().to_lowercase()
 }
 
-fn run_of(document: &Value) -> String {
+pub(super) fn run_of(document: &Value) -> String {
     document["workflow"]["run_id"].as_str().unwrap().to_owned()
 }
 
@@ -97,7 +97,7 @@ fn link(side: &str, other_instance: &str, other_run: &str) -> Value {
     entry
 }
 
-async fn import(app: &Router, namespace: &str, document: &Value) -> (StatusCode, Value) {
+pub(super) async fn import(app: &Router, namespace: &str, document: &Value) -> (StatusCode, Value) {
     namespaces::scoped(app, namespace, "POST", ROUTE, json!({"bundle": document})).await
 }
 
@@ -119,7 +119,7 @@ async fn absent(app: &Router, namespace: &str, workflow: &str, run: &str) {
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }
 
-fn refused(report: &Value, rule: &str, text: &str) {
+pub(super) fn refused(report: &Value, rule: &str, text: &str) {
     assert_eq!(report["status"], "rejected", "{report}");
     assert!(report["rows"].as_object().unwrap().values().all(|count| count == 0), "{report}");
     let errors = report["eligibility"]["errors"].as_array().unwrap();
@@ -130,7 +130,7 @@ fn refused(report: &Value, rule: &str, text: &str) {
 impl TestDatabase {
     /// Rewrites a stored row the way no request can, binding the `$n`
     /// placeholders in order (as `?` on MySQL).
-    async fn forge(&self, sql: &'static str, binds: &[&str]) -> u64 {
+    pub(super) async fn forge(&self, sql: &'static str, binds: &[&str]) -> u64 {
         match self {
             Self::Sqlite(dir) => {
                 let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.path().join("runtime.sqlite").display()))

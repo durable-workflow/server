@@ -30,6 +30,20 @@ Signing keys:
   be retained in access logs, tracing and client history, so keep keys out of
   the URL.
 
+Target instance (Workflow 2.47.0 rules; codes are the same on both engines):
+
+- An instance has at most one live run, and it is the current run. The import
+  refuses with `target.live_current_run` when the imported run would become
+  current, would have a run number at least the live run's, or names the live
+  run as its continue-as-new predecessor.
+- A run has at most one successor. The import refuses with
+  `target.predecessor_has_successor` when the bundle's `WorkflowStarted`
+  `continued_from_run_id` already has a successor in the instance.
+- The import refuses with `target.current_run_changed` when the instance's
+  current-run pointer names a run outside the instance, and with
+  `target.current_run_missing` when it names no run.
+- Each refusal writes no rows. A dry run reports the same refusal.
+
 Source of truth:
 
 - `history_events` are copied as the authoritative replay/audit log.
