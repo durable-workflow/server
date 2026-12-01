@@ -138,6 +138,35 @@ async fn a_lineage_tail_that_reuses_a_closed_run_number_is_refused_as_displacing
 }
 
 #[tokio::test]
+async fn a_child_retry_after_the_child_continued_as_new_stays_current() {
+    // durable-workflow/workflow#1366: run 1 continued to run 2, run 2 failed,
+    // and the imported run 3 retries run 2. The retry names run 2 only
+    // through retry_of_child_workflow_run_id, which resolution follows.
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    let instance = "wi-child-retry-after-continue";
+    let first = imported(&app, &run("terminated", instance, 1, true, None)).await;
+    let failed = imported(&app, &run("terminated", instance, 2, false, Some(&first))).await;
+    let retry = imported(&app, &bundle("running", instance, &[], |document| {
+        document["workflow"]["run_number"] = json!(3);
+        started(document)["retry_of_child_workflow_run_id"] = json!(failed);
+    }))
+    .await;
+    assert_eq!(current_run(&app, instance).await, retry);
+}
+
+#[tokio::test]
+async fn a_reused_run_number_is_refused_in_a_dry_run_and_the_write() {
+    // durable-workflow/workflow#1361: no live run is displaced, but closed
+    // run 1 already has the number.
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    let instance = "wi-reused-number-closed";
+    let closed = imported(&app, &run("terminated", instance, 1, true, None)).await;
+    refused_without_rows(&app, &run("terminated", instance, 1, false, None), "target.run_number_conflict", &closed).await;
+}
+
+#[tokio::test]
 async fn a_closed_current_run_is_still_replaced() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
