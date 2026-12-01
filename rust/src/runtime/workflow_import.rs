@@ -890,6 +890,16 @@ impl Target {
     }
 }
 
+fn unresolved_import_refusal(run_id: &str, resolved: Option<&str>) -> TargetRefusal {
+    TargetRefusal {
+        rule: "target.live_current_run",
+        message: format!(
+            "The imported run [{run_id}] is live, but run [{}] would still resolve as the instance's current run.",
+            resolved.unwrap_or("none"),
+        ),
+    }
+}
+
 fn live_run_refusal(live: &str, status: &str) -> TargetRefusal {
     TargetRefusal {
         rule: "target.live_current_run",
@@ -1320,14 +1330,20 @@ store_methods! {
             return Err(ImportFailure::Refused(refusal));
         }
         let rows = Self::import_rows(&mut tx, plan, self.namespace.as_ref()).await?;
-        // Workflow re-resolves after the write (durable-workflow/workflow#1356):
+        // Workflow re-resolves after the write (durable-workflow/workflow#1356,
+        // and #1361 for an imported live run):
         // run order plus lineage over the stored rows must still select the
         // live run, or the whole import rolls back.
         if let Some(live) = live {
             let runs = Self::resolved_runs(&mut tx, &target.instance_id, self.namespace.as_ref()).await?;
-            if resolve_current(&runs).map(|run| run.id.as_str()) != Some(live.as_str()) {
-                let status = Self::run_status(&mut tx, &live).await?;
-                return Err(ImportFailure::Refused(live_run_refusal(&live, &status)));
+            let resolved = resolve_current(&runs).map(|run| run.id.clone());
+            if resolved.as_deref() != Some(live.as_str()) {
+                return Err(ImportFailure::Refused(if live == target.run_id {
+                    unresolved_import_refusal(&live, resolved.as_deref())
+                } else {
+                    let status = Self::run_status(&mut tx, &live).await?;
+                    live_run_refusal(&live, &status)
+                }));
             }
         }
         let run_id = plan.summary.run_id.as_deref().unwrap_or_default();
@@ -1403,16 +1419,25 @@ store_methods! {
             }
         }
         // The post-write re-resolution, judged ahead of the write: run order
-        // plus lineage must still select the live run with this run added.
-        if let Some(live) = live {
+        // plus lineage must still select the live run with this run added,
+        // whether the live run exists already or is the imported one
+        // (durable-workflow/workflow#1361).
+        let imported = target.as_run();
+        let expected = live.map(|run| run.id.clone()).or_else(|| imported.live.then(|| imported.id.clone()));
+        if let Some(expected) = expected.as_deref() {
             let mut after = runs.clone();
-            after.push(target.as_run());
-            if resolve_current(&after).map(|run| run.id.as_str()) != Some(live.id.as_str()) {
-                let status = Self::run_status(connection, &live.id).await?;
-            return Ok((Some(live_run_refusal(&live.id, &status)), None));
+            after.push(imported.clone());
+            let resolved = resolve_current(&after).map(|run| run.id.clone());
+            if resolved.as_deref() != Some(expected) {
+                return Ok((Some(if expected == imported.id {
+                    unresolved_import_refusal(expected, resolved.as_deref())
+                } else {
+                    let status = Self::run_status(connection, expected).await?;
+                    live_run_refusal(expected, &status)
+                }), None));
             }
         }
-        Ok((None, live.map(|run| run.id.clone())))
+        Ok((None, expected))
     }
 
     async fn run_status(connection: &mut DB::Connection, run_id: &str) -> std::result::Result<String, String> {
