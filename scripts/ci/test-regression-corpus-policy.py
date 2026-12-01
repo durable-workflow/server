@@ -2160,5 +2160,28 @@ class ReplaySemanticIdentityTest(unittest.TestCase):
         )
 
 
+
+class FixtureRevisionTest(unittest.TestCase):
+    """The .github#521 rule: same-protocol replacement raises fixture_revision."""
+
+    def test_fixture_revision_is_an_optional_positive_integer(self) -> None:
+        self.assertEqual(1, CORPUS_VALIDATOR._fixture_revision({}, "fixture"))
+        self.assertEqual(2, CORPUS_VALIDATOR._fixture_revision({"fixture_revision": 2}, "fixture"))
+        for invalid in (0, True, "2", 1.5):
+            with self.assertRaisesRegex(CORPUS_VALIDATOR.CorpusError, "positive integer"):
+                CORPUS_VALIDATOR._fixture_revision({"fixture_revision": invalid}, "fixture")
+
+    def test_protocol_label_correction_needs_a_revision_bump_and_nothing_else(self) -> None:
+        base = {"id": "fixture", "protocol_version": "1.21", "history": [{"event_type": "WorkflowStarted"}]}
+        encode = lambda value: json.dumps(value).encode()  # noqa: E731
+        self.assertTrue(CORPUS_VALIDATOR._protocol_label_correction(
+            encode(base), encode(dict(base, protocol_version="1.20", fixture_revision=2))))
+        for current in (
+            dict(base, fixture_revision=2),
+            dict(base, protocol_version="1.20"),
+            dict(base, protocol_version="1.20", fixture_revision=2, history=[]),
+        ):
+            self.assertFalse(CORPUS_VALIDATOR._protocol_label_correction(encode(base), encode(current)))
+
 if __name__ == "__main__":
     unittest.main()
