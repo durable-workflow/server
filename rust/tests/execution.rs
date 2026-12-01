@@ -393,6 +393,8 @@ mod worker_sessions;
 
 #[path = "execution/workflow_import_fences.rs"]
 mod workflow_import_fences;
+#[path = "execution/workflow_import_live_run.rs"]
+mod workflow_import_live_run;
 
 #[path = "execution/large_command_batches.rs"]
 mod large_command_batches;

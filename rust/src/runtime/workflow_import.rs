@@ -817,6 +817,143 @@ pub(crate) struct AttributeRow {
     pub(super) value: super::search_attribute_upserts::Typed,
 }
 
+/// A refusal judged against the target instance's existing runs. The rules
+/// and codes match Workflow's import at durable-workflow/workflow#1360
+/// (#1355 shipped in 2.47.0; #1359 in its next release), so the import
+/// contract is the same on both engines (Server #1425).
+pub(crate) struct TargetRefusal {
+    pub(super) rule: &'static str,
+    pub(super) message: String,
+}
+
+/// Why `import_write` wrote nothing.
+pub(crate) enum ImportFailure {
+    Refused(TargetRefusal),
+    Failed(String),
+}
+
+impl From<String> for ImportFailure {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+/// What the target rules need to know about the imported run.
+pub(crate) struct Target {
+    run_id: String,
+    instance_id: String,
+    run_number: i64,
+    is_current_run: bool,
+    terminal: bool,
+    /// Every run the bundle's `WorkflowStarted` events name as a predecessor.
+    continued_from: Vec<String>,
+    /// The `started_at` the write stores, if any.
+    started: Option<DateTime<Utc>>,
+}
+
+impl Target {
+    fn of(bundle: &Php, summary: &Summary) -> Self {
+        Self {
+            run_id: summary.run_id.clone().unwrap_or_default(),
+            instance_id: summary.instance_id.clone().unwrap_or_default(),
+            run_number: summary.run_number,
+            is_current_run: truthy(summary.get("is_current_run")),
+            terminal: summary.terminal(),
+            continued_from: list(bundle.get("history_events"))
+                .into_iter()
+                .filter(|event| event.get("type").and_then(Php::str) == Some("WorkflowStarted"))
+                .filter_map(|event| text(event.at(&["payload", "continued_from_run_id"])))
+                .filter(|id| !id.is_empty())
+                .fold(Vec::new(), |mut ids, id| {
+                    if !ids.iter().any(|known: &String| known == id) {
+                        ids.push(id.to_owned());
+                    }
+                    ids
+                }),
+            started: time(summary.get("started_at")).ok().flatten().map(|stamp| stamp.wall),
+        }
+    }
+
+    /// The run as the write stores it: `created_at` is `started_at`, or the
+    /// import time when the bundle has none.
+    fn as_run(&self) -> ResolvedRun {
+        let started = self.started.map(|at| at.timestamp_millis());
+        let created = started.unwrap_or_else(|| now().timestamp_millis());
+        ResolvedRun {
+            id: self.run_id.clone(),
+            run_number: self.run_number,
+            live: !self.terminal,
+            started: started.unwrap_or(created),
+            created,
+            continued_from: self.continued_from.clone(),
+        }
+    }
+}
+
+fn live_run_refusal(live: &str, status: &str) -> TargetRefusal {
+    TargetRefusal {
+        rule: "target.live_current_run",
+        message: format!("Workflow run [{live}] of this instance is still {status}. Close it before importing a run that would replace it."),
+    }
+}
+
+/// One run of an instance as Workflow's `CurrentRunResolver` orders it.
+#[derive(Clone, Debug)]
+pub(super) struct ResolvedRun {
+    pub(super) id: String,
+    pub(super) run_number: i64,
+    pub(super) live: bool,
+    /// `started_at`, else `created_at`, else 0, in milliseconds.
+    pub(super) started: i64,
+    /// `created_at`, else 0, in milliseconds.
+    pub(super) created: i64,
+    /// Every run its `WorkflowStarted` events name as a predecessor.
+    pub(super) continued_from: Vec<String>,
+}
+
+/// `CurrentRunResolver::compareRuns`: the higher run number, then the later
+/// start, then the later creation, then the higher id comes first.
+pub(super) fn compare_runs(left: &ResolvedRun, right: &ResolvedRun) -> std::cmp::Ordering {
+    right.run_number.cmp(&left.run_number)
+        .then(right.started.cmp(&left.started))
+        .then(right.created.cmp(&left.created))
+        .then(right.id.cmp(&left.id))
+}
+
+/// `CurrentRunResolver::compareSuccessors` (durable-workflow/workflow#1360):
+/// a live run first, then `compare_runs`.
+pub(super) fn compare_successors(left: &ResolvedRun, right: &ResolvedRun) -> std::cmp::Ordering {
+    right.live.cmp(&left.live).then_with(|| compare_runs(left, right))
+}
+
+/// `CurrentRunResolver::resolutionForInstance`: the continue-as-new lineage
+/// tail, choosing one successor per predecessor, else the run order.
+pub(super) fn resolve_current(runs: &[ResolvedRun]) -> Option<&ResolvedRun> {
+    if runs.len() >= 2 {
+        let ids: HashSet<&str> = runs.iter().map(|run| run.id.as_str()).collect();
+        let mut claims: std::collections::BTreeMap<&str, Vec<&ResolvedRun>> = std::collections::BTreeMap::new();
+        for run in runs {
+            for predecessor in run.continued_from.iter().filter(|id| ids.contains(id.as_str())) {
+                claims.entry(predecessor.as_str()).or_default().push(run);
+            }
+        }
+        let successors: HashMap<&str, &ResolvedRun> = claims
+            .into_iter()
+            .filter_map(|(predecessor, candidates)| {
+                candidates.into_iter().min_by(|left, right| compare_successors(left, right)).map(|run| (predecessor, run))
+            })
+            .collect();
+        let tail = successors
+            .values()
+            .filter(|run| !successors.contains_key(run.id.as_str()))
+            .min_by(|left, right| compare_runs(left, right));
+        if let Some(tail) = tail {
+            return Some(tail);
+        }
+    }
+    runs.iter().min_by(|left, right| compare_runs(left, right))
+}
+
 /// The write plan the store executes in one transaction.
 pub(crate) struct Plan {
     pub(super) bundle: Php,
@@ -1073,6 +1210,17 @@ impl Runtime {
         if !references.is_empty() {
             return Ok(answer("rejected", Some(prepared.eligibility.with_errors(references)), &empty, None));
         }
+        // Workflow's preflight of the target rules; the write repeats them
+        // inside its transaction.
+        match self.import_target_preflight(&Target::of(&root, &prepared.summary)).await {
+            Ok(None) => {}
+            Ok(Some(refusal)) => {
+                return Ok(answer("rejected", Some(prepared.eligibility.with_error(refusal.rule, &refusal.message)), &empty, None));
+            }
+            Err(message) => {
+                return Ok(answer("rejected", Some(prepared.eligibility.with_error("target.write_failed", &message)), &empty, None));
+            }
+        }
         if prepared.options.dry_run {
             return Ok(answer("dry_run", None, &estimated_rows(&root), None));
         }
@@ -1092,7 +1240,8 @@ impl Runtime {
                 let at = super::task_queues::json_time(Some(imported_at));
                 answer("imported", None, &rows, Some((&import_id, at.as_str().unwrap_or_default())))
             }
-            Err(message) => answer("rejected", Some(eligibility.with_error("target.write_failed", &message)), &empty, None),
+            Err(ImportFailure::Refused(refusal)) => answer("rejected", Some(eligibility.with_error(refusal.rule, &refusal.message)), &empty, None),
+            Err(ImportFailure::Failed(message)) => answer("rejected", Some(eligibility.with_error("target.write_failed", &message)), &empty, None),
         })
     }
 }
@@ -1161,14 +1310,160 @@ store_methods! {
 
     /// `writeBundle` in one transaction: the written row counts, or the
     /// message of whatever failed (nothing stays).
-    pub(crate) async fn import_write(&self, plan: &Plan) -> std::result::Result<Rows, String> {
+    pub(crate) async fn import_write(&self, plan: &Plan) -> std::result::Result<Rows, ImportFailure> {
         let mut tx = self.begin().await.map_err(|error| error.to_string())?;
+        // Write transitions are serialized, so this judgement holds for the
+        // rest of the transaction; a refusal drops it with nothing written.
+        let target = Target::of(&plan.bundle, &plan.summary);
+        let (refusal, live) = Self::import_target_refusal(&mut tx, &target, self.namespace.as_ref()).await?;
+        if let Some(refusal) = refusal {
+            return Err(ImportFailure::Refused(refusal));
+        }
         let rows = Self::import_rows(&mut tx, plan, self.namespace.as_ref()).await?;
+        // Workflow re-resolves after the write (durable-workflow/workflow#1356):
+        // run order plus lineage over the stored rows must still select the
+        // live run, or the whole import rolls back.
+        if let Some(live) = live {
+            let runs = Self::resolved_runs(&mut tx, &target.instance_id, self.namespace.as_ref()).await?;
+            if resolve_current(&runs).map(|run| run.id.as_str()) != Some(live.as_str()) {
+                let status = Self::run_status(&mut tx, &live).await?;
+                return Err(ImportFailure::Refused(live_run_refusal(&live, &status)));
+            }
+        }
         let run_id = plan.summary.run_id.as_deref().unwrap_or_default();
         tx.summary_changed(run_id);
         tx.commit().await.map_err(|error| error.to_string())?;
         self.wake.notify_waiters();
         Ok(rows)
+    }
+
+    /// The target rules outside a transaction, for a dry run's answer.
+    pub(crate) async fn import_target_preflight(&self, target: &Target) -> std::result::Result<Option<TargetRefusal>, String> {
+        let mut connection = self.pool.acquire().await.map_err(|error| error.to_string())?;
+        Ok(Self::import_target_refusal(&mut connection, target, self.namespace.as_ref()).await?.0)
+    }
+
+    /// Workflow's target rules (durable-workflow/workflow#1355, and #1359 as
+    /// of #1360). An instance has at most one live run, and run resolution
+    /// selects it; a run has at most one successor. Returns the refusal and
+    /// the live run the write must leave resolved as current.
+    async fn import_target_refusal(
+        connection: &mut DB::Connection,
+        target: &Target,
+        namespace: &str,
+    ) -> std::result::Result<(Option<TargetRefusal>, Option<String>), String> {
+        let db = |error: sqlx::Error| error.to_string();
+        let field = |row: &DB::Row, name: &str| DB::optional_string(row, name).map_err(|error| error.to_string());
+        let run_id = target.run_id.as_str();
+        let instance_id = target.instance_id.as_str();
+        let Some(instance) = Self::query("SELECT current_run_id FROM workflow_instances WHERE id=$1 AND namespace=$2")
+            .bind(instance_id).bind(namespace).fetch_optional(&mut *connection).await.map_err(db)?
+        else {
+            return Ok((None, None));
+        };
+        let pointer = field(&instance, "current_run_id")?;
+        if let Some(pointer) = pointer.as_deref()
+            && Self::query("SELECT id FROM workflow_runs WHERE id=$1 AND workflow_instance_id=$2")
+                .bind(pointer).bind(instance_id).fetch_optional(&mut *connection).await.map_err(db)?.is_none()
+        {
+            let exists = Self::query("SELECT id FROM workflow_runs WHERE id=$1")
+                .bind(pointer).fetch_optional(&mut *connection).await.map_err(db)?.is_some();
+            return Ok((Some(if exists {
+                TargetRefusal {
+                    rule: "target.current_run_changed",
+                    message: "The workflow instance current run changed while the import was locking it. Retry the import.".into(),
+                }
+            } else {
+                TargetRefusal {
+                    rule: "target.current_run_missing",
+                    message: format!("The workflow instance names current run [{pointer}], which does not exist. Repair the instance before importing into it."),
+                }
+            }), None));
+        }
+        let runs: Vec<ResolvedRun> = Self::resolved_runs(connection, instance_id, namespace).await?
+            .into_iter().filter(|run| run.id != run_id).collect();
+        let becomes_current = target.is_current_run || (pointer.is_none() && target.terminal);
+        let live = runs.iter().filter(|run| run.live).min_by(|left, right| left.id.cmp(&right.id));
+        // `liveRunDisplacement`: becoming current or outranking the live run.
+        if let Some(live) = live
+            && (becomes_current || target.run_number >= live.run_number)
+        {
+            let status = Self::run_status(connection, &live.id).await?;
+            return Ok((Some(live_run_refusal(&live.id, &status)), None));
+        }
+        // `successorRefusal`: only a WorkflowStarted claim makes a successor.
+        let mut siblings: Vec<&ResolvedRun> = runs.iter().collect();
+        siblings.sort_by(|left, right| left.id.cmp(&right.id));
+        for sibling in siblings {
+            if let Some(predecessor) = sibling.continued_from.iter().find(|id| target.continued_from.contains(id)) {
+                return Ok((Some(TargetRefusal {
+                    rule: "target.predecessor_has_successor",
+                    message: format!("Workflow run [{predecessor}] already has successor run [{}] in this instance. A run cannot have two successors.", sibling.id),
+                }), None));
+            }
+        }
+        // The post-write re-resolution, judged ahead of the write: run order
+        // plus lineage must still select the live run with this run added.
+        if let Some(live) = live {
+            let mut after = runs.clone();
+            after.push(target.as_run());
+            if resolve_current(&after).map(|run| run.id.as_str()) != Some(live.id.as_str()) {
+                let status = Self::run_status(connection, &live.id).await?;
+            return Ok((Some(live_run_refusal(&live.id, &status)), None));
+            }
+        }
+        Ok((None, live.map(|run| run.id.clone())))
+    }
+
+    async fn run_status(connection: &mut DB::Connection, run_id: &str) -> std::result::Result<String, String> {
+        Ok(Self::query("SELECT status FROM workflow_runs WHERE id=$1")
+            .bind(run_id).fetch_optional(&mut *connection).await.map_err(|error| error.to_string())?
+            .map(|row| DB::optional_string(&row, "status")).transpose().map_err(|error| error.to_string())?
+            .flatten().unwrap_or_default())
+    }
+
+    /// This instance's runs in this namespace, as Workflow's run resolution
+    /// reads them: every `WorkflowStarted` counts as a predecessor claim.
+    pub(super) async fn resolved_runs(
+        connection: &mut DB::Connection,
+        instance_id: &str,
+        namespace: &str,
+    ) -> std::result::Result<Vec<ResolvedRun>, String> {
+        let db = |error: sqlx::Error| error.to_string();
+        let text_field = |row: &DB::Row, name: &str| DB::optional_string(row, name).map_err(|error| error.to_string());
+        let instant = |row: &DB::Row, name: &str| DB::optional_instant(row, name).map_err(|error| error.to_string());
+        let mut runs = Vec::new();
+        for row in Self::query("SELECT id,namespace,run_number,status,started_at,created_at FROM workflow_runs WHERE workflow_instance_id=$1 ORDER BY id")
+            .bind(instance_id).fetch_all(&mut *connection).await.map_err(db)?
+        {
+            if text_field(&row, "namespace")?.as_deref() != Some(namespace) {
+                continue;
+            }
+            let created = instant(&row, "created_at")?.map(|at| at.timestamp_millis());
+            let status = text_field(&row, "status")?.unwrap_or_default();
+            runs.push(ResolvedRun {
+                id: text_field(&row, "id")?.unwrap_or_default(),
+                run_number: DB::number(&row, "run_number").map_err(|error| error.to_string())?,
+                live: !TERMINAL_STATUSES.contains(&status.as_str()),
+                started: instant(&row, "started_at")?.map(|at| at.timestamp_millis()).or(created).unwrap_or(0),
+                created: created.unwrap_or(0),
+                continued_from: Vec::new(),
+            });
+        }
+        for row in Self::query("SELECT h.workflow_run_id,h.payload FROM workflow_history_events h JOIN workflow_runs r ON r.id=h.workflow_run_id WHERE r.workflow_instance_id=$1 AND h.event_type='WorkflowStarted' ORDER BY h.workflow_run_id,h.sequence")
+            .bind(instance_id).fetch_all(&mut *connection).await.map_err(db)?
+        {
+            let owner = text_field(&row, "workflow_run_id")?.unwrap_or_default();
+            let payload = DB::document_row(&row, "payload").map_err(|error| error.to_string())?;
+            if let (Some(run), Some(predecessor)) = (
+                runs.iter_mut().find(|run| run.id == owner),
+                payload["continued_from_run_id"].as_str().filter(|id| !id.is_empty()),
+            ) && !run.continued_from.iter().any(|id| id == predecessor)
+            {
+                run.continued_from.push(predecessor.to_owned());
+            }
+        }
+        Ok(runs)
     }
 
     /// The references `reject_foreign_references` leaves to the store. A
