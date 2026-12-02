@@ -1,6 +1,7 @@
 name: Mirror pinned CI database images
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
 
 permissions:
   contents: read
