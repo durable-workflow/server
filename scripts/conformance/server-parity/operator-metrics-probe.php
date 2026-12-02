@@ -95,8 +95,9 @@ function finishHttpOperatorMetrics(Client $admin, array $fixture, string $workfl
     $stages['completed'] = $stage();
     $client->deregisterWorker($worker);
 
-    // The MySQL-family job names its server image (MariaDB or MySQL).
-    $family = str_contains((string) getenv('MYSQL_IMAGE'), '/mariadb@') ? 'mariadb' : null;
+    // Recognize the upstream and verified mirror repository names independently of the registry.
+    $image = explode('@', (string) getenv('MYSQL_IMAGE'), 2)[0];
+    $family = in_array(basename($image), ['mariadb', 'ci-mariadb'], true) ? 'mariadb' : null;
 
     return ['applicable' => true, 'namespace' => $namespace, 'database_family' => $family, 'stages' => $stages];
 }
