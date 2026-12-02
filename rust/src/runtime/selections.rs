@@ -27,7 +27,7 @@ fn unqualified() -> super::RuntimeError {
     )
 }
 
-fn present(value: &Value) -> bool {
+pub(super) fn present(value: &Value) -> bool {
     value.get("parallel_group_path").is_some()
         || value.get(super::all_groups::POLICY).is_some()
         || FIELDS.iter().any(|field| value.get(*field).is_some())

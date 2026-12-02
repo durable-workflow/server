@@ -1369,6 +1369,7 @@ where
                 if task["query_task_id"] != task_id || !self.query_matches_poll(&task, queue, &types)
                     || !Self::protected_query_worker(&task, &worker)?
                     || !Self::group_policies_supported(&mut *read, &worker, task["run_id"].as_str().unwrap_or_default()).await?
+                    || !Self::condition_resolution_clock_supported(&mut *read, &worker, task["run_id"].as_str().unwrap_or_default()).await?
                     || self.query_has_live_lease(&mut *read, &task, config).await?
                     || Self::query_hold(&mut *read, &task).await?.is_some()
                 {
@@ -1493,9 +1494,11 @@ where
             if !self.query_matches_poll(&task, queue, &types) || !Self::protected_query_worker(&task, &worker)? {
                 continue;
             }
-            // A query replays the run's history: the worker must register
-            // every explicit parallel group policy it records (.github#232).
-            if !Self::group_policies_supported(&mut **tx, &worker, task["run_id"].as_str().unwrap_or_default()).await? {
+            // A query replays the run's history and needs its recorded policies.
+            let run_id = task["run_id"].as_str().unwrap_or_default();
+            if !Self::group_policies_supported(&mut **tx, &worker, run_id).await?
+                || !Self::condition_resolution_clock_supported(&mut **tx, &worker, run_id).await?
+            {
                 continue;
             }
             if self.query_has_live_lease(&mut **tx, &task, config).await? {

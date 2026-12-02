@@ -1263,7 +1263,7 @@ where
         update_id: &str,
         command_id: &str,
     ) -> Result<String> {
-        let task_id = Self::create_task(tx, run_id, queue, "workflow",
+        let task_id = Self::create_condition_input_task(tx, run_id, queue,
             json!({"resume_source_kind":"workflow_update","workflow_update_id":update_id,"workflow_command_id":command_id})).await?;
         Self::query("UPDATE workflow_run_waits SET task_id=$1,task_type='workflow',task_status='ready',task_backed=TRUE WHERE workflow_run_id=$2 AND wait_id=$3 AND kind='update' AND status='open'")
             .bind(&task_id).bind(run_id).bind(format!("update:{update_id}")).execute(&mut **tx).await?;

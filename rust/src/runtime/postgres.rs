@@ -1572,6 +1572,7 @@ mod tests {
         store.qualify_task_offer_key_usage().await;
         store.qualify_exact_update_validation_claim().await;
         store.qualify_execution_offer_receipts().await;
+        store.qualify_condition_clock_offer_refusal().await;
         store.close().await;
         db.remove().await;
     }

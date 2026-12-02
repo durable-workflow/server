@@ -35,6 +35,7 @@ pub(super) struct SignalWait {
 /// `recordSatisfiedConditionWaitForSignalResume` find it.
 #[derive(Debug)]
 pub(super) struct Opening {
+    pub(super) history_sequence: i64,
     /// Its `sequence` when that is an integer (Core's `is_int`).
     pub(super) sequence: Option<i64>,
     pub(super) payload: Value,
@@ -187,8 +188,8 @@ fn condition_id(payload: &Value) -> Option<String> {
     string(&payload["condition_wait_id"]).or_else(|| int(&payload["sequence"]).map(|sequence| format!("condition:{sequence}")))
 }
 
-fn opening(payload: &Value) -> Opening {
-    Opening { sequence: payload["sequence"].as_i64(), payload: payload.clone() }
+fn opening(at: i64, payload: &Value) -> Opening {
+    Opening { history_sequence: at, sequence: payload["sequence"].as_i64(), payload: payload.clone() }
 }
 
 impl Waits {
@@ -235,7 +236,7 @@ impl Waits {
                 let sequence = int(&payload["sequence"]);
                 let Some(id) = explicit.clone().or_else(|| sequence.map(|sequence| format!("signal:{sequence}:{name}"))) else { return };
                 if explicit.is_some() {
-                    self.signal_openings.entry((name.clone(), id.clone())).or_insert_with(|| opening(payload));
+                    self.signal_openings.entry((name.clone(), id.clone())).or_insert_with(|| opening(at, payload));
                 }
                 let wait = SignalWait { id: id.clone(), name: name.clone(), sequence, status: SignalStatus::Open };
                 match self.signal_index.get(&id) {
@@ -299,7 +300,7 @@ impl Waits {
             "ConditionWaitOpened" => {
                 let Some(id) = condition_id(payload) else { return };
                 if let Some(explicit) = string(&payload["condition_wait_id"]) {
-                    self.condition_openings.entry(explicit).or_insert_with(|| opening(payload));
+                    self.condition_openings.entry(explicit).or_insert_with(|| opening(at, payload));
                 }
                 let wait = Self::condition(id.clone(), payload);
                 match self.condition_index.get(&id) {
