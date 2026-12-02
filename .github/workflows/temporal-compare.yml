@@ -1,6 +1,7 @@
 name: Temporal Compare
 run-name: >-
-  ${{ github.event_name == 'workflow_dispatch' && 'Temporal Compare manual' ||
+  ${{ github.event_name == 'workflow_dispatch' && inputs.group_commit_abba && 'Native group commit A/B/B/A' ||
+      github.event_name == 'workflow_dispatch' && 'Temporal Compare manual' ||
       (vars.DW_TEMPORAL_COMPARE_ENABLED == '' || vars.DW_TEMPORAL_COMPARE_ENABLED == 'false') &&
         'Temporal Compare disabled' ||
       github.event.schedule == '43 22 * * 0' && 'Temporal Compare weekly' ||
@@ -44,6 +45,11 @@ on:
         description: "Refuse to start if the worst-case VM cost could exceed this many USD"
         required: false
         default: "0.35"
+      group_commit_abba:
+        description: "Separate Native MySQL grouping experiment, requires an exact Native source SHA"
+        required: false
+        type: boolean
+        default: false
       cleanup_only:
         description: "Only delete leftover race VMs and VPCs older than the lifetime cap"
         required: false
@@ -179,7 +185,7 @@ jobs:
         run: scripts/perf/run-vultr-temporal-compare.sh cleanup
 
       - name: Race on a disposable target and driver
-        if: ${{ !inputs.cleanup_only }}
+        if: ${{ !inputs.cleanup_only && !inputs.group_commit_abba }}
         env:
           VULTR_API_KEY: ${{ secrets.VULTR_PERF_API_KEY }}
           VULTR_PERF_REGION: ${{ vars.VULTR_PERF_REGION }}
@@ -194,6 +200,22 @@ jobs:
           DW_RACE_MAX_VM_MINUTES: "180"
           # Keep equal to timeout-minutes above.
           DW_RACE_JOB_TIMEOUT_MINUTES: "210"
+        run: scripts/perf/run-vultr-temporal-compare.sh race
+
+      - name: Compare Native MySQL with grouping disabled and enabled
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.group_commit_abba && !inputs.cleanup_only }}
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_PERF_API_KEY }}
+          VULTR_PERF_REGION: ${{ vars.VULTR_PERF_REGION }}
+          VULTR_PERF_OS_ID: "2284"
+          DW_RACE_TARGET_PLAN: ${{ matrix.target_plan }}
+          DW_RACE_SERVER_REF: ${{ inputs.server_ref }}
+          DW_RACE_BACKENDS: "mysql"
+          DW_RACE_REPS: "3"
+          DW_RACE_MAX_SPEND_USD: ${{ inputs.max_spend_usd }}
+          DW_RACE_MAX_VM_MINUTES: "120"
+          DW_RACE_JOB_TIMEOUT_MINUTES: "210"
+          DW_RACE_GROUP_COMMIT_ABBA: "1"
         run: scripts/perf/run-vultr-temporal-compare.sh race
 
       # If the race step was cancelled or timed out before its trap finished,
@@ -219,7 +241,7 @@ jobs:
         if: ${{ always() && !inputs.cleanup_only }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
         with:
-          name: ${{ github.event.schedule == '43 22 * * 0' && format('temporal-compare-{0}', matrix.target_plan) || 'temporal-compare' }}
+          name: ${{ inputs.group_commit_abba && 'native-group-commit' || github.event.schedule == '43 22 * * 0' && format('temporal-compare-{0}', matrix.target_plan) || 'temporal-compare' }}
           path: build/temporal-compare/
           if-no-files-found: warn
           retention-days: 90

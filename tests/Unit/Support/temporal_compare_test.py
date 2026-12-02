@@ -80,6 +80,8 @@ class PinsTest(unittest.TestCase):
         temporal = tc.composer_versions(tc.HARNESS / "workers/roadrunner/composer.lock")
         self.assertIn("durable-workflow/sdk", sdk)
         self.assertIn("temporal/sdk", temporal)
+        experimental = tc.composer_versions(tc.HARNESS / "workers/sdk-php-v2/composer.lock")
+        self.assertEqual("3.38.0", experimental["durable-workflow/sdk"])
         self.assertIsNotNone(tc.uv_lock_version(ROOT / "scripts/perf/uv.lock", "temporalio"))
 
 
@@ -314,6 +316,53 @@ class HeadlineTest(unittest.TestCase):
         self.assertIsNone(result["race_seconds"])
 
 
+class GroupCommitSummaryTest(unittest.TestCase):
+    def setUp(self):
+        self.config = {"races": ["five-steps", "five-local-steps"], "reps": 3,
+                       "drift_threshold": 0.1, "system_order": ["native-mysql"] * 4,
+                       "group_commit_abba": True}
+        self.slots = []
+        for race in self.config["races"]:
+            for index, variant in enumerate(tc.GROUP_COMMIT_ORDER):
+                seconds = 4.0 if variant == "baseline" or race == "five-local-steps" else 3.0
+                record = slot(race, index, "native-mysql", [seconds] * 3)
+                record["variant"] = variant
+                if variant == "batch":
+                    record["commits_by_members_1_to_4"] = [0, 0, 0, 0] if race == "five-local-steps" else [2, 8, 0, 1]
+                self.slots.append(record)
+
+    def test_separate_ratios_keep_the_local_negative_control(self):
+        summary = tc.group_commit_summary(self.config, {}, self.slots, [])
+        self.assertTrue(summary["usable"])
+        self.assertFalse(summary["publishable"])
+        self.assertEqual(0.75, summary["races"]["five-steps"]["batch_to_baseline"])
+        self.assertEqual(1.0, summary["races"]["five-local-steps"]["batch_to_baseline"])
+        self.assertIn("| five-steps | 4.000 | 3.000 | 0.750 |", tc.render_group_commit_summary(summary))
+
+    def test_no_ratio_without_measurement_and_remote_mode_evidence(self):
+        self.slots[0]["reps"] = [rep(0)] * 3
+        self.slots[1]["commits_by_members_1_to_4"] = [0, 0, 0, 0]
+        self.slots[2]["reps"] = [rep(4)] * 3
+        summary = tc.group_commit_summary(self.config, {}, self.slots, [])
+        self.assertFalse(summary["usable"])
+        remote = summary["races"]["five-steps"]
+        self.assertIsNone(remote["batch_to_baseline"])
+        self.assertIn("both variants need two positive race medians", remote["reasons"])
+        self.assertIn("batch exceeded the drift threshold", remote["reasons"])
+        self.assertIn("slot 1 lacks grouped continuation evidence", remote["reasons"])
+
+    def test_can_summarize_an_incomplete_campaign(self):
+        summary = tc.group_commit_summary(self.config, {}, [], ["build failed"])
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            (output / "summary.json").write_text(json.dumps(summary))
+            self.assertEqual(0, tc.summarize_command(Namespace(output=directory)))
+            rebuilt = json.loads((output / "summary.json").read_text())
+            self.assertFalse(rebuilt["usable"])
+            self.assertEqual(["build failed"], rebuilt["failures"])
+            self.assertIsNone(rebuilt["races"]["five-steps"]["batch_to_baseline"])
+
+
 @unittest.skipUnless(shutil.which("jq") and shutil.which("ssh-keygen") and shutil.which("bash"), "needs bash, jq and ssh-keygen")
 class ControllerTest(unittest.TestCase):
     def run_controller(self, mode: str = "race", **env) -> subprocess.CompletedProcess[str]:
@@ -397,6 +446,30 @@ class ControllerTest(unittest.TestCase):
         self.assertIn("DRY-RUN Vultr API: DELETE /vpcs/dry-run-vpc", output)
         self.assertLess(output.index("POST /instances"), output.index("DELETE /instances"))
         self.assertLess(output.index("DELETE /instances/dry-run-driver"), output.index("DELETE /vpcs/dry-run-vpc"))
+
+    def test_group_commit_experiment_is_manual_and_bounded(self):
+        experiment = {"DW_RACE_GROUP_COMMIT_ABBA": "1", "GITHUB_EVENT_NAME": "workflow_dispatch",
+                      "DW_RACE_SERVER_REF": "b" * 40, "DW_RACE_BACKENDS": "mysql",
+                      "DW_RACE_REPS": "3", "DW_RACE_MAX_VM_MINUTES": "120"}
+        result = self.run_controller(**experiment)
+        output = result.stdout + result.stderr
+        self.assertEqual(0, result.returncode, output)
+        self.assertIn("expected: 92 min", output)
+        self.assertIn("worst case: VM lifetime cap 120 min -> 2 billed h -> $0.214 (limit $0.35)", output)
+        self.assertIn("--group-commit-abba --cargo-build-jobs 2", output)
+        self.assertEqual(2, output.count("DRY-RUN Vultr API: POST /instances "))
+        for role in ("target", "driver"):
+            self.assertIn(f"DRY-RUN Vultr API: GET /instances?label=dw-temporal-compare-42-1-{role}", output)
+        for override, expected in (
+            ({"GITHUB_EVENT_NAME": "schedule"}, "needs a manual dispatch"),
+            ({"DW_RACE_SERVER_REF": ""}, "explicit Native source SHA"),
+            ({"DW_RACE_REPS": "5"}, "requires the reviewed MySQL A/B/B/A"),
+            ({"DW_RACE_MAX_SPEND_USD": "0.40"}, "ceiling of $0.35"),
+        ):
+            refused = self.run_controller(**(experiment | override))
+            self.assertEqual(2, refused.returncode)
+            self.assertIn(expected, refused.stderr)
+            self.assertNotIn("POST /vpcs", refused.stderr)
 
     def test_refuses_when_worst_case_exceeds_the_spend_cap(self):
         result = self.run_controller(DW_RACE_MAX_SPEND_USD="0.30")

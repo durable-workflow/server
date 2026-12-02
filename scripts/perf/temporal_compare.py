@@ -29,9 +29,11 @@ import json
 import os
 import re
 import shlex
+import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from uuid import uuid4
@@ -59,6 +61,8 @@ TARGET_COMPOSE = HARNESS / "target.compose.yml"
 DRIVER_COMPOSE = HARNESS / "driver.compose.yml"
 LOCAL_TARGET_COMPOSE = HARNESS / "local-target.compose.yml"
 LOCAL_DRIVER_COMPOSE = HARNESS / "local-driver.compose.yml"
+GROUP_COMMIT_COMPOSE = HARNESS / "group-commit-target.compose.yml"
+GROUP_COMMIT_ORDER = ("baseline", "batch", "batch", "baseline")
 
 RACES = {
     "five-steps": "race.five_steps",
@@ -355,6 +359,69 @@ def build_summary(config: dict[str, Any], provenance: dict[str, Any], slots: lis
         "provenance": provenance,
         "races": races,
     }
+
+
+def group_commit_summary(config: dict[str, Any], provenance: dict[str, Any],
+                         slots: list[dict[str, Any]], failures: list[str]) -> dict[str, Any]:
+    races = {}
+    for race in config["races"]:
+        arms = sorted((slot for slot in slots if slot["race"] == race), key=lambda arm: arm["slot"])
+        reasons = []
+        if tuple(arm["variant"] for arm in arms) != GROUP_COMMIT_ORDER:
+            reasons.append("the four A/B/B/A slots are required")
+        for arm in arms:
+            arm["summary"] = system_summary(arm["reps"])
+            if arm["summary"]["clean_reps"] != config["reps"]:
+                reasons.append(f"slot {arm['slot']} did not complete every repetition")
+            counts = arm.get("commits_by_members_1_to_4")
+            if arm["variant"] == "batch" and (
+                not isinstance(counts, list) or len(counts) != 4
+                or any(type(count) is not int or count < 0 for count in counts)
+                or race == "five-steps" and not any(counts)
+            ):
+                reasons.append(f"slot {arm['slot']} lacks grouped continuation evidence")
+        variants = {}
+        for variant in ("baseline", "batch"):
+            medians = [arm["summary"]["median_race_seconds"] for arm in arms if arm["variant"] == variant]
+            if len(medians) == 2 and all(median is not None and median > 0 for median in medians):
+                if abs(medians[1] - medians[0]) / medians[0] > config["drift_threshold"]:
+                    reasons.append(f"{variant} exceeded the drift threshold")
+                variants[variant] = round(statistics.fmean(medians), 6)
+        if len(variants) != 2:
+            reasons.append("both variants need two positive race medians")
+        ratio = None if reasons else round(variants["batch"] / variants["baseline"], 4)
+        races[race] = {"slots": arms, "median_seconds": variants,
+                       "batch_to_baseline": ratio, "reasons": reasons}
+    return {
+        "schema": "durable-workflow.native-group-commit.summary.v1",
+        "generated_at": utc_now(),
+        "usable": not failures and all(not race["reasons"] for race in races.values()),
+        "publishable": False,
+        "config": config,
+        "provenance": provenance,
+        "races": races,
+        "failures": failures,
+    }
+
+
+def render_group_commit_summary(summary: dict[str, Any]) -> str:
+    provenance = summary["provenance"]
+    lines = [
+        "## Native MySQL commit batching A/B/B/A",
+        "",
+        f"Native source `{provenance.get('native_source_sha', 'unknown')}`.",
+        f"PHP SDK `{provenance.get('sdks', {}).get('durable-workflow/sdk', 'unknown')}`.",
+        "",
+        "| Workload | Baseline seconds | Batch seconds | Batch / baseline |",
+        "| --- | ---: | ---: | ---: |",
+    ]
+    for name, race in summary["races"].items():
+        times = race["median_seconds"]
+        lines.append(f"| {name} | {_fmt(times.get('baseline'))} | {_fmt(times.get('batch'))} | {_fmt(race['batch_to_baseline'])} |")
+    failures = summary["failures"] + [f"{name}: {reason}" for name, race in summary["races"].items() for reason in race["reasons"]]
+    if failures:
+        lines += ["", *(f"- {failure}" for failure in failures)]
+    return "\n".join(lines) + "\n"
 
 
 def _fmt(value: Any, suffix: str = "") -> str:
@@ -712,6 +779,12 @@ def run_command(args: argparse.Namespace) -> int:
         raise SystemExit("--project-prefix must be lowercase letters, digits and dashes")
     if bool(args.native_image) == bool(args.native_source):
         raise SystemExit("Give exactly one of --native-image or --native-source.")
+    if args.group_commit_abba and (
+        not args.target_docker_host or args.target_docker_host == args.driver_docker_host
+        or backends != ["mysql"] or not args.native_source or args.local_stand_in or args.allow_busy_hosts
+        or set(races) != set(RACES) or reps != 3 or workflows != 200
+    ):
+        raise SystemExit("The commit batching experiment needs a separate target, a Native source build, MySQL, both workloads, 3 reps and 200 workflows.")
     output.mkdir(parents=True)
     (output / "reps").mkdir()
     (output / "logs").mkdir()
@@ -753,20 +826,24 @@ def run_command(args: argparse.Namespace) -> int:
         "temporal_port": args.temporal_port,
         "native_port": args.native_port,
     }
+    if args.group_commit_abba:
+        config["group_commit_abba"] = True
+        config["system_order"] = ["native-mysql"] * len(GROUP_COMMIT_ORDER)
     (output / "config.json").write_text(json.dumps(config, indent=2) + "\n")
 
+    sdk_php_dir = HARNESS / "workers" / ("sdk-php-v2" if args.group_commit_abba else "sdk-php")
     native_source = Path(args.native_source).resolve() if args.native_source else None
     provenance: dict[str, Any] = {
         **run_provenance(),
         "images_lock_sha256": file_sha256(IMAGES_LOCK),
         "images": {name: entry["ref"] for name, entry in images.items()},
         "sdks": {
-            "durable-workflow/sdk": composer_versions(HARNESS / "workers/sdk-php/composer.lock").get("durable-workflow/sdk"),
+            "durable-workflow/sdk": composer_versions(sdk_php_dir / "composer.lock").get("durable-workflow/sdk"),
             "temporal/sdk": composer_versions(HARNESS / "workers/roadrunner/composer.lock").get("temporal/sdk"),
             "temporalio (load generator)": uv_lock_version(REPO_ROOT / "scripts/perf/uv.lock", "temporalio"),
         },
         "lock_files_sha256": {
-            "workers/sdk-php/composer.lock": file_sha256(HARNESS / "workers/sdk-php/composer.lock"),
+            "workers/sdk-php/composer.lock": file_sha256(sdk_php_dir / "composer.lock"),
             "workers/roadrunner/composer.lock": file_sha256(HARNESS / "workers/roadrunner/composer.lock"),
             "scripts/perf/uv.lock": file_sha256(REPO_ROOT / "scripts/perf/uv.lock"),
         },
@@ -778,7 +855,8 @@ def run_command(args: argparse.Namespace) -> int:
     slots: list[dict[str, Any]] = []
 
     try:
-        built = build_images(driver, target, images, image_prefix, native_source, args.native_image, args.cargo_build_jobs, provenance)
+        built = build_images(driver, target, images, image_prefix, native_source, args.native_image,
+                             args.cargo_build_jobs, provenance, sdk_php_dir)
         provenance["built_images"] = built
         provenance["hosts"] = {"target": host_facts(target), "driver": host_facts(driver)}
         for name in ("temporal", "mysql", "postgres"):
@@ -815,6 +893,8 @@ def run_command(args: argparse.Namespace) -> int:
         for race in races:
             for slot, system in enumerate(config["system_order"]):
                 record = {"race": race, "slot": slot, "system": system, "reps": [], "warmup": None}
+                if args.group_commit_abba:
+                    record["variant"] = GROUP_COMMIT_ORDER[slot]
                 slots.append(record)
                 try:
                     run_slot(record, args, config, driver, target, images, built_refs, compose_env, prefix, output, provenance)
@@ -825,15 +905,18 @@ def run_command(args: argparse.Namespace) -> int:
         failures.append(str(error))
         log(f"run failed: {error}")
 
-    summary = build_summary(config, provenance, slots, failures)
+    summary_builder = group_commit_summary if args.group_commit_abba else build_summary
+    renderer = render_group_commit_summary if args.group_commit_abba else render_summary
+    summary = summary_builder(config, provenance, slots, failures)
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    (output / "summary.md").write_text(render_summary(summary))
+    (output / "summary.md").write_text(renderer(summary))
     log(f"summary written to {output}/summary.json; usable={summary['usable']} publishable={summary['publishable']}")
-    return 1 if failures else 0
+    return int(bool(failures) or (args.group_commit_abba and not summary["usable"]))
 
 
 def build_images(driver: DockerHost, target: DockerHost, images: dict[str, dict[str, str]], prefix: str,
-                 native_source: Path | None, native_image: str | None, cargo_jobs: int, provenance: dict[str, Any]) -> dict[str, str]:
+                 native_source: Path | None, native_image: str | None, cargo_jobs: int, provenance: dict[str, Any],
+                 sdk_php_dir: Path = HARNESS / "workers/sdk-php") -> dict[str, str]:
     """Build the workers and load generator on the driver, and the native image from source."""
     tag = provenance.get("sha", "local")[:12] or "local"
     built = {
@@ -842,7 +925,16 @@ def build_images(driver: DockerHost, target: DockerHost, images: dict[str, dict[
         "loadgen": f"{prefix}/loadgen:{tag}",
     }
     log("building the worker and load generator images on the driver")
-    driver.run("build", "-q", "-t", built["sdk-php-worker"], str(HARNESS / "workers/sdk-php"), timeout=1800)
+    worker = HARNESS / "workers/sdk-php"
+    if sdk_php_dir == worker:
+        driver.run("build", "-q", "-t", built["sdk-php-worker"], str(worker), timeout=1800)
+    else:
+        with tempfile.TemporaryDirectory() as temporary:
+            for name in ("Dockerfile", "worker.php"):
+                shutil.copyfile(worker / name, Path(temporary) / name)
+            for name in ("composer.json", "composer.lock"):
+                shutil.copyfile(sdk_php_dir / name, Path(temporary) / name)
+            driver.run("build", "-q", "-t", built["sdk-php-worker"], temporary, timeout=1800)
     driver.run("build", "-q", "-t", built["rr-worker"], str(HARNESS / "workers/roadrunner"), timeout=1800)
     driver.run("build", "-q", "-t", built["loadgen"], "-f", str(HARNESS / "loadgen/Dockerfile"), str(REPO_ROOT / "scripts/perf"), timeout=1800)
     if native_source:
@@ -883,7 +975,11 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
     task_queue = f"race-{race}-{slot}"
     env = {**compose_env, "DW_RACE_TASK_QUEUE": task_queue}
     stand_in = config["local_stand_in"]
-    target_compose = Compose(target, target_project, [TARGET_COMPOSE, *([LOCAL_TARGET_COMPOSE] if stand_in else [])], env, profile)
+    target_files = [TARGET_COMPOSE, *([LOCAL_TARGET_COMPOSE] if stand_in else [])]
+    if "variant" in record:
+        target_files.append(GROUP_COMMIT_COMPOSE)
+        env["DW_RACE_GROUP_COMMIT"] = "1" if record["variant"] == "batch" else "0"
+    target_compose = Compose(target, target_project, target_files, env, profile)
     driver_compose = Compose(driver, driver_project, [DRIVER_COMPOSE, *([LOCAL_DRIVER_COMPOSE] if stand_in else [])], env)
     worker_service = "rr-worker" if system == TEMPORAL else "dw-worker"
 
@@ -955,6 +1051,16 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
             if not result.get("ok"):
                 # One failed rep fails the system; later reps would only spend VM time.
                 raise RuntimeError(f"rep {rep} failed: " + "; ".join(result.get("errors", [])[:3]))
+        if "variant" in record:
+            url = f"http://{args.target_address}:{args.native_port}/api/system/operator-metrics"
+            status, metrics = http_json("GET", url, auth_headers(NATIVE_TOKEN, "default"))
+            if status != 200:
+                raise RuntimeError(f"read commit grouping evidence: HTTP {status}")
+            grouped = metrics.get("operator_metrics", {}).get("experimental_v2_group_commit")
+            if (grouped is not None) != (record["variant"] == "batch"):
+                raise RuntimeError("target did not reflect the selected commit grouping mode")
+            if grouped is not None:
+                record["commits_by_members_1_to_4"] = grouped.get("commits_by_members_1_to_4")
     finally:
         for compose, side in ((driver_compose, "driver"), (target_compose, "target")):
             logs = compose.run("logs", "--no-color", "--timestamps", check=False, timeout=300)
@@ -1149,9 +1255,23 @@ def summarize_command(args: argparse.Namespace) -> int:
             label = f"{race}-{slot}-{system}"
             reps = [json.loads(path.read_text()) for path in sorted((output / "reps").glob(f"{label}-rep*.json"))]
             slots.append({"race": race, "slot": slot, "system": system, "reps": reps, "warmup": None})
-    summary = build_summary(previous["config"], previous["provenance"], slots, previous["failures"])
+    grouped = previous["config"].get("group_commit_abba", False)
+    if grouped:
+        original_slots = {
+            (race, slot["slot"]): slot
+            for race, result in previous["races"].items()
+            for slot in result["slots"]
+        }
+        for slot in slots:
+            slot["variant"] = GROUP_COMMIT_ORDER[slot["slot"]]
+            original = original_slots.get((slot["race"], slot["slot"]), {})
+            if "commits_by_members_1_to_4" in original:
+                slot["commits_by_members_1_to_4"] = original["commits_by_members_1_to_4"]
+    builder = group_commit_summary if grouped else build_summary
+    renderer = render_group_commit_summary if grouped else render_summary
+    summary = builder(previous["config"], previous["provenance"], slots, previous["failures"])
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    (output / "summary.md").write_text(render_summary(summary))
+    (output / "summary.md").write_text(renderer(summary))
     return 0
 
 
@@ -1186,6 +1306,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     run.add_argument("--native-source", default=None, help="Server checkout to build Dockerfile.native from")
     run.add_argument("--native-image", default=None, help="exact durableworkflow/server@sha256 image instead of a source build")
     run.add_argument("--cargo-build-jobs", type=int, default=4)
+    run.add_argument("--group-commit-abba", action="store_true", help="run the separate Native MySQL commit batching experiment")
     run.add_argument("--project-prefix", default="dw-race")
     run.add_argument("--image-prefix", default="dw-race")
     run.add_argument("--run-id", default=None)
