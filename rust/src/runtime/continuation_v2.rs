@@ -277,7 +277,8 @@ store_methods! {
                 let tail = match range["omitted"].as_str() {
                     Some(reason) => Tail::Omitted { after_sequence: after,
                         reason: BUDGET_REASONS.into_iter().find(|known| *known == reason).expect("validated tail range") },
-                    None => Self::continuation_tail_range(&mut tx, &DB::string(&task, "workflow_run_id")?, after,
+                    None => Self::continuation_tail_range(
+                        &mut tx, &DB::string(&task, "workflow_run_id")?, &DB::string(&task, "namespace")?, after,
                         range["last_sequence"].as_i64().expect("validated tail range")).await?,
                 };
                 answer["continuation_tail"] = tail.answer();
