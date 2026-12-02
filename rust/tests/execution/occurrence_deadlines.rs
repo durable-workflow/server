@@ -396,6 +396,62 @@ async fn unhandled_signal_receipts_cannot_strand_an_ordered_timeout() {
 }
 
 #[tokio::test]
+async fn a_successful_update_wakes_an_unordered_wait_without_another_signal() {
+    let namespace = "default";
+    for application in ["satisfied", "unchanged", "failed"] {
+        let database = TestDatabase::new().await;
+        let runtime = database.open().await.unwrap();
+        let app = router(runtime.clone());
+        let (status, body) = request(&app, "POST", "/api/worker/register", json!({
+            "worker_id":"deadline-worker","task_queue":"test","runtime":"php",
+            "supported_workflow_types":["echo"],"capabilities":["workflow_updates"],
+            "workflow_command_contracts":{"echo":{"updates":["set"],"update_validators":[],
+                "update_contracts":[{"name":"set","parameters":[]}]}}
+        })).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let workflow = "unordered-update-wake";
+        let run = namespaces::start_scoped(&app, namespace, workflow).await;
+        let first = claim(&app, namespace).await;
+        let open = anchored("unordered:0", 600, 600);
+        let (status, body) = finish(&app, namespace, &first, json!([open.clone()])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, update) = request(&app, "POST", &format!("/api/workflows/{workflow}/update/set"),
+            json!({"input":envelope(Payload::Array(vec![])),"wait_for":"accepted"})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{update}");
+        let task = claim_input(&app, namespace, "workflow_update").await;
+        let command = if application == "failed" {
+            json!({"type":"fail_update","update_id":update["update_id"],"message":"handler failed"})
+        } else {
+            json!({"type":"complete_update","update_id":update["update_id"],"result":envelope(Payload::Null)})
+        };
+        let (status, body) = finish(&app, namespace, &task, json!([command])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if application == "failed" {
+            assert_eq!(body["created_task_ids"], json!([]));
+            assert_eq!(poll(&app, "deadline-worker", "workflow").await, Value::Null);
+        } else {
+            assert_eq!(body["created_task_ids"].as_array().unwrap().len(), 1, "{body}");
+            let evaluation = claim_input(&app, namespace, "condition_input").await;
+            assert_eq!(evaluation["task_id"], body["created_task_ids"][0]);
+            let events = history(&app, namespace, &run).await;
+            assert_eq!(payloads(&events, "UpdateApplied").len(), 1, "{events:?}");
+            assert!(payloads(&events, "SignalReceived").is_empty());
+            let commands = if application == "satisfied" {
+                json!([{"type":"complete_workflow","result":envelope(Payload::Long(1))}])
+            } else {
+                json!([open])
+            };
+            let (status, body) = finish(&app, namespace, &evaluation, commands).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["run_status"], if application == "satisfied" { "completed" } else { "waiting" });
+            assert_eq!(poll(&app, "deadline-worker", "workflow").await, Value::Null);
+        }
+        runtime.close().await;
+        database.remove().await;
+    }
+}
+
+#[tokio::test]
 async fn after_fire_only_a_successful_update_can_supply_receipt_evidence() {
     for (succeeds, resolves_same_turn) in [(true, true), (true, false), (false, true)] {
         let namespace = "default";
