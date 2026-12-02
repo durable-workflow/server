@@ -168,9 +168,21 @@ store_methods! {
             .execute(&mut *second).await.unwrap();
         second.commit().await.unwrap();
 
+        // Use an independent connection that does not lock the worker. A
+        // missing instance lock would let this writer pass immediately.
+        let mut other_worker = DB::begin_shared(&scoped.pool).await.unwrap().unwrap();
+        let mut instance = Box::pin(Self::query("SELECT id FROM workflow_instances WHERE id=$1 FOR UPDATE")
+            .bind(*owner_a).fetch_one(&mut *other_worker));
+        assert!(tokio::time::timeout(Duration::from_millis(150), instance.as_mut()).await.is_err(),
+            "an independent worker must wait for the same instance");
+        first.rollback().await.unwrap();
+        instance.await.unwrap();
+        other_worker.rollback().await.unwrap();
+
+        let first = scoped.begin_scoped_task(task_a, owner_a, "workflow").await.unwrap().unwrap();
         let mut same = Box::pin(scoped.begin_scoped_task(task_a, owner_a, "workflow"));
         assert!(tokio::time::timeout(Duration::from_millis(150), same.as_mut()).await.is_err(),
-            "an overlapping task cannot pass the worker and instance fence");
+            "an overlapping attempt cannot pass the worker fence");
         first.rollback().await.unwrap();
         let resumed = same.await.unwrap().unwrap();
         let mut exclusive = Box::pin(DB::begin(&scoped.pool));
