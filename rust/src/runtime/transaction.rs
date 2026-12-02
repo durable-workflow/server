@@ -71,6 +71,9 @@ pub(super) struct Transaction<'a, DB: Backend> {
     summaries: BTreeMap<String, Option<ChildSummaryChange>>,
     pub(super) workflow_poll_replayed: Option<String>,
     pub(super) history_budget: super::history_budget::Config,
+    /// The namespace attempt default, read on the first unbounded activity
+    /// scheduled in this transaction.
+    pub(super) activity_start_to_close_default: Option<i64>,
     /// A workflow task completion's history meter (Workflow #930).
     pub(super) meter: Option<super::history_meter::Meter>,
     /// The run history the cancellation scope engine has read (`scope_events`).
@@ -111,6 +114,7 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
             summaries: BTreeMap::new(),
             workflow_poll_replayed: None,
             history_budget,
+            activity_start_to_close_default: None,
             meter: None,
             scope_history: None,
             local_writes: Default::default(),

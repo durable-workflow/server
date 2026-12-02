@@ -12,6 +12,30 @@ use chrono::SecondsFormat;
 use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 
+pub(super) const DEFAULT_ACTIVITY_START_TO_CLOSE: i64 = 3600;
+const ACTIVITY_DEFAULT_FIELD: &str = "default_activity_start_to_close_timeout_seconds";
+
+fn requested_activity_default(body: &Value) -> Result<Option<Option<i64>>> {
+    match body.get(ACTIVITY_DEFAULT_FIELD) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(value) => {
+            let command = json!({"start_to_close_timeout": value});
+            let timeout = super::activity_deadlines::timeout_options(&command).map_err(|_| invalid_definition())?[0];
+            Ok(Some(timeout))
+        }
+    }
+}
+
+macro_rules! namespace_metadata_sql {
+    ($suffix:literal) => {
+        concat!(
+            "SELECT n.*,d.start_to_close_timeout_seconds AS activity_start_to_close_default FROM workflow_namespaces n ",
+            "LEFT JOIN dw_namespace_activity_defaults d ON d.namespace=n.name", $suffix,
+        )
+    };
+}
+
 fn invalid_definition() -> RuntimeError {
     refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_namespace_definition")
 }
@@ -105,18 +129,49 @@ where
         Ok(())
     }
 
+    pub(super) async fn activity_start_to_close_default(&self, tx: &mut Transaction<'_, DB>) -> Result<i64> {
+        if let Some(seconds) = tx.activity_start_to_close_default {
+            return Ok(seconds);
+        }
+        let seconds = Self::scalar("SELECT start_to_close_timeout_seconds FROM dw_namespace_activity_defaults WHERE namespace=$1")
+            .bind(self.namespace.as_ref())
+            .fetch_optional(&mut **tx).await?.unwrap_or(DEFAULT_ACTIVITY_START_TO_CLOSE);
+        tx.activity_start_to_close_default = Some(seconds);
+        Ok(seconds)
+    }
+
+    async fn set_activity_default(tx: &mut Transaction<'_, DB>, name: &str, value: Option<Option<i64>>) -> Result<()> {
+        match value {
+            None => {}
+            Some(None) => {
+                Self::query("DELETE FROM dw_namespace_activity_defaults WHERE namespace=$1")
+                    .bind(name).execute(&mut **tx).await?;
+            }
+            Some(Some(value)) => {
+                let sql = if DB::PHP_CONNECTION == "mysql" {
+                    "INSERT INTO dw_namespace_activity_defaults(namespace,start_to_close_timeout_seconds) VALUES ($1,$2) ON DUPLICATE KEY UPDATE start_to_close_timeout_seconds=VALUES(start_to_close_timeout_seconds)"
+                } else {
+                    "INSERT INTO dw_namespace_activity_defaults(namespace,start_to_close_timeout_seconds) VALUES ($1,$2) ON CONFLICT(namespace) DO UPDATE SET start_to_close_timeout_seconds=excluded.start_to_close_timeout_seconds"
+                };
+                Self::query(sql).bind(name).bind(value).execute(&mut **tx).await?;
+            }
+        }
+        Ok(())
+    }
+
     fn namespace_metadata(row: &DB::Row) -> Result<Value> {
         Ok(
             json!({"name":DB::string(row,"name")?,"description":DB::optional_string(row,"description")?,
             "retention_mode":DB::string(row,"retention_mode")?,"retention_days":DB::optional_number(row,"retention_days")?,
             "status":DB::string(row,"status")?,"external_payload_storage":DB::optional_document_row(row,"external_payload_storage")?,
+            "default_activity_start_to_close_timeout_seconds":DB::optional_number(row,"activity_start_to_close_default")?.unwrap_or(DEFAULT_ACTIVITY_START_TO_CLOSE),
             "created_at":DB::optional_instant(row,"created_at")?.map(|t|t.to_rfc3339_opts(SecondsFormat::Secs,false)),
             "updated_at":DB::optional_instant(row,"updated_at")?.map(|t|t.to_rfc3339_opts(SecondsFormat::Secs,false))}),
         )
     }
 
     pub(super) async fn list_namespaces(&self) -> Result<Value> {
-        let rows = Self::query("SELECT * FROM workflow_namespaces ORDER BY id")
+        let rows = Self::query(namespace_metadata_sql!(" ORDER BY n.id"))
             .fetch_all(&self.pool)
             .await?;
         Ok(
@@ -126,7 +181,7 @@ where
 
     pub(super) async fn describe_namespace(&self, name: &str) -> Result<Value> {
         let name = name.to_ascii_lowercase();
-        let row = Self::query("SELECT * FROM workflow_namespaces WHERE name=$1").bind(&name).fetch_optional(&self.pool).await?
+        let row = Self::query(namespace_metadata_sql!(" WHERE n.name=$1")).bind(&name).fetch_optional(&self.pool).await?
             .ok_or_else(||RuntimeError::Protocol {status:StatusCode::NOT_FOUND,
                 response:json!({"reason":"namespace_not_found","namespace":name,"message":format!("Namespace [{name}] not found.")})})?;
         Self::namespace_metadata(&row)
@@ -142,8 +197,9 @@ where
             Some(_) => return Err(invalid_definition()),
         };
         let requested = requested_retention(&body)?;
+        let activity_default = requested_activity_default(&body)?;
         let mut tx = self.begin().await?;
-        let row = Self::query("SELECT * FROM workflow_namespaces WHERE name=$1")
+        let row = Self::query(namespace_metadata_sql!(" WHERE n.name=$1"))
             .bind(&name)
             .fetch_optional(&mut *tx)
             .await?
@@ -160,7 +216,8 @@ where
         Self::query("UPDATE workflow_namespaces SET description=COALESCE($1,description),retention_mode=$2,retention_days=NULLIF($3,0),updated_at=$4 WHERE name=$5")
             .bind(description).bind(&mode).bind(days).bind(DB::bind_time(now())).bind(&name)
             .execute(&mut *tx).await?;
-        let row = Self::query("SELECT * FROM workflow_namespaces WHERE name=$1")
+        Self::set_activity_default(&mut tx, &name, activity_default).await?;
+        let row = Self::query(namespace_metadata_sql!(" WHERE n.name=$1"))
             .bind(&name)
             .fetch_one(&mut *tx)
             .await?;
@@ -189,6 +246,7 @@ where
 
     pub(super) async fn create_namespace(&self, body: Value) -> Result<Value> {
         let name = text(&body, "name")?;
+        let activity_default = requested_activity_default(&body)?;
         let description = body.get("description").filter(|v| !v.is_null());
         let mode = body
             .get("retention_mode")
@@ -239,7 +297,8 @@ where
             days.unwrap(),
         )
         .await?;
-        let row = Self::query("SELECT * FROM workflow_namespaces WHERE name=$1")
+        Self::set_activity_default(&mut tx, &name, activity_default).await?;
+        let row = Self::query(namespace_metadata_sql!(" WHERE n.name=$1"))
             .bind(&name)
             .fetch_one(&mut *tx)
             .await?;

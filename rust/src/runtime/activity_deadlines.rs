@@ -10,6 +10,8 @@ use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 /// The failure PHP records when an attempt loses its task lease.
 const LEASE_EXCEPTION: &str = "Workflow\\V2\\Exceptions\\ActivityLeaseExpiredException";
 
+pub(super) const NAMESPACE_ATTEMPT_TIMEOUT: &str = "namespace_start_to_close_timeout_seconds";
+
 pub(super) const TIMEOUT_FIELDS: [&str; 4] = [
     "start_to_close_timeout",
     "schedule_to_start_timeout",
@@ -284,6 +286,36 @@ where
         tx.commit().await?;
         self.wake.notify_waiters();
         Ok(Enforcement::Enforced { retried })
+    }
+
+    /// Capture the effective namespace fallback when the activity is first
+    /// scheduled. The worker-authored retry policy keeps its replay identity.
+    pub(super) async fn capture_activity_timeout_fallback(
+        &self,
+        tx: &mut Transaction<'_, DB>,
+        policy: &Value,
+        options: &mut Option<Value>,
+    ) -> Result<()> {
+        if ["start_to_close_timeout", "schedule_to_close_timeout", "heartbeat_timeout"]
+            .iter().all(|field| policy[*field].is_null())
+        {
+            let seconds = self.activity_start_to_close_default(tx).await?;
+            options.get_or_insert_with(|| json!({}))[NAMESPACE_ATTEMPT_TIMEOUT] = json!(seconds);
+        }
+        Ok(())
+    }
+
+    pub(super) fn activity_start_to_close_deadline(
+        activity: &DB::Row,
+        policy: &Value,
+        at: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>> {
+        let explicit = deadline(policy, "start_to_close_timeout", at)?;
+        if explicit.is_some() {
+            return Ok(explicit);
+        }
+        let options = DB::optional_document_row(activity, "activity_options")?.unwrap_or(Value::Null);
+        deadline(&options, NAMESPACE_ATTEMPT_TIMEOUT, at)
     }
 
     /// Published PHP's maintenance runs the repair pass every second, and the

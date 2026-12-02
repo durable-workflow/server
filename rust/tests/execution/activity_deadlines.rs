@@ -121,6 +121,117 @@ async fn resolution(app: &Router, started: &Value, kind: &str) -> Value {
 }
 
 #[tokio::test]
+async fn namespace_attempt_default_is_snapshotted_and_explicit_timeouts_win() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let namespace = "activity-default";
+    let field = "default_activity_start_to_close_timeout_seconds";
+    let scoped = async |method: &str, path: &str, body: Value| {
+        namespaces::scoped(&app, namespace, method, path, body).await
+    };
+    let (status, body) = scoped("POST", "/api/namespaces", json!({
+        "name": namespace, "default_activity_start_to_close_timeout_seconds": 600,
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body[field], 600);
+    let path = format!("/api/namespaces/{namespace}");
+    let (status, invalid) = scoped("PUT", &path, json!({(field): 0})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{invalid}");
+    let (status, default) = scoped("GET", "/api/namespaces/default", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{default}");
+    assert_eq!(default[field], 3600);
+
+    let (status, registration) = scoped("POST", "/api/worker/register", json!({
+        "worker_id": "deadline-worker", "task_queue": "test", "runtime": "rust",
+        "supported_workflow_types": ["echo"], "supported_activity_types": ["retryable"],
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{registration}");
+    let started = namespaces::start_scoped(&app, namespace, "attempt-default").await;
+    let poll = async |kind: &str| {
+        let (status, result) = scoped("POST", &format!("/api/worker/{kind}-tasks/poll"), json!({
+            "worker_id": "deadline-worker", "task_queue": "test", "timeout_seconds": 0,
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        result["task"].clone()
+    };
+    let task = poll("workflow").await;
+    let schedule = |activity_type, queue| json!({"type":"schedule_activity","activity_type":activity_type,
+        "queue":queue,"arguments":envelope(Payload::Array(vec![]))});
+    let mut commands = [
+        schedule("retryable", "test"), schedule("explicit", "other"),
+        schedule("total", "other"), schedule("heartbeat", "other"),
+        schedule("queued", "other"),
+    ];
+    commands[0]["retry_policy"] = json!({"max_attempts":2,"backoff_seconds":[0]});
+    commands[1]["start_to_close_timeout"] = json!(1200);
+    commands[2]["schedule_to_close_timeout"] = json!(1200);
+    commands[3]["heartbeat_timeout"] = json!(1200);
+    commands[4]["schedule_to_start_timeout"] = json!(1200);
+    let (status, body) = scoped("POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
+        completion(&task, json!(commands))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let run_id = started["run_id"].as_str().unwrap();
+    let (status, history) = scoped("GET", &format!("/api/workflows/attempt-default/runs/{run_id}/history"), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let activities = history["events"].as_array().unwrap().iter()
+        .filter(|event| event["event_type"] == "ActivityScheduled")
+        .map(|event| &event["payload"]["activity"]).collect::<Vec<_>>();
+    assert_eq!(activities.len(), 5);
+    let fallback = "namespace_start_to_close_timeout_seconds";
+    assert_eq!(activities[0][fallback], 600);
+    assert_eq!(activities[0]["retry_policy"]["start_to_close_timeout"], Value::Null);
+    assert_eq!(activities[0]["retry_policy"]["schedule_to_start_timeout"], Value::Null);
+    assert_eq!(activities[1]["retry_policy"]["start_to_close_timeout"], 1200);
+    assert_eq!(activities[2]["retry_policy"]["schedule_to_close_timeout"], 1200);
+    assert_eq!(activities[3]["retry_policy"]["heartbeat_timeout"], 1200);
+    for activity in &activities[1..=3] {
+        assert!(activity.get(fallback).is_none(), "{activity}");
+    }
+    assert_eq!(activities[4][fallback], 600);
+    assert_eq!(activities[4]["retry_policy"]["schedule_to_start_timeout"], 1200);
+
+    let original_attempt_seconds = match &database {
+        TestDatabase::Sqlite(_) => "SELECT CAST(ROUND((julianday(close_deadline_at)-julianday(started_at))*86400) AS INTEGER) FROM activity_executions WHERE activity_type='retryable'",
+        TestDatabase::Postgres { .. } => "SELECT EXTRACT(EPOCH FROM (close_deadline_at-started_at))::bigint FROM activity_executions WHERE activity_type='retryable'",
+        TestDatabase::MySql { .. } => "SELECT TIMESTAMPDIFF(SECOND,started_at,close_deadline_at) FROM activity_executions WHERE activity_type='retryable'",
+    };
+
+    let (status, changed) = scoped("PUT", &path, json!({(field): 900})).await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed[field], 900);
+    let first = poll("activity").await;
+    assert_eq!(rows(&database, original_attempt_seconds).await, 600);
+    let (status, failed) = scoped("POST", &format!("/api/worker/activity-tasks/{}/fail", first["task_id"].as_str().unwrap()),
+        json!({"lease_owner":first["lease_owner"], "activity_attempt_id":first["activity_attempt_id"],
+            "failure":{"type":"temporary","message":"try again"}})).await;
+    assert_eq!(status, StatusCode::OK, "{failed}");
+    let retry = poll("activity").await;
+    assert!(retry["task_id"].is_string() && retry["task_id"] != first["task_id"], "{retry}");
+    assert_eq!(rows(&database, original_attempt_seconds).await, 600);
+
+    let (status, standalone) = scoped("POST", "/api/activities", json!({
+        "activity_id":"new-attempt-default","activity_type":"retryable","task_queue":"test",
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{standalone}");
+    assert_eq!(standalone["schedule_to_start_deadline_at"], Value::Null);
+    let fresh = poll("activity").await;
+    assert_eq!(fresh["retry_policy"]["max_attempts"], 1);
+    let fresh_run = standalone["workflow_run_id"].as_str().unwrap();
+    let (status, history) = scoped("GET", &format!("/api/workflows/new-attempt-default/runs/{fresh_run}/history"), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let activity = history["events"].as_array().unwrap().iter()
+        .find(|event| event["event_type"] == "ActivityScheduled").unwrap();
+    assert_eq!(activity["payload"]["activity"][fallback], 900);
+    let (status, reset) = scoped("PUT", &path, json!({(field): null})).await;
+    assert_eq!(status, StatusCode::OK, "{reset}");
+    assert_eq!(reset[field], 3600);
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
 async fn every_authored_deadline_fences_outcomes_and_resolves_once() {
     for field in specification()["activity_deadline_authority"]["fields"]
         .as_array()

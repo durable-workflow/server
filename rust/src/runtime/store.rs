@@ -3876,7 +3876,7 @@ where
                     .bind(worker_id).bind(DB::bind_time(expires)).bind(DB::bind_time(started_at)).execute(&mut **tx).await?;
                 Self::query("UPDATE activity_executions SET status='running',attempt_count=$1,current_attempt_id=$2,started_at=$3,last_heartbeat_at=NULL,close_deadline_at=$4,heartbeat_deadline_at=$5 WHERE id=$6")
                     .bind(attempt).bind(&attempt_id).bind(DB::bind_time(started_at))
-                    .bind(DB::optional_time(super::activity_deadlines::deadline(&policy, "start_to_close_timeout", started_at)?))
+                    .bind(DB::optional_time(Self::activity_start_to_close_deadline(&activity, &policy, started_at)?))
                     .bind(DB::optional_time(super::activity_deadlines::deadline(&policy, "heartbeat_timeout", started_at)?)).bind(&activity_id)
                     .execute(&mut **tx)
                     .await?;
@@ -5370,6 +5370,7 @@ where
             // worker session; its snapshot and the scope's members read it
             // from there.
             let mut activity_options = activity_options;
+            self.capture_activity_timeout_fallback(tx, policy.as_ref().unwrap_or(&Value::Null), &mut activity_options).await?;
             if let Some(policy) = command.get("cancellation_policy").filter(|policy| !policy.is_null()) {
                 activity_options.get_or_insert_with(|| json!({}))["cancellation_policy"] = policy.clone();
             }
@@ -5389,7 +5390,7 @@ where
                 .bind(&activity_id)
                 .fetch_one(&mut **tx)
                 .await?;
-            let mut payload = Self::activity_payload(&activity)?;
+            let mut payload = Self::scheduled_activity_payload(&activity)?;
             payload["task"] = Self::task_snapshot(&task)?;
             let recorded_at = now();
             Self::append_at(
@@ -6837,6 +6838,16 @@ where
             applied_at: time("applied_at")?,
             rejected_at: time("rejected_at")?,
         })))
+    }
+
+    pub(super) fn scheduled_activity_payload(activity: &DB::Row) -> Result<Value> {
+        let mut payload = Self::activity_payload(activity)?;
+        if let Some(options) = DB::optional_document_row(activity, "activity_options")?
+            && let Some(seconds) = options[super::activity_deadlines::NAMESPACE_ATTEMPT_TIMEOUT].as_i64()
+        {
+            payload["activity"][super::activity_deadlines::NAMESPACE_ATTEMPT_TIMEOUT] = json!(seconds);
+        }
+        Ok(payload)
     }
 
     pub(super) fn activity_payload(activity: &DB::Row) -> Result<Value> {
