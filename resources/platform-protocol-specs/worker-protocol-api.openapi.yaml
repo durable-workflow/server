@@ -2546,6 +2546,11 @@ components:
           description: This lease can author task_start_v1 on open_condition_wait.
         condition_wait_resolution_clock:
           $ref: "#/components/schemas/ConditionWaitResolutionClock"
+    ConditionWaitResolutionClockConfirmation:
+      type: string
+      minLength: 1
+      maxLength: 191
+      description: Physical wait ID confirmed satisfied by a signal-resumed workflow task on a capable lease.
     ConditionWaitResolutionClock:
       type: object
       additionalProperties: false
@@ -2842,6 +2847,10 @@ components:
       description: Ordinary retained prefix before scope opening. Does not admit local callbacks.
       allOf:
         - $ref: "#/components/schemas/PreparedLocalCheckpointRequest"
+        - type: object
+          properties:
+            condition_wait_resolution_clock_wait_id:
+              $ref: "#/components/schemas/ConditionWaitResolutionClockConfirmation"
     CancellationScopeCheckpointResponse:
       allOf:
         - $ref: "#/components/schemas/WorkerEnvelope"
@@ -3644,6 +3653,8 @@ components:
       properties:
         lease_owner: { type: string, minLength: 1 }
         workflow_task_attempt: { type: integer, minimum: 1 }
+        condition_wait_resolution_clock_wait_id:
+          $ref: "#/components/schemas/ConditionWaitResolutionClockConfirmation"
         activity_poll:
           $ref: "#/components/schemas/CarriedActivityPollRequest"
           description: Requires server capability workflow_task_completion_activity_poll. A transport poll is separate from authored completion idempotency.
@@ -3808,6 +3819,7 @@ components:
                 x-durable-workflow-worker-capability: condition_wait_resolution_clock
                 description: >-
                   The opening records the wait's resolution clock policy.
+                  Requires a root wait and a nonempty condition_wait_occurrence_id.
                   Author it only on a lease allowing resolution clock
                   authoring, and preserve it on reopens of the same occurrence.
         - if:

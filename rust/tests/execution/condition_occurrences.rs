@@ -547,3 +547,126 @@ async fn variadic_signal_arguments_preserve_values_and_refuse_invalid_tails() {
         database.remove().await;
     }
 }
+
+async fn register_clock_worker(app: &Router, worker_id: &str) {
+    let (status, body) = request(app, "POST", "/api/worker/register", json!({
+        "worker_id":worker_id, "task_queue":"test", "runtime":"rust",
+        "supported_workflow_types":["echo"], "supported_activity_types":[],
+        "capabilities":["condition_wait_resolution_clock"],
+        "workflow_command_contracts":{"echo":{"signals":["payload"],
+            "signal_contracts":[{"name":"payload","parameters":[]}]}}
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn a_marked_condition_records_only_the_confirmed_clock_after_worker_replacement() {
+    for has_candidate in [true, false] {
+        confirm_after_replacement(has_candidate).await;
+    }
+}
+
+async fn confirm_after_replacement(has_candidate: bool) {
+    const CLOCK: &str = "condition_wait_resolution_clock";
+    const CONFIRMATION: &str = "condition_wait_resolution_clock_wait_id";
+
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    register(&app, "legacy-clock", json!(["echo"]), json!([])).await;
+    register_clock_worker(&app, "clock-author").await;
+    register_clock_worker(&app, "clock-replacement").await;
+    let run = start(&app, "condition-clock").await;
+    let workflow = &run["workflow_id"];
+    let run_id = &run["run_id"];
+    let first = poll(&app, "clock-author", "workflow").await;
+    assert_eq!(first["condition_wait_resolution_clock_authoring"], true);
+    assert!(first.get(CLOCK).is_none());
+
+    let mut open = condition(json!("clocked:0"));
+    open["condition_wait_resolution_clock_policy"] = json!("task_start_v1");
+    let (status, result) = finish_task(&app, &first, json!([open.clone()])).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+
+    let wake = async || {
+        let (status, result) = request(
+            &app, "POST", "/api/workflows/condition-clock/signal/payload", json!([]),
+        ).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{result}");
+    };
+    wake().await;
+    assert_eq!(poll(&app, "legacy-clock", "workflow").await, Value::Null);
+    let unsatisfied = poll(&app, "clock-author", "workflow").await;
+    assert!(unsatisfied[CLOCK]["resolved_at"].is_string(), "{unsatisfied}");
+    let (status, result) = finish_task(&app, &unsatisfied, json!([open.clone()])).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let history = run_history(&app, workflow, run_id).await;
+    assert!(occurrence_events(&history, "ConditionWaitSatisfied").is_empty());
+    let opened = occurrence_events(&history, "ConditionWaitOpened");
+    assert_eq!(opened.len(), 1);
+    let wait_id = &opened[0]["condition_wait_id"];
+
+    wake().await;
+    if !has_candidate {
+        // Tasks persisted before the new writer or reconstructed by repair
+        // can carry the signal without a previously assigned instant.
+        let remove_clock = match &database {
+            TestDatabase::Postgres { .. } => "UPDATE workflow_tasks SET payload=(payload::jsonb-'condition_wait_resolution_clock')::json WHERE task_type='workflow' AND status='ready'",
+            TestDatabase::Sqlite(_) | TestDatabase::MySql { .. } => "UPDATE workflow_tasks SET payload=JSON_REMOVE(payload,'$.condition_wait_resolution_clock') WHERE task_type='workflow' AND status='ready'",
+        };
+        database.execute(remove_clock).await;
+    }
+    let poll_body = json!({"worker_id":"clock-author","task_queue":"test","timeout_seconds":0,
+        "poll_request_id":"condition-clock-request"});
+    let (status, original) = request(&app, "POST", "/api/worker/workflow-tasks/poll", poll_body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{original}");
+    let (status, repeated) = request(&app, "POST", "/api/worker/workflow-tasks/poll", poll_body).await;
+    assert_eq!(status, StatusCode::OK, "{repeated}");
+    let original = &original["task"];
+    assert_eq!(repeated["task"][CLOCK], original[CLOCK]);
+    assert_eq!(repeated["task"]["workflow_task_attempt"], original["workflow_task_attempt"]);
+
+    database.execute("UPDATE workflow_tasks SET lease_expires_at='2000-01-01 00:00:00' WHERE lease_owner='clock-author' AND status='leased'").await;
+    assert_eq!(poll(&app, "legacy-clock", "workflow").await, Value::Null);
+    let replacement = poll(&app, "clock-replacement", "workflow").await;
+    assert_eq!(replacement["task_id"], original["task_id"]);
+    assert_ne!(replacement["workflow_task_attempt"], original["workflow_task_attempt"]);
+    let instant = replacement.get(CLOCK);
+    assert_eq!(instant, original.get(CLOCK));
+    assert_eq!(instant.is_some(), has_candidate);
+    if let Some(instant) = instant {
+        assert_eq!(instant["schema"], "durable-workflow.condition-wait-resolution-clock/v1");
+    }
+
+    let path = format!("/api/worker/workflow-tasks/{}/complete", replacement["task_id"].as_str().unwrap());
+    let finish = json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}]);
+    for (confirmed, commands) in [(json!("wrong-wait"), finish.clone()), (wait_id.clone(), json!([open]))] {
+        let mut invalid = completion(&replacement, commands);
+        invalid[CONFIRMATION] = confirmed;
+        let (status, refusal) = request(&app, "POST", &path, invalid).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+        assert_eq!(refusal["reason"], "condition_wait_resolution_clock_wait_mismatch");
+    }
+    let (status, refusal) = request(&app, "POST", &path, completion(&replacement, finish.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert_eq!(refusal["reason"], "condition_wait_resolution_clock_confirmation_required");
+
+    let mut confirmed = completion(&replacement, finish);
+    confirmed[CONFIRMATION] = wait_id.clone();
+    let (status, result) = request(&app, "POST", &path, confirmed).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let history = run_history(&app, workflow, run_id).await;
+    let satisfied = occurrence_events(&history, "ConditionWaitSatisfied");
+    assert_eq!(satisfied.len(), 1);
+    assert_eq!(satisfied[0].get(CLOCK), instant);
+    let (status, exported) = request(&app, "GET", &format!(
+        "/api/workflows/condition-clock/runs/{}/history/export", run_id.as_str().unwrap(),
+    ), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{exported}");
+    let exported = exported["history_events"].as_array().unwrap().iter()
+        .find(|event| event["type"] == "ConditionWaitSatisfied").unwrap();
+    assert_eq!(exported["payload"].get(CLOCK), instant);
+
+    runtime.close().await;
+    database.remove().await;
+}

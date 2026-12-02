@@ -22,6 +22,20 @@ a condition wait authored with `condition_wait_resolution_clock_policy:
 Replay of a committed wait uses the event payload. The event's `recorded_at`
 continues to describe insertion time.
 
+The first version supports root waits with a nonempty occurrence ID. A
+signal task using implicit resolution confirms a true predicate by sending
+the physical wait ID as `condition_wait_resolution_clock_wait_id` on the
+completion. Native also accepts it on the retained-claim checkpoint that
+first commits work after the wait. Core requires ordinary lease completion
+for this write. The bound claim must support v1. An ID that does not match
+an eligible open wait observed on the claim, or a confirmation submitted
+alongside a reopen of the same occurrence, refuses the write. Without
+confirmation, a signal task can settle its signal while leaving the marked
+wait open. A successful close or continuation must confirm the wait. If the claim has no candidate,
+the history records the confirmed satisfaction and the clock keeps its
+previous value. For Native receipt-ordered waits, `resolve_condition_wait`
+with `satisfied: true` provides the explicit decision.
+
 A false wake, pending predicate, or unresolved selection leaves the clock at
 its previous value. A timeout continues to use the existing condition-timeout
 clock rule. A wait without the policy, or a task created without a candidate,
@@ -33,7 +47,9 @@ Only workers registered with `condition_wait_resolution_clock` can receive the
 candidate and author the policy. They may author it when the workflow task sets
 `condition_wait_resolution_clock_authoring` to true. The worker pins its
 authoring choice to a durable workflow decision and retains it across reopens
-of the same logical wait. The opening records the policy in history.
+of the same logical wait. The opening records the policy in history. Upgrade
+all Server replicas that serve the queue before enabling v1 workers to author
+the policy. Servers predating v1 cannot enforce its routing fence.
 
 After a run records the policy, workers need the same capability to execute
 that run's workflow tasks, queries and update validations. This preserves the

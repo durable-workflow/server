@@ -2232,7 +2232,7 @@ where
             if let Some(signal_wait_id) = signal_wait_id {
                 payload["signal_wait_id"] = json!(signal_wait_id);
             }
-            let task_id = Self::create_task(tx, run_id, queue, "workflow", payload).await?;
+            let task_id = Self::create_condition_input_task(tx, run_id, queue, payload).await?;
             Ok(Some(task_id))
         }
     }
@@ -2243,6 +2243,7 @@ where
     /// For a `checkpoint`, a signal Core would not apply (its command
     /// unavailable, its wait not open or another wait open) is skipped as
     /// Core skips it; a completion keeps native's refusals for those.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn apply_task_signal(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
@@ -2252,21 +2253,33 @@ where
         checkpoint: bool,
         commands: &[Value],
         resolved: Option<&super::signal_payloads::ResolvedSignal>,
+        body: Option<&Value>,
     ) -> Result<Option<Value>> {
+        use super::condition_resolution_clock as clock;
+
+        let confirmation = clock::confirmation(body)?;
         let payload = DB::document_row(task, "payload")?;
+        if confirmation.is_some() && !clock::authorized(&payload) {
+            return Err(clock::authoring_required());
+        }
         if payload["resume_source_kind"] != "workflow_signal" {
-            return Ok(None);
+            return if confirmation.is_some() { Err(clock::mismatch()) } else { Ok(None) };
         }
         let signal_id = text(&payload, "workflow_signal_id")?;
         // The signal's own command, never one of another workflow (Server #765).
         let Some(signal) = Self::query("SELECT s.*,c.message_sequence FROM workflow_signal_records s JOIN workflow_commands c ON c.id=s.workflow_command_id AND c.workflow_instance_id=s.workflow_instance_id WHERE s.id=$1 AND s.workflow_run_id=$2")
             .bind(signal_id).bind(run_id).fetch_optional(&mut **tx).await?
         else {
-            return if checkpoint { Ok(None) } else { Err(refuse(StatusCode::CONFLICT, "signal_command_unavailable")) };
+            return if checkpoint && confirmation.is_none() {
+                Ok(None)
+            } else {
+                Err(refuse(StatusCode::CONFLICT, "signal_command_unavailable"))
+            };
         };
         match DB::string(&signal, "status")?.as_str() {
             "received" => {}
-            "applied" => return Ok(None),
+            "applied" if confirmation.is_none() => return Ok(None),
+            "applied" => return Err(clock::mismatch()),
             _ => return Err(refuse(StatusCode::CONFLICT, "signal_already_applied")),
         }
         let name = DB::string(&signal, "signal_name")?;
@@ -2298,6 +2311,18 @@ where
         // `recordSatisfiedConditionWaitForSignalResume` then satisfies the
         // latest open condition wait whose timeout has not fired.
         let condition = waits.latest_open_condition();
+        let candidate = clock::claimed_candidate(&payload);
+        if let Some(confirmed) = confirmation {
+            let selected = condition.filter(|wait| wait.id == confirmed)
+                .and_then(|wait| waits.condition_opening(&wait.id));
+            if selected.is_none_or(|opening| {
+                !clock::marked(&opening.payload)
+                    || !clock::opening_visible_to(&payload, opening.history_sequence)
+                    || super::wait_timeouts::uses_condition_input_order(&opening.payload)
+            }) {
+                return Err(clock::mismatch());
+            }
+        }
         let ordered_input = waits.ordered_condition_can_consume(signal_id);
         if !applies && condition.is_none() && !ordered_input {
             // Core leaves the signal received and completes the task. Native
@@ -2439,6 +2464,22 @@ where
                             return Err(super::all_groups::invalid());
                         }
                         reopened = true;
+                    }
+                }
+                if condition_opening.is_some_and(|opening| clock::marked(&opening.payload)) {
+                    if confirmation != Some(condition.id.as_str()) {
+                        if commands.iter().any(|command| matches!(
+                            command["type"].as_str(), Some("complete_workflow" | "continue_as_new")
+                        )) {
+                            return Err(refuse(StatusCode::CONFLICT, "condition_wait_resolution_clock_confirmation_required"));
+                        }
+                        continue;
+                    }
+                    if reopened {
+                        return Err(clock::mismatch());
+                    }
+                    if let Some(candidate) = candidate {
+                        satisfied[clock::CLOCK] = candidate.clone();
                     }
                 }
                 if reopened && selected {
@@ -3151,6 +3192,34 @@ where
         Err(refuse(StatusCode::CONFLICT, "task_offer_receipt_conflict"))
     }
 
+    pub(super) async fn condition_resolution_clock_supported(
+        connection: &mut DB::Connection,
+        worker: &DB::Row,
+        run_id: &str,
+    ) -> Result<bool> {
+        let capabilities = DB::optional_document_row(worker, "capabilities")?;
+        let clock = capabilities.as_ref().is_some_and(super::condition_resolution_clock::enabled);
+        Self::condition_history_supported(connection, run_id, true, clock).await
+    }
+
+    async fn condition_history_supported(
+        connection: &mut DB::Connection,
+        run_id: &str,
+        ordered: bool,
+        clock: bool,
+    ) -> Result<bool> {
+        if ordered && clock {
+            return Ok(true);
+        }
+        Ok(Self::query(DB::UNSUPPORTED_CONDITION_HISTORY)
+            .bind(run_id)
+            .bind(i64::from(ordered))
+            .bind(i64::from(clock))
+            .fetch_optional(connection)
+            .await?
+            .is_none())
+    }
+
     pub(super) async fn workflow_history_supported(
         connection: &mut DB::Connection, worker: &DB::Row, run_id: &str,
     ) -> Result<bool> {
@@ -3175,11 +3244,14 @@ where
                 return Ok(false);
             }
         }
-        // A worker must understand these outcomes for the rest of the run,
-        // including replay after its marked condition has already resolved.
-        if !supports(super::wait_timeouts::CONDITION_INPUT_ORDER_FIELD)
-            && Self::query(DB::ORDERED_CONDITION_HISTORY).bind(run_id).fetch_optional(&mut *connection).await?.is_some()
-        {
+        // A worker needs the run's condition policies even after those waits
+        // close. Check both policies against the same history scan.
+        if !Self::condition_history_supported(
+            &mut *connection,
+            run_id,
+            supports(super::wait_timeouts::CONDITION_INPUT_ORDER_FIELD),
+            supports(super::condition_resolution_clock::CLOCK),
+        ).await? {
             return Ok(false);
         }
         // .github#232: and every explicit group policy the run recorded.
@@ -3680,6 +3752,14 @@ where
             if allow_ordered_condition_open {
                 task_payload[super::cooperative::CLAIM_KEY][super::wait_timeouts::CONDITION_INPUT_AUTHORING] = json!(true);
             }
+            let allow_condition_clock = kind == "workflow" && super::condition_resolution_clock::enabled(
+                &task_payload[super::cooperative::CLAIM_KEY]["capabilities"],
+            );
+            if allow_condition_clock {
+                let claim = &mut task_payload[super::cooperative::CLAIM_KEY];
+                claim[super::condition_resolution_clock::AUTHORING] = json!(true);
+                claim[super::condition_resolution_clock::CLAIM_HISTORY_SEQUENCE] = json!(DB::number(&run, "last_history_sequence")?);
+            }
             // `claimStatus`: a workflow claim records the replay its worker
             // should expect from the run's sticky affinity (Server #1017).
             let (sticky_worker, sticky_until, sticky_mode) = if kind == "workflow" {
@@ -3787,6 +3867,12 @@ where
                 claim["workflow_task_attempt"] = json!(attempt);
                 if allow_ordered_condition_open {
                     claim[super::wait_timeouts::CONDITION_INPUT_AUTHORING] = json!(true);
+                }
+                if allow_condition_clock {
+                    claim[super::condition_resolution_clock::AUTHORING] = json!(true);
+                    if let Some(clock) = task_payload.get(super::condition_resolution_clock::CLOCK) {
+                        claim[super::condition_resolution_clock::CLOCK] = clock.clone();
+                    }
                 }
                 claim["arguments"] = wire(&DB::string(&run, "arguments")?);
                 if let Some(update_id) = task_payload["workflow_update_id"].as_str() {
@@ -4279,7 +4365,7 @@ where
         // `acknowledgeWorkflowTaskWaitingForHistory` completes a signal task
         // through the bridge, which records its signal as applied.
         let selection_winner =
-            Self::apply_task_signal(&mut tx, &run_id, task_id, &task, transition_codec, false, &[], signal).await?;
+            Self::apply_task_signal(&mut tx, &run_id, task_id, &task, transition_codec, false, &[], signal, None).await?;
         if let Some(handle) = selection_handle {
             Self::record_child_selection_await(&mut tx, &run_id, task_id, handle).await?;
         } else if let Some(winner) = selection_winner {
@@ -4509,6 +4595,7 @@ where
                             "deadline_policy",
                             "condition_wait_timeout_budget_seconds",
                             super::wait_timeouts::CONDITION_INPUT_ORDER_FIELD,
+                            super::condition_resolution_clock::POLICY,
                         ],
                     )?;
                     if command
@@ -4522,6 +4609,7 @@ where
                     super::wait_timeouts::timeout_for(command, "invalid_condition_timeout")?;
                     super::wait_timeouts::occurrence_deadline(command)?;
                     super::wait_timeouts::validate_condition_input_order(command)?;
+                    super::condition_resolution_clock::validate_open(command)?;
                 }
                 super::external_signals::COMMAND => {
                     super::external_signals::validate(command)?;
@@ -4825,7 +4913,7 @@ where
         // The tasks this batch's commands create, in order, as PHP reports them.
         let mut created = Vec::new();
         let codec = transition_codec.clone();
-        Self::apply_task_signal(&mut tx, &run_id, task_id, &task, transition_codec, false, commands, signal).await?;
+        Self::apply_task_signal(&mut tx, &run_id, task_id, &task, transition_codec, false, commands, signal, Some(&body)).await?;
         if let Some(handle) = selection_handle.filter(|_| !selection_waiting) {
             Self::record_child_selection_await(&mut tx, &run_id, task_id, handle).await?;
         }
@@ -5053,6 +5141,12 @@ where
                 return Err(refuse(StatusCode::CONFLICT, "condition_wait_input_order_authoring_disabled"));
             }
         }
+        if super::condition_resolution_clock::marked(command) {
+            let payload = DB::document_row(task, "payload")?;
+            if !super::condition_resolution_clock::authorized(&payload) {
+                return Err(super::condition_resolution_clock::authoring_required());
+            }
+        }
         if command["type"] != super::local_activities::COMMAND {
             Self::write_local_activities(tx).await?;
         }
@@ -5069,7 +5163,7 @@ where
             Self::apply_update(tx, &run, &task, command, sequence, external.get(&index)).await?;
         } else if command["type"] == super::wait_timeouts::RESOLVE_CONDITION_WAIT {
             let decision = super::wait_timeouts::ConditionDecision::parse(command)?;
-            if let Some(next) = Self::record_ordered_condition_decision(tx, run_id, &DB::string(run, "queue")?, task_id, decision).await? {
+            if let Some(next) = Self::record_ordered_condition_decision(tx, run_id, &DB::string(run, "queue")?, task_id, task, decision).await? {
                 created.push(next);
             }
         } else if command["type"] == "start_child_workflow" {
@@ -6238,6 +6332,20 @@ where
         payload: Value,
     ) -> Result<String> {
         Self::create_task_dispatched(tx, run_id, queue, kind, payload, true).await
+    }
+
+    /// A signal, update or follow-on predicate evaluation starts with one
+    /// clock candidate. Keep it in the task payload so retries copy the
+    /// original value and repairs cannot invent a value for a lost task.
+    pub(super) async fn create_condition_input_task(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        queue: &str,
+        mut payload: Value,
+    ) -> Result<String> {
+        payload[super::condition_resolution_clock::CLOCK] =
+            super::condition_resolution_clock::candidate(now());
+        Self::create_task(tx, run_id, queue, "workflow", payload).await
     }
 
     /// Read the latest checkpoint on the logical activity across its previous
