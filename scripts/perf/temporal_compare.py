@@ -994,6 +994,7 @@ import sys
 connection = http.client.HTTPConnection("127.0.0.1", 8080, timeout=10)
 connection.request("GET", "/api/system/operator-metrics", headers={
     "Authorization": "Bearer " + sys.stdin.read(), "X-Namespace": "default",
+    "X-Durable-Workflow-Control-Plane-Version": "2",
 })
 response = connection.getresponse()
 if response.status != 200:

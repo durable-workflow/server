@@ -379,6 +379,7 @@ class GroupCommitSummaryTest(unittest.TestCase):
         call = target.run.call_args
         self.assertIn("container:" + native, call.args)
         self.assertIn(tc.GROUP_METRICS_IMAGE, call.args)
+        self.assertIn('"X-Durable-Workflow-Control-Plane-Version": "2"', tc.GROUP_METRICS_PROBE)
         self.assertNotIn(tc.NATIVE_TOKEN, call.args)
         self.assertEqual(tc.NATIVE_TOKEN, call.kwargs["input_text"])
         with self.assertRaisesRegex(RuntimeError, "did not reflect the selected commit grouping mode"):
