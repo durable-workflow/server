@@ -883,7 +883,17 @@ impl Backend for MySql {
     const SUMMARY_UPSERT_SQL: &str = super::terminal_summary::summary_projection_sql!("REPLACE", "");
     const SUMMARY_HISTORY_SQL: &str = "SELECT id,sequence,event_type,CAST(payload AS CHAR) AS payload_json FROM workflow_history_events FORCE INDEX (workflow_history_events_workflow_run_id_sequence_unique) WHERE workflow_run_id=$1 AND sequence>$2 ORDER BY sequence LIMIT 16";
     const OBSERVATION_FAILURE_EVENT: &str = "SELECT id,sequence,event_type,recorded_at FROM workflow_history_events WHERE workflow_run_id=? AND CAST(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.failure_id')) AS BINARY)=CAST(? AS BINARY) AND event_type IN ('ActivityFailed','ActivityTimedOut','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','WorkflowFailed','WorkflowTimedOut','WorkflowCancelled','WorkflowTerminated','UpdateCompleted') ORDER BY sequence DESC LIMIT 1";
-    const TIMEOUT_CLEANUP_DUE: &str = "SELECT r.id FROM workflow_runs r JOIN workflow_history_events e ON e.workflow_run_id=r.id AND e.event_type='WorkflowStarted' WHERE r.status IN ('pending','running','waiting') AND r.cancellation_request_command_id IS NULL AND (r.execution_deadline_at IS NOT NULL OR r.run_deadline_at IS NOT NULL) AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.timeout_cleanup.work_deadlines.execution')) AS BINARY)<=CAST(? AS BINARY) OR CAST(JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.timeout_cleanup.work_deadlines.run')) AS BINARY)<=CAST(? AS BINARY)) ORDER BY r.id LIMIT 50";
+    // MySQL can otherwise start with a history scan and decode every
+    // WorkflowStarted payload before eliminating runs without deadlines.
+    const TIMEOUT_CLEANUP_DUE: &str =
+        "SELECT r.id FROM workflow_runs r FORCE INDEX (dw_workflow_runs_status_deadline) \
+         STRAIGHT_JOIN workflow_history_events e FORCE INDEX (workflow_history_events_workflow_run_id_index) \
+         ON e.workflow_run_id=r.id AND e.event_type='WorkflowStarted' \
+         WHERE r.status IN ('pending','running','waiting') AND r.cancellation_request_command_id IS NULL \
+         AND (r.execution_deadline_at IS NOT NULL OR r.run_deadline_at IS NOT NULL) \
+         AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.timeout_cleanup.work_deadlines.execution')) AS BINARY)<=CAST(? AS BINARY) \
+         OR CAST(JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.timeout_cleanup.work_deadlines.run')) AS BINARY)<=CAST(? AS BINARY)) \
+         ORDER BY r.id LIMIT 50";
     const OBSERVATION_ATTRIBUTES: &str = "SELECT `key` AS attribute_key,type,value_string,value_keyword,value_int,value_float,CASE WHEN value_bool IS NULL THEN NULL WHEN value_bool THEN 1 ELSE 0 END AS value_bool,value_datetime,value_keyword_list FROM workflow_search_attributes WHERE workflow_run_id=$1 AND workflow_instance_id=$2 AND `key` IN ($3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22) ORDER BY `key` LIMIT 20";
     fn optional_float(row: &Self::Row, field: &str) -> Result<Option<f64>> {
         Ok(row.try_get(field)?)
