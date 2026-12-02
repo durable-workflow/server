@@ -151,7 +151,7 @@ if [[ "$MODE" == race ]]; then
     fail_input "Expected ${EXPECTED_MINUTES} minutes plus $((COPY_MINUTES + TEARDOWN_MINUTES)) for copying and teardown exceeds DW_RACE_MAX_VM_MINUTES=${MAX_VM_MINUTES}."
   fi
   if [[ "$GROUP_COMMIT_ABBA" == 1 ]] && awk -v amount="$MAX_SPEND_USD" 'BEGIN { exit !(amount > 0.35) }'; then
-    fail_input 'Commit batching has a maximum campaign ceiling of $0.35.'
+    fail_input "Commit batching has a maximum campaign ceiling of \$0.35."
   fi
   target_price="$(hourly_price "$TARGET_PLAN")"
   driver_price="$(hourly_price "$DRIVER_PLAN")"
