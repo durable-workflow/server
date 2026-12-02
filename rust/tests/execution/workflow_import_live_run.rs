@@ -302,3 +302,58 @@ async fn successor_resolution_prefers_a_live_run_then_run_order_over_row_order()
             "case {index}: {observation}");
     }
 }
+
+#[tokio::test]
+async fn live_import_routes_a_recorded_condition_clock_to_a_capable_replayer() {
+    const CLOCK: &str = "condition_wait_resolution_clock";
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let clock = json!({
+        "schema":"durable-workflow.condition-wait-resolution-clock/v1",
+        "resolved_at":"2026-10-24T14:46:00.123456Z",
+    });
+    let document = bundle("running", "wi-condition-clock", &[], |document| {
+        let wait = fresh_id();
+        let events = document["history_events"].as_array_mut().unwrap();
+        events.push(json!({
+            "id":fresh_id(), "sequence":3, "type":"ConditionWaitOpened",
+            "recorded_at":CREATED_AT, "workflow_task_id":null, "workflow_command_id":null,
+            "payload":{"condition_wait_id":wait, "sequence":1},
+        }));
+        events.push(json!({
+            "id":fresh_id(), "sequence":4, "type":"ConditionWaitSatisfied",
+            "recorded_at":clock["resolved_at"], "workflow_task_id":null, "workflow_command_id":null,
+            "payload":{"condition_wait_id":wait, "sequence":1, (CLOCK):clock},
+        }));
+        document["workflow"]["last_history_sequence"] = json!(4);
+        document["workflow"]["last_progress_at"] = clock["resolved_at"].clone();
+    });
+    let run = imported(&app, &document).await;
+
+    for (worker, flags) in [("legacy-import", json!([])), ("clock-import", json!([CLOCK]))] {
+        let (status, result) = request(&app, "POST", "/api/worker/register", json!({
+            "worker_id":worker, "task_queue":"q-src", "runtime":"rust",
+            "supported_workflow_types":["parity.import"], "capabilities":flags,
+        })).await;
+        assert_eq!(status, StatusCode::CREATED, "{result}");
+    }
+    let poll = async |worker: &str| {
+        let (status, result) = request(&app, "POST", "/api/worker/workflow-tasks/poll", json!({
+            "worker_id":worker, "task_queue":"q-src", "timeout_seconds":0,
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        result["task"].clone()
+    };
+    assert!(poll("legacy-import").await.is_null());
+    let claimed = poll("clock-import").await;
+    assert_eq!(claimed["run_id"], run);
+    let events = claimed["history_events"].as_array().unwrap();
+    let opening = events.iter().find(|event| event["event_type"] == "ConditionWaitOpened").unwrap();
+    assert!(opening["payload"].get("condition_wait_resolution_clock_policy").is_none());
+    let event = events.iter().find(|event| event["event_type"] == "ConditionWaitSatisfied").unwrap();
+    assert_eq!(event["payload"][CLOCK], clock);
+
+    runtime.close().await;
+    database.remove().await;
+}

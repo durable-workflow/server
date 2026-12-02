@@ -3244,8 +3244,8 @@ where
                 return Ok(false);
             }
         }
-        // A worker needs the run's condition policies even after those waits
-        // close. Check both policies against the same history scan.
+        // Check both condition policies in one history scan. An embedded
+        // import can carry a recorded clock without a marked opening.
         if !Self::condition_history_supported(
             &mut *connection,
             run_id,
@@ -3719,6 +3719,14 @@ where
             let leased_at = now();
             #[cfg(test)]
             let leased_at = self.test_claim_at.unwrap_or_else(now);
+            // PHP exports an empty task payload as an array. Normalize it
+            // after validating the offer digest and before binding the claim.
+            if matches!(kind, "workflow" | "activity") && !task_payload.is_object() {
+                if !task_payload.is_null() && !task_payload.as_array().is_some_and(Vec::is_empty) {
+                    return Err(refuse(StatusCode::CONFLICT, "invalid_workflow_task_payload"));
+                }
+                task_payload = json!({});
+            }
             // `PollRequestLeaseBinding::bindClaimedTask`: a workflow claim
             // records its poll request ID, or clears an older one.
             if kind == "workflow"

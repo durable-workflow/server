@@ -51,8 +51,9 @@ of the same logical wait. The opening records the policy in history. Upgrade
 all Server replicas that serve the queue before enabling v1 workers to author
 the policy. Servers predating v1 cannot enforce its routing fence.
 
-After a run records the policy, workers need the same capability to execute
-that run's workflow tasks, queries and update validations. This preserves the
-clock through worker replacement, including replay after the wait has closed.
-Embedded execution can record the same object when it commits a condition
-resolution before resuming user code.
+A run that records the policy or a v1 satisfaction requires the capability
+for workflow tasks, queries and update validations. This preserves the clock
+through worker replacement, including replay after the wait has closed.
+Embedded execution records the same object when it commits a condition
+resolution before resuming user code. A live import keeps that history and
+requires a capable worker even when the embedded opening has no policy.
