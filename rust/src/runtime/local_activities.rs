@@ -691,7 +691,8 @@ fn payload_codec(command: &Value, resolved: Option<&str>, field: &str, index: us
 }
 
 /// The optional typed envelope has already been observed by the worker's
-/// workflow. Validate it as a unit and preserve the admitted value verbatim.
+/// workflow. Validate it as a unit, within the version 1 byte and structure
+/// limits, and preserve the admitted value verbatim.
 fn failure_details(command: &Value, outcome: &str, index: usize, errors: &mut Errors) -> Result<Option<Value>> {
     let Some(details) = command.get("failure_details") else { return Ok(None); };
     let path = format!("commands.{index}.failure_details");
@@ -712,8 +713,12 @@ fn failure_details(command: &Value, outcome: &str, index: usize, errors: &mut Er
         errors.set(path, "Local activity failure_details exceeds the encoded envelope byte limit.");
         return Ok(None);
     }
-    if crate::codec::ValueCodec::new().and_then(|codec| codec.decode(blob)).is_err() {
-        errors.set(format!("{path}.blob"), "Local activity failure_details must contain one complete Avro Value.");
+    // Version 1 bounds the structure by logical Values (the root and each
+    // array element or map value; map keys and schema wrappers count nothing)
+    // and validates without materializing the tree.
+    if crate::codec::ValueCodec::new().and_then(|codec| codec.validate_inline_v1_structure(blob)).is_err() {
+        errors.set(format!("{path}.blob"),
+            "Local activity failure_details must contain one complete Avro Value within the version 1 structure limits.");
         return Ok(None);
     }
     Ok(Some(details.clone()))

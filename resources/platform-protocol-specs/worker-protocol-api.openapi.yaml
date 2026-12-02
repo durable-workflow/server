@@ -3901,6 +3901,11 @@ components:
                   Terminal failed outcomes may include one inline Avro envelope if
                   the Server advertises local_activities.command.failure_details.
                   The limit counts compact JSON UTF-8 bytes with slashes unescaped.
+                  Version 1 limits traversal to depth 64 with the root at depth 0,
+                  and 16,384 Avro Values including the root. Each array or map
+                  container, array element, and map value counts as one Value.
+                  Map keys do not contribute to the count. The Value schema's
+                  wrapper records and union branches neither count nor add depth.
                   Native preserves the admitted envelope in the ActivityFailed
                   payload under exception.details with details_payload_codec set to avro.
               non_retryable: { type: boolean }

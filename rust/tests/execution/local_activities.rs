@@ -236,6 +236,112 @@ async fn local_failure_details_are_bounded_and_preserved_in_durable_history() {
     database.remove().await;
 }
 
+/// The shared version-1 structure fixtures (also consumed by SDK producers)
+/// count logical Values: the root and each array element or map value, never
+/// map keys or the Value schema's wrapper records. Each envelope is admitted
+/// or refused exactly as the fixture says, at the codec and at the endpoint;
+/// an admitted envelope is stored verbatim. Like `deep_json_bodies`, it runs
+/// on the server's 64 MiB runtime stacks (`THREAD_STACK_BYTES`): a debug
+/// build's Avro traversal of a 64-level Value does not fit in 2 MiB.
+#[test]
+fn local_failure_details_structure_limits_count_logical_values() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(64 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(structure_limits_count_logical_values())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn structure_limits_count_logical_values() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../fixtures/local-activity-failure-details-structure-v1.json")).unwrap();
+    assert_eq!((&fixture["contract"]["max_depth"], &fixture["contract"]["max_values"]), (&json!(64), &json!(16384)));
+    let cases = fixture["cases"].as_array().unwrap().clone();
+    for (limit, maximum) in [("max_depth", 64), ("max_values", 16384)] {
+        let metric = if limit == "max_depth" { "max_depth" } else { "logical_values" };
+        for (boundary, offset) in [("limit-1", -1), ("limit", 0), ("limit+1", 1)] {
+            let case = cases.iter().find(|case| case["limit"] == limit && case["boundary"] == boundary)
+                .unwrap_or_else(|| panic!("{limit} {boundary} fixture"));
+            assert_eq!(case[metric], json!(maximum + offset), "{}", case["name"]);
+        }
+    }
+    assert!(cases.iter().any(|case| case["expected"] == "admitted" && case["wrapper_inclusive"]["expected"] == "refused"));
+
+    // The fixture's own metrics, from a decoded copy; validation never decodes.
+    fn logical(value: &Payload, depth: u64) -> (u64, u64) {
+        let children: Vec<&Payload> = match value {
+            Payload::Array(items) => items.iter().collect(),
+            Payload::Map(entries) => entries.values().collect(),
+            _ => vec![],
+        };
+        children.into_iter().fold((1, depth), |(count, deepest), child| {
+            let (values, deeper) = logical(child, depth + 1);
+            (count + values, deepest.max(deeper))
+        })
+    }
+    let codec = ValueCodec::new().unwrap();
+    for case in &cases {
+        let name = &case["name"];
+        let blob = case["envelope"]["blob"].as_str().unwrap();
+        let (values, depth) = logical(&codec.decode(blob).unwrap(), 0);
+        assert_eq!((json!(values), json!(depth)), (case["logical_values"].clone(), case["max_depth"].clone()), "{name}");
+        assert_eq!(serde_json::to_vec(&case["envelope"]).unwrap().len(), case["compact_envelope_bytes"].as_u64().unwrap() as usize);
+        assert!(case["compact_envelope_bytes"].as_u64().unwrap() < 65_536, "{name}");
+        assert_eq!(case["expected"] == "admitted", values <= 16_384 && depth <= 64, "{name}");
+        assert_eq!(codec.validate_inline_v1_structure(blob).is_ok(), case["expected"] == "admitted", "{name}");
+        // The generic stored-inline validator counts wrapper visits; the
+        // fixture records where that count differed from the contract.
+        assert_eq!(codec.validate_stored_inline(blob).is_ok(), case["wrapper_inclusive"]["expected"] == "admitted", "{name}");
+    }
+
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    local_worker(&app, "local", json!(["local_activities"])).await;
+    let report = |details: &Value| record(json!({"outcome": "failed", "result": null,
+        "message": "gave up", "exception_type": "local.bad_input", "non_retryable": true,
+        "failure_details": details,
+        "attempts": [{"attempt_number": 1, "outcome": "failed", "message": "gave up", "non_retryable": true}]}));
+    let mut open: Option<(Value, Value)> = None;
+    for (index, case) in cases.iter().enumerate() {
+        let name = &case["name"];
+        if open.is_none() {
+            let run = start(&app, &format!("local-structure-{index}")).await;
+            open = Some((run, poll(&app, "local", "workflow").await));
+        }
+        let (run, task) = open.clone().unwrap();
+        let before = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let (status, body) = complete(&app, &task, json!([report(&case["envelope"]), wait()]), "1.20").await;
+        if case["expected"] == "refused" {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name} {body}");
+            assert_eq!(body["errors"].as_object().unwrap().keys().collect::<Vec<_>>(),
+                vec!["commands.0.failure_details.blob"], "{name} {body}");
+            assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, before, "{name}");
+            continue;
+        }
+        assert_eq!(status, StatusCode::OK, "{name} {body}");
+        let (status, exported) = request(&app, "GET", &format!("/api/workflows/{}/runs/{}/history/export",
+            run["workflow_id"].as_str().unwrap(), run["run_id"].as_str().unwrap()), Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{name} {exported}");
+        let terminal = exported["history_events"].as_array().unwrap().iter()
+            .find(|event| event["type"] == "ActivityFailed").unwrap();
+        assert_eq!(terminal["payload"]["exception"],
+            json!({"details": case["envelope"], "details_payload_codec": "avro"}), "{name}");
+        open = None;
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
 /// Records written together, more of them than one statement takes, keep the
 /// order and consecutive sequences of records written one at a time, and a
 /// command between them is recorded between their histories.
