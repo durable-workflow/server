@@ -3,7 +3,8 @@
 // Preparation and artifact verification cover every part that needs them.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -16,6 +17,32 @@ const NATIVE_DEBUG_PREP = new Set(['Require a successful native debug producer',
 const EVERY_PART = [/^actions\/checkout@/, /^Pull the pinned images, retrying registry errors$/, /^Fetch /,
   /^Restore native Cargo dependencies from trusted main$/, /^Discard restored native workspace outputs before rebuilding$/,
   /^Create TLS fixture certificates$/, /^Bootstrap published /, /^Collect /, /^Summarize /, /^Retain /];
+
+test('fixture artifact manifests bind every embedded Composer lock', () => {
+  const root = 'tests/Fixtures/ServerParityProfiles';
+  let bound = 0;
+  const digest = path => createHash('sha256').update(readFileSync(path)).digest('hex');
+  for (const profile of readdirSync(root, {withFileTypes: true}).filter(entry => entry.isDirectory())) {
+    const directory = join(root, profile.name);
+    for (const name of readdirSync(directory).filter(entry => /^artifacts(?:-.+)?\.json$/.test(entry))) {
+      const artifacts = JSON.parse(readFileSync(join(directory, name)));
+      const suffix = /^artifacts(?:-(.+))?\.json$/.exec(name)[1];
+      if (artifacts.embedded_composer_lock_sha256) {
+        const lock = join(directory, suffix ? `embedded-${suffix}` : 'embedded', 'composer.lock');
+        assert.equal(digest(lock), artifacts.embedded_composer_lock_sha256,
+          `${profile.name}/${name}: current embedded lock`);
+        bound++;
+      }
+      if (artifacts.embedded_original?.composer_lock_sha256) {
+        const lock = join(directory, 'embedded-original', 'composer.lock');
+        assert.equal(digest(lock), artifacts.embedded_original.composer_lock_sha256,
+          `${profile.name}/${name}: original embedded lock`);
+        bound++;
+      }
+    }
+  }
+  assert.ok(bound > 0, 'at least one embedded lock identity is bound');
+});
 
 function job(name) {
   const start = workflow.indexOf(`\n  ${name}:\n`);

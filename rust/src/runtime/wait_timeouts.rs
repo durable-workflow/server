@@ -221,6 +221,31 @@ where
         Self::create_condition_input_task(tx, run_id, queue, payload).await.map(Some)
     }
 
+    /// The next available workflow lease will see the confirmed settlement.
+    /// If none is queued, add a replay task for the newly committed history.
+    pub(super) async fn enqueue_confirmed_condition_replay(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        queue: &str,
+        wait_id: &str,
+    ) -> Result<Option<String>> {
+        let needs_replay = Self::query(
+            "SELECT r.id FROM workflow_runs r
+             WHERE r.id=$1 AND r.status IN ('pending','running','waiting')
+               AND NOT EXISTS (SELECT 1 FROM workflow_tasks t
+                   WHERE t.workflow_run_id=r.id AND t.task_type='workflow'
+                     AND t.status IN ('ready','leased'))",
+        ).bind(run_id).fetch_optional(&mut **tx).await?.is_some();
+        if !needs_replay {
+            return Ok(None);
+        }
+        Self::create_task(tx, run_id, queue, "workflow", json!({
+            "resume_source_kind":"condition_outcome", "resume_source_id":wait_id,
+            "workflow_wait_kind":"condition", "open_wait_id":wait_id, "condition_wait_id":wait_id,
+            "workflow_event_type":"ConditionWaitSatisfied",
+        })).await.map(Some)
+    }
+
     pub(super) async fn record_ordered_condition_decision(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
@@ -458,11 +483,23 @@ where
         let unavailable = || refuse(StatusCode::CONFLICT, "condition_wait_anchor_unavailable");
         let Some(budget) = budget else {
             // Omitting the policy on an anchored chain is a mismatch.
-            return if chain.iter().any(|wait| wait.policy().is_some() || wait.budget().is_some()) {
-                Err(mismatch())
-            } else {
-                Ok(OccurrenceAnchor::Legacy { open: chain.iter().any(|wait| wait.advanceable()) })
-            };
+            if chain.iter().any(|wait| wait.policy().is_some() || wait.budget().is_some()) {
+                return Err(mismatch());
+            }
+            let open = chain.iter().find(|wait| wait.advanceable());
+            if let Some(wait) = open && super::condition_resolution_clock::marked(command) {
+                // The original timer stays in place. A false wake may report
+                // its remaining time, with the same predicate identity.
+                let timeout = command["timeout_seconds"].as_i64();
+                let valid_timeout = match wait.timeout_seconds() {
+                    Some(original) => timeout.is_some_and(|seconds| (0..=original).contains(&seconds)),
+                    None => timeout.is_none(),
+                };
+                if !valid_timeout || wait.key() != key.as_deref() || wait.fingerprint() != fingerprint.as_deref() {
+                    return Err(super::condition_resolution_clock::mismatch());
+                }
+            }
+            return Ok(OccurrenceAnchor::Legacy { open: open.is_some() });
         };
         let Some(first) = chain.first() else {
             // The first open sets A from its own commit, so the remaining

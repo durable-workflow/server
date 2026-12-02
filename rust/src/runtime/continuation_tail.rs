@@ -68,7 +68,7 @@ store_methods! {
     /// last write. It covers exactly the sequences up to the run's last one;
     /// anything else breaks the history invariant and rolls everything back.
     pub(super) async fn continuation_tail(
-        tx: &mut super::transaction::Transaction<'_, DB>, run_id: &str, after_sequence: i64,
+        tx: &mut super::transaction::Transaction<'_, DB>, run_id: &str, namespace: &str, after_sequence: i64,
     ) -> Result<Tail> {
         let run = Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1")
             .bind(run_id).fetch_one(&mut **tx).await?;
@@ -91,7 +91,7 @@ store_methods! {
             return Err(violated());
         }
         let mut events = rows.into_iter().map(Self::event).collect::<Result<Vec<_>>>()?;
-        Self::with_signal_sequences(&mut **tx, run_id, &mut events).await?;
+        Self::present_task_history(&mut **tx, run_id, namespace, &mut events).await?;
         if serde_json::to_vec(&events)?.len() > TAIL_MAX_BYTES {
             return Ok(Tail::Omitted { after_sequence, reason: BUDGET_REASONS[1] });
         }
@@ -101,7 +101,7 @@ store_methods! {
     /// A tail answered before, read again by its range for an exact retry.
     /// Committed events never change; a range retention pruned is unavailable.
     pub(super) async fn continuation_tail_range(
-        tx: &mut super::transaction::Transaction<'_, DB>, run_id: &str, after_sequence: i64, last_sequence: i64,
+        tx: &mut super::transaction::Transaction<'_, DB>, run_id: &str, namespace: &str, after_sequence: i64, last_sequence: i64,
     ) -> Result<Tail> {
         let rows = Self::query("SELECT * FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 ORDER BY sequence")
             .bind(run_id).bind(after_sequence).bind(last_sequence).fetch_all(&mut **tx).await?;
@@ -116,7 +116,7 @@ store_methods! {
             return Ok(Tail::Omitted { after_sequence, reason: UNAVAILABLE });
         }
         let mut events = rows.into_iter().map(Self::event).collect::<Result<Vec<_>>>()?;
-        Self::with_signal_sequences(&mut **tx, run_id, &mut events).await?;
+        Self::present_task_history(&mut **tx, run_id, namespace, &mut events).await?;
         Ok(Tail::Events { after_sequence, last_sequence, events })
     }
 }
