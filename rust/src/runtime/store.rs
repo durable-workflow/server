@@ -4086,7 +4086,7 @@ where
         let Some(candidate) = clock::instant(task) else { return Ok(None); };
         let waits = Self::waits(tx, run_id).await?;
         let marked_open = waits.conditions.iter().filter(|wait| {
-            wait.is_open() && waits.condition_opening(&wait.id)
+            wait.advanceable() && waits.condition_opening(&wait.id)
                 .is_some_and(|opening| clock::marked(&opening.payload))
         });
         if marked_open.skip(1).next().is_some() {
