@@ -167,6 +167,7 @@ mod task_queues;
 mod query_route;
 mod run_describe;
 mod waterline_import;
+mod workflow_deadline_limits;
 mod workflow_import;
 mod workflow_streams;
 mod schedule_list;

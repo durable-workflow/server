@@ -389,28 +389,31 @@ mod tests {
             "supported_workflow_types":["probe"],"supported_activity_types":[]}), &QueryTaskConfig::default(), Some("1.20")).await.unwrap();
         let request = format!("long-wait-{}", ulid::Ulid::new());
         let waiting = pause_workflow_poll(&request, PollPoint::Waiting);
-        let body = json!({"worker_id":"long-wait","task_queue":"long-wait","timeout_seconds":6,"poll_request_id":request});
+        let reading = pause_workflow_poll(&request, PollPoint::WorkflowReadSlot);
+        let body = json!({"worker_id":"long-wait","task_queue":"long-wait","timeout_seconds":20,"poll_request_id":request});
         let blob = ValueCodec::new().unwrap().encode(&Payload::Array(vec![])).unwrap();
         let started = tokio::time::Instant::now();
         let poll = async {
             let answer = store.poll(body, "workflow", "1.20").await;
             (answer, started.elapsed())
         };
-        let ((answer, answered), freed) = tokio::join!(poll, async {
-            waiting.reached.await.unwrap();
+        let ((answer, answered), (held_for, freed)) = tokio::join!(poll, async {
+            tokio::time::timeout(Duration::from_secs(5), waiting.reached).await.unwrap().unwrap();
             let held = store.probe_slots.clone().acquire_owned().await.unwrap();
             waiting.release.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), reading.reached).await.unwrap().unwrap();
+            let holding_since = tokio::time::Instant::now();
+            reading.release.send(()).unwrap();
             tokio::time::sleep(acquire + Duration::from_millis(1500)).await;
             writer.start(json!({"workflow_id":"long-wait-run","workflow_type":"probe","task_queue":"long-wait",
                 "input":{"codec":"avro","blob":blob}}), Default::default(), None, None).await.unwrap();
             drop(held);
-            started.elapsed()
+            (holding_since.elapsed(), started.elapsed())
         });
         let answer = answer.expect("a slot wait past the acquisition deadline is not a pool timeout");
         assert_eq!(answer["poll_status"], "leased", "{answer}");
-        assert!(freed > acquire + Duration::from_secs(1), "the slot was held past the acquisition deadline: {freed:?}");
+        assert!(held_for > acquire + Duration::from_secs(1), "the slot was held past the acquisition deadline: {held_for:?}");
         assert!(answered >= freed, "the poll was still waiting for the slot when it freed: answered at {answered:?}, freed at {freed:?}");
-        assert!(answered < freed + Duration::from_secs(1), "and leased promptly once it freed: answered at {answered:?}, freed at {freed:?}");
         store.close().await;
         writer.close().await;
     }

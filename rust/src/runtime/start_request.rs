@@ -63,7 +63,7 @@ const LEGACY_FIELDS: &[(&str, &str)] = &[
 ];
 
 /// Native's deadlines stay representable on every backend.
-const MAX_TIMEOUT_SECONDS: i64 = 3_153_600_000;
+pub(super) const MAX_TIMEOUT_SECONDS: i64 = 3_153_600_000;
 
 fn custom_message(field: &str, rule: Rule) -> Option<&'static str> {
     Some(match (field, rule) {
@@ -135,9 +135,7 @@ pub(super) fn validate(body: &Value) -> Result<StartRequest> {
         let message = "The timeout cleanup seconds field must be an integer.".to_owned();
         return Err(failure_messages(vec![("timeout_cleanup_seconds".to_owned(), vec![message])]).expect("one message"));
     }
-    if let Some(message) = timeout_cleanup.and_then(|allowance| super::timeout_cleanup::admission_error(allowance, execution_timeout, run_timeout)) {
-        return Err(failure_messages(vec![("timeout_cleanup_seconds".to_owned(), vec![message])]).expect("one message"));
-    }
+    validate_timeout_cleanup(timeout_cleanup, execution_timeout, run_timeout)?;
     let workflow_type = text(body, "workflow_type").ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request"))?;
     Ok(StartRequest {
         workflow_id: text(body, "workflow_id"),
@@ -152,6 +150,19 @@ pub(super) fn validate(body: &Value) -> Result<StartRequest> {
         fairness_key: text(body, "fairness_key").map(|key| key.to_lowercase()),
         fairness_weight: whole(body, "fairness_weight").unwrap_or(1),
     })
+}
+
+pub(super) fn validate_timeout_cleanup(
+    cleanup: Option<i64>,
+    execution_timeout: Option<i64>,
+    run_timeout: Option<i64>,
+) -> Result<()> {
+    if let Some(message) = cleanup.and_then(|allowance|
+        super::timeout_cleanup::admission_error(allowance, execution_timeout, run_timeout))
+    {
+        return Err(failure_messages(vec![("timeout_cleanup_seconds".to_owned(), vec![message])]).expect("one message"));
+    }
+    Ok(())
 }
 
 /// `PayloadEnvelopeResolver::looksLikeEnvelope`, with the external payload

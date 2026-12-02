@@ -736,6 +736,20 @@ effective policy, and later namespace changes do not alter that policy or
 its retries. Set a per-call `schedule_to_start` when an activity also needs
 a queue wait deadline.
 
+New Native workflows have no execution or per-run deadline when the client
+omits the corresponding timeout and the namespace has no maximum. Configuring
+`max_workflow_execution_timeout_seconds` or `max_workflow_run_timeout_seconds`
+on the namespace supplies an omitted timeout or clamps a larger request.
+Each field accepts a positive integer up to 3,153,600,000 seconds. Set a field
+to null to clear it without affecting the other. Start and signal-with-start
+receipts include `workflow_timeout_limits` when a maximum applied, including
+the requested, maximum, and effective durations and whether the request was
+clamped. Later configuration changes do not change existing deadlines or
+retained start receipts. New child calls capture their own effective policy
+and keep it through child retries. Continue-as-new and redrive keep their
+existing inherited deadline behavior. Set explicit timeouts if your application
+requires the limits previously supplied by an SDK default.
+
 The native Server uses `DW_HISTORY_RETENTION_DAYS` (1–365 days, default 30)
 to seed the initial `default` namespace and when you create a bounded
 namespace without a retention period. The stored policy governs each
@@ -1883,6 +1897,15 @@ filter-mismatched, and stale cursors return typed errors with `reason`, `field`,
 anchor schedule is deleted or no longer matches the original filtered set;
 restart the traversal without a token in that case.
 
+### Activity Failure Types
+
+Native projects an optional `failure_type` on activity failure summaries in
+run describe, public history event metadata, and export failure records.
+Worker failures use the exact reported type. Server activity deadline events
+use `ActivityTimedOut` and carry the recorded `timeout_kind`. Records without
+typed evidence omit the field. The recorded exception class remains available,
+and public history and export keep the original event payloads for replay.
+
 ### Task Queues
 - `GET /api/task-queues` — List task queues
 - `GET /api/task-queues/{name}` — Task queue details, pollers, and recent add/dispatch flow
@@ -1901,8 +1924,20 @@ compatibility, and dispatch pauses have their own diagnostics.
 
 On `GET /api/workflows`, an open run can include `unsupported_ready_task`
 with the `task_queue`, `task_kind`, and exact `type` of one affected ready
-task. Each workflow page checks only its own runs, and a finding requires an
-active registration on the task's queue.
+task. Each workflow page checks only its own runs. Missing types are reported
+when the queue has an active registration. A ready activity on a queue with
+no worker registrations also appears here, with `reason: "no_registered_worker"`.
+
+Native run describe (`GET /api/workflows/{id}` or
+`GET /api/workflows/{id}/runs/{run}`) returns a `findings` array when a
+pending activity is on a queue with no active pollers
+(`pending_activity_queue_without_active_pollers`) or its exact type is absent
+from the active registrations (`pending_activity_type_unsupported`). Each
+finding identifies the queue, activity type, and activity execution.
+Describe examines up to ten registrations with active status per queue and
+shows up to twenty advertised types per fresh worker. If the indexed roster
+or its fresh workers' type data exceeds the read budget, describe omits the
+routing finding. Debug and the workflow list provide additional evidence.
 - `GET /api/task-queues/{name}/activity-dispatch` — Whether activity dispatch on the queue is paused (native only)
 - `POST /api/task-queues/{name}/activity-dispatch/pause` — Pause activity dispatch, with an optional `reason` (native only)
 - `POST /api/task-queues/{name}/activity-dispatch/resume` — Resume activity dispatch (native only)
