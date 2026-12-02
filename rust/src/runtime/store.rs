@@ -2734,10 +2734,9 @@ where
             None
         };
         admission.finish().await;
-        // A registered activity long poll can wait after a lock-free first
-        // probe when no receipt sweep is due. A later same-node wake or
-        // timed read uses the same readiness check before taking the lock.
-        let can_probe_activity_first = kind == "activity" && timeout > 0 && fence.is_some()
+        // Both waiting and immediate activity polls can prove their first
+        // probe empty when there is no receipt maintenance to perform.
+        let can_probe_activity_first = kind == "activity"
             && (body.get("poll_request_id").is_none() || text(&body, "poll_request_id").is_ok());
         let mut first = true;
         let mut pace = super::poll_readiness::ReadPace::new();
@@ -2762,14 +2761,26 @@ where
             // Register the notification before probing.
             let wake = self.wake.notified();
             let first_probe = std::mem::take(&mut first);
-            let read_readiness = !first_probe || (can_probe_activity_first
+            let first_activity_fence = fence.as_ref().filter(|_| first_probe && can_probe_activity_first
                 && !self.poll_sweeps.is_due(super::poll_sweeps::Kind::Receipts, self.poll_sweep_config.interval));
-            let (current, mut claimed) = match &poll_request {
-                Some(request) if first_probe => {
+            let (current, mut claimed) = match (&poll_request, first_activity_fence) {
+                (Some(request), _) if first_probe => {
                     match self.replay_or_claim(&body, kind, protocol_version, page, request, fence.as_ref(), claim_until).await? {
                         FirstProbe::Replayed(answer) => return replayed_poll(answer, encoding),
                         FirstProbe::Claimed(claimed) => (true, claimed),
                     }
+                }
+                (None, Some(fence)) => {
+                    let (current, ready) = self.first_activity_readiness(&body, fence, worker_id).await?;
+                    check_storage_admission()?;
+                    let claimed = if !current {
+                        Err(super::worker_poll_fence::stale_claim())
+                    } else if ready || self.poll_sweeps.is_due(super::poll_sweeps::Kind::Receipts, self.poll_sweep_config.interval) {
+                        self.claim(&body, kind, protocol_version, page, None, Some(fence), claim_until).await
+                    } else {
+                        Ok(None)
+                    };
+                    (current, claimed)
                 }
                 _ => {
                     // The probe's lock-free reads share one connection, back
@@ -2788,7 +2799,7 @@ where
                         }
                         None => true,
                     };
-                    let ready = if current && read_readiness {
+                    let ready = if current && !first_probe {
                         if reads.is_none() {
                             let Some(connection) = self.probe_connection_by(deadline).await? else {
                                 return self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding).await
@@ -2803,7 +2814,7 @@ where
                     };
                     if let Some(reads) = reads {
                         reads.finish().await;
-                        if current && read_readiness {
+                        if current && !first_probe {
                             // This wait can span the rest of the poll. Read fresh
                             // admission before claiming or recovering a lease.
                             check_storage_admission()?;
@@ -2811,7 +2822,7 @@ where
                     }
                     let claimed = if !current {
                         Err(super::worker_poll_fence::stale_claim())
-                    } else if !read_readiness || ready {
+                    } else if first_probe || ready {
                         self.claim(&body, kind, protocol_version, page, poll_request.as_ref(), fence.as_ref(), claim_until).await
                     } else {
                         Ok(None)
@@ -2897,7 +2908,24 @@ where
         Ok(json!({"task": null, "poll_status": poll_status, "server_capabilities": capabilities()}))
     }
 
-    /// Whether a held workflow or activity poll should claim again.
+    /// A duplicate may lease between separate receipt and task reads. Check
+    /// both in one snapshot before returning an immediate empty answer.
+    async fn first_activity_readiness(
+        &self,
+        body: &Value,
+        fence: &super::worker_poll_fence::WorkerPollFence,
+        worker_id: &str,
+    ) -> Result<(bool, bool)> {
+        let mut connection = self.probe_connection().await?;
+        let mut read = sqlx::Connection::begin_with(connection.get(), DB::REPEATABLE_READ_SNAPSHOT_BEGIN).await?;
+        let current = self.worker_poll_fence_holds(&mut read, fence, worker_id).await?;
+        let ready = current && self.task_poll_ready(&mut read, body, "activity", None).await?;
+        read.commit().await?;
+        connection.finish().await;
+        Ok((current, ready))
+    }
+
+    /// Whether a workflow or activity poll should claim.
     async fn task_poll_ready(
         &self,
         connection: &mut DB::Connection,

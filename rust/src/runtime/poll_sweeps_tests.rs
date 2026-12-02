@@ -183,6 +183,12 @@ store_methods! {
         let same_namespace = self.in_namespace(self.namespace.as_ref());
         let body = json!({"worker_id":"bounds-worker","task_queue":"bounds",
             "poll_request_id":request,"timeout_seconds":10});
+        let mut immediate = body.clone();
+        immediate["timeout_seconds"] = json!(0);
+        let empty = self.poll(immediate, "activity", "1.20").await.unwrap();
+        assert_eq!(empty["poll_status"], "empty");
+        assert_eq!(self.test_transitions.load(Relaxed), before, "empty immediate probe holds no transition");
+
         let held_body = body.clone();
         let waiting = tokio::spawn(async move { same_namespace.poll(held_body, "activity", "1.20").await });
         tokio::time::timeout(Duration::from_secs(5), pause.reached).await.unwrap().unwrap();
