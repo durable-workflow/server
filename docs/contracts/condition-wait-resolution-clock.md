@@ -67,9 +67,7 @@ On replay of history, an absent `condition_wait_resolution_clock` on
 does. Present but invalid evidence makes portable time unavailable from that
 point: a value that is not an object, an unknown schema version, or a
 `resolved_at` that is not the canonical UTC microsecond form of its instant.
-It never falls back silently to the prior value. Native delivers a recorded
-value as stored and never rewrites it. Invalid evidence does not by itself
-route a run to capable workers; the routing gate below keys on the v1 carrier.
+The history retains the recorded value as stored.
 
 ## Authoring and mixed worker pools
 
@@ -81,11 +79,11 @@ of the same logical wait. The opening records the policy in history. Upgrade
 all Server replicas that serve the queue before enabling v1 workers to author
 the policy. Servers predating v1 cannot enforce its routing fence.
 
-A run that records the policy, or a `ConditionWaitSatisfied` carrying the v1
-schema, requires the capability for workflow tasks, queries and update
-validations. This preserves the clock through worker replacement, including
-replay after the wait has closed. While no active worker for the run's type on
-its task queue registers the capability, the ready workflow task waits and the
+A run that records the policy, or a `ConditionWaitSatisfied` carrying the
+`condition_wait_resolution_clock` field, requires the capability for workflow
+tasks, queries and update validations. This preserves the clock through worker
+replacement, including replay after the wait has closed. When the run type has
+no active worker with the capability on its task queue, the ready task waits and the
 run diagnostics report `condition_wait_resolution_clock_worker_unavailable`.
 A query is refused with
 `query_worker_condition_wait_resolution_clock_unsupported`, an update

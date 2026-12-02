@@ -304,23 +304,24 @@ async fn successor_resolution_prefers_a_live_run_then_run_order_over_row_order()
 }
 
 /// The v1 carrier gates the run to capable workers, with a run diagnostic
-/// and an explicit query refusal while none is active, even when the v1
-/// value is not canonical. Evidence without the v1 carrier (an unknown schema
-/// version or a non-object value) is delivered as stored, where it leaves
-/// portable time unavailable, and does not widen the gate.
+/// and an explicit query refusal while none is active. Present evidence,
+/// including null or an unknown schema, needs a worker that interprets its
+/// replay semantics. A history with an absent carrier retains legacy routing.
 #[tokio::test]
 async fn live_import_routes_a_recorded_condition_clock_to_a_capable_replayer() {
     for clock in [
-        json!({"schema":"durable-workflow.condition-wait-resolution-clock/v1","resolved_at":"2026-10-24T14:46:00.123456Z"}),
-        json!({"schema":"durable-workflow.condition-wait-resolution-clock/v2","resolved_at":"2026-10-24T14:46:00.123456Z"}),
-        json!({"schema":"durable-workflow.condition-wait-resolution-clock/v1","resolved_at":"2026-10-24T14:46:00Z"}),
-        json!("2026-10-24T14:46:00.123456Z"),
+        None,
+        Some(json!({"schema":"durable-workflow.condition-wait-resolution-clock/v1","resolved_at":"2026-10-24T14:46:00.123456Z"})),
+        Some(json!({"schema":"durable-workflow.condition-wait-resolution-clock/v2","resolved_at":"2026-10-24T14:46:00.123456Z"})),
+        Some(json!({"schema":"durable-workflow.condition-wait-resolution-clock/v1","resolved_at":"2026-10-24T14:46:00Z"})),
+        Some(json!("2026-10-24T14:46:00.123456Z")),
+        Some(Value::Null),
     ] {
         route_imported_condition_clock(clock).await;
     }
 }
 
-async fn route_imported_condition_clock(clock: Value) {
+async fn route_imported_condition_clock(clock: Option<Value>) {
     const CLOCK: &str = "condition_wait_resolution_clock";
     const RECORDED_AT: &str = "2026-10-24T14:46:00.123456Z";
     let database = TestDatabase::new().await;
@@ -334,19 +335,20 @@ async fn route_imported_condition_clock(clock: Value) {
             "recorded_at":CREATED_AT, "workflow_task_id":null, "workflow_command_id":null,
             "payload":{"condition_wait_id":wait, "sequence":1},
         }));
+        let mut satisfied = json!({"condition_wait_id":wait, "sequence":1});
+        if let Some(clock) = &clock {
+            satisfied[CLOCK] = clock.clone();
+        }
         events.push(json!({
             "id":fresh_id(), "sequence":4, "type":"ConditionWaitSatisfied",
             "recorded_at":RECORDED_AT, "workflow_task_id":null, "workflow_command_id":null,
-            "payload":{"condition_wait_id":wait, "sequence":1, (CLOCK):clock},
+            "payload":satisfied,
         }));
         document["workflow"]["last_history_sequence"] = json!(4);
         document["workflow"]["last_progress_at"] = json!(RECORDED_AT);
     });
     let run = imported(&app, &document).await;
 
-    // The gate keys on the v1 carrier, as before, whether or not its value
-    // is valid; other evidence leaves routing unchanged.
-    let gated = clock.get("schema") == Some(&json!("durable-workflow.condition-wait-resolution-clock/v1"));
     let register = async |worker: &str, flags: Value| {
         let (status, result) = request(&app, "POST", "/api/worker/register", json!({
             "worker_id":worker, "task_queue":"q-src", "runtime":"rust",
@@ -369,8 +371,8 @@ async fn route_imported_condition_clock(clock: Value) {
             .cloned().collect::<Vec<_>>()
     };
     register("legacy-import", json!(["query_tasks"])).await;
-    let claimed = if gated {
-        assert!(poll("legacy-import").await.is_null(), "{clock}");
+    let claimed = if clock.is_some() {
+        assert!(poll("legacy-import").await.is_null(), "{clock:?}");
         let findings = clock_findings().await;
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0]["required_capability"], CLOCK);
@@ -383,15 +385,15 @@ async fn route_imported_condition_clock(clock: Value) {
         assert!(clock_findings().await.is_empty());
         poll("clock-import").await
     } else {
-        assert!(clock_findings().await.is_empty(), "{clock}");
+        assert!(clock_findings().await.is_empty(), "{clock:?}");
         poll("legacy-import").await
     };
-    assert_eq!(claimed["run_id"], run, "{clock}: {claimed}");
+    assert_eq!(claimed["run_id"], run, "{clock:?}: {claimed}");
     let events = claimed["history_events"].as_array().unwrap();
     let opening = events.iter().find(|event| event["event_type"] == "ConditionWaitOpened").unwrap();
     assert!(opening["payload"].get("condition_wait_resolution_clock_policy").is_none());
     let event = events.iter().find(|event| event["event_type"] == "ConditionWaitSatisfied").unwrap();
-    assert_eq!(event["payload"][CLOCK], clock);
+    assert_eq!(event["payload"].get(CLOCK), clock.as_ref());
     assert!(claimed.get(CLOCK).is_none(), "{claimed}");
 
     runtime.close().await;

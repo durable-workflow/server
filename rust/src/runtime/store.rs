@@ -3212,8 +3212,8 @@ where
         Self::condition_history_supported(connection, run_id, true, clock).await
     }
 
-    /// Whether the run's history carries the v1 resolution clock carrier,
-    /// so only a worker registered with the capability can replay it.
+    /// Whether replay requires the resolution-clock capability. A recorded
+    /// value requires it even when the worker must treat the value as invalid.
     pub(super) async fn condition_resolution_clock_required(
         connection: &mut DB::Connection,
         run_id: &str,
