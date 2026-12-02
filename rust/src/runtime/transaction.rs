@@ -1,12 +1,11 @@
 //! Commit derived run summaries after all authoritative mutations in a transition.
-use super::{Result, backend::Backend, store::Store};
+use super::{Result, backend::Backend, store::{Store, TransitionPermit}};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::{
     collections::BTreeMap,
     ops::{Deref, DerefMut},
     sync::Arc,
 };
-use tokio::sync::OwnedMutexGuard;
 
 #[derive(Clone)]
 pub(super) struct RunTags {
@@ -93,7 +92,7 @@ pub(super) struct Transaction<'a, DB: Backend> {
     pub(super) fresh_lease_owner: Option<String>,
     history_wakes: Option<Arc<super::history_waits::HistoryWakes>>,
     // An implicit failure drops the database transaction before this guard.
-    _queue_guard: Option<OwnedMutexGuard<()>>,
+    _queue_guard: Option<TransitionPermit>,
     #[cfg(test)]
     pub(super) commit_gate: Option<std::sync::Arc<super::commit_handoff_tests::CommitGate>>,
 }
@@ -102,7 +101,7 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
     pub(super) fn new(
         inner: sqlx::Transaction<'a, DB>,
         history_budget: super::history_budget::Config,
-        queue_guard: Option<OwnedMutexGuard<()>>,
+        queue_guard: Option<TransitionPermit>,
         history_wakes: Option<Arc<super::history_waits::HistoryWakes>>,
     ) -> Self {
         Self {
@@ -184,7 +183,6 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(super) async fn begin_group_member(&mut self) -> Result<Transaction<'_, DB>> {
         use sqlx::Acquire;
         let child = self.inner.begin().await?;
@@ -277,7 +275,11 @@ where
         Ok(())
     }
 
-    pub(super) async fn commit(mut self) -> Result<()> {
+    pub(super) async fn commit(self) -> Result<()> {
+        self.commit_and_collect().await.map(|_| ())
+    }
+
+    pub(super) async fn commit_and_collect(mut self) -> Result<BTreeMap<String, Option<ChildSummaryChange>>> {
         // A completion whose meter refused cannot commit, even if a caller
         // swallowed the refusal; dropping the transaction rolls it back.
         if let Some(refusal) = self.meter.as_ref().and_then(super::history_meter::Meter::tripped) {
@@ -307,6 +309,6 @@ where
         if !changed_runs.is_empty() && let Some(wakes) = self.history_wakes {
             wakes.committed(changed_runs.keys());
         }
-        Ok(())
+        Ok(changed_runs)
     }
 }

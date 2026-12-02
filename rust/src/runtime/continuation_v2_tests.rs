@@ -4,6 +4,11 @@ use super::{continuation_v2, store::Store};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
+pub(super) struct GroupCommitGate {
+    pub(super) controls: Arc<super::commit_handoff_tests::CommitGate>,
+    pub(super) abort: bool,
+}
+
 struct SeededTurn {
     task_id: String,
     body: Value,
@@ -131,6 +136,64 @@ store_methods! {
         }
     }
 
+    pub(super) async fn qualify_v2_grouped_admission(&self) {
+        let mut store = self.in_namespace(&self.namespace);
+        let queue = Arc::new(super::writer_queue::Queue::default());
+        store.grouped_transitions = Some(queue.clone());
+        for abort in [false, true] {
+            let mut fixtures = Vec::new();
+            for index in 0..3 {
+                fixtures.push(store.seed_v2_turn(&format!("fifo-{abort}-{index}"), 0).await);
+            }
+            let ids: Vec<_> = fixtures.iter().map(|fixture| fixture.task_id.clone()).collect();
+            let holder = store.queue_transition().await.unwrap();
+            let gate = Arc::new(super::commit_handoff_tests::CommitGate::default());
+            *store.test_group_commit_gate.lock().unwrap() = Some(GroupCommitGate { controls: gate.clone(), abort });
+            let mut tasks = Vec::new();
+            for (index, fixture) in fixtures.into_iter().enumerate() {
+                let scoped = store.in_namespace(&store.namespace);
+                tasks.push(tokio::spawn(async move {
+                    let request = continuation_v2::parse(fixture.body.get("continuation")).unwrap();
+                    let result = super::envelope(&fixture.body, "result").unwrap();
+                    let mut body = fixture.body;
+                    if index == 1 {
+                        body["lease_owner"] = json!("different-fixture-owner");
+                    }
+                    scoped.complete_activity_continuation_v2(&fixture.task_id, body, request, None, result,
+                        fixture.command, BTreeMap::new(), Arc::new(tokio::sync::Semaphore::new(1)), None,
+                        fixture_polling(), Default::default()).await
+                }));
+                // Admit the retries in a known FIFO order without any sleep
+                // or added linger in the shipped queue.
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while queue.pending() < index + 2 {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                }).await.unwrap();
+            }
+            drop(holder);
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified()).await.unwrap();
+            for (task, id) in tasks.iter().zip(&ids) {
+                assert!(!task.is_finished(), "all replies wait for the shared commit");
+                assert_eq!(store.staged_v2_receipt_count(id).await, 0);
+            }
+            gate.resume.notify_one();
+            for (index, (task, id)) in tasks.into_iter().zip(ids).enumerate() {
+                let outcome = task.await.unwrap();
+                if abort {
+                    assert!(matches!(outcome, Err(super::RuntimeError::Refused { reason: "storage_unavailable", .. })));
+                } else if index == 1 {
+                    assert!(matches!(outcome, Err(super::RuntimeError::Refused { reason: "lease_owner_mismatch", .. })));
+                } else {
+                    let answer = outcome.unwrap();
+                    assert_eq!(answer["continuation"]["outcome"], "accepted", "{answer}");
+                    assert_eq!(answer["recorded"], true);
+                }
+                assert_eq!(store.staged_v2_receipt_count(&id).await, i64::from(!abort && index != 1));
+            }
+        }
+    }
+
     async fn staged_v2_receipt_count(&self, task_id: &str) -> i64 {
         let row = Self::query("SELECT COUNT(*) AS n FROM dw_task_completions WHERE task_id=$1")
             .bind(task_id).fetch_one(&self.pool).await.unwrap();
@@ -243,5 +306,15 @@ async fn sqlite_v2_staged_group_retains_refusal_isolation_and_visibility() {
     let file = directory.path().join("v2-staged-group.sqlite");
     let store = Store::<sqlx::Sqlite>::new(super::sqlite::open(file.to_str().unwrap()).await.unwrap());
     store.qualify_v2_staged_group().await;
+    store.close().await;
+}
+
+
+#[tokio::test]
+async fn sqlite_fifo_group_commit_releases_replies_only_after_success() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("v2-fifo-group.sqlite");
+    let store = Store::<sqlx::Sqlite>::new(super::sqlite::open(file.to_str().unwrap()).await.unwrap());
+    store.qualify_v2_grouped_admission().await;
     store.close().await;
 }

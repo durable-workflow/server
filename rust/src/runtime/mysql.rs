@@ -2991,6 +2991,7 @@ mod tests {
             let store = super::super::store::Store::new(MySqlStorage::open(db.options.clone()).await.unwrap().into_pool());
             store.qualify_remembered_history().await;
             store.qualify_v2_staged_group().await;
+            store.qualify_v2_grouped_admission().await;
             store.close().await;
             let runtime = super::super::Runtime::open_mysql(db.options.clone(), "test-token".into()).await.unwrap();
             super::super::execution::continuation_atomic_tests::qualify_registration_replaced_after_admission(&runtime).await;

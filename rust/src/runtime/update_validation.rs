@@ -1439,7 +1439,7 @@ where
     async fn probe_task_kinds_on(
         &self,
         connection: &mut DB::Connection,
-        queued: tokio::sync::OwnedMutexGuard<()>,
+        queued: super::store::TransitionPermit,
         body: &Value,
         kinds: &[&'static str],
         protocol_version: &str,

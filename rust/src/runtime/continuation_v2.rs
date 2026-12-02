@@ -11,7 +11,11 @@
 //! back.
 use super::continuation::{COMMANDS, MAX_COMMANDS, exact_fields, identifier};
 use super::continuation_tail::{BUDGET_REASONS, Tail};
+use super::store::TransitionPermit;
 use super::transaction::Transaction;
+use super::writer_queue::Admission;
+use std::{collections::BTreeSet, sync::Arc};
+use tokio::sync::{Semaphore, oneshot};
 use super::{Result, refuse};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -46,6 +50,46 @@ pub(crate) struct Request {
     pub(super) last_event_id: String,
     pub(super) sticky_cache: Value,
     pub(super) commands: Vec<Value>,
+}
+
+const MAX_GROUP_TURNS: usize = 4;
+
+pub(super) struct QueuedV2Turn {
+    namespace: Arc<str>,
+    work: V2Work,
+    delivery: V2Delivery,
+}
+
+struct V2Work {
+    task_id: String,
+    preflight: TurnPreflight,
+    continuation: Request,
+    result: String,
+    command_body: Value,
+    transition_codec: Arc<Semaphore>,
+    worker: Option<super::runtime_credentials::Principal>,
+    limits: super::memo_limits::StructuralLimits,
+}
+
+struct V2Delivery {
+    protocol: Option<String>,
+    pages: super::history_pages::HistoryPages,
+    default_wait: u64,
+    reply: oneshot::Sender<Result<Value>>,
+}
+
+impl V2Delivery {
+    fn polling(&self) -> super::carried_polls::Config<'_> {
+        super::carried_polls::Config {
+            protocol: self.protocol.as_deref(),
+            pages: self.pages,
+            default_wait: self.default_wait,
+        }
+    }
+}
+
+fn unavailable_group() -> super::RuntimeError {
+    refuse(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable")
 }
 
 pub(super) struct TurnPreflight {
@@ -272,21 +316,139 @@ store_methods! {
         polling: super::carried_polls::Config<'_>, limits: super::memo_limits::StructuralLimits,
     ) -> Result<Value> {
         let preflight = self.v2_preflight(body, polling).await?;
+        if let Some(queue) = &self.grouped_transitions
+            && external.is_none() && command_external.is_empty()
+        {
+            let (reply, answered) = oneshot::channel();
+            let ready = QueuedV2Turn {
+                namespace: self.namespace.clone(),
+                work: V2Work { task_id: task_id.to_owned(), preflight, continuation, result, command_body,
+                    transition_codec, worker, limits },
+                delivery: V2Delivery { protocol: polling.protocol.map(str::to_owned), pages: polling.pages,
+                    default_wait: polling.default_wait, reply },
+            };
+            let admitted = queue.enqueue(Some(ready), self.transition_deadline(None))
+                .enter(MAX_GROUP_TURNS, |first, next| first.namespace == next.namespace && !next.delivery.reply.is_closed())
+                .await.ok_or(super::RuntimeError::TransitionQueueTimeout)?;
+            if let Admission::Owner { ticket, mut work } = admitted {
+                let permit = TransitionPermit::Grouping { _ticket: ticket };
+                #[cfg(test)]
+                self.test_transitions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if work.len() == 1 {
+                    self.run_queued_v2(permit, work.pop().expect("admitted turn")).await;
+                } else {
+                    let store = self.in_namespace(&self.namespace);
+                    tokio::spawn(async move { store.run_v2_group(permit, work).await; });
+                }
+            }
+            return answered.await.unwrap_or_else(|_| Err(unavailable_group()));
+        }
         let tx = self.begin().await?;
         let (tx, staged) = self.stage_v2_turn(tx, task_id, preflight, continuation, external, result,
             command_body, command_external, transition_codec, worker, polling, limits).await?;
+        self.commit_v2_turn(tx, staged, polling).await
+    }
+
+    async fn commit_v2_turn(
+        &self, tx: Transaction<'_, DB>, staged: StagedAnswer, polling: super::carried_polls::Config<'_>,
+    ) -> Result<Value> {
+        if matches!(staged, StagedAnswer::Recorded(_)) {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        self.deliver_v2_turn(staged, polling).await
+    }
+
+    async fn deliver_v2_turn(&self, staged: StagedAnswer, polling: super::carried_polls::Config<'_>) -> Result<Value> {
         match staged {
             StagedAnswer::Recorded(mut answer) => {
-                tx.commit().await?;
                 super::carried_polls::refresh_workflow_clock(&mut answer);
                 super::carried_polls::refresh_activity_clock(&mut answer);
                 self.wake.notify_waiters();
                 Ok(answer)
             }
             StagedAnswer::Replayed { answer, owner, workflow_poll, activity_poll } => {
-                tx.rollback().await?;
                 self.present_continuation_v2_replay(answer, &owner, workflow_poll, activity_poll, polling).await
             }
+        }
+    }
+
+    async fn run_queued_v2(&self, permit: TransitionPermit, ready: QueuedV2Turn) {
+        let QueuedV2Turn { work, delivery, .. } = ready;
+        let result = async {
+            let tx = self.begin_with_permit(permit).await?;
+            let (tx, staged) = self.stage_queued_v2(tx, work, delivery.polling()).await?;
+            self.commit_v2_turn(tx, staged, delivery.polling()).await
+        }.await;
+        let _ = delivery.reply.send(result);
+    }
+
+    async fn stage_queued_v2<'tx>(
+        &self, tx: Transaction<'tx, DB>, work: V2Work, polling: super::carried_polls::Config<'_>,
+    ) -> Result<(Transaction<'tx, DB>, StagedAnswer)> {
+        let V2Work { task_id, preflight, continuation, result, command_body, transition_codec, worker, limits } = work;
+        self.stage_v2_turn(tx, &task_id, preflight, continuation, None, result, command_body,
+            Default::default(), transition_codec, worker, polling, limits).await
+    }
+
+    async fn run_v2_group(&self, permit: TransitionPermit, work: Vec<QueuedV2Turn>) {
+        let mut waiting = work.into_iter();
+        let mut answers = Vec::new();
+        let mut changed_runs = BTreeSet::new();
+        let committed: Result<()> = async {
+            let mut group = self.begin_with_permit(permit).await?;
+            for QueuedV2Turn { work, delivery, .. } in waiting.by_ref() {
+                if delivery.reply.is_closed() { continue; }
+                let result = async {
+                    let member = group.begin_group_member().await?;
+                    let (member, staged) = self.stage_queued_v2(member, work, delivery.polling()).await?;
+                    if matches!(staged, StagedAnswer::Recorded(_)) {
+                        changed_runs.extend(member.commit_and_collect().await?.into_keys());
+                    } else {
+                        member.rollback().await?;
+                    }
+                    Ok(staged)
+                }.await;
+                // A database fault can invalidate the entire outer transaction.
+                // Never acknowledge any staged write after losing that authority.
+                let fatal = result.as_ref().is_err_and(super::RuntimeError::is_storage_unavailable);
+                answers.push((delivery, result));
+                if fatal {
+                    group.rollback().await?;
+                    return Err(unavailable_group());
+                }
+            }
+            #[cfg(test)]
+            {
+                let gate = self.test_group_commit_gate.lock().expect("group commit test gate").take();
+                if let Some(gate) = gate {
+                    gate.controls.entered.notify_one();
+                    gate.controls.resume.notified().await;
+                    if gate.abort {
+                        return Err(unavailable_group());
+                    }
+                }
+            }
+            group.commit().await?;
+            Ok(())
+        }.await;
+        if committed.is_ok() {
+            self.history_wakes.committed(&changed_runs);
+        }
+        let durable = committed.is_ok();
+        // A replay can wait for a carried poll after COMMIT. Let other members
+        // return their own receipts while that delivery runs.
+        futures_util::future::join_all(answers.into_iter().map(|(delivery, result)| async move {
+            let result = match result {
+                Ok(staged) if durable => self.deliver_v2_turn(staged, delivery.polling()).await,
+                Err(error) if durable => Err(error),
+                _ => Err(unavailable_group()),
+            };
+            let _ = delivery.reply.send(result);
+        })).await;
+        for turn in waiting {
+            let _ = turn.delivery.reply.send(Err(unavailable_group()));
         }
     }
 

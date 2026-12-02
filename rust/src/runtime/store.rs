@@ -205,11 +205,17 @@ pub(super) const POLL_CLAIM_MARGIN: Duration = Duration::from_secs(2);
 /// as a pool timeout (Server #1355).
 pub(super) const TRANSITION_QUEUE_DEADLINE: Duration = Duration::from_secs(30);
 
+pub(super) enum TransitionPermit {
+    Exclusive { _guard: tokio::sync::OwnedMutexGuard<()> },
+    Grouping { _ticket: super::writer_queue::Ticket<super::continuation_v2::QueuedV2Turn> },
+}
+
 pub(super) struct Store<DB: Backend> {
     pub(super) pool: Pool<DB>,
     transitions: Arc<Mutex<()>>,
+    pub(super) grouped_transitions: Option<Arc<super::writer_queue::Queue<super::continuation_v2::QueuedV2Turn>>>,
     pub(super) wake: Arc<Notify>,
-    history_wakes: Arc<super::history_waits::HistoryWakes>,
+    pub(super) history_wakes: Arc<super::history_waits::HistoryWakes>,
     pub(super) namespace: Arc<str>,
     pub(super) memo_codec: Arc<Semaphore>,
     pub(super) memo_size_limit: Option<usize>,
@@ -266,6 +272,8 @@ pub(super) struct Store<DB: Backend> {
     pub(super) test_transitions: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     pub(super) test_continuation_gate: Arc<std::sync::Mutex<Option<Arc<super::commit_handoff_tests::CommitGate>>>>,
+    #[cfg(test)]
+    pub(super) test_group_commit_gate: Arc<std::sync::Mutex<Option<super::continuation_v2_tests::GroupCommitGate>>>,
     /// Holds a v2 continuation between poll admission and its transaction.
     #[cfg(test)]
     pub(super) test_admission_gate: Arc<std::sync::Mutex<Option<Arc<super::commit_handoff_tests::CommitGate>>>>,
@@ -409,6 +417,8 @@ where
         Self {
             pool,
             transitions: Arc::default(),
+            grouped_transitions: (std::env::var("DW_EXPERIMENTAL_V2_GROUP_COMMIT").as_deref() == Ok("1"))
+                .then(Arc::default),
             wake: Arc::new(Notify::new()),
             history_wakes: Arc::default(),
             namespace: "default".into(),
@@ -450,6 +460,8 @@ where
             #[cfg(test)]
             test_continuation_gate: Arc::default(),
             #[cfg(test)]
+            test_group_commit_gate: Arc::default(),
+            #[cfg(test)]
             test_admission_gate: Arc::default(),
         }
     }
@@ -457,6 +469,7 @@ where
         Self {
             pool: self.pool.clone(),
             transitions: self.transitions.clone(),
+            grouped_transitions: self.grouped_transitions.clone(),
             wake: self.wake.clone(),
             history_wakes: self.history_wakes.clone(),
             namespace: namespace.into(),
@@ -490,6 +503,8 @@ where
             test_transitions: self.test_transitions.clone(),
             #[cfg(test)]
             test_continuation_gate: self.test_continuation_gate.clone(),
+            #[cfg(test)]
+            test_group_commit_gate: self.test_group_commit_gate.clone(),
             #[cfg(test)]
             test_admission_gate: self.test_admission_gate.clone(),
         }
@@ -577,7 +592,7 @@ where
     /// it is reported as `transition_queue_timeout`, not as a pool timeout.
     /// A timed-out waiter never abandons FIFO and continues to the database
     /// anyway.
-    pub(super) async fn queue_transition(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+    pub(super) async fn queue_transition(&self) -> Result<TransitionPermit> {
         self.queue_transition_until(None).await
     }
 
@@ -589,17 +604,30 @@ where
     pub(super) async fn queue_transition_until(
         &self,
         until: Option<tokio::time::Instant>,
-    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
-        let now = tokio::time::Instant::now();
-        let deadline = now + self.transition_queue_deadline;
-        let floor = now + self.pool.options().get_acquire_timeout();
-        let deadline = until.map_or(deadline, |until| until.max(floor).min(deadline));
-        let queued = tokio::time::timeout_at(deadline, self.transitions.clone().lock_owned())
-            .await
-            .map_err(|_| super::RuntimeError::TransitionQueueTimeout)?;
+    ) -> Result<TransitionPermit> {
+        let deadline = self.transition_deadline(until);
+        let queued = if let Some(queue) = &self.grouped_transitions {
+            let admission = queue.enqueue(None, deadline).enter(1, |_, _| false).await
+                .ok_or(super::RuntimeError::TransitionQueueTimeout)?;
+            let super::writer_queue::Admission::Owner { ticket, .. } = admission else {
+                unreachable!("an exclusive writer never joins a group");
+            };
+            TransitionPermit::Grouping { _ticket: ticket }
+        } else {
+            let guard = tokio::time::timeout_at(deadline, self.transitions.clone().lock_owned())
+                .await.map_err(|_| super::RuntimeError::TransitionQueueTimeout)?;
+            TransitionPermit::Exclusive { _guard: guard }
+        };
         #[cfg(test)]
         self.test_transitions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(queued)
+    }
+
+    pub(super) fn transition_deadline(&self, until: Option<tokio::time::Instant>) -> tokio::time::Instant {
+        let now = tokio::time::Instant::now();
+        let deadline = now + self.transition_queue_deadline;
+        let floor = now + self.pool.options().get_acquire_timeout();
+        until.map_or(deadline, |until| until.max(floor).min(deadline))
     }
 
     pub(super) async fn begin(&self) -> Result<Transaction<'static, DB>> {
@@ -608,6 +636,10 @@ where
         // keeps the pool's acquisition deadline: a pool that has no free
         // connection then is a real pool timeout.
         let queued = self.queue_transition().await?;
+        self.begin_with_permit(queued).await
+    }
+
+    pub(super) async fn begin_with_permit(&self, queued: TransitionPermit) -> Result<Transaction<'static, DB>> {
         DB::begin(&self.pool)
             .await
             .map(|inner| {
@@ -626,7 +658,7 @@ where
     pub(super) async fn queue_budgeted_transition(
         &self,
         until: Option<tokio::time::Instant>,
-    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, super::probe_connections::ProbeConnection<DB>)> {
+    ) -> Result<(TransitionPermit, super::probe_connections::ProbeConnection<DB>)> {
         let queued = self.queue_transition_until(until).await?;
         let connection = self.budgeted_connection(&self.transition_slot).await?;
         Ok((queued, connection))
@@ -636,7 +668,7 @@ where
     pub(super) async fn begin_on<'c>(
         &self,
         connection: &'c mut DB::Connection,
-        queued: tokio::sync::OwnedMutexGuard<()>,
+        queued: TransitionPermit,
     ) -> Result<Transaction<'c, DB>> {
         let inner = DB::begin_on(connection).await?;
         Ok(Transaction::new(inner, self.history_budget, Some(queued), Some(self.history_wakes.clone())))
@@ -3118,7 +3150,7 @@ where
     async fn claim_on(
         &self,
         connection: &mut DB::Connection,
-        queued: tokio::sync::OwnedMutexGuard<()>,
+        queued: TransitionPermit,
         body: &Value,
         kind: &str,
         protocol_version: &str,
@@ -3165,7 +3197,7 @@ where
     async fn replay_or_claim_on(
         &self,
         connection: &mut DB::Connection,
-        queued: tokio::sync::OwnedMutexGuard<()>,
+        queued: TransitionPermit,
         body: &Value,
         kind: &str,
         protocol_version: &str,
