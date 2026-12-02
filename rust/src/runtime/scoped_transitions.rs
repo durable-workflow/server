@@ -161,6 +161,13 @@ store_methods! {
         Self::query("UPDATE workflow_runs SET closed_reason='discarded' WHERE id=$1").bind(run_a)
             .execute(&mut *first).await.unwrap();
         assert!(matches!(first.require_scoped_run(run_b), Err(super::RuntimeError::RequiresExclusiveTransition)));
+        let commit_gate = Arc::new(super::commit_handoff_tests::CommitGate::default());
+        first.commit_gate = Some(commit_gate.clone());
+        let mut interrupted_commit = Box::pin(first.commit());
+        tokio::select! {
+            result = &mut interrupted_commit => panic!("scoped commit passed its gate: {}", result.is_ok()),
+            _ = commit_gate.entered.notified() => {}
+        }
 
         let mut second = tokio::time::timeout(Duration::from_secs(3), scoped.begin_scoped_task(task_b, owner_b, "workflow"))
             .await.expect("an independent workflow uses a second connection").unwrap().unwrap();
@@ -175,7 +182,7 @@ store_methods! {
             .bind(*owner_a).fetch_one(&mut *other_worker));
         assert!(tokio::time::timeout(Duration::from_millis(150), instance.as_mut()).await.is_err(),
             "an independent worker must wait for the same instance");
-        first.rollback().await.unwrap();
+        drop(interrupted_commit);
         instance.await.unwrap();
         other_worker.rollback().await.unwrap();
 

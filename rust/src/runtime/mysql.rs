@@ -3001,13 +3001,12 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the existing disposable mysql source suite"]
     async fn qualification_instance_transition_fence() {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            let db = Database::new().await;
-            let store = super::super::store::Store::new(MySqlStorage::open(db.options.clone()).await.unwrap().into_pool());
-            store.qualify_instance_transition_fence().await;
-            store.close().await;
-            db.remove().await;
-        }).await.expect("bounded instance transition fence qualification");
+        let db = Database::new().await;
+        let store = super::super::store::Store::new(MySqlStorage::open(db.options.clone()).await.unwrap().into_pool());
+        let result = tokio::time::timeout(Duration::from_secs(30), store.qualify_instance_transition_fence()).await;
+        store.close().await;
+        db.remove().await;
+        result.expect("bounded instance transition fence qualification");
     }
 
     #[tokio::test]
