@@ -15,9 +15,11 @@ workflow task retries.
 }
 ```
 
-A workflow task can carry this object as a candidate. The worker uses it when
-a condition wait authored with `condition_wait_resolution_clock_policy:
-"task_start_v1"` returns satisfied in that task. The corresponding
+A workflow task can carry this object as a candidate. It also carries
+`condition_wait_resolution_clock_wait_id` to identify the exact physical wait
+that can use it. The worker consumes the candidate when that wait, authored
+with `condition_wait_resolution_clock_policy: "task_start_v1"`, returns
+satisfied. The corresponding
 `ConditionWaitSatisfied` event carries the identical object in its payload.
 Replay of a committed wait uses the event payload. The event's `recorded_at`
 continues to describe insertion time.
@@ -30,10 +32,11 @@ first commits work after the wait. Core requires ordinary lease completion
 for this write. The bound claim must support v1. An ID that does not match
 an eligible open wait observed on the claim, or a confirmation submitted
 alongside a reopen of the same occurrence, refuses the write. Without
-confirmation, a signal task can settle its signal while leaving the marked
-wait open. A successful close or continuation must confirm the wait. If the claim has no candidate,
-the history records the confirmed satisfaction and the clock keeps its
-previous value. For Native receipt-ordered waits, `resolve_condition_wait`
+confirmation, a signal task can settle its signal with no commands or reopen
+the same occurrence. Commands for other durable work and successful workflow
+closure require confirmation. The lease omits a candidate older than the
+observed opening of the eligible wait. If the claim has no candidate, history
+records the confirmed satisfaction and the clock keeps its previous value. For Native receipt-ordered waits, `resolve_condition_wait`
 with `satisfied: true` provides the explicit decision.
 
 A false wake, pending predicate, or unresolved selection leaves the clock at

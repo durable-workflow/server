@@ -561,12 +561,12 @@ async fn register_clock_worker(app: &Router, worker_id: &str) {
 
 #[tokio::test]
 async fn a_marked_condition_records_only_the_confirmed_clock_after_worker_replacement() {
-    for has_candidate in [true, false] {
-        confirm_after_replacement(has_candidate).await;
+    for (expected_candidate, stale) in [(true, false), (false, false), (false, true)] {
+        confirm_after_replacement(expected_candidate, stale).await;
     }
 }
 
-async fn confirm_after_replacement(has_candidate: bool) {
+async fn confirm_after_replacement(expected_candidate: bool, stale: bool) {
     const CLOCK: &str = "condition_wait_resolution_clock";
     const CONFIRMATION: &str = "condition_wait_resolution_clock_wait_id";
 
@@ -607,14 +607,21 @@ async fn confirm_after_replacement(has_candidate: bool) {
     let wait_id = &opened[0]["condition_wait_id"];
 
     wake().await;
-    if !has_candidate {
-        // Tasks persisted before the new writer or reconstructed by repair
-        // can carry the signal without a previously assigned instant.
-        let remove_clock = match &database {
-            TestDatabase::Postgres { .. } => "UPDATE workflow_tasks SET payload=(payload::jsonb-'condition_wait_resolution_clock')::json WHERE task_type='workflow' AND status='ready'",
-            TestDatabase::Sqlite(_) | TestDatabase::MySql { .. } => "UPDATE workflow_tasks SET payload=JSON_REMOVE(payload,'$.condition_wait_resolution_clock') WHERE task_type='workflow' AND status='ready'",
+    if !expected_candidate {
+        // Upgraded or repaired tasks can lack a candidate. A candidate from
+        // before the observed opening also cannot authorize a clock read.
+        let older = "2000-01-01T00:00:00.000000Z";
+        let expression = match (&database, stale) {
+            (TestDatabase::Postgres { .. }, true) =>
+                format!("jsonb_set(payload::jsonb,'{{condition_wait_resolution_clock,resolved_at}}',to_jsonb('{older}'::text))::json"),
+            (TestDatabase::Postgres { .. }, false) =>
+                "(payload::jsonb-'condition_wait_resolution_clock')::json".to_owned(),
+            (_, true) => format!("JSON_SET(payload,'$.condition_wait_resolution_clock.resolved_at','{older}')"),
+            (_, false) => "JSON_REMOVE(payload,'$.condition_wait_resolution_clock')".to_owned(),
         };
-        database.execute(remove_clock).await;
+        database.execute(sqlx::AssertSqlSafe(format!(
+            "UPDATE workflow_tasks SET payload={expression} WHERE task_type='workflow' AND status='ready'"
+        ))).await;
     }
     let poll_body = json!({"worker_id":"clock-author","task_queue":"test","timeout_seconds":0,
         "poll_request_id":"condition-clock-request"});
@@ -633,9 +640,12 @@ async fn confirm_after_replacement(has_candidate: bool) {
     assert_ne!(replacement["workflow_task_attempt"], original["workflow_task_attempt"]);
     let instant = replacement.get(CLOCK);
     assert_eq!(instant, original.get(CLOCK));
-    assert_eq!(instant.is_some(), has_candidate);
+    assert_eq!(instant.is_some(), expected_candidate);
     if let Some(instant) = instant {
         assert_eq!(instant["schema"], "durable-workflow.condition-wait-resolution-clock/v1");
+        assert_eq!(&replacement[CONFIRMATION], wait_id);
+    } else {
+        assert!(replacement.get(CONFIRMATION).is_none());
     }
 
     let path = format!("/api/worker/workflow-tasks/{}/complete", replacement["task_id"].as_str().unwrap());
@@ -647,9 +657,11 @@ async fn confirm_after_replacement(has_candidate: bool) {
         assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
         assert_eq!(refusal["reason"], "condition_wait_resolution_clock_wait_mismatch");
     }
-    let (status, refusal) = request(&app, "POST", &path, completion(&replacement, finish.clone())).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
-    assert_eq!(refusal["reason"], "condition_wait_resolution_clock_confirmation_required");
+    for commands in [finish.clone(), json!([{"type":"start_timer","delay_seconds":5}])] {
+        let (status, refusal) = request(&app, "POST", &path, completion(&replacement, commands)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+        assert_eq!(refusal["reason"], "condition_wait_resolution_clock_confirmation_required");
+    }
 
     let mut confirmed = completion(&replacement, finish);
     confirmed[CONFIRMATION] = wait_id.clone();

@@ -59,7 +59,14 @@ pub(super) fn authorized(task: &Value) -> bool {
     task[super::cooperative::CLAIM_KEY][AUTHORING] == true
 }
 
-pub(super) fn claimed_candidate(task: &Value) -> Option<&Value> {
+pub(super) fn instant(task: &Value) -> Option<DateTime<Utc>> {
     let clock = task.get(CLOCK)?;
-    (authorized(task) && clock["schema"] == SCHEMA && clock["resolved_at"].is_string()).then_some(clock)
+    let encoded = clock["resolved_at"].as_str()?;
+    let at = DateTime::parse_from_rfc3339(encoded).ok()?.with_timezone(&Utc);
+    (clock["schema"] == SCHEMA && super::cooperative::timestamp(at) == encoded).then_some(at)
+}
+
+pub(super) fn claimed_candidate<'a>(task: &'a Value, wait_id: &str) -> Option<&'a Value> {
+    let claim = &task[super::cooperative::CLAIM_KEY];
+    (authorized(task) && claim[CONFIRMATION] == wait_id).then(|| task.get(CLOCK)).flatten()
 }

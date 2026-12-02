@@ -301,7 +301,7 @@ where
         }
         if decision.satisfied && super::condition_resolution_clock::marked(&opening.payload) {
             let task_payload = DB::document_row(task, "payload")?;
-            if let Some(clock) = super::condition_resolution_clock::claimed_candidate(&task_payload) {
+            if let Some(clock) = super::condition_resolution_clock::claimed_candidate(&task_payload, &wait.id) {
                 payload[super::condition_resolution_clock::CLOCK] = clock.clone();
             }
         }

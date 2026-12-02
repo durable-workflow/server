@@ -2311,7 +2311,6 @@ where
         // `recordSatisfiedConditionWaitForSignalResume` then satisfies the
         // latest open condition wait whose timeout has not fired.
         let condition = waits.latest_open_condition();
-        let candidate = clock::claimed_candidate(&payload);
         if let Some(confirmed) = confirmation {
             let selected = condition.filter(|wait| wait.id == confirmed)
                 .and_then(|wait| waits.condition_opening(&wait.id));
@@ -2468,9 +2467,11 @@ where
                 }
                 if condition_opening.is_some_and(|opening| clock::marked(&opening.payload)) {
                     if confirmation != Some(condition.id.as_str()) {
-                        if commands.iter().any(|command| matches!(
-                            command["type"].as_str(), Some("complete_workflow" | "continue_as_new")
-                        )) {
+                        let only_reopens = commands.iter().all(|command| {
+                            command["type"] == "open_condition_wait"
+                                && command["condition_wait_occurrence_id"].as_str() == condition.occurrence()
+                        });
+                        if !only_reopens {
                             return Err(refuse(StatusCode::CONFLICT, "condition_wait_resolution_clock_confirmation_required"));
                         }
                         continue;
@@ -2478,7 +2479,7 @@ where
                     if reopened {
                         return Err(clock::mismatch());
                     }
-                    if let Some(candidate) = candidate {
+                    if let Some(candidate) = clock::claimed_candidate(&payload, &condition.id) {
                         satisfied[clock::CLOCK] = candidate.clone();
                     }
                 }
@@ -3763,11 +3764,18 @@ where
             let allow_condition_clock = kind == "workflow" && super::condition_resolution_clock::enabled(
                 &task_payload[super::cooperative::CLAIM_KEY]["capabilities"],
             );
-            if allow_condition_clock {
+            let condition_clock_wait = if allow_condition_clock {
+                let wait = Self::condition_clock_wait_for_claim(tx, &run_id, &task_payload).await?;
                 let claim = &mut task_payload[super::cooperative::CLAIM_KEY];
                 claim[super::condition_resolution_clock::AUTHORING] = json!(true);
                 claim[super::condition_resolution_clock::CLAIM_HISTORY_SEQUENCE] = json!(DB::number(&run, "last_history_sequence")?);
-            }
+                if let Some(wait_id) = &wait {
+                    claim[super::condition_resolution_clock::CONFIRMATION] = json!(wait_id);
+                }
+                wait
+            } else {
+                None
+            };
             // `claimStatus`: a workflow claim records the replay its worker
             // should expect from the run's sticky affinity (Server #1017).
             let (sticky_worker, sticky_until, sticky_mode) = if kind == "workflow" {
@@ -3878,8 +3886,11 @@ where
                 }
                 if allow_condition_clock {
                     claim[super::condition_resolution_clock::AUTHORING] = json!(true);
-                    if let Some(clock) = task_payload.get(super::condition_resolution_clock::CLOCK) {
+                    if let Some(wait_id) = &condition_clock_wait
+                        && let Some(clock) = super::condition_resolution_clock::claimed_candidate(&task_payload, wait_id)
+                    {
                         claim[super::condition_resolution_clock::CLOCK] = clock.clone();
+                        claim[super::condition_resolution_clock::CONFIRMATION] = json!(wait_id);
                     }
                 }
                 claim["arguments"] = wire(&DB::string(&run, "arguments")?);
@@ -4012,6 +4023,40 @@ where
             return Ok(Some(claim));
         }
         Ok(None)
+    }
+
+    /// A task clock can be used only for the open wait the claim exposes.
+    /// A later opening may be newer than the original candidate.
+    async fn condition_clock_wait_for_claim(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        task: &Value,
+    ) -> Result<Option<String>> {
+        use super::condition_resolution_clock as clock;
+
+        let Some(candidate) = clock::instant(task) else { return Ok(None); };
+        let waits = Self::waits(tx, run_id).await?;
+        let wait = if let Some(id) = task["condition_wait_id"].as_str() {
+            waits.conditions.iter().find(|wait| wait.is_open() && wait.id == id)
+        } else {
+            let ordered_open = || waits.conditions.iter().rev().find(|wait| {
+                wait.is_open() && waits.condition_opening(&wait.id)
+                    .is_some_and(|opening| super::wait_timeouts::uses_condition_input_order(&opening.payload))
+            });
+            if task["resume_source_kind"] == "workflow_signal" {
+                waits.latest_open_condition().or_else(ordered_open)
+            } else {
+                ordered_open()
+            }
+        };
+        let Some((wait, opening)) = wait.and_then(|wait| {
+            waits.condition_opening(&wait.id).filter(|opening| clock::marked(&opening.payload))
+                .map(|opening| (wait, opening))
+        }) else { return Ok(None); };
+        let row = Self::query("SELECT recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence=$2")
+            .bind(run_id).bind(opening.history_sequence).fetch_one(&mut **tx).await?;
+        let opened_at = DB::optional_instant(&row, "recorded_at")?;
+        Ok(opened_at.filter(|opened| candidate >= *opened).map(|_| wait.id.clone()))
     }
 
     /// The task's `replay_clock` (#1132, see replay_clock.rs), or `None` when its authority is not proved.

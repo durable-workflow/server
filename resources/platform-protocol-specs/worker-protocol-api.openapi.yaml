@@ -2546,6 +2546,11 @@ components:
           description: This lease can author task_start_v1 on open_condition_wait.
         condition_wait_resolution_clock:
           $ref: "#/components/schemas/ConditionWaitResolutionClock"
+        condition_wait_resolution_clock_wait_id:
+          type: string
+          minLength: 1
+          maxLength: 191
+          description: The physical wait authorized to consume this task's clock. Present with the candidate.
     ConditionWaitResolutionClockConfirmation:
       type: string
       minLength: 1
