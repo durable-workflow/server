@@ -302,3 +302,100 @@ async fn successor_resolution_prefers_a_live_run_then_run_order_over_row_order()
             "case {index}: {observation}");
     }
 }
+
+/// The v1 carrier gates the run to capable workers, with a run diagnostic
+/// and an explicit query refusal while none is active. Present evidence,
+/// including null or an unknown schema, needs a worker that interprets its
+/// replay semantics. A history with an absent carrier retains legacy routing.
+#[tokio::test]
+async fn live_import_routes_a_recorded_condition_clock_to_a_capable_replayer() {
+    for clock in [
+        None,
+        Some(json!({"schema":"durable-workflow.condition-wait-resolution-clock/v1","resolved_at":"2026-10-24T14:46:00.123456Z"})),
+        Some(json!({"schema":"durable-workflow.condition-wait-resolution-clock/v2","resolved_at":"2026-10-24T14:46:00.123456Z"})),
+        Some(json!({"schema":"durable-workflow.condition-wait-resolution-clock/v1","resolved_at":"2026-10-24T14:46:00Z"})),
+        Some(json!("2026-10-24T14:46:00.123456Z")),
+        Some(Value::Null),
+    ] {
+        route_imported_condition_clock(clock).await;
+    }
+}
+
+async fn route_imported_condition_clock(clock: Option<Value>) {
+    const CLOCK: &str = "condition_wait_resolution_clock";
+    const RECORDED_AT: &str = "2026-10-24T14:46:00.123456Z";
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let document = bundle("running", "wi-condition-clock", &[], |document| {
+        let wait = fresh_id();
+        let events = document["history_events"].as_array_mut().unwrap();
+        events.push(json!({
+            "id":fresh_id(), "sequence":3, "type":"ConditionWaitOpened",
+            "recorded_at":CREATED_AT, "workflow_task_id":null, "workflow_command_id":null,
+            "payload":{"condition_wait_id":wait, "sequence":1},
+        }));
+        let mut satisfied = json!({"condition_wait_id":wait, "sequence":1});
+        if let Some(clock) = &clock {
+            satisfied[CLOCK] = clock.clone();
+        }
+        events.push(json!({
+            "id":fresh_id(), "sequence":4, "type":"ConditionWaitSatisfied",
+            "recorded_at":RECORDED_AT, "workflow_task_id":null, "workflow_command_id":null,
+            "payload":satisfied,
+        }));
+        document["workflow"]["last_history_sequence"] = json!(4);
+        document["workflow"]["last_progress_at"] = json!(RECORDED_AT);
+    });
+    let run = imported(&app, &document).await;
+
+    let register = async |worker: &str, flags: Value| {
+        let (status, result) = request(&app, "POST", "/api/worker/register", json!({
+            "worker_id":worker, "task_queue":"q-src", "runtime":"rust",
+            "supported_workflow_types":["parity.import"], "capabilities":flags,
+        })).await;
+        assert_eq!(status, StatusCode::CREATED, "{result}");
+    };
+    let poll = async |worker: &str| {
+        let (status, result) = request(&app, "POST", "/api/worker/workflow-tasks/poll", json!({
+            "worker_id":worker, "task_queue":"q-src", "timeout_seconds":0,
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        result["task"].clone()
+    };
+    let clock_findings = async || {
+        let (status, debug) = request(&app, "GET", "/api/workflows/wi-condition-clock/debug", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{debug}");
+        debug["findings"].as_array().unwrap().iter()
+            .filter(|finding| finding["code"] == "condition_wait_resolution_clock_worker_unavailable")
+            .cloned().collect::<Vec<_>>()
+    };
+    register("legacy-import", json!(["query_tasks"])).await;
+    let claimed = if clock.is_some() {
+        assert!(poll("legacy-import").await.is_null(), "{clock:?}");
+        let findings = clock_findings().await;
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0]["required_capability"], CLOCK);
+        assert_eq!(findings[0]["active_workflow_type_worker_count"], 1);
+        let (status, refused) = request(&app, "POST", "/api/workflows/wi-condition-clock/query/state",
+            json!({"input":[]})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["reason"], "query_worker_condition_wait_resolution_clock_unsupported", "{refused}");
+        register("clock-import", json!([CLOCK])).await;
+        assert!(clock_findings().await.is_empty());
+        poll("clock-import").await
+    } else {
+        assert!(clock_findings().await.is_empty(), "{clock:?}");
+        poll("legacy-import").await
+    };
+    assert_eq!(claimed["run_id"], run, "{clock:?}: {claimed}");
+    let events = claimed["history_events"].as_array().unwrap();
+    let opening = events.iter().find(|event| event["event_type"] == "ConditionWaitOpened").unwrap();
+    assert!(opening["payload"].get("condition_wait_resolution_clock_policy").is_none());
+    let event = events.iter().find(|event| event["event_type"] == "ConditionWaitSatisfied").unwrap();
+    assert_eq!(event["payload"].get(CLOCK), clock.as_ref());
+    assert!(claimed.get(CLOCK).is_none(), "{claimed}");
+
+    runtime.close().await;
+    database.remove().await;
+}

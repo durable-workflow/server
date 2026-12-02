@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "71"
+  version: "73"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -1057,7 +1057,7 @@ paths:
         required: true
         content:
           application/json:
-            schema: { $ref: "#/components/schemas/TaskFailureRequest" }
+            schema: { $ref: "#/components/schemas/WorkflowTaskFailureRequest" }
       responses:
         "200": { $ref: "#/components/responses/WorkerEnvelope" }
         "409": { $ref: "#/components/responses/WorkerError" }
@@ -2540,6 +2540,45 @@ components:
           x-durable-workflow-minimum-protocol-version: "1.20"
         replay_clock:
           $ref: "#/components/schemas/WorkerReplayClock"
+        condition_wait_resolution_clock_authoring:
+          type: boolean
+          const: true
+          description: This lease can author task_start_v1 on open_condition_wait.
+        condition_wait_resolution_clock:
+          $ref: "#/components/schemas/ConditionWaitResolutionClock"
+        condition_wait_resolution_clock_wait_id:
+          type: string
+          minLength: 1
+          maxLength: 191
+          description: The physical wait authorized to consume this task's clock. Present with the candidate.
+    ConditionWaitResolutionClockConfirmation:
+      type: string
+      minLength: 1
+      maxLength: 191
+      description: >-
+        Physical wait ID confirmed satisfied by the first workflow task to
+        pass that wait on a capable lease. A capable signal lease can use its
+        bound candidate. Other tasks preserve the previous clock. Without
+        confirmation, a signal task at a marked wait records no satisfaction
+        and may only settle the signal, reopen the same
+        occurrence, or close the run with fail_workflow. complete_workflow,
+        continue_as_new and every other advancing command are refused with
+        condition_wait_resolution_clock_confirmation_required.
+    ConditionWaitResolutionClock:
+      type: object
+      additionalProperties: false
+      required: [schema, resolved_at]
+      description: >-
+        On a workflow task, a candidate instant to consume when an opted-in
+        condition wait is satisfied during the task. Its ConditionWaitSatisfied
+        history payload carries the same object for replay.
+      properties:
+        schema: { type: string, const: durable-workflow.condition-wait-resolution-clock/v1 }
+        resolved_at:
+          type: string
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z$'
+          description: Assigned when the workflow task is created. Stable across retries and re-leases.
     WorkerReplayClock:
       type: object
       additionalProperties: false
@@ -2821,6 +2860,10 @@ components:
       description: Ordinary retained prefix before scope opening. Does not admit local callbacks.
       allOf:
         - $ref: "#/components/schemas/PreparedLocalCheckpointRequest"
+        - type: object
+          properties:
+            condition_wait_resolution_clock_wait_id:
+              $ref: "#/components/schemas/ConditionWaitResolutionClockConfirmation"
     CancellationScopeCheckpointResponse:
       allOf:
         - $ref: "#/components/schemas/WorkerEnvelope"
@@ -3623,6 +3666,8 @@ components:
       properties:
         lease_owner: { type: string, minLength: 1 }
         workflow_task_attempt: { type: integer, minimum: 1 }
+        condition_wait_resolution_clock_wait_id:
+          $ref: "#/components/schemas/ConditionWaitResolutionClockConfirmation"
         activity_poll:
           $ref: "#/components/schemas/CarriedActivityPollRequest"
           description: Requires server capability workflow_task_completion_activity_poll. A transport poll is separate from authored completion idempotency.
@@ -3643,6 +3688,7 @@ components:
             version: { const: 2 }
         commands:
           type: array
+          description: An ordinary completion can be empty when it confirms a marked condition wait.
           items:
             $ref: "#/components/schemas/WorkflowCommand"
         message_stream_cursors:
@@ -3781,6 +3827,15 @@ components:
                   Requires deadline_policy occurrence and permission on the
                   original workflow claim. Its original timer bounds the
                   eligible applied effects by receipt sequence.
+              condition_wait_resolution_clock_policy:
+                type: string
+                const: task_start_v1
+                x-durable-workflow-worker-capability: condition_wait_resolution_clock
+                description: >-
+                  The opening records the wait's resolution clock policy.
+                  Requires a root wait and a nonempty condition_wait_occurrence_id.
+                  Author it only on a lease allowing resolution clock
+                  authoring, and preserve it on reopens of the same occurrence.
         - if:
             properties:
               type: { const: resolve_condition_wait }
@@ -4150,6 +4205,23 @@ components:
             activity_poll:
               $ref: "#/components/schemas/CarriedActivityPollResult"
               description: Version 2 accepted answers only.
+    WorkflowTaskFailureRequest:
+      anyOf:
+        - $ref: "#/components/schemas/TaskFailureRequest"
+        - type: object
+          required: [lease_owner, workflow_task_attempt, failure]
+          properties:
+            lease_owner: { type: string, minLength: 1 }
+            workflow_task_attempt: { type: integer, minimum: 1 }
+            failure:
+              type: object
+              required: [message]
+              properties:
+                message: { type: string, minLength: 1 }
+                type: { type: [string, "null"] }
+            condition_wait_resolution_clock_wait_id:
+              $ref: "#/components/schemas/ConditionWaitResolutionClockConfirmation"
+              description: Accepted on a waiting-for-history report.
     TaskFailureRequest:
       type: object
       additionalProperties: true
