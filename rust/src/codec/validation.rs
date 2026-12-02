@@ -27,86 +27,12 @@ const INLINE_V1_MAX_VALUES: usize = 16384;
 // transport. Apache still owns framing and schema traversal; this seed only
 // bounds visits and stack depth, without retaining or rewriting user values.
 struct InlineValidated;
-struct InlineSeed<'a> {
-    remaining: &'a mut usize,
-    depth: usize,
-}
 
 impl<'de> Deserialize<'de> for InlineValidated {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut remaining = 16384;
-        InlineSeed {
-            remaining: &mut remaining,
-            depth: 0,
-        }
-        .deserialize(deserializer)?;
+        BoundedSeed::root(&mut remaining, 64, Counting::EveryVisit).deserialize(deserializer)?;
         Ok(Self)
-    }
-}
-
-impl<'de> DeserializeSeed<'de> for InlineSeed<'_> {
-    type Value = ();
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        if self.depth > 64 || *self.remaining == 0 {
-            return Err(de::Error::custom("stored_inline_payload_traversal_limit"));
-        }
-        *self.remaining -= 1;
-        deserializer.deserialize_ignored_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for InlineSeed<'_> {
-    type Value = ();
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter.write_str("a bounded finite Avro Value")
-    }
-    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_f64<E: de::Error>(self, value: f64) -> Result<(), E> {
-        if value.is_finite() {
-            Ok(())
-        } else {
-            Err(E::custom("non_finite_float"))
-        }
-    }
-    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_string<E: de::Error>(self, _: String) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_bytes<E: de::Error>(self, _: &[u8]) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_byte_buf<E: de::Error>(self, _: Vec<u8>) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut values: A) -> Result<(), A::Error> {
-        while values
-            .next_element_seed(InlineSeed {
-                remaining: self.remaining,
-                depth: self.depth + 1,
-            })?
-            .is_some()
-        {}
-        Ok(())
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut values: A) -> Result<(), A::Error> {
-        while values.next_key::<Key>()?.is_some() {
-            values.next_value_seed(InlineSeed {
-                remaining: self.remaining,
-                depth: self.depth + 1,
-            })?;
-        }
-        Ok(())
     }
 }
 
@@ -117,6 +43,26 @@ impl<'de> Visitor<'de> for InlineSeed<'_> {
 /// branch record and that record's field; those wrappers are one Value, not
 /// three, and do not add depth.
 struct LogicalValueLimits<const MAX_DEPTH: usize, const MAX_VALUES: usize>;
+
+impl<'de, const MAX_DEPTH: usize, const MAX_VALUES: usize> Deserialize<'de>
+    for LogicalValueLimits<MAX_DEPTH, MAX_VALUES>
+{
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut remaining = MAX_VALUES;
+        BoundedSeed::root(&mut remaining, MAX_DEPTH, Counting::LogicalValues)
+            .deserialize(deserializer)?;
+        Ok(Self)
+    }
+}
+
+/// What one unit of the visit budget and one level of depth are.
+#[derive(Clone, Copy, PartialEq)]
+enum Counting {
+    /// Stored-inline inspection: every serde visit, wrappers included.
+    EveryVisit,
+    /// `LogicalValueLimits`: only the `Value` record of each logical Value.
+    LogicalValues,
+}
 
 /// Where a serde callback sits inside one logical Value.
 #[derive(Clone, Copy)]
@@ -129,47 +75,49 @@ enum Position {
     Field,
 }
 
-struct LogicalSeed<'a> {
+struct BoundedSeed<'a> {
     remaining: &'a mut usize,
     depth: usize,
     max_depth: usize,
+    counting: Counting,
     position: Position,
 }
 
-impl LogicalSeed<'_> {
-    fn at(&mut self, position: Position, depth: usize) -> LogicalSeed<'_> {
-        LogicalSeed {
+impl BoundedSeed<'_> {
+    fn root(remaining: &mut usize, max_depth: usize, counting: Counting) -> BoundedSeed<'_> {
+        BoundedSeed {
+            remaining,
+            depth: 0,
+            max_depth,
+            counting,
+            position: Position::Value,
+        }
+    }
+
+    /// A nested serde value; `next_value` is true for an array element or map
+    /// value, which is one logical level deeper.
+    fn child(&mut self, position: Position, next_value: bool) -> BoundedSeed<'_> {
+        let deeper = next_value || self.counting == Counting::EveryVisit;
+        BoundedSeed {
             remaining: self.remaining,
-            depth,
+            depth: self.depth + usize::from(deeper),
             max_depth: self.max_depth,
+            counting: self.counting,
             position,
         }
     }
 }
 
-impl<'de, const MAX_DEPTH: usize, const MAX_VALUES: usize> Deserialize<'de>
-    for LogicalValueLimits<MAX_DEPTH, MAX_VALUES>
-{
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut remaining = MAX_VALUES;
-        LogicalSeed {
-            remaining: &mut remaining,
-            depth: 0,
-            max_depth: MAX_DEPTH,
-            position: Position::Value,
-        }
-        .deserialize(deserializer)?;
-        Ok(Self)
-    }
-}
-
-impl<'de> DeserializeSeed<'de> for LogicalSeed<'_> {
+impl<'de> DeserializeSeed<'de> for BoundedSeed<'_> {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        if matches!(self.position, Position::Value) {
+        if self.counting == Counting::EveryVisit || matches!(self.position, Position::Value) {
             if self.depth > self.max_depth || *self.remaining == 0 {
-                return Err(de::Error::custom("inline_value_structure_limit"));
+                return Err(de::Error::custom(match self.counting {
+                    Counting::EveryVisit => "stored_inline_payload_traversal_limit",
+                    Counting::LogicalValues => "inline_value_structure_limit",
+                }));
             }
             *self.remaining -= 1;
         }
@@ -177,7 +125,7 @@ impl<'de> DeserializeSeed<'de> for LogicalSeed<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for LogicalSeed<'_> {
+impl<'de> Visitor<'de> for BoundedSeed<'_> {
     type Value = ();
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         formatter.write_str("a bounded finite Avro Value")
@@ -212,23 +160,22 @@ impl<'de> Visitor<'de> for LogicalSeed<'_> {
     }
     /// Only an `items` field is a sequence; each element is a child Value.
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut values: A) -> Result<(), A::Error> {
-        let depth = self.depth + 1;
         while values
-            .next_element_seed(self.at(Position::Value, depth))?
+            .next_element_seed(self.child(Position::Value, true))?
             .is_some()
         {}
         Ok(())
     }
-    /// A `Value` record holds its union and a branch record its field, at the
-    /// same logical Value; an `entries` map value is a child Value.
+    /// A `Value` record holds its union and a branch record its field, within
+    /// the same logical Value; an `entries` map value is a child Value.
     fn visit_map<A: MapAccess<'de>>(mut self, mut values: A) -> Result<(), A::Error> {
-        let (position, depth) = match self.position {
-            Position::Value => (Position::Branch, self.depth),
-            Position::Branch => (Position::Field, self.depth),
-            Position::Field => (Position::Value, self.depth + 1),
+        let (position, next_value) = match self.position {
+            Position::Value => (Position::Branch, false),
+            Position::Branch => (Position::Field, false),
+            Position::Field => (Position::Value, true),
         };
         while values.next_key::<Key>()?.is_some() {
-            values.next_value_seed(self.at(position, depth))?;
+            values.next_value_seed(self.child(position, next_value))?;
         }
         Ok(())
     }
@@ -332,25 +279,11 @@ impl ValueCodec {
     /// Inspect one stored inline frame without constructing arrays/maps. The
     /// standalone upgrade command sets Apache's allocation ceiling before use.
     pub fn validate_stored_inline(&self, blob: &str) -> Result<(), CodecError> {
-        use super::CompleteInput;
         use base64::{Engine, engine::general_purpose::STANDARD};
         if blob.len() > 65536 {
             return Err(CodecError::InvalidValue);
         }
-        let bytes = STANDARD.decode(blob)?;
-        let mut input = CompleteInput {
-            remaining: bytes.as_slice(),
-            truncated: false,
-        };
-        let result = self.reader.read_deser::<InlineValidated>(&mut input);
-        if input.truncated {
-            return Err(CodecError::Truncated);
-        }
-        result?;
-        if !input.remaining.is_empty() {
-            return Err(CodecError::TrailingBytes);
-        }
-        Ok(())
+        self.validate_complete::<InlineValidated>(&STANDARD.decode(blob)?)
     }
 
     /// Validate one complete inline Value frame, decoded as [`ValueCodec::decode`]
@@ -358,22 +291,19 @@ impl ValueCodec {
     /// Values (`LogicalValueLimits`), without constructing arrays/maps. The
     /// caller bounds the encoded size first.
     pub fn validate_inline_v1_structure(&self, blob: &str) -> Result<(), CodecError> {
-        self.validate_inline_logical::<{ INLINE_V1_MAX_DEPTH }, { INLINE_V1_MAX_VALUES }>(blob)
+        self.validate_complete::<LogicalValueLimits<INLINE_V1_MAX_DEPTH, INLINE_V1_MAX_VALUES>>(
+            &super::php_base64(blob)?,
+        )
     }
 
-    fn validate_inline_logical<const MAX_DEPTH: usize, const MAX_VALUES: usize>(
-        &self,
-        blob: &str,
-    ) -> Result<(), CodecError> {
-        use super::CompleteInput;
-        let bytes = super::php_base64(blob)?;
-        let mut input = CompleteInput {
-            remaining: bytes.as_slice(),
+    /// Run one validating traversal over a frame that must hold exactly one
+    /// complete datum.
+    fn validate_complete<T: serde::de::DeserializeOwned>(&self, bytes: &[u8]) -> Result<(), CodecError> {
+        let mut input = super::CompleteInput {
+            remaining: bytes,
             truncated: false,
         };
-        let result = self
-            .reader
-            .read_deser::<LogicalValueLimits<MAX_DEPTH, MAX_VALUES>>(&mut input);
+        let result = self.reader.read_deser::<T>(&mut input);
         if input.truncated {
             return Err(CodecError::Truncated);
         }
@@ -412,6 +342,23 @@ mod tests {
     use crate::codec::Value;
     use base64::{Engine, engine::general_purpose::STANDARD};
     use std::collections::BTreeMap;
+
+    /// `levels` nested arrays around a null. Fixture encoding is a separate
+    /// existing recursive path, so that producer gets its own stack space.
+    fn nested_arrays(levels: usize) -> String {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let mut value = Value::Null;
+                for _ in 0..levels {
+                    value = Value::Array(vec![value]);
+                }
+                ValueCodec::new().unwrap().encode(&value).unwrap()
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    }
 
     #[test]
     fn stored_inline_validation_preserves_all_value_branches_without_materializing_collections() {
@@ -455,23 +402,9 @@ mod tests {
                 .is_err()
         );
         assert!(codec.validate_stored_inline("invalid!").is_err());
-        // Fixture encoding is a separate existing recursive path. Give that
-        // producer stack space; validation still runs on the ordinary test
-        // thread, against the unchanged hundred-level encoded original.
-        let deep = std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
-                let codec = ValueCodec::new().unwrap();
-                let mut deep = Value::Null;
-                for _ in 0..100 {
-                    deep = Value::Array(vec![deep]);
-                }
-                codec.encode(&deep).unwrap()
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-        assert!(codec.validate_stored_inline(&deep).is_err());
+        // Validation runs on the ordinary test thread, against the unchanged
+        // hundred-level encoded original.
+        assert!(codec.validate_stored_inline(&nested_arrays(100)).is_err());
         let wide = codec
             .encode(&Value::Array(vec![Value::Null; 20000]))
             .unwrap();
@@ -515,23 +448,14 @@ mod tests {
             ))
             .unwrap();
         codec.validate_inline_v1_structure(&keyed).unwrap();
-        // The recursive fixture encoder gets its own stack, as above.
-        let nest = |levels: usize| {
-            std::thread::Builder::new()
-                .stack_size(8 * 1024 * 1024)
-                .spawn(move || {
-                    let mut value = Value::Null;
-                    for _ in 0..levels {
-                        value = Value::Array(vec![value]);
-                    }
-                    ValueCodec::new().unwrap().encode(&value).unwrap()
-                })
-                .unwrap()
-                .join()
-                .unwrap()
-        };
-        codec.validate_inline_v1_structure(&nest(64)).unwrap();
-        assert!(codec.validate_inline_v1_structure(&nest(65)).is_err());
+        codec
+            .validate_inline_v1_structure(&nested_arrays(64))
+            .unwrap();
+        assert!(
+            codec
+                .validate_inline_v1_structure(&nested_arrays(65))
+                .is_err()
+        );
         for corrupt in [
             "invalid!".to_owned(),
             at_limit[..at_limit.len() - 4].to_owned(),
