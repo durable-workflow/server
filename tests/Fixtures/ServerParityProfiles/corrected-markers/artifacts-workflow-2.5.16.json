@@ -21,7 +21,7 @@
   },
   "workflow": "2.5.16",
   "workflow_source_commit": "c677f374df788afa5c4d6df2b5cf0722f03a99d6",
-  "embedded_composer_lock_sha256": "d7ae89c7b6abf77a0dac92eb6817b97397e67d9049bc117402bf8501bb5df538",
+  "embedded_composer_lock_sha256": "14b5cf53d7652d40b1aeb150a16f9d185ab9d4bf8e1a0f52fee5ec8727888279",
   "workflow_loaded_sources": {
     "src/V2/Support/VersionDecisions.php": "ffb22f79ffc08eceb2ffd7b96ecb2ad91c931f9fb5fac8bc4bdde75a57eff5e1",
     "src/V2/Support/WorkflowExecutor.php": "85dd889ccaa5d973542a5b194e32bc043d1083248d2f4b9dff80b87ea77678d1",
