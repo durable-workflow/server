@@ -18,6 +18,11 @@ use serde_json::{Value, json};
 pub(super) const VERSION: i64 = 2;
 const RECEIPT: &str = "activity_workflow_continuation_v2";
 const RECEIPT_BYTES: usize = 16 * 1024;
+pub(super) const PENDING_WORK_SQL: &str = "SELECT
+    CASE WHEN EXISTS (SELECT 1 FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')) THEN 1 ELSE 0 END AS workflow_pending,
+    CASE WHEN EXISTS (SELECT 1 FROM workflow_updates WHERE workflow_run_id=$2 AND status='accepted')
+           OR EXISTS (SELECT 1 FROM workflow_update_validation_tasks WHERE workflow_run_id=$3 AND update_name<>'' AND status IN ('pending','leased'))
+         THEN 1 ELSE 0 END AS update_pending";
 /// The decline reasons, in the order the Server checks them.
 const DECLINES: [&str; 12] = ["external_payload", "cache_identity_mismatch", "run_not_open", "standalone_activity",
     "cancellation_requested", "parallel_group", "pending_workflow_task", "pending_update", "history_changed",
@@ -201,16 +206,12 @@ store_methods! {
         if DB::optional_document_row(activity, "parallel_group_path")?.is_some() {
             return Ok(Some("parallel_group"));
         }
-        let pending = Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
-            .bind(run_id.as_str()).fetch_one(&mut **tx).await?;
-        if pending > 0 {
+        let pending = Self::query(PENDING_WORK_SQL)
+            .bind(run_id.as_str()).bind(run_id.as_str()).bind(run_id.as_str()).fetch_one(&mut **tx).await?;
+        if DB::number(&pending, "workflow_pending")? != 0 {
             return Ok(Some("pending_workflow_task"));
         }
-        let updates = Self::scalar("SELECT COUNT(*) FROM workflow_updates WHERE workflow_run_id=$1 AND status='accepted'")
-            .bind(run_id.as_str()).fetch_one(&mut **tx).await?;
-        let validations = Self::scalar("SELECT COUNT(*) FROM workflow_update_validation_tasks WHERE workflow_run_id=$1 AND update_name<>'' AND status IN ('pending','leased')")
-            .bind(run_id.as_str()).fetch_one(&mut **tx).await?;
-        if updates > 0 || validations > 0 {
+        if DB::number(&pending, "update_pending")? != 0 {
             return Ok(Some("pending_update"));
         }
         let last = DB::number(run, "last_history_sequence")?;
@@ -288,14 +289,14 @@ store_methods! {
         let mut answer;
         let decision;
         if external.is_some() || !command_external.is_empty() {
-            answer = self.complete_activity_in(&mut tx, task_id, body, external.as_ref(), result, workflow_poll, None).await?;
+            answer = self.complete_activity_in(&mut tx, task_id, body, external.as_ref(), result, workflow_poll, None, Some(&task)).await?;
             decision = declined("external_payload");
         } else {
             let saved = tx.continuation_savepoint().await?;
             // The nested meter charges the result from memory (#1079).
             tx.remembered_events = Some(Vec::new());
             answer = self.complete_activity_in(&mut tx, task_id, body, None, result.clone(), workflow_poll.clone(),
-                Some(super::continuation::Prefix::V2(&continuation))).await?;
+                Some(super::continuation::Prefix::V2(&continuation)), Some(&task)).await?;
             #[cfg(test)]
             {
                 let gate = self.test_continuation_gate.lock().expect("continuation test gate").take();
@@ -318,7 +319,7 @@ store_methods! {
             });
             if let Some(reason) = decline {
                 tx.rollback_continuation(saved).await?;
-                answer = self.complete_activity_in(&mut tx, task_id, receipt_body.clone(), None, result, workflow_poll, None).await?;
+                answer = self.complete_activity_in(&mut tx, task_id, receipt_body.clone(), None, result, workflow_poll, None, Some(&task)).await?;
                 decision = declined(reason);
             } else {
                 let workflow_task = selected["task_id"].as_str().expect("selected task identity");
@@ -365,8 +366,7 @@ store_methods! {
         }
         let mut receipt = receipt_body;
         receipt[RECEIPT] = wrapper;
-        Self::query("UPDATE dw_task_completions SET receipt=$1 WHERE task_id=$2")
-            .bind(DB::document(&receipt)).bind(task_id).execute(&mut *tx).await?;
+        Self::record_completion(&mut tx, task_id, &receipt).await?;
         tx.commit().await?;
         super::carried_polls::refresh_workflow_clock(&mut answer);
         super::carried_polls::refresh_activity_clock(&mut answer);
