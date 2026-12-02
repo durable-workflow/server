@@ -351,6 +351,26 @@ class GroupCommitSummaryTest(unittest.TestCase):
         self.assertIn("batch exceeded the drift threshold", remote["reasons"])
         self.assertIn("slot 1 lacks grouped continuation evidence", remote["reasons"])
 
+    def test_group_probe_uses_native_loopback_and_reads_token_on_stdin(self):
+        target = Mock()
+        compose = Mock()
+        native = "c" * 64
+        compose.run.return_value = Namespace(stdout=native + "\n")
+        target.run.return_value = Namespace(stdout=json.dumps({
+            "operator_metrics": {"experimental_v2_group_commit": {"commits_by_members_1_to_4": [4, 3, 2, 1]}},
+        }))
+        arm = {"variant": "batch"}
+        tc.record_group_counts(target, compose, arm, "target-mysql")
+        self.assertEqual([4, 3, 2, 1], arm["commits_by_members_1_to_4"])
+        compose.run.assert_called_once_with("ps", "-q", "native-mysql")
+        call = target.run.call_args
+        self.assertIn("container:" + native, call.args)
+        self.assertIn(tc.GROUP_METRICS_IMAGE, call.args)
+        self.assertNotIn(tc.NATIVE_TOKEN, call.args)
+        self.assertEqual(tc.NATIVE_TOKEN, call.kwargs["input_text"])
+        with self.assertRaisesRegex(RuntimeError, "did not reflect the selected commit grouping mode"):
+            tc.record_group_counts(target, compose, {"variant": "baseline"}, "target-mysql")
+
     def test_can_summarize_an_incomplete_campaign(self):
         summary = tc.group_commit_summary(self.config, {}, [], ["build failed"])
         with tempfile.TemporaryDirectory() as directory:
