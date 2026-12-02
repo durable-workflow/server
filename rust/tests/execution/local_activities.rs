@@ -44,6 +44,8 @@ async fn advertised_contract_and_capability_gates() {
     assert_eq!(status, StatusCode::OK, "{cluster}");
     let capabilities = &cluster["worker_protocol"]["server_capabilities"];
     assert_eq!(capabilities["local_activities"]["supported"], true);
+    assert_eq!(capabilities["local_activities"]["command"]["failure_details"],
+        json!({"version": 1, "max_envelope_bytes": 65536}));
     assert_eq!(capabilities["local_activities"]["command"]["attempt_reports"]["required_from_protocol_version"], "1.19");
     assert!(capabilities["supported_workflow_task_commands"].as_array().unwrap().contains(&json!("record_local_activity")));
     // Prepared local activities are not served: no groups and no policies.
@@ -155,6 +157,7 @@ async fn a_recorded_local_activity_writes_its_attempts_history_and_failure() {
     assert_eq!((&payload(10)["failure_category"], &payload(10)["exception_type"], &payload(10)["non_retryable"]),
         (&json!("application"), &json!("App\\Fatal"), &json!(true)));
     assert!(payload(10)["activity"]["exception"].is_string(), "the serialized message: {}", payload(10));
+    assert!(payload(10).get("exception").is_none());
     assert_eq!((&payload(13)["failure_category"], &payload(13)["timeout_kind"], &payload(13)["exception_class"]),
         (&json!("timeout"), &json!("heartbeat"), &Value::Null));
 
@@ -173,6 +176,64 @@ async fn a_recorded_local_activity_writes_its_attempts_history_and_failure() {
         run["run_id"].as_str().unwrap()), Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{described}");
     assert_eq!((&described["status"], &described["wait_kind"]), (&json!("waiting"), &json!("signal")), "{described}");
+}
+
+#[tokio::test]
+async fn local_failure_details_are_bounded_and_preserved_in_durable_history() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    local_worker(&app, "local", json!(["local_activities"])).await;
+    let run = start(&app, "local-typed-failure").await;
+    let task = poll(&app, "local", "workflow").await;
+    let before = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+
+    let fit = envelope(Payload::Bytes(vec![255; 49_117]));
+    let too_large = envelope(Payload::Bytes(vec![255; 49_118]));
+    assert_eq!(serde_json::to_vec(&fit).unwrap().len(), 65_534);
+    assert_eq!(serde_json::to_vec(&too_large).unwrap().len(), 65_538);
+    assert!(fit["blob"].as_str().unwrap().contains('/'));
+    let report = |details: &Value| record(json!({"outcome": "failed", "result": null,
+        "message": "gave up", "exception_type": "local.bad_input", "non_retryable": true,
+        "failure_details": details,
+        "attempts": [{"attempt_number": 1, "outcome": "failed", "message": "gave up", "non_retryable": true}]}));
+    for rejected in [report(&too_large), report(&json!({"codec":"avro", "blob":"invalid"})),
+        report(&Value::Null), record(json!({"failure_details": fit}))] {
+        let (status, body) = complete(&app, &task, json!([rejected, wait()]), "1.20").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let errors = body["errors"].as_object().unwrap();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors.keys().next().unwrap().starts_with("commands.0.failure_details"));
+        assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, before);
+    }
+
+    let (status, confirmed) = complete(&app, &task, json!([report(&fit), wait()]), "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{confirmed}");
+    drop(app);
+    runtime.close().await;
+
+    let reopened = database.open().await.unwrap();
+    let app = router(reopened.clone());
+    let (status, exported) = request(&app, "GET", &format!("/api/workflows/local-typed-failure/runs/{}/history/export",
+        run["run_id"].as_str().unwrap()), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{exported}");
+    let terminal = exported["history_events"].as_array().unwrap().iter()
+        .find(|event| event["type"] == "ActivityFailed").unwrap();
+    let expected = json!({"details": fit, "details_payload_codec": "avro"});
+    assert_eq!(terminal["payload"]["exception"], expected);
+    assert_eq!(terminal["payload"]["exception_type"], "local.bad_input");
+    assert_eq!(terminal["payload"]["non_retryable"], true);
+
+    local_worker(&app, "local-cold", json!(["local_activities"])).await;
+    let (status, signal) = request(&app, "POST", "/api/workflows/local-typed-failure/signal/resume",
+        json!({"arguments": envelope(Payload::Array(vec![]))})).await;
+    assert!(status.is_success(), "{status} {signal}");
+    let next = poll(&app, "local-cold", "workflow").await;
+    let cold = next["history_events"].as_array().unwrap().iter()
+        .find(|event| event["event_type"] == "ActivityFailed").unwrap();
+    assert_eq!(cold["payload"]["exception"], expected);
+    reopened.close().await;
+    database.remove().await;
 }
 
 /// Records written together, more of them than one statement takes, keep the

@@ -51,6 +51,13 @@ export function checkRecordLocalActivity(fixture, observation, workflowId) {
   }
   const definition = fixture.record_local_activity;
   const actual = normalizeConnections(JSON.parse(JSON.stringify(state).replaceAll(workflowId, '{id}')), 'actual');
+  // The pinned PHP recording predates the optional Native producer capability.
+  const advertisedCommand = actual.cluster_info?.local_activities?.command;
+  if (advertisedCommand && Object.hasOwn(advertisedCommand, 'failure_details')) {
+    assert.deepStrictEqual(advertisedCommand.failure_details, {version: 1, max_envelope_bytes: 65536},
+      'record local activity failure details advertisement');
+    delete advertisedCommand.failure_details;
+  }
   const expected = normalizeConnections(definition.expected, 'expected');
   const defect = normalizeConnections(definition.published_defects.validated_reorders_nested_reports.published, 'published');
   const steps = Object.keys(defect);

@@ -612,6 +612,8 @@ const FIELD_SCOPES: &[(&str, &[&str], &str)] = &[
         "run_timeout_seconds limits one child workflow run and only applies to a start_child_workflow command."),
     ("non_retryable", &["fail_workflow", "fail_update", "record_local_activity"],
         "non_retryable marks a workflow, update, or recorded local-activity failure as non-retryable. Durable activity non-retryable error types belong inside the schedule_activity retry_policy.non_retryable_error_types list."),
+    ("failure_details", &["record_local_activity"],
+        "failure_details carries a terminal local activity failure envelope and only applies to a record_local_activity command."),
     ("timeout_kind", &["record_local_activity"],
         "timeout_kind identifies the bounded timeout that ended a recorded local activity and only applies to a record_local_activity command."),
     ("exception", &["fail_workflow"],
