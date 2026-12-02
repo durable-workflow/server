@@ -676,6 +676,9 @@ async fn two_open_marked_waits_allow_exact_confirmation_without_offering_a_clock
     let (status, result) = finish_task(&app, &first_signal, json!([pin.clone()])).await;
     assert_eq!(status, StatusCode::CONFLICT, "{result}");
     assert_eq!(result["reason"], "condition_wait_resolution_clock_confirmation_required");
+    let (status, result) = finish_task(&app, &first_signal, json!([open_second.clone(), open_second.clone(), pin.clone()])).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    assert_eq!(result["reason"], "condition_wait_resolution_clock_confirmation_required");
     let (status, result) = finish_task(&app, &first_signal, json!([open_second, pin])).await;
     assert_eq!(status, StatusCode::OK, "{result}");
     let after_reopen = run_history(&app, workflow, run_id).await;

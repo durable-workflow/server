@@ -2476,7 +2476,7 @@ where
                 let mut satisfied = condition.satisfied(condition_opening, &payload);
                 // A task that reopens the same occurrence claims no winner.
                 let selected = super::selections::is_selection(&satisfied);
-                let mut reopened = false;
+                let mut reopens = 0;
                 if let Some(occurrence) = condition.occurrence() {
                     for command in commands.iter().filter(|command| {
                         command["type"] == "open_condition_wait" && command["condition_wait_occurrence_id"] == occurrence
@@ -2484,9 +2484,10 @@ where
                         if selected && command["parallel_group_path"] != satisfied["parallel_group_path"] {
                             return Err(super::all_groups::invalid());
                         }
-                        reopened = true;
+                        reopens += 1;
                     }
                 }
+                let reopened = reopens != 0;
                 if condition_opening.is_some_and(|opening| clock::marked(&opening.payload)) {
                     if confirmation != Some(condition.id.as_str()) {
                         // Without confirmation the task records no
@@ -2503,7 +2504,7 @@ where
                         });
                         let fails_only = commands.iter().filter(|command| is_terminal(command))
                             .all(|command| command["type"] == "fail_workflow");
-                        if !only_reopens || !fails_only {
+                        if !only_reopens || reopens > 1 || !fails_only {
                             return Err(refuse(StatusCode::CONFLICT, "condition_wait_resolution_clock_confirmation_required"));
                         }
                         continue;

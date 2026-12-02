@@ -33,11 +33,11 @@ selection member, or without an occurrence ID is refused with
 resolution confirms a true predicate by sending the physical wait ID as
 `condition_wait_resolution_clock_wait_id` on the first task that runs past
 that wait. The worker confirms the wait even when it has no new commands.
-Native accepts this confirmation on ordinary completion, on a
-waiting-for-history report, or on the retained-claim checkpoint that first
-commits work after the wait. Core uses ordinary lease completion for this
-write. A confirmation with no commands settles the wait, cancels its
-timeout, and schedules a follow-up task.
+The worker can send the confirmation on ordinary completion or on the
+retained-claim checkpoint that first commits work after the wait. Native
+also accepts it on a waiting-for-history report. A confirmation with no
+commands settles the wait, cancels its timeout, and schedules a follow-up
+task.
 
 For timer, update, and activity-result tasks that pass a marked wait, the
 worker confirms the same way. The satisfaction preserves the prior clock
@@ -50,7 +50,7 @@ cannot establish that the continuation ran.
 
 Without confirmation, a signal-resumed task on a marked wait records no
 `ConditionWaitSatisfied`. It can settle its signal with no commands, reopen
-the same occurrence with any version markers needed to pin the signal view,
+the same occurrence once with any version markers needed to pin the signal view,
 or end with a terminal `fail_workflow`. An unconfirmed
 `fail_workflow` closes the run with no satisfaction: the open wait closes with
 the run and its timeout timer is cancelled with the run's other open work.
