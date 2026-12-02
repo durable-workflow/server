@@ -40,6 +40,7 @@ pub(super) fn capability() -> Value {
 }
 
 /// A version-2 continuation request's own member.
+#[derive(Clone)]
 pub(crate) struct Request {
     pub(super) through: i64,
     pub(super) last_event_id: String,
@@ -245,12 +246,38 @@ store_methods! {
     /// `activity_poll`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn complete_activity_continuation_v2(
+        &self, task_id: &str, body: Value, continuation: Request,
+        external: Option<super::external_resolution::PreparedExternal>, result: String,
+        command_body: Value, command_external: super::external_resolution::PreparedCommands,
+        transition_codec: std::sync::Arc<tokio::sync::Semaphore>,
+        worker: Option<super::runtime_credentials::Principal>,
+        polling: super::carried_polls::Config<'_>, limits: super::memo_limits::StructuralLimits,
+    ) -> Result<Value> {
+        if self.scoped_transitions.is_some() && external.is_none() && command_external.is_empty()
+            && super::scoped_transitions::remote_commands(&continuation.commands) {
+            let owner = super::text(&body, "lease_owner")?;
+            if let Some(tx) = self.begin_scoped_task(task_id, owner, "activity").await? {
+                let scoped = self.complete_activity_continuation_v2_in(task_id, body.clone(), continuation.clone(),
+                    None, result.clone(), command_body.clone(), Default::default(), transition_codec.clone(),
+                    worker.clone(), polling, limits, Some(tx)).await;
+                if !matches!(scoped, Err(super::RuntimeError::RequiresExclusiveTransition)) {
+                    return scoped;
+                }
+            }
+        }
+        self.complete_activity_continuation_v2_in(task_id, body, continuation, external, result, command_body,
+            command_external, transition_codec, worker, polling, limits, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_activity_continuation_v2_in(
         &self, task_id: &str, mut body: Value, continuation: Request,
         external: Option<super::external_resolution::PreparedExternal>, result: String,
         command_body: Value, command_external: super::external_resolution::PreparedCommands,
         transition_codec: std::sync::Arc<tokio::sync::Semaphore>,
         worker: Option<super::runtime_credentials::Principal>,
         polling: super::carried_polls::Config<'_>, limits: super::memo_limits::StructuralLimits,
+        transaction: Option<super::transaction::Transaction<'static, DB>>,
     ) -> Result<Value> {
         let hash = super::continuation::request_hash(&body, polling.protocol);
         let owner = super::text(&body, "lease_owner")?.to_owned();
@@ -267,8 +294,11 @@ store_methods! {
                 gate.resume.notified().await;
             }
         }
-        let mut tx = self.begin().await?;
+        let mut tx = match transaction { Some(tx) => tx, None => self.begin().await? };
         let task = self.task_row(&mut tx, task_id).await?;
+        if tx.scope.is_some() {
+            tx.require_scoped_run(&DB::string(&task, "workflow_run_id")?)?;
+        }
         if let Some(mut answer) = Self::continuation_v2_receipt(&task, &hash)? {
             // Committed events never change, so the tail is read again by
             // its range. A pruned range is unavailable.
@@ -319,6 +349,10 @@ store_methods! {
                 None
             });
             if let Some(reason) = decline {
+                if tx.scope.is_some() {
+                    tx.rollback().await?;
+                    return Err(super::RuntimeError::RequiresExclusiveTransition);
+                }
                 tx.rollback_continuation(saved).await?;
                 answer = self.complete_activity_in(&mut tx, task_id, receipt_body.clone(), None, result, workflow_poll, None, Some(&task)).await?;
                 decision = declined(reason);
@@ -368,7 +402,11 @@ store_methods! {
         let mut receipt = receipt_body;
         receipt[RECEIPT] = wrapper;
         Self::record_completion(&mut tx, task_id, &receipt).await?;
+        let scoped = tx.scope.is_some();
         tx.commit().await?;
+        if scoped && let Some(config) = &self.scoped_transitions {
+            config.continuations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         super::carried_polls::refresh_workflow_clock(&mut answer);
         super::carried_polls::refresh_activity_clock(&mut answer);
         self.wake.notify_waiters();

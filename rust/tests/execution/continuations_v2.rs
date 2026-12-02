@@ -205,6 +205,11 @@ async fn an_accepted_continuation_returns_its_tail_and_the_next_one_continues_fr
     let types = event_types(&app, &first).await;
     assert_eq!(types.iter().filter(|kind| *kind == "ActivityCompleted").count(), 2, "{types:?}");
     assert_eq!(types.iter().filter(|kind| *kind == "WorkflowCompleted").count(), 1, "{types:?}");
+    if !matches!(&database, TestDatabase::Sqlite(_)) && matches!(std::env::var("DW_NATIVE_INSTANCE_TRANSITIONS").as_deref(), Ok("1" | "true")) {
+        let (status, metrics) = request(&app, "GET", "/api/system/operator-metrics", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{metrics}");
+        assert_eq!(metrics["operator_metrics"]["experimental_instance_transitions"]["activity_continuations_committed"], 2);
+    }
     runtime.close().await;
     database.remove().await;
 }

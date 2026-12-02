@@ -264,3 +264,32 @@ async fn prepared_local_routes_are_refused_without_the_prepared_role() {
     let (status, body) = request_protocol(&app, "POST", &format!("{base}/prepare"), json!({}), "2.0").await;
     assert_eq!((status, &body["reason"]), (StatusCode::BAD_REQUEST, &json!("unsupported_protocol_version")), "{body}");
 }
+
+#[tokio::test]
+async fn a_plain_local_completion_commits_its_events_and_receipt_on_the_scoped_path() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    local_worker(&app, "local", json!(["local_activities"])).await;
+    let started = start(&app, "scoped-local").await;
+    let task = poll(&app, "local", "workflow").await;
+    let commands = json!([
+        record(json!({"activity_type":"local.step","attempts":[{
+            "attempt_id":"worker-attempt-1","attempt_number":1,"outcome":"completed","duration_ms":5
+        }]})),
+        {"type":"complete_workflow","result":DONE,"payload_codec":"avro"}
+    ]);
+    let (status, completed) = complete(&app, &task, commands.clone(), "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    assert_eq!(completed["run_status"], "completed", "{completed}");
+    let (status, retry) = complete(&app, &task, commands, "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{retry}");
+    assert_eq!(retry["recorded"], false);
+    let history = run_history(&app, &json!("scoped-local"), &started["run_id"]).await;
+    let events: Vec<_> = history.as_array().unwrap().iter().map(|event| event["event_type"].as_str().unwrap()).collect();
+    assert_eq!(events, ["StartAccepted", "WorkflowStarted", "ActivityScheduled", "ActivityStarted", "ActivityCompleted", "WorkflowCompleted"]);
+    if !matches!(&database, TestDatabase::Sqlite(_)) && matches!(std::env::var("DW_NATIVE_INSTANCE_TRANSITIONS").as_deref(), Ok("1" | "true")) {
+        let (status, metrics) = request(&app, "GET", "/api/system/operator-metrics", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{metrics}");
+        assert_eq!(metrics["operator_metrics"]["experimental_instance_transitions"]["local_completions_committed"], 1);
+    }
+}

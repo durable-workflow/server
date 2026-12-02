@@ -344,6 +344,9 @@ where
             json!({"available": false, "reason": "native_capacity_evidence_unavailable"});
         metrics["runtime_external_payload_cleanup"] =
             self.external_payload_cleanup_metrics(config).await?;
+        if let Some(scoped) = &self.scoped_transitions {
+            metrics["experimental_instance_transitions"] = scoped.metrics();
+        }
         Ok(json!({"namespace": self.namespace.as_ref(), "operator_metrics": metrics}))
     }
 

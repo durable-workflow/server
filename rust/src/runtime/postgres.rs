@@ -1636,6 +1636,18 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires the existing disposable postgres source suite"]
+    async fn qualification_instance_transition_fence() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let db = Database::new().await;
+            let store = super::super::store::Store::new(PostgresStorage::open(db.options.clone()).await.unwrap().into_pool());
+            store.qualify_instance_transition_fence().await;
+            store.close().await;
+            db.remove().await;
+        }).await.expect("bounded instance transition fence qualification");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the existing disposable postgres source suite"]
     async fn qualification_commit_handoff_and_history_allocation() {
         tokio::time::timeout(Duration::from_secs(30), async {
             let db = Database::new().await;

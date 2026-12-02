@@ -6,7 +6,7 @@ use std::{
     ops::{Deref, DerefMut},
     sync::Arc,
 };
-use tokio::sync::OwnedMutexGuard;
+use super::scoped_transitions::TransitionQueueGuard;
 
 #[derive(Clone)]
 pub(super) struct RunTags {
@@ -93,7 +93,8 @@ pub(super) struct Transaction<'a, DB: Backend> {
     pub(super) fresh_lease_owner: Option<String>,
     history_wakes: Option<Arc<super::history_waits::HistoryWakes>>,
     // An implicit failure drops the database transaction before this guard.
-    _queue_guard: Option<OwnedMutexGuard<()>>,
+    _queue_guard: Option<TransitionQueueGuard>,
+    pub(super) scope: Option<super::scoped_transitions::Scope>,
     #[cfg(test)]
     pub(super) commit_gate: Option<std::sync::Arc<super::commit_handoff_tests::CommitGate>>,
 }
@@ -102,7 +103,7 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
     pub(super) fn new(
         inner: sqlx::Transaction<'a, DB>,
         history_budget: super::history_budget::Config,
-        queue_guard: Option<OwnedMutexGuard<()>>,
+        queue_guard: Option<TransitionQueueGuard>,
         history_wakes: Option<Arc<super::history_waits::HistoryWakes>>,
     ) -> Self {
         Self {
@@ -121,6 +122,7 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
             fresh_lease_owner: None,
             history_wakes,
             _queue_guard: queue_guard,
+            scope: None,
             #[cfg(test)]
             commit_gate: None,
         }
@@ -177,6 +179,13 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
             Some(meter) => meter.charge_event(event_type, payload),
             None => Ok(()),
         }
+    }
+
+    pub(super) fn require_scoped_run(&self, run_id: &str) -> Result<()> {
+        if self.scope.as_ref().is_some_and(|scope| scope.run_id != run_id) {
+            return Err(super::RuntimeError::RequiresExclusiveTransition);
+        }
+        Ok(())
     }
 
     pub(super) async fn rollback(self) -> Result<()> {
@@ -279,6 +288,7 @@ where
         Store::<DB>::write_local_activities(&mut self).await?;
         let changed_runs = std::mem::take(&mut self.summaries);
         for (run_id, change) in &changed_runs {
+            self.require_scoped_run(run_id)?;
             if let Some(change) = change
                 && Store::<DB>::project_completed_barrier_member(&mut self, run_id, change).await?
             {

@@ -244,6 +244,7 @@ fn offer_refresh_failure(error: &super::RuntimeError) -> &'static str {
         super::RuntimeError::Migration(_) => "migration",
         super::RuntimeError::Protocol { .. } => "protocol",
         super::RuntimeError::TransitionQueueTimeout => "transition_queue_timeout",
+        super::RuntimeError::RequiresExclusiveTransition => "requires_exclusive_transition",
         super::RuntimeError::ProtectedSignalValidation(_) => "protected_signal_validation_unavailable",
     }
 }

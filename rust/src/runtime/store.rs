@@ -208,8 +208,9 @@ pub(super) const TRANSITION_QUEUE_DEADLINE: Duration = Duration::from_secs(30);
 pub(super) struct Store<DB: Backend> {
     pub(super) pool: Pool<DB>,
     transitions: Arc<Mutex<()>>,
+    pub(super) scoped_transitions: Option<Arc<super::scoped_transitions::ScopedTransitions>>,
     pub(super) wake: Arc<Notify>,
-    history_wakes: Arc<super::history_waits::HistoryWakes>,
+    pub(super) history_wakes: Arc<super::history_waits::HistoryWakes>,
     pub(super) namespace: Arc<str>,
     pub(super) memo_codec: Arc<Semaphore>,
     pub(super) memo_size_limit: Option<usize>,
@@ -407,6 +408,7 @@ where
     pub(super) fn new(pool: Pool<DB>) -> Self {
         let probe_slots = super::probe_connections::slots(pool.options().get_max_connections());
         Self {
+            scoped_transitions: super::scoped_transitions::configured::<DB>(&pool),
             pool,
             transitions: Arc::default(),
             wake: Arc::new(Notify::new()),
@@ -457,6 +459,7 @@ where
         Self {
             pool: self.pool.clone(),
             transitions: self.transitions.clone(),
+            scoped_transitions: self.scoped_transitions.clone(),
             wake: self.wake.clone(),
             history_wakes: self.history_wakes.clone(),
             namespace: namespace.into(),
@@ -577,7 +580,7 @@ where
     /// it is reported as `transition_queue_timeout`, not as a pool timeout.
     /// A timed-out waiter never abandons FIFO and continues to the database
     /// anyway.
-    pub(super) async fn queue_transition(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+    pub(super) async fn queue_transition(&self) -> Result<super::scoped_transitions::TransitionQueueGuard> {
         self.queue_transition_until(None).await
     }
 
@@ -589,7 +592,7 @@ where
     pub(super) async fn queue_transition_until(
         &self,
         until: Option<tokio::time::Instant>,
-    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+    ) -> Result<super::scoped_transitions::TransitionQueueGuard> {
         let now = tokio::time::Instant::now();
         let deadline = now + self.transition_queue_deadline;
         let floor = now + self.pool.options().get_acquire_timeout();
@@ -597,9 +600,15 @@ where
         let queued = tokio::time::timeout_at(deadline, self.transitions.clone().lock_owned())
             .await
             .map_err(|_| super::RuntimeError::TransitionQueueTimeout)?;
+        let process_fence = if let Some(scoped) = &self.scoped_transitions {
+            Some(tokio::time::timeout_at(deadline, scoped.process_fence.clone().write_owned())
+                .await.map_err(|_| super::RuntimeError::TransitionQueueTimeout)?)
+        } else {
+            None
+        };
         #[cfg(test)]
         self.test_transitions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(queued)
+        Ok(super::scoped_transitions::TransitionQueueGuard { _queue: queued, _process_fence: process_fence })
     }
 
     pub(super) async fn begin(&self) -> Result<Transaction<'static, DB>> {
@@ -626,7 +635,7 @@ where
     pub(super) async fn queue_budgeted_transition(
         &self,
         until: Option<tokio::time::Instant>,
-    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, super::probe_connections::ProbeConnection<DB>)> {
+    ) -> Result<(super::scoped_transitions::TransitionQueueGuard, super::probe_connections::ProbeConnection<DB>)> {
         let queued = self.queue_transition_until(until).await?;
         let connection = self.budgeted_connection(&self.transition_slot).await?;
         Ok((queued, connection))
@@ -636,7 +645,7 @@ where
     pub(super) async fn begin_on<'c>(
         &self,
         connection: &'c mut DB::Connection,
-        queued: tokio::sync::OwnedMutexGuard<()>,
+        queued: super::scoped_transitions::TransitionQueueGuard,
     ) -> Result<Transaction<'c, DB>> {
         let inner = DB::begin_on(connection).await?;
         Ok(Transaction::new(inner, self.history_budget, Some(queued), Some(self.history_wakes.clone())))
@@ -3160,7 +3169,7 @@ where
     async fn claim_on(
         &self,
         connection: &mut DB::Connection,
-        queued: tokio::sync::OwnedMutexGuard<()>,
+        queued: super::scoped_transitions::TransitionQueueGuard,
         body: &Value,
         kind: &str,
         protocol_version: &str,
@@ -3207,7 +3216,7 @@ where
     async fn replay_or_claim_on(
         &self,
         connection: &mut DB::Connection,
-        queued: tokio::sync::OwnedMutexGuard<()>,
+        queued: super::scoped_transitions::TransitionQueueGuard,
         body: &Value,
         kind: &str,
         protocol_version: &str,
@@ -3610,7 +3619,13 @@ where
         if DB::string(&worker, "task_queue")? != queue {
             return Err(refuse(StatusCode::CONFLICT, "task_queue_mismatch"));
         }
-        self.sweep_poll_receipts(tx).await?;
+        if tx.scope.is_some() {
+            if self.poll_sweeps.is_due(super::poll_sweeps::Kind::Receipts, self.poll_sweep_config.interval) {
+                return Err(super::RuntimeError::RequiresExclusiveTransition);
+            }
+        } else {
+            self.sweep_poll_receipts(tx).await?;
+        }
         // A concurrent duplicate may have leased since this poll began: the
         // binding row, locked here, makes it wait for that one's answer. Only
         // a workflow answer replays as a workflow claim; a multiplexed probe
@@ -3672,6 +3687,9 @@ where
         let build = worker_build::<DB>(&worker)?;
         let lease_at = now();
         let ready_at = now();
+        if tx.scope.is_some() && tx.claim_only.is_none() {
+            return Err(super::RuntimeError::RequiresExclusiveTransition);
+        }
         // Scoped claims select one row under the transition lock. An observed
         // workflow lease can be recovered under the usual expired-lease rule.
         // A carried continuation can only take its ready resumed task.
@@ -4583,6 +4601,30 @@ where
         checkpoint: Option<&super::scope_checkpoint::Checkpoint>,
         signal: Option<&super::signal_payloads::ResolvedSignal>,
     ) -> Result<Value> {
+        if let Some(scoped_config) = &self.scoped_transitions
+            && external.is_empty() && checkpoint.is_none() && signal.is_none()
+            && super::scoped_transitions::ordinary_local_completion(&body)
+        {
+            let owner = text(&body, "lease_owner")?;
+            if let Some(tx) = self.begin_scoped_task(task_id, owner, "workflow").await? {
+                let scoped = self.complete_or_checkpoint_in(task_id, body.clone(), transition_codec.clone(), Default::default(),
+                    worker.clone(), polling, limits, None, None, Some(tx), None).await;
+                let scoped = match scoped {
+                    Ok((Some(tx), answer)) => match tx.commit().await {
+                        Ok(()) => {
+                            scoped_config.local_completions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            self.wake.notify_waiters();
+                            return Ok(answer);
+                        }
+                        Err(error) => Err(error),
+                    },
+                    other => other.map(|(_, answer)| answer),
+                };
+                if !matches!(scoped, Err(super::RuntimeError::RequiresExclusiveTransition)) {
+                    return scoped;
+                }
+            }
+        }
         self.complete_or_checkpoint_in(task_id, body, transition_codec, external, worker, polling,
             limits, checkpoint, signal, None, None).await.map(|(_, answer)| answer)
     }
@@ -4815,6 +4857,9 @@ where
         let deferred = transaction.is_some();
         let mut tx = match transaction { Some(tx) => tx, None => self.begin().await? };
         let task = self.task_row(&mut tx, task_id).await?;
+        if tx.scope.is_some() {
+            tx.require_scoped_run(&DB::string(&task, "workflow_run_id")?)?;
+        }
         if DB::string(&task, "task_type")? != "workflow" {
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
         }
@@ -6563,6 +6608,7 @@ where
         payload: Value,
         dispatched: bool,
     ) -> Result<String> {
+        tx.require_scoped_run(run_id)?;
         tx.summary_changed(run_id);
         let task_id = id();
         // A task carries its run's priority and fairness tags, as in PHP.
@@ -6644,6 +6690,7 @@ where
     async fn advance_history_sequences(
         tx: &mut Transaction<'_, DB>, run_id: &str, count: usize,
     ) -> Result<Vec<i64>> {
+        tx.require_scoped_run(run_id)?;
         if count == 0 { return Ok(Vec::new()); }
         let count_i64 = i64::try_from(count)
             .map_err(|_| refuse(StatusCode::CONFLICT, "history_sequence_exhausted"))?;
@@ -6677,6 +6724,7 @@ where
     pub(super) async fn allocate_history_sequence(
         tx: &mut Transaction<'_, DB>, run_id: &str,
     ) -> Result<i64> {
+        tx.require_scoped_run(run_id)?;
         let sequence = Self::advance_history_sequence(tx, run_id).await?;
         tx.remember_history_sequence(run_id, sequence);
         Ok(sequence)

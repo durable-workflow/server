@@ -131,3 +131,15 @@ These are correct only because of the global lock today:
 4. Replace the global lock with instance locks behind that contract, then
    qualify deadline health under load and multi-node kills and restarts on all
    three database families.
+
+## Instance-scoped prototype
+
+On PostgreSQL and MySQL-family backends, `DW_NATIVE_INSTANCE_TRANSITIONS=1`
+allows two concurrent writers on independent root instances for eligible
+v2 activity continuations and plain local-activity completion. They take the
+shared form of the existing database fence, then lock the worker registration
+and the current instance. Other writes take the exclusive fence. An eligible
+attempt that needs a queue-wide poll or an exclusive maintenance operation
+rolls back before retrying on the ordinary path. SQLite keeps its original
+writer fence. The experiment reports successful scoped commits in operator
+metrics. The flag is disabled by default.

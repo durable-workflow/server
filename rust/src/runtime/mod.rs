@@ -99,6 +99,7 @@ mod prepared_local;
 mod memo_json;
 mod memo_limits;
 mod history_meter;
+mod scoped_transitions;
 mod standalone_activities;
 mod archive;
 pub mod backup_hold;
@@ -295,6 +296,9 @@ pub enum RuntimeError {
     /// turn (Server #1355). Answered like any unavailable storage.
     #[error("transition queue deadline exceeded")]
     TransitionQueueTimeout,
+    /// Internal handoff from a discarded instance-scoped transaction.
+    #[error("transition requires the database-wide writer fence")]
+    RequiresExclusiveTransition,
 }
 
 fn diagnostic_database_code(code: &str) -> Option<&str> {
@@ -333,7 +337,7 @@ impl RuntimeError {
             Self::Json(_) => "json",
             Self::Migration(_) => "migration",
             Self::TransitionQueueTimeout => "transition_queue_timeout",
-            Self::Refused { .. } | Self::Protocol { .. } | Self::ProtectedSignalValidation(_) => return None,
+            Self::Refused { .. } | Self::Protocol { .. } | Self::ProtectedSignalValidation(_) | Self::RequiresExclusiveTransition => return None,
         };
         let (code, number) = match self {
             Self::Database(sqlx::Error::Database(error)) => (
