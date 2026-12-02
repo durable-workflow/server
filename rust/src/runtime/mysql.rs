@@ -4739,6 +4739,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn workflow_deadline_settings_preserve_the_predecessor_catalog_order() {
+        for flavor in [Flavor::MySql, Flavor::MariaDb] {
+            let (_, predecessor) = flavor.earlier(flavor.version() - 1).unwrap();
+            let predecessor: Catalog = serde_json::from_str(&canonical(predecessor)).unwrap();
+            let mut current = flavor.expected().unwrap();
+            let index = current.iter().position(|(name, _)| name == "dw_namespace_workflow_deadline_limits").unwrap();
+            current.remove(index);
+            assert_eq!(current, predecessor);
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires the existing disposable mysql source suite"]
     async fn qualification_namespace_workflow_deadline_limits_upgrade_keeps_existing_deadlines() {
