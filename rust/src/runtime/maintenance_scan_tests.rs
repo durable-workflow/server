@@ -22,7 +22,7 @@ fn postgres_full_scan(line: &str) -> bool {
 /// by table scan or by full index scan.
 fn mysql_full_scan(plan: &serde_json::Value) -> bool {
     if let Some(table) = plan.get("table")
-        && RETAINED.contains(&table["table_name"].as_str().unwrap_or_default())
+        && matches!(table["table_name"].as_str(), Some(name) if RETAINED.contains(&name) || name == "e")
         && matches!(table["access_type"].as_str(), Some("ALL" | "index"))
     {
         return true;
@@ -131,6 +131,48 @@ store_methods! {
         let retained = Self::query(super::operator_metrics::RETENTION_CANDIDATES).bind(self.namespace.as_ref())
             .bind(DB::bind_time(now())).bind(5000_i64).bind(0_i64).fetch_all(&self.pool).await.unwrap();
         assert_eq!(retained.len(), 3000);
+        if DB::NAME == "MySQL" {
+            self.qualify_mysql_timeout_cleanup_backlog_plan().await;
+        }
+    }
+
+    async fn qualify_mysql_timeout_cleanup_backlog_plan(&self) {
+        let at = now();
+        let due = id();
+        let mut tx = self.begin().await.unwrap();
+        for position in 0..200 {
+            let is_due = position == 199;
+            let run = if is_due { due.clone() } else { id() };
+            let workflow = format!("cleanup-backlog-{position}");
+            let hard = is_due.then_some(at + Duration::minutes(1));
+            Self::query("INSERT INTO workflow_runs(id,workflow_instance_id,run_number,workflow_class,workflow_type,namespace,status,run_deadline_at) VALUES ($1,$2,1,'scan','scan',$3,'running',$4)")
+                .bind(&run).bind(workflow).bind(self.namespace.as_ref()).bind(DB::optional_time(hard))
+                .execute(&mut *tx).await.unwrap();
+            let empty = serde_json::json!({});
+            let started = if is_due {
+                serde_json::json!({"timeout_cleanup":{"work_deadlines":{"run":super::timeout_cleanup::iso(at - Duration::seconds(1))}}})
+            } else {
+                empty.clone()
+            };
+            Self::query("INSERT INTO workflow_history_events(id,workflow_run_id,sequence,event_type,payload) VALUES ($1,$2,1,'StartAccepted',$3),($4,$5,2,'WorkflowStarted',$6)")
+                .bind(id()).bind(&run).bind(DB::document(&empty))
+                .bind(id()).bind(&run).bind(DB::document(&started)).execute(&mut *tx).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        for table in ["workflow_runs", "workflow_history_events"] {
+            sqlx::query::<DB>(AssertSqlSafe(format!("ANALYZE TABLE {table}")))
+                .fetch_all(&self.pool).await.unwrap();
+        }
+        let stamp = super::timeout_cleanup::iso(at);
+        let explained = AssertSqlSafe(format!("EXPLAIN FORMAT=JSON {}", DB::statement(DB::TIMEOUT_CLEANUP_DUE)));
+        let plans = Self::plan_lines(sqlx::query::<DB>(explained)
+            .bind(stamp.as_str()).bind(stamp.as_str()).fetch_all(&self.pool).await.unwrap());
+        assert!(plans.iter().all(|line| !mysql_full_scan(&serde_json::from_str(line).unwrap())), "{plans:?}");
+        assert!(plans.iter().any(|line| line.contains("workflow_history_events_workflow_run_id_index")), "{plans:?}");
+        let selected = Self::query(DB::TIMEOUT_CLEANUP_DUE).bind(stamp.as_str()).bind(stamp.as_str())
+            .fetch_all(&self.pool).await.unwrap();
+        let ids: Vec<_> = selected.iter().map(|row| DB::string(row, "id").unwrap()).collect();
+        assert_eq!(ids, [due]);
     }
 }
 
