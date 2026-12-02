@@ -5556,7 +5556,7 @@ where
             let anchor = if direct {
                 super::wait_timeouts::OccurrenceAnchor::Legacy { open: false }
             } else {
-                Self::occurrence_anchor(tx, &run_id, command).await?
+                Self::occurrence_anchor(tx, &run_id, command, task).await?
             };
             // A queued task can replay an occurrence another task already
             // opened. Keep that unresolved wait and its original deadline.

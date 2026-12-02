@@ -412,7 +412,11 @@ async fn a_successful_update_wakes_an_unordered_wait_without_another_signal() {
         let workflow = "unordered-update-wake";
         let run = namespaces::start_scoped(&app, namespace, workflow).await;
         let first = claim(&app, namespace).await;
-        let open = anchored("unordered:0", 600, 600);
+        let open = if application == "unchanged" {
+            json!({"type":"open_condition_wait","condition_key":"unordered:0"})
+        } else {
+            anchored("unordered:0", 600, 600)
+        };
         let (status, body) = finish(&app, namespace, &first, json!([open.clone()])).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let (status, update) = request(&app, "POST", &format!("/api/workflows/{workflow}/update/set"),
@@ -445,6 +449,10 @@ async fn a_successful_update_wakes_an_unordered_wait_without_another_signal() {
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["run_status"], if application == "satisfied" { "completed" } else { "waiting" });
             assert_eq!(poll(&app, "deadline-worker", "workflow").await, Value::Null);
+            if application == "unchanged" {
+                let after = history(&app, namespace, &run).await;
+                assert_eq!(payloads(&after, "ConditionWaitOpened"), payloads(&events, "ConditionWaitOpened"));
+            }
         }
         runtime.close().await;
         database.remove().await;
