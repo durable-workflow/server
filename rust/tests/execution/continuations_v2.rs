@@ -145,7 +145,8 @@ async fn assert_declined(app: &Router, seed: &Seed, body: Value, reason: &str) -
     assert_eq!(&after[..before.len()], &before[..], "{reason}");
     let added = &after[before.len()..];
     assert_eq!(added.iter().filter(|kind| *kind == "ActivityCompleted").count(), 1, "{reason}: {added:?}");
-    assert!(!added.iter().any(|kind| kind == "TimerScheduled"), "{reason}: no speculative command: {added:?}");
+    assert!(!added.iter().any(|kind| matches!(kind.as_str(), "TimerScheduled" | "ActivityScheduled")),
+        "{reason}: no speculative command: {added:?}");
     let (status, retry) = continue_v2(app, seed, body).await;
     assert_eq!(status, StatusCode::OK, "{reason}: {retry}");
     assert_eq!(retry["recorded"], false, "{retry}");
@@ -338,9 +339,12 @@ async fn proof_declines_keep_the_ordinary_completion_in_order() {
     // A signal committed first waits for the next workflow task; its event
     // moved the history past the worker's cache.
     let signalled = seed(&app, "v2-signalled", "v2-signalled", schedule()).await;
-    let (status, sent) = request(&app, "POST", "/api/workflows/v2-signalled/signal/note", json!([1])).await;
+    let other_runtime = database.open().await.unwrap();
+    let other_node = router(other_runtime.clone());
+    let (status, sent) = request(&other_node, "POST", "/api/workflows/v2-signalled/signal/note", json!([1])).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{sent}");
-    assert_declined(&app, &signalled, v2_body(&signalled, timer(), "v2-signalled"), "history_changed").await;
+    assert_declined(&app, &signalled, v2_body(&signalled, schedule(), "v2-signalled"), "history_changed").await;
+    other_runtime.close().await;
 
     // A cache behind the Server, and the right boundary with another event.
     let behind = seed(&app, "v2-behind", "v2-behind", schedule()).await;
@@ -401,24 +405,27 @@ async fn a_pending_workflow_task_or_update_declines() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
+    let other_runtime = database.open().await.unwrap();
+    let other_node = router(other_runtime.clone());
     update_worker(&app, "v2-pending").await;
     update_worker(&app, "v2-update").await;
     // An accepted update is delivered by a workflow task the run now waits on.
     let pending = seed(&app, "v2-pending", "v2-pending", schedule()).await;
-    accept_update(&app, "v2-pending").await;
-    let mut body = v2_body(&pending, timer(), "v2-pending");
+    accept_update(&other_node, "v2-pending").await;
+    let mut body = v2_body(&pending, schedule(), "v2-pending");
     body["workflow_poll"]["worker_id"] = json!("someone-else");
     assert_declined(&app, &pending, body, "pending_workflow_task").await;
 
     let updated = seed(&app, "v2-update", "v2-update", schedule()).await;
-    accept_update(&app, "v2-update").await;
+    accept_update(&other_node, "v2-update").await;
     // Leave the accepted update without its workflow task, so the update is
     // the first reason.
     database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_tasks SET status='completed' WHERE workflow_run_id='{}' AND task_type='workflow' AND status='ready'",
         updated.activity["run_id"].as_str().unwrap()))).await;
-    let mut body = v2_body(&updated, timer(), "v2-update");
+    let mut body = v2_body(&updated, schedule(), "v2-update");
     body["workflow_poll"]["worker_id"] = json!("someone-else");
     assert_declined(&app, &updated, body, "pending_update").await;
+    other_runtime.close().await;
     runtime.close().await;
     database.remove().await;
 }
@@ -473,6 +480,9 @@ async fn an_exact_retry_rereads_the_tail_and_replays_only_a_live_lease() {
     assert_eq!(status, StatusCode::OK, "{done}");
     assert_eq!(done["continuation"]["outcome"], "accepted", "{done}");
 
+    runtime.close().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
     let before = table_counts(&database).await;
     let (status, retry) = continue_v2(&app, &seeded, body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{retry}");
