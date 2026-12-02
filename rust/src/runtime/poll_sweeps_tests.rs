@@ -163,6 +163,14 @@ store_methods! {
         self.sweep_poll_receipts(&mut tx).await.unwrap();
         tx.commit().await.unwrap();
         assert_eq!(self.poll_work_count("SELECT COUNT(*) FROM dw_poll_receipts").await, 13);
+
+        // Even without its own receipt or ready activity, this poll must
+        // take a writer turn to run the due physical sweep.
+        self.poll_sweeps = Arc::new(Sweeps::default());
+        let empty = self.poll(json!({"worker_id":"bounds-worker","task_queue":"bounds",
+            "poll_request_id":id(),"timeout_seconds":0}), "activity", "1.20").await.unwrap();
+        assert_eq!(empty["poll_status"], "empty");
+        assert_eq!(self.poll_work_count("SELECT COUNT(*) FROM dw_poll_receipts").await, 6);
         #[cfg(debug_assertions)]
         self.qualify_empty_activity_first_probe().await;
     }
@@ -182,7 +190,7 @@ store_methods! {
         let before = self.test_transitions.load(Relaxed);
         let same_namespace = self.in_namespace(self.namespace.as_ref());
         let body = json!({"worker_id":"bounds-worker","task_queue":"bounds",
-            "poll_request_id":request,"timeout_seconds":10});
+            "poll_request_id":request,"timeout_seconds":20});
         let mut immediate = body.clone();
         immediate["timeout_seconds"] = json!(0);
         let empty = self.poll(immediate, "activity", "1.20").await.unwrap();
@@ -203,10 +211,26 @@ store_methods! {
         }), Arc::new(tokio::sync::Semaphore::new(1)), BTreeMap::new(), None,
             super::carried_polls::Config{protocol:Some("1.20"),pages:Default::default(),default_wait:30},
             Default::default(), None, None).await.unwrap();
+
+        // The immediate poll has read the absent receipt, but not the live
+        // task. Let the held poll win the same request and commit its lease
+        // before the immediate poll reads task readiness.
+        let between_reads = pause_workflow_poll(&request, PollPoint::ActivityReceiptRead);
+        let mut same_namespace = self.in_namespace(self.namespace.as_ref());
+        // The two probes model different nodes, so the paused reader must
+        // not consume the only read permit of the poll committing the lease.
+        same_namespace.probe_slots = super::probe_connections::slots(self.pool.options().get_max_connections());
+        let mut immediate = body.clone();
+        immediate["timeout_seconds"] = json!(0);
+        let duplicate = tokio::spawn(async move { same_namespace.poll(immediate, "activity", "1.20").await });
+        tokio::time::timeout(Duration::from_secs(5), between_reads.reached).await.unwrap().unwrap();
         pause.release.send(()).unwrap();
         let leased = tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap().unwrap();
         assert_eq!(leased["poll_status"], "leased");
         assert!(completion["created_task_ids"].as_array().unwrap().contains(&leased["task"]["task_id"]));
+        between_reads.release.send(()).unwrap();
+        let duplicate = tokio::time::timeout(Duration::from_secs(5), duplicate).await.unwrap().unwrap().unwrap();
+        assert_eq!(duplicate["task"], leased["task"]);
         let replay = self.poll(body, "activity", "1.20").await.unwrap();
         assert_eq!(replay["task"], leased["task"]);
     }

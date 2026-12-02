@@ -13,7 +13,7 @@ use sqlx::{
 
 use super::{Result, refuse};
 
-pub const VERSION: i64 = 22;
+pub const VERSION: i64 = 23;
 pub const CATALOG_QUERY: &str = include_str!("postgres-catalog.sql");
 type Catalog = Vec<(String, String, Json<Value>)>;
 
@@ -54,12 +54,30 @@ pub(super) const FIRST_TASK_CANDIDATES_SQL: &str = postgres_task_candidates_sql!
 fn migrator() -> &'static Migrator {
     static MIGRATOR: OnceLock<Migrator> = OnceLock::new();
     MIGRATOR.get_or_init(|| {
+        let previous = retained_v22_migrator().iter().next().expect("released PostgreSQL migration");
+        let step = step(previous.version).expect("workflow deadline columns step");
+        let sql = format!("{}\n{step}", previous.sql.as_ref());
+        let description = format!("{} and wider workflow deadline columns", previous.description);
+        let mut migrations = Migrator::with_migrations(vec![Migration::new(
+            VERSION, description.into(), MigrationType::Simple, sqlx::AssertSqlSafe(sql).into_sql_str(), false,
+        )]);
+        // The caller's transaction-scoped PostgreSQL advisory lock covers
+        // the pre-migration recheck, ledger, DDL and marker together.
+        migrations.set_locking(false);
+        migrations
+    })
+}
+
+// Preserve the released schema-21 bootstrap byte for byte.
+fn retained_v22_migrator() -> &'static Migrator {
+    static MIGRATOR: OnceLock<Migrator> = OnceLock::new();
+    MIGRATOR.get_or_init(|| {
         let previous = retained_v21_migrator().iter().next().expect("released PostgreSQL migration");
         let step = step(previous.version).expect("namespace activity defaults step");
         let sql = format!("{}\n{step}", previous.sql.as_ref());
         let description = format!("{} and namespace activity defaults", previous.description);
         let mut migrations = Migrator::with_migrations(vec![Migration::new(
-            VERSION, description.into(), MigrationType::Simple, sqlx::AssertSqlSafe(sql).into_sql_str(), false,
+            22, description.into(), MigrationType::Simple, sqlx::AssertSqlSafe(sql).into_sql_str(), false,
         )]);
         // The caller's transaction-scoped PostgreSQL advisory lock covers
         // the pre-migration recheck, ledger, DDL and marker together.
@@ -387,6 +405,7 @@ fn earlier_migration(version: i64) -> Option<(&'static Migration, &'static str)>
     static V13: OnceLock<Migration> = OnceLock::new();
     static V14: OnceLock<Migration> = OnceLock::new();
     match version {
+        22 => retained_v22_migrator().iter().next().map(|migration| (migration, include_str!("../../migrations/postgres/0022_catalog.json"))),
         21 => retained_v21_migrator().iter().next().map(|migration| (migration, include_str!("../../migrations/postgres/0021_catalog.json"))),
         20 => retained_v20_migrator().iter().next().map(|migration| (migration, include_str!("../../migrations/postgres/0020_catalog.json"))),
         19 => retained_v19_migrator().iter().next().map(|migration| (migration, include_str!("../../migrations/postgres/0019_catalog.json"))),
@@ -593,6 +612,7 @@ fn earlier_migration(version: i64) -> Option<(&'static Migration, &'static str)>
 /// The step file that moves a native database from `version` to the next.
 fn step(version: i64) -> Option<&'static str> {
     match version {
+        22 => Some(include_str!("../../migrations/postgres/0023_widen_workflow_deadline_columns.sql")),
         21 => Some(include_str!("../../migrations/postgres/0022_namespace_activity_defaults.sql")),
         20 => Some(include_str!("../../migrations/postgres/0021_same_run_fence_index.sql")),
         19 => Some(include_str!("../../migrations/postgres/0020_child_summary_checkpoints.sql")),
@@ -640,7 +660,7 @@ pub(super) fn native_relations_sql() -> Result<String> {
                 "\n",
                 include_str!("../../migrations/postgres/0013_task_queue_pauses.sql"),
                 "\n",
-                include_str!("../../migrations/postgres/0014_command_intents.sql"), "\n", include_str!("../../migrations/postgres/0015_schedule_dispatch_summary.sql"), "\n", include_str!("../../migrations/postgres/0016_external_storage_bindings.sql"), "\n", include_str!("../../migrations/postgres/0017_child_supervisions.sql"), "\n", include_str!("../../migrations/postgres/0018_maintenance_scan_indexes.sql"), "\n", include_str!("../../migrations/postgres/0019_workflow_task_lease_loss.sql"), "\n", include_str!("../../migrations/postgres/0020_child_summary_checkpoints.sql"), "\n", include_str!("../../migrations/postgres/0021_same_run_fence_index.sql"), "\n", include_str!("../../migrations/postgres/0022_namespace_activity_defaults.sql")
+                include_str!("../../migrations/postgres/0014_command_intents.sql"), "\n", include_str!("../../migrations/postgres/0015_schedule_dispatch_summary.sql"), "\n", include_str!("../../migrations/postgres/0016_external_storage_bindings.sql"), "\n", include_str!("../../migrations/postgres/0017_child_supervisions.sql"), "\n", include_str!("../../migrations/postgres/0018_maintenance_scan_indexes.sql"), "\n", include_str!("../../migrations/postgres/0019_workflow_task_lease_loss.sql"), "\n", include_str!("../../migrations/postgres/0020_child_summary_checkpoints.sql"), "\n", include_str!("../../migrations/postgres/0021_same_run_fence_index.sql"), "\n", include_str!("../../migrations/postgres/0022_namespace_activity_defaults.sql"), "\n", include_str!("../../migrations/postgres/0023_widen_workflow_deadline_columns.sql")
         ),
     )
 }
@@ -804,7 +824,7 @@ pub(super) async fn verify(connection: &mut PgConnection) -> Result<()> {
     // from SQL text. It retains types, precision, defaults, indexes, foreign
     // keys and sequence ownership while excluding live rows/sequence values.
     let expected: Catalog =
-        serde_json::from_str(include_str!("../../migrations/postgres/0022_catalog.json"))?;
+        serde_json::from_str(include_str!("../../migrations/postgres/0023_catalog.json"))?;
     let actual = catalog(connection).await?;
     if actual != expected {
         return Err(refuse(
@@ -1045,6 +1065,27 @@ mod tests {
         assert!(!earlier_migration(20).unwrap().0.sql.as_ref().contains("dw_workflow_tasks_run_fence"));
         assert_eq!(migrator().iter().next().unwrap().sql.as_ref()
             .matches("CREATE INDEX dw_workflow_tasks_run_fence ON public.workflow_tasks USING btree (workflow_run_id, task_type, status);").count(), 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the existing disposable postgres source suite"]
+    async fn qualification_wide_workflow_deadline_upgrade_preserves_prior_values() {
+        let db = Database::new().await;
+        version_database(&db, 22).await;
+        let mut connection = db.connection().await;
+        sqlx::query("INSERT INTO workflow_instances(id,workflow_type,workflow_class,execution_timeout_seconds) VALUES ('old-instance','echo','echo',2147483647)")
+            .execute(&mut connection).await.unwrap();
+        sqlx::query("INSERT INTO workflow_runs(id,workflow_instance_id,run_number,workflow_type,workflow_class,status,run_timeout_seconds,run_deadline_at) VALUES ('old-deadline','old-instance',1,'echo','echo','pending',2147483647,'2030-01-01 02:03:04.123456')")
+            .execute(&mut connection).await.unwrap();
+        connection.close().await.unwrap();
+        assert_eq!(PostgresStorage::upgrade(db.options.clone()).await.unwrap(), 22);
+        PostgresStorage::check(db.options.clone()).await.unwrap();
+        let mut connection = db.connection().await;
+        let stored: (i64, i64, bool) = sqlx::query_as("SELECT i.execution_timeout_seconds,r.run_timeout_seconds,r.run_deadline_at='2030-01-01 02:03:04.123456' FROM workflow_runs r JOIN workflow_instances i ON i.id=r.workflow_instance_id WHERE r.id='old-deadline'")
+            .fetch_one(&mut connection).await.unwrap();
+        assert_eq!(stored, (2_147_483_647, 2_147_483_647, true));
+        connection.close().await.unwrap();
+        db.remove().await;
     }
 
     #[tokio::test]

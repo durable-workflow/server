@@ -312,6 +312,14 @@ moves to `rust-upgrading`, which every node refuses
 resumes an interrupted upgrade. Anything else is refused before any change.
 There is no downgrade: restore the backup to go back.
 
+The workflow deadline storage upgrade widens PostgreSQL duration columns to
+`bigint` and MySQL/MariaDB deadline columns to `DATETIME(6)`. SQLite's deadline
+storage needs no schema change. MySQL and MariaDB copy the entire
+`workflow_runs` table in UTC while the upgrade fence refuses runtime writes.
+Keep nodes stopped throughout that copy and allow disk space for the copied
+table and indexes. If the command stops after the table copy commits, a repeat
+verifies the converted table and finishes the ledger, without copying again.
+
 Upgradable versions: 7 (`3.0.0-rc.1`, `3.0.0-rc.2`) to 8. Released step
 files never change; `0007_checksum.txt` pins the version 7 migration each
 backend recorded.

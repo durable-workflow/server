@@ -3,6 +3,8 @@
 set -euo pipefail
 profile=tests/Fixtures/ServerParityProfiles/published-sdk-patch-replay
 adapter=scripts/conformance/server-parity/published-sdk-patch
+image=$(jq -er '.server.images["linux/amd64"] | sub("^durableworkflow/server@"; "ghcr.io/durable-workflow/server@")' "$profile/artifacts.json")
+bash scripts/ci/pull-images.sh "$image"
 mkdir -p sdk-cargo sdk-target published-sdk-adapters/python-packages
 docker run --rm --user="$(id -u):$(id -g)" --cpus=2 --memory=2g --memory-swap=2g \
   -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS=2 \
@@ -19,8 +21,7 @@ docker run --rm --user="$(id -u):$(id -g)" --cpus=1 --memory=512m --memory-swap=
   sh /source/scripts/ci/patched-pip.sh install --disable-pip-version-check --no-cache-dir --no-compile --only-binary=:all: --require-hashes \
   --target /adapters/python-packages --report /adapters/python-install-report.json \
   -r "/source/$adapter/requirements.txt" > published-sdk-adapters/python-install.txt 2>&1
-image=$(jq -r '.server.images["linux/amd64"] | sub("^durableworkflow/server@"; "ghcr.io/durable-workflow/server@")' "$profile/artifacts.json")
-docker run --rm --user="$(id -u):$(id -g)" --network=none --entrypoint node \
+docker run --rm --pull=never --user="$(id -u):$(id -g)" --network=none --entrypoint node \
   -v "$PWD:/source:ro" -v "$PWD/published-sdk-adapters:/adapters" -w /source "$image" \
   scripts/conformance/server-parity/published-sdk-patch/identity.mjs /adapters "$profile/artifacts.json"
 git rev-parse HEAD > published-sdk-adapters/runner-revision.txt

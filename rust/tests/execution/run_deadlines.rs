@@ -172,3 +172,26 @@ async fn reports_before_a_deadline_are_acknowledged() {
         assert!(events_of(&history, "WorkflowTimedOut").is_empty(), "{history}");
     }
 }
+
+#[tokio::test]
+async fn fresh_workflow_start_persists_the_full_workflow_deadline_range() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    let (admitted, refused) = (3_153_600_000, 3_153_600_001);
+    let body = |id: &str, field: &str, seconds: i64| json!({
+        "workflow_id":id,"workflow_type":"echo","task_queue":"test","input":envelope(Payload::Array(vec![])),
+        (field):seconds,
+    });
+    for field in ["execution_timeout_seconds", "run_timeout_seconds"] {
+        let allowed = format!("allowed-{field}");
+        let (status, started) = request(&app, "POST", "/api/workflows", body(&allowed, field, admitted)).await;
+        assert_eq!(status, StatusCode::CREATED, "{started}");
+        let history = run_history(&app, &json!(allowed), &started["run_id"]).await;
+        assert_eq!(events_of(&history, "WorkflowStarted")[0]["payload"][field], admitted);
+        let id = format!("refused-{field}");
+        let (status, response) = request(&app, "POST", "/api/workflows", body(&id, field, refused)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+        let (status, response) = request(&app, "GET", &format!("/api/workflows/{id}"), Value::Null).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+    }
+}

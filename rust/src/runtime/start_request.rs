@@ -3,6 +3,7 @@
 use super::laravel_validation::{Rule, failure_messages, rule_errors};
 use super::{Result, refuse};
 use axum::http::StatusCode;
+use chrono::Datelike;
 use serde_json::Value;
 
 /// A start request after PHP's validation, with PHP's defaults applied.
@@ -152,6 +153,37 @@ pub(super) fn validate(body: &Value) -> Result<StartRequest> {
         fairness_key: text(body, "fairness_key").map(|key| key.to_lowercase()),
         fairness_weight: whole(body, "fairness_weight").unwrap_or(1),
     })
+}
+
+/// Reject a duration the current storage cannot persist before writing a
+/// workflow. The API maximum is independently enforced during validation.
+pub(super) fn persisted_deadline<DB: super::backend::Backend>(
+    started_at: chrono::DateTime<chrono::Utc>,
+    seconds: Option<i64>,
+    field: &'static str,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+    let Some(seconds) = seconds else { return Ok(None) };
+    let deadline = chrono::Duration::try_seconds(seconds).and_then(|duration| started_at.checked_add_signed(duration));
+    let limit = (DB::NAME == "MySQL" && deadline.is_some_and(|value| !(1000..=9999).contains(&value.year())))
+        .then_some("1000–9999 UTC");
+    if let (Some(deadline), None) = (deadline, limit) {
+        return Ok(Some(deadline));
+    }
+    Err(super::RuntimeError::Protocol {
+        status: StatusCode::UNPROCESSABLE_ENTITY,
+        response: serde_json::json!({"reason":"workflow_timeout_storage_range", "field":field, "storage_limit":limit,
+            "message":format!("The {field} field exceeds the database's workflow deadline range.")}),
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn the_mysql_storage_guard_uses_the_utc_datetime_boundary() {
+    let now = chrono::DateTime::from_timestamp(253_402_300_798, 0).unwrap();
+    assert_eq!(persisted_deadline::<sqlx::MySql>(now, Some(1), "run_timeout_seconds").unwrap()
+        .unwrap().timestamp(), 253_402_300_799);
+    assert!(matches!(persisted_deadline::<sqlx::MySql>(now, Some(2), "run_timeout_seconds"),
+        Err(super::RuntimeError::Protocol { status: StatusCode::UNPROCESSABLE_ENTITY, .. })));
 }
 
 /// `PayloadEnvelopeResolver::looksLikeEnvelope`, with the external payload

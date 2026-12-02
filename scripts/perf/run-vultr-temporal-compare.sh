@@ -36,6 +36,7 @@ BACKENDS="${DW_RACE_BACKENDS:-sqlite,mysql,pgsql}"
 REPS="${DW_RACE_REPS:-5}"
 WORKFLOWS="${DW_RACE_WORKFLOWS:-200}"
 SERVER_REF="${DW_RACE_SERVER_REF:-}"
+GROUP_COMMIT_ABBA="${DW_RACE_GROUP_COMMIT_ABBA:-0}"
 ARTIFACT_DIR="${DW_RACE_ARTIFACT_DIR:-build/temporal-compare}"
 LABEL_PREFIX="dw-temporal-compare"
 SSH_USER="perf"
@@ -88,6 +89,18 @@ if [[ "$MODE" == race ]]; then
   if [[ ! "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]; then
     fail_input "GITHUB_SHA must be a full lowercase commit SHA."
   fi
+  if [[ "$GROUP_COMMIT_ABBA" != 0 && "$GROUP_COMMIT_ABBA" != 1 ]]; then
+    fail_input "DW_RACE_GROUP_COMMIT_ABBA must be 0 or 1."
+  fi
+  if [[ "$GROUP_COMMIT_ABBA" == 1 ]]; then
+    if [[ "${GITHUB_EVENT_NAME:-}" != workflow_dispatch || -z "$SERVER_REF" ]]; then
+      fail_input "Commit batching needs a manual dispatch and an explicit Native source SHA."
+    fi
+    if [[ "$TARGET_PLAN" != vhp-2c-4gb-amd || "$BACKENDS" != mysql || "$RACES" != five-steps,five-local-steps ||
+          "$REPS" != 3 || "$WORKFLOWS" != 200 || "$MAX_VM_MINUTES" != 120 ]]; then
+      fail_input "Commit batching requires the reviewed MySQL A/B/B/A workload and 120-minute cap."
+    fi
+  fi
   SERVER_REF="${SERVER_REF:-$GITHUB_SHA}"
   if [[ ! "$SERVER_REF" =~ ^[0-9a-f]{40}$ ]]; then
     fail_input "DW_RACE_SERVER_REF must be a full lowercase commit SHA."
@@ -128,10 +141,17 @@ if [[ "$MODE" == race ]]; then
   # workflows. A race runs Temporal twice around the native backends.
   race_count=$(tr ',' '\n' <<<"$RACES" | wc -l)
   backend_count=$(tr ',' '\n' <<<"$BACKENDS" | wc -l)
-  EXPECTED_MINUTES=$(awk -v r="$race_count" -v b="$backend_count" -v reps="$REPS" -v w="$WORKFLOWS" \
-    'BEGIN { m = 40 + r * (b + 2) * (2 + reps * 1.5 * w / 200); printf "%d", (m == int(m)) ? m : int(m) + 1 }')
+  slots=$((backend_count + 2))
+  if [[ "$GROUP_COMMIT_ABBA" == 1 ]]; then
+    slots=4
+  fi
+  EXPECTED_MINUTES=$(awk -v r="$race_count" -v slots="$slots" -v reps="$REPS" -v w="$WORKFLOWS" \
+    'BEGIN { m = 40 + r * slots * (2 + reps * 1.5 * w / 200); printf "%d", (m == int(m)) ? m : int(m) + 1 }')
   if ((EXPECTED_MINUTES + COPY_MINUTES + TEARDOWN_MINUTES > MAX_VM_MINUTES)); then
     fail_input "Expected ${EXPECTED_MINUTES} minutes plus $((COPY_MINUTES + TEARDOWN_MINUTES)) for copying and teardown exceeds DW_RACE_MAX_VM_MINUTES=${MAX_VM_MINUTES}."
+  fi
+  if [[ "$GROUP_COMMIT_ABBA" == 1 ]] && awk -v amount="$MAX_SPEND_USD" 'BEGIN { exit !(amount > 0.35) }'; then
+    fail_input "Commit batching has a maximum campaign ceiling of \$0.35."
   fi
   target_price="$(hourly_price "$TARGET_PLAN")"
   driver_price="$(hourly_price "$DRIVER_PLAN")"
@@ -547,6 +567,10 @@ read -r DRIVER_PRIVATE DRIVER_MAC <<<"$(private_address "$DRIVER_ID")"
 log "Target $TARGET_ID private $TARGET_PRIVATE; driver $DRIVER_ID private $DRIVER_PRIVATE"
 
 if [[ "$DRY_RUN" == 1 ]]; then
+  experiment_flag=""
+  if [[ "$GROUP_COMMIT_ABBA" == 1 ]]; then
+    experiment_flag=" --group-commit-abba --cargo-build-jobs 2"
+  fi
   cat >&2 <<EOF
 DRY-RUN remote steps (no SSH in a dry run):
   wait for SSH and cloud-init on target $TARGET_IP and driver $DRIVER_IP
@@ -557,7 +581,7 @@ DRY-RUN remote steps (no SSH in a dry run):
     python3 scripts/perf/temporal_compare.py run --output ~/race-out --races $RACES --backends $BACKENDS \\
       --reps $REPS --workflows $WORKFLOWS --native-source ~/server-under-test \\
       --target-docker-host ssh://$SSH_USER@$TARGET_PRIVATE --target-bind $TARGET_PRIVATE --target-address $TARGET_PRIVATE \\
-      --target-plan $TARGET_PLAN --driver-plan $DRIVER_PLAN --region $REGION --run-id $GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT --guest-process-diagnostics
+      --target-plan $TARGET_PLAN --driver-plan $DRIVER_PLAN --region $REGION --run-id $GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT --guest-process-diagnostics${experiment_flag}
   copy ~/race-out from the driver to $ARTIFACT_DIR
 EOF
   log "Dry run complete; the exit trap now shows the delete and verify calls"
@@ -689,17 +713,24 @@ set +e
 remote_bash_until "$RACE_END" "$DRIVER_IP" "$remaining" "$TARGET_PRIVATE" "$RACES" "$BACKENDS" "$REPS" "$WORKFLOWS" \
   "$TARGET_PLAN" "$DRIVER_PLAN" "$REGION" "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
   "${GITHUB_REPOSITORY:-}" "${GITHUB_REF:-}" "$GITHUB_SHA" "${GITHUB_WORKFLOW:-}" "${GITHUB_EVENT_NAME:-}" \
-  "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "${GITHUB_JOB:-}" "vultr-$DRIVER_ID" <<'REMOTE'
+  "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "${GITHUB_JOB:-}" "vultr-$DRIVER_ID" \
+  "$GROUP_COMMIT_ABBA" <<'REMOTE'
 set -euo pipefail
 export GITHUB_REPOSITORY="${11}" GITHUB_REF="${12}" GITHUB_SHA="${13}" GITHUB_WORKFLOW="${14}" \
   GITHUB_EVENT_NAME="${15}" GITHUB_RUN_ID="${16}" GITHUB_RUN_ATTEMPT="${17}" GITHUB_JOB="${18}" \
   RUNNER_NAME="${19}" RUNNER_OS=Linux RUNNER_ARCH=X64
 cd "$HOME/server"
+build_jobs=4
+experiment=()
+if [[ "${20}" == 1 ]]; then
+  build_jobs=2
+  experiment=(--group-commit-abba)
+fi
 timeout --signal=TERM --kill-after=60 "$1" python3 scripts/perf/temporal_compare.py run \
   --output "$HOME/race-out" --races "$3" --backends "$4" --reps "$5" --workflows "$6" \
   --native-source "$HOME/server-under-test" --target-docker-host "ssh://perf@$2" \
   --target-bind "$2" --target-address "$2" --target-plan "$7" --driver-plan "$8" --region "$9" \
-  --run-id "${10}" --cargo-build-jobs 4 --guest-process-diagnostics
+  --run-id "${10}" --cargo-build-jobs "$build_jobs" --guest-process-diagnostics "${experiment[@]}"
 REMOTE
 race_status=$?
 set -e
