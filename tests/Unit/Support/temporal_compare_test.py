@@ -395,6 +395,23 @@ class GroupCommitSummaryTest(unittest.TestCase):
             self.assertEqual(["build failed"], rebuilt["failures"])
             self.assertIsNone(rebuilt["races"]["five-steps"]["batch_to_baseline"])
 
+    def test_rebuilt_summary_keeps_idle_observation_separate_from_timed_repetitions(self):
+        idle = rep(0.25)
+        self.slots[0]["idle"] = idle
+        summary = tc.group_commit_summary(self.config, {}, self.slots, [])
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            (output / "summary.json").write_text(json.dumps(summary))
+            reps = output / "reps"
+            reps.mkdir()
+            for index, entry in enumerate(self.slots[0]["reps"], 1):
+                (reps / f"five-steps-0-native-mysql-rep{index}.json").write_text(json.dumps(entry))
+            self.assertEqual(0, tc.summarize_command(Namespace(output=directory)))
+            rebuilt = json.loads((output / "summary.json").read_text())
+        first = rebuilt["races"]["five-steps"]["slots"][0]
+        self.assertEqual(idle, first["idle"])
+        self.assertEqual(3, first["summary"]["clean_reps"])
+
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("ssh-keygen") and shutil.which("bash"), "needs bash, jq and ssh-keygen")
 class ControllerTest(unittest.TestCase):

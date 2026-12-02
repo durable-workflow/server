@@ -1105,12 +1105,16 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
             (output / "reps" / f"{label}-{name}.json").write_text(json.dumps(rep, indent=2) + "\n")
             return rep
 
+        variant = record.get("variant")
+        if variant is not None:
+            record["idle"] = batch("idle", 1)
+            if not record["idle"].get("ok"):
+                raise RuntimeError("idle workflow failed: " + "; ".join(record["idle"].get("errors", [])[:3]))
         if config["warmup_workflows"]:
             record["warmup"] = batch("warmup", config["warmup_workflows"])
             if not record["warmup"].get("ok"):
                 raise RuntimeError("warmup failed: " + "; ".join(record["warmup"].get("errors", [])[:3]))
-        variant = record.get("variant")
-        # Only commits observed during the timed repetitions qualify the arm.
+        # Exclude the idle workflow and warmup from measured grouping counts.
         before = read_group_counts(target, target_compose, variant, target_project) if variant is not None else None
         for rep in range(1, config["reps"] + 1):
             result = batch(f"rep{rep}", config["workflows"])
@@ -1327,8 +1331,9 @@ def summarize_command(args: argparse.Namespace) -> int:
         for slot in slots:
             slot["variant"] = GROUP_COMMIT_ORDER[slot["slot"]]
             original = original_slots.get((slot["race"], slot["slot"]), {})
-            if "commits_by_members_1_to_4" in original:
-                slot["commits_by_members_1_to_4"] = original["commits_by_members_1_to_4"]
+            for field in ("idle", "commits_by_members_1_to_4"):
+                if field in original:
+                    slot[field] = original[field]
     builder = group_commit_summary if grouped else build_summary
     renderer = render_group_commit_summary if grouped else render_summary
     summary = builder(previous["config"], previous["provenance"], slots, previous["failures"])
