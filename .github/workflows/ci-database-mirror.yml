@@ -1,0 +1,47 @@
+name: Mirror pinned CI database images
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-database-mirror
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'durable-workflow/server' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: github-release
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Copy exact upstream images into private GHCR packages
+        env:
+          CI_REGISTRY_TOKEN: ${{ github.token }}
+        run: scripts/ci/mirror-ci-database-images.sh publish
+
+  verify:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Check copied manifests and pull by digest
+        run: scripts/ci/mirror-ci-database-images.sh verify
