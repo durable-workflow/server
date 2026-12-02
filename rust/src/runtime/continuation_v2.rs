@@ -13,7 +13,7 @@ use super::continuation::{COMMANDS, MAX_COMMANDS, exact_fields, identifier};
 use super::continuation_tail::{BUDGET_REASONS, Tail};
 use super::store::TransitionPermit;
 use super::transaction::Transaction;
-use super::writer_queue::Admission;
+use super::writer_queue::{Admission, MAX_GROUP_TURNS};
 use std::{collections::BTreeSet, sync::Arc};
 use tokio::sync::{Semaphore, oneshot};
 use super::{Result, refuse};
@@ -52,7 +52,6 @@ pub(crate) struct Request {
     pub(super) commands: Vec<Value>,
 }
 
-const MAX_GROUP_TURNS: usize = 4;
 
 pub(super) struct QueuedV2Turn {
     namespace: Arc<str>,
@@ -381,6 +380,11 @@ store_methods! {
             let (tx, staged) = self.stage_queued_v2(tx, work, delivery.polling()).await?;
             self.commit_v2_turn(tx, staged, delivery.polling()).await
         }.await;
+        if result.as_ref().is_ok_and(|answer| answer["recorded"] == true)
+            && let Some(queue) = &self.grouped_transitions
+        {
+            queue.record_commit(&self.namespace, 1);
+        }
         let _ = delivery.reply.send(result);
     }
 
@@ -437,6 +441,10 @@ store_methods! {
             self.history_wakes.committed(&changed_runs);
         }
         let durable = committed.is_ok();
+        if durable && let Some(queue) = &self.grouped_transitions {
+            let members = answers.iter().filter(|(_, result)| matches!(result, Ok(StagedAnswer::Recorded(_)))).count();
+            queue.record_commit(&self.namespace, members);
+        }
         // A replay can wait for a carried poll after COMMIT. Let other members
         // return their own receipts while that delivery runs.
         futures_util::future::join_all(answers.into_iter().map(|(delivery, result)| async move {

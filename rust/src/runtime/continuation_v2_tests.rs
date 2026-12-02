@@ -191,6 +191,8 @@ store_methods! {
                 }
                 assert_eq!(store.staged_v2_receipt_count(&id).await, i64::from(!abort && index != 1));
             }
+            assert_eq!(queue.committed_groups(&store.namespace), [0, 1, 0, 0]);
+            assert_eq!(queue.committed_groups("another-namespace"), [0; 4]);
         }
     }
 

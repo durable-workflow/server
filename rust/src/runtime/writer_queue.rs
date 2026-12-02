@@ -1,18 +1,21 @@
 //! A FIFO for the experimental continuation group-commit path. A leader
 //! collects already waiting compatible members without delaying an idle turn.
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
 };
 use tokio::{sync::Notify, time::{Instant, timeout_at}};
 
+pub(super) const MAX_GROUP_TURNS: usize = 4;
+
 pub(super) struct Queue<T> {
     entries: Mutex<VecDeque<Entry<T>>>,
+    committed: Mutex<BTreeMap<Arc<str>, [u64; MAX_GROUP_TURNS]>>,
 }
 
 impl<T> Default for Queue<T> {
     fn default() -> Self {
-        Self { entries: Mutex::default() }
+        Self { entries: Mutex::default(), committed: Mutex::default() }
     }
 }
 
@@ -43,6 +46,18 @@ impl<T> Queue<T> {
     #[cfg(test)]
     pub(super) fn pending(&self) -> usize {
         self.entries.lock().unwrap().len()
+    }
+
+    pub(super) fn record_commit(&self, namespace: &Arc<str>, members: usize) {
+        if members > 0 {
+            let mut committed = self.committed.lock().unwrap();
+            let counts = committed.entry(namespace.clone()).or_default();
+            counts[members - 1] = counts[members - 1].saturating_add(1);
+        }
+    }
+
+    pub(super) fn committed_groups(&self, namespace: &str) -> [u64; MAX_GROUP_TURNS] {
+        self.committed.lock().unwrap().get(namespace).copied().unwrap_or_default()
     }
 
     pub(super) fn enqueue(self: &Arc<Self>, work: Option<T>, deadline: Instant) -> Ticket<T> {

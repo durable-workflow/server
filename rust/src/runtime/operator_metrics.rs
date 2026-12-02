@@ -268,7 +268,7 @@ where
         runs["task_attention"] = json!(attention.runs);
         tasks["lease_lost_repeatedly"] = json!(attention.tasks);
         tasks["max_lost_lease_count"] = json!(attention.max_losses);
-        Ok(json!({
+        let mut view = json!({
             "generated_at": time(Some(now)),
             "runs": runs,
             "tasks": tasks,
@@ -287,7 +287,13 @@ where
             "repair_policy": repair_policy(),
             "matching_role": matching_role(config),
             "sticky_execution": self.sticky_execution_metrics(now).await?,
-        }))
+        });
+        if let Some(queue) = &self.grouped_transitions {
+            view["experimental_v2_group_commit"] = json!({
+                "commits_by_members_1_to_4": queue.committed_groups(&self.namespace),
+            });
+        }
+        Ok(view)
     }
 
     /// `OperatorMetrics::stickyExecution` for this namespace (Server #1017):
