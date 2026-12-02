@@ -4284,13 +4284,13 @@ where
     /// shaped as `waiting_for_history` (Server #794). Completions, failures
     /// and history waits all use it. A run still inside its deadlines gets its
     /// transaction back unchanged.
-    async fn close_expired_run(
+    async fn close_expired_run<'tx>(
         &self,
-        mut tx: Transaction<'static, DB>,
+        mut tx: Transaction<'tx, DB>,
         run: &DB::Row,
         task: &DB::Row,
         attempt: &Value,
-    ) -> Result<Transaction<'static, DB>> {
+    ) -> Result<Transaction<'tx, DB>> {
         let expired = [DB::optional_instant(run, "execution_deadline_at")?, DB::optional_instant(run, "run_deadline_at")?]
             .into_iter()
             .flatten()
@@ -4537,7 +4537,7 @@ where
     /// Reuse the ordinary completion validators and mutations while the
     /// caller retains the enclosing atomic transition (Server #1078).
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn complete_or_checkpoint_in(
+    pub(super) async fn complete_or_checkpoint_in<'tx>(
         &self,
         task_id: &str,
         body: Value,
@@ -4548,9 +4548,9 @@ where
         limits: super::memo_limits::StructuralLimits,
         checkpoint: Option<&super::scope_checkpoint::Checkpoint>,
         signal: Option<&super::signal_payloads::ResolvedSignal>,
-        transaction: Option<Transaction<'static, DB>>,
+        transaction: Option<Transaction<'tx, DB>>,
         continuation_after: Option<i64>,
-    ) -> Result<(Option<Transaction<'static, DB>>, Value)> {
+    ) -> Result<(Option<Transaction<'tx, DB>>, Value)> {
         let protocol = polling.protocol;
         let transition_codec_for_streams = transition_codec.clone();
         let mut body = body;

@@ -11,6 +11,7 @@
 //! back.
 use super::continuation::{COMMANDS, MAX_COMMANDS, exact_fields, identifier};
 use super::continuation_tail::{BUDGET_REASONS, Tail};
+use super::transaction::Transaction;
 use super::{Result, refuse};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -45,6 +46,24 @@ pub(crate) struct Request {
     pub(super) last_event_id: String,
     pub(super) sticky_cache: Value,
     pub(super) commands: Vec<Value>,
+}
+
+pub(super) struct TurnPreflight {
+    body: Value,
+    hash: String,
+    owner: String,
+    workflow_poll: Option<super::carried_polls::WorkflowPoll>,
+    activity_poll: Option<Value>,
+}
+
+pub(super) enum StagedAnswer {
+    Recorded(Value),
+    Replayed {
+        answer: Value,
+        owner: String,
+        workflow_poll: Option<super::carried_polls::WorkflowPoll>,
+        activity_poll: Option<Value>,
+    },
 }
 
 /// Whether the continuation asks for version 2: exactly the integer 2. Any
@@ -245,13 +264,33 @@ store_methods! {
     /// `activity_poll`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn complete_activity_continuation_v2(
-        &self, task_id: &str, mut body: Value, continuation: Request,
+        &self, task_id: &str, body: Value, continuation: Request,
         external: Option<super::external_resolution::PreparedExternal>, result: String,
         command_body: Value, command_external: super::external_resolution::PreparedCommands,
         transition_codec: std::sync::Arc<tokio::sync::Semaphore>,
         worker: Option<super::runtime_credentials::Principal>,
         polling: super::carried_polls::Config<'_>, limits: super::memo_limits::StructuralLimits,
     ) -> Result<Value> {
+        let preflight = self.v2_preflight(body, polling).await?;
+        let tx = self.begin().await?;
+        let (tx, staged) = self.stage_v2_turn(tx, task_id, preflight, continuation, external, result,
+            command_body, command_external, transition_codec, worker, polling, limits).await?;
+        match staged {
+            StagedAnswer::Recorded(mut answer) => {
+                tx.commit().await?;
+                super::carried_polls::refresh_workflow_clock(&mut answer);
+                super::carried_polls::refresh_activity_clock(&mut answer);
+                self.wake.notify_waiters();
+                Ok(answer)
+            }
+            StagedAnswer::Replayed { answer, owner, workflow_poll, activity_poll } => {
+                tx.rollback().await?;
+                self.present_continuation_v2_replay(answer, &owner, workflow_poll, activity_poll, polling).await
+            }
+        }
+    }
+
+    pub(super) async fn v2_preflight(&self, mut body: Value, polling: super::carried_polls::Config<'_>) -> Result<TurnPreflight> {
         let hash = super::continuation::request_hash(&body, polling.protocol);
         let owner = super::text(&body, "lease_owner")?.to_owned();
         let fields = body.as_object_mut().expect("validated request object");
@@ -267,7 +306,21 @@ store_methods! {
                 gate.resume.notified().await;
             }
         }
-        let mut tx = self.begin().await?;
+        Ok(TurnPreflight { body, hash, owner, workflow_poll, activity_poll: raw_activity_poll })
+    }
+
+    /// Execute one logical turn on its transaction and stage its response.
+    /// Delivery and wakeups use the caller's commit boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn stage_v2_turn<'tx>(
+        &self, mut tx: Transaction<'tx, DB>, task_id: &str, preflight: TurnPreflight, continuation: Request,
+        external: Option<super::external_resolution::PreparedExternal>, result: String,
+        command_body: Value, command_external: super::external_resolution::PreparedCommands,
+        transition_codec: std::sync::Arc<tokio::sync::Semaphore>,
+        worker: Option<super::runtime_credentials::Principal>,
+        polling: super::carried_polls::Config<'_>, limits: super::memo_limits::StructuralLimits,
+    ) -> Result<(Transaction<'tx, DB>, StagedAnswer)> {
+        let TurnPreflight { body, hash, owner, workflow_poll, activity_poll } = preflight;
         let task = self.task_row(&mut tx, task_id).await?;
         if let Some(mut answer) = Self::continuation_v2_receipt(&task, &hash)? {
             // Committed events never change, so the tail is read again by
@@ -282,8 +335,7 @@ store_methods! {
                 };
                 answer["continuation_tail"] = tail.answer();
             }
-            tx.rollback().await?;
-            return self.present_continuation_v2_replay(answer, &owner, workflow_poll, raw_activity_poll, polling).await;
+            return Ok((tx, StagedAnswer::Replayed { answer, owner, workflow_poll, activity_poll }));
         }
         let receipt_body = body.clone();
         let mut answer;
@@ -367,11 +419,7 @@ store_methods! {
         let mut receipt = receipt_body;
         receipt[RECEIPT] = wrapper;
         Self::record_completion(&mut tx, task_id, &receipt).await?;
-        tx.commit().await?;
-        super::carried_polls::refresh_workflow_clock(&mut answer);
-        super::carried_polls::refresh_activity_clock(&mut answer);
-        self.wake.notify_waiters();
-        Ok(answer)
+        Ok((tx, StagedAnswer::Recorded(answer)))
     }
 
     /// The other half of control 2, in test builds: the sequence this

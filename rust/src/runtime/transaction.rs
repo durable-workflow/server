@@ -183,6 +183,13 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
         self.inner.rollback().await?;
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(super) async fn begin_group_member(&mut self) -> Result<Transaction<'_, DB>> {
+        use sqlx::Acquire;
+        let child = self.inner.begin().await?;
+        Ok(Transaction::new(child, self.history_budget, None, None))
+    }
 }
 
 impl<DB: Backend> Deref for Transaction<'_, DB> {

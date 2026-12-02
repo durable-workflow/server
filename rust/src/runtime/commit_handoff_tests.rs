@@ -71,6 +71,66 @@ store_methods! {
             next.rollback().await.unwrap();
         }
         Self::query("DROP TABLE dw_commit_handoff_probe").execute(&self.pool).await.unwrap();
+        self.qualify_nested_group_members().await;
+    }
+
+    async fn qualify_nested_group_members(&self) {
+        Self::query("CREATE TABLE dw_group_commit_probe (ordinal BIGINT PRIMARY KEY)")
+            .execute(&self.pool).await.unwrap();
+        for (start, interrupt) in [(10_i64, false), (20, true)] {
+            let mut group = self.begin().await.unwrap();
+            for offset in 0..3 {
+                let mut member = group.begin_group_member().await.unwrap();
+                let count = Self::query("SELECT COUNT(*) AS n FROM dw_group_commit_probe WHERE ordinal >= $1")
+                    .bind(start).fetch_one(&mut *member).await.unwrap();
+                assert_eq!(DB::number(&count, "n").unwrap(), i64::from(offset != 0));
+                let ordinal = start + offset;
+                Self::query("INSERT INTO dw_group_commit_probe VALUES ($1)")
+                    .bind(ordinal).execute(&mut *member).await.unwrap();
+                if offset == 1 {
+                    let duplicate = Self::query("INSERT INTO dw_group_commit_probe VALUES ($1)")
+                        .bind(ordinal).execute(&mut *member).await;
+                    assert!(matches!(duplicate, Err(sqlx::Error::Database(_))));
+                    member.rollback().await.unwrap();
+                } else {
+                    member.commit().await.unwrap();
+                }
+            }
+
+            let gate = Arc::new(CommitGate::default());
+            group.commit_gate = Some(gate.clone());
+            let mut committing = Box::pin(group.commit());
+            tokio::select! {
+                result = &mut committing => panic!("group passed its gate: {}", result.is_ok()),
+                _ = gate.entered.notified() => {}
+            }
+            let mut read = self.begin_read().await.unwrap();
+            let invisible = Self::query("SELECT COUNT(*) AS n FROM dw_group_commit_probe WHERE ordinal >= $1")
+                .bind(start).fetch_one(&mut *read).await.unwrap();
+            assert_eq!(DB::number(&invisible, "n").unwrap(), 0);
+            read.commit().await.unwrap();
+
+            if interrupt {
+                drop(committing);
+            } else {
+                gate.resume.notify_one();
+                committing.await.unwrap();
+            }
+            let mut next = self.begin().await.unwrap();
+            let rows = Self::query("SELECT ordinal FROM dw_group_commit_probe WHERE ordinal >= $1 ORDER BY ordinal")
+                .bind(start).fetch_all(&mut *next).await.unwrap();
+            let ordinals: Vec<_> = rows.iter().map(|row| DB::number(row, "ordinal").unwrap()).collect();
+            if interrupt {
+                assert!(ordinals.is_empty());
+                Self::query("INSERT INTO dw_group_commit_probe VALUES ($1), ($2)")
+                    .bind(start).bind(start + 2).execute(&mut *next).await.unwrap();
+                next.commit().await.unwrap();
+            } else {
+                assert_eq!(ordinals, [start, start + 2]);
+                next.rollback().await.unwrap();
+            }
+        }
+        Self::query("DROP TABLE dw_group_commit_probe").execute(&self.pool).await.unwrap();
     }
 
     pub(super) async fn qualify_history_sequence_allocation(&self) {

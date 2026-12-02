@@ -4,11 +4,21 @@ use super::{continuation_v2, store::Store};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
+struct SeededTurn {
+    task_id: String,
+    body: Value,
+    command: Value,
+}
+
+fn fixture_polling() -> super::carried_polls::Config<'static> {
+    super::carried_polls::Config { protocol: Some("1.20"), pages: Default::default(), default_wait: 30 }
+}
+
 store_methods! {
     /// One v2 step after `prior` side-effect events, measured. The worker
     /// and its queue are named after the workflow, so each step's carried
     /// activity lease is its own.
-    async fn measured_v2_step(&self, workflow: &str, prior: usize) -> (Value, super::sql_counts::Counts) {
+    async fn seed_v2_turn(&self, workflow: &str, prior: usize) -> SeededTurn {
         use crate::codec::{Value as Payload, ValueCodec};
         let entry = json!({"supported":true,"minimum_protocol_version":"1.18"});
         self.register(json!({"worker_id":workflow,"task_queue":workflow,"runtime":"php","build_id":"build-1",
@@ -20,7 +30,7 @@ store_methods! {
             &super::QueryTaskConfig::default(), Some("1.20")).await.unwrap();
         let codec = ValueCodec::new().unwrap();
         let empty = json!({"codec":"avro","blob":codec.encode(&Payload::Array(vec![])).unwrap()});
-        let polling = super::carried_polls::Config { protocol: Some("1.20"), pages: Default::default(), default_wait: 30 };
+        let polling = fixture_polling();
         self.start(json!({"workflow_id":workflow,"workflow_type":"echo","task_queue":workflow,"input":empty}),
             BTreeMap::new(), None, None).await.unwrap();
         let task = self.poll(json!({"worker_id":workflow,"task_queue":workflow,"timeout_seconds":0}), "workflow", "1.20")
@@ -52,14 +62,79 @@ store_methods! {
         let mut command_body = json!({"lease_owner":workflow,"workflow_task_attempt":1,"commands":request.commands,
             "sticky_cache":request.sticky_cache,"continuation_tail":{"version":2}});
         command_body["activity_poll"] = body["activity_poll"].clone();
-        let result = super::envelope(&body, "result").unwrap();
-        let (answer, counts) = super::sql_counts::measure(self.complete_activity_continuation_v2(activity["task_id"].as_str().unwrap(),
-            body, request, None, result, command_body, BTreeMap::new(), Arc::new(tokio::sync::Semaphore::new(1)), None, polling,
-            Default::default())).await;
+        SeededTurn { task_id: activity["task_id"].as_str().unwrap().to_owned(), body, command: command_body }
+    }
+
+    async fn measured_v2_step(&self, workflow: &str, prior: usize) -> (Value, super::sql_counts::Counts) {
+        let seed = self.seed_v2_turn(workflow, prior).await;
+        let request = continuation_v2::parse(seed.body.get("continuation")).unwrap();
+        let result = super::envelope(&seed.body, "result").unwrap();
+        let (answer, counts) = super::sql_counts::measure(self.complete_activity_continuation_v2(&seed.task_id,
+            seed.body, request, None, result, seed.command, BTreeMap::new(), Arc::new(tokio::sync::Semaphore::new(1)), None,
+            fixture_polling(), Default::default())).await;
         let answer = answer.unwrap();
         assert_eq!(answer["continuation"]["outcome"], "accepted", "{answer}");
         assert_eq!(answer["activity_poll"]["leased"], true, "{answer}");
         (answer, counts)
+    }
+
+    pub(super) async fn qualify_v2_staged_group(&self) {
+        let polling = fixture_polling();
+        let codec = Arc::new(tokio::sync::Semaphore::new(1));
+        for interrupt in [false, true] {
+            let mut jobs = Vec::new();
+            for index in 0..3 {
+                let fixture = self.seed_v2_turn(&format!("staged-{interrupt}-{index}"), 0).await;
+                let mut supplied = fixture.body.clone();
+                if index == 1 {
+                    supplied["lease_owner"] = json!("different-fixture-owner");
+                }
+                let preflight = self.v2_preflight(supplied, polling).await.unwrap();
+                jobs.push((fixture, preflight));
+            }
+            let mut group = self.begin().await.unwrap();
+            let mut fixtures = Vec::new();
+            for (index, (fixture, preflight)) in jobs.into_iter().enumerate() {
+                let request = continuation_v2::parse(fixture.body.get("continuation")).unwrap();
+                let result = super::envelope(&fixture.body, "result").unwrap();
+                let member = group.begin_group_member().await.unwrap();
+                let outcome = self.stage_v2_turn(member, &fixture.task_id, preflight, request, None, result,
+                    fixture.command.clone(), BTreeMap::new(), codec.clone(), None, polling, Default::default()).await;
+                if index == 1 {
+                    assert!(matches!(outcome, Err(super::RuntimeError::Refused { reason: "lease_owner_mismatch", .. })));
+                } else {
+                    let (member, staged) = outcome.unwrap();
+                    let continuation_v2::StagedAnswer::Recorded(answer) = staged else { panic!("expected fresh write") };
+                    assert_eq!(answer["continuation"]["outcome"], "accepted", "{answer}");
+                    member.commit().await.unwrap();
+                }
+                fixtures.push(fixture);
+            }
+            for fixture in &fixtures {
+                assert_eq!(self.staged_v2_receipt_count(&fixture.task_id).await, 0);
+            }
+            if interrupt {
+                drop(group);
+            } else {
+                group.commit().await.unwrap();
+            }
+            for (index, fixture) in fixtures.into_iter().enumerate() {
+                assert_eq!(self.staged_v2_receipt_count(&fixture.task_id).await, i64::from(!interrupt && index != 1));
+                if index == 1 { continue; }
+                let request = continuation_v2::parse(fixture.body.get("continuation")).unwrap();
+                let result = super::envelope(&fixture.body, "result").unwrap();
+                let retried = self.complete_activity_continuation_v2(&fixture.task_id, fixture.body, request, None, result,
+                    fixture.command, BTreeMap::new(), codec.clone(), None, polling, Default::default()).await.unwrap();
+                assert_eq!(retried["continuation"]["outcome"], "accepted", "{retried}");
+                assert_eq!(retried["recorded"], interrupt, "{retried}");
+            }
+        }
+    }
+
+    async fn staged_v2_receipt_count(&self, task_id: &str) -> i64 {
+        let row = Self::query("SELECT COUNT(*) AS n FROM dw_task_completions WHERE task_id=$1")
+            .bind(task_id).fetch_one(&self.pool).await.unwrap();
+        DB::number(&row, "n").unwrap()
     }
 
     pub(super) async fn qualify_v2_statement_counts(&self) {
@@ -159,5 +234,14 @@ async fn sqlite_v2_statements_do_not_depend_on_history_length() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::<sqlx::Sqlite>::new(super::sqlite::open(directory.path().join("v2-counts.sqlite").to_str().unwrap()).await.unwrap());
     store.qualify_v2_statement_counts().await;
+    store.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_v2_staged_group_retains_refusal_isolation_and_visibility() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("v2-staged-group.sqlite");
+    let store = Store::<sqlx::Sqlite>::new(super::sqlite::open(file.to_str().unwrap()).await.unwrap());
+    store.qualify_v2_staged_group().await;
     store.close().await;
 }
