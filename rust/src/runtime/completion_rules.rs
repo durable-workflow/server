@@ -381,7 +381,11 @@ pub(super) fn checked(body: Value, protocol: Option<&str>) -> Result<Value> {
     // Laravel's TrimStrings and ConvertEmptyStringsToNull run first.
     let mut body = super::start_request::normalized(body);
     let mut found = Vec::new();
-    errors(TOP, Some(&body), "", &mut found);
+    let confirmation_only = body["commands"].as_array().is_some_and(Vec::is_empty)
+        && super::condition_resolution_clock::confirmation(Some(&body))?.is_some();
+    for field in TOP.iter().filter(|rule| !confirmation_only || rule.0 != "commands") {
+        errors(std::slice::from_ref(field), Some(&body), "", &mut found);
+    }
     if let Some(commands) = body["commands"].as_array() {
         for (chunk, commands) in commands.chunks(CHUNK).enumerate() {
             let mut chunk_errors = Vec::new();
