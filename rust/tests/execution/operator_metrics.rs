@@ -89,6 +89,72 @@ async fn ready_type_coverage_agrees_between_queues_and_operator_metrics() {
     }));
 }
 
+#[tokio::test]
+async fn unserved_pending_activity_is_visible_in_run_describe_and_workflow_list() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "workflow-worker", json!(["echo"]), json!([])).await;
+    let started = start(&app, "activity-routing").await;
+    let task = poll(&app, "workflow-worker", "workflow").await;
+    let command = json!({"type":"schedule_activity","activity_type":"Receipt",
+        "queue":"payments","arguments":envelope(Payload::Array(vec![]))});
+    let (status, body) = finish_task(&app, &task, json!([command])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let current = "/api/workflows/activity-routing";
+    let selected = format!("{current}/runs/{}", started["run_id"].as_str().unwrap());
+    let debug = format!("{selected}/debug");
+    let described = async |path: &str| {
+        let (status, body) = request(&app, "GET", path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        body
+    };
+    let activity_finding = |body: &Value| {
+        body["findings"].as_array().and_then(|findings| {
+            findings.iter().find(|finding| finding["activity_type"] == "Receipt").cloned()
+        })
+    };
+    let listed = async || {
+        let list = described("/api/workflows").await;
+        let run = list["workflows"].as_array().unwrap().iter()
+            .find(|run| run["workflow_id"] == "activity-routing").unwrap();
+        run["unsupported_ready_task"].clone()
+    };
+    let register_activity = async |worker: &str, activity_type: &str| {
+        let (status, body) = request(&app, "POST", "/api/worker/register", json!({
+            "worker_id":worker,"task_queue":"payments","runtime":"rust",
+            "supported_workflow_types":[], "supported_activity_types":[activity_type],
+        })).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    };
+
+    let missing = activity_finding(&described(current).await).unwrap();
+    assert_eq!(missing["code"], "pending_activity_queue_without_active_pollers");
+    assert_eq!(missing["task_queue"], "payments");
+    assert!(missing["activity_execution_id"].is_string(), "{missing}");
+    assert_eq!(activity_finding(&described(&selected).await), Some(missing.clone()));
+    assert_eq!(activity_finding(&described(&debug).await), Some(missing.clone()));
+    let summary = json!({"task_queue":"payments","task_kind":"activity","type":"Receipt"});
+    let mut unregistered = summary.clone();
+    unregistered["reason"] = json!("no_registered_worker");
+    assert_eq!(listed().await, unregistered);
+
+    register_activity("wrong-type", "receipt").await;
+    let unsupported = activity_finding(&described(&selected).await).unwrap();
+    assert_eq!(unsupported["code"], "pending_activity_type_unsupported");
+    assert_eq!(unsupported["active_workers"][0]["worker_id"], "wrong-type");
+    assert_eq!(activity_finding(&described(&debug).await), Some(unsupported));
+    assert_eq!(listed().await, summary);
+
+    database.execute("UPDATE workflow_worker_registrations SET last_heartbeat_at='2000-01-01 00:00:00' WHERE worker_id='wrong-type'").await;
+    assert_eq!(activity_finding(&described(&selected).await), Some(missing));
+    assert_eq!(listed().await, Value::Null);
+
+    register_activity("matching-type", "Receipt").await;
+    assert_eq!(activity_finding(&described(&selected).await), None);
+    assert_eq!(listed().await, Value::Null);
+}
+
 fn warnings(health: &Value) -> Vec<String> {
     health["health"]["checks"]
         .as_array()

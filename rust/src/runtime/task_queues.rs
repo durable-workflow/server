@@ -30,12 +30,21 @@ const TASK_TYPES: [&str; 2] = ["workflow", "activity"];
 
 const TYPE_LIMIT: usize = 100;
 
+macro_rules! queue_registration_check {
+    ($exact:literal) => {
+        concat!(", CASE WHEN t.task_type='activity' AND NOT EXISTS (",
+            "SELECT 1 FROM workflow_worker_registrations w WHERE w.namespace=t.namespace AND w.task_queue=t.queue",
+            $exact, ") THEN 1 ELSE 0 END AS queue_unregistered ")
+    };
+}
+
 macro_rules! ready_types {
-    ($activity_id:literal, $availability:literal, $group:literal, $order:literal, $task_source:literal, $scope:expr $(, $run_group:literal)?) => {
+    ($activity_id:literal, $availability:literal, $group:literal, $order:literal, $task_source:literal, $scope:expr $(, $run_group:literal, $registration_projection:literal, $registration:expr)?) => {
         concat!(
-            "SELECT ", $($run_group,)? "task_queue, task_kind, type_name, COUNT(*) AS task_count FROM (",
+            "SELECT ", $($run_group,)? "task_queue, task_kind, type_name, COUNT(*) AS task_count", $($registration_projection,)? " FROM (",
             "SELECT t.workflow_run_id AS run_id, t.queue AS task_queue, t.task_type AS task_kind, ",
             "CASE WHEN t.task_type='workflow' THEN r.workflow_type ELSE a.activity_type END AS type_name ",
+            $($registration,)?
             "FROM ", $task_source, " JOIN workflow_runs r ON r.id=t.workflow_run_id ",
             "LEFT JOIN activity_executions a ON t.task_type='activity' ",
             "AND a.id=", $activity_id, " AND a.workflow_run_id=r.id AND a.status IN ('pending','running') ",
@@ -49,35 +58,35 @@ macro_rules! ready_types {
 }
 
 macro_rules! ready_types_sqlite {
-    ($task_source:literal, $scope:expr $(, $run_group:literal)?) => {
+    ($task_source:literal, $scope:expr $(, $run_group:literal, $registration_projection:literal, $registration:expr)?) => {
         ready_types!(
             "CASE WHEN json_valid(t.payload) THEN json_extract(t.payload,'$.activity_execution_id') END",
             "replace(replace(replace(t.available_at,'T',' '),'Z',''),'+00:00','')",
-            "", "task_queue, task_kind, type_name", $task_source, $scope $(, $run_group)?
+            "", "task_queue, task_kind, type_name", $task_source, $scope $(, $run_group, $registration_projection, $registration)?
         )
     };
 }
 
 macro_rules! ready_types_postgres {
-    ($scope:expr $(, $run_group:literal)?) => {
+    ($scope:expr $(, $run_group:literal, $registration_projection:literal, $registration:expr)?) => {
         ready_types!(
             "(t.payload->>'activity_execution_id')",
             "t.available_at",
             "",
             "task_queue, task_kind, type_name",
             "workflow_tasks t",
-            $scope $(, $run_group)?
+            $scope $(, $run_group, $registration_projection, $registration)?
         )
     };
 }
 
 macro_rules! ready_types_mysql {
-    ($scope:expr $(, $run_group:literal)?) => {
+    ($scope:expr $(, $run_group:literal, $registration_projection:literal, $registration:expr)?) => {
         ready_types!(
             "CASE WHEN JSON_VALID(t.payload) THEN JSON_UNQUOTE(JSON_EXTRACT(t.payload,'$.activity_execution_id')) END",
             "t.available_at",
             ", BINARY task_queue, BINARY type_name",
-            "BINARY task_queue, task_kind, BINARY type_name", "workflow_tasks t", $scope $(, $run_group)?
+            "BINARY task_queue, task_kind, BINARY type_name", "workflow_tasks t", $scope $(, $run_group, $registration_projection, $registration)?
         )
     };
 }
@@ -256,6 +265,36 @@ where
         Ok(pollers)
     }
 
+    /// Poller evidence for the queues of the bounded pending-activity view.
+    pub(super) async fn activity_finding_pollers(
+        &self,
+        connection: &mut DB::Connection,
+        queues: &BTreeSet<&str>,
+        at: DateTime<Utc>,
+        stale_after: i64,
+    ) -> Result<BTreeMap<String, Vec<Value>>> {
+        // Use the namespace/queue index and verify exact spelling when the DB
+        // uses case-insensitive collation.
+        let sql = match DB::PHP_CONNECTION {
+            "sqlite" => concat!("SELECT * FROM workflow_worker_registrations WHERE namespace=$1 AND status='active'",
+                " AND task_queue IN (SELECT value FROM json_each($2)) ORDER BY worker_id"),
+            "mysql" => concat!("SELECT * FROM workflow_worker_registrations WHERE namespace=$1 AND status='active'",
+                " AND task_queue IN (", mysql_page_ids!("$2"), ") ORDER BY worker_id"),
+            _ => concat!("SELECT * FROM workflow_worker_registrations WHERE namespace=$1 AND status='active'",
+                " AND task_queue IN (", postgres_page_ids!("$2"), ") ORDER BY worker_id"),
+        };
+        let ids = serde_json::to_string(queues)?;
+        let mut rows = Self::query(sql).bind(self.namespace.as_ref()).bind(ids.as_str()).fetch(connection);
+        let mut by_queue = BTreeMap::<String, Vec<Value>>::new();
+        while let Some(row) = rows.try_next().await? {
+            let queue = DB::string(&row, "task_queue")?;
+            if DB::string(&row, "namespace")? == self.namespace.as_ref() && queues.contains(queue.as_str()) {
+                by_queue.entry(queue).or_default().push(Self::queue_poller(&row, at, stale_after.max(1))?);
+            }
+        }
+        Ok(by_queue)
+    }
+
     /// Queue and namespace views use the same single-snapshot classification.
     /// Totals cover every matching group. The detailed series is bounded.
     pub(super) async fn ready_task_type_coverage(
@@ -394,7 +433,7 @@ where
         Ok(advertised)
     }
 
-    /// A representative unsupported ready task type for each selected run.
+    /// A representative ready task without a matching type or registered activity queue.
     /// Read both the task and registration evidence from one snapshot.
     pub(super) async fn unsupported_ready_tasks_for_runs(
         &self,
@@ -411,17 +450,20 @@ where
             "sqlite" => (
                 page_workers!("json_each($4) AS ids CROSS JOIN workflow_tasks t ON t.workflow_run_id=ids.value", ""),
                 ready_types_sqlite!(
-                    "json_each($3) AS ids CROSS JOIN workflow_tasks t ON t.workflow_run_id=ids.value", "", "run_id, "
+                    "json_each($3) AS ids CROSS JOIN workflow_tasks t ON t.workflow_run_id=ids.value", "",
+                    "run_id, ", ", MIN(queue_unregistered) AS queue_unregistered", queue_registration_check!("")
                 ),
             ),
             "mysql" => (
                 page_workers!("workflow_tasks t", concat!(" AND t.workflow_run_id IN (", mysql_page_ids!("$4"), ")")),
                 ready_types_mysql!(concat!(" AND BINARY t.namespace=BINARY $3 AND t.workflow_run_id IN (",
-                    mysql_page_ids!("$4"), ")"), "run_id, "),
+                    mysql_page_ids!("$4"), ")"), "run_id, ", ", MIN(queue_unregistered) AS queue_unregistered",
+                    queue_registration_check!(" AND BINARY w.namespace=BINARY t.namespace AND BINARY w.task_queue=BINARY t.queue")),
             ),
             _ => (
                 page_workers!("workflow_tasks t", concat!(" AND t.workflow_run_id IN (", postgres_page_ids!("$4"), ")")),
-                ready_types_postgres!(concat!(" AND t.workflow_run_id IN (", postgres_page_ids!("$3"), ")"), "run_id, "),
+                ready_types_postgres!(concat!(" AND t.workflow_run_id IN (", postgres_page_ids!("$3"), ")"),
+                    "run_id, ", ", MIN(queue_unregistered) AS queue_unregistered", queue_registration_check!("")),
             ),
         };
         let mut tx = self.begin_repeatable_read().await?;
@@ -435,25 +477,29 @@ where
             .bind(ids.as_str());
         let advertised = self.advertised_types(&mut tx, workers, None, cutoff).await?;
         let mut unsupported = BTreeMap::new();
-        if !advertised.is_empty() {
-            let tasks = Self::query(task_sql).bind(namespace).bind(DB::bind_time(at));
-            let tasks = if DB::PHP_CONNECTION == "mysql" { tasks.bind(namespace) } else { tasks };
-            let mut rows = tasks.bind(ids.as_str()).fetch(&mut *tx);
-            while let Some(row) = rows.try_next().await? {
-                let run_id = DB::string(&row, "run_id")?;
-                if unsupported.contains_key(&run_id) {
-                    continue;
+        let tasks = Self::query(task_sql).bind(namespace).bind(DB::bind_time(at));
+        let tasks = if DB::PHP_CONNECTION == "mysql" { tasks.bind(namespace) } else { tasks };
+        let mut rows = tasks.bind(ids.as_str()).fetch(&mut *tx);
+        while let Some(row) = rows.try_next().await? {
+            let run_id = DB::string(&row, "run_id")?;
+            if unsupported.contains_key(&run_id) {
+                continue;
+            }
+            let (Some(queue), Some(name)) = (
+                DB::optional_string(&row, "task_queue")?,
+                DB::optional_string(&row, "type_name")?,
+            ) else { continue; };
+            let kind = DB::string(&row, "task_kind")?;
+            let unregistered = DB::number(&row, "queue_unregistered")? == 1;
+            if unregistered || advertised.get(&queue).is_some_and(|types| !types.supports(&kind, &name)) {
+                let mut task = json!({"task_queue": queue, "task_kind": kind, "type": name});
+                if unregistered {
+                    task["reason"] = json!("no_registered_worker");
                 }
-                let (Some(queue), Some(name)) = (
-                    DB::optional_string(&row, "task_queue")?,
-                    DB::optional_string(&row, "type_name")?,
-                ) else { continue; };
-                let kind = DB::string(&row, "task_kind")?;
-                if advertised.get(&queue).is_some_and(|types| !types.supports(&kind, &name)) {
-                    unsupported.insert(run_id, json!({"task_queue": queue, "task_kind": kind, "type": name}));
-                }
+                unsupported.insert(run_id, task);
             }
         }
+        drop(rows);
         tx.commit().await?;
         Ok(unsupported)
     }
