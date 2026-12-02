@@ -198,12 +198,14 @@ fn json_media_type(content_type: Option<&str>) -> bool {
 /// for valid JSON. PHP's default depth, 512, admits 511 levels of nesting.
 fn json_error(bytes: &[u8]) -> Option<&'static str> {
     // Skipping a value leaves escapes and UTF-8 unchecked, so decode it.
-    let error = serde_json::from_slice::<Value>(bytes).err()?;
-    let message = error.to_string();
+    let mut message = serde_json::from_slice::<Value>(bytes).err()?.to_string();
+    if message.starts_with("recursion limit exceeded") {
+        // The default parser can stop before it validates the rest of a
+        // supported deep body. Retry with the same PHP-bounded decoder
+        // handlers use so both paths validate the whole document.
+        message = super::json_body::from_slice::<Value>(bytes).err()?.to_string();
+    }
     Some(if message.contains("recursion limit exceeded") {
-        if depth(bytes) <= super::json_body::PHP_MAX_DEPTH {
-            return None;
-        }
         "Maximum stack depth exceeded"
     } else if message.contains("control character") {
         "Control character error, possibly incorrectly encoded"
