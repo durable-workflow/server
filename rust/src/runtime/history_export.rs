@@ -6,11 +6,13 @@
 //! projection.
 use super::backend::Backend;
 use super::external_resolution::stored_envelope;
+use super::failure_describe::activity_failure_view;
 use super::task_queues::json_time;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 pub(super) const SCHEMA: &str = "durable-workflow.v2.history-export";
 /// CRC-64-AVRO of the protocol Value schema, as single-object frames carry it.
@@ -696,7 +698,18 @@ pub(super) fn bundle(rows: &Rows, exported_at: &str, signing: Option<&Signing>) 
     let activities: Vec<Value> =
         rows.executions.iter().map(|execution| activity(execution, &rows.events, &rows.attempts)).collect();
     let timers = timers(&rows.events);
-    let failures: Vec<Value> = rows.failures.iter().map(failure).collect();
+    let activity_failure_views: BTreeMap<_, _> = rows.events.iter().filter_map(|event| {
+        let payload = &event["payload"];
+        let id = payload["failure_id"].as_str()?;
+        activity_failure_view(event["event_type"].as_str()?, payload).map(|view| (id, view))
+    }).collect();
+    let failures: Vec<Value> = rows.failures.iter().map(|row| {
+        let mut view = failure(row);
+        if let Some(kind) = row["id"].as_str().and_then(|id| activity_failure_views.get(id)) {
+            kind.write(&mut view);
+        }
+        view
+    }).collect();
     let codec = crate::codec::ValueCodec::new().ok();
     let timeline = super::export_timeline::timeline(rows, &timers, &failures, codec.as_ref(), super::previews::project);
     let waits = super::export_waits::waits(rows, &timers);

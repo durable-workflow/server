@@ -1873,6 +1873,15 @@ filter-mismatched, and stale cursors return typed errors with `reason`, `field`,
 anchor schedule is deleted or no longer matches the original filtered set;
 restart the traversal without a token in that case.
 
+### Activity Failure Types
+
+Native projects an optional `failure_type` on activity failure summaries in
+run describe, public history event metadata, and export failure records.
+Worker failures use the exact reported type. Server activity deadline events
+use `ActivityTimedOut` and carry the recorded `timeout_kind`. Records without
+typed evidence omit the field. The recorded exception class remains available,
+and public history and export keep the original event payloads for replay.
+
 ### Task Queues
 - `GET /api/task-queues` — List task queues
 - `GET /api/task-queues/{name}` — Task queue details, pollers, and recent add/dispatch flow

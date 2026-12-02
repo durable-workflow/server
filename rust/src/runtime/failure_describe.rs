@@ -28,6 +28,39 @@ fn text(value: &Value) -> Option<String> {
     value.as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ActivityFailureView<'a> {
+    failure_type: &'a str,
+    timeout_kind: Option<&'a str>,
+}
+
+impl ActivityFailureView<'_> {
+    pub(super) fn write(&self, view: &mut Value) {
+        view["failure_type"] = json!(self.failure_type);
+        if let Some(kind) = self.timeout_kind {
+            view["timeout_kind"] = json!(kind);
+        }
+    }
+}
+
+/// Read the typed activity evidence without inferring a type from a legacy class.
+pub(super) fn activity_failure_view<'a>(event_type: &str, payload: &'a Value) -> Option<ActivityFailureView<'a>> {
+    fn string(value: &Value) -> Option<&str> {
+        value.as_str().filter(|text| !text.trim().is_empty())
+    }
+
+    let timeout_kind = string(&payload["timeout_kind"]);
+    let failure_type = match event_type {
+        "ActivityTimedOut" => "ActivityTimedOut",
+        "ActivityRetryScheduled" if timeout_kind.is_some() => "ActivityTimedOut",
+        "ActivityFailed" | "ActivityRetryScheduled" => {
+            string(&payload["exception_type"]).or_else(|| string(&payload["exception"]["type"]))?
+        }
+        _ => return None,
+    };
+    Some(ActivityFailureView { failure_type, timeout_kind })
+}
+
 /// `withoutNullOrEmptyArrays`: drops nulls and empty lists, keeping order.
 fn compact(fields: Vec<(&str, Value)>) -> Value {
     let mut map = Map::new();
@@ -93,6 +126,8 @@ struct Snapshot {
     handled: bool,
     exception_type: Option<String>,
     exception_class: Option<String>,
+    failure_type: Option<String>,
+    timeout_kind: Option<String>,
     message: Option<String>,
     payload_type: Option<String>,
     payload_class: Option<String>,
@@ -140,6 +175,8 @@ fn from_row(row: &FailureRow) -> Snapshot {
         handled: row.handled,
         exception_type: None,
         exception_class: row.exception_class.clone(),
+        failure_type: None,
+        timeout_kind: None,
         message: row.message.clone(),
         payload_type: None,
         payload_class: row.exception_class.clone(),
@@ -160,6 +197,7 @@ fn from_event(event: &FailureEvent, row: Option<&FailureRow>) -> Option<Snapshot
     let payload_class = text(&exception["class"]).or(fallback_class);
     let payload_type = text(&exception["type"]);
     let payload_message = text(&exception["message"]).or(fallback_message);
+    let activity = activity_failure_view(&event.event_type, payload);
     let source_id_default = match event.event_type.as_str() {
         "ActivityFailed" | "ActivityTimedOut" => text(&payload["activity_execution_id"]),
         "ChildRunFailed" | "ChildRunCancelled" | "ChildRunTerminated" => text(&payload["child_workflow_run_id"]),
@@ -186,6 +224,8 @@ fn from_event(event: &FailureEvent, row: Option<&FailureRow>) -> Option<Snapshot
         handled: row.is_some_and(|row| row.handled),
         exception_type: payload_type.clone().or_else(|| text(&payload["exception_type"])),
         exception_class: payload_class.clone().or_else(|| row.and_then(|row| row.exception_class.clone())),
+        failure_type: activity.map(|view| view.failure_type.to_owned()),
+        timeout_kind: activity.and_then(|view| view.timeout_kind.map(str::to_owned)),
         message: payload_message.clone().or_else(|| row.and_then(|row| row.message.clone())),
         payload_type,
         payload_class,
@@ -219,6 +259,12 @@ fn snapshots(rows: &[FailureRow], events: &[FailureEvent]) -> Vec<Snapshot> {
         let Some(mut snapshot) = from_event(event, row) else { continue };
         if let Some((_, existing)) = by_id.iter_mut().find(|(key, _)| *key == id) {
             snapshot.handled |= existing.handled;
+            // A standalone host's WorkflowFailed can summarize the activity
+            // with the same failure ID and omit its timeout kind.
+            if snapshot.failure_type.is_none() {
+                snapshot.failure_type = existing.failure_type.take();
+                snapshot.timeout_kind = existing.timeout_kind.take();
+            }
             *existing = snapshot;
         } else {
             by_id.push((id, snapshot));
@@ -253,6 +299,8 @@ fn compact_snapshot(snapshot: &Snapshot) -> Value {
         ("handled", json!(snapshot.handled)),
         ("exception_type", optional(snapshot.exception_type.clone())),
         ("exception_class", optional(snapshot.exception_class.clone())),
+        ("failure_type", optional(snapshot.failure_type.clone())),
+        ("timeout_kind", optional(snapshot.timeout_kind.clone())),
         ("message", optional(snapshot.message.clone())),
         ("exception_payload", payload),
         ("event_sequence", snapshot.event_sequence.map_or(Value::Null, |sequence| json!(sequence))),
@@ -268,7 +316,7 @@ fn activity_failures(events: &[FailureEvent]) -> Vec<Value> {
         .map(|event| {
             let payload = &event.payload;
             let field = |name: &str| optional(text(&payload[name]));
-            compact(vec![
+            let mut summary = compact(vec![
                 ("event_sequence", json!(event.sequence)),
                 ("event_type", json!(event.event_type)),
                 ("activity_type", field("activity_type")),
@@ -281,7 +329,11 @@ fn activity_failures(events: &[FailureEvent]) -> Vec<Value> {
                 ("exception_class", field("exception_class")),
                 ("message", field("message")),
                 ("non_retryable", payload.get("non_retryable").cloned().unwrap_or(Value::Null)),
-            ])
+            ]);
+            if let Some(view) = activity_failure_view(&event.event_type, payload) {
+                view.write(&mut summary);
+            }
+            summary
         })
         .collect()
 }
@@ -321,6 +373,8 @@ pub(super) fn describe_fields(status: &str, rows: &[FailureRow], events: &[Failu
         ("reason", optional(text(&terminal["reason"]))),
         ("exception_type", optional(text(&terminal["exception_type"]))),
         ("exception_class", optional(text(&terminal["exception_class"]))),
+        ("failure_type", optional(text(&terminal["failure_type"]))),
+        ("timeout_kind", optional(text(&terminal["timeout_kind"]))),
         ("failure_category", optional(text(&terminal["failure_category"]))),
         ("non_retryable", terminal.get("non_retryable").cloned().unwrap_or(Value::Null)),
         ("source_kind", optional(text(&terminal["source_kind"]))),

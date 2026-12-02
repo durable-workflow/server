@@ -1279,9 +1279,15 @@ where
         let public_events: Vec<Value> = events
             .into_iter()
             .map(|e| {
-                json!({"sequence": e["sequence"],
-            "event_type": e["event_type"], "timestamp": e["recorded_at"],
-            "principal": super::history_presentation::principal(&e["payload"]), "payload": e["payload"]})
+                let mut event = json!({"sequence": e["sequence"],
+                    "event_type": e["event_type"], "timestamp": e["recorded_at"],
+                    "principal": super::history_presentation::principal(&e["payload"]), "payload": e["payload"]});
+                if let Some(view) = super::failure_describe::activity_failure_view(
+                    e["event_type"].as_str().unwrap_or_default(), &e["payload"],
+                ) {
+                    view.write(&mut event);
+                }
+                event
             })
             .collect();
         // `HistoryController::show` reports the run's compatibility as
