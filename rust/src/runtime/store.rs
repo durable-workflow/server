@@ -2917,7 +2917,7 @@ where
         worker_id: &str,
     ) -> Result<(bool, bool)> {
         let mut connection = self.probe_connection().await?;
-        let mut read = sqlx::Connection::begin_with(connection.get(), DB::REPEATABLE_READ_SNAPSHOT_BEGIN).await?;
+        let mut read = DB::begin_repeatable_read_on(connection.get()).await?;
         let current = self.worker_poll_fence_holds(&mut read, fence, worker_id).await?;
         let ready = current && self.task_poll_ready(&mut read, body, "activity", None).await?;
         read.commit().await?;
