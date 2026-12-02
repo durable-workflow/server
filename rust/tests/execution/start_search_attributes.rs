@@ -65,6 +65,18 @@ async fn registered_start_search_attributes_are_typed_stored_and_recorded() {
     let history = run_history(&app, &json!("empty"), &started["run_id"]).await;
     assert_eq!(start_payload(&history, "StartAccepted"), Value::Null);
     assert_eq!(start_payload(&history, "WorkflowStarted"), json!("absent"));
+
+    let (status, listed) = request(&app, "GET", "/api/workflows?status=running&workflow_type=echo&page_size=3",
+        Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let listed: std::collections::BTreeMap<_, _> = listed["workflows"].as_array().unwrap().iter()
+        .map(|row| (row["workflow_id"].as_str().unwrap(), &row["search_attributes"])).collect();
+    assert_eq!(listed.len(), 3);
+    assert_eq!(listed["typed"], &json!({"Amount":12.5,"Count":3,"CustomerTier":"gold","Flag":true,
+        "Note":"café note λ","Tags":["a","b"],"When":"2026-10-28T10:00:00.000000Z"}));
+    assert_eq!(listed["nulls"], &json!({"Count":5}));
+    assert_eq!(listed["empty"], &json!([]));
+
     runtime.close().await;
     database.remove().await;
 }

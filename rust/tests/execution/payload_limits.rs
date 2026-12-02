@@ -34,12 +34,17 @@ async fn bodies_are_checked_before_authentication_like_php() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     let json = Some("application/json");
+    let deep_body = |value: &str| {
+        format!("{}{}{}", "[".repeat(200), value, "]".repeat(200)).into_bytes()
+    };
 
     for (body, error) in [
         (b"{".to_vec(), "Syntax error"),
         (b"  ".to_vec(), "Syntax error"),
         (b"{\"a\":\"\xff\"}".to_vec(), "Malformed UTF-8 characters, possibly incorrectly encoded"),
         (b"{\"a\":\"\x01\"}".to_vec(), "Control character error, possibly incorrectly encoded"),
+        (deep_body(r#""\ud800""#), "Single unpaired UTF-16 surrogate in unicode escape"),
+        (deep_body("missing"), "Syntax error"),
     ] {
         let (status, headers, answer) = raw(&app, "/api/workflows", json, body, false).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");

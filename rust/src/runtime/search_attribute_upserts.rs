@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, env};
 
 use axum::http::StatusCode;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, SecondsFormat, TimeZone, Timelike, Utc};
+use futures_util::TryStreamExt;
 use serde_json::{Map, Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 
@@ -19,6 +20,21 @@ use super::{
 /// `WorkflowMetadataCapabilityPolicy::TYPED_SEARCH_ATTRIBUTES`.
 pub(super) const CAPABILITY: &str = "typed_search_attributes";
 pub(super) const MINIMUM_PROTOCOL_VERSION: &str = "1.16";
+
+macro_rules! attribute_page_rows {
+    ($key:literal, $run_ids:literal) => {
+        concat!(
+            "WITH ranked_search_attributes AS (",
+            "SELECT a.workflow_run_id,a.", $key, " AS attribute_key,a.type,a.value_string,",
+            "a.value_keyword,a.value_int,a.value_float,",
+            "CASE WHEN a.value_bool IS NULL THEN NULL WHEN a.value_bool THEN 1 ELSE 0 END AS value_bool,",
+            "a.value_datetime,a.value_keyword_list,",
+            "ROW_NUMBER() OVER (PARTITION BY a.workflow_run_id ORDER BY a.", $key, ") AS attribute_position ",
+            "FROM workflow_search_attributes a WHERE a.workflow_run_id IN (", $run_ids, ")",
+            ") SELECT * FROM ranked_search_attributes WHERE attribute_position <= 1001"
+        )
+    };
+}
 
 /// `WorkflowSearchAttribute` limits.
 const MAX_ATTRIBUTES_PER_RUN: usize = 100;
@@ -667,6 +683,39 @@ where
         for row in rows {
             if let Some(value) = Self::typed_value(&row)? {
                 typed.insert(DB::string(&row, "attribute_key")?, value);
+            }
+        }
+        Ok(typed)
+    }
+
+    /// Read one visibility page's attributes. Preserve the single-run read's
+    /// key order and 1001-row limit for older data.
+    pub(super) async fn typed_rows_for_runs(
+        connection: &mut DB::Connection,
+        run_ids: &[String],
+    ) -> Result<BTreeMap<String, BTreeMap<String, Typed>>> {
+        let mut typed = BTreeMap::<String, BTreeMap<String, Typed>>::new();
+        if run_ids.is_empty() {
+            return Ok(typed);
+        }
+        let sql = match DB::NAME {
+            "PostgreSQL" => attribute_page_rows!(
+                "\"key\"", "SELECT jsonb_array_elements_text(CAST($1 AS jsonb))"
+            ),
+            "MySQL" => attribute_page_rows!(
+                "`key`",
+                "SELECT ids.id FROM JSON_TABLE($1, '$[*]' COLUMNS (id VARCHAR(255) COLLATE utf8mb4_unicode_ci PATH '$')) ids"
+            ),
+            _ => attribute_page_rows!("\"key\"", "SELECT value FROM json_each($1)"),
+        };
+        let ids = serde_json::to_string(run_ids)?;
+        let mut rows = Self::query(sql).bind(ids.as_str()).fetch(&mut *connection);
+        while let Some(row) = rows.try_next().await? {
+            if let Some(value) = Self::typed_value(&row)? {
+                typed
+                    .entry(DB::string(&row, "workflow_run_id")?)
+                    .or_default()
+                    .insert(DB::string(&row, "attribute_key")?, value);
             }
         }
         Ok(typed)
