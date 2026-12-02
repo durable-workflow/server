@@ -163,6 +163,46 @@ store_methods! {
         self.sweep_poll_receipts(&mut tx).await.unwrap();
         tx.commit().await.unwrap();
         assert_eq!(self.poll_work_count("SELECT COUNT(*) FROM dw_poll_receipts").await, 13);
+        #[cfg(debug_assertions)]
+        self.qualify_empty_activity_first_probe().await;
+    }
+
+    #[cfg(debug_assertions)]
+    async fn qualify_empty_activity_first_probe(&self) {
+        use super::poll_pauses::{PollPoint, pause_workflow_poll};
+        use std::sync::atomic::Ordering::Relaxed;
+
+        // Hold the workflow lease before admitting the poll, so there is
+        // neither an activity candidate nor a new cross-kind wake.
+        self.poll_work_seed().await;
+        let task = self.poll(json!({"worker_id":"bounds-worker","task_queue":"bounds","timeout_seconds":0}),
+            "workflow", "1.20").await.unwrap()["task"].clone();
+        let request = id();
+        let pause = pause_workflow_poll(&request, PollPoint::Waiting);
+        let before = self.test_transitions.load(Relaxed);
+        let same_namespace = self.in_namespace(self.namespace.as_ref());
+        let body = json!({"worker_id":"bounds-worker","task_queue":"bounds",
+            "poll_request_id":request,"timeout_seconds":10});
+        let held_body = body.clone();
+        let waiting = tokio::spawn(async move { same_namespace.poll(held_body, "activity", "1.20").await });
+        tokio::time::timeout(Duration::from_secs(5), pause.reached).await.unwrap().unwrap();
+        assert_eq!(self.test_transitions.load(Relaxed), before, "empty first probe holds no transition");
+
+        let completion = self.complete_or_checkpoint(task["task_id"].as_str().unwrap(), json!({
+            "lease_owner":"bounds-worker", "workflow_task_attempt":task["workflow_task_attempt"],
+            "commands":[{"type":"schedule_activity","activity_type":"bounds",
+                "arguments":{"codec":"avro","blob":"AA=="},
+                "retry_policy":{"max_attempts":2,"backoff_seconds":[]},
+                "start_to_close_timeout":120,"schedule_to_close_timeout":600}]
+        }), Arc::new(tokio::sync::Semaphore::new(1)), BTreeMap::new(), None,
+            super::carried_polls::Config{protocol:Some("1.20"),pages:Default::default(),default_wait:30},
+            Default::default(), None, None).await.unwrap();
+        pause.release.send(()).unwrap();
+        let leased = tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap().unwrap();
+        assert_eq!(leased["poll_status"], "leased");
+        assert!(completion["created_task_ids"].as_array().unwrap().contains(&leased["task"]["task_id"]));
+        let replay = self.poll(body, "activity", "1.20").await.unwrap();
+        assert_eq!(replay["task"], leased["task"]);
     }
 
     async fn poll_work_candidates(&self, sql: &str, wake: bool) -> Vec<String> {
