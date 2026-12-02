@@ -122,11 +122,9 @@ jobs:
         run: php scripts/ci/test-workflow-package-authority.php
 
       - name: Install worker OpenAPI validation dependencies
-        # In the pinned Composer image, whose CA store is checked, not with the
-        # runner's own store (GHSA-6q48-6c7w-9gw2).
+        # Retry transient archive downloads with the pinned Composer and checked CA pair.
         run: >-
-          docker run --rm --user "$(id -u):$(id -g)" -e COMPOSER_HOME=/tmp/composer
-          -v "$PWD:/app" -w /app composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee
+          bash scripts/ci/run-composer.sh --rm -v "$PWD:/app" -w /app --
           install
           --no-dev
           --no-scripts

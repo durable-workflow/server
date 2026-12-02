@@ -397,14 +397,22 @@ async fn unhandled_signal_receipts_cannot_strand_an_ordered_timeout() {
 
 #[tokio::test]
 async fn after_fire_only_a_successful_update_can_supply_receipt_evidence() {
-    for (succeeds, resolves_same_turn) in [(true, true), (true, false), (false, true)] {
+    const CLOCK: &str = "condition_wait_resolution_clock";
+    for (succeeds, resolves_same_turn, clocked) in [
+        (true, true, false), (true, false, false), (false, true, false),
+        (true, true, true), (true, false, true),
+    ] {
         let namespace = "default";
         let database = TestDatabase::new().await;
         let runtime = database.open().await.unwrap().with_ordered_condition_wait_authoring(true);
         let app = router(runtime.clone());
+        let mut capabilities = vec!["workflow_updates", "condition_wait_input_order"];
+        if clocked {
+            capabilities.push(CLOCK);
+        }
         let (status, registered) = request(&app, "POST", "/api/worker/register", json!({
             "worker_id":"deadline-worker","task_queue":"test","runtime":"php","supported_workflow_types":["echo"],
-            "capabilities":["workflow_updates","condition_wait_input_order"],"workflow_command_contracts":{"echo":{
+            "capabilities":capabilities,"workflow_command_contracts":{"echo":{
                 "signals":[],"updates":["set"],"update_validators":[],"update_contracts":[{"name":"set",
                     "parameters":[{"name":"value","type":"int","required":true,"variadic":false,
                         "default_available":false,"allows_null":false}]}]
@@ -416,6 +424,9 @@ async fn after_fire_only_a_successful_update_can_supply_receipt_evidence() {
         let initial = claim(&app, namespace).await;
         let mut command = anchored("receipt-order:0", 2, 2);
         command["condition_wait_input_order"] = json!("durable_receipt_order");
+        if clocked {
+            command["condition_wait_resolution_clock_policy"] = json!("task_start_v1");
+        }
         assert_eq!(finish(&app, namespace, &initial, json!([command])).await.0, StatusCode::OK);
         let (status, update) = request(&app, "POST", &format!("/api/workflows/{workflow}/update/set"), json!({
             "input":envelope(Payload::Array(vec![Payload::Long(1)])),"wait_for":"accepted",
@@ -436,8 +447,8 @@ async fn after_fire_only_a_successful_update_can_supply_receipt_evidence() {
         if succeeds {
             let completed = json!({"type":"complete_update", "update_id":update["update_id"],
                 "result":envelope(Payload::Long(1))});
-            let (status, result) = if resolves_same_turn {
-                finish(&app, namespace, &task, json!([completed, chosen])).await
+            let ((status, result), clock) = if resolves_same_turn {
+                (finish(&app, namespace, &task, json!([completed, chosen])).await, task.get(CLOCK).cloned())
             } else {
                 let timer = claim(&app, namespace).await;
                 assert_eq!(timer["resume_source_kind"], "timer");
@@ -448,7 +459,7 @@ async fn after_fire_only_a_successful_update_can_supply_receipt_evidence() {
                 let evaluation = claim(&app, namespace).await;
                 assert_eq!(evaluation["resume_source_kind"], "condition_input");
                 assert_eq!(evaluation.get("condition_wait_pending_input_sequence"), Some(&Value::Null));
-                finish(&app, namespace, &evaluation, json!([chosen])).await
+                (finish(&app, namespace, &evaluation, json!([chosen])).await, evaluation.get(CLOCK).cloned())
             };
             assert_eq!(status, StatusCode::OK, "{result}");
             let events = history(&app, namespace, &run).await;
@@ -457,6 +468,8 @@ async fn after_fire_only_a_successful_update_can_supply_receipt_evidence() {
             let outcome = payloads(&events, "ConditionWaitSatisfied");
             assert_eq!(outcome.len(), 1);
             assert_eq!(outcome[0]["input_receipt_sequence"], *receipt);
+            assert_eq!(clock.is_some(), clocked);
+            assert_eq!(outcome[0].get(CLOCK), clock.as_ref());
         } else {
             let failed = json!({"type":"fail_update", "update_id":update["update_id"], "message":"handler failed"});
             let (status, result) = finish(&app, namespace, &task, json!([failed.clone(), chosen])).await;

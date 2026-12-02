@@ -127,13 +127,31 @@ where
                 fingerprints: DB::optional_document_row(&row, "workflow_definition_fingerprints")?.unwrap_or_else(|| json!({})),
             });
         }
-        Ok(super::query_route::route(
+        let route = |workers: &[super::query_route::Worker]| super::query_route::route(
             &task_queue,
             super::query_route::trimmed(workflow_type.as_deref()),
             super::query_route::trimmed(compatibility.as_deref()),
             started,
-            &workers,
-        ))
+            workers,
+        );
+        let routed = route(&workers);
+        // A query replays history that carries a resolution clock only on a
+        // worker registered with the capability. Name that gate explicitly.
+        if routed.servable && Self::condition_resolution_clock_required(&mut *connection, &DB::string(run, "id")?).await? {
+            let clock = super::condition_resolution_clock::CLOCK;
+            workers.retain(|worker| worker.capabilities.iter().any(|value| value == clock));
+            if !route(&workers).servable {
+                let [active, query, typed, _] = routed.counts;
+                return Ok(super::query_route::QueryRoute {
+                    servable: false,
+                    reason: Some("query_worker_condition_wait_resolution_clock_unsupported"),
+                    message: Some(format!("Query-capable workers on task queue [{task_queue}] can serve this run, but none register the [{clock}] capability its history requires.")),
+                    task_queue: task_queue.clone(),
+                    counts: [active, query, typed, 0],
+                });
+            }
+        }
+        Ok(routed)
     }
 
     /// `WorkflowRun::typedSearchAttributes`, sorted by key; PHP renders an

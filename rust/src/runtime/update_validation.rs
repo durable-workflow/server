@@ -355,17 +355,24 @@ where
         if request.signal_contract.is_some() {
             return Ok(None);
         }
-        // .github#232: a validator replays the run, so it must also register
-        // every explicit parallel group policy the run's history records.
+        // A validator replays the run and needs its recorded policies.
         let mut connection = self.pool.acquire().await?;
+        let mut missing_condition_clock = false;
         for row in &rows {
             let worker = self.registration(row)?;
             if worker.fresh && worker.capable
                 && request.matches(&worker)
                 && Self::group_policies_supported(&mut *connection, row, request.run_id).await?
             {
-                return Ok(None);
+                if Self::condition_resolution_clock_supported(&mut *connection, row, request.run_id).await? {
+                    return Ok(None);
+                }
+                missing_condition_clock = true;
             }
+        }
+        if missing_condition_clock {
+            return Ok(Some(("update_validator_condition_wait_resolution_clock_unsupported",
+                "Active validator workers do not support the condition wait resolution clock recorded by this run.", true)));
         }
         Ok(Some(("update_validator_parallel_group_policy_unsupported",
             "Active validator workers do not register every parallel group policy this workflow run's history records.", true)))
@@ -634,9 +641,11 @@ where
         let worker = self.registration(&row)?;
         if worker.fresh && worker.capable {
             for task in self.validation_claim_candidates(&mut read, queue, now(), worker.protected_signals, None).await? {
+                let run_id = DB::string(&task, "workflow_run_id")?;
                 if !Self::validator_matches_task(&worker, &task)?
                     || !DB::string(&task, "update_name")?.is_empty()
-                        && !Self::group_policies_supported(&mut *read, &row, &DB::string(&task, "workflow_run_id")?).await?
+                        && (!Self::group_policies_supported(&mut *read, &row, &run_id).await?
+                            || !Self::condition_resolution_clock_supported(&mut *read, &row, &run_id).await?)
                 {
                     continue;
                 }
@@ -681,9 +690,11 @@ where
             target.as_ref().map(|scope| scope.task_id.as_str())).await?;
         for task in tasks {
             // A validator replays the run (.github#232 policy eligibility).
+            let run_id = DB::string(&task, "workflow_run_id")?;
             if !Self::validator_matches_task(&worker, &task)?
                 || !DB::string(&task, "update_name")?.is_empty()
-                    && !Self::group_policies_supported(&mut **tx, &row, &DB::string(&task, "workflow_run_id")?).await?
+                    && (!Self::group_policies_supported(&mut **tx, &row, &run_id).await?
+                        || !Self::condition_resolution_clock_supported(&mut **tx, &row, &run_id).await?)
             {
                 continue;
             }
