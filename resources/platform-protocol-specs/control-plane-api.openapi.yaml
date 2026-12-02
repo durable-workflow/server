@@ -322,7 +322,9 @@ paths:
         output previews are null for external objects above the ordinary API
         payload limit; payload_previews reports input_omitted, output_omitted,
         and max_encoded_bytes. Read the full value through its envelope using
-        the SDK or authenticated external-payload endpoint.
+        the SDK or authenticated external-payload endpoint. Native includes
+        an optional findings array for pending activities whose queue has no
+        active poller or whose exact type no active poller advertises.
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/WorkflowIdPath"
@@ -571,6 +573,9 @@ paths:
     get:
       tags: [workflows]
       operationId: getWorkflowRun
+      description: >
+        Native includes an optional findings array for pending activities whose
+        queue has no active poller or whose exact type no active poller advertises.
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/WorkflowIdPath"

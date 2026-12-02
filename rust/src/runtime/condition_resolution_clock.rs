@@ -55,6 +55,12 @@ pub(super) fn opening_visible_to(task: &Value, opening_sequence: i64) -> bool {
         .is_some_and(|last| opening_sequence <= last)
 }
 
+pub(super) fn confirmable(opening: &super::wait_history::Opening, task: &Value) -> bool {
+    marked(&opening.payload)
+        && opening_visible_to(task, opening.history_sequence)
+        && !super::wait_timeouts::uses_condition_input_order(&opening.payload)
+}
+
 pub(super) fn authorized(task: &Value) -> bool {
     task[super::cooperative::CLAIM_KEY][AUTHORING] == true
 }

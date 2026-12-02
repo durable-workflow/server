@@ -26,6 +26,13 @@ pub enum PollPoint {
     /// A held query-task poll's readiness probe, before it borrows its
     /// connection; keyed by the poll's worker ID (Server #1355).
     QueryReadiness,
+    /// An activity readiness probe has seen no receipt and is about to check
+    /// the queue for work, with its read snapshot still open.
+    #[cfg(test)]
+    ActivityReceiptRead,
+    /// A held workflow poll has reached its later read-slot acquisition.
+    #[cfg(test)]
+    WorkflowReadSlot,
 }
 
 /// A registered stop. `reached` resolves when the poll arrives; sending on

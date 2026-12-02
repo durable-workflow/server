@@ -380,6 +380,8 @@ async fn every_authored_deadline_fences_outcomes_and_resolves_once() {
             .filter(|event| event["event_type"] == "ActivityTimedOut")
             .collect::<Vec<_>>();
         assert_eq!(timed.len(), 1);
+        assert_eq!(timed[0]["failure_type"], "ActivityTimedOut");
+        assert_eq!(timed[0]["timeout_kind"], field.trim_end_matches("_timeout"));
         assert_eq!(
             timed[0]["payload"]["timeout_kind"],
             field.trim_end_matches("_timeout")
