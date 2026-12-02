@@ -131,6 +131,11 @@ $pdo->exec('ROLLBACK');
 // original column, index and constraint definitions in the comparison. The
 // fence key is the task table's last line, so remove it before the poll key.
 $native = array_map(static function (array $row): array {
+    if ($row[0] === 'workflow_runs') {
+        foreach (['execution_deadline_at', 'run_deadline_at'] as $column) {
+            $row[1] = str_replace("`{$column}` datetime(6) DEFAULT NULL", "`{$column}` timestamp(6) NULL DEFAULT NULL", $row[1]);
+        }
+    }
     $row[1] = preg_replace('/,\n  KEY `dw_workflow_tasks_run_fence`[^\n]+/', '', $row[1]);
     $row[1] = preg_replace('/,\n  KEY `dw_workflow_tasks_poll`[^\n]+/', '', $row[1]);
     $row[1] = preg_replace('/,\n  KEY `(dw_workflow_runs_status_deadline|dw_activity_executions_status|dw_workflow_run_summaries_retention)`[^\n]+/', '', $row[1]);

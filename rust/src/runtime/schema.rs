@@ -801,6 +801,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn current_sqlite_keeps_wide_workflow_deadlines_through_schema_upgrade() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("deadline-current.sqlite");
+        let pool = super::super::sqlite::open(path.to_str().unwrap()).await.unwrap();
+        sqlx::query("INSERT INTO workflow_runs(id,workflow_instance_id,run_number,workflow_type,workflow_class,status,run_timeout_seconds,run_deadline_at) VALUES ('old-deadline','old-instance',1,'echo','echo','pending',3153600000,'2126-01-01 00:00:00')")
+            .execute(&pool).await.unwrap();
+        pool.close().await;
+        let report = super::super::schema_upgrade::upgrade_sqlite(path.to_str().unwrap()).await.unwrap();
+        assert_eq!(report["status"], "current");
+        let pool = super::super::sqlite::open(path.to_str().unwrap()).await.unwrap();
+        let value: (i64, String) = sqlx::query_as("SELECT run_timeout_seconds,run_deadline_at FROM workflow_runs WHERE id='old-deadline'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(value, (3_153_600_000, "2126-01-01 00:00:00".into()));
+        pool.close().await;
+    }
+
+    #[tokio::test]
     async fn version_19_upgrade_adds_the_run_fence_index_and_keeps_tasks() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("v19.sqlite");

@@ -24,9 +24,9 @@ use std::{collections::BTreeMap, sync::OnceLock, time::Duration};
 /// the same-run fence index (server#1327) MySQL 22 / MariaDB 21, and the
 /// checkpoint catalog function's this-database trigger lookup (server#1339)
 /// MySQL 23 / MariaDB 22. Namespace activity defaults use MySQL 24 /
-/// MariaDB 23. `Flavor::version` selects the one a server needs.
-pub const MYSQL_VERSION: i64 = 24;
-pub const MARIADB_VERSION: i64 = 23;
+/// MariaDB 23. Widened workflow deadlines use MySQL 25 / MariaDB 24.
+pub const MYSQL_VERSION: i64 = 25;
+pub const MARIADB_VERSION: i64 = 24;
 type Catalog = Vec<(String, String)>;
 const CHILD_SUMMARY_CHECKPOINT_SCHEMA: &str = include_str!("../../migrations/mysql/0021_child_summary_checkpoints.sql");
 const CHILD_SUMMARY_CALL_INDEX: &str = "CREATE INDEX dw_child_calls_run_status_sequence ON workflow_child_calls(parent_workflow_run_id,status,sequence);";
@@ -75,6 +75,27 @@ impl Flavor {
         static MARIA: OnceLock<Migrator> = OnceLock::new();
         let slot = match self { Self::MySql => &MYSQL, Self::MariaDb => &MARIA };
         slot.get_or_init(|| {
+            let previous = self.retained_deadline_columns().iter().next().expect("retained native migration");
+            // Fresh bootstrap creates the columns directly. The upgrade step
+            // copies the existing table only when its catalog is the old one.
+            let sql = previous.sql.as_ref()
+                .replace("`execution_deadline_at` timestamp(6)", "`execution_deadline_at` datetime(6)")
+                .replace("`run_deadline_at` timestamp(6)", "`run_deadline_at` datetime(6)");
+            let description = format!("{} and wider workflow deadline columns", previous.description);
+            let mut migrations = Migrator::with_migrations(vec![Migration::new(
+                self.version(), description.into(), MigrationType::Simple,
+                AssertSqlSafe(sql).into_sql_str(), false,
+            )]);
+            migrations.set_locking(false);
+            migrations
+        })
+    }
+
+    fn retained_deadline_columns(self) -> &'static Migrator {
+        static MYSQL: OnceLock<Migrator> = OnceLock::new();
+        static MARIA: OnceLock<Migrator> = OnceLock::new();
+        let slot = match self { Self::MySql => &MYSQL, Self::MariaDb => &MARIA };
+        slot.get_or_init(|| {
             let previous = self.activity_defaults_predecessor();
             let step = self.step(previous.version).expect("namespace activity defaults step");
             let checkpoint_code = checkpoint_catalog::bootstrap_sql();
@@ -83,7 +104,7 @@ impl Flavor {
             let sql = format!("{relations}\n{}\n{checkpoint_code}", step.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "));
             let description = format!("{} and namespace activity defaults", previous.description);
             let mut migrations = Migrator::with_migrations(vec![Migration::new(
-                self.version(), description.into(), MigrationType::Simple,
+                self.deadline_columns_predecessor(), description.into(), MigrationType::Simple,
                 AssertSqlSafe(sql).into_sql_str(), false,
             )]);
             migrations.set_locking(false);
@@ -706,8 +727,8 @@ impl Flavor {
     }
     fn expected(self) -> Result<Catalog> {
         Ok(serde_json::from_str(&canonical(match self {
-            Self::MySql => include_str!("../../migrations/mysql/0024_catalog.json"),
-            Self::MariaDb => include_str!("../../migrations/mariadb/0023_catalog.json"),
+            Self::MySql => include_str!("../../migrations/mysql/0025_catalog.json"),
+            Self::MariaDb => include_str!("../../migrations/mariadb/0024_catalog.json"),
         }))?)
     }
     /// The single native migration, which a takeover records as applied.
@@ -813,6 +834,8 @@ impl Flavor {
     static DISPATCH_MYSQL: OnceLock<Migration> = OnceLock::new();
     static DISPATCH_MARIADB: OnceLock<Migration> = OnceLock::new();
         match (self, version) {
+            (Self::MySql, 24) => self.retained_deadline_columns().iter().next().map(|migration| (migration, include_str!("../../migrations/mysql/0024_catalog.json"))),
+            (Self::MariaDb, 23) => self.retained_deadline_columns().iter().next().map(|migration| (migration, include_str!("../../migrations/mariadb/0023_catalog.json"))),
             (Self::MySql, 23) => Some((self.activity_defaults_predecessor(), include_str!("../../migrations/mysql/0022_catalog.json"))),
             (Self::MariaDb, 22) => Some((self.activity_defaults_predecessor(), include_str!("../../migrations/mariadb/0021_catalog.json"))),
             (Self::MySql, 22) => self.retained_catalog_lookup_predecessor().iter().next().map(|migration| (migration, include_str!("../../migrations/mysql/0022_catalog.json"))),
@@ -1234,9 +1257,20 @@ impl Flavor {
             _ => None,
         }
     }
+    fn deadline_columns_predecessor(self) -> i64 {
+        match self { Self::MySql => 24, Self::MariaDb => 23 }
+    }
+
+    fn predecessor_workflow_run_table(self) -> Result<String> {
+        let (_, old) = self.earlier(self.deadline_columns_predecessor()).expect("retained workflow deadline columns");
+        let catalog: Catalog = serde_json::from_str(&canonical(old))?;
+        Ok(catalog.into_iter().find(|(name, _)| name == "workflow_runs").expect("compiled workflow runs table").1)
+    }
+
     /// The step file that moves a native database from `version` to the next.
     fn step(self, version: i64) -> Option<&'static str> {
         match (self, version) {
+            (Self::MySql, 24) | (Self::MariaDb, 23) => Some(include_str!("../../migrations/mysql/0025_widen_workflow_deadline_columns.sql")),
             (Self::MySql, 23) => Some(include_str!("../../migrations/mysql/0024_namespace_activity_defaults.sql")),
             (Self::MariaDb, 22) => Some(include_str!("../../migrations/mariadb/0023_namespace_activity_defaults.sql")),
             (Self::MySql, 22) | (Self::MariaDb, 21) => Some(include_str!("../../migrations/mysql/0023_child_summary_catalog_lookup.sql")),
@@ -1471,12 +1505,14 @@ pub(super) async fn ensure_json_text(connection: &mut MySqlConnection, flavor: F
     // A resumed upgrade may find the task table past this step, before task
     // lease loss or before the same-run fence index.
     let later_tasks = [pre_lease_loss_task_table(flavor)?, pre_fence_task_table(flavor)?];
+    let old_workflow_runs = flavor.predecessor_workflow_run_table()?;
     for statement in flavor.step(12).expect("compiled json text step").split(";\n").map(str::trim) {
         let Some(rest) = statement.lines().find(|line| line.starts_with("ALTER TABLE `")) else { continue };
         let name = rest.trim_start_matches("ALTER TABLE `").trim_end_matches('`').to_owned();
         match actual.get(&name) {
             found if found == expected.get(&name) || (name == "workflow_namespaces" && found == pre_binding.get(&name))
                 || (found.is_some() && found == pre_scan.get(&name))
+                || (name == "workflow_runs" && found == Some(&old_workflow_runs))
                 || (name == "workflow_tasks" && later_tasks.iter().flatten().any(|(_, ddl)| found == Some(ddl))) => continue,
             found if found.is_some() && found == old.get(&name) => {
                 let alter = statement[statement.find("ALTER TABLE").expect("alter")..].to_owned();
@@ -1598,13 +1634,35 @@ fn pre_scan_index_tables(flavor: Flavor) -> Result<BTreeMap<String, String>> {
 pub(super) async fn ensure_maintenance_scan_indexes(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {
     let old = pre_scan_index_tables(flavor)?;
     let current: BTreeMap<_, _> = flavor.expected()?.into_iter().collect();
+    let old_workflow_runs = flavor.predecessor_workflow_run_table()?;
     for (table, statement, _) in MAINTENANCE_SCAN_INDEXES {
         let found: BTreeMap<_, _> = catalog(connection).await?.into_iter().collect();
-        if found.get(table) == current.get(table) { continue; }
+        let indexed = if *table == "workflow_runs" { Some(&old_workflow_runs) } else { current.get(table) };
+        if found.get(table) == indexed || found.get(table) == current.get(table) { continue; }
         if found.get(table) != old.get(table) { return Err(refuse(StatusCode::CONFLICT, "native_schema_catalog_mismatch")); }
         connection.execute(statement.trim_end_matches(';')).await?;
         let after: BTreeMap<_, _> = catalog(connection).await?.into_iter().collect();
-        if after.get(table) != current.get(table) { return Err(refuse(StatusCode::CONFLICT, "native_schema_catalog_mismatch")); }
+        if after.get(table) != indexed { return Err(refuse(StatusCode::CONFLICT, "native_schema_catalog_mismatch")); }
+    }
+    Ok(())
+}
+
+/// MySQL and MariaDB copy the table as one implicit-commit ALTER. Accept an
+/// interrupted command only when the table is exactly before or after it.
+pub(super) async fn ensure_wide_workflow_deadlines(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {
+    let definition = |rows: Catalog| rows.into_iter().find(|(name, _)| name == "workflow_runs").map(|(_, ddl)| ddl);
+    let actual = definition(catalog(connection).await?);
+    let expected = definition(flavor.expected()?);
+    if actual == expected { return Ok(()); }
+    if actual.as_deref() != Some(flavor.predecessor_workflow_run_table()?.as_str()) {
+        return Err(refuse(StatusCode::CONFLICT, "native_schema_catalog_mismatch"));
+    }
+    // Takeover can be invoked on a connection supplied by its caller. Set
+    // the conversion time zone explicitly before copying TIMESTAMP values.
+    connection.execute("SET SESSION time_zone='+00:00'").await?;
+    connection.execute(flavor.step(flavor.deadline_columns_predecessor()).expect("compiled workflow deadline conversion")).await?;
+    if definition(catalog(connection).await?) != expected {
+        return Err(refuse(StatusCode::CONFLICT, "native_schema_catalog_mismatch"));
     }
     Ok(())
 }
@@ -2174,6 +2232,9 @@ pub(super) async fn child_summary_checkpoint_ddl(connect_options: MySqlConnectOp
             if checksum.as_slice() != previous.checksum.as_ref() || ledger != [(*version, true, checksum.clone())] {
                 return Err(refused());
             }
+            if let Some((_, ddl)) = expected.iter_mut().find(|(table, _)| table == "workflow_runs") {
+                *ddl = flavor.predecessor_workflow_run_table()?;
+            }
             // Older upgrades can pause for checkpoint privileges before the
             // later namespace-default table has been created.
             if *version <= child_summary_catalog_lookup_step(flavor) {
@@ -2430,9 +2491,10 @@ pub(super) async fn upgrade(connect_options: MySqlConnectOptions) -> Result<(&'s
             let pre_scan = pre_scan_index_tables(flavor)?;
             let pre_lease_loss = pre_lease_loss_task_table(flavor)?;
             let pre_fence = pre_fence_task_table(flavor)?;
+            let old_workflow_runs = flavor.predecessor_workflow_run_table()?;
             let partial = actual.iter().all(|(name, ddl)| {
                 earlier_tables.get(name) == Some(ddl) || current.get(name) == Some(ddl) || v12.get(name) == Some(ddl) || (["runtime_external_payloads", "workflow_namespaces"].contains(&name.as_str()) && pre_binding.get(name) == Some(ddl))
-                    || pre_scan.get(name) == Some(ddl)
+                    || pre_scan.get(name) == Some(ddl) || (name == "workflow_runs" && ddl == &old_workflow_runs)
                     || name == "workflow_tasks" && [intermediate_task.as_ref(), pre_lease_loss.as_ref(), pre_fence.as_ref()]
                         .into_iter().flatten().any(|(_, task)| task == ddl)
             }) && earlier_tables
@@ -2445,6 +2507,10 @@ pub(super) async fn upgrade(connect_options: MySqlConnectOptions) -> Result<(&'s
         // Each step's own marker update names the development engine, so it
         // changes nothing while the marker fences the upgrade.
         for version in from..flavor.version() {
+            if version == flavor.deadline_columns_predecessor() {
+                ensure_wide_workflow_deadlines(&mut connection, flavor).await?;
+                continue;
+            }
             if version == child_summary_catalog_lookup_step(flavor) {
                 ensure_child_summary_code(&mut connection).await?;
                 continue;
@@ -4658,7 +4724,7 @@ mod tests {
             let with_fence: Catalog = serde_json::from_str(&canonical(with_fence)).unwrap();
             assert_eq!(before_run_fence(flavor, with_fence).unwrap(), catalog);
         }
-        assert_eq!((Flavor::MySql.version(), Flavor::MariaDb.version()), (24, 23));
+        assert_eq!((Flavor::MySql.version(), Flavor::MariaDb.version()), (25, 24));
     }
 
     #[tokio::test]
@@ -4693,7 +4759,7 @@ mod tests {
 
     #[test]
     fn current_bootstraps_create_the_lease_loss_columns_once() {
-        assert_eq!((Flavor::MySql.version(), Flavor::MariaDb.version()), (24, 23));
+        assert_eq!((Flavor::MySql.version(), Flavor::MariaDb.version()), (25, 24));
         for flavor in [Flavor::MySql, Flavor::MariaDb] {
             let predecessor = task_lease_loss_step(flavor);
             let (retained, _) = flavor.earlier(predecessor).unwrap();
@@ -4704,6 +4770,43 @@ mod tests {
                 assert_eq!(current.matches(column).count(), 1);
             }
             assert!(!current.contains(flavor.step(predecessor).unwrap().trim()));
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the existing disposable mysql source suite"]
+    async fn qualification_wide_workflow_deadline_upgrade_resumes_with_utc_values() {
+        for interrupted in [false, true] {
+            let db = Database::new().await;
+            let mut connection = db.connection().await;
+            let flavor = Flavor::detect(&mut connection).await.unwrap();
+            connection.close().await.unwrap();
+            let from = flavor.deadline_columns_predecessor();
+            retained_version_database(&db, from).await;
+            let mut connection = db.connection().await;
+            connection.execute("SET SESSION time_zone='+00:00'").await.unwrap();
+            connection.execute("INSERT INTO workflow_runs(id,workflow_instance_id,run_number,workflow_type,workflow_class,status,run_timeout_seconds,execution_deadline_at,run_deadline_at) VALUES ('old-deadline','old-instance',1,'echo','echo','pending',600,'2030-01-01 02:03:04.123456','2030-01-02 03:04:05.654321'),('null-deadline','null-instance',1,'echo','echo','pending',NULL,NULL,NULL)").await.unwrap();
+            if interrupted {
+                connection.execute("UPDATE dw_server_schema SET engine='rust-upgrading'").await.unwrap();
+                connection.execute("SET SESSION time_zone='+05:30'").await.unwrap();
+                ensure_wide_workflow_deadlines(&mut connection, flavor).await.unwrap();
+            }
+            connection.close().await.unwrap();
+            if interrupted {
+                assert!(matches!(MySqlStorage::check(db.options.clone()).await,
+                    Err(crate::runtime::RuntimeError::Refused { reason: "native_schema_upgrade_incomplete", .. })));
+            }
+            assert_eq!(upgrade(db.options.clone()).await.unwrap(), (flavor.name(), from, flavor.version()));
+            MySqlStorage::check(db.options.clone()).await.unwrap();
+            let mut connection = db.connection().await;
+            connection.execute("SET SESSION time_zone='+00:00'").await.unwrap();
+            let existing: bool = sqlx::query_scalar("SELECT execution_deadline_at='2030-01-01 02:03:04.123456' AND run_deadline_at='2030-01-02 03:04:05.654321' AND run_timeout_seconds=600 FROM workflow_runs WHERE id='old-deadline'")
+                .fetch_one(&mut connection).await.unwrap();
+            let unbounded: bool = sqlx::query_scalar("SELECT execution_deadline_at IS NULL AND run_deadline_at IS NULL AND run_timeout_seconds IS NULL FROM workflow_runs WHERE id='null-deadline'")
+                .fetch_one(&mut connection).await.unwrap();
+            assert!(existing && unbounded);
+            connection.close().await.unwrap();
+            db.remove().await;
         }
     }
 
