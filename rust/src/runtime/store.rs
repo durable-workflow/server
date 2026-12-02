@@ -3894,6 +3894,7 @@ where
                         claim["history_after_sequence"] = json!(after);
                         claim["history_last_sequence"] = json!(last);
                     }
+                    Self::set_history_namespace(&mut events, self.namespace.as_ref());
                     Self::with_signal_sequences(&mut **tx, &run_id, &mut events).await?;
                     let budget = Self::workflow_history_budget(
                         tx,
@@ -4067,6 +4068,7 @@ where
         Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds).await?;
         let run_id = DB::string(&task, "workflow_run_id")?;
         let (mut events, next) = Self::history_page_connection(&mut tx, &run_id, after, size).await?;
+        Self::set_history_namespace(&mut events, &DB::string(&task, "namespace")?);
         Self::with_signal_sequences(&mut tx, &run_id, &mut events).await?;
         let run = Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1")
             .bind(&run_id)
@@ -6686,6 +6688,14 @@ where
         "recorded_at": DB::optional_instant(&row,"recorded_at")?.map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)),
         "workflow_task_id": DB::optional_string(&row,"workflow_task_id")?, "workflow_command_id": DB::optional_string(&row,"workflow_command_id")?}),
         )
+    }
+
+    /// The worker uses each event's namespace to prove retained-claim
+    /// history. Give the initial poll and follow-up pages the same shape.
+    fn set_history_namespace(events: &mut [Value], namespace: &str) {
+        for event in events {
+            event["namespace"] = json!(namespace);
+        }
     }
 
     /// A poll's whole history, read in bounded pages: published PHP sends

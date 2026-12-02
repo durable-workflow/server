@@ -90,6 +90,34 @@ async fn a_scope_prefix_commits_under_the_claim_and_retries_from_its_receipt() {
         &format!("/api/worker/workflow-tasks/{}/cancellation-scopes/open", task["task_id"].as_str().unwrap()),
         json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],"sequence":3}), "1.20").await;
     assert_eq!((status, opened["opened"].clone()), (StatusCode::OK, json!(true)), "{opened}");
+    let canonical = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let canonical = canonical.as_array().unwrap();
+    let last = canonical.last().unwrap();
+    assert_eq!(last["event_type"], "CancellationScopeOpened");
+    let history_path = format!("/api/worker/workflow-tasks/{}/history", task["task_id"].as_str().unwrap());
+    let mut cursor = opened["history_refresh_page_token"].clone();
+    let mut event_ids = std::collections::HashSet::new();
+    for event in canonical {
+        assert!(cursor.is_string(), "history ended before the canonical sequence {}", event["sequence"]);
+        let (status, page) = request_protocol(&app, "POST", &history_path, json!({
+            "lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
+            "next_history_page_token":cursor,"history_page_size":1
+        }), "1.20").await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["history_events"].as_array().unwrap().len(), 1);
+        let refreshed = &page["history_events"][0];
+        assert_eq!(refreshed["namespace"], task["namespace"]);
+        assert_eq!(refreshed["namespace"], "default");
+        assert!(event_ids.insert(refreshed["id"].as_str().unwrap().to_owned()));
+        if refreshed["event_type"] == "CancellationScopeOpened" {
+            assert_eq!(refreshed["id"], opened["history_event_id"]);
+        }
+        for field in ["sequence", "event_type", "payload"] {
+            assert_eq!(refreshed[field], event[field], "worker history {field}");
+        }
+        cursor = page["next_history_page_token"].clone();
+    }
+    assert!(cursor.is_null());
     let finished = finish_task(&app, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
     assert_eq!(finished.0, StatusCode::OK, "{}", finished.1);
     assert_eq!(finished.1["run_status"], "completed", "{}", finished.1);
