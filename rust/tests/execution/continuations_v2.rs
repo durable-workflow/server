@@ -248,6 +248,49 @@ async fn malformed_v2_requests_are_refused_before_any_write() {
 }
 
 #[tokio::test]
+async fn a_v2_continuation_refuses_a_foreign_or_expired_activity_lease() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    v2_worker(&app, registration("v2-fenced")).await;
+    v2_worker(&app, registration("v2-foreign")).await;
+    let seeded = seed(&app, "v2-fenced", "v2-fenced", schedule()).await;
+    let before = table_counts(&database).await;
+    let events = history(&app, &seeded).await;
+
+    let mut foreign = v2_body(&seeded, timer(), "v2-foreign");
+    foreign["lease_owner"] = json!("v2-foreign");
+    foreign["continuation"]["sticky_cache"]["worker_id"] = json!("v2-foreign");
+    foreign["workflow_poll"] = poll_body(&json!("v2-foreign"), "v2-foreign-workflow");
+    foreign["activity_poll"] = poll_body(&json!("v2-foreign"), "v2-foreign-activity");
+    let (status, refused) = continue_v2(&app, &seeded, foreign).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["reason"], "lease_owner_mismatch", "{refused}");
+    assert_eq!(table_counts(&database).await, before);
+    assert_eq!(history(&app, &seeded).await, events);
+
+    // Stop the first scheduler before expiring the task. The replacement in
+    // draining mode permits completion requests and skips the expiry sweep.
+    runtime.close().await;
+    let observation = super::storage_admission::Observation::new();
+    observation.publish("draining", 0);
+    let runtime = database.open().await.unwrap().with_storage_admission(observation.settings());
+    let app = router(runtime.clone());
+    let task_id = seeded.activity["task_id"].as_str().unwrap();
+    database.execute(sqlx::AssertSqlSafe(format!(
+        "UPDATE workflow_tasks SET lease_expires_at='2000-01-01 00:00:00.000000' WHERE id='{task_id}'"
+    ))).await;
+    let body = v2_body(&seeded, timer(), "v2-expired");
+    let (status, refused) = continue_v2(&app, &seeded, body).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["reason"], "lease_expired", "{refused}");
+    assert_eq!(table_counts(&database).await, before);
+    assert_eq!(history(&app, &seeded).await, events);
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
 async fn proof_declines_keep_the_ordinary_completion_in_order() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
@@ -647,11 +690,11 @@ async fn a_fault_after_the_nested_completion_leaves_the_ordinary_completion() {
     v2_worker(&app, registration("v2-receipt-fault")).await;
     let seeded = seed(&app, "v2-receipt-fault", "v2-receipt-fault", schedule()).await;
     match &database {
-        TestDatabase::Sqlite(_) => database.execute("CREATE TRIGGER continuation_receipt_fault BEFORE UPDATE ON dw_task_completions WHEN NEW.receipt LIKE '%activity_workflow_continuation_v2%' BEGIN SELECT RAISE(ABORT,'continuation receipt fault fixture'); END").await,
-        TestDatabase::MySql { .. } => database.execute("CREATE TRIGGER continuation_receipt_fault BEFORE UPDATE ON dw_task_completions FOR EACH ROW BEGIN IF CAST(NEW.receipt AS CHAR) LIKE '%activity_workflow_continuation_v2%' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='continuation receipt fault fixture'; END IF; END").await,
+        TestDatabase::Sqlite(_) => database.execute("CREATE TRIGGER continuation_receipt_fault BEFORE INSERT ON dw_task_completions WHEN NEW.receipt LIKE '%activity_workflow_continuation_v2%' BEGIN SELECT RAISE(ABORT,'continuation receipt fault fixture'); END").await,
+        TestDatabase::MySql { .. } => database.execute("CREATE TRIGGER continuation_receipt_fault BEFORE INSERT ON dw_task_completions FOR EACH ROW BEGIN IF CAST(NEW.receipt AS CHAR) LIKE '%activity_workflow_continuation_v2%' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='continuation receipt fault fixture'; END IF; END").await,
         TestDatabase::Postgres { .. } => {
             database.execute("CREATE FUNCTION continuation_receipt_fault_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.receipt::text LIKE '%activity_workflow_continuation_v2%' THEN RAISE EXCEPTION 'continuation receipt fault fixture'; END IF; RETURN NEW; END $$").await;
-            database.execute("CREATE TRIGGER continuation_receipt_fault BEFORE UPDATE ON dw_task_completions FOR EACH ROW EXECUTE FUNCTION continuation_receipt_fault_fn()").await;
+            database.execute("CREATE TRIGGER continuation_receipt_fault BEFORE INSERT ON dw_task_completions FOR EACH ROW EXECUTE FUNCTION continuation_receipt_fault_fn()").await;
         }
     }
     let events = history(&app, &seeded).await;
