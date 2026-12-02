@@ -121,6 +121,8 @@ export function checkSdkUpdateDirection(fixture, observation, workflowId, target
     return projection; // The common reader checks actual PHP update methods and full lifecycle.
   }
   assert.equal(direction.applicable, true);
+  const evaluations = direction.condition_evaluations ?? [];
+  if (target !== 'rust') assert.deepEqual(evaluations, []);
   assert.deepEqual(direction.phases.map(item => item.phase), phases);
   assert.equal(new Set(direction.phases.map(item => item.pid)).size, 11, 'eleven separate actual SDK processes');
   const observer = direction.observer_start, order = direction.observer_order;
@@ -159,7 +161,8 @@ export function checkSdkUpdateDirection(fixture, observation, workflowId, target
         assert.equal(wire.status, 202); assert.equal(wire.response.outcome, 'signal_received');
         assert.deepEqual(phase.client_result, wire.response);
         assert.deepEqual(wire.typed_decoded_input, {type: 'list', value: [fixture.typed_signal_value]});
-        assert.deepEqual(phase.snapshot_before, direction.phases[8].snapshot);
+        const evaluation = evaluations.find(item => item.after_update === 2);
+        assert.deepEqual(phase.snapshot_before, evaluation?.snapshot ?? direction.phases[8].snapshot);
         deliveries.push({before: phase.snapshot_before.execution, response: wire.response});
         continue;
       }
@@ -331,6 +334,46 @@ export function checkSdkUpdateDirection(fixture, observation, workflowId, target
   }
   assert.equal(new Set(tasks.map(task => task.task_id)).size, 4);
   assert.deepEqual(observation.workflow_polls, tasks); assert.deepEqual(observation.workflow_completions, completions);
+  const followups = completions.slice(1, 3).flatMap((completion, index) =>
+    (completion.response.created_task_ids ?? []).map(taskId => ({taskId, index})));
+  assert.equal(evaluations.length, followups.length, 'one observed evaluation per update follow-up task');
+  for (const [position, evaluation] of evaluations.entries()) {
+    const {taskId, index} = followups[position];
+    const preceding = tasks[index + 1];
+    const phase = 'evaluation-' + (index + 1);
+    assert.equal(evaluation.phase, phase); assert.equal(evaluation.after_update, index + 1);
+    assert.equal(evaluation.language, spec.workflow);
+    assert.equal(evaluation.sdk_version, artifacts['sdk_' + spec.workflow]);
+    assert.equal(evaluation.worker_finished, true); assert.equal(evaluation.worker_id, workflowId + ':' + phase);
+    assert.equal(evaluation.workflow_invocations, 1); assert.equal(evaluation.activity_invocations, 0);
+    if (spec.workflow !== 'python') assert.equal(evaluation.update_invocations, 0);
+    const claim = one(evaluation.requests, item => item.path === '/api/worker/workflow-tasks/poll' && item.response?.task,
+      'one condition evaluation claim');
+    const task = claim.response.task;
+    checkTransport(claim); assert.equal(claim.status, 200);
+    assert.equal(task.task_id, taskId); assert.equal(task.workflow_task_attempt, 1);
+    assert.equal(task.run_id, observation.run_id); assert.equal(task.workflow_id, workflowId);
+    assert.equal(task.lease_owner, evaluation.worker_id);
+    assert.equal(task.resume_source_kind, 'condition_input');
+    assert.equal(task.workflow_event_type, 'UpdateApplied');
+    assert.equal(task.open_wait_id, observation.events[2].payload.condition_wait_id);
+    const applied = one(task.history_events, row => row.event_type === 'UpdateApplied'
+      && row.payload.update_id === preceding.workflow_update_id, 'the applied update behind this evaluation');
+    assert.equal(task.resume_source_id, applied.id);
+    checkRows(task.history_events);
+    const complete = one(evaluation.requests, item => item.method === 'POST'
+      && item.path === '/api/worker/workflow-tasks/' + taskId + '/complete', 'the evaluation completion');
+    checkTransport(complete); assert.equal(complete.status, 200); assert.equal(complete.response.recorded, true);
+    assert.equal(complete.response.task_id, taskId); assert.equal(complete.response.run_status, 'waiting');
+    assert.equal(complete.request.lease_owner, task.lease_owner);
+    assert.equal(complete.request.workflow_task_attempt, task.workflow_task_attempt);
+    assert.equal(complete.request.commands.length, 1);
+    assert.equal(complete.request.commands[0].type, 'open_condition_wait');
+    assert.equal(complete.request.commands[0].condition_key, 'payload:0');
+    assert.deepEqual(evaluation.snapshot_before, direction.phases[index === 0 ? 4 : 8].snapshot);
+    assert.deepEqual(evaluation.snapshot.events, evaluation.snapshot_before.events, 'false evaluation leaves history unchanged');
+    assert.equal(evaluation.snapshot.status, 'waiting');
+  }
   assert.deepEqual(observation.signal_deliveries, deliveries);
   for (const [index, update] of observation.updates.entries()) assert.deepEqual(fails && index === 0 ? update.failed_receipts : update.completed_receipts, receipts[index]);
   return projection;
