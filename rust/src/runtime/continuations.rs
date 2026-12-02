@@ -228,6 +228,7 @@ where
                     started: DB::optional_instant(&row, "started_at")?.map(|at| at.timestamp_millis()).or(created).unwrap_or(0),
                     created: created.unwrap_or(0),
                     continued_from: vec![run.to_owned()],
+                    retry_of: Vec::new(),
                 };
                 successors.push((resolved, started));
             }

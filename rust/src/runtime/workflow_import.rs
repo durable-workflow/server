@@ -845,8 +845,12 @@ pub(crate) struct Target {
     run_number: i64,
     is_current_run: bool,
     terminal: bool,
-    /// Every run the bundle's `WorkflowStarted` events name as a predecessor.
+    /// Every run the bundle's `WorkflowStarted` events name as a
+    /// continue-as-new or redrive predecessor.
     continued_from: Vec<String>,
+    /// Every failed run the bundle's `WorkflowStarted` events name as the one
+    /// a child retry replaces.
+    retry_of: Vec<String>,
     /// The `started_at` the write stores, if any.
     started: Option<DateTime<Utc>>,
 }
@@ -859,17 +863,8 @@ impl Target {
             run_number: summary.run_number,
             is_current_run: truthy(summary.get("is_current_run")),
             terminal: summary.terminal(),
-            continued_from: list(bundle.get("history_events"))
-                .into_iter()
-                .filter(|event| event.get("type").and_then(Php::str) == Some("WorkflowStarted"))
-                .filter_map(|event| text(event.at(&["payload", "continued_from_run_id"])))
-                .filter(|id| !id.is_empty())
-                .fold(Vec::new(), |mut ids, id| {
-                    if !ids.iter().any(|known: &String| known == id) {
-                        ids.push(id.to_owned());
-                    }
-                    ids
-                }),
+            continued_from: started_run_ids(bundle, "continued_from_run_id"),
+            retry_of: started_run_ids(bundle, "retry_of_child_workflow_run_id"),
             started: time(summary.get("started_at")).ok().flatten().map(|stamp| stamp.wall),
         }
     }
@@ -886,7 +881,33 @@ impl Target {
             started: started.unwrap_or(created),
             created,
             continued_from: self.continued_from.clone(),
+            retry_of: self.retry_of.clone(),
         }
+    }
+}
+
+/// The distinct run IDs the bundle's `WorkflowStarted` events record in `field`.
+fn started_run_ids(bundle: &Php, field: &str) -> Vec<String> {
+    list(bundle.get("history_events"))
+        .into_iter()
+        .filter(|event| event.get("type").and_then(Php::str) == Some("WorkflowStarted"))
+        .filter_map(|event| text(event.at(&["payload", field])))
+        .filter(|id| !id.is_empty())
+        .fold(Vec::new(), |mut ids, id| {
+            if !ids.iter().any(|known: &String| known == id) {
+                ids.push(id.to_owned());
+            }
+            ids
+        })
+}
+
+fn unresolved_import_refusal(run_id: &str, resolved: Option<&str>) -> TargetRefusal {
+    TargetRefusal {
+        rule: "target.live_current_run",
+        message: format!(
+            "The imported run [{run_id}] is live, but run [{}] would still resolve as the instance's current run.",
+            resolved.unwrap_or("none"),
+        ),
     }
 }
 
@@ -909,6 +930,10 @@ pub(super) struct ResolvedRun {
     pub(super) created: i64,
     /// Every run its `WorkflowStarted` events name as a predecessor.
     pub(super) continued_from: Vec<String>,
+    /// Every failed run its `WorkflowStarted` events name as the one a child
+    /// retry replaces. Resolution follows it as a successor edge
+    /// (durable-workflow/workflow#1366); the one-successor rule does not.
+    pub(super) retry_of: Vec<String>,
 }
 
 /// `CurrentRunResolver::compareRuns`: the higher run number, then the later
@@ -933,7 +958,7 @@ pub(super) fn resolve_current(runs: &[ResolvedRun]) -> Option<&ResolvedRun> {
         let ids: HashSet<&str> = runs.iter().map(|run| run.id.as_str()).collect();
         let mut claims: std::collections::BTreeMap<&str, Vec<&ResolvedRun>> = std::collections::BTreeMap::new();
         for run in runs {
-            for predecessor in run.continued_from.iter().filter(|id| ids.contains(id.as_str())) {
+            for predecessor in run.continued_from.iter().chain(&run.retry_of).filter(|id| ids.contains(id.as_str())) {
                 claims.entry(predecessor.as_str()).or_default().push(run);
             }
         }
@@ -1320,14 +1345,20 @@ store_methods! {
             return Err(ImportFailure::Refused(refusal));
         }
         let rows = Self::import_rows(&mut tx, plan, self.namespace.as_ref()).await?;
-        // Workflow re-resolves after the write (durable-workflow/workflow#1356):
+        // Workflow re-resolves after the write (durable-workflow/workflow#1356,
+        // and #1361 for an imported live run):
         // run order plus lineage over the stored rows must still select the
         // live run, or the whole import rolls back.
         if let Some(live) = live {
             let runs = Self::resolved_runs(&mut tx, &target.instance_id, self.namespace.as_ref()).await?;
-            if resolve_current(&runs).map(|run| run.id.as_str()) != Some(live.as_str()) {
-                let status = Self::run_status(&mut tx, &live).await?;
-                return Err(ImportFailure::Refused(live_run_refusal(&live, &status)));
+            let resolved = resolve_current(&runs).map(|run| run.id.clone());
+            if resolved.as_deref() != Some(live.as_str()) {
+                return Err(ImportFailure::Refused(if live == target.run_id {
+                    unresolved_import_refusal(&live, resolved.as_deref())
+                } else {
+                    let status = Self::run_status(&mut tx, &live).await?;
+                    live_run_refusal(&live, &status)
+                }));
             }
         }
         let run_id = plan.summary.run_id.as_deref().unwrap_or_default();
@@ -1403,16 +1434,37 @@ store_methods! {
             }
         }
         // The post-write re-resolution, judged ahead of the write: run order
-        // plus lineage must still select the live run with this run added.
-        if let Some(live) = live {
+        // plus lineage must still select the live run with this run added,
+        // whether the live run exists already or is the imported one
+        // (durable-workflow/workflow#1361).
+        let imported = target.as_run();
+        let expected = live.map(|run| run.id.clone()).or_else(|| imported.live.then(|| imported.id.clone()));
+        if let Some(expected) = expected.as_deref() {
             let mut after = runs.clone();
-            after.push(target.as_run());
-            if resolve_current(&after).map(|run| run.id.as_str()) != Some(live.id.as_str()) {
-                let status = Self::run_status(connection, &live.id).await?;
-            return Ok((Some(live_run_refusal(&live.id, &status)), None));
+            after.push(imported.clone());
+            let resolved = resolve_current(&after).map(|run| run.id.clone());
+            if resolved.as_deref() != Some(expected) {
+                return Ok((Some(if expected == imported.id {
+                    unresolved_import_refusal(expected, resolved.as_deref())
+                } else {
+                    let status = Self::run_status(connection, expected).await?;
+                    live_run_refusal(expected, &status)
+                }), None));
             }
         }
-        Ok((None, live.map(|run| run.id.clone())))
+        // Run numbers are unique within an instance: answer a reused number
+        // as a target rule, so a dry run and the write agree
+        // (durable-workflow/workflow#1361).
+        if let Some(row) = Self::query("SELECT id FROM workflow_runs WHERE workflow_instance_id=$1 AND run_number=$2 AND id<>$3 ORDER BY id LIMIT 1")
+            .bind(instance_id).bind(target.run_number).bind(run_id).fetch_optional(&mut *connection).await.map_err(db)?
+        {
+            let other = field(&row, "id")?.unwrap_or_default();
+            return Ok((Some(TargetRefusal {
+                rule: "target.run_number_conflict",
+                message: format!("Workflow run [{other}] of this instance already has run number {}.", target.run_number),
+            }), None));
+        }
+        Ok((None, expected))
     }
 
     async fn run_status(connection: &mut DB::Connection, run_id: &str) -> std::result::Result<String, String> {
@@ -1448,6 +1500,7 @@ store_methods! {
                 started: instant(&row, "started_at")?.map(|at| at.timestamp_millis()).or(created).unwrap_or(0),
                 created: created.unwrap_or(0),
                 continued_from: Vec::new(),
+                retry_of: Vec::new(),
             });
         }
         for row in Self::query("SELECT h.workflow_run_id,h.payload FROM workflow_history_events h JOIN workflow_runs r ON r.id=h.workflow_run_id WHERE r.workflow_instance_id=$1 AND h.event_type='WorkflowStarted' ORDER BY h.workflow_run_id,h.sequence")
@@ -1455,12 +1508,15 @@ store_methods! {
         {
             let owner = text_field(&row, "workflow_run_id")?.unwrap_or_default();
             let payload = DB::document_row(&row, "payload").map_err(|error| error.to_string())?;
-            if let (Some(run), Some(predecessor)) = (
-                runs.iter_mut().find(|run| run.id == owner),
-                payload["continued_from_run_id"].as_str().filter(|id| !id.is_empty()),
-            ) && !run.continued_from.iter().any(|id| id == predecessor)
-            {
-                run.continued_from.push(predecessor.to_owned());
+            let Some(run) = runs.iter_mut().find(|run| run.id == owner) else {
+                continue;
+            };
+            for (field, ids) in [("continued_from_run_id", &mut run.continued_from), ("retry_of_child_workflow_run_id", &mut run.retry_of)] {
+                if let Some(predecessor) = payload[field].as_str().filter(|id| !id.is_empty())
+                    && !ids.iter().any(|id| id == predecessor)
+                {
+                    ids.push(predecessor.to_owned());
+                }
             }
         }
         Ok(runs)

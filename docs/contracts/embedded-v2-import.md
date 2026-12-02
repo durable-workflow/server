@@ -30,27 +30,41 @@ Signing keys:
   be retained in access logs, tracing and client history, so keep keys out of
   the URL.
 
-Target instance (the same rules and codes as Workflow's import as of
-durable-workflow/workflow#1360; #1355 shipped in Workflow 2.47.0 and #1359
-ships in its next release):
+Target instance (the same rules and codes as Workflow's import with
+durable-workflow/workflow#1355, #1359 and #1361; #1355 shipped in Workflow
+2.47.0, and #1359 and #1361 ship in its next release):
 
 - An instance has at most one live run, and run resolution selects it. Run
-  resolution follows Workflow's `CurrentRunResolver`: the continue-as-new
-  lineage tail from every `WorkflowStarted` `continued_from_run_id`, choosing a
+  resolution follows Workflow's `CurrentRunResolver`: the lineage tail from
+  every `WorkflowStarted` `continued_from_run_id` and child-retry
+  `retry_of_child_workflow_run_id` (durable-workflow/workflow#1366), choosing a
   live successor first, else the highest run number, then the latest start,
   latest creation and highest id.
 - The import refuses with `target.live_current_run` when the imported run would
   become current, would have a run number at least the live run's, or would
-  leave run resolution selecting any run other than the live one. The write
-  re-resolves the stored rows before it commits.
+  leave run resolution selecting any run other than the live one. The live run
+  is the instance's existing live run or, when there is none, a live imported
+  run: a live run imported as current must be the run that resolution
+  selects. The write re-resolves the stored rows before it commits. A bundle
+  that reuses an existing run's number and would become the lineage tail over
+  the live run is refused this way, before the run-number constraint.
 - A run has at most one successor. The import refuses with
   `target.predecessor_has_successor` when any `continued_from_run_id` the
   bundle's `WorkflowStarted` events name is already named by another run of
   the instance. A continue-as-new link alone does not make a successor.
+- Run numbers are unique within an instance. The import refuses with
+  `target.run_number_conflict` when another run of the instance already has
+  the imported run's number, after the live-run rules.
 - The import refuses with `target.current_run_changed` when the instance's
   current-run pointer names a run outside the instance, and with
   `target.current_run_missing` when it names no run.
-- Each refusal writes no rows. A dry run reports the same refusal.
+- Each refusal writes no rows. A dry run reports the same refusal as the
+  write. Until Workflow ships durable-workflow/workflow#1361, native's dry run
+  is stricter than Workflow's: earlier Workflow releases report the pointer
+  and re-resolution refusals only when writing, report a reused run number
+  only as a write failure, and accept a live imported run that resolution
+  would not select. From that release on, the two engines
+  answer the same.
 
 Source of truth:
 
