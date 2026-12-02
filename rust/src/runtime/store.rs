@@ -4055,8 +4055,7 @@ where
                         claim["history_after_sequence"] = json!(after);
                         claim["history_last_sequence"] = json!(last);
                     }
-                    Self::set_history_namespace(&mut events, self.namespace.as_ref());
-                    Self::with_signal_sequences(&mut **tx, &run_id, &mut events).await?;
+                    Self::present_task_history(&mut **tx, &run_id, &DB::string(&task, "namespace")?, &mut events).await?;
                     let budget = Self::workflow_history_budget(
                         tx,
                         &run_id,
@@ -4263,8 +4262,7 @@ where
         Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds).await?;
         let run_id = DB::string(&task, "workflow_run_id")?;
         let (mut events, next) = Self::history_page_connection(&mut tx, &run_id, after, size).await?;
-        Self::set_history_namespace(&mut events, &DB::string(&task, "namespace")?);
-        Self::with_signal_sequences(&mut tx, &run_id, &mut events).await?;
+        Self::present_task_history(&mut tx, &run_id, &DB::string(&task, "namespace")?, &mut events).await?;
         let run = Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1")
             .bind(&run_id)
             .fetch_one(&mut *tx)
@@ -5208,7 +5206,9 @@ where
         // Server #1181: after every write of the completion, before the claim
         // records the boundary the worker's cache then holds.
         let tail = match tail {
-            Some(request) => Some(Self::continuation_tail(&mut tx, &run_id, request.after_sequence).await?),
+            Some(request) => Some(Self::continuation_tail(
+                &mut tx, &run_id, &DB::string(&task, "namespace")?, request.after_sequence,
+            ).await?),
             None => None,
         };
         if let Some(metrics) = sticky_metrics {
@@ -6920,11 +6920,17 @@ where
     }
 
     /// The worker uses each event's namespace to prove retained-claim
-    /// history. Give the initial poll and follow-up pages the same shape.
-    fn set_history_namespace(events: &mut [Value], namespace: &str) {
-        for event in events {
+    /// history. Initial polls, follow-up pages and tails share that shape.
+    pub(super) async fn present_task_history(
+        connection: &mut DB::Connection,
+        run_id: &str,
+        namespace: &str,
+        events: &mut [Value],
+    ) -> Result<()> {
+        for event in events.iter_mut() {
             event["namespace"] = json!(namespace);
         }
+        Self::with_signal_sequences(connection, run_id, events).await
     }
 
     /// A poll's whole history, read in bounded pages: published PHP sends
