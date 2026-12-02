@@ -1637,7 +1637,7 @@ pub(super) async fn ensure_maintenance_scan_indexes(connection: &mut MySqlConnec
     let old_workflow_runs = flavor.predecessor_workflow_run_table()?;
     for (table, statement, _) in MAINTENANCE_SCAN_INDEXES {
         let found: BTreeMap<_, _> = catalog(connection).await?.into_iter().collect();
-        let indexed = if *table == "workflow_runs" { Some(&old_workflow_runs) } else { current.get(table) };
+        let indexed = if table == "workflow_runs" { Some(&old_workflow_runs) } else { current.get(table) };
         if found.get(table) == indexed || found.get(table) == current.get(table) { continue; }
         if found.get(table) != old.get(table) { return Err(refuse(StatusCode::CONFLICT, "native_schema_catalog_mismatch")); }
         connection.execute(statement.trim_end_matches(';')).await?;
