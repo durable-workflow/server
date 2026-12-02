@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "72"
+  version: "73"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -1057,7 +1057,7 @@ paths:
         required: true
         content:
           application/json:
-            schema: { $ref: "#/components/schemas/TaskFailureRequest" }
+            schema: { $ref: "#/components/schemas/WorkflowTaskFailureRequest" }
       responses:
         "200": { $ref: "#/components/responses/WorkerEnvelope" }
         "409": { $ref: "#/components/responses/WorkerError" }
@@ -2556,9 +2556,11 @@ components:
       minLength: 1
       maxLength: 191
       description: >-
-        Physical wait ID confirmed satisfied by a signal-resumed workflow task
-        on a capable lease. Without it, a task on a marked wait records no
-        satisfaction and may only settle the signal, reopen the same
+        Physical wait ID confirmed satisfied by the first workflow task to
+        pass that wait on a capable lease. A capable signal lease can use its
+        bound candidate. Other tasks preserve the previous clock. Without
+        confirmation, a signal task at a marked wait records no satisfaction
+        and may only settle the signal, reopen the same
         occurrence, or close the run with fail_workflow. complete_workflow,
         continue_as_new and every other advancing command are refused with
         condition_wait_resolution_clock_confirmation_required.
@@ -3686,6 +3688,7 @@ components:
             version: { const: 2 }
         commands:
           type: array
+          description: An ordinary completion can be empty when it confirms a marked condition wait.
           items:
             $ref: "#/components/schemas/WorkflowCommand"
         message_stream_cursors:
@@ -4202,6 +4205,23 @@ components:
             activity_poll:
               $ref: "#/components/schemas/CarriedActivityPollResult"
               description: Version 2 accepted answers only.
+    WorkflowTaskFailureRequest:
+      anyOf:
+        - $ref: "#/components/schemas/TaskFailureRequest"
+        - type: object
+          required: [lease_owner, workflow_task_attempt, failure]
+          properties:
+            lease_owner: { type: string, minLength: 1 }
+            workflow_task_attempt: { type: integer, minimum: 1 }
+            failure:
+              type: object
+              required: [message]
+              properties:
+                message: { type: string, minLength: 1 }
+                type: { type: [string, "null"] }
+            condition_wait_resolution_clock_wait_id:
+              $ref: "#/components/schemas/ConditionWaitResolutionClockConfirmation"
+              description: Accepted on a waiting-for-history report.
     TaskFailureRequest:
       type: object
       additionalProperties: true

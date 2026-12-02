@@ -221,6 +221,31 @@ where
         Self::create_condition_input_task(tx, run_id, queue, payload).await.map(Some)
     }
 
+    /// The next available workflow lease will see the confirmed settlement.
+    /// If none is queued, add a replay task for the newly committed history.
+    pub(super) async fn enqueue_confirmed_condition_replay(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        queue: &str,
+        wait_id: &str,
+    ) -> Result<Option<String>> {
+        let needs_replay = Self::query(
+            "SELECT r.id FROM workflow_runs r
+             WHERE r.id=$1 AND r.status IN ('pending','running','waiting')
+               AND NOT EXISTS (SELECT 1 FROM workflow_tasks t
+                   WHERE t.workflow_run_id=r.id AND t.task_type='workflow'
+                     AND t.status IN ('ready','leased'))",
+        ).bind(run_id).fetch_optional(&mut **tx).await?.is_some();
+        if !needs_replay {
+            return Ok(None);
+        }
+        Self::create_task(tx, run_id, queue, "workflow", json!({
+            "resume_source_kind":"condition_outcome", "resume_source_id":wait_id,
+            "workflow_wait_kind":"condition", "open_wait_id":wait_id, "condition_wait_id":wait_id,
+            "workflow_event_type":"ConditionWaitSatisfied",
+        })).await.map(Some)
+    }
+
     pub(super) async fn record_ordered_condition_decision(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,

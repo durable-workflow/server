@@ -29,18 +29,29 @@ continues to describe insertion time.
 The first version supports root waits with a nonempty occurrence ID. An
 opening that marks the policy on a wait in a cancellation scope, on a
 selection member, or without an occurrence ID is refused with
-`invalid_condition_wait_resolution_clock_policy`. A
-signal task using implicit resolution confirms a true predicate by sending
-the physical wait ID as `condition_wait_resolution_clock_wait_id` on the
-completion. Native also accepts it on the retained-claim checkpoint that
-first commits work after the wait. Core requires ordinary lease completion
-for this write. The bound claim must support v1. An ID that does not match
-an eligible open wait observed on the claim, or a confirmation submitted
-alongside a reopen of the same occurrence, refuses the write.
+`invalid_condition_wait_resolution_clock_policy`. A task using implicit
+resolution confirms a true predicate by sending the physical wait ID as
+`condition_wait_resolution_clock_wait_id` on the first task that runs past
+that wait. The worker confirms the wait even when it has no new commands.
+The worker can send the confirmation on ordinary completion or on the
+retained-claim checkpoint that first commits work after the wait. Native
+also accepts it on a waiting-for-history report. A confirmation with no
+commands settles the wait and cancels its timeout. The Server schedules a
+follow-up task if no workflow task is ready or leased.
+
+For timer, update, and activity-result tasks that pass a marked wait, the
+worker confirms the same way. The satisfaction preserves the prior clock
+when the claim has no candidate bound to that wait. The claim must support
+v1. An ID that does not match an eligible open wait observed on the claim,
+or a confirmation submitted alongside a reopen of the same occurrence,
+refuses the write. A worker never confirms after an earlier task committed
+work produced by that wait's continuation. Later sequence numbers alone
+cannot establish that the continuation ran.
 
 Without confirmation, a signal-resumed task on a marked wait records no
 `ConditionWaitSatisfied`. It can settle its signal with no commands, reopen
-the same occurrence, or end with a terminal `fail_workflow`. An unconfirmed
+the same occurrence once with any version markers needed to pin the signal view,
+or end with a terminal `fail_workflow`. An unconfirmed
 `fail_workflow` closes the run with no satisfaction: the open wait closes with
 the run and its timeout timer is cancelled with the run's other open work.
 This covers a cancellation delivered at the wait and a signal handler that
@@ -50,8 +61,9 @@ throws. Without confirmation the write refuses `complete_workflow`,
 or an `open_condition_wait` for a different occurrence. The refusal reason is
 `condition_wait_resolution_clock_confirmation_required`.
 
-The lease omits a candidate older than the observed opening of the eligible
-wait. It also omits a stored candidate that is malformed or has an unknown
+The lease omits a candidate when more than one marked wait is open or when
+the candidate predates the observed opening of the eligible wait. It also
+omits a stored candidate that is malformed or has an unknown
 schema version, as it omits a stale one. In either case a later confirmation
 is permitted and records the satisfaction without a clock, so the clock keeps
 its previous value. For Native receipt-ordered waits, `resolve_condition_wait`

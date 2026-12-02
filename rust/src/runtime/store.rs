@@ -2263,7 +2263,30 @@ where
             return Err(clock::authoring_required());
         }
         if payload["resume_source_kind"] != "workflow_signal" {
-            return if confirmation.is_some() { Err(clock::mismatch()) } else { Ok(None) };
+            if let Some(wait_id) = confirmation {
+                let waits = Self::waits(tx, run_id).await?;
+                let wait = waits.conditions.iter()
+                    .find(|wait| wait.id == wait_id && wait.advanceable())
+                    .ok_or_else(clock::mismatch)?;
+                let opening = waits.condition_opening(wait_id)
+                    .filter(|opening| clock::confirmable(opening, &payload))
+                    .ok_or_else(clock::mismatch)?;
+                if commands.iter().any(|command| command["type"] == "open_condition_wait"
+                    && command["condition_wait_occurrence_id"].as_str() == wait.occurrence())
+                {
+                    return Err(clock::mismatch());
+                }
+                let mut satisfied = wait.satisfied(Some(opening), &payload);
+                if let Some(candidate) = clock::claimed_candidate(&payload, wait_id) {
+                    satisfied[clock::CLOCK] = candidate.clone();
+                }
+                Self::append(tx, run_id, "ConditionWaitSatisfied", satisfied, Some(task_id), None).await?;
+                if let Some(sequence) = wait.sequence {
+                    Self::cancel_wait_timeout(tx, run_id,
+                        &json!({"sequence":sequence,"condition_wait_id":wait_id}), task_id, now()).await?;
+                }
+            }
+            return Ok(None);
         }
         let signal_id = text(&payload, "workflow_signal_id")?;
         // The signal's own command, never one of another workflow (Server #765).
@@ -2310,15 +2333,14 @@ where
             && !wait_id.as_deref().is_some_and(|id| waits.scope_cancelled(id));
         // `recordSatisfiedConditionWaitForSignalResume` then satisfies the
         // latest open condition wait whose timeout has not fired.
-        let condition = waits.latest_open_condition();
+        let condition = if let Some(wait_id) = confirmation {
+            waits.conditions.iter().find(|wait| wait.id == wait_id && wait.advanceable())
+        } else {
+            waits.latest_open_condition()
+        };
         if let Some(confirmed) = confirmation {
-            let selected = condition.filter(|wait| wait.id == confirmed)
-                .and_then(|wait| waits.condition_opening(&wait.id));
-            if selected.is_none_or(|opening| {
-                !clock::marked(&opening.payload)
-                    || !clock::opening_visible_to(&payload, opening.history_sequence)
-                    || super::wait_timeouts::uses_condition_input_order(&opening.payload)
-            }) {
+            let selected = condition.and_then(|_| waits.condition_opening(confirmed));
+            if selected.is_none_or(|opening| !clock::confirmable(opening, &payload)) {
                 return Err(clock::mismatch());
             }
         }
@@ -2454,7 +2476,7 @@ where
                 let mut satisfied = condition.satisfied(condition_opening, &payload);
                 // A task that reopens the same occurrence claims no winner.
                 let selected = super::selections::is_selection(&satisfied);
-                let mut reopened = false;
+                let mut reopens = 0;
                 if let Some(occurrence) = condition.occurrence() {
                     for command in commands.iter().filter(|command| {
                         command["type"] == "open_condition_wait" && command["condition_wait_occurrence_id"] == occurrence
@@ -2462,9 +2484,10 @@ where
                         if selected && command["parallel_group_path"] != satisfied["parallel_group_path"] {
                             return Err(super::all_groups::invalid());
                         }
-                        reopened = true;
+                        reopens += 1;
                     }
                 }
+                let reopened = reopens != 0;
                 if condition_opening.is_some_and(|opening| clock::marked(&opening.payload)) {
                     if confirmation != Some(condition.id.as_str()) {
                         // Without confirmation the task records no
@@ -2475,12 +2498,13 @@ where
                         // Successful closure, continue-as-new and any other
                         // durable work require confirmation.
                         let only_reopens = commands.iter().filter(|command| !is_terminal(command)).all(|command| {
-                            command["type"] == "open_condition_wait"
-                                && command["condition_wait_occurrence_id"].as_str() == condition.occurrence()
+                            (command["type"] == "open_condition_wait"
+                                && command["condition_wait_occurrence_id"].as_str() == condition.occurrence())
+                                || (reopened && command["type"] == "record_version_marker")
                         });
                         let fails_only = commands.iter().filter(|command| is_terminal(command))
                             .all(|command| command["type"] == "fail_workflow");
-                        if !only_reopens || !fails_only {
+                        if !only_reopens || reopens > 1 || !fails_only {
                             return Err(refuse(StatusCode::CONFLICT, "condition_wait_resolution_clock_confirmation_required"));
                         }
                         continue;
@@ -4092,6 +4116,13 @@ where
 
         let Some(candidate) = clock::instant(task) else { return Ok(None); };
         let waits = Self::waits(tx, run_id).await?;
+        let marked_open = waits.conditions.iter().filter(|wait| {
+            wait.is_open() && waits.condition_opening(&wait.id)
+                .is_some_and(|opening| clock::marked(&opening.payload))
+        });
+        if marked_open.skip(1).next().is_some() {
+            return Ok(None);
+        }
         let wait = if let Some(id) = task["condition_wait_id"].as_str() {
             waits.conditions.iter().find(|wait| wait.is_open() && wait.id == id)
         } else {
@@ -4473,8 +4504,9 @@ where
         }
         // `acknowledgeWorkflowTaskWaitingForHistory` completes a signal task
         // through the bridge, which records its signal as applied.
+        let confirmation = super::condition_resolution_clock::confirmation(Some(&body))?;
         let selection_winner =
-            Self::apply_task_signal(&mut tx, &run_id, task_id, &task, transition_codec, false, &[], signal, None).await?;
+            Self::apply_task_signal(&mut tx, &run_id, task_id, &task, transition_codec, false, &[], signal, Some(&body)).await?;
         if let Some(handle) = selection_handle {
             Self::record_child_selection_await(&mut tx, &run_id, task_id, handle).await?;
         } else if let Some(winner) = selection_winner {
@@ -4499,6 +4531,9 @@ where
         Self::enqueue_next_message(&mut tx, &run_id, &DB::string(&run, "queue")?, false).await?;
         if payload["resume_source_kind"] == "workflow_signal" {
             Self::enqueue_condition_evaluation(&mut tx, &run_id, &DB::string(&run, "queue")?, task_id).await?;
+        }
+        if let Some(wait_id) = confirmation {
+            Self::enqueue_confirmed_condition_replay(&mut tx, &run_id, &DB::string(&run, "queue")?, wait_id).await?;
         }
         let next = Self::query("SELECT id FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='ready' ORDER BY created_at DESC,id DESC LIMIT 1")
             .bind(&run_id)
@@ -4568,11 +4603,12 @@ where
             let member = body.as_object_mut().and_then(|fields| fields.remove("continuation_tail"));
             super::continuation_tail::parse(member.as_ref(), &body)?
         } else { None };
-        // `commands` is required and non-empty, with no count limit of its
-        // own: each command meets the run's structural limits instead.
+        // A confirmation can be the only work of an ordinary completion.
+        // Checkpoints still require commands of their own.
+        let confirmation = super::condition_resolution_clock::confirmation(Some(&body))?;
         let commands = body["commands"]
             .as_array()
-            .filter(|c| !c.is_empty())
+            .filter(|commands| !commands.is_empty() || (checkpoint.is_none() && confirmation.is_some()))
             .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_commands"))?;
         let selection_handle = body.get("selection_handle");
         let selection_waiting = if let Some(handle) = selection_handle {
@@ -5158,6 +5194,11 @@ where
         if (task_payload["resume_source_kind"] == "workflow_signal"
             || commands.iter().any(|command| matches!(command["type"].as_str(), Some("complete_update" | "fail_update"))))
             && let Some(next) = Self::enqueue_condition_evaluation(&mut tx, &run_id, &DB::string(&run, "queue")?, task_id).await?
+        {
+            created.push(next);
+        }
+        if let Some(wait_id) = confirmation.filter(|_| commands.is_empty())
+            && let Some(next) = Self::enqueue_confirmed_condition_replay(&mut tx, &run_id, &DB::string(&run, "queue")?, wait_id).await?
         {
             created.push(next);
         }
