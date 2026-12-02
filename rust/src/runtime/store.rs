@@ -5206,6 +5206,11 @@ where
             {
                 created.push(next);
             }
+            if let Some(wait_id) = confirmation.filter(|_| commands.is_empty())
+                && let Some(next) = Self::enqueue_confirmed_condition_replay(&mut tx, &run_id, &queue, wait_id).await?
+            {
+                created.push(next);
+            }
         }
         Self::record_completion(&mut tx, task_id, &json!({COMPLETION_RECEIPT: {COMPLETION_REQUEST_DIGEST: completion_request_digest(&body), "created_task_ids": created}})).await?;
         // PHP's executor leaves every run a completed task did not close
