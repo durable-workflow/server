@@ -1891,8 +1891,20 @@ compatibility, and dispatch pauses have their own diagnostics.
 
 On `GET /api/workflows`, an open run can include `unsupported_ready_task`
 with the `task_queue`, `task_kind`, and exact `type` of one affected ready
-task. Each workflow page checks only its own runs, and a finding requires an
-active registration on the task's queue.
+task. Each workflow page checks only its own runs. Missing types are reported
+when the queue has an active registration. A ready activity on a queue with
+no worker registrations also appears here, with `reason: "no_registered_worker"`.
+
+Native run describe (`GET /api/workflows/{id}` or
+`GET /api/workflows/{id}/runs/{run}`) returns a `findings` array when a
+pending activity is on a queue with no active pollers
+(`pending_activity_queue_without_active_pollers`) or its exact type is absent
+from the active registrations (`pending_activity_type_unsupported`). Each
+finding identifies the queue, activity type, and activity execution.
+Describe examines up to ten registrations with active status per queue and
+shows up to twenty advertised types per fresh worker. If the indexed roster
+or its fresh workers' type data exceeds the read budget, describe omits the
+routing finding. Debug and the workflow list provide additional evidence.
 - `GET /api/task-queues/{name}/activity-dispatch` — Whether activity dispatch on the queue is paused (native only)
 - `POST /api/task-queues/{name}/activity-dispatch/pause` — Pause activity dispatch, with an optional `reason` (native only)
 - `POST /api/task-queues/{name}/activity-dispatch/resume` — Resume activity dispatch (native only)
