@@ -44,6 +44,8 @@ async fn advertised_contract_and_capability_gates() {
     assert_eq!(status, StatusCode::OK, "{cluster}");
     let capabilities = &cluster["worker_protocol"]["server_capabilities"];
     assert_eq!(capabilities["local_activities"]["supported"], true);
+    assert_eq!(capabilities["local_activities"]["command"]["failure_details"],
+        json!({"version": 1, "max_envelope_bytes": 65536}));
     assert_eq!(capabilities["local_activities"]["command"]["attempt_reports"]["required_from_protocol_version"], "1.19");
     assert!(capabilities["supported_workflow_task_commands"].as_array().unwrap().contains(&json!("record_local_activity")));
     // Prepared local activities are not served: no groups and no policies.
@@ -155,6 +157,7 @@ async fn a_recorded_local_activity_writes_its_attempts_history_and_failure() {
     assert_eq!((&payload(10)["failure_category"], &payload(10)["exception_type"], &payload(10)["non_retryable"]),
         (&json!("application"), &json!("App\\Fatal"), &json!(true)));
     assert!(payload(10)["activity"]["exception"].is_string(), "the serialized message: {}", payload(10));
+    assert!(payload(10).get("exception").is_none());
     assert_eq!((&payload(13)["failure_category"], &payload(13)["timeout_kind"], &payload(13)["exception_class"]),
         (&json!("timeout"), &json!("heartbeat"), &Value::Null));
 
@@ -173,6 +176,170 @@ async fn a_recorded_local_activity_writes_its_attempts_history_and_failure() {
         run["run_id"].as_str().unwrap()), Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{described}");
     assert_eq!((&described["status"], &described["wait_kind"]), (&json!("waiting"), &json!("signal")), "{described}");
+}
+
+#[tokio::test]
+async fn local_failure_details_are_bounded_and_preserved_in_durable_history() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    local_worker(&app, "local", json!(["local_activities"])).await;
+    let run = start(&app, "local-typed-failure").await;
+    let task = poll(&app, "local", "workflow").await;
+    let before = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+
+    let fit = envelope(Payload::Bytes(vec![255; 49_117]));
+    let too_large = envelope(Payload::Bytes(vec![255; 49_118]));
+    assert_eq!(serde_json::to_vec(&fit).unwrap().len(), 65_534);
+    assert_eq!(serde_json::to_vec(&too_large).unwrap().len(), 65_538);
+    assert!(fit["blob"].as_str().unwrap().contains('/'));
+    let report = |details: &Value| record(json!({"outcome": "failed", "result": null,
+        "message": "gave up", "exception_type": "local.bad_input", "non_retryable": true,
+        "failure_details": details,
+        "attempts": [{"attempt_number": 1, "outcome": "failed", "message": "gave up", "non_retryable": true}]}));
+    for rejected in [report(&too_large), report(&json!({"codec":"avro", "blob":"invalid"})),
+        report(&Value::Null), record(json!({"failure_details": fit}))] {
+        let (status, body) = complete(&app, &task, json!([rejected, wait()]), "1.20").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let errors = body["errors"].as_object().unwrap();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors.keys().next().unwrap().starts_with("commands.0.failure_details"));
+        assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, before);
+    }
+
+    let (status, confirmed) = complete(&app, &task, json!([report(&fit), wait()]), "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{confirmed}");
+    drop(app);
+    runtime.close().await;
+
+    let reopened = database.open().await.unwrap();
+    let app = router(reopened.clone());
+    let (status, exported) = request(&app, "GET", &format!("/api/workflows/local-typed-failure/runs/{}/history/export",
+        run["run_id"].as_str().unwrap()), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{exported}");
+    let terminal = exported["history_events"].as_array().unwrap().iter()
+        .find(|event| event["type"] == "ActivityFailed").unwrap();
+    let expected = json!({"details": fit, "details_payload_codec": "avro"});
+    assert_eq!(terminal["payload"]["exception"], expected);
+    assert_eq!(terminal["payload"]["exception_type"], "local.bad_input");
+    assert_eq!(terminal["payload"]["non_retryable"], true);
+
+    local_worker(&app, "local-cold", json!(["local_activities"])).await;
+    let (status, signal) = request(&app, "POST", "/api/workflows/local-typed-failure/signal/resume",
+        json!({"arguments": envelope(Payload::Array(vec![]))})).await;
+    assert!(status.is_success(), "{status} {signal}");
+    let next = poll(&app, "local-cold", "workflow").await;
+    let cold = next["history_events"].as_array().unwrap().iter()
+        .find(|event| event["event_type"] == "ActivityFailed").unwrap();
+    assert_eq!(cold["payload"]["exception"], expected);
+    reopened.close().await;
+    database.remove().await;
+}
+
+/// The shared version-1 structure fixtures (also consumed by SDK producers)
+/// count logical Values: the root and each array element or map value, never
+/// map keys or the Value schema's wrapper records. Each envelope is admitted
+/// or refused exactly as the fixture says, at the codec and at the endpoint;
+/// an admitted envelope is stored verbatim. Like `deep_json_bodies`, it runs
+/// on the server's 64 MiB runtime stacks (`THREAD_STACK_BYTES`): a debug
+/// build's Avro traversal of a 64-level Value does not fit in 2 MiB.
+#[test]
+fn local_failure_details_structure_limits_count_logical_values() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(64 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(structure_limits_count_logical_values())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn structure_limits_count_logical_values() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../fixtures/local-activity-failure-details-structure-v1.json")).unwrap();
+    assert_eq!((&fixture["contract"]["max_depth"], &fixture["contract"]["max_values"]), (&json!(64), &json!(16384)));
+    let cases = fixture["cases"].as_array().unwrap().clone();
+    for (limit, maximum) in [("max_depth", 64), ("max_values", 16384)] {
+        let metric = if limit == "max_depth" { "max_depth" } else { "logical_values" };
+        for (boundary, offset) in [("limit-1", -1), ("limit", 0), ("limit+1", 1)] {
+            let case = cases.iter().find(|case| case["limit"] == limit && case["boundary"] == boundary)
+                .unwrap_or_else(|| panic!("{limit} {boundary} fixture"));
+            assert_eq!(case[metric], json!(maximum + offset), "{}", case["name"]);
+        }
+    }
+    assert!(cases.iter().any(|case| case["expected"] == "admitted" && case["wrapper_inclusive"]["expected"] == "refused"));
+
+    // The fixture's own metrics, from a decoded copy; validation never decodes.
+    fn logical(value: &Payload, depth: u64) -> (u64, u64) {
+        let children: Vec<&Payload> = match value {
+            Payload::Array(items) => items.iter().collect(),
+            Payload::Map(entries) => entries.values().collect(),
+            _ => vec![],
+        };
+        children.into_iter().fold((1, depth), |(count, deepest), child| {
+            let (values, deeper) = logical(child, depth + 1);
+            (count + values, deepest.max(deeper))
+        })
+    }
+    let codec = ValueCodec::new().unwrap();
+    for case in &cases {
+        let name = &case["name"];
+        let blob = case["envelope"]["blob"].as_str().unwrap();
+        let (values, depth) = logical(&codec.decode(blob).unwrap(), 0);
+        assert_eq!((json!(values), json!(depth)), (case["logical_values"].clone(), case["max_depth"].clone()), "{name}");
+        assert_eq!(serde_json::to_vec(&case["envelope"]).unwrap().len(), case["compact_envelope_bytes"].as_u64().unwrap() as usize);
+        assert!(case["compact_envelope_bytes"].as_u64().unwrap() < 65_536, "{name}");
+        assert_eq!(case["expected"] == "admitted", values <= 16_384 && depth <= 64, "{name}");
+        assert_eq!(codec.validate_inline_v1_structure(blob).is_ok(), case["expected"] == "admitted", "{name}");
+        // The generic stored-inline validator counts wrapper visits; the
+        // fixture records where that count differed from the contract.
+        assert_eq!(codec.validate_stored_inline(blob).is_ok(), case["wrapper_inclusive"]["expected"] == "admitted", "{name}");
+    }
+
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    local_worker(&app, "local", json!(["local_activities"])).await;
+    let report = |details: &Value| record(json!({"outcome": "failed", "result": null,
+        "message": "gave up", "exception_type": "local.bad_input", "non_retryable": true,
+        "failure_details": details,
+        "attempts": [{"attempt_number": 1, "outcome": "failed", "message": "gave up", "non_retryable": true}]}));
+    let mut open: Option<(Value, Value)> = None;
+    for (index, case) in cases.iter().enumerate() {
+        let name = &case["name"];
+        if open.is_none() {
+            let run = start(&app, &format!("local-structure-{index}")).await;
+            open = Some((run, poll(&app, "local", "workflow").await));
+        }
+        let (run, task) = open.clone().unwrap();
+        let before = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let (status, body) = complete(&app, &task, json!([report(&case["envelope"]), wait()]), "1.20").await;
+        if case["expected"] == "refused" {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name} {body}");
+            assert_eq!(body["errors"].as_object().unwrap().keys().collect::<Vec<_>>(),
+                vec!["commands.0.failure_details.blob"], "{name} {body}");
+            assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, before, "{name}");
+            continue;
+        }
+        assert_eq!(status, StatusCode::OK, "{name} {body}");
+        let (status, exported) = request(&app, "GET", &format!("/api/workflows/{}/runs/{}/history/export",
+            run["workflow_id"].as_str().unwrap(), run["run_id"].as_str().unwrap()), Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{name} {exported}");
+        let terminal = exported["history_events"].as_array().unwrap().iter()
+            .find(|event| event["type"] == "ActivityFailed").unwrap();
+        assert_eq!(terminal["payload"]["exception"],
+            json!({"details": case["envelope"], "details_payload_codec": "avro"}), "{name}");
+        open = None;
+    }
+    runtime.close().await;
+    database.remove().await;
 }
 
 /// Records written together, more of them than one statement takes, keep the

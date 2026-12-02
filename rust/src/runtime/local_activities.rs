@@ -31,6 +31,7 @@ const ATTEMPT_REPORTS_PROTOCOL_VERSION: &str = "1.19";
 const MAX_ATTEMPTS: i64 = 100;
 const MAX_HEARTBEATS_PER_ATTEMPT: usize = 1000;
 const MAX_HEARTBEATS: usize = 1000;
+const MAX_FAILURE_DETAILS_ENVELOPE_BYTES: usize = 64 * 1024;
 /// `WorkflowCommandNormalizer::MAX_LOCAL_ACTIVITY_DURATION_MS` (Workflow
 /// #930): the longest attempt `duration_ms` or heartbeat `elapsed_ms`.
 pub(super) const MAX_DURATION_MS: i64 = 604_800_000;
@@ -84,6 +85,7 @@ pub(super) fn manifest() -> Value {
                 "elapsed_ms_origin": "attempt_started_at",
                 "persisted_last_heartbeat_at": "attempt_started_at_plus_last_elapsed_ms"
             },
+            "failure_details": {"version": 1, "max_envelope_bytes": MAX_FAILURE_DETAILS_ENVELOPE_BYTES},
             "rolling_upgrade": {
                 "retained_protocol_version": MINIMUM_PROTOCOL_VERSION,
                 "missing_attempts": "normalize_to_one_terminal_attempt_without_worker_identity_or_heartbeats",
@@ -688,6 +690,40 @@ fn payload_codec(command: &Value, resolved: Option<&str>, field: &str, index: us
     explicit.or_else(|| resolved.map(str::to_owned))
 }
 
+/// The optional typed envelope has already been observed by the worker's
+/// workflow. Validate it as a unit, within the version 1 byte and structure
+/// limits, and preserve the admitted value verbatim.
+fn failure_details(command: &Value, outcome: &str, index: usize, errors: &mut Errors) -> Result<Option<Value>> {
+    let Some(details) = command.get("failure_details") else { return Ok(None); };
+    let path = format!("commands.{index}.failure_details");
+    if outcome != "failed" {
+        errors.set(path, "Only a terminal failed local activity can carry failure_details.");
+        return Ok(None);
+    }
+    let Some(blob) = details.as_object()
+        .filter(|fields| fields.len() == 2 && fields.get("codec").and_then(Value::as_str) == Some("avro"))
+        .and_then(|fields| fields.get("blob")).and_then(Value::as_str)
+    else {
+        errors.set(path, "Local activity failure_details must be an inline Avro payload envelope.");
+        return Ok(None);
+    };
+    if blob.len() > MAX_FAILURE_DETAILS_ENVELOPE_BYTES
+        || serde_json::to_vec(details)?.len() > MAX_FAILURE_DETAILS_ENVELOPE_BYTES
+    {
+        errors.set(path, "Local activity failure_details exceeds the encoded envelope byte limit.");
+        return Ok(None);
+    }
+    // Version 1 bounds the structure by logical Values (the root and each
+    // array element or map value; map keys and schema wrappers count nothing)
+    // and validates without materializing the tree.
+    if crate::codec::ValueCodec::new().and_then(|codec| codec.validate_inline_v1_structure(blob)).is_err() {
+        errors.set(format!("{path}.blob"),
+            "Local activity failure_details must contain one complete Avro Value within the version 1 structure limits.");
+        return Ok(None);
+    }
+    Ok(Some(details.clone()))
+}
+
 /// One record after the normalizer, as the bridge applies it.
 #[derive(Debug)]
 pub(super) struct Record {
@@ -698,6 +734,7 @@ pub(super) struct Record {
     outcome: String,
     message: Option<String>,
     exception_type: Option<String>,
+    failure_details: Option<Value>,
     non_retryable: Option<bool>,
     timeout_kind: Option<String>,
     attempts: Vec<Value>,
@@ -809,6 +846,7 @@ pub(super) fn normalize(commands: &[Value], protocol: Option<&str>) -> Result<BT
             errors.set(format!("commands.{index}.message"), "Failed, timed out, and cancelled local activities require a message.");
         }
         let exception_type = command_string(command, "exception_type", index, &mut errors);
+        let failure_details = failure_details(command, &outcome, index, &mut errors)?;
         if let Some(attempts) = attempts {
             records.insert(index, Record {
                 activity_type: activity_type.to_owned(),
@@ -818,6 +856,7 @@ pub(super) fn normalize(commands: &[Value], protocol: Option<&str>) -> Result<BT
                 outcome,
                 message,
                 exception_type,
+                failure_details,
                 non_retryable,
                 timeout_kind,
                 attempts,
@@ -1272,6 +1311,9 @@ store_methods! {
                     terminal["message"] = json!(record.message.as_deref().unwrap_or("Local activity failed."));
                     terminal["exception_type"] = json!(record.exception_type);
                     terminal["non_retryable"] = json!(non_retryable);
+                    if let Some(details) = &record.failure_details {
+                        terminal["exception"] = json!({"details": details, "details_payload_codec": "avro"});
+                    }
                 }
             }
         }

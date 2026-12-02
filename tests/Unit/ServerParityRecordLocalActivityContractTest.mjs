@@ -28,6 +28,16 @@ test('the normalizer\'s own answers on the reports as sent are accepted too', ()
   assert.deepStrictEqual(intended.reordered_attempts_report.response.errors, intended.invalid_retry_attempts.response.errors);
 });
 
+test('the additive Native failure details advertisement preserves the pinned comparison', () => {
+  const advertise = value => observation(state => {
+    state.cluster_info.local_activities.command.failure_details = value;
+  });
+  assert.deepStrictEqual(check(advertise({version: 1, max_envelope_bytes: 65536})),
+    {scope: 'record_local_activity'});
+  assert.throws(() => check(advertise({version: 1, max_envelope_bytes: 32768})),
+    /record local activity failure details advertisement/);
+});
+
 test('public portable failure metadata must agree with the durable payload', () => {
   const withPortable = (kind, timeoutKind) => observation(state => {
     const event = events(state, 'failed_run').find(event => event.event_type === 'ActivityTimedOut');

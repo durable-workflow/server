@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "73"
+  version: "74"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -2048,6 +2048,17 @@ components:
         supported: { type: boolean }
         worker_capability: { type: string, const: local_activities }
         minimum_worker_protocol_version: { type: string, const: "1.18" }
+        command:
+          type: object
+          additionalProperties: true
+          properties:
+            failure_details:
+              type: object
+              additionalProperties: false
+              required: [version, max_envelope_bytes]
+              properties:
+                version: { type: integer, const: 1 }
+                max_envelope_bytes: { type: integer, const: 65536 }
         execution: { type: object, additionalProperties: true }
         retry: { type: object, additionalProperties: true }
         timeouts: { type: object, additionalProperties: true }
@@ -3879,6 +3890,24 @@ components:
               outcome: { type: string, enum: [completed, failed, timed_out, cancelled] }
               message: { type: string }
               exception_type: { type: [string, "null"], maxLength: 255 }
+              failure_details:
+                type: object
+                additionalProperties: false
+                required: [codec, blob]
+                properties:
+                  codec: { type: string, const: avro }
+                  blob: { type: string, minLength: 1 }
+                description: >
+                  Terminal failed outcomes may include one inline Avro envelope if
+                  the Server advertises local_activities.command.failure_details.
+                  The limit counts compact JSON UTF-8 bytes with slashes unescaped.
+                  Version 1 limits traversal to depth 64 with the root at depth 0,
+                  and 16,384 Avro Values including the root. Each array or map
+                  container, array element, and map value counts as one Value.
+                  Map keys do not contribute to the count. The Value schema's
+                  wrapper records and union branches neither count nor add depth.
+                  Native preserves the admitted envelope in the ActivityFailed
+                  payload under exception.details with details_payload_codec set to avro.
               non_retryable: { type: boolean }
               timeout_kind: { type: string, enum: [start_to_close, schedule_to_close, heartbeat] }
               attempts:
@@ -3909,6 +3938,11 @@ components:
                     outcome: { const: timed_out }
                 then:
                   required: [timeout_kind]
+              - if:
+                  required: [failure_details]
+                then:
+                  properties:
+                    outcome: { const: failed }
         - if:
             properties:
               type: { const: schedule_activity }
