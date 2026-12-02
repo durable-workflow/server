@@ -11,13 +11,26 @@ use tokio::sync::OnceCell;
 
 use super::{Result, refuse};
 
-pub(super) const VERSION: i64 = 21;
+pub(super) const VERSION: i64 = 22;
 
 fn migrator() -> &'static Migrator {
     static MIGRATOR: OnceLock<Migrator> = OnceLock::new();
     MIGRATOR.get_or_init(|| {
+        let previous = retained_v21_migrator().iter().next().expect("retained SQLite migration");
+        let addition = step(previous.version).expect("namespace workflow deadline limits step");
+        let sql = format!("{}\n{addition}", previous.sql.as_ref());
+        let description = format!("{} and namespace workflow deadline limits", previous.description);
         Migrator::with_migrations(vec![Migration::new(
-            VERSION,
+            VERSION, description.into(), MigrationType::Simple, sqlx::AssertSqlSafe(sql).into_sql_str(), false,
+        )])
+    })
+}
+
+fn retained_v21_migrator() -> &'static Migrator {
+    static MIGRATOR: OnceLock<Migrator> = OnceLock::new();
+    MIGRATOR.get_or_init(|| {
+        Migrator::with_migrations(vec![Migration::new(
+            21,
             "full frozen PHP schema, native worker incarnations, session holders, stream reclaim deadlines, service call deadlines, service admission counters and committed external payload deletions and task ready origins and poll expiry indexes and bound run command contracts and task queue activity dispatch pauses and keyed command intents and bounded schedule dispatch summaries and immutable external storage bindings and child supervisions across continue-as-new and maintenance scan indexes and workflow task lease loss and child summary checkpoints and same-run fence index and namespace activity defaults".into(),
             MigrationType::Simple,
             concat!(
@@ -320,6 +333,7 @@ fn earlier_migration(version: i64) -> Option<&'static Migration> {
     static V12: OnceLock<Migration> = OnceLock::new();
     static V13: OnceLock<Migration> = OnceLock::new();
     match version {
+        21 => retained_v21_migrator().iter().next(),
         20 => retained_v20_migrator().iter().next(),
         19 => retained_v19_migrator().iter().next(),
         18 => retained_v18_migrator().iter().next(),
@@ -512,6 +526,7 @@ fn earlier_migration(version: i64) -> Option<&'static Migration> {
 /// Each ends by moving the ownership marker to its own version.
 fn step(version: i64) -> Option<&'static str> {
     match version {
+        21 => Some(include_str!("../../migrations/sqlite/0022_namespace_workflow_deadline_limits.sql")),
         20 => Some(include_str!("../../migrations/sqlite/0021_namespace_activity_defaults.sql")),
         19 => Some(include_str!("../../migrations/sqlite/0020_same_run_fence_index.sql")),
         18 => Some(include_str!("../../migrations/sqlite/0019_child_summary_checkpoints.sql")),
@@ -636,7 +651,7 @@ pub(super) fn native_relations_sql() -> Result<String> {
                 "\n",
                 include_str!("../../migrations/sqlite/0012_task_queue_pauses.sql"),
                 "\n",
-                include_str!("../../migrations/sqlite/0013_command_intents.sql"), "\n", include_str!("../../migrations/sqlite/0014_schedule_dispatch_summary.sql"), "\n", include_str!("../../migrations/sqlite/0015_external_storage_bindings.sql"), "\n", include_str!("../../migrations/sqlite/0016_child_supervisions.sql"), "\n", include_str!("../../migrations/sqlite/0017_maintenance_scan_indexes.sql"), "\n", include_str!("../../migrations/sqlite/0018_workflow_task_lease_loss.sql"), "\n", include_str!("../../migrations/sqlite/0019_child_summary_checkpoints.sql"), "\n", include_str!("../../migrations/sqlite/0020_same_run_fence_index.sql"), "\n", include_str!("../../migrations/sqlite/0021_namespace_activity_defaults.sql")
+                include_str!("../../migrations/sqlite/0013_command_intents.sql"), "\n", include_str!("../../migrations/sqlite/0014_schedule_dispatch_summary.sql"), "\n", include_str!("../../migrations/sqlite/0015_external_storage_bindings.sql"), "\n", include_str!("../../migrations/sqlite/0016_child_supervisions.sql"), "\n", include_str!("../../migrations/sqlite/0017_maintenance_scan_indexes.sql"), "\n", include_str!("../../migrations/sqlite/0018_workflow_task_lease_loss.sql"), "\n", include_str!("../../migrations/sqlite/0019_child_summary_checkpoints.sql"), "\n", include_str!("../../migrations/sqlite/0020_same_run_fence_index.sql"), "\n", include_str!("../../migrations/sqlite/0021_namespace_activity_defaults.sql"), "\n", include_str!("../../migrations/sqlite/0022_namespace_workflow_deadline_limits.sql")
         ),
     )
 }
@@ -797,6 +812,30 @@ mod tests {
         assert_eq!(existing, (None, None, None));
         let overrides: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dw_namespace_activity_defaults").fetch_one(&pool).await.unwrap();
         assert_eq!(overrides, 0);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn namespace_workflow_deadline_limits_upgrade_keeps_existing_deadlines() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("namespace-deadlines.sqlite");
+        let mut connection = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new().filename(&path).create_if_missing(true),
+        ).await.unwrap();
+        retained_v21_migrator().run(&mut connection).await.unwrap();
+        sqlx::query("INSERT INTO workflow_runs(id,workflow_instance_id,run_number,workflow_type,workflow_class,status,run_timeout_seconds,run_deadline_at) VALUES ('old-run','old-instance',1,'echo','echo','pending',600,'2030-01-01 00:00:00')")
+            .execute(&mut connection).await.unwrap();
+        connection.close().await.unwrap();
+        let report = super::super::schema_upgrade::upgrade_sqlite(path.to_str().unwrap()).await.unwrap();
+        assert_eq!(report["from_schema_version"], 21);
+        assert_eq!(report["schema_version"], VERSION);
+        let pool = super::super::sqlite::open(path.to_str().unwrap()).await.unwrap();
+        let existing: (i64, String) = sqlx::query_as("SELECT run_timeout_seconds,run_deadline_at FROM workflow_runs WHERE id='old-run'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(existing, (600, "2030-01-01 00:00:00".into()));
+        let settings: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dw_namespace_workflow_deadline_limits")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(settings, 0);
         pool.close().await;
     }
 

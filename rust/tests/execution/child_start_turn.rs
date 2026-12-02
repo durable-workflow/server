@@ -330,3 +330,34 @@ async fn a_child_finishing_before_the_turn_is_claimed_resolves_in_that_turn() {
     runtime.close().await;
     database.remove().await;
 }
+
+#[tokio::test]
+async fn child_start_records_effective_namespace_timeouts_without_changing_the_command_intent() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    workers(&app).await;
+    let started = start(&app, "bounded-child-parent").await;
+    let (status, namespace) = request(&app, "PUT", "/api/namespaces/default", json!({
+        "max_workflow_execution_timeout_seconds":1800,
+        "max_workflow_run_timeout_seconds":900,
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{namespace}");
+    let parent = poll(&app, "worker", "workflow").await;
+    let mut command = child(Some("started"));
+    command["run_timeout_seconds"] = json!(1200);
+    let (status, completed) = finish_task(&app, &parent, json!([command])).await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    let parent_history = run_history(&app, &json!("bounded-child-parent"), &started["run_id"]).await;
+    let parent = json!({"history_events":parent_history});
+    let scheduled = events(&parent, "ChildWorkflowScheduled");
+    assert_eq!(scheduled[0]["payload"]["timeout_policy"]["run_timeout_seconds"], 1200);
+    assert!(scheduled[0]["payload"]["timeout_policy"]["execution_timeout_seconds"].is_null());
+    let child_started = events(&parent, "ChildRunStarted");
+    assert_eq!(child_started[0]["payload"]["run_timeout_seconds"], 900);
+    assert_eq!(child_started[0]["payload"]["execution_timeout_seconds"], 1800);
+    let child = child_poll(&app).await;
+    let child_history = events(&child, "WorkflowStarted");
+    let limits = &child_started[0]["payload"]["workflow_timeout_limits"];
+    assert_eq!(child_history[0]["payload"]["workflow_timeout_limits"], *limits);
+    assert_eq!(limits["run"]["clamped"], true);
+}

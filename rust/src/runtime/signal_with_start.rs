@@ -322,6 +322,8 @@ where
         if let Some(closed) = closed_run {
             response["closed_run_id"] = json!(closed);
         }
+        use super::workflow_deadline_limits::{RECEIPT_FIELD, attach_receipt};
+        attach_receipt(&mut response, started.get(RECEIPT_FIELD));
         if let Some(key) = key {
             response["request_id"] = json!(key);
             response["retained"] = json!(false);
@@ -388,16 +390,16 @@ where
         let sequence = DB::optional_number(command, "command_sequence")?;
         let start = Self::query("SELECT * FROM workflow_commands WHERE workflow_run_id=$1 AND command_type='start' AND command_sequence=$2")
             .bind(run_id.as_str()).bind(sequence.unwrap_or(0) - 1).fetch_optional(&mut **tx).await?;
-        let start = match start {
-            Some(start)
-                if DB::optional_document_row(&start, "context")?.is_some_and(|start| start["intake"] == context["intake"]) => start,
-            _ => return Err(super::command_intent::ambiguous_key(workflow_id)),
-        };
+        let start = start.ok_or_else(|| super::command_intent::ambiguous_key(workflow_id))?;
+        let start_context = DB::optional_document_row(&start, "context")?.unwrap_or_default();
+        if start_context["intake"] != context["intake"] {
+            return Err(super::command_intent::ambiguous_key(workflow_id));
+        }
         if DB::optional_string(&start, "workflow_type")?.as_deref() != Some(workflow_type) {
             return Err(conflict(vec!["workflow_type"]));
         }
         let start_outcome = json!(DB::optional_string(&start, "outcome")?);
-        let response = json!({"workflow_id":workflow_id,"run_id":run_id,"resolved_run_id":run_id,"requested_run_id":null,
+        let mut response = json!({"workflow_id":workflow_id,"run_id":run_id,"resolved_run_id":run_id,"requested_run_id":null,
             "signal_name":name,"command_id":command_id,"command_sequence":sequence,
             "workflow_type":DB::optional_string(command, "workflow_type")?,"command_status":DB::string(command, "status")?,
             "command_source":"control_plane","target_scope":"instance","outcome":outcome,"reason":null,"rejection_reason":null,
@@ -405,6 +407,8 @@ where
             "start_command_sequence":DB::optional_number(&start, "command_sequence")?,"start_outcome":start_outcome,
             "start_command_status":DB::string(&start, "status")?,"intake_mode":MODE,"intake_group_id":context["intake"]["group_id"],
             "retained":true,"intent_verified":true});
+        use super::workflow_deadline_limits::{RECEIPT_FIELD, attach_receipt};
+        attach_receipt(&mut response, start_context.get(RECEIPT_FIELD));
         Ok((status_for(&start_outcome), response))
     }
 }

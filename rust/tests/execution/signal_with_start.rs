@@ -410,3 +410,23 @@ async fn every_closed_status_and_the_payload_ceiling_refuse_without_a_write() {
     runtime.close().await;
     database.remove().await;
 }
+
+#[tokio::test]
+async fn keyed_signal_with_start_replays_the_admitted_namespace_timeout() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    update_worker(&app, "intake-worker").await;
+    let namespace = "/api/namespaces/default";
+    let run = "max_workflow_run_timeout_seconds";
+    assert_eq!(request(&app, "PUT", namespace, json!({(run):900})).await.0, StatusCode::OK);
+    let body = intake(1, Some("first-intake"));
+    let (status, admitted) = signal_with_start(&app, "intake-maxima", "finish", body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{admitted}");
+    assert_eq!(admitted["workflow_timeout_limits"]["run"]["effective_seconds"], 900);
+    assert_eq!(request(&app, "PUT", namespace, json!({(run):600})).await.0, StatusCode::OK);
+    let (status, replay) = signal_with_start(&app, "intake-maxima", "finish", body).await;
+    assert_eq!(status, StatusCode::CREATED, "{replay}");
+    assert_eq!(replay["retained"], true);
+    assert_eq!(replay["workflow_timeout_limits"], admitted["workflow_timeout_limits"]);
+    assert_eq!(replay["start_command_id"], admitted["start_command_id"]);
+}
