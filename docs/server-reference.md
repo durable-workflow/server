@@ -1901,6 +1901,10 @@ pending activity is on a queue with no active pollers
 (`pending_activity_queue_without_active_pollers`) or its exact type is absent
 from the active registrations (`pending_activity_type_unsupported`). Each
 finding identifies the queue, activity type, and activity execution.
+Describe samples up to ten active registrations per queue and shows up to
+twenty advertised types per worker. When a roster or its type data exceeds
+the read budget, describe omits the unsupported-type finding. Debug and the
+workflow list provide additional routing evidence.
 - `GET /api/task-queues/{name}/activity-dispatch` — Whether activity dispatch on the queue is paused (native only)
 - `POST /api/task-queues/{name}/activity-dispatch/pause` — Pause activity dispatch, with an optional `reason` (native only)
 - `POST /api/task-queues/{name}/activity-dispatch/resume` — Resume activity dispatch (native only)

@@ -265,34 +265,57 @@ where
         Ok(pollers)
     }
 
-    /// Poller evidence for the queues of the bounded pending-activity view.
+    /// Read a bounded set of fresh registrations on one selected queue.
+    /// None means the evidence is incomplete, so callers cannot infer that
+    /// no worker advertises a type from this sample.
     pub(super) async fn activity_finding_pollers(
         &self,
         connection: &mut DB::Connection,
-        queues: &BTreeSet<&str>,
+        queue: &str,
         at: DateTime<Utc>,
         stale_after: i64,
-    ) -> Result<BTreeMap<String, Vec<Value>>> {
-        // Use the namespace/queue index and verify exact spelling when the DB
-        // uses case-insensitive collation.
-        let sql = match DB::PHP_CONNECTION {
-            "sqlite" => concat!("SELECT * FROM workflow_worker_registrations WHERE namespace=$1 AND status='active'",
-                " AND task_queue IN (SELECT value FROM json_each($2)) ORDER BY worker_id"),
-            "mysql" => concat!("SELECT * FROM workflow_worker_registrations WHERE namespace=$1 AND status='active'",
-                " AND task_queue IN (", mysql_page_ids!("$2"), ") ORDER BY worker_id"),
-            _ => concat!("SELECT * FROM workflow_worker_registrations WHERE namespace=$1 AND status='active'",
-                " AND task_queue IN (", postgres_page_ids!("$2"), ") ORDER BY worker_id"),
-        };
-        let ids = serde_json::to_string(queues)?;
-        let mut rows = Self::query(sql).bind(self.namespace.as_ref()).bind(ids.as_str()).fetch(connection);
-        let mut by_queue = BTreeMap::<String, Vec<Value>>::new();
-        while let Some(row) = rows.try_next().await? {
-            let queue = DB::string(&row, "task_queue")?;
-            if DB::string(&row, "namespace")? == self.namespace.as_ref() && queues.contains(queue.as_str()) {
-                by_queue.entry(queue).or_default().push(Self::queue_poller(&row, at, stale_after.max(1))?);
-            }
+    ) -> Result<Option<Vec<Value>>> {
+        const WORKER_LIMIT: usize = 10;
+        macro_rules! pollers {
+            ($bytes:literal, $heartbeat:literal, $exact:literal) => {
+                concat!("SELECT worker_id,runtime,CASE WHEN ", $bytes,
+                    "<=4096 THEN supported_activity_types END AS supported_activity_types,",
+                    "CASE WHEN ", $bytes, ">4096 THEN 1 ELSE 0 END AS types_over_budget ",
+                    "FROM workflow_worker_registrations WHERE namespace=$1 AND task_queue=$2 AND status='active' AND ",
+                    $heartbeat, ">$3", $exact, " LIMIT 11")
+            };
         }
-        Ok(by_queue)
+        let mysql = DB::PHP_CONNECTION == "mysql";
+        let sql = match DB::PHP_CONNECTION {
+            "sqlite" => pollers!(
+                "LENGTH(CAST(supported_activity_types AS BLOB))",
+                "replace(replace(replace(last_heartbeat_at,'T',' '),'Z',''),'+00:00','')", ""
+            ),
+            "mysql" => pollers!("OCTET_LENGTH(CAST(supported_activity_types AS CHAR))", "last_heartbeat_at",
+                " AND BINARY namespace=BINARY $4 AND BINARY task_queue=BINARY $5 AND BINARY status='active'"),
+            _ => pollers!("OCTET_LENGTH(CAST(supported_activity_types AS TEXT))", "last_heartbeat_at", ""),
+        };
+        let cutoff = at - Duration::seconds(stale_after.max(1));
+        let namespace = self.namespace.as_ref();
+        let query = Self::query(sql).bind(namespace).bind(queue).bind(DB::bind_time(cutoff));
+        let query = if mysql { query.bind(namespace).bind(queue) } else { query };
+        let rows = query.fetch_all(connection).await?;
+        if rows.len() > WORKER_LIMIT {
+            return Ok(None);
+        }
+        let mut active = Vec::with_capacity(rows.len());
+        for row in &rows {
+            if DB::number(row, "types_over_budget")? != 0 {
+                return Ok(None);
+            }
+            active.push(json!({
+                "worker_id": DB::optional_string(row, "worker_id")?,
+                "runtime": DB::optional_string(row, "runtime")?,
+                "supported_activity_types": registration_types(DB::optional_document_row(row, "supported_activity_types")?),
+            }));
+        }
+        active.sort_by(|left, right| left["worker_id"].as_str().cmp(&right["worker_id"].as_str()));
+        Ok(Some(active))
     }
 
     /// Queue and namespace views use the same single-snapshot classification.

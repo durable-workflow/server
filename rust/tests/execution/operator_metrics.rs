@@ -120,10 +120,10 @@ async fn unserved_pending_activity_is_visible_in_run_describe_and_workflow_list(
             .find(|run| run["workflow_id"] == "activity-routing").unwrap();
         run["unsupported_ready_task"].clone()
     };
-    let register_activity = async |worker: &str, activity_type: &str| {
+    let register_activity = async |worker: &str, types: Value| {
         let (status, body) = request(&app, "POST", "/api/worker/register", json!({
             "worker_id":worker,"task_queue":"payments","runtime":"rust",
-            "supported_workflow_types":[], "supported_activity_types":[activity_type],
+            "supported_workflow_types":[], "supported_activity_types":types,
         })).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
     };
@@ -139,7 +139,7 @@ async fn unserved_pending_activity_is_visible_in_run_describe_and_workflow_list(
     unregistered["reason"] = json!("no_registered_worker");
     assert_eq!(listed().await, unregistered);
 
-    register_activity("wrong-type", "receipt").await;
+    register_activity("wrong-type", json!(["receipt"])).await;
     let unsupported = activity_finding(&described(&selected).await).unwrap();
     assert_eq!(unsupported["code"], "pending_activity_type_unsupported");
     assert_eq!(unsupported["active_workers"][0]["worker_id"], "wrong-type");
@@ -150,8 +150,34 @@ async fn unserved_pending_activity_is_visible_in_run_describe_and_workflow_list(
     assert_eq!(activity_finding(&described(&selected).await), Some(missing));
     assert_eq!(listed().await, Value::Null);
 
-    register_activity("matching-type", "Receipt").await;
+    let wrong_types = |count, suffix: &str| {
+        json!((0..count).map(|number| format!("wrong-{number:02}-{suffix}")).collect::<Vec<_>>())
+    };
+    register_activity("many-types", wrong_types(30, "named")).await;
+    let preview = activity_finding(&described(&selected).await).unwrap();
+    let worker = &preview["active_workers"][0];
+    assert_eq!(worker["supported_activity_types"].as_array().unwrap().len(), 20);
+    assert_eq!(worker["supported_activity_type_count"], 30);
+    assert_eq!(worker["supported_activity_types_truncated"], true);
+
+    register_activity("many-types", wrong_types(30, &"x".repeat(160))).await;
+    assert_eq!(activity_finding(&described(&selected).await), None,
+        "large advertised documents cannot prove the type is unsupported");
+    register_activity("many-types", json!(["unrelated"])).await;
+
+    for worker in 0..11 {
+        register_activity(&format!("sample-{worker:02}"), json!(["another-type"])).await;
+    }
+    assert_eq!(activity_finding(&described(&selected).await), None,
+        "an incomplete roster cannot prove that no worker supports this type");
+    assert_eq!(activity_finding(&described(&debug).await).unwrap()["code"],
+        "pending_activity_type_unsupported");
+    assert_eq!(listed().await, summary);
+
+    register_activity("matching-type", json!(["Receipt"])).await;
+    assert_eq!(activity_finding(&described(current).await), None);
     assert_eq!(activity_finding(&described(&selected).await), None);
+    assert_eq!(activity_finding(&described(&debug).await), None);
     assert_eq!(listed().await, Value::Null);
 }
 
