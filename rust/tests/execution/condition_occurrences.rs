@@ -625,11 +625,15 @@ async fn confirmation_only_signal_and_activity_tasks_resume_the_settled_conditio
             ("complete", completion(&resumed, json!([])))
         };
         body[CONFIRMED] = wait_id.clone();
-        let (status, result) = request(&app, "POST", &format!(
-            "/api/worker/workflow-tasks/{}/{endpoint}", resumed["task_id"].as_str().unwrap(),
-        ), body).await;
+        let path = format!("/api/worker/workflow-tasks/{}/{endpoint}", resumed["task_id"].as_str().unwrap());
+        let (status, result) = request(&app, "POST", &path, body.clone()).await;
         assert_eq!(status, StatusCode::OK, "{mode}: {result}");
-        let next = if endpoint == "fail" { &result["next_task_id"] } else { &result["created_task_ids"][0] };
+        let next = if endpoint == "fail" {
+            &result["next_task_id"]
+        } else {
+            assert_eq!(result["created_task_ids"].as_array().unwrap().len(), 1, "{mode}: {result}");
+            &result["created_task_ids"][0]
+        };
         let history = run_history(&app, workflow, run_id).await;
         let settled = occurrence_events(&history, "ConditionWaitSatisfied");
         assert_eq!(settled.len(), 1, "{mode}: {history}");
@@ -639,8 +643,20 @@ async fn confirmation_only_signal_and_activity_tasks_resume_the_settled_conditio
         assert_eq!(cancelled.len(), 1, "{history}");
         assert_eq!(cancelled[0]["timer_id"], timer[0]["timer_id"]);
 
+        runtime.close().await;
+        let runtime = database.open().await.unwrap();
+        let app = router(runtime.clone());
+        if endpoint == "complete" {
+            let (status, receipt) = request(&app, "POST", &path, body).await;
+            assert_eq!(status, StatusCode::OK, "{mode}: {receipt}");
+            assert_eq!(receipt["recorded"], false, "{mode}: {receipt}");
+            assert_eq!(receipt["created_task_ids"], json!([next]), "{mode}: {receipt}");
+            assert_eq!(run_history(&app, workflow, run_id).await, history);
+        }
         let replay = poll(&app, "clock-confirmer", "workflow").await;
         assert_eq!(&replay["task_id"], next, "{mode}: {result}");
+        assert_eq!(occurrence_events(&replay["history_events"], "ConditionWaitSatisfied"), settled);
+        assert!(poll(&app, "clock-confirmer", "workflow").await.is_null(), "{mode} scheduled a duplicate replay");
         let (status, result) = finish_task(&app, &replay, json!([
             {"type":"complete_workflow","result":envelope(Payload::Long(1))}
         ])).await;
