@@ -551,12 +551,153 @@ async fn variadic_signal_arguments_preserve_values_and_refuse_invalid_tails() {
 async fn register_clock_worker(app: &Router, worker_id: &str) {
     let (status, body) = request(app, "POST", "/api/worker/register", json!({
         "worker_id":worker_id, "task_queue":"test", "runtime":"rust",
-        "supported_workflow_types":["echo"], "supported_activity_types":[],
+        "supported_workflow_types":["echo"], "supported_activity_types":["activity-echo"],
         "capabilities":["condition_wait_resolution_clock"],
         "workflow_command_contracts":{"echo":{"signals":["payload"],
             "signal_contracts":[{"name":"payload","parameters":[]}]}}
     })).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn confirmation_only_signal_and_activity_tasks_resume_the_settled_condition() {
+    const CLOCK: &str = "condition_wait_resolution_clock";
+    const CONFIRMED: &str = "condition_wait_resolution_clock_wait_id";
+    for mode in ["signal-completion", "signal-waiting-report", "activity-completion"] {
+        let database = TestDatabase::new().await;
+        let runtime = database.open().await.unwrap();
+        let app = router(runtime.clone());
+        register_clock_worker(&app, "clock-confirmer").await;
+        let run = start(&app, "confirm-only").await;
+        let (workflow, run_id) = (&run["workflow_id"], &run["run_id"]);
+        let first = poll(&app, "clock-confirmer", "workflow").await;
+        let mut open = condition(json!("clocked:0"));
+        open["condition_wait_resolution_clock_policy"] = json!("task_start_v1");
+        open["timeout_seconds"] = json!(600);
+        let mut commands = vec![open];
+        if mode == "activity-completion" {
+            commands.push(json!({"type":"schedule_activity","activity_type":"activity-echo",
+                "arguments":envelope(Payload::Array(vec![]))}));
+        }
+        let (status, result) = finish_task(&app, &first, json!(commands)).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let history = run_history(&app, workflow, run_id).await;
+        let wait = occurrence_events(&history, "ConditionWaitOpened");
+        let timer = occurrence_events(&history, "TimerScheduled");
+        let wait_id = &wait[0]["condition_wait_id"];
+        assert_eq!(timer[0]["timer_kind"], "condition_timeout", "{history}");
+
+        if mode == "activity-completion" {
+            let activity = poll(&app, "clock-confirmer", "activity").await;
+            let (status, result) = request(&app, "POST", &format!(
+                "/api/worker/activity-tasks/{}/complete", activity["task_id"].as_str().unwrap(),
+            ), json!({"lease_owner":activity["lease_owner"],"activity_attempt_id":activity["activity_attempt_id"],
+                "result":envelope(Payload::Long(1))})).await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+        } else {
+            let (status, result) = request(
+                &app, "POST", "/api/workflows/confirm-only/signal/payload", json!([]),
+            ).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{result}");
+        }
+        let resumed = poll(&app, "clock-confirmer", "workflow").await;
+        let expected_clock = resumed.get(CLOCK);
+        assert_eq!(expected_clock.is_some(), mode != "activity-completion", "{resumed}");
+        if expected_clock.is_some() {
+            assert_eq!(&resumed[CONFIRMED], wait_id);
+        }
+        let (endpoint, mut body) = if mode == "signal-waiting-report" {
+            ("fail", json!({"lease_owner":resumed["lease_owner"],"workflow_task_attempt":resumed["workflow_task_attempt"],
+                "failure":{"type":"WorkflowTaskWaitingForHistory","message":"Replay the confirmed condition."}}))
+        } else {
+            ("complete", completion(&resumed, json!([])))
+        };
+        body[CONFIRMED] = wait_id.clone();
+        let (status, result) = request(&app, "POST", &format!(
+            "/api/worker/workflow-tasks/{}/{endpoint}", resumed["task_id"].as_str().unwrap(),
+        ), body).await;
+        assert_eq!(status, StatusCode::OK, "{mode}: {result}");
+        let next = if endpoint == "fail" { &result["next_task_id"] } else { &result["created_task_ids"][0] };
+        let history = run_history(&app, workflow, run_id).await;
+        let settled = occurrence_events(&history, "ConditionWaitSatisfied");
+        assert_eq!(settled.len(), 1, "{mode}: {history}");
+        assert_eq!(&settled[0]["condition_wait_id"], wait_id);
+        assert_eq!(settled[0].get(CLOCK), expected_clock);
+        let cancelled = occurrence_events(&history, "TimerCancelled");
+        assert_eq!(cancelled.len(), 1, "{history}");
+        assert_eq!(cancelled[0]["timer_id"], timer[0]["timer_id"]);
+
+        let replay = poll(&app, "clock-confirmer", "workflow").await;
+        assert_eq!(&replay["task_id"], next, "{mode}: {result}");
+        let (status, result) = finish_task(&app, &replay, json!([
+            {"type":"complete_workflow","result":envelope(Payload::Long(1))}
+        ])).await;
+        assert_eq!(status, StatusCode::OK, "{mode}: {result}");
+        assert_eq!(result["run_status"], "completed");
+        runtime.close().await;
+        database.remove().await;
+    }
+}
+
+#[tokio::test]
+async fn two_open_marked_waits_allow_exact_confirmation_without_offering_a_clock() {
+    const CLOCK: &str = "condition_wait_resolution_clock";
+    const CONFIRMED: &str = "condition_wait_resolution_clock_wait_id";
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    register_clock_worker(&app, "two-marked-waits").await;
+    let run = start(&app, "two-marked-waits").await;
+    let (workflow, run_id) = (&run["workflow_id"], &run["run_id"]);
+    let first = poll(&app, "two-marked-waits", "workflow").await;
+    let mut open_first = condition(json!("clocked:0"));
+    open_first["condition_wait_resolution_clock_policy"] = json!("task_start_v1");
+    let mut open_second = open_first.clone();
+    open_second["condition_wait_occurrence_id"] = json!("clocked:1");
+    let (status, result) = finish_task(&app, &first, json!([open_first, open_second])).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let initial = run_history(&app, workflow, run_id).await;
+    let openings = occurrence_events(&initial, "ConditionWaitOpened");
+    assert_eq!(openings.len(), 2, "{initial}");
+
+    let send = async || {
+        let (status, result) = request(
+            &app, "POST", "/api/workflows/two-marked-waits/signal/payload", json!([]),
+        ).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{result}");
+        let task = poll(&app, "two-marked-waits", "workflow").await;
+        assert!(task.get(CLOCK).is_none(), "{task}");
+        assert!(task.get(CONFIRMED).is_none(), "{task}");
+        task
+    };
+    let first_signal = send().await;
+    let pin = json!({"type":"record_version_marker","change_id":"applied-signal-view","version":1,
+        "min_supported":1,"max_supported":1});
+    let (status, result) = finish_task(&app, &first_signal, json!([pin.clone()])).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    assert_eq!(result["reason"], "condition_wait_resolution_clock_confirmation_required");
+    let (status, result) = finish_task(&app, &first_signal, json!([open_second, pin])).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let after_reopen = run_history(&app, workflow, run_id).await;
+    assert_eq!(occurrence_events(&after_reopen, "ConditionWaitOpened"), openings);
+    assert!(occurrence_events(&after_reopen, "ConditionWaitSatisfied").is_empty());
+    assert_eq!(occurrence_events(&after_reopen, "VersionMarkerRecorded").len(), 1);
+
+    let second_signal = send().await;
+    let confirm_first = &openings[0]["condition_wait_id"];
+    let mut body = completion(&second_signal, json!([]));
+    body[CONFIRMED] = confirm_first.clone();
+    let (status, result) = request(&app, "POST", &format!(
+        "/api/worker/workflow-tasks/{}/complete", second_signal["task_id"].as_str().unwrap(),
+    ), body).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let history = run_history(&app, workflow, run_id).await;
+    let settled = occurrence_events(&history, "ConditionWaitSatisfied");
+    assert_eq!(settled.len(), 1, "{history}");
+    assert_eq!(&settled[0]["condition_wait_id"], confirm_first);
+    assert!(settled[0].get(CLOCK).is_none());
+    runtime.close().await;
+    database.remove().await;
 }
 
 #[tokio::test]

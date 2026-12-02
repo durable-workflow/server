@@ -50,7 +50,8 @@ cannot establish that the continuation ran.
 
 Without confirmation, a signal-resumed task on a marked wait records no
 `ConditionWaitSatisfied`. It can settle its signal with no commands, reopen
-the same occurrence, or end with a terminal `fail_workflow`. An unconfirmed
+the same occurrence with any version markers needed to pin the signal view,
+or end with a terminal `fail_workflow`. An unconfirmed
 `fail_workflow` closes the run with no satisfaction: the open wait closes with
 the run and its timeout timer is cancelled with the run's other open work.
 This covers a cancellation delivered at the wait and a signal handler that
@@ -60,8 +61,9 @@ throws. Without confirmation the write refuses `complete_workflow`,
 or an `open_condition_wait` for a different occurrence. The refusal reason is
 `condition_wait_resolution_clock_confirmation_required`.
 
-The lease omits a candidate older than the observed opening of the eligible
-wait. It also omits a stored candidate that is malformed or has an unknown
+The lease omits a candidate when more than one marked wait is open or when
+the candidate predates the observed opening of the eligible wait. It also
+omits a stored candidate that is malformed or has an unknown
 schema version, as it omits a stale one. In either case a later confirmation
 is permitted and records the satisfaction without a clock, so the clock keeps
 its previous value. For Native receipt-ordered waits, `resolve_condition_wait`
