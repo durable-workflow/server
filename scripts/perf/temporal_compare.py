@@ -1226,14 +1226,7 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
 
         variant = record.get("variant")
         scoped_experiment = config.get("instance_transition_abba", False)
-        if scoped_experiment:
-            record["idle_samples"] = []
-            for sample in range(1, INSTANCE_IDLE_REPS + 1):
-                result = batch(f"idle{sample}", 1)
-                if not result.get("ok"):
-                    raise RuntimeError("idle workflow failed: " + "; ".join(result.get("errors", [])[:3]))
-                record["idle_samples"].append(result["workflow_seconds"]["p95"])
-        elif variant is not None:
+        if variant is not None and not scoped_experiment:
             record["idle"] = batch("idle", 1)
             if not record["idle"].get("ok"):
                 raise RuntimeError("idle workflow failed: " + "; ".join(record["idle"].get("errors", [])[:3]))
@@ -1241,8 +1234,14 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
             record["warmup"] = batch("warmup", config["warmup_workflows"])
             if not record["warmup"].get("ok"):
                 raise RuntimeError("warmup failed: " + "; ".join(record["warmup"].get("errors", [])[:3]))
-        # Exclude the idle workflow and warmup from measured grouping counts.
+        # Exclude warmup and idle samples from measured commit counts.
         if scoped_experiment:
+            record["idle_samples"] = []
+            for sample in range(1, INSTANCE_IDLE_REPS + 1):
+                result = batch(f"idle{sample}", 1)
+                if not result.get("ok"):
+                    raise RuntimeError("idle workflow failed: " + "; ".join(result.get("errors", [])[:3]))
+                record["idle_samples"].append(result["workflow_seconds"]["p95"])
             before = read_instance_counts(target, target_compose, variant, target_project)
         else:
             before = read_group_counts(target, target_compose, variant, target_project) if variant is not None else None

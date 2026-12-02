@@ -414,7 +414,6 @@ class GroupCommitSummaryTest(unittest.TestCase):
         self.assertEqual(3, first["summary"]["clean_reps"])
 
 
-@unittest.skipUnless(shutil.which("jq") and shutil.which("ssh-keygen") and shutil.which("bash"), "needs bash, jq and ssh-keygen")
 class InstanceTransitionsTest(unittest.TestCase):
     def setUp(self):
         self.config = {"races": list(tc.RACES), "reps": 3, "workflows": 200,
@@ -461,7 +460,53 @@ class InstanceTransitionsTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "did not reflect the selected instance transition mode"):
             tc.read_instance_counts(target, compose, "scoped", "target-mysql")
 
+    def test_slot_warms_before_idle_and_counts_only_timed_repetitions(self):
+        calls = []
+        counts = iter(([7, 2], [3007, 2]))
+        target_compose = Mock()
+        target_compose.volumes.return_value = []
+        target_compose.run.return_value = Namespace(stdout="1\t1\t1\n")
+        driver_compose = Mock()
 
+        def driver_run(*command, **options):
+            if command[0] == "run":
+                name = command[command.index("--id-prefix") + 1].rsplit("-", 1)[-1]
+                count = int(command[command.index("--workflows") + 1])
+                calls.append((name, count))
+                return Namespace(stdout=json.dumps(rep(0.5)), stderr="")
+            return Namespace(stdout="worker" if command[0] == "ps" else "")
+
+        def read_counts(*args):
+            calls.append("counters")
+            return next(counts)
+
+        driver_compose.run.side_effect = driver_run
+        config = {**self.config, "local_stand_in": False, "workers": 1, "warmup_workflows": 20,
+                  "start_concurrency": 1, "native_poll_interval_ms": 100}
+        args = Namespace(target_address="127.0.0.1", native_port=8080, rep_timeout=30)
+        record = {"race": "five-steps", "slot": 1, "system": "native-mysql", "variant": "scoped", "reps": []}
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(tc, "Compose", side_effect=[target_compose, driver_compose]),
+            patch.object(tc, "compose_image_errors", return_value=[]),
+            patch.object(tc, "durability_errors", return_value=[]),
+            patch.object(tc, "wait_for_idle_hosts"),
+            patch.object(tc.time, "sleep"),
+            patch.object(tc, "read_instance_counts", side_effect=read_counts),
+        ):
+            output = Path(directory)
+            (output / "logs").mkdir()
+            (output / "reps").mkdir()
+            tc.run_slot(record, args, config, Mock(), Mock(), {"temporal": {"ref": "temporal"}}, set(),
+                        {"DW_RACE_LOADGEN_IMAGE": "loadgen"}, "test", output, {})
+
+        self.assertEqual([("warmup", 20), ("idle1", 1), ("idle2", 1), ("idle3", 1), ("idle4", 1),
+                          ("idle5", 1), "counters", ("rep1", 200), ("rep2", 200), ("rep3", 200), "counters"], calls)
+        self.assertEqual([0.45] * 5, record["idle_samples"])
+        self.assertEqual(dict(zip(tc.INSTANCE_METRICS, [3000, 0])), record["instance_transition_commits"])
+
+
+@unittest.skipUnless(shutil.which("jq") and shutil.which("ssh-keygen") and shutil.which("bash"), "needs bash, jq and ssh-keygen")
 class ControllerTest(unittest.TestCase):
     def run_controller(self, mode: str = "race", **env) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as directory:
