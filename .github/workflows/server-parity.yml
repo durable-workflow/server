@@ -1557,7 +1557,39 @@ jobs:
             -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -v "$PWD/rust-target:/target" \
             -v "$PWD/parity-evidence:/evidence" -w /source/rust --entrypoint bash \
             "${NATIVE_RUST_IMAGE}" -c \
-            'case "$DW_PARITY_PART" in native-tests) shard=1 suffix= ;; native-tests-b) shard=2 suffix=-b ;; *) shard= ;; esac; set -o pipefail; if [ "$DW_PARITY_PART" = native-tests ]; then cargo test --locked --offline --lib runtime::postgres::tests::qualification_ -- --ignored --nocapture > /evidence/postgres-tests.txt || exit 1; fi; if [ -n "$shard" ]; then cargo test --locked --offline --test execution -- --list --format terse | sed -n "s/: test\$//p" | LC_ALL=C sort | tee /evidence/execution-listed-tests.txt | awk -v count="$DW_EXECUTION_SHARDS" -v shard="$shard" "(NR - 1) % count == shard - 1" > /evidence/execution-shard$suffix.txt && test -s /evidence/execution-shard$suffix.txt && cargo test --locked --offline --test execution -- --exact --nocapture --test-threads=2 $(cat /evidence/execution-shard$suffix.txt) > /evidence/postgres-execution-tests$suffix.txt || exit 1; fi; case "$DW_PARITY_PART" in native-tests|native-tests-b) cargo build --locked --offline ;; *) test -x /target/debug/durable-workflow-server ;; esac'
+            '
+            set -o pipefail
+            case "$DW_PARITY_PART" in
+              native-tests) shard=1 suffix= ;;
+              native-tests-b) shard=2 suffix=-b ;;
+              *) test -x /target/debug/durable-workflow-server; exit $? ;;
+            esac
+
+            timings=/evidence/postgres-native-timings.tsv
+            printf "stage\telapsed_seconds\texit_code\n" > "$timings" || exit 1
+            measure() {
+              local stage="$1" started=$SECONDS status=0
+              shift
+              "$@" || status=$?
+              printf "%s\t%s\t%s\n" "$stage" "$((SECONDS - started))" "$status" >> "$timings" || return 1
+              return "$status"
+            }
+
+            if [ "$DW_PARITY_PART" = native-tests ]; then
+              measure qualification cargo test --locked --offline --lib runtime::postgres::tests::qualification_ \
+                -- --ignored --nocapture > /evidence/postgres-tests.txt || exit 1
+            fi
+
+            selection="/evidence/execution-shard$suffix.txt"
+            measure list_and_build cargo test --locked --offline --test execution -- --list --format terse |
+              sed -n "s/: test\$//p" | LC_ALL=C sort | tee /evidence/execution-listed-tests.txt |
+              awk -v count="$DW_EXECUTION_SHARDS" -v shard="$shard" "(NR - 1) % count == shard - 1" > "$selection" || exit 1
+            test -s "$selection" || exit 1
+            mapfile -t selected < "$selection" || exit 1
+            measure execution cargo test --locked --offline --test execution -- --exact --nocapture --test-threads=2 \
+              "${selected[@]}" > "/evidence/postgres-execution-tests$suffix.txt" || exit 1
+            measure build_server cargo build --locked --offline
+            '
           docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" \
             -e DW_RUST_EXPERIMENTAL=1 -e DB_CONNECTION=pgsql -e DB_HOST=parity-pg -e DB_DATABASE=native_ref \
             -e DB_USERNAME=parity -e DB_PASSWORD=parity-disposable-password \

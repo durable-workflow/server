@@ -12,6 +12,7 @@ function priority(path, failed) {
   if (/\.status$/.test(name) || /-status\.txt$/.test(name)) return -1;
   if (failed && /(?:^|\/)query-authority\/clients\/(?:php|rust)\/[^/]+\/(?:client\.stderr|observer\.log)$/.test(path)) return 0;
   if (TEST_SUMMARY.test(name)) return 0;
+  if (name === 'postgres-native-timings.tsv') return 0;
   if (/^(comparison|compare)([-.].*)?\.json$/.test(name) || /-comparison\.json$/.test(name)) return 1;
   if (failed && (/^(?:php|embedded|rust)-record\.txt$/.test(name) || /\.failure-excerpt\.txt$/.test(name)
       || /^sdk-(?:signals|queries)-profile\.log$/.test(name))) return 1;
