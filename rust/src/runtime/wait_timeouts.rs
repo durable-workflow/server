@@ -218,7 +218,7 @@ where
         payload["resume_source_id"] = json!(DB::string(&source, "id")?);
         payload["workflow_event_type"] = json!(DB::string(&source, "event_type")?);
         payload["workflow_sequence"] = json!(wait.sequence);
-        Self::create_task(tx, run_id, queue, "workflow", payload).await.map(Some)
+        Self::create_condition_input_task(tx, run_id, queue, payload).await.map(Some)
     }
 
     pub(super) async fn record_ordered_condition_decision(
@@ -226,6 +226,7 @@ where
         run_id: &str,
         queue: &str,
         task_id: &str,
+        task: &DB::Row,
         decision: ConditionDecision<'_>,
     ) -> Result<Option<String>> {
         let mismatch = || refuse(StatusCode::CONFLICT, "condition_wait_outcome_mismatch");
@@ -297,6 +298,12 @@ where
         if let Some(fire) = timeout {
             payload["timer_fired_sequence"] = json!(fire);
             payload["timer_id"] = json!(wait.timer_id().ok_or_else(mismatch)?);
+        }
+        if decision.satisfied && super::condition_resolution_clock::marked(&opening.payload) {
+            let task_payload = DB::document_row(task, "payload")?;
+            if let Some(clock) = super::condition_resolution_clock::claimed_candidate(&task_payload, &wait.id) {
+                payload[super::condition_resolution_clock::CLOCK] = clock.clone();
+            }
         }
         let event = if decision.satisfied { "ConditionWaitSatisfied" } else { "ConditionWaitTimedOut" };
         Self::append(tx, run_id, event, payload, Some(task_id), None).await?;
@@ -443,6 +450,7 @@ where
         if chain.iter().any(|wait| {
             waits.condition_opening(&wait.id).is_some_and(|opening| {
                 opening.payload[CONDITION_INPUT_ORDER_FIELD] != command[CONDITION_INPUT_ORDER_FIELD]
+                    || opening.payload[super::condition_resolution_clock::POLICY] != command[super::condition_resolution_clock::POLICY]
             })
         }) {
             return Err(mismatch());

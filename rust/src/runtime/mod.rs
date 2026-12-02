@@ -103,6 +103,7 @@ mod standalone_activities;
 mod archive;
 pub mod backup_hold;
 mod command_payloads;
+mod condition_resolution_clock;
 mod completion_rules;
 mod deployments;
 mod priority_fairness;

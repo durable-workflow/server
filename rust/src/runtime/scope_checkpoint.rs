@@ -230,6 +230,7 @@ store_methods! {
                 || receipt["lease_owner"].as_str() != Some(owner)
                 || receipt["start_sequence"].as_i64() != Some(checkpoint.start_sequence)
                 || receipt["fingerprint"].as_str() != Some(fingerprint.as_str())
+                || receipt[super::condition_resolution_clock::CONFIRMATION] != body[super::condition_resolution_clock::CONFIRMATION]
             {
                 return refusal("cancellation_scope_checkpoint_mismatch");
             }
@@ -271,7 +272,7 @@ store_methods! {
         // Metered like a completion (Workflow #930).
         tx.meter = Some(super::history_meter::Meter::new(&limits, &task_id, &body["workflow_task_attempt"]));
         // Core answers its own refusals as a refused checkpoint.
-        match Self::apply_task_signal(&mut tx, &run_id, &task_id, &task, transition_codec, true, commands, signal).await {
+        match Self::apply_task_signal(&mut tx, &run_id, &task_id, &task, transition_codec, true, commands, signal, Some(body)).await {
             Ok(_) => {}
             Err(RuntimeError::Refused { reason, .. }) => {
                 tx.rollback().await?;
@@ -331,7 +332,7 @@ store_methods! {
         if !payload.is_object() {
             payload = json!({});
         }
-        let receipt = json!({
+        let mut receipt = json!({
             "checkpoint_id": checkpoint.id,
             "task_id": task_id,
             "workflow_run_id": run_id,
@@ -344,6 +345,10 @@ store_methods! {
             "created_task_ids": created,
             "recorded_at": super::cancellation_scopes::iso(now()),
         });
+        let confirmation = super::condition_resolution_clock::CONFIRMATION;
+        if let Some(wait_id) = body.get(confirmation) {
+            receipt[confirmation] = wait_id.clone();
+        }
         payload[RECEIPT] = receipt.clone();
         Self::query("UPDATE workflow_tasks SET payload=$1 WHERE id=$2")
             .bind(DB::document(&payload))

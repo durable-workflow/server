@@ -839,6 +839,49 @@ where
             "required_parallel_group_policies": required, "active_workflow_type_worker_count": typed})))
     }
 
+    /// A ready workflow task of a run whose history carries a condition wait
+    /// resolution clock waits for a fresh worker that runs its type and
+    /// registers `condition_wait_resolution_clock`. No other worker takes it.
+    async fn condition_clock_finding(
+        &self,
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Option<Value>> {
+        let Some(task) = Self::query("SELECT t.id,t.queue,r.workflow_type FROM workflow_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE t.workflow_run_id=$1 AND t.namespace=$2 AND t.status='ready' AND t.task_type='workflow' AND r.status IN ('pending','running','waiting') ORDER BY t.available_at,t.created_at,t.id LIMIT 1")
+            .bind(run_id).bind(self.namespace.as_ref()).fetch_optional(&mut **tx).await?
+        else { return Ok(None) };
+        if !Self::condition_resolution_clock_required(&mut **tx, run_id).await? {
+            return Ok(None);
+        }
+        let queue = DB::optional_string(&task, "queue")?.unwrap_or_default();
+        let workflow_type = DB::string(&task, "workflow_type")?;
+        let fresh_after = at - Duration::seconds(self.worker_stale_after_seconds);
+        let workers = Self::query("SELECT * FROM workflow_worker_registrations WHERE namespace=$1 AND task_queue=$2 AND status='active' AND last_heartbeat_at>$3 ORDER BY worker_id LIMIT 33")
+            .bind(self.namespace.as_ref()).bind(&queue).bind(DB::bind_time(fresh_after))
+            .fetch_all(&mut **tx).await?;
+        if workers.len() > SLOT_DIAGNOSTIC_ROSTER_LIMIT {
+            return Ok(None);
+        }
+        let mut typed = 0;
+        for worker in &workers {
+            let types = DB::optional_document_row(worker, "supported_workflow_types")?.unwrap_or(Value::Null);
+            if !types.as_array().is_some_and(|types| types.iter().any(|value| *value == workflow_type)) {
+                continue;
+            }
+            typed += 1;
+            let capabilities = DB::optional_document_row(worker, "capabilities")?.unwrap_or(Value::Null);
+            if super::condition_resolution_clock::enabled(&capabilities) {
+                return Ok(None);
+            }
+        }
+        let capability = super::condition_resolution_clock::CLOCK;
+        Ok(Some(json!({"severity": "error", "code": "condition_wait_resolution_clock_worker_unavailable",
+            "message": format!("A workflow task on task queue [{queue}] needs a worker that registers the [{capability}] capability, because its history records a condition wait resolution clock. No active worker for workflow type [{workflow_type}] there registers it; the task waits until one does."),
+            "task_id": DB::string(&task, "id")?, "task_queue": queue, "workflow_type": workflow_type,
+            "required_capability": capability, "active_workflow_type_worker_count": typed})))
+    }
+
     /// An incomplete roster or unknown observation cannot prove that every
     /// eligible worker is busy.
     async fn worker_slot_finding(
@@ -997,8 +1040,9 @@ where
             findings.extend(self.worker_slot_findings(&mut tx, &fields.run_id, at).await?);
         }
         let policy_finding = if terminal { None } else { self.group_policy_finding(&mut tx, &fields.run_id, at).await? };
+        let clock_finding = if terminal { None } else { self.condition_clock_finding(&mut tx, &fields.run_id, at).await? };
         tx.commit().await?;
-        if let Some(finding) = policy_finding {
+        for finding in policy_finding.into_iter().chain(clock_finding) {
             findings.push(finding);
             payload["diagnostic_status"] = json!("needs_attention");
         }
