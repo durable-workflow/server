@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "73"
+  version: "74"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -2158,6 +2158,18 @@ components:
         supported_workflow_types: { type: array, items: { type: string } }
         supported_activity_types: { type: array, items: { type: string } }
         workflow_definition_fingerprints: { type: object, additionalProperties: { type: string } }
+        workflow_command_contracts:
+          description: >
+            Optional command declarations keyed by supported workflow type.
+            An omitted or null map supplies no new declarations. An empty
+            entry declares no commands for that workflow type. Admission
+            snapshots the selected cohort's declaration for the new run.
+          oneOf:
+            - type: object
+              additionalProperties: { $ref: "#/components/schemas/WorkerWorkflowCommandDeclaration" }
+            - type: array
+              maxItems: 0
+            - type: "null"
         capabilities:
           type: array
           uniqueItems: true
@@ -2175,6 +2187,48 @@ components:
             prepared_local_activity_cancellation_policies: "1.20"
         capability_manifest:
           $ref: "#/components/schemas/PortableWorkerCapabilityManifest"
+    WorkerWorkflowCommandDeclaration:
+      oneOf:
+        - type: object
+          additionalProperties: true
+          properties:
+            queries: { $ref: "#/components/schemas/WorkerWorkflowCommandNames" }
+            signals: { $ref: "#/components/schemas/WorkerWorkflowCommandNames" }
+            updates: { $ref: "#/components/schemas/WorkerWorkflowCommandNames" }
+            update_validators: { $ref: "#/components/schemas/WorkerWorkflowCommandNames" }
+            query_contracts: { $ref: "#/components/schemas/WorkerWorkflowHandlerContracts" }
+            signal_contracts: { $ref: "#/components/schemas/WorkerWorkflowHandlerContracts" }
+            update_contracts: { $ref: "#/components/schemas/WorkerWorkflowHandlerContracts" }
+        - type: array
+          maxItems: 0
+    WorkerWorkflowCommandNames:
+      type: array
+      items: { type: string, minLength: 1 }
+      description: The Server trims, validates and deduplicates handler names.
+    WorkerWorkflowHandlerContracts:
+      type: array
+      items:
+        type: object
+        additionalProperties: true
+        required: [name]
+        properties:
+          name: { type: string, minLength: 1 }
+          parameters:
+            description: >
+              Ordered parameter metadata used for argument admission. The
+              Server normalizes a missing or non-list value to an empty list.
+            items:
+              type: object
+              additionalProperties: true
+              properties:
+                name: { type: string, minLength: 1 }
+                position: { type: integer, minimum: 0 }
+                type: { type: [string, "null"] }
+                required: { type: boolean }
+                variadic: { type: boolean }
+                allows_null: { type: boolean }
+                default_available: { type: boolean }
+                default: true
     WorkerHeartbeatRequest:
       type: object
       additionalProperties: true
