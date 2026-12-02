@@ -97,6 +97,23 @@ impl Stall {
         self.store.register(registration(worker), &QueryTaskConfig::default(), Some("1.20")).await
     }
 
+    async fn enqueue_activity(&self, queue: &str) {
+        let arguments = json!({"codec":"avro","blob":"AA=="});
+        self.store.start(json!({"workflow_id":queue,"workflow_type":"stall","task_queue":queue,"input":arguments}),
+            Default::default(), None, None).await.unwrap();
+        let work = self.store.poll(json!({"worker_id":queue,"task_queue":queue,"timeout_seconds":0}),
+            "workflow", "1.20").await.unwrap();
+        let task = &work["task"];
+        let result = self.store.complete_or_checkpoint(task["task_id"].as_str().unwrap(), json!({
+            "lease_owner":queue,"workflow_task_attempt":task["workflow_task_attempt"],
+            "commands":[{"type":"schedule_activity","activity_type":"act","arguments":arguments,
+                "start_to_close_timeout":120,"schedule_to_close_timeout":600}]
+        }), Arc::new(tokio::sync::Semaphore::new(1)), Default::default(), None,
+            super::super::carried_polls::Config { protocol:Some("1.20"), pages:Default::default(), default_wait:30 },
+            Default::default(), None, None).await.unwrap();
+        assert_eq!(result["created_task_ids"].as_array().unwrap().len(), 1);
+    }
+
     /// Starts an activity poll for `worker` that stops at `point`, and waits
     /// until it does; [`stall`](Self::stall) lets it go on.
     async fn hold_poll(&mut self, worker: &str, point: PollPoint) {
@@ -242,6 +259,7 @@ async fn qualification_registration_waits_out_a_transition_stuck_in_a_stall() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let mut stall = Stall::open().await;
         stall.register("stall-claim").await.unwrap();
+        stall.enqueue_activity("stall-claim").await;
         stall.hold_poll("stall-claim", PollPoint::Claiming).await;
         // The paused claim keeps its connection.
         stall.warm(1).await;
@@ -295,6 +313,7 @@ async fn qualification_budgeted_claim_and_probes_leave_registration_a_connection
         // Registrations and first probes queue behind the paused claim, so
         // the probes are held before the claim is.
         stall.register("stall-claim").await.unwrap();
+        stall.enqueue_activity("stall-claim").await;
         stall.hold_waiting_polls(stall.store.probe_slots.available_permits()).await;
         stall.hold_poll("stall-claim", PollPoint::Claiming).await;
         stall.warm(1).await;
