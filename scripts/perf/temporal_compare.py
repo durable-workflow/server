@@ -63,6 +63,12 @@ LOCAL_TARGET_COMPOSE = HARNESS / "local-target.compose.yml"
 LOCAL_DRIVER_COMPOSE = HARNESS / "local-driver.compose.yml"
 GROUP_COMMIT_COMPOSE = HARNESS / "group-commit-target.compose.yml"
 GROUP_COMMIT_ORDER = ("baseline", "batch", "batch", "baseline")
+INSTANCE_TRANSITIONS_COMPOSE = HARNESS / "instance-transitions-target.compose.yml"
+INSTANCE_TRANSITIONS_ORDER = ("baseline", "scoped", "scoped", "baseline")
+INSTANCE_IDLE_REPS = 5
+INSTANCE_METRICS = ("activity_continuations_committed", "local_completions_committed")
+
+
 # The same pinned Python image used by the Native release smoke check.
 GROUP_METRICS_IMAGE = "mirror.gcr.io/library/python@sha256:bf44cdfcb76cd3b41e879bc058fc37ec5872002ccfde7fcb765e218cde0cd79c"
 COMPOSER_LOCK = "composer.lock"
@@ -439,6 +445,95 @@ def render_group_commit_summary(summary: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def summarize_instance_race(arms: list[dict[str, Any]], race: str,
+                            config: dict[str, Any]) -> dict[str, Any]:
+    reasons = []
+    if tuple(arm["variant"] for arm in arms) != INSTANCE_TRANSITIONS_ORDER:
+        reasons.append("the four A/B/B/A slots are required")
+    field = INSTANCE_METRICS[0 if race == "five-steps" else 1]
+    expected = config["workflows"] * config["reps"] * (5 if race == "five-steps" else 1)
+    minimum = (expected * 4 + 4) // 5
+    for arm in arms:
+        arm["summary"] = system_summary(arm["reps"])
+        if arm["summary"]["clean_reps"] != config["reps"]:
+            reasons.append(f"slot {arm['slot']} did not complete every repetition")
+        if len(arm.get("idle_samples", [])) != INSTANCE_IDLE_REPS:
+            reasons.append(f"slot {arm['slot']} lacks the idle controls")
+        if arm["variant"] == "scoped":
+            count = arm.get("instance_transition_commits", {}).get(field)
+            if type(count) is not int or not minimum <= count <= expected:
+                reasons.append(f"slot {arm['slot']} lacks scoped commit coverage ({minimum}/{expected} required)")
+
+    variants = {}
+    for variant in ("baseline", "scoped"):
+        selected = [arm for arm in arms if arm["variant"] == variant]
+        medians = [arm["summary"]["median_race_seconds"] for arm in selected]
+        if len(medians) != 2 or any(median is None or median <= 0 for median in medians):
+            continue
+        if abs(medians[1] - medians[0]) / medians[0] > config["drift_threshold"]:
+            reasons.append(f"{variant} exceeded the drift threshold")
+        variants[variant] = {
+            "median_seconds": round(statistics.fmean(medians), 6),
+            "p95_seconds": round(statistics.fmean(arm["summary"]["median_p95_workflow_seconds"] for arm in selected), 6),
+            "idle_p95_seconds": percentile([value for arm in selected for value in arm.get("idle_samples", [])], 0.95)
+                if all(len(arm.get("idle_samples", [])) == INSTANCE_IDLE_REPS for arm in selected) else None,
+        }
+    if len(variants) != 2:
+        reasons.append("both variants need two positive race medians")
+    ratios = {}
+    if not reasons:
+        for name in ("median_seconds", "p95_seconds", "idle_p95_seconds"):
+            baseline = variants["baseline"][name]
+            scoped = variants["scoped"][name]
+            if not baseline or not scoped:
+                reasons.append(f"missing positive {name} evidence")
+            else:
+                ratios[name] = scoped / baseline
+    qualified = not reasons and (ratios["median_seconds"] <= 0.80 and ratios["p95_seconds"] <= 1.05
+                                 and ratios["idle_p95_seconds"] <= 1.05)
+    return {"slots": arms, "variants": variants,
+            "ratios_scoped_to_baseline": {name: round(ratio, 4) for name, ratio in ratios.items()},
+            "passes_performance_target": qualified, "reasons": reasons}
+
+
+def instance_transition_summary(config: dict[str, Any], provenance: dict[str, Any],
+                                slots: list[dict[str, Any]], failures: list[str]) -> dict[str, Any]:
+    races = {race: summarize_instance_race(sorted((slot for slot in slots if slot["race"] == race),
+                                                   key=lambda arm: arm["slot"]), race, config) for race in config["races"]}
+    usable = not failures and all(not race["reasons"] for race in races.values())
+    return {"schema": "durable-workflow.native-instance-transitions.summary.v1", "generated_at": utc_now(),
+            "usable": usable, "publishable": False,
+            "passes_performance_target": usable and all(race["passes_performance_target"] for race in races.values()),
+            "config": config, "provenance": provenance, "races": races, "failures": failures}
+
+
+def render_instance_transition_summary(summary: dict[str, Any]) -> str:
+    source = summary["provenance"].get("native_source_sha", "unknown")
+    verdict = "passes" if summary["passes_performance_target"] else "has not established the performance target"
+    lines = ["## Native MySQL instance-scoped transitions A/B/B/A", "",
+             f"Native source `{source}` {verdict}.", "",
+             "| Workload | Baseline wall s | Scoped wall s | Wall ratio | p95 ratio | Idle p95 ratio |",
+             "| --- | ---: | ---: | ---: | ---: | ---: |"]
+    for name, race in summary["races"].items():
+        variants = race["variants"]
+        ratios = race["ratios_scoped_to_baseline"]
+        lines.append(f"| {name} | {_fmt(variants.get('baseline', {}).get('median_seconds'))} | "
+                     f"{_fmt(variants.get('scoped', {}).get('median_seconds'))} | {_fmt(ratios.get('median_seconds'))} | "
+                     f"{_fmt(ratios.get('p95_seconds'))} | {_fmt(ratios.get('idle_p95_seconds'))} |")
+    failures = summary["failures"] + [f"{name}: {reason}" for name, race in summary["races"].items() for reason in race["reasons"]]
+    if failures:
+        lines += ["", *(f"- {failure}" for failure in failures)]
+    return "\n".join(lines) + "\n"
+
+
+def summary_handlers(config: dict[str, Any]):
+    if config.get("instance_transition_abba"):
+        return instance_transition_summary, render_instance_transition_summary
+    if config.get("group_commit_abba"):
+        return group_commit_summary, render_group_commit_summary
+    return build_summary, render_summary
+
+
 def _fmt(value: Any, suffix: str = "") -> str:
     if value is None:
         return "n/a"
@@ -794,12 +889,13 @@ def run_command(args: argparse.Namespace) -> int:
         raise SystemExit("--project-prefix must be lowercase letters, digits and dashes")
     if bool(args.native_image) == bool(args.native_source):
         raise SystemExit("Give exactly one of --native-image or --native-source.")
-    if args.group_commit_abba and (
+    paired = args.group_commit_abba or args.instance_transition_abba
+    if paired and (
         not args.target_docker_host or args.target_docker_host == args.driver_docker_host
         or backends != ["mysql"] or not args.native_source or args.local_stand_in or args.allow_busy_hosts
         or set(races) != set(RACES) or reps != 3 or workflows != 200
     ):
-        raise SystemExit("The commit batching experiment needs a separate target, a Native source build, MySQL, both workloads, 3 reps and 200 workflows.")
+        raise SystemExit("The paired Native experiment needs a separate target, a source build, MySQL, both workloads, 3 reps and 200 workflows.")
     output.mkdir(parents=True)
     (output / "reps").mkdir()
     (output / "logs").mkdir()
@@ -844,9 +940,12 @@ def run_command(args: argparse.Namespace) -> int:
     if args.group_commit_abba:
         config["group_commit_abba"] = True
         config["system_order"] = ["native-mysql"] * len(GROUP_COMMIT_ORDER)
+    if args.instance_transition_abba:
+        config["instance_transition_abba"] = True
+        config["system_order"] = ["native-mysql"] * len(INSTANCE_TRANSITIONS_ORDER)
     (output / "config.json").write_text(json.dumps(config, indent=2) + "\n")
 
-    sdk_php_dir = HARNESS / "workers" / ("sdk-php-v2" if args.group_commit_abba else "sdk-php")
+    sdk_php_dir = HARNESS / "workers" / ("sdk-php-v2" if paired else "sdk-php")
     native_source = Path(args.native_source).resolve() if args.native_source else None
     provenance: dict[str, Any] = {
         **run_provenance(),
@@ -872,7 +971,7 @@ def run_command(args: argparse.Namespace) -> int:
     try:
         built = build_images(driver, target, images, image_prefix, native_source, args.native_image,
                              args.cargo_build_jobs, provenance, sdk_php_dir)
-        if args.group_commit_abba:
+        if paired:
             target.run("pull", "-q", GROUP_METRICS_IMAGE, timeout=900)
             provenance["group_metrics_image"] = GROUP_METRICS_IMAGE
         provenance["built_images"] = built
@@ -913,6 +1012,8 @@ def run_command(args: argparse.Namespace) -> int:
                 record = {"race": race, "slot": slot, "system": system, "reps": [], "warmup": None}
                 if args.group_commit_abba:
                     record["variant"] = GROUP_COMMIT_ORDER[slot]
+                if args.instance_transition_abba:
+                    record["variant"] = INSTANCE_TRANSITIONS_ORDER[slot]
                 slots.append(record)
                 try:
                     run_slot(record, args, config, driver, target, images, built_refs, compose_env, prefix, output, provenance)
@@ -923,13 +1024,12 @@ def run_command(args: argparse.Namespace) -> int:
         failures.append(str(error))
         log(f"run failed: {error}")
 
-    summary_builder = group_commit_summary if args.group_commit_abba else build_summary
-    renderer = render_group_commit_summary if args.group_commit_abba else render_summary
+    summary_builder, renderer = summary_handlers(config)
     summary = summary_builder(config, provenance, slots, failures)
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     (output / "summary.md").write_text(renderer(summary))
     log(f"summary written to {output}/summary.json; usable={summary['usable']} publishable={summary['publishable']}")
-    return int(bool(failures) or (args.group_commit_abba and not summary["usable"]))
+    return int(bool(failures) or (paired and not summary["usable"]))
 
 
 def build_php_worker(driver: DockerHost, image: str, sdk_php_dir: Path) -> None:
@@ -1003,7 +1103,7 @@ sys.stdout.buffer.write(response.read())
 """
 
 
-def read_group_counts(target: DockerHost, compose: Compose, variant: str, project: str) -> list[int] | None:
+def read_native_metrics(target: DockerHost, compose: Compose, project: str) -> dict[str, Any]:
     native = compose.run("ps", "-q", "native-mysql").stdout.strip()
     if not re.fullmatch(r"[0-9a-f]{12,64}", native):
         raise RuntimeError("expected exactly one running Native service for the grouping probe")
@@ -1012,7 +1112,11 @@ def read_group_counts(target: DockerHost, compose: Compose, variant: str, projec
                         "--cap-drop", "ALL", "--pids-limit", "24", "--memory", "128m",
                         "--entrypoint", "python", GROUP_METRICS_IMAGE, "-I", "-c", GROUP_METRICS_PROBE,
                         input_text=NATIVE_TOKEN, timeout=30)
-    grouped = json.loads(result.stdout).get("operator_metrics", {}).get("experimental_v2_group_commit")
+    return json.loads(result.stdout).get("operator_metrics", {})
+
+
+def read_group_counts(target: DockerHost, compose: Compose, variant: str, project: str) -> list[int] | None:
+    grouped = read_native_metrics(target, compose, project).get("experimental_v2_group_commit")
     if (grouped is not None) != (variant == "batch"):
         raise RuntimeError("target did not reflect the selected commit grouping mode")
     if grouped is None:
@@ -1023,10 +1127,21 @@ def read_group_counts(target: DockerHost, compose: Compose, variant: str, projec
     return counts
 
 
-def group_counts_delta(before: list[int], after: list[int]) -> list[int]:
+def read_instance_counts(target: DockerHost, compose: Compose, variant: str, project: str) -> list[int] | None:
+    scoped = read_native_metrics(target, compose, project).get("experimental_instance_transitions")
+    if (scoped is not None) != (variant == "scoped"):
+        raise RuntimeError("target did not reflect the selected instance transition mode")
+    if scoped is None:
+        return None
+    if not isinstance(scoped, dict) or not all(type(scoped.get(field)) is int and scoped[field] >= 0 for field in INSTANCE_METRICS):
+        raise RuntimeError("target returned invalid instance transition counts")
+    return [scoped[field] for field in INSTANCE_METRICS]
+
+
+def group_counts_delta(before: list[int], after: list[int], metric: str = "commit grouping") -> list[int]:
     counts = [end - start for start, end in zip(before, after, strict=True)]
     if any(count < 0 for count in counts):
-        raise RuntimeError("target commit grouping counts decreased during measurement")
+        raise RuntimeError(f"target {metric} counts decreased during measurement")
     return counts
 
 
@@ -1042,7 +1157,10 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
     env = {**compose_env, "DW_RACE_TASK_QUEUE": task_queue}
     stand_in = config["local_stand_in"]
     target_files = [TARGET_COMPOSE, *([LOCAL_TARGET_COMPOSE] if stand_in else [])]
-    if "variant" in record:
+    if config.get("instance_transition_abba"):
+        target_files.append(INSTANCE_TRANSITIONS_COMPOSE)
+        env["DW_RACE_INSTANCE_TRANSITIONS"] = "1" if record["variant"] == "scoped" else "0"
+    elif "variant" in record:
         target_files.append(GROUP_COMMIT_COMPOSE)
         env["DW_RACE_GROUP_COMMIT"] = "1" if record["variant"] == "batch" else "0"
     target_compose = Compose(target, target_project, target_files, env, profile)
@@ -1107,7 +1225,15 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
             return rep
 
         variant = record.get("variant")
-        if variant is not None:
+        scoped_experiment = config.get("instance_transition_abba", False)
+        if scoped_experiment:
+            record["idle_samples"] = []
+            for sample in range(1, INSTANCE_IDLE_REPS + 1):
+                result = batch(f"idle{sample}", 1)
+                if not result.get("ok"):
+                    raise RuntimeError("idle workflow failed: " + "; ".join(result.get("errors", [])[:3]))
+                record["idle_samples"].append(result["workflow_seconds"]["p95"])
+        elif variant is not None:
             record["idle"] = batch("idle", 1)
             if not record["idle"].get("ok"):
                 raise RuntimeError("idle workflow failed: " + "; ".join(record["idle"].get("errors", [])[:3]))
@@ -1116,7 +1242,10 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
             if not record["warmup"].get("ok"):
                 raise RuntimeError("warmup failed: " + "; ".join(record["warmup"].get("errors", [])[:3]))
         # Exclude the idle workflow and warmup from measured grouping counts.
-        before = read_group_counts(target, target_compose, variant, target_project) if variant is not None else None
+        if scoped_experiment:
+            before = read_instance_counts(target, target_compose, variant, target_project)
+        else:
+            before = read_group_counts(target, target_compose, variant, target_project) if variant is not None else None
         for rep in range(1, config["reps"] + 1):
             result = batch(f"rep{rep}", config["workflows"])
             record["reps"].append(result)
@@ -1124,7 +1253,12 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
             if not result.get("ok"):
                 # One failed rep fails the system; later reps would only spend VM time.
                 raise RuntimeError(f"rep {rep} failed: " + "; ".join(result.get("errors", [])[:3]))
-        if variant is not None:
+        if scoped_experiment:
+            after = read_instance_counts(target, target_compose, variant, target_project)
+            if before is not None and after is not None:
+                delta = group_counts_delta(before, after, "instance transition")
+                record["instance_transition_commits"] = dict(zip(INSTANCE_METRICS, delta, strict=True))
+        elif variant is not None:
             after = read_group_counts(target, target_compose, variant, target_project)
             if before is not None and after is not None:
                 record["commits_by_members_1_to_4"] = group_counts_delta(before, after)
@@ -1323,20 +1457,20 @@ def summarize_command(args: argparse.Namespace) -> int:
             reps = [json.loads(path.read_text()) for path in sorted((output / "reps").glob(f"{label}-rep*.json"))]
             slots.append({"race": race, "slot": slot, "system": system, "reps": reps, "warmup": None})
     grouped = previous["config"].get("group_commit_abba", False)
-    if grouped:
+    scoped = previous["config"].get("instance_transition_abba", False)
+    if grouped or scoped:
         original_slots = {
             (race, slot["slot"]): slot
             for race, result in previous["races"].items()
             for slot in result["slots"]
         }
         for slot in slots:
-            slot["variant"] = GROUP_COMMIT_ORDER[slot["slot"]]
+            slot["variant"] = (INSTANCE_TRANSITIONS_ORDER if scoped else GROUP_COMMIT_ORDER)[slot["slot"]]
             original = original_slots.get((slot["race"], slot["slot"]), {})
-            for field in ("idle", "commits_by_members_1_to_4"):
+            for field in ("idle", "commits_by_members_1_to_4", "idle_samples", "instance_transition_commits"):
                 if field in original:
                     slot[field] = original[field]
-    builder = group_commit_summary if grouped else build_summary
-    renderer = render_group_commit_summary if grouped else render_summary
+    builder, renderer = summary_handlers(previous["config"])
     summary = builder(previous["config"], previous["provenance"], slots, previous["failures"])
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     (output / "summary.md").write_text(renderer(summary))
@@ -1374,7 +1508,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     run.add_argument("--native-source", default=None, help="Server checkout to build Dockerfile.native from")
     run.add_argument("--native-image", default=None, help="exact durableworkflow/server@sha256 image instead of a source build")
     run.add_argument("--cargo-build-jobs", type=int, default=4)
-    run.add_argument("--group-commit-abba", action="store_true", help="run the separate Native MySQL commit batching experiment")
+    paired = run.add_mutually_exclusive_group()
+    paired.add_argument("--group-commit-abba", action="store_true", help="run the separate Native MySQL commit batching experiment")
+    paired.add_argument("--instance-transition-abba", action="store_true", help="compare instance-scoped and exclusive Native MySQL transitions")
     run.add_argument("--project-prefix", default="dw-race")
     run.add_argument("--image-prefix", default="dw-race")
     run.add_argument("--run-id", default=None)

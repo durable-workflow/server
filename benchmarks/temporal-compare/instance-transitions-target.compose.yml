@@ -1,0 +1,4 @@
+services:
+  native-mysql:
+    environment:
+      DW_NATIVE_INSTANCE_TRANSITIONS: "${DW_RACE_INSTANCE_TRANSITIONS:?}"
