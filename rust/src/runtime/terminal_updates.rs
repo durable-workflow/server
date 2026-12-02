@@ -27,10 +27,18 @@ where
         run_id: &str,
         task: Option<&DB::Row>,
     ) -> Result<()> {
-        // Read the newly closed row, not the caller's pre-transition snapshot.
-        let run=Self::query("SELECT status,closed_reason,workflow_instance_id,message_cursor_position FROM workflow_runs WHERE id=$1")
-            .bind(run_id).fetch_one(&mut **tx).await?;
-        let status = DB::string(&run, "status")?;
+        // The left join always reads the newly closed run, including when
+        // there are no accepted updates. Keep the original message order.
+        let updates = Self::query(
+            "SELECT r.status,r.closed_reason,r.workflow_instance_id,r.message_cursor_position,
+                    u.id AS update_id,u.workflow_command_id,u.update_name
+             FROM workflow_runs r
+             LEFT JOIN workflow_updates u ON u.workflow_run_id=r.id AND u.status='accepted'
+             WHERE r.id=$1
+             ORDER BY CASE WHEN u.command_sequence IS NULL THEN 1 ELSE 0 END,u.command_sequence,u.accepted_at,u.id",
+        ).bind(run_id).fetch_all(&mut **tx).await?;
+        let run = updates.first().ok_or(sqlx::Error::RowNotFound)?;
+        let status = DB::string(run, "status")?;
         if !matches!(
             status.as_str(),
             "completed" | "failed" | "cancelled" | "terminated"
@@ -40,15 +48,15 @@ where
                 "update_closure_requires_terminal_run",
             ));
         }
-        let reason = DB::optional_string(&run, "closed_reason")?.unwrap_or(status);
-        let workflow = DB::string(&run, "workflow_instance_id")?;
-        let mut cursor = DB::number(&run, "message_cursor_position")?;
+        let reason = DB::optional_string(run, "closed_reason")?.unwrap_or(status);
+        let workflow = DB::string(run, "workflow_instance_id")?;
+        let mut cursor = DB::number(run, "message_cursor_position")?;
         let task_id = task.map(|task| DB::string(task, "id")).transpose()?;
         let snapshot = task.map(Self::task_snapshot).transpose()?;
-        let updates=Self::query("SELECT * FROM workflow_updates WHERE workflow_run_id=$1 AND status='accepted' ORDER BY CASE WHEN command_sequence IS NULL THEN 1 ELSE 0 END,command_sequence,accepted_at,id")
-            .bind(run_id).fetch_all(&mut **tx).await?;
         for update in updates {
-            let update_id = DB::string(&update, "id")?;
+            let Some(update_id) = DB::optional_string(&update, "update_id")? else {
+                break;
+            };
             let command =
                 if let Some(command_id) = DB::optional_string(&update, "workflow_command_id")? {
                     Self::query("SELECT * FROM workflow_commands WHERE id=$1")
