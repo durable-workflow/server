@@ -351,6 +351,21 @@ class GroupCommitSummaryTest(unittest.TestCase):
         self.assertIn("batch exceeded the drift threshold", remote["reasons"])
         self.assertIn("slot 1 lacks grouped continuation evidence", remote["reasons"])
 
+    def test_warmup_groups_do_not_qualify_singleton_only_timed_repetitions(self):
+        counts = tc.group_counts_delta([2, 1, 1, 0], [40, 1, 1, 0])
+        self.assertEqual([38, 0, 0, 0], counts)
+        self.slots[1]["commits_by_members_1_to_4"] = counts
+        summary = tc.group_commit_summary(self.config, {}, self.slots, [])
+        self.assertFalse(summary["usable"])
+        remote = summary["races"]["five-steps"]
+        self.assertIsNone(remote["batch_to_baseline"])
+        self.assertIn("slot 1 lacks grouped continuation evidence", remote["reasons"])
+        self.assertEqual(1.0, summary["races"]["five-local-steps"]["batch_to_baseline"])
+
+    def test_rejects_a_counter_that_decreased_during_measurement(self):
+        with self.assertRaisesRegex(RuntimeError, "counts decreased"):
+            tc.group_counts_delta([2, 1, 0, 0], [3, 0, 0, 0])
+
     def test_group_probe_uses_native_loopback_and_reads_token_on_stdin(self):
         target = Mock()
         compose = Mock()
@@ -359,9 +374,7 @@ class GroupCommitSummaryTest(unittest.TestCase):
         target.run.return_value = Namespace(stdout=json.dumps({
             "operator_metrics": {"experimental_v2_group_commit": {"commits_by_members_1_to_4": [4, 3, 2, 1]}},
         }))
-        arm = {"variant": "batch"}
-        tc.record_group_counts(target, compose, arm, "target-mysql")
-        self.assertEqual([4, 3, 2, 1], arm["commits_by_members_1_to_4"])
+        self.assertEqual([4, 3, 2, 1], tc.read_group_counts(target, compose, "batch", "target-mysql"))
         compose.run.assert_called_once_with("ps", "-q", "native-mysql")
         call = target.run.call_args
         self.assertIn("container:" + native, call.args)
@@ -369,7 +382,7 @@ class GroupCommitSummaryTest(unittest.TestCase):
         self.assertNotIn(tc.NATIVE_TOKEN, call.args)
         self.assertEqual(tc.NATIVE_TOKEN, call.kwargs["input_text"])
         with self.assertRaisesRegex(RuntimeError, "did not reflect the selected commit grouping mode"):
-            tc.record_group_counts(target, compose, {"variant": "baseline"}, "target-mysql")
+            tc.read_group_counts(target, compose, "baseline", "target-mysql")
 
     def test_can_summarize_an_incomplete_campaign(self):
         summary = tc.group_commit_summary(self.config, {}, [], ["build failed"])

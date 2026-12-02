@@ -364,15 +364,16 @@ def build_summary(config: dict[str, Any], provenance: dict[str, Any], slots: lis
     }
 
 
+def valid_group_counts(counts: Any) -> bool:
+    return (isinstance(counts, list) and len(counts) == 4
+            and all(type(count) is int and count >= 0 for count in counts))
+
+
 def grouping_evidence_present(arm: dict[str, Any], race: str) -> bool:
     if arm["variant"] != "batch":
         return True
     counts = arm.get("commits_by_members_1_to_4")
-    return (
-        isinstance(counts, list) and len(counts) == 4
-        and all(type(count) is int and count >= 0 for count in counts)
-        and (race != "five-steps" or any(counts))
-    )
+    return valid_group_counts(counts) and (race != "five-steps" or any(counts[1:]))
 
 
 def summarize_group_commit_race(arms: list[dict[str, Any]], race: str,
@@ -1001,7 +1002,7 @@ sys.stdout.buffer.write(response.read())
 """
 
 
-def record_group_counts(target: DockerHost, compose: Compose, record: dict[str, Any], project: str) -> None:
+def read_group_counts(target: DockerHost, compose: Compose, variant: str, project: str) -> list[int] | None:
     native = compose.run("ps", "-q", "native-mysql").stdout.strip()
     if not re.fullmatch(r"[0-9a-f]{12,64}", native):
         raise RuntimeError("expected exactly one running Native service for the grouping probe")
@@ -1011,10 +1012,21 @@ def record_group_counts(target: DockerHost, compose: Compose, record: dict[str, 
                         "--entrypoint", "python", GROUP_METRICS_IMAGE, "-I", "-c", GROUP_METRICS_PROBE,
                         input_text=NATIVE_TOKEN, timeout=30)
     grouped = json.loads(result.stdout).get("operator_metrics", {}).get("experimental_v2_group_commit")
-    if (grouped is not None) != (record["variant"] == "batch"):
+    if (grouped is not None) != (variant == "batch"):
         raise RuntimeError("target did not reflect the selected commit grouping mode")
-    if grouped is not None:
-        record["commits_by_members_1_to_4"] = grouped.get("commits_by_members_1_to_4")
+    if grouped is None:
+        return None
+    counts = grouped.get("commits_by_members_1_to_4") if isinstance(grouped, dict) else None
+    if not valid_group_counts(counts):
+        raise RuntimeError("target returned invalid commit grouping counts")
+    return counts
+
+
+def group_counts_delta(before: list[int], after: list[int]) -> list[int]:
+    counts = [end - start for start, end in zip(before, after, strict=True)]
+    if any(count < 0 for count in counts):
+        raise RuntimeError("target commit grouping counts decreased during measurement")
+    return counts
 
 
 def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str, Any], driver: DockerHost, target: DockerHost,
@@ -1097,6 +1109,9 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
             record["warmup"] = batch("warmup", config["warmup_workflows"])
             if not record["warmup"].get("ok"):
                 raise RuntimeError("warmup failed: " + "; ".join(record["warmup"].get("errors", [])[:3]))
+        variant = record.get("variant")
+        # Only commits observed during the timed repetitions qualify the arm.
+        before = read_group_counts(target, target_compose, variant, target_project) if variant is not None else None
         for rep in range(1, config["reps"] + 1):
             result = batch(f"rep{rep}", config["workflows"])
             record["reps"].append(result)
@@ -1104,8 +1119,10 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
             if not result.get("ok"):
                 # One failed rep fails the system; later reps would only spend VM time.
                 raise RuntimeError(f"rep {rep} failed: " + "; ".join(result.get("errors", [])[:3]))
-        if "variant" in record:
-            record_group_counts(target, target_compose, record, target_project)
+        if variant is not None:
+            after = read_group_counts(target, target_compose, variant, target_project)
+            if before is not None and after is not None:
+                record["commits_by_members_1_to_4"] = group_counts_delta(before, after)
     finally:
         for compose, side in ((driver_compose, "driver"), (target_compose, "target")):
             logs = compose.run("logs", "--no-color", "--timestamps", check=False, timeout=300)
