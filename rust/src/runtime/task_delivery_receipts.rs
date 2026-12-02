@@ -318,6 +318,42 @@ store_methods! {
 
 #[cfg(test)]
 store_methods! {
+    /// An accepted workflow offer whose run now carries a condition wait
+    /// resolution clock is refused with an explicit reason when the worker
+    /// does not register the capability.
+    pub(super) async fn qualify_condition_clock_offer_refusal(&self) {
+        use super::{task_offer_key_usage::fixture_ring, worker_poll_fence::PollAdmission};
+        use crate::codec::{Value as Payload, ValueCodec};
+
+        let keys = fixture_ring(&[("fixture-key", 7)]);
+        let window = self.reserve_task_offer_issuance(&keys).await.unwrap();
+        let store = self.in_namespace("condition-clock-offer");
+        let input = json!({"codec":"avro", "blob":ValueCodec::new().unwrap().encode(&Payload::Array(vec![])).unwrap()});
+        let registration = store.register(json!({"worker_id":"legacy","task_queue":"clocked","runtime":"php",
+            "supported_workflow_types":["clocked"],"supported_activity_types":[],
+            "capabilities":["task_delivery_offers"]}), &QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+        let started = store.start(json!({"workflow_id":"condition-clock-offer","workflow_type":"clocked",
+            "task_queue":"clocked","input":input}), Default::default(), None, None).await.unwrap();
+        let PollAdmission::Fenced(fence) = store.admit_worker_poll("legacy", "clocked").await.unwrap()
+        else { panic!("the registered worker must be fenced"); };
+        let kinds = ["workflow"];
+        let scope = OfferScope { worker_id: "legacy", queue: "clocked", endpoint: "workflow", request_id: "clocked", kinds: &kinds };
+        let body = json!({"worker_id":"legacy","task_queue":"clocked","poll_request_id":"clocked",
+            "registration_token":registration["registration_token"],"timeout_seconds":0});
+        let config = QueryTaskConfig::default();
+        let claim = OfferClaim { scope: &scope, fence: &fence, body: &body, protocol: "1.20",
+            history_page: None, query_config: &config };
+        let issued = store.issue_task_offer(&claim, &keys, &window).await.unwrap().unwrap();
+        let mut tx = store.begin().await.unwrap();
+        Self::append(&mut tx, started["run_id"].as_str().unwrap(), "ConditionWaitSatisfied", json!({
+            "condition_wait_id":"clocked-wait","sequence":1,
+            "condition_wait_resolution_clock":{"schema":"durable-workflow.condition-wait-resolution-clock/v1",
+                "resolved_at":"2026-11-12T10:00:00.123456Z"}}), None, None).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(matches!(store.accept_sealed_task_offer(&claim, &keys, &issued.token).await,
+            Err(super::RuntimeError::Refused { reason: "condition_wait_resolution_clock_worker_required", .. })));
+    }
+
     pub(super) async fn qualify_execution_offer_receipts(&self) {
         use super::{store::{Store, now}, task_offer_key_usage::fixture_ring, worker_poll_fence::PollAdmission};
         use crate::codec::{Value as Payload, ValueCodec};

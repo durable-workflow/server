@@ -211,10 +211,14 @@ async fn a_prefix_waits_for_a_root_cancellation_to_be_delivered() {
 
 /// A cooperative worker that declares the `finish` signal and the `set`
 /// update, as `update_worker` does.
-async fn contract_worker(app: &Router, worker: &str) {
+async fn contract_worker(app: &Router, worker: &str, clocked: bool) {
+    let mut capabilities = vec!["cooperative_cancellation", "workflow_updates"];
+    if clocked {
+        capabilities.push("condition_wait_resolution_clock");
+    }
     let registered = request_protocol(app, "POST", "/api/worker/register", json!({
         "worker_id":worker,"task_queue":"test","runtime":"php","supported_workflow_types":["echo"],
-        "supported_activity_types":[],"capabilities":["cooperative_cancellation","workflow_updates"],"workflow_command_contracts":{"echo":{
+        "supported_activity_types":[],"capabilities":capabilities,"workflow_command_contracts":{"echo":{
             "signals":["finish"],"signal_contracts":[{"name":"finish","parameters":[{"name":"value","type":"int","required":true,"variadic":false,"default_available":false,"allows_null":false}]}],
             "updates":["set"],"update_validators":[],"update_contracts":[{"name":"set","parameters":[{"name":"value","type":"int","required":true,"variadic":false,"default_available":false,"allows_null":false}]}]
         }}}), "1.20").await;
@@ -230,12 +234,27 @@ fn events_of<'a>(history: &'a Value, kind: &str) -> Vec<&'a Value> {
 // completion on the same claim leave it applied.
 #[tokio::test]
 async fn a_signal_resumed_claim_checkpoints_then_completes() {
+    for clocked in [false, true] {
+        assert_signal_checkpoint(clocked).await;
+    }
+}
+
+async fn assert_signal_checkpoint(clocked: bool) {
+    const CLOCK: &str = "condition_wait_resolution_clock";
+    const CONFIRMATION: &str = "condition_wait_resolution_clock_wait_id";
+
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
-    contract_worker(&app, "signal-worker").await;
+    contract_worker(&app, "signal-worker", clocked).await;
     let run = start(&app, "scope-signal").await;
     let first = claim(&app, "signal-worker").await;
-    let parked = finish_task(&app, &first, json!([{"type":"open_signal_wait","signal_name":"finish"}])).await;
+    let open = if clocked {
+        json!({"type":"open_condition_wait","condition_wait_occurrence_id":"clock:0",
+            "condition_wait_resolution_clock_policy":"task_start_v1"})
+    } else {
+        json!({"type":"open_signal_wait","signal_name":"finish"})
+    };
+    let parked = finish_task(&app, &first, json!([open])).await;
     assert_eq!(parked.0, StatusCode::OK, "{}", parked.1);
     let signalled = request(&app, "POST", "/api/workflows/scope-signal/signal/finish",
         json!({"input":envelope(Payload::Array(vec![Payload::Long(1)]))})).await;
@@ -243,9 +262,21 @@ async fn a_signal_resumed_claim_checkpoints_then_completes() {
     let task = claim(&app, "signal-worker").await;
     assert_eq!(task["resume_source_kind"], "workflow_signal", "{task}");
 
-    let (status, receipt) = checkpoint(&app, &task,
-        json!({"checkpoint_id":"after-signal","start_sequence":2,"commands":[marker("after-signal")]}), "1.20").await;
+    let mut prefix = json!({"checkpoint_id":"after-signal","start_sequence":2,"commands":[marker("after-signal")]});
+    if clocked {
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        prefix[CONFIRMATION] = events_of(&history, "ConditionWaitOpened")[0]["payload"]["condition_wait_id"].clone();
+    }
+    let (status, receipt) = checkpoint(&app, &task, prefix.clone(), "1.20").await;
     assert_eq!((status, receipt["next_sequence"].clone()), (StatusCode::OK, json!(3)), "{receipt}");
+    if clocked {
+        let (status, same) = checkpoint(&app, &task, prefix.clone(), "1.20").await;
+        assert_eq!((status, same["duplicate"].clone()), (StatusCode::OK, json!(true)), "{same}");
+        prefix[CONFIRMATION] = json!("another-wait");
+        let (status, conflict) = checkpoint(&app, &task, prefix, "1.20").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+        assert_eq!(conflict["reason"], "cancellation_scope_checkpoint_mismatch");
+    }
     let (status, second) = checkpoint(&app, &task,
         json!({"checkpoint_id":"second","start_sequence":3,"commands":[marker("second")]}), "1.20").await;
     assert_eq!((status, second["next_sequence"].clone()), (StatusCode::OK, json!(4)), "{second}");
@@ -253,6 +284,12 @@ async fn a_signal_resumed_claim_checkpoints_then_completes() {
     assert_eq!((finished.0, finished.1["run_status"].clone()), (StatusCode::OK, json!("completed")), "{}", finished.1);
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     assert_eq!(events_of(&history, "SignalApplied").len(), 1, "{history}");
+    if clocked {
+        let satisfied = events_of(&history, "ConditionWaitSatisfied");
+        assert_eq!(satisfied.len(), 1, "{history}");
+        assert_eq!(satisfied[0]["payload"][CLOCK], task[CLOCK]);
+        assert!(satisfied[0]["payload"][CLOCK]["resolved_at"].is_string());
+    }
 }
 
 // Core's nextDurableCommandSequence counts SearchAttributesUpserted, so a
@@ -303,7 +340,7 @@ async fn a_prefix_leaves_the_run_status_until_completion() {
 async fn a_command_after_an_update_completion_takes_the_following_sequence() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
-    contract_worker(&app, "update-worker").await;
+    contract_worker(&app, "update-worker", false).await;
     let run = start(&app, "scope-updates").await;
     let first = claim(&app, "update-worker").await;
     let parked = finish_task(&app, &first, json!([{"type":"open_signal_wait","signal_name":"finish"}])).await;

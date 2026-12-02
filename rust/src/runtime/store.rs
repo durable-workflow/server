@@ -2232,7 +2232,7 @@ where
             if let Some(signal_wait_id) = signal_wait_id {
                 payload["signal_wait_id"] = json!(signal_wait_id);
             }
-            let task_id = Self::create_task(tx, run_id, queue, "workflow", payload).await?;
+            let task_id = Self::create_condition_input_task(tx, run_id, queue, payload).await?;
             Ok(Some(task_id))
         }
     }
@@ -2243,6 +2243,7 @@ where
     /// For a `checkpoint`, a signal Core would not apply (its command
     /// unavailable, its wait not open or another wait open) is skipped as
     /// Core skips it; a completion keeps native's refusals for those.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn apply_task_signal(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
@@ -2252,21 +2253,33 @@ where
         checkpoint: bool,
         commands: &[Value],
         resolved: Option<&super::signal_payloads::ResolvedSignal>,
+        body: Option<&Value>,
     ) -> Result<Option<Value>> {
+        use super::condition_resolution_clock as clock;
+
+        let confirmation = clock::confirmation(body)?;
         let payload = DB::document_row(task, "payload")?;
+        if confirmation.is_some() && !clock::authorized(&payload) {
+            return Err(clock::authoring_required());
+        }
         if payload["resume_source_kind"] != "workflow_signal" {
-            return Ok(None);
+            return if confirmation.is_some() { Err(clock::mismatch()) } else { Ok(None) };
         }
         let signal_id = text(&payload, "workflow_signal_id")?;
         // The signal's own command, never one of another workflow (Server #765).
         let Some(signal) = Self::query("SELECT s.*,c.message_sequence FROM workflow_signal_records s JOIN workflow_commands c ON c.id=s.workflow_command_id AND c.workflow_instance_id=s.workflow_instance_id WHERE s.id=$1 AND s.workflow_run_id=$2")
             .bind(signal_id).bind(run_id).fetch_optional(&mut **tx).await?
         else {
-            return if checkpoint { Ok(None) } else { Err(refuse(StatusCode::CONFLICT, "signal_command_unavailable")) };
+            return if checkpoint && confirmation.is_none() {
+                Ok(None)
+            } else {
+                Err(refuse(StatusCode::CONFLICT, "signal_command_unavailable"))
+            };
         };
         match DB::string(&signal, "status")?.as_str() {
             "received" => {}
-            "applied" => return Ok(None),
+            "applied" if confirmation.is_none() => return Ok(None),
+            "applied" => return Err(clock::mismatch()),
             _ => return Err(refuse(StatusCode::CONFLICT, "signal_already_applied")),
         }
         let name = DB::string(&signal, "signal_name")?;
@@ -2298,6 +2311,17 @@ where
         // `recordSatisfiedConditionWaitForSignalResume` then satisfies the
         // latest open condition wait whose timeout has not fired.
         let condition = waits.latest_open_condition();
+        if let Some(confirmed) = confirmation {
+            let selected = condition.filter(|wait| wait.id == confirmed)
+                .and_then(|wait| waits.condition_opening(&wait.id));
+            if selected.is_none_or(|opening| {
+                !clock::marked(&opening.payload)
+                    || !clock::opening_visible_to(&payload, opening.history_sequence)
+                    || super::wait_timeouts::uses_condition_input_order(&opening.payload)
+            }) {
+                return Err(clock::mismatch());
+            }
+        }
         let ordered_input = waits.ordered_condition_can_consume(signal_id);
         if !applies && condition.is_none() && !ordered_input {
             // Core leaves the signal received and completes the task. Native
@@ -2439,6 +2463,33 @@ where
                             return Err(super::all_groups::invalid());
                         }
                         reopened = true;
+                    }
+                }
+                if condition_opening.is_some_and(|opening| clock::marked(&opening.payload)) {
+                    if confirmation != Some(condition.id.as_str()) {
+                        // Without confirmation the task records no
+                        // satisfaction. It may reopen the same occurrence,
+                        // or close the run with `fail_workflow` (a
+                        // cancellation delivered at the wait, or a throwing
+                        // signal handler); the open wait closes with the run.
+                        // Successful closure, continue-as-new and any other
+                        // durable work require confirmation.
+                        let only_reopens = commands.iter().filter(|command| !is_terminal(command)).all(|command| {
+                            command["type"] == "open_condition_wait"
+                                && command["condition_wait_occurrence_id"].as_str() == condition.occurrence()
+                        });
+                        let fails_only = commands.iter().filter(|command| is_terminal(command))
+                            .all(|command| command["type"] == "fail_workflow");
+                        if !only_reopens || !fails_only {
+                            return Err(refuse(StatusCode::CONFLICT, "condition_wait_resolution_clock_confirmation_required"));
+                        }
+                        continue;
+                    }
+                    if reopened {
+                        return Err(clock::mismatch());
+                    }
+                    if let Some(candidate) = clock::claimed_candidate(&payload, &condition.id) {
+                        satisfied[clock::CLOCK] = candidate.clone();
                     }
                 }
                 if reopened && selected {
@@ -2734,10 +2785,10 @@ where
             None
         };
         admission.finish().await;
-        // Only the first probe claims under the lock unconditionally. Later
-        // probes, on a same-node wake or a timed read that also observes
-        // other server processes, claim only after a lock-free read finds
-        // something to claim or refuse.
+        // Both waiting and immediate activity polls can prove their first
+        // probe empty when there is no receipt maintenance to perform.
+        let can_probe_activity_first = kind == "activity"
+            && (body.get("poll_request_id").is_none() || text(&body, "poll_request_id").is_ok());
         let mut first = true;
         let mut pace = super::poll_readiness::ReadPace::new();
         let worker_id = text(&body, "worker_id")?;
@@ -2761,12 +2812,26 @@ where
             // Register the notification before probing.
             let wake = self.wake.notified();
             let first_probe = std::mem::take(&mut first);
-            let (current, mut claimed) = match &poll_request {
-                Some(request) if first_probe => {
+            let first_activity_fence = fence.as_ref().filter(|_| first_probe && can_probe_activity_first
+                && !self.poll_sweeps.is_due(super::poll_sweeps::Kind::Receipts, self.poll_sweep_config.interval));
+            let (current, mut claimed) = match (&poll_request, first_activity_fence) {
+                (Some(request), _) if first_probe => {
                     match self.replay_or_claim(&body, kind, protocol_version, page, request, fence.as_ref(), claim_until).await? {
                         FirstProbe::Replayed(answer) => return replayed_poll(answer, encoding),
                         FirstProbe::Claimed(claimed) => (true, claimed),
                     }
+                }
+                (None, Some(fence)) => {
+                    let (current, ready) = self.first_activity_readiness(&body, fence, worker_id).await?;
+                    check_storage_admission()?;
+                    let claimed = if !current {
+                        Err(super::worker_poll_fence::stale_claim())
+                    } else if ready || self.poll_sweeps.is_due(super::poll_sweeps::Kind::Receipts, self.poll_sweep_config.interval) {
+                        self.claim(&body, kind, protocol_version, page, None, Some(fence), claim_until).await
+                    } else {
+                        Ok(None)
+                    };
+                    (current, claimed)
                 }
                 _ => {
                     // The probe's lock-free reads share one connection, back
@@ -2894,7 +2959,24 @@ where
         Ok(json!({"task": null, "poll_status": poll_status, "server_capabilities": capabilities()}))
     }
 
-    /// Whether a held workflow or activity poll should claim again.
+    /// A duplicate may lease between separate receipt and task reads. Check
+    /// both in one snapshot before returning an immediate empty answer.
+    async fn first_activity_readiness(
+        &self,
+        body: &Value,
+        fence: &super::worker_poll_fence::WorkerPollFence,
+        worker_id: &str,
+    ) -> Result<(bool, bool)> {
+        let mut connection = self.probe_connection().await?;
+        let mut read = DB::begin_repeatable_read_on(connection.get()).await?;
+        let current = self.worker_poll_fence_holds(&mut read, fence, worker_id).await?;
+        let ready = current && self.task_poll_ready(&mut read, body, "activity", None).await?;
+        read.commit().await?;
+        connection.finish().await;
+        Ok((current, ready))
+    }
+
+    /// Whether a workflow or activity poll should claim.
     async fn task_poll_ready(
         &self,
         connection: &mut DB::Connection,
@@ -3151,6 +3233,43 @@ where
         Err(refuse(StatusCode::CONFLICT, "task_offer_receipt_conflict"))
     }
 
+    pub(super) async fn condition_resolution_clock_supported(
+        connection: &mut DB::Connection,
+        worker: &DB::Row,
+        run_id: &str,
+    ) -> Result<bool> {
+        let capabilities = DB::optional_document_row(worker, "capabilities")?;
+        let clock = capabilities.as_ref().is_some_and(super::condition_resolution_clock::enabled);
+        Self::condition_history_supported(connection, run_id, true, clock).await
+    }
+
+    /// Whether replay requires the resolution-clock capability. A recorded
+    /// value requires it even when the worker must treat the value as invalid.
+    pub(super) async fn condition_resolution_clock_required(
+        connection: &mut DB::Connection,
+        run_id: &str,
+    ) -> Result<bool> {
+        Ok(!Self::condition_history_supported(connection, run_id, true, false).await?)
+    }
+
+    async fn condition_history_supported(
+        connection: &mut DB::Connection,
+        run_id: &str,
+        ordered: bool,
+        clock: bool,
+    ) -> Result<bool> {
+        if ordered && clock {
+            return Ok(true);
+        }
+        Ok(Self::query(DB::UNSUPPORTED_CONDITION_HISTORY)
+            .bind(run_id)
+            .bind(i64::from(ordered))
+            .bind(i64::from(clock))
+            .fetch_optional(connection)
+            .await?
+            .is_none())
+    }
+
     pub(super) async fn workflow_history_supported(
         connection: &mut DB::Connection, worker: &DB::Row, run_id: &str,
     ) -> Result<bool> {
@@ -3175,11 +3294,14 @@ where
                 return Ok(false);
             }
         }
-        // A worker must understand these outcomes for the rest of the run,
-        // including replay after its marked condition has already resolved.
-        if !supports(super::wait_timeouts::CONDITION_INPUT_ORDER_FIELD)
-            && Self::query(DB::ORDERED_CONDITION_HISTORY).bind(run_id).fetch_optional(&mut *connection).await?.is_some()
-        {
+        // Check both condition policies in one history scan. An embedded
+        // import can carry a recorded clock without a marked opening.
+        if !Self::condition_history_supported(
+            &mut *connection,
+            run_id,
+            supports(super::wait_timeouts::CONDITION_INPUT_ORDER_FIELD),
+            supports(super::condition_resolution_clock::CLOCK),
+        ).await? {
             return Ok(false);
         }
         // .github#232: and every explicit group policy the run recorded.
@@ -3579,6 +3701,13 @@ where
                 continue;
             }
             if kind == "workflow" && !Self::workflow_history_supported(&mut **tx, &worker, &run_id).await? {
+                // An accepted offer names this task. Say why it cannot be
+                // claimed when the run's resolution clock is the gate.
+                if tx.claim_only.is_some()
+                    && !Self::condition_resolution_clock_supported(&mut **tx, &worker, &run_id).await?
+                {
+                    return Err(refuse(StatusCode::CONFLICT, "condition_wait_resolution_clock_worker_required"));
+                }
                 continue;
             }
             let mut run = Self::query("SELECT * FROM workflow_runs WHERE id=$1")
@@ -3647,6 +3776,14 @@ where
             let leased_at = now();
             #[cfg(test)]
             let leased_at = self.test_claim_at.unwrap_or_else(now);
+            // PHP exports an empty task payload as an array. Normalize it
+            // after validating the offer digest and before binding the claim.
+            if matches!(kind, "workflow" | "activity") && !task_payload.is_object() {
+                if !task_payload.is_null() && !task_payload.as_array().is_some_and(Vec::is_empty) {
+                    return Err(refuse(StatusCode::CONFLICT, "invalid_workflow_task_payload"));
+                }
+                task_payload = json!({});
+            }
             // `PollRequestLeaseBinding::bindClaimedTask`: a workflow claim
             // records its poll request ID, or clears an older one.
             if kind == "workflow"
@@ -3680,6 +3817,21 @@ where
             if allow_ordered_condition_open {
                 task_payload[super::cooperative::CLAIM_KEY][super::wait_timeouts::CONDITION_INPUT_AUTHORING] = json!(true);
             }
+            let allow_condition_clock = kind == "workflow" && super::condition_resolution_clock::enabled(
+                &task_payload[super::cooperative::CLAIM_KEY]["capabilities"],
+            );
+            let condition_clock_wait = if allow_condition_clock {
+                let wait = Self::condition_clock_wait_for_claim(tx, &run_id, &task_payload).await?;
+                let claim = &mut task_payload[super::cooperative::CLAIM_KEY];
+                claim[super::condition_resolution_clock::AUTHORING] = json!(true);
+                claim[super::condition_resolution_clock::CLAIM_HISTORY_SEQUENCE] = json!(DB::number(&run, "last_history_sequence")?);
+                if let Some(wait_id) = &wait {
+                    claim[super::condition_resolution_clock::CONFIRMATION] = json!(wait_id);
+                }
+                wait
+            } else {
+                None
+            };
             // `claimStatus`: a workflow claim records the replay its worker
             // should expect from the run's sticky affinity (Server #1017).
             let (sticky_worker, sticky_until, sticky_mode) = if kind == "workflow" {
@@ -3787,6 +3939,15 @@ where
                 claim["workflow_task_attempt"] = json!(attempt);
                 if allow_ordered_condition_open {
                     claim[super::wait_timeouts::CONDITION_INPUT_AUTHORING] = json!(true);
+                }
+                if allow_condition_clock {
+                    claim[super::condition_resolution_clock::AUTHORING] = json!(true);
+                    if let Some(wait_id) = &condition_clock_wait
+                        && let Some(clock) = super::condition_resolution_clock::claimed_candidate(&task_payload, wait_id)
+                    {
+                        claim[super::condition_resolution_clock::CLOCK] = clock.clone();
+                        claim[super::condition_resolution_clock::CONFIRMATION] = json!(wait_id);
+                    }
                 }
                 claim["arguments"] = wire(&DB::string(&run, "arguments")?);
                 if let Some(update_id) = task_payload["workflow_update_id"].as_str() {
@@ -3919,6 +4080,40 @@ where
             return Ok(Some(claim));
         }
         Ok(None)
+    }
+
+    /// A task clock can be used only for the open wait the claim exposes.
+    /// A later opening may be newer than the original candidate.
+    async fn condition_clock_wait_for_claim(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        task: &Value,
+    ) -> Result<Option<String>> {
+        use super::condition_resolution_clock as clock;
+
+        let Some(candidate) = clock::instant(task) else { return Ok(None); };
+        let waits = Self::waits(tx, run_id).await?;
+        let wait = if let Some(id) = task["condition_wait_id"].as_str() {
+            waits.conditions.iter().find(|wait| wait.is_open() && wait.id == id)
+        } else {
+            let ordered_open = || waits.conditions.iter().rev().find(|wait| {
+                wait.is_open() && waits.condition_opening(&wait.id)
+                    .is_some_and(|opening| super::wait_timeouts::uses_condition_input_order(&opening.payload))
+            });
+            if task["resume_source_kind"] == "workflow_signal" {
+                waits.latest_open_condition().or_else(ordered_open)
+            } else {
+                ordered_open()
+            }
+        };
+        let Some((wait, opening)) = wait.and_then(|wait| {
+            waits.condition_opening(&wait.id).filter(|opening| clock::marked(&opening.payload))
+                .map(|opening| (wait, opening))
+        }) else { return Ok(None); };
+        let row = Self::query("SELECT recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence=$2")
+            .bind(run_id).bind(opening.history_sequence).fetch_one(&mut **tx).await?;
+        let opened_at = DB::optional_instant(&row, "recorded_at")?;
+        Ok(opened_at.filter(|opened| candidate >= *opened).map(|_| wait.id.clone()))
     }
 
     /// The task's `replay_clock` (#1132, see replay_clock.rs), or `None` when its authority is not proved.
@@ -4281,7 +4476,7 @@ where
         // `acknowledgeWorkflowTaskWaitingForHistory` completes a signal task
         // through the bridge, which records its signal as applied.
         let selection_winner =
-            Self::apply_task_signal(&mut tx, &run_id, task_id, &task, transition_codec, false, &[], signal).await?;
+            Self::apply_task_signal(&mut tx, &run_id, task_id, &task, transition_codec, false, &[], signal, None).await?;
         if let Some(handle) = selection_handle {
             Self::record_child_selection_await(&mut tx, &run_id, task_id, handle).await?;
         } else if let Some(winner) = selection_winner {
@@ -4511,6 +4706,7 @@ where
                             "deadline_policy",
                             "condition_wait_timeout_budget_seconds",
                             super::wait_timeouts::CONDITION_INPUT_ORDER_FIELD,
+                            super::condition_resolution_clock::POLICY,
                         ],
                     )?;
                     if command
@@ -4524,6 +4720,7 @@ where
                     super::wait_timeouts::timeout_for(command, "invalid_condition_timeout")?;
                     super::wait_timeouts::occurrence_deadline(command)?;
                     super::wait_timeouts::validate_condition_input_order(command)?;
+                    super::condition_resolution_clock::validate_open(command)?;
                 }
                 super::external_signals::COMMAND => {
                     super::external_signals::validate(command)?;
@@ -4827,7 +5024,7 @@ where
         // The tasks this batch's commands create, in order, as PHP reports them.
         let mut created = Vec::new();
         let codec = transition_codec.clone();
-        Self::apply_task_signal(&mut tx, &run_id, task_id, &task, transition_codec, false, commands, signal).await?;
+        Self::apply_task_signal(&mut tx, &run_id, task_id, &task, transition_codec, false, commands, signal, Some(&body)).await?;
         if let Some(handle) = selection_handle.filter(|_| !selection_waiting) {
             Self::record_child_selection_await(&mut tx, &run_id, task_id, handle).await?;
         }
@@ -5055,6 +5252,12 @@ where
                 return Err(refuse(StatusCode::CONFLICT, "condition_wait_input_order_authoring_disabled"));
             }
         }
+        if super::condition_resolution_clock::marked(command) {
+            let payload = DB::document_row(task, "payload")?;
+            if !super::condition_resolution_clock::authorized(&payload) {
+                return Err(super::condition_resolution_clock::authoring_required());
+            }
+        }
         if command["type"] != super::local_activities::COMMAND {
             Self::write_local_activities(tx).await?;
         }
@@ -5071,7 +5274,7 @@ where
             Self::apply_update(tx, &run, &task, command, sequence, external.get(&index)).await?;
         } else if command["type"] == super::wait_timeouts::RESOLVE_CONDITION_WAIT {
             let decision = super::wait_timeouts::ConditionDecision::parse(command)?;
-            if let Some(next) = Self::record_ordered_condition_decision(tx, run_id, &DB::string(run, "queue")?, task_id, decision).await? {
+            if let Some(next) = Self::record_ordered_condition_decision(tx, run_id, &DB::string(run, "queue")?, task_id, task, decision).await? {
                 created.push(next);
             }
         } else if command["type"] == "start_child_workflow" {
@@ -6240,6 +6443,20 @@ where
         payload: Value,
     ) -> Result<String> {
         Self::create_task_dispatched(tx, run_id, queue, kind, payload, true).await
+    }
+
+    /// A signal, update or follow-on predicate evaluation starts with one
+    /// clock candidate. Keep it in the task payload so retries copy the
+    /// original value and repairs cannot invent a value for a lost task.
+    pub(super) async fn create_condition_input_task(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        queue: &str,
+        mut payload: Value,
+    ) -> Result<String> {
+        payload[super::condition_resolution_clock::CLOCK] =
+            super::condition_resolution_clock::candidate(now());
+        Self::create_task(tx, run_id, queue, "workflow", payload).await
     }
 
     /// Read the latest checkpoint on the logical activity across its previous

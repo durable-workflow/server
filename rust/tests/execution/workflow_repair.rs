@@ -304,6 +304,8 @@ async fn repair_creates_a_missing_signal_update_child_or_timeout_task_like_php()
             "missing-signal-timeout-fired" | "missing-condition-timeout-fired" => without(original, &["timer_kind", "workflow_event_type"]),
             _ => original.clone(),
         };
+        // A repair cannot invent the lost task's condition clock candidate.
+        let expected = without(&expected, &["condition_wait_resolution_clock"]);
         assert_eq!(created[0], (kind.to_owned(), expected), "{id}: lost {original}");
         let (_, described) = request(&app, "GET", &format!("/api/workflows/{id}"), Value::Null).await;
         assert_eq!(described["wait_kind"], wait_kind, "{id}: {described}");
