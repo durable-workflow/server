@@ -707,6 +707,7 @@ async fn two_open_marked_waits_allow_exact_confirmation_without_offering_a_clock
     open_first["condition_wait_resolution_clock_policy"] = json!("task_start_v1");
     let mut open_second = open_first.clone();
     open_second["condition_wait_occurrence_id"] = json!("clocked:1");
+    open_second["timeout_seconds"] = json!(60);
     let (status, result) = finish_task(&app, &first, json!([open_first, open_second])).await;
     assert_eq!(status, StatusCode::OK, "{result}");
     let initial = run_history(&app, workflow, run_id).await;
@@ -732,10 +733,22 @@ async fn two_open_marked_waits_allow_exact_confirmation_without_offering_a_clock
     let (status, result) = finish_task(&app, &first_signal, json!([open_second.clone(), open_second.clone(), pin.clone()])).await;
     assert_eq!(status, StatusCode::CONFLICT, "{result}");
     assert_eq!(result["reason"], "condition_wait_resolution_clock_confirmation_required");
+    let before_reopen = run_history(&app, workflow, run_id).await;
+    for (field, value) in [("timeout_seconds", json!(61)), ("timeout_seconds", Value::Null),
+        ("condition_key", json!("different")), ("condition_definition_fingerprint", json!("different"))] {
+        let mut invalid = open_second.clone();
+        invalid[field] = value;
+        let (status, result) = finish_task(&app, &first_signal, json!([invalid])).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{result}");
+        assert_eq!(result["reason"], "condition_wait_resolution_clock_wait_mismatch");
+        assert_eq!(run_history(&app, workflow, run_id).await, before_reopen);
+    }
+    open_second["timeout_seconds"] = json!(45);
     let (status, result) = finish_task(&app, &first_signal, json!([open_second, pin])).await;
     assert_eq!(status, StatusCode::OK, "{result}");
     let after_reopen = run_history(&app, workflow, run_id).await;
     assert_eq!(occurrence_events(&after_reopen, "ConditionWaitOpened"), openings);
+    assert_eq!(occurrence_events(&after_reopen, "TimerScheduled"), occurrence_events(&initial, "TimerScheduled"));
     assert!(occurrence_events(&after_reopen, "ConditionWaitSatisfied").is_empty());
     assert_eq!(occurrence_events(&after_reopen, "VersionMarkerRecorded").len(), 1);
 
@@ -752,6 +765,62 @@ async fn two_open_marked_waits_allow_exact_confirmation_without_offering_a_clock
     assert_eq!(settled.len(), 1, "{history}");
     assert_eq!(&settled[0]["condition_wait_id"], confirm_first);
     assert!(settled[0].get(CLOCK).is_none());
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn a_fired_marked_wait_leaves_a_candidate_for_the_only_advanceable_wait() {
+    const CLOCK: &str = "condition_wait_resolution_clock";
+    const CONFIRMED: &str = "condition_wait_resolution_clock_wait_id";
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    register_clock_worker(&app, "mixed-clock-waits").await;
+    let run = start(&app, "mixed-clock-waits").await;
+    let (workflow, run_id) = (&run["workflow_id"], &run["run_id"]);
+    let first = poll(&app, "mixed-clock-waits", "workflow").await;
+    let mut live = condition(json!("clocked:live"));
+    live["condition_wait_resolution_clock_policy"] = json!("task_start_v1");
+    let mut expires = live.clone();
+    expires["condition_wait_occurrence_id"] = json!("clocked:expired");
+    expires["timeout_seconds"] = json!(0);
+    let (status, result) = finish_task(&app, &first, json!([expires, live.clone()])).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+
+    let timer_task = poll(&app, "mixed-clock-waits", "workflow").await;
+    let before = run_history(&app, workflow, run_id).await;
+    let openings = occurrence_events(&before, "ConditionWaitOpened");
+    let fired = occurrence_events(&before, "TimerFired");
+    assert_eq!(openings.len(), 2, "{before}");
+    assert_eq!(fired.len(), 1, "{before}");
+    assert_eq!(fired[0]["condition_wait_id"], openings[0]["condition_wait_id"]);
+    let mut timed_reopen = live.clone();
+    timed_reopen["timeout_seconds"] = json!(1);
+    let (status, result) = finish_task(&app, &timer_task, json!([timed_reopen])).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    assert_eq!(result["reason"], "condition_wait_resolution_clock_wait_mismatch");
+    assert_eq!(run_history(&app, workflow, run_id).await, before);
+    let (status, result) = finish_task(&app, &timer_task, json!([live])).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+
+    let (status, result) = request(&app, "POST", "/api/workflows/mixed-clock-waits/signal/payload", json!([])).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{result}");
+    let signal = poll(&app, "mixed-clock-waits", "workflow").await;
+    let wait_id = &openings[1]["condition_wait_id"];
+    assert_eq!(&signal[CONFIRMED], wait_id, "{signal}");
+    assert!(signal[CLOCK].is_object(), "{signal}");
+    let mut body = completion(&signal, json!([]));
+    body[CONFIRMED] = wait_id.clone();
+    let (status, result) = request(&app, "POST", &format!(
+        "/api/worker/workflow-tasks/{}/complete", signal["task_id"].as_str().unwrap(),
+    ), body).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let history = run_history(&app, workflow, run_id).await;
+    let satisfied = occurrence_events(&history, "ConditionWaitSatisfied");
+    assert_eq!(satisfied.len(), 1, "{history}");
+    assert_eq!(&satisfied[0]["condition_wait_id"], wait_id);
+    assert_eq!(satisfied[0][CLOCK], signal[CLOCK]);
     runtime.close().await;
     database.remove().await;
 }
