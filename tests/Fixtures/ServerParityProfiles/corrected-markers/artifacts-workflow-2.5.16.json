@@ -31,7 +31,7 @@
   "embedded_original": {
     "version": "2.5.6",
     "source_commit": "29c94c14d9d413509b26ff761b997533c021fcfe",
-    "composer_lock_sha256": "755634241eaba213501d1431d7094fdc700dccead9da4f84f343a99a928658bc",
+    "composer_lock_sha256": "66efe0e34479ee3f3aedbcec5f1a72ea4528d7d2779174116c7540e0663d0a83",
     "shutdown": "normal_cli_exit",
     "loaded_sources": {
       "src/V2/Support/VersionResolver.php": "e760da9abea6ca74057c84c7e30b841bb4a039fa185ec376b2b3332de16e756c",

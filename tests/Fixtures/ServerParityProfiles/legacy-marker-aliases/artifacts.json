@@ -43,7 +43,7 @@
   "embedded_original": {
     "version": "2.5.5",
     "source_commit": "26a840f25f487676d4e7eb6d75ba1391931566a5",
-    "composer_lock_sha256": "7b109029ad0b000dfe442e341a408ad0a333cd4e76b0f5522fdf79bf12aee2dd",
+    "composer_lock_sha256": "deebd7756c5141973c1281419f54848bc558df01f2f8e91c518b468a2993d359",
     "loaded_sources": {
       "src/V2/Support/VersionResolver.php": "e760da9abea6ca74057c84c7e30b841bb4a039fa185ec376b2b3332de16e756c",
       "src/V2/Support/WorkflowExecutor.php": "7616287fcb0fb7445c179939fee1dc91df435c3cff6b4b4b2a614d804f288031",
