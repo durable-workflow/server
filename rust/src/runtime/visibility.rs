@@ -528,6 +528,9 @@ where
         let mut open_run_ids = Vec::new();
         let mut run_statuses = Vec::with_capacity(run_ids.len());
         for (row, run_id) in page.iter().zip(&run_ids) {
+            if DB::optional_string(row, "compatibility")?.is_some() {
+                return Err(refuse(StatusCode::CONFLICT, "unqualified_build_visibility"));
+            }
             let status = DB::string(row, "status")?;
             if status_bucket(&status)? == "running" {
                 open_run_ids.push(run_id.clone());
@@ -538,27 +541,22 @@ where
         let mut connection = self.pool.acquire().await?;
         let mut attention = self.task_attention_for_runs(&mut connection, &run_ids).await?;
         let mut timeout_cleanup = Self::timeout_cleanup_for_runs(&mut connection, &run_statuses).await?;
+        let mut search_attributes = Self::typed_rows_for_runs(&mut connection, &run_ids).await?;
         for (row, run_id) in page.iter().zip(run_ids) {
-            if DB::optional_string(row, "compatibility")?.is_some() {
-                return Err(refuse(StatusCode::CONFLICT, "unqualified_build_visibility"));
-            }
             let status = DB::string(row, "status")?;
             let bucket = status_bucket(&status)?;
             let task_attention = attention.remove(&run_id).unwrap_or(Value::Null);
             // `getTypedSearchAttributes`; PHP renders an empty set as `[]`.
-            let typed = Self::typed_rows(&mut connection, &run_id).await?;
-            let search_attributes = if typed.is_empty() {
-                json!([])
-            } else {
-                Value::Object(typed.into_iter().map(|(key, value)| (key, value.json())).collect())
-            };
+            let typed = search_attributes.remove(&run_id)
+                .map(|rows| Value::Object(rows.into_iter().map(|(key, value)| (key, value.json())).collect()))
+                .unwrap_or_else(|| json!([]));
             let mut workflow = json!({"workflow_id":DB::string(row,"workflow_instance_id")?, "run_id":run_id,
                 "workflow_type":DB::string(row,"workflow_type")?, "business_key":DB::optional_string(row,"business_key")?,
                 "status":status, "status_bucket":bucket, "task_queue":DB::optional_string(row,"queue")?,
                 "is_terminal":bucket!="running", "compatibility":null, "compatibility_status":"compatible",
                 "compatibility_supported_in_fleet":true, "compatibility_fleet_reason":null,
                 "started_at":super::task_queues::json_time(DB::optional_instant(row,"started_at")?), "closed_at":super::task_queues::json_time(DB::optional_instant(row,"closed_at")?),
-                "search_attributes":search_attributes,"task_attention":task_attention});
+                "search_attributes":typed,"task_attention":task_attention});
             if let Some(task) = unsupported_ready.remove(&run_id) {
                 workflow["unsupported_ready_task"] = task;
             }
@@ -582,6 +580,52 @@ where
 mod tests {
     use super::*;
     use crate::codec::{Value as Payload, ValueCodec};
+
+    #[tokio::test]
+    async fn list_batches_attributes_and_preserves_the_legacy_per_run_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("visibility.sqlite");
+        let store = Store::<sqlx::Sqlite>::new(
+            super::super::sqlite::open(path.to_str().unwrap()).await.unwrap(),
+        );
+        let input = json!({"codec":"avro", "blob":ValueCodec::new().unwrap().encode(&Payload::Null).unwrap()});
+        let mut runs = BTreeMap::new();
+        for workflow_id in ["page-populated", "page-empty", "outside"] {
+            let started = store.start(
+                json!({"workflow_id":workflow_id,"workflow_type":"echo","task_queue":"test","input":input}),
+                Default::default(), None, None,
+            ).await.unwrap();
+            runs.insert(workflow_id, started["run_id"].as_str().unwrap().to_owned());
+        }
+        // Older rows can exceed today's write limit. The list must retain the
+        // first 1001 stored keys for each run, as the single-run read does.
+        Store::<sqlx::Sqlite>::query(
+            "WITH RECURSIVE positions(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM positions WHERE n < 1002) \
+             INSERT INTO workflow_search_attributes(workflow_run_id,workflow_instance_id,\"key\",type,value_int,upserted_at_sequence) \
+             SELECT $1,'page-populated',printf('Legacy%04d',n),'int',n,1 FROM positions",
+        ).bind(runs["page-populated"].as_str()).execute(&store.pool).await.unwrap();
+        Store::<sqlx::Sqlite>::query(
+            "INSERT INTO workflow_search_attributes(workflow_run_id,workflow_instance_id,\"key\",type,value_string,upserted_at_sequence) \
+             VALUES ($1,'outside','OutsideOnly','string','outside',1)",
+        ).bind(runs["outside"].as_str()).execute(&store.pool).await.unwrap();
+
+        let filter = VisibilityQuery { query: Some("page-".into()), ..Default::default() }.validate().unwrap();
+        let (listed, counts) = super::super::sql_counts::measure(store.list_workflows(&filter)).await;
+        assert_eq!(counts.count_prefix("WITH ranked_search_attributes AS"), 1);
+        assert_eq!(counts.count(<sqlx::Sqlite as Backend>::SEARCH_ATTRIBUTE_ROWS), 0);
+        let listed = listed.unwrap();
+        assert_eq!(listed["workflow_count"], 2);
+        let workflows: BTreeMap<_, _> = listed["workflows"].as_array().unwrap().iter()
+            .map(|row| (row["workflow_id"].as_str().unwrap(), &row["search_attributes"])).collect();
+        assert_eq!(workflows["page-empty"], &json!([]));
+        let attributes = workflows["page-populated"].as_object().unwrap();
+        assert_eq!(attributes.len(), 1001);
+        assert_eq!(attributes["Legacy0001"], 1);
+        assert_eq!(attributes["Legacy1001"], 1001);
+        assert!(!attributes.contains_key("Legacy1002"));
+        assert!(!attributes.contains_key("OutsideOnly"));
+        store.close().await;
+    }
 
     #[tokio::test]
     async fn sqlite_visibility_preserves_nanosecond_ordering_and_id_ties() {
