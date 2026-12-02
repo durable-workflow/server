@@ -444,6 +444,10 @@ pub(super) trait Backend: Database {
     /// already holds (Server #1355). Each backend begins it itself, so generic
     /// callers see only this trait's `Send` future.
     fn begin_read_on(connection: &mut Self::Connection) -> impl Future<Output = Result<Transaction<'_, Self>>> + Send;
+    /// Read one repeatable snapshot on an already budgeted connection.
+    fn begin_repeatable_read_on(connection: &mut Self::Connection) -> impl Future<Output = Result<Transaction<'_, Self>>> + Send {
+        Self::begin_read_on(connection)
+    }
     fn history_ready(pool: &Pool<Self>) -> impl Future<Output = bool> + Send;
 }
 
@@ -1090,6 +1094,9 @@ impl Backend for MySql {
     }
     async fn begin_read_on(connection: &mut Self::Connection) -> Result<Transaction<'_, Self>> {
         Ok(sqlx::Connection::begin_with(connection, Self::READ_SNAPSHOT_BEGIN).await?)
+    }
+    async fn begin_repeatable_read_on(connection: &mut Self::Connection) -> Result<Transaction<'_, Self>> {
+        Ok(sqlx::Connection::begin_with(connection, Self::REPEATABLE_READ_SNAPSHOT_BEGIN).await?)
     }
     async fn history_ready(pool: &Pool<Self>) -> bool {
         let Ok(mut connection) = pool.acquire().await else {
