@@ -276,11 +276,11 @@ async fn a_plain_local_completion_commits_its_events_and_receipt_on_the_scoped_p
         record(json!({"activity_type":"local.step","attempts":[{
             "attempt_id":"worker-attempt-1","attempt_number":1,"outcome":"completed","duration_ms":5
         }]})),
-        {"type":"complete_workflow","result":DONE,"payload_codec":"avro"}
+        {"type":"complete_workflow","result":{"codec":"avro","blob":DONE}}
     ]);
     let (status, completed) = complete(&app, &task, commands.clone(), "1.20").await;
-    assert_eq!(status, StatusCode::OK, "{completed}");
-    assert_eq!(completed["run_status"], "completed", "{completed}");
+    assert_eq!(status, StatusCode::OK, "{}", completed["reason"]);
+    assert_eq!(completed["run_status"], "completed");
     let (status, retry) = complete(&app, &task, commands, "1.20").await;
     assert_eq!(status, StatusCode::OK, "{retry}");
     assert_eq!(retry["recorded"], false);
