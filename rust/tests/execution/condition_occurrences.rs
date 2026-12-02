@@ -561,12 +561,13 @@ async fn register_clock_worker(app: &Router, worker_id: &str) {
 
 #[tokio::test]
 async fn a_marked_condition_records_only_the_confirmed_clock_after_worker_replacement() {
-    for (expected_candidate, stale) in [(true, false), (false, false), (false, true)] {
-        confirm_after_replacement(expected_candidate, stale).await;
+    for candidate in ["kept", "removed", "stale", "unknown-schema", "malformed"] {
+        confirm_after_replacement(candidate).await;
     }
 }
 
-async fn confirm_after_replacement(expected_candidate: bool, stale: bool) {
+async fn confirm_after_replacement(candidate: &str) {
+    let expected_candidate = candidate == "kept";
     const CLOCK: &str = "condition_wait_resolution_clock";
     const CONFIRMATION: &str = "condition_wait_resolution_clock_wait_id";
 
@@ -609,15 +610,21 @@ async fn confirm_after_replacement(expected_candidate: bool, stale: bool) {
     wake().await;
     if !expected_candidate {
         // Upgraded or repaired tasks can lack a candidate. A candidate from
-        // before the observed opening also cannot authorize a clock read.
-        let older = "2000-01-01T00:00:00.000000Z";
-        let expression = match (&database, stale) {
-            (TestDatabase::Postgres { .. }, true) =>
-                format!("jsonb_set(payload::jsonb,'{{condition_wait_resolution_clock,resolved_at}}',to_jsonb('{older}'::text))::json"),
-            (TestDatabase::Postgres { .. }, false) =>
+        // before the observed opening also cannot authorize a clock read,
+        // nor can a malformed or unknown-version one.
+        let (field, value) = match candidate {
+            "stale" => ("resolved_at", "2000-01-01T00:00:00.000000Z"),
+            "unknown-schema" => ("schema", "durable-workflow.condition-wait-resolution-clock/v2"),
+            "malformed" => ("resolved_at", "2026-13-01T00:00:00Z"),
+            _ => ("", ""),
+        };
+        let expression = match (&database, field) {
+            (TestDatabase::Postgres { .. }, "") =>
                 "(payload::jsonb-'condition_wait_resolution_clock')::json".to_owned(),
-            (_, true) => format!("JSON_SET(payload,'$.condition_wait_resolution_clock.resolved_at','{older}')"),
-            (_, false) => "JSON_REMOVE(payload,'$.condition_wait_resolution_clock')".to_owned(),
+            (TestDatabase::Postgres { .. }, field) =>
+                format!("jsonb_set(payload::jsonb,'{{condition_wait_resolution_clock,{field}}}',to_jsonb('{value}'::text))::json"),
+            (_, "") => "JSON_REMOVE(payload,'$.condition_wait_resolution_clock')".to_owned(),
+            (_, field) => format!("JSON_SET(payload,'$.condition_wait_resolution_clock.{field}','{value}')"),
         };
         database.execute(sqlx::AssertSqlSafe(format!(
             "UPDATE workflow_tasks SET payload={expression} WHERE task_type='workflow' AND status='ready'"
@@ -640,7 +647,7 @@ async fn confirm_after_replacement(expected_candidate: bool, stale: bool) {
     assert_ne!(replacement["workflow_task_attempt"], original["workflow_task_attempt"]);
     let instant = replacement.get(CLOCK);
     assert_eq!(instant, original.get(CLOCK));
-    assert_eq!(instant.is_some(), expected_candidate);
+    assert_eq!(instant.is_some(), expected_candidate, "{candidate}: {replacement}");
     if let Some(instant) = instant {
         assert_eq!(instant["schema"], "durable-workflow.condition-wait-resolution-clock/v1");
         assert_eq!(&replacement[CONFIRMATION], wait_id);
@@ -670,7 +677,7 @@ async fn confirm_after_replacement(expected_candidate: bool, stale: bool) {
     let history = run_history(&app, workflow, run_id).await;
     let satisfied = occurrence_events(&history, "ConditionWaitSatisfied");
     assert_eq!(satisfied.len(), 1);
-    assert_eq!(satisfied[0].get(CLOCK), instant);
+    assert_eq!(satisfied[0].get(CLOCK), instant, "{candidate}");
     let (status, exported) = request(&app, "GET", &format!(
         "/api/workflows/condition-clock/runs/{}/history/export", run_id.as_str().unwrap(),
     ), Value::Null).await;
@@ -678,6 +685,70 @@ async fn confirm_after_replacement(expected_candidate: bool, stale: bool) {
     let exported = exported["history_events"].as_array().unwrap().iter()
         .find(|event| event["type"] == "ConditionWaitSatisfied").unwrap();
     assert_eq!(exported["payload"].get(CLOCK), instant);
+
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// A signal-resumed task without the exact confirmation records no
+/// satisfaction. It can still close the run with `fail_workflow` (a throwing
+/// signal handler or a cancellation delivered at the wait); the open wait and
+/// its timeout close with the run. Successful closure, continue-as-new and
+/// advancing work stay refused.
+#[tokio::test]
+async fn an_unconfirmed_marked_wake_can_fail_the_run_but_not_advance_it() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    register_clock_worker(&app, "clock-failure").await;
+    let run = start(&app, "condition-clock-failure").await;
+    let (workflow, run_id) = (&run["workflow_id"], &run["run_id"]);
+    let first = poll(&app, "clock-failure", "workflow").await;
+    let mut open = condition(json!("clocked:0"));
+    open["condition_wait_resolution_clock_policy"] = json!("task_start_v1");
+    open["timeout_seconds"] = json!(600);
+    let (status, result) = finish_task(&app, &first, json!([open])).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let history = run_history(&app, workflow, run_id).await;
+    let timers = occurrence_events(&history, "TimerScheduled");
+    assert_eq!(timers.len(), 1, "{history}");
+    assert_eq!(timers[0]["timer_kind"], "condition_timeout");
+
+    let (status, result) = request(
+        &app, "POST", "/api/workflows/condition-clock-failure/signal/payload", json!([]),
+    ).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{result}");
+    let wake = poll(&app, "clock-failure", "workflow").await;
+    assert!(wake["condition_wait_resolution_clock"]["resolved_at"].is_string(), "{wake}");
+    let path = format!("/api/worker/workflow-tasks/{}/complete", wake["task_id"].as_str().unwrap());
+    let fail = json!({"type":"fail_workflow","message":"signal handler threw"});
+    for commands in [
+        json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}]),
+        json!([{"type":"continue_as_new"}]),
+        json!([{"type":"start_timer","delay_seconds":5}]),
+        json!([{"type":"start_timer","delay_seconds":5}, fail.clone()]),
+        json!([condition(json!("clocked:1"))]),
+    ] {
+        let (status, refusal) = request(&app, "POST", &path, completion(&wake, commands.clone())).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{commands}: {refusal}");
+        assert_eq!(refusal["reason"], "condition_wait_resolution_clock_confirmation_required", "{commands}");
+    }
+
+    let (status, result) = request(&app, "POST", &path, completion(&wake, json!([fail]))).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["run_status"], "failed", "{result}");
+    let history = run_history(&app, workflow, run_id).await;
+    assert!(occurrence_events(&history, "ConditionWaitSatisfied").is_empty(), "{history}");
+    assert_eq!(occurrence_events(&history, "SignalApplied").len(), 1, "{history}");
+    let cancelled = occurrence_events(&history, "TimerCancelled");
+    assert_eq!(cancelled.len(), 1, "{history}");
+    assert_eq!(cancelled[0]["timer_id"], timers[0]["timer_id"]);
+    assert_eq!(occurrence_events(&history, "WorkflowFailed").len(), 1, "{history}");
+    let (status, described) = request(&app, "GET", "/api/workflows/condition-clock-failure", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{described}");
+    assert_eq!(described["status"], "failed", "{described}");
+    assert!(described["wait_kind"].is_null(), "{described}");
+    assert_eq!(poll(&app, "clock-failure", "workflow").await, Value::Null);
 
     runtime.close().await;
     database.remove().await;

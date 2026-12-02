@@ -66,7 +66,37 @@ pub(super) fn instant(task: &Value) -> Option<DateTime<Utc>> {
     (clock["schema"] == SCHEMA && super::cooperative::timestamp(at) == encoded).then_some(at)
 }
 
+/// The task's candidate for `wait_id`, only when the claim offered it for
+/// that wait and it is still valid v1. A malformed or unknown-version
+/// candidate is never recorded: a confirmation then records the
+/// satisfaction without a clock, as for a stale candidate.
 pub(super) fn claimed_candidate<'a>(task: &'a Value, wait_id: &str) -> Option<&'a Value> {
     let claim = &task[super::cooperative::CLAIM_KEY];
-    (authorized(task) && claim[CONFIRMATION] == wait_id).then(|| task.get(CLOCK)).flatten()
+    (authorized(task) && claim[CONFIRMATION] == wait_id && instant(task).is_some()).then(|| task.get(CLOCK)).flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task(clock: Value) -> Value {
+        json!({(CLOCK): clock, (super::super::cooperative::CLAIM_KEY): {(AUTHORING): true, (CONFIRMATION): "wait"}})
+    }
+
+    #[test]
+    fn only_a_canonical_v1_candidate_is_recorded() {
+        let valid = json!({"schema": SCHEMA, "resolved_at": "2026-11-12T10:00:00.123456Z"});
+        assert_eq!(claimed_candidate(&task(valid.clone()), "wait"), Some(&valid));
+        assert_eq!(claimed_candidate(&task(valid), "other"), None);
+        for invalid in [
+            json!({"schema": "durable-workflow.condition-wait-resolution-clock/v2", "resolved_at": "2026-11-12T10:00:00.123456Z"}),
+            json!({"schema": SCHEMA, "resolved_at": "2026-11-12T10:00:00Z"}),
+            json!({"schema": SCHEMA, "resolved_at": "2026-11-12T11:00:00.123456+01:00"}),
+            json!({"schema": SCHEMA}),
+            json!("2026-11-12T10:00:00.123456Z"),
+        ] {
+            assert!(instant(&task(invalid.clone())).is_none(), "{invalid}");
+            assert_eq!(claimed_candidate(&task(invalid.clone()), "wait"), None, "{invalid}");
+        }
+    }
 }

@@ -2555,7 +2555,13 @@ components:
       type: string
       minLength: 1
       maxLength: 191
-      description: Physical wait ID confirmed satisfied by a signal-resumed workflow task on a capable lease.
+      description: >-
+        Physical wait ID confirmed satisfied by a signal-resumed workflow task
+        on a capable lease. Without it, a task on a marked wait records no
+        satisfaction and may only settle the signal, reopen the same
+        occurrence, or close the run with fail_workflow. complete_workflow,
+        continue_as_new and every other advancing command are refused with
+        condition_wait_resolution_clock_confirmation_required.
     ConditionWaitResolutionClock:
       type: object
       additionalProperties: false

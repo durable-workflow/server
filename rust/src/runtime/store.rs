@@ -2467,11 +2467,20 @@ where
                 }
                 if condition_opening.is_some_and(|opening| clock::marked(&opening.payload)) {
                     if confirmation != Some(condition.id.as_str()) {
-                        let only_reopens = commands.iter().all(|command| {
+                        // Without confirmation the task records no
+                        // satisfaction. It may reopen the same occurrence,
+                        // or close the run with `fail_workflow` (a
+                        // cancellation delivered at the wait, or a throwing
+                        // signal handler); the open wait closes with the run.
+                        // Successful closure, continue-as-new and any other
+                        // durable work require confirmation.
+                        let only_reopens = commands.iter().filter(|command| !is_terminal(command)).all(|command| {
                             command["type"] == "open_condition_wait"
                                 && command["condition_wait_occurrence_id"].as_str() == condition.occurrence()
                         });
-                        if !only_reopens {
+                        let fails_only = commands.iter().filter(|command| is_terminal(command))
+                            .all(|command| command["type"] == "fail_workflow");
+                        if !only_reopens || !fails_only {
                             return Err(refuse(StatusCode::CONFLICT, "condition_wait_resolution_clock_confirmation_required"));
                         }
                         continue;
@@ -3203,6 +3212,15 @@ where
         Self::condition_history_supported(connection, run_id, true, clock).await
     }
 
+    /// Whether the run's history carries the v1 resolution clock carrier,
+    /// so only a worker registered with the capability can replay it.
+    pub(super) async fn condition_resolution_clock_required(
+        connection: &mut DB::Connection,
+        run_id: &str,
+    ) -> Result<bool> {
+        Ok(!Self::condition_history_supported(connection, run_id, true, false).await?)
+    }
+
     async fn condition_history_supported(
         connection: &mut DB::Connection,
         run_id: &str,
@@ -3652,6 +3670,13 @@ where
                 continue;
             }
             if kind == "workflow" && !Self::workflow_history_supported(&mut **tx, &worker, &run_id).await? {
+                // An accepted offer names this task. Say why it cannot be
+                // claimed when the run's resolution clock is the gate.
+                if tx.claim_only.is_some()
+                    && !Self::condition_resolution_clock_supported(&mut **tx, &worker, &run_id).await?
+                {
+                    return Err(refuse(StatusCode::CONFLICT, "condition_wait_resolution_clock_worker_required"));
+                }
                 continue;
             }
             let mut run = Self::query("SELECT * FROM workflow_runs WHERE id=$1")
