@@ -528,9 +528,6 @@ jobs:
     # Each part takes about 20 to 35 minutes; the fixture step runs every
     # later profile before failing, and scenario budgets stay fixed.
     timeout-minutes: 60
-    permissions:
-      contents: read
-      packages: read
     strategy:
       fail-fast: false
       # Each database runs in six parts on separate runners: the native
@@ -545,7 +542,7 @@ jobs:
         part: [native-tests, corpus, restarts, cohorts, sdk-directions, corrected-markers]
         include:
           - label: mysql-8.0
-            image: mysql@sha256:62fb722c78b24245ddff1796a0fcee4a49cc5b87e0aaaf20c92d1da9e0a2497b
+            image: ghcr.io/durable-workflow/ci-mysql@sha256:62fb722c78b24245ddff1796a0fcee4a49cc5b87e0aaaf20c92d1da9e0a2497b
             # The expanded original was OOM-killed at 1 GiB during native pressure.
             memory: 2g
             # The native execution suites run in two halves to keep one
@@ -556,21 +553,21 @@ jobs:
             execution_shards: 2
           - label: mysql-8.0
             part: native-tests-b
-            image: mysql@sha256:62fb722c78b24245ddff1796a0fcee4a49cc5b87e0aaaf20c92d1da9e0a2497b
+            image: ghcr.io/durable-workflow/ci-mysql@sha256:62fb722c78b24245ddff1796a0fcee4a49cc5b87e0aaaf20c92d1da9e0a2497b
             memory: 2g
             execution_shards: 2
           - label: existing-php-mysql-matrix
-            image: mysql@sha256:679e7e924f38a3cbb62a3d7df32924b83f7321a602d3f9f967c01b3df18495d6
+            image: ghcr.io/durable-workflow/ci-mysql@sha256:679e7e924f38a3cbb62a3d7df32924b83f7321a602d3f9f967c01b3df18495d6
             # The expanded shared database was OOM-killed at 1 GiB before TLS checks.
             memory: 2g
             execution_shards: 2
           - label: existing-php-mysql-matrix
             part: native-tests-b
-            image: mysql@sha256:679e7e924f38a3cbb62a3d7df32924b83f7321a602d3f9f967c01b3df18495d6
+            image: ghcr.io/durable-workflow/ci-mysql@sha256:679e7e924f38a3cbb62a3d7df32924b83f7321a602d3f9f967c01b3df18495d6
             memory: 2g
             execution_shards: 2
           - label: mariadb-10.11
-            image: mariadb@sha256:7db29378d4fdab73f8123bbc2b48905c90d1a4b00cf848b028f1e81e623257f2
+            image: ghcr.io/durable-workflow/ci-mariadb@sha256:7db29378d4fdab73f8123bbc2b48905c90d1a4b00cf848b028f1e81e623257f2
             # Both expanded originals exhausted the 512 MiB DB fixture ceiling.
             # Two of the runner's four CPUs and 2 GiB, as the MySQL labels
             # have, give the server headroom against multi-second stalls that
@@ -582,7 +579,7 @@ jobs:
             execution_shards: 2
           - label: mariadb-10.11
             part: native-tests-b
-            image: mariadb@sha256:7db29378d4fdab73f8123bbc2b48905c90d1a4b00cf848b028f1e81e623257f2
+            image: ghcr.io/durable-workflow/ci-mariadb@sha256:7db29378d4fdab73f8123bbc2b48905c90d1a4b00cf848b028f1e81e623257f2
             memory: 2g
             cpus: 2
             execution_shards: 2
@@ -590,24 +587,11 @@ jobs:
       DW_PARITY_PART: ${{ matrix.part }}
       DW_EXECUTION_SHARDS: ${{ matrix.execution_shards || 1 }}
       RESOURCE_SCOPE: dw-mysql-parity-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.label }}
-      CI_DB_IMAGE_PREFIX: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]')) && 'ghcr.io/durable-workflow/ci-' || 'docker.io/library/' }}
+      MYSQL_IMAGE: ${{ matrix.image }}
       DB_MEMORY: ${{ matrix.memory }}
       DB_CPUS: ${{ matrix.cpus || 1 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: Log in to the private CI database mirror
-        if: ${{ env.CI_DB_IMAGE_PREFIX == 'ghcr.io/durable-workflow/ci-' }}
-        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-
-      - name: Select the pinned database image
-        env:
-          DB_IMAGE: ${{ matrix.image }}
-        run: printf '%s=%s%s\n' MYSQL_IMAGE "$CI_DB_IMAGE_PREFIX" "$DB_IMAGE" >> "$GITHUB_ENV"
-
       # A registry briefly answering "unknown blob" once failed every job at its
       # first container; pull this job's common images with bounded retries.
       - name: Pull the pinned images, retrying registry errors
@@ -1374,9 +1358,6 @@ jobs:
     # Each part takes about 20 to 35 minutes; the fixture step runs every
     # later profile before failing, and scenario budgets stay fixed.
     timeout-minutes: 60
-    permissions:
-      contents: read
-      packages: read
     strategy:
       fail-fast: false
       # Keep the six logical parts. Native execution has a second disjoint
@@ -1387,39 +1368,26 @@ jobs:
         part: [native-tests, corpus, restarts, cohorts, sdk-directions, corrected-markers]
         include:
           - label: existing-php-matrix
-            image: postgres@sha256:f1c3376c26f2609ab9f29f71f824103fe2fcd8ee0346485cb6122a4f93df6f94
+            image: ghcr.io/durable-workflow/ci-postgres@sha256:f1c3376c26f2609ab9f29f71f824103fe2fcd8ee0346485cb6122a4f93df6f94
             execution_shards: 2
           - label: existing-php-matrix
             part: native-tests-b
-            image: postgres@sha256:f1c3376c26f2609ab9f29f71f824103fe2fcd8ee0346485cb6122a4f93df6f94
+            image: ghcr.io/durable-workflow/ci-postgres@sha256:f1c3376c26f2609ab9f29f71f824103fe2fcd8ee0346485cb6122a4f93df6f94
             execution_shards: 2
           - label: postgres-17
-            image: postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826
+            image: ghcr.io/durable-workflow/ci-postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826
             execution_shards: 2
           - label: postgres-17
             part: native-tests-b
-            image: postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826
+            image: ghcr.io/durable-workflow/ci-postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826
             execution_shards: 2
     env:
       DW_PARITY_PART: ${{ matrix.part }}
       DW_EXECUTION_SHARDS: ${{ matrix.execution_shards || 1 }}
       RESOURCE_SCOPE: dw-pg-parity-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.label }}
-      CI_DB_IMAGE_PREFIX: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]')) && 'ghcr.io/durable-workflow/ci-' || 'docker.io/library/' }}
+      POSTGRES_IMAGE: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: Log in to the private CI database mirror
-        if: ${{ env.CI_DB_IMAGE_PREFIX == 'ghcr.io/durable-workflow/ci-' }}
-        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-
-      - name: Select the pinned database image
-        env:
-          DB_IMAGE: ${{ matrix.image }}
-        run: printf '%s=%s%s\n' POSTGRES_IMAGE "$CI_DB_IMAGE_PREFIX" "$DB_IMAGE" >> "$GITHUB_ENV"
-
       # A registry briefly answering "unknown blob" once failed every job at its
       # first container; pull this job's common images with bounded retries.
       - name: Pull the pinned images, retrying registry errors
@@ -1531,6 +1499,8 @@ jobs:
           node scripts/ci/native-debug-artifact.mjs verify native-debug-build > parity-evidence/native-debug-build.json
           install -m 0755 native-debug-build/server rust-target/debug/durable-workflow-server
       - name: Bootstrap published PHP and native PostgreSQL databases and run the native tests
+        env:
+          POSTGRES_IMAGE: ${{ matrix.image }}
         run: |
           set -euo pipefail
           # Failed Rust tests are printed from their evidence files into this step's log.
@@ -1612,6 +1582,8 @@ jobs:
       - name: Start the published PHP and native nodes the corpus parts share
         if: ${{ matrix.part == 'corpus' || matrix.part == 'restarts' }}
         id: prepare_runtime_comparison
+        env:
+          POSTGRES_IMAGE: ${{ matrix.image }}
         run: |
           set -euo pipefail
           # Bounded container log tails make a failure in this step diagnosable from its own log.
@@ -1688,6 +1660,8 @@ jobs:
           test "$ready" = 1
       - name: Compare three runtimes over the shared fixture corpus
         if: ${{ matrix.part == 'corpus' }}
+        env:
+          POSTGRES_IMAGE: ${{ matrix.image }}
         run: |
           set -euo pipefail
           # Bounded container log tails make a failure in this step diagnosable from its own log.
@@ -1754,6 +1728,8 @@ jobs:
           test "$compare_status" -eq 0
       - name: Compare published patch, legacy-marker and range-repair profiles, recover killed native nodes and refuse published PHP takeover
         if: ${{ matrix.part == 'restarts' }}
+        env:
+          POSTGRES_IMAGE: ${{ matrix.image }}
         run: |
           set -euo pipefail
           # Bounded container log tails make a failure in this step diagnosable from its own log.
@@ -1912,6 +1888,8 @@ jobs:
           test "$ready" = 1
       - name: Compare separate configured role-token cohort
         if: ${{ matrix.part == 'cohorts' }}
+        env:
+          POSTGRES_IMAGE: ${{ matrix.image }}
         run: bash scripts/conformance/server-parity/role-profile.sh pgsql
       - name: Back up, take over and resume a separate published PHP upgrade source
         if: ${{ matrix.part == 'cohorts' }}
@@ -2028,35 +2006,53 @@ jobs:
           test "$ready" = 1
       - name: Compare corrected markers, ranges, clocks and activity expiry
         if: ${{ !cancelled() && matrix.part == 'corrected-markers' && steps.prepare_corrected.outcome == 'success' }}
+        env:
+          POSTGRES_IMAGE: ${{ matrix.image }}
         # The part's own native node; the corpus part kills its native-a.
         run: bash scripts/conformance/server-parity/corrected-marker-shared-profile.sh pgsql http://parity-native-b:8080
       - name: Retire corrected cohort resources
         if: ${{ always() && matrix.part == 'corrected-markers' }}
+        env:
+          POSTGRES_IMAGE: ${{ matrix.image }}
         run: bash scripts/conformance/server-parity/corrected-marker-cleanup.sh pgsql
       - name: Compare installed local external payload consumers
         if: ${{ !cancelled() && matrix.part == 'cohorts' }}
         timeout-minutes: 10
+        env:
+          POSTGRES_IMAGE: ${{ matrix.image }}
         run: bash scripts/conformance/server-parity/external-consumer-profile.sh pgsql
       - name: Retire local external consumer resources
         if: ${{ always() && matrix.part == 'cohorts' }}
         timeout-minutes: 5
+        env:
+          POSTGRES_IMAGE: ${{ matrix.image }}
         run: bash scripts/conformance/server-parity/external-consumer-cleanup.sh pgsql
       - name: Compare published query deadlines and installed Worker authority
         if: ${{ !cancelled() && matrix.part == 'cohorts' }}
         timeout-minutes: 10
+        env:
+          POSTGRES_IMAGE: ${{ matrix.image }}
         run: bash scripts/conformance/server-parity/query-authority-cohort.sh pgsql
       - name: Retire query authority resources
         if: ${{ always() && matrix.part == 'cohorts' }}
         timeout-minutes: 5
+        env:
+          POSTGRES_IMAGE: ${{ matrix.image }}
         run: bash scripts/conformance/server-parity/query-authority-cleanup.sh pgsql
       - name: Compare pinned PHP, embedded and native worker-fencing source cohort
         if: ${{ !cancelled() && matrix.part == 'cohorts' }}
+        env:
+          POSTGRES_IMAGE: ${{ matrix.image }}
         run: bash scripts/conformance/server-parity/worker-fencing-profile.sh pgsql
       - name: Compare SDK temporary database pressure with declared fault limits
         if: ${{ !cancelled() && matrix.part == 'cohorts' }}
+        env:
+          POSTGRES_IMAGE: ${{ matrix.image }}
         run: bash scripts/conformance/server-parity/worker-fencing-profile.sh pgsql pressure
       - name: Verify TLS certificate trust and hostname checks
         if: ${{ matrix.part == 'native-tests' }}
+        env:
+          POSTGRES_IMAGE: ${{ matrix.image }}
         run: |
           set -euo pipefail
           docker run --rm --user="$(id -u):$(id -g)" --network=none \

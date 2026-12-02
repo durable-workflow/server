@@ -14,8 +14,7 @@ const PARTS = ['native-tests', 'corpus', 'restarts', 'cohorts', 'sdk-directions'
 const SHARED_NODES = 'Start the published PHP and native nodes the corpus parts share';
 const NATIVE_DEBUG_PREP = new Set(['Require a successful native debug producer',
   "Fetch this run's native debug server", "Verify and install this run's native debug server"]);
-const EVERY_PART = [/^actions\/checkout@/, /^Log in to the private CI database mirror$/,
-  /^Select the pinned database image$/, /^Pull the pinned images, retrying registry errors$/, /^Fetch /,
+const EVERY_PART = [/^actions\/checkout@/, /^Pull the pinned images, retrying registry errors$/, /^Fetch /,
   /^Restore native Cargo dependencies from trusted main$/, /^Discard restored native workspace outputs before rebuilding$/,
   /^Create TLS fixture certificates$/, /^Bootstrap published /, /^Collect /, /^Summarize /, /^Retain /];
 

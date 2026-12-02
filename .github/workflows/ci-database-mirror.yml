@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Copy exact upstream images into private GHCR packages
+      - name: Copy exact upstream images into GHCR
         env:
           CI_REGISTRY_TOKEN: ${{ github.token }}
         run: scripts/ci/mirror-ci-database-images.sh publish
