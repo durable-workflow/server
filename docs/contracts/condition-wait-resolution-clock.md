@@ -61,12 +61,19 @@ throws. Without confirmation the write refuses `complete_workflow`,
 or an `open_condition_wait` for a different occurrence. The refusal reason is
 `condition_wait_resolution_clock_confirmation_required`.
 
+When the original marked wait has no fixed deadline, a reopen keeps its key
+and definition fingerprint. An untimed wait remains untimed. A timed wait may
+report any remaining `timeout_seconds` from zero through its original value.
+The original timer stays in place. A mismatch returns
+`condition_wait_resolution_clock_wait_mismatch`.
+
 The lease omits a candidate when more than one marked wait is open or when
 the candidate predates the observed opening of the eligible wait. It also
 omits a stored candidate that is malformed or has an unknown
 schema version, as it omits a stale one. In either case a later confirmation
 is permitted and records the satisfaction without a clock, so the clock keeps
-its previous value. For Native receipt-ordered waits, `resolve_condition_wait`
+its previous value. A fired timeout removes its wait from the candidate count.
+For Native receipt-ordered waits, `resolve_condition_wait`
 with `satisfied: true` provides the explicit decision.
 
 A false wake, pending predicate, or unresolved selection leaves the clock at
