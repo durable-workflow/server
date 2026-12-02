@@ -179,6 +179,18 @@ async fn unserved_pending_activity_is_visible_in_run_describe_and_workflow_list(
     assert_eq!(activity_finding(&described(&selected).await), None);
     assert_eq!(activity_finding(&described(&debug).await), None);
     assert_eq!(listed().await, Value::Null);
+
+    // The indexed sample is taken before checking heartbeat freshness.
+    // A stale active-status roster larger than the sample proves neither
+    // that the queue is unstaffed nor that it lacks the exact type.
+    database.execute("UPDATE workflow_worker_registrations SET last_heartbeat_at='2000-01-01 00:00:00' WHERE task_queue='payments'").await;
+    assert_eq!(activity_finding(&described(&selected).await), None);
+    assert_eq!(activity_finding(&described(&debug).await).unwrap()["code"],
+        "pending_activity_queue_without_active_pollers");
+    register_activity("matching-after-stale", json!(["Receipt"])).await;
+    assert_eq!(activity_finding(&described(&selected).await), None);
+    assert_eq!(activity_finding(&described(&debug).await), None);
+    assert_eq!(listed().await, Value::Null);
 }
 
 fn warnings(health: &Value) -> Vec<String> {

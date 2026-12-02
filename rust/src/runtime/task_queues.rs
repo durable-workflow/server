@@ -276,35 +276,37 @@ where
         stale_after: i64,
     ) -> Result<Option<Vec<Value>>> {
         const WORKER_LIMIT: usize = 10;
+        // Only the predicates in the namespace/queue/status index may
+        // precede LIMIT. Heartbeats and exact spelling are checked afterwards
+        // so stale or case-collating rows cannot force a longer index scan.
         macro_rules! pollers {
-            ($bytes:literal, $heartbeat:literal, $exact:literal) => {
-                concat!("SELECT worker_id,runtime,CASE WHEN ", $bytes,
+            ($bytes:literal) => {
+                concat!("SELECT namespace,task_queue,status,worker_id,runtime,last_heartbeat_at,CASE WHEN ", $bytes,
                     "<=4096 THEN supported_activity_types END AS supported_activity_types,",
                     "CASE WHEN ", $bytes, ">4096 THEN 1 ELSE 0 END AS types_over_budget ",
-                    "FROM workflow_worker_registrations WHERE namespace=$1 AND task_queue=$2 AND status='active' AND ",
-                    $heartbeat, ">$3", $exact, " LIMIT 11")
+                    "FROM workflow_worker_registrations WHERE namespace=$1 AND task_queue=$2 AND status='active' LIMIT 11")
             };
         }
-        let mysql = DB::PHP_CONNECTION == "mysql";
         let sql = match DB::PHP_CONNECTION {
-            "sqlite" => pollers!(
-                "LENGTH(CAST(supported_activity_types AS BLOB))",
-                "replace(replace(replace(last_heartbeat_at,'T',' '),'Z',''),'+00:00','')", ""
-            ),
-            "mysql" => pollers!("OCTET_LENGTH(CAST(supported_activity_types AS CHAR))", "last_heartbeat_at",
-                " AND BINARY namespace=BINARY $4 AND BINARY task_queue=BINARY $5 AND BINARY status='active'"),
-            _ => pollers!("OCTET_LENGTH(CAST(supported_activity_types AS TEXT))", "last_heartbeat_at", ""),
+            "sqlite" => pollers!("LENGTH(CAST(supported_activity_types AS BLOB))"),
+            "mysql" => pollers!("OCTET_LENGTH(CAST(supported_activity_types AS CHAR))"),
+            _ => pollers!("OCTET_LENGTH(CAST(supported_activity_types AS TEXT))"),
         };
         let cutoff = at - Duration::seconds(stale_after.max(1));
         let namespace = self.namespace.as_ref();
-        let query = Self::query(sql).bind(namespace).bind(queue).bind(DB::bind_time(cutoff));
-        let query = if mysql { query.bind(namespace).bind(queue) } else { query };
-        let rows = query.fetch_all(connection).await?;
+        let rows = Self::query(sql).bind(namespace).bind(queue).fetch_all(connection).await?;
         if rows.len() > WORKER_LIMIT {
             return Ok(None);
         }
         let mut active = Vec::with_capacity(rows.len());
         for row in &rows {
+            if DB::string(row, "namespace")? != namespace
+                || DB::string(row, "task_queue")? != queue
+                || DB::string(row, "status")? != "active"
+                || DB::optional_instant(row, "last_heartbeat_at")?.is_none_or(|seen| seen <= cutoff)
+            {
+                continue;
+            }
             if DB::number(row, "types_over_budget")? != 0 {
                 return Ok(None);
             }
