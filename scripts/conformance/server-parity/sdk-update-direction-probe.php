@@ -24,6 +24,9 @@ function sdkUpdateActorOpen(string $language, string $phase, array $fixture, arr
     }
     $proxyEnvironment = getenv();
     $proxyEnvironment['DW_PARITY_HTTP_REQUEST_ARRIVALS'] = $arrivals;
+    if ($language === 'python') {
+        $proxyEnvironment['DW_PARITY_HTTP_SINGLE_WORKFLOW_CLAIM'] = '1';
+    }
     $proxy = proc_open($proxyArguments, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $proxyPipes, null, $proxyEnvironment);
     if (! is_resource($proxy)) {
         unlink($journal);
