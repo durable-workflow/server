@@ -623,6 +623,38 @@ where
         Ok(activities)
     }
 
+    /// Describe only needs activity identity and current poller evidence.
+    pub(super) async fn pending_activity_findings(
+        &self,
+        tx: &mut Transaction<'_, DB>,
+        run: &DB::Row,
+        at: DateTime<Utc>,
+        stale_after: i64,
+    ) -> Result<Vec<Value>> {
+        let run_id = DB::string(run, "id")?;
+        let run_queue = trimmed(DB::optional_string(run, "queue")?);
+        let rows = Self::query("SELECT id,activity_type,queue FROM activity_executions WHERE workflow_run_id=$1 AND status='pending' ORDER BY started_at,sequence,id LIMIT 25")
+            .bind(run_id.as_str()).fetch_all(&mut **tx).await?;
+        let activities = rows.iter().map(|row| Ok(json!({
+            "activity_execution_id": DB::string(row, "id")?,
+            "activity_type": DB::optional_string(row, "activity_type")?,
+            "queue": trimmed(DB::optional_string(row, "queue")?).or_else(|| run_queue.clone()),
+            "status": "pending",
+        }))).collect::<Result<Vec<_>>>()?;
+        let queues: BTreeSet<_> = activities.iter().filter_map(|activity| activity["queue"].as_str()).collect();
+        if queues.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut roster = BTreeMap::new();
+        for queue in queues {
+            let pollers = self.activity_finding_pollers(&mut **tx, queue, at, stale_after).await?;
+            roster.insert(queue, pollers);
+        }
+        Ok(activity_routing_findings(&activities, |queue| {
+            roster.get(queue).and_then(Option::as_ref).map(|pollers| pollers.iter().collect())
+        }, true))
+    }
+
     /// `WorkflowRunDiagnostics::taskQueue` with diagnostic poller counts.
     async fn diagnostic_queue(&self, queue: &str, config: &QueryTaskConfig) -> Result<Value> {
         let mut detail = self.queue_detail(queue, config).await?;
@@ -1205,15 +1237,13 @@ fn pending_task_view(task: &Value) -> Value {
 
 /// `activePollers`: fresh pollers whose status is active.
 fn active_pollers(detail: &Value) -> Vec<&Value> {
-    detail["pollers"]
-        .as_array()
-        .map(|pollers| {
-            pollers
-                .iter()
-                .filter(|poller| poller["is_stale"] != true && poller.get("status").and_then(Value::as_str).unwrap_or("active") == "active")
-                .collect()
-        })
-        .unwrap_or_default()
+    fresh_pollers(detail["pollers"].as_array().map(Vec::as_slice).unwrap_or_default())
+}
+
+fn fresh_pollers(pollers: &[Value]) -> Vec<&Value> {
+    pollers.iter()
+        .filter(|poller| poller["is_stale"] != true && poller.get("status").and_then(Value::as_str).unwrap_or("active") == "active")
+        .collect()
 }
 
 fn strings(value: &Value) -> Vec<String> {
@@ -1298,13 +1328,23 @@ fn findings(payload: &Value) -> Vec<Value> {
             "compatibility_fleet_reason":task["compatibility_fleet_reason"]}));
     }
     let queues = &payload["activity_task_queues"];
+    findings.extend(activity_routing_findings(&activities, |queue| Some(active_pollers(&queues[queue])), false));
+    findings
+}
+
+fn activity_routing_findings<'a>(
+    activities: &[Value],
+    mut pollers_for: impl FnMut(&str) -> Option<Vec<&'a Value>>,
+    limit_type_previews: bool,
+) -> Vec<Value> {
+    let mut findings = Vec::new();
     let mut seen = BTreeSet::new();
-    for activity in &activities {
+    for activity in activities.iter().filter(|activity| activity["status"] == "pending") {
         let (Some(queue), Some(kind)) = (activity["queue"].as_str(), activity["activity_type"].as_str()) else { continue };
-        if !seen.insert(format!("{queue}|{kind}")) {
+        if !seen.insert((queue, kind)) {
             continue;
         }
-        let pollers = if queues[queue].is_object() { active_pollers(&queues[queue]) } else { vec![] };
+        let Some(pollers) = pollers_for(queue) else { continue };
         if pollers.is_empty() {
             findings.push(json!({"severity":"warning","code":"pending_activity_queue_without_active_pollers",
                 "message":format!("Activity [{kind}] is pending on task queue [{queue}], but that queue has no active pollers."),
@@ -1317,8 +1357,19 @@ fn findings(payload: &Value) -> Vec<Value> {
         findings.push(json!({"severity":"warning","code":"pending_activity_type_unsupported",
             "message":format!("Activity [{kind}] is pending on task queue [{queue}], but no active poller on that queue advertises that activity type."),
             "task_queue":queue,"activity_type":kind,"activity_execution_id":activity["activity_execution_id"],
-            "active_workers":pollers.iter().map(|poller| compact(json!({"worker_id":poller["worker_id"],"runtime":poller["runtime"],
-                "supported_activity_types":strings(&poller["supported_activity_types"])}))).collect::<Vec<_>>()}));
+            "active_workers":pollers.iter().map(|poller| {
+                let types = strings(&poller["supported_activity_types"]);
+                let count = types.len();
+                let limit = if limit_type_previews { FINDING_WORKFLOW_TYPE_LIMIT } else { count };
+                let mut worker = compact(json!({"worker_id":poller["worker_id"],"runtime":poller["runtime"],
+                    "supported_activity_types":types.into_iter().take(limit).collect::<Vec<_>>()}));
+                if count > limit {
+                    worker["supported_activity_type_count"] = json!(count);
+                    worker["supported_activity_type_limit"] = json!(limit);
+                    worker["supported_activity_types_truncated"] = json!(true);
+                }
+                worker
+            }).collect::<Vec<_>>()}));
     }
     findings
 }

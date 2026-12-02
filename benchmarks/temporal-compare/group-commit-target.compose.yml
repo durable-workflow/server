@@ -1,0 +1,4 @@
+services:
+  native-mysql:
+    environment:
+      DW_EXPERIMENTAL_V2_GROUP_COMMIT: "${DW_RACE_GROUP_COMMIT:?}"

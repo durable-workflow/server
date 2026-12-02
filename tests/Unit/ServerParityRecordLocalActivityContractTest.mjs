@@ -28,6 +28,17 @@ test('the normalizer\'s own answers on the reports as sent are accepted too', ()
   assert.deepStrictEqual(intended.reordered_attempts_report.response.errors, intended.invalid_retry_attempts.response.errors);
 });
 
+test('public portable failure metadata must agree with the durable payload', () => {
+  const withPortable = (kind, timeoutKind) => observation(state => {
+    const event = events(state, 'failed_run').find(event => event.event_type === 'ActivityTimedOut');
+    event.failure_type = kind;
+    event.timeout_kind = timeoutKind ?? event.payload.timeout_kind;
+  });
+  assert.deepStrictEqual(check(withPortable('ActivityTimedOut')), {scope: 'record_local_activity'});
+  assert.throws(() => check(withPortable('RuntimeException')), /portable failure type/);
+  assert.throws(() => check(withPortable('ActivityTimedOut', 'wrong-kind')), /portable timeout kind/);
+});
+
 test('embedded applications are explicitly inapplicable', () => {
   assert.deepStrictEqual(check({mode: 'embedded', record_local_activity:
     {applicable: false, reason: 'embedded_has_no_worker_protocol'}}), {scope: 'record_local_activity'});

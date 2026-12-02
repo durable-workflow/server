@@ -5233,9 +5233,8 @@ async fn terminal_activity_failures_resume_once_and_preserve_original_failure() 
             .map(|event| event["id"].as_str().filter(|id| !id.is_empty()).unwrap())
             .collect();
         assert_eq!(event_ids.len(), worker_events.len());
-        // Worker history retains event IDs/attribution and recorded_at;
-        // the control API returns these common fields plus the command
-        // principal, which these unauthenticated commands do not record.
+        // Both histories carry the same durable event payload. The public
+        // control view also exposes portable failure metadata.
         let control_events: Vec<_> = worker_events
             .iter()
             .map(|event| {
@@ -5245,7 +5244,14 @@ async fn terminal_activity_failures_resume_once_and_preserve_original_failure() 
                 })
             })
             .collect();
-        assert_eq!(json!(control_events), original);
+        let mut public_history = original.clone();
+        for event in public_history.as_array_mut().unwrap() {
+            if matches!(event["event_type"].as_str(), Some("ActivityFailed" | "ActivityRetryScheduled")) {
+                assert_eq!(event["failure_type"], "RuntimeException");
+                event.as_object_mut().unwrap().remove("failure_type");
+            }
+        }
+        assert_eq!(json!(control_events), public_history);
         let result = envelope(Payload::Long(9007199254740993));
         assert_eq!(
             finish_task(

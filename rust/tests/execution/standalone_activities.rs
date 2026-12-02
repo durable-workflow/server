@@ -146,6 +146,72 @@ async fn a_standalone_activity_failure_or_timeout_fails_its_host_run_like_php() 
     assert_eq!((workflow_failed["failure_category"].clone(), workflow_failed["exception_type"].clone()),
         (json!("timeout"), Value::Null), "{workflow_failed}");
     assert_eq!(workflow_failed["exception"]["trace"], json!([]), "{workflow_failed}");
+    let path = format!("/api/workflows/sa-3/runs/{}", timed["workflow_run_id"].as_str().unwrap());
+    let (status, describe) = request(&app, "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{describe}");
+    assert_eq!(describe["failure"]["failure_type"], "ActivityTimedOut");
+    assert_eq!(describe["failure"]["timeout_kind"], "schedule_to_start");
+    let (status, bundle) = request(&app, "GET", &format!("{path}/history/export"), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{bundle}");
+    assert_eq!(bundle["failures"][0]["failure_type"], "ActivityTimedOut");
+    assert_eq!(bundle["failures"][0]["timeout_kind"], "schedule_to_start");
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn portable_activity_failures_keep_the_recorded_class_and_replay_payload() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    for (id, worker_runtime, kind) in [
+        ("typed-rust", "rust", "ledger.period_closed"),
+        ("typed-php", "php", "App\\Exceptions\\LedgerPeriodClosed"),
+    ] {
+        let queue = id;
+        let (status, worker) = request(&app, "POST", "/api/worker/register", json!({
+            "worker_id": id, "task_queue": queue, "runtime": worker_runtime,
+            "supported_workflow_types": [], "supported_activity_types": ["greet"],
+        })).await;
+        assert_eq!(status, StatusCode::CREATED, "{worker}");
+        let (status, started) = start_activity(&app, json!({
+            "activity_id": id, "activity_type": "greet", "task_queue": queue,
+        })).await;
+        assert_eq!(status, StatusCode::CREATED, "{started}");
+        let (status, offered) = request(&app, "POST", "/api/worker/activity-tasks/poll", json!({
+            "worker_id": id, "task_queue": queue, "timeout_seconds": 0,
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{offered}");
+        let task = &offered["task"];
+        let path = format!("/api/worker/activity-tasks/{}/fail", task["task_id"].as_str().unwrap());
+        let (status, failed) = request(&app, "POST", &path, json!({
+            "lease_owner": task["lease_owner"], "activity_attempt_id": task["activity_attempt_id"],
+            "failure": {"type": kind, "message": "period closed"},
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{failed}");
+
+        let run = started["workflow_run_id"].as_str().unwrap();
+        let path = format!("/api/workflows/{id}/runs/{run}");
+        let (status, describe) = request(&app, "GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{describe}");
+        assert_eq!(describe["failure"]["failure_type"], kind);
+        assert_eq!(describe["failure"]["exception_class"], "RuntimeException");
+        assert_eq!(describe["failure"]["activity_failures"][0]["failure_type"], kind);
+
+        let (status, history) = request(&app, "GET", &format!("{path}/history"), Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{history}");
+        let event = history["events"].as_array().unwrap().iter().find(|event| event["event_type"] == "ActivityFailed").unwrap();
+        assert_eq!(event["failure_type"], kind);
+        assert_eq!(event["payload"]["exception_type"], kind);
+        assert!(event["payload"].get("failure_type").is_none());
+
+        let (status, bundle) = request(&app, "GET", &format!("{path}/history/export"), Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{bundle}");
+        assert_eq!(bundle["failures"][0]["failure_type"], kind);
+        assert_eq!(bundle["failures"][0]["exception_class"], "RuntimeException");
+        let exported = bundle["history_events"].as_array().unwrap().iter().find(|event| event["type"] == "ActivityFailed").unwrap();
+        assert_eq!(exported["payload"], event["payload"]);
+    }
     runtime.close().await;
     database.remove().await;
 }

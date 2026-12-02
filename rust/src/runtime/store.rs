@@ -1279,9 +1279,15 @@ where
         let public_events: Vec<Value> = events
             .into_iter()
             .map(|e| {
-                json!({"sequence": e["sequence"],
-            "event_type": e["event_type"], "timestamp": e["recorded_at"],
-            "principal": super::history_presentation::principal(&e["payload"]), "payload": e["payload"]})
+                let mut event = json!({"sequence": e["sequence"],
+                    "event_type": e["event_type"], "timestamp": e["recorded_at"],
+                    "principal": super::history_presentation::principal(&e["payload"]), "payload": e["payload"]});
+                if let Some(view) = super::failure_describe::activity_failure_view(
+                    e["event_type"].as_str().unwrap_or_default(), &e["payload"],
+                ) {
+                    view.write(&mut event);
+                }
+                event
             })
             .collect();
         // `HistoryController::show` reports the run's compatibility as
@@ -2161,29 +2167,33 @@ where
         queue: &str,
         include_received: bool,
     ) -> Result<()> {
-        Self::next_message_task(tx, run_id, queue, None, include_received).await.map(drop)
+        if Self::open_run_status(&Self::read_run_status(tx, run_id).await?) {
+            Self::next_message_task(tx, run_id, queue, None, include_received).await?;
+        }
+        Ok(())
     }
 
-    /// `PendingMessageTask::createForRun`: the run's next update or signal
-    /// task, when it is open, has no open workflow task and holds a message
-    /// that can advance it. The created task's id.
-    pub(super) async fn next_message_task(
+    async fn read_run_status(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<String> {
+        let run = Self::query("SELECT status FROM workflow_runs WHERE id=$1")
+            .bind(run_id)
+            .fetch_one(&mut **tx)
+            .await?;
+        DB::string(&run, "status")
+    }
+
+    fn open_run_status(status: &str) -> bool {
+        matches!(status, "pending" | "running" | "waiting")
+    }
+
+    /// The next update or signal task for a run already checked to be open.
+    /// The caller holds the transition through the check and task creation.
+    async fn next_message_task(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
         queue: &str,
         attempted: Option<&str>,
         include_received: bool,
     ) -> Result<Option<String>> {
-        let status = Self::query("SELECT status FROM workflow_runs WHERE id=$1")
-            .bind(run_id)
-            .fetch_one(&mut **tx)
-            .await?;
-        if !matches!(
-            DB::string(&status, "status")?.as_str(),
-            "pending" | "running" | "waiting"
-        ) {
-            return Ok(None);
-        }
         let open = Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
             .bind(run_id).fetch_one(&mut **tx).await?;
         if open != 0 {
@@ -2865,6 +2875,10 @@ where
                     let mut reads = None;
                     let current = match &fence {
                         Some(fence) => {
+                            #[cfg(all(test, debug_assertions))]
+                            if !first_probe && let Some(request) = &poll_request {
+                                super::poll_pauses::stop_at(&request.id, super::poll_pauses::PollPoint::WorkflowReadSlot).await;
+                            }
                             let Some(connection) = self.probe_reads(first_probe, deadline).await? else {
                                 return self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding).await
                                     .map(|answer| activity_server_time(kind, answer));
@@ -3036,6 +3050,10 @@ where
                 .fetch_optional(&mut *connection).await?.is_some()
         {
             return Ok(true);
+        }
+        #[cfg(all(test, debug_assertions))]
+        if kind == "activity" && let Some(request_id) = body["poll_request_id"].as_str() {
+            super::poll_pauses::stop_at(request_id, super::poll_pauses::PollPoint::ActivityReceiptRead).await;
         }
         // A paused queue has nothing to claim until it resumes (Server #577).
         if kind == "activity" && Self::activity_dispatch_paused(&mut *connection, self.namespace.as_ref(), queue).await? {
@@ -4079,7 +4097,7 @@ where
                         claim["history_after_sequence"] = json!(after);
                         claim["history_last_sequence"] = json!(last);
                     }
-                    Self::with_signal_sequences(&mut **tx, &run_id, &mut events).await?;
+                    Self::present_task_history(&mut **tx, &run_id, &DB::string(&task, "namespace")?, &mut events).await?;
                     let budget = Self::workflow_history_budget(
                         tx,
                         &run_id,
@@ -4293,7 +4311,7 @@ where
         Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds).await?;
         let run_id = DB::string(&task, "workflow_run_id")?;
         let (mut events, next) = Self::history_page_connection(&mut tx, &run_id, after, size).await?;
-        Self::with_signal_sequences(&mut tx, &run_id, &mut events).await?;
+        Self::present_task_history(&mut tx, &run_id, &DB::string(&task, "namespace")?, &mut events).await?;
         let run = Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1")
             .bind(&run_id)
             .fetch_one(&mut *tx)
@@ -5174,45 +5192,46 @@ where
             .bind(task_id)
             .execute(&mut *tx)
             .await?;
-        if let Some(successor) = Self::resume_undelivered_cancellation(&mut tx, &run_id, &task, &DB::string(&run, "queue")?).await? {
-            created.push(successor);
-        }
-        // PHP reports the run's next message task with the tasks the
-        // commands created.
-        // `createForRun($run, workflowSignalIdForTask($task), false)`.
-        let attempted = task_payload["workflow_signal_id"].as_str().or_else(|| task_payload["resume_source_id"].as_str())
-            .filter(|signal| !signal.is_empty());
-        if let Some(next) = Self::next_message_task(&mut tx, &run_id, &DB::string(&run, "queue")?, attempted, false).await? {
-            created.push(next);
-        }
-        let start_turn = start_turn.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(turn) = start_turn
-            && let Some(next) = Self::child_start_turn(&mut tx, &run_id, task_id, &DB::string(&run, "queue")?, turn).await?
-        {
-            created.push(next);
-        }
-        let completed_update = commands.iter().any(|command| command["type"] == "complete_update");
-        if (task_payload["resume_source_kind"] == "workflow_signal" || completed_update
-            || commands.iter().any(|command| command["type"] == "fail_update"))
-            && let Some(next) = Self::enqueue_condition_evaluation(
-                &mut tx, &run_id, &DB::string(&run, "queue")?, task_id, completed_update,
-            ).await?
-        {
-            created.push(next);
-        }
-        if let Some(wait_id) = confirmation.filter(|_| commands.is_empty())
-            && let Some(next) = Self::enqueue_confirmed_condition_replay(&mut tx, &run_id, &DB::string(&run, "queue")?, wait_id).await?
-        {
-            created.push(next);
+        // Commands and failure handling have finished changing the run status.
+        // The follow-up operations below only create tasks, under this same
+        // transition, so they and the completion response can share the read.
+        let mut run_status = Self::read_run_status(&mut tx, &run_id).await?;
+        if Self::open_run_status(&run_status) {
+            let queue = DB::string(&run, "queue")?;
+            if let Some(successor) = Self::resume_undelivered_cancellation(&mut tx, &run_id, &task, &queue).await? {
+                created.push(successor);
+            }
+            // PHP reports the run's next message task with the tasks the
+            // commands created.
+            let attempted = task_payload["workflow_signal_id"].as_str().or_else(|| task_payload["resume_source_id"].as_str())
+                .filter(|signal| !signal.is_empty());
+            if let Some(next) = Self::next_message_task(&mut tx, &run_id, &queue, attempted, false).await? {
+                created.push(next);
+            }
+            let start_turn = start_turn.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(turn) = start_turn
+                && let Some(next) = Self::child_start_turn(&mut tx, &run_id, task_id, &queue, turn).await?
+            {
+                created.push(next);
+            }
+            let completed_update = commands.iter().any(|command| command["type"] == "complete_update");
+            if (task_payload["resume_source_kind"] == "workflow_signal" || completed_update
+                || commands.iter().any(|command| command["type"] == "fail_update"))
+                && let Some(next) = Self::enqueue_condition_evaluation(
+                    &mut tx, &run_id, &queue, task_id, completed_update,
+                ).await?
+            {
+                created.push(next);
+            }
+            if let Some(wait_id) = confirmation.filter(|_| commands.is_empty())
+                && let Some(next) = Self::enqueue_confirmed_condition_replay(&mut tx, &run_id, &queue, wait_id).await?
+            {
+                created.push(next);
+            }
         }
         Self::record_completion(&mut tx, task_id, &json!({COMPLETION_RECEIPT: {COMPLETION_REQUEST_DIGEST: completion_request_digest(&body), "created_task_ids": created}})).await?;
         // PHP's executor leaves every run a completed task did not close
         // waiting, even when the task recorded only markers or side effects.
-        let current = Self::query("SELECT status FROM workflow_runs WHERE id=$1")
-            .bind(&run_id)
-            .fetch_one(&mut *tx)
-            .await?;
-        let mut run_status = DB::string(&current, "status")?;
         if matches!(run_status.as_str(), "pending" | "running") {
             Self::query("UPDATE workflow_runs SET status='waiting' WHERE id=$1 AND status IN ('pending','running')")
                 .bind(&run_id)
@@ -5250,7 +5269,9 @@ where
         // Server #1181: after every write of the completion, before the claim
         // records the boundary the worker's cache then holds.
         let tail = match tail {
-            Some(request) => Some(Self::continuation_tail(&mut tx, &run_id, request.after_sequence).await?),
+            Some(request) => Some(Self::continuation_tail(
+                &mut tx, &run_id, &DB::string(&task, "namespace")?, request.after_sequence,
+            ).await?),
             None => None,
         };
         if let Some(metrics) = sticky_metrics {
@@ -6959,6 +6980,20 @@ where
         "recorded_at": DB::optional_instant(&row,"recorded_at")?.map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)),
         "workflow_task_id": DB::optional_string(&row,"workflow_task_id")?, "workflow_command_id": DB::optional_string(&row,"workflow_command_id")?}),
         )
+    }
+
+    /// The worker uses each event's namespace to prove retained-claim
+    /// history. Initial polls, follow-up pages and tails share that shape.
+    pub(super) async fn present_task_history(
+        connection: &mut DB::Connection,
+        run_id: &str,
+        namespace: &str,
+        events: &mut [Value],
+    ) -> Result<()> {
+        for event in events.iter_mut() {
+            event["namespace"] = json!(namespace);
+        }
+        Self::with_signal_sequences(connection, run_id, events).await
     }
 
     /// A poll's whole history, read in bounded pages: published PHP sends
