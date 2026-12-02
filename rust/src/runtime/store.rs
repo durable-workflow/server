@@ -2790,6 +2790,10 @@ where
                     let mut reads = None;
                     let current = match &fence {
                         Some(fence) => {
+                            #[cfg(all(test, debug_assertions))]
+                            if !first_probe && let Some(request) = &poll_request {
+                                super::poll_pauses::stop_at(&request.id, super::poll_pauses::PollPoint::WorkflowReadSlot).await;
+                            }
                             let Some(connection) = self.probe_reads(first_probe, deadline).await? else {
                                 return self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding).await
                                     .map(|answer| activity_server_time(kind, answer));
@@ -2961,6 +2965,10 @@ where
                 .fetch_optional(&mut *connection).await?.is_some()
         {
             return Ok(true);
+        }
+        #[cfg(all(test, debug_assertions))]
+        if kind == "activity" && let Some(request_id) = body["poll_request_id"].as_str() {
+            super::poll_pauses::stop_at(request_id, super::poll_pauses::PollPoint::ActivityReceiptRead).await;
         }
         // A paused queue has nothing to claim until it resumes (Server #577).
         if kind == "activity" && Self::activity_dispatch_paused(&mut *connection, self.namespace.as_ref(), queue).await? {
