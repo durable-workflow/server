@@ -229,7 +229,7 @@ store_methods! {
         let prefix = if external_input { None } else { Some(Prefix::V1(through, last_id)) };
         let saved = tx.continuation_savepoint().await?;
         let mut answer = self.complete_activity_in(&mut tx, task_id, body, external.as_ref(), result.clone(), workflow_poll.clone(),
-            prefix).await?;
+            prefix, None).await?;
         #[cfg(test)]
         {
             let gate = self.test_continuation_gate.lock().expect("continuation test gate").take();
@@ -253,7 +253,7 @@ store_methods! {
             // afresh while retaining the original transition lock.
             tx.rollback_continuation(saved).await?;
             answer = self.complete_activity_in(&mut tx, task_id, receipt_body.clone(), external.as_ref(), result,
-                workflow_poll, None).await?;
+                workflow_poll, None, None).await?;
             declined(reason)
         } else {
             let workflow_task = selected["task_id"].as_str().expect("selected task identity");

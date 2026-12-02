@@ -309,7 +309,7 @@ store_methods! {
             }
             let task = self.claim_with_registration(tx, &poll.body, "workflow", &poll.protocol, poll.page, Some(&poll.request), Some(registration)).await?;
             if let Some(task) = task {
-                Self::remember_workflow_poll(tx, &poll.request, &json!({"task":task,"poll_status":"leased"})).await?;
+                // The claim already remembered the lease under this request ID.
                 Ok(Outcome::Leased(task))
             } else {
                 // Keep the kind binding, but no new ordinary empty answer:

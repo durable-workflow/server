@@ -647,11 +647,11 @@ async fn a_fault_after_the_nested_completion_leaves_the_ordinary_completion() {
     v2_worker(&app, registration("v2-receipt-fault")).await;
     let seeded = seed(&app, "v2-receipt-fault", "v2-receipt-fault", schedule()).await;
     match &database {
-        TestDatabase::Sqlite(_) => database.execute("CREATE TRIGGER continuation_receipt_fault BEFORE UPDATE ON dw_task_completions WHEN NEW.receipt LIKE '%activity_workflow_continuation_v2%' BEGIN SELECT RAISE(ABORT,'continuation receipt fault fixture'); END").await,
-        TestDatabase::MySql { .. } => database.execute("CREATE TRIGGER continuation_receipt_fault BEFORE UPDATE ON dw_task_completions FOR EACH ROW BEGIN IF CAST(NEW.receipt AS CHAR) LIKE '%activity_workflow_continuation_v2%' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='continuation receipt fault fixture'; END IF; END").await,
+        TestDatabase::Sqlite(_) => database.execute("CREATE TRIGGER continuation_receipt_fault BEFORE INSERT ON dw_task_completions WHEN NEW.receipt LIKE '%activity_workflow_continuation_v2%' BEGIN SELECT RAISE(ABORT,'continuation receipt fault fixture'); END").await,
+        TestDatabase::MySql { .. } => database.execute("CREATE TRIGGER continuation_receipt_fault BEFORE INSERT ON dw_task_completions FOR EACH ROW BEGIN IF CAST(NEW.receipt AS CHAR) LIKE '%activity_workflow_continuation_v2%' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='continuation receipt fault fixture'; END IF; END").await,
         TestDatabase::Postgres { .. } => {
             database.execute("CREATE FUNCTION continuation_receipt_fault_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.receipt::text LIKE '%activity_workflow_continuation_v2%' THEN RAISE EXCEPTION 'continuation receipt fault fixture'; END IF; RETURN NEW; END $$").await;
-            database.execute("CREATE TRIGGER continuation_receipt_fault BEFORE UPDATE ON dw_task_completions FOR EACH ROW EXECUTE FUNCTION continuation_receipt_fault_fn()").await;
+            database.execute("CREATE TRIGGER continuation_receipt_fault BEFORE INSERT ON dw_task_completions FOR EACH ROW EXECUTE FUNCTION continuation_receipt_fault_fn()").await;
         }
     }
     let events = history(&app, &seeded).await;
