@@ -36,8 +36,8 @@ that wait. The worker confirms the wait even when it has no new commands.
 The worker can send the confirmation on ordinary completion or on the
 retained-claim checkpoint that first commits work after the wait. Native
 also accepts it on a waiting-for-history report. A confirmation with no
-commands settles the wait, cancels its timeout, and schedules a follow-up
-task.
+commands settles the wait and cancels its timeout. The Server schedules a
+follow-up task if no workflow task is ready or leased.
 
 For timer, update, and activity-result tasks that pass a marked wait, the
 worker confirms the same way. The satisfaction preserves the prior clock
