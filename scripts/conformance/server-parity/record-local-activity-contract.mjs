@@ -71,6 +71,22 @@ export function checkRecordLocalActivity(fixture, observation, workflowId) {
     for (const step of steps) actual[step] = expected[step];
   }
   for (const [step, value] of Object.entries(expected)) {
+    // Native adds public failure metadata beside the event payload. Validate
+    // its derivation before comparing the shared fields to the older Server.
+    for (const event of actual[step]?.activity_events ?? []) {
+      if (!Object.hasOwn(event, 'failure_type')) continue;
+      const {event_type: kind, payload} = event;
+      assert.ok(['ActivityFailed', 'ActivityTimedOut', 'ActivityRetryScheduled'].includes(kind),
+        `record local activity ${step} portable failure event kind`);
+      const timedOut = kind === 'ActivityTimedOut'
+        || kind === 'ActivityRetryScheduled' && typeof payload.timeout_kind === 'string';
+      const failureType = timedOut ? 'ActivityTimedOut' : (payload.exception_type ?? payload.exception?.type);
+      assert.equal(event.failure_type, failureType, `record local activity ${step} portable failure type`);
+      assert.equal(event.timeout_kind, timedOut ? payload.timeout_kind : undefined,
+        `record local activity ${step} portable timeout kind`);
+      delete event.failure_type;
+      delete event.timeout_kind;
+    }
     assert.deepStrictEqual(actual[step], value, `record local activity ${step}`);
   }
   assert.deepStrictEqual(Object.keys(actual).sort(), Object.keys(expected).sort(), 'record local activity steps');

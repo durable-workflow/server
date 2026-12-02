@@ -350,6 +350,12 @@ where
             self.task_attention_for_run(&mut **tx, &run_id).await?
         };
         fields.insert("task_attention".into(), task_attention);
+        if !terminal {
+            let findings = self.pending_activity_findings(tx, run, now(), stale_after).await?;
+            if !findings.is_empty() {
+                fields.insert("findings".into(), json!(findings));
+            }
+        }
         fields.insert("search_attributes".into(), Self::typed_search_attributes(&mut **tx, &run_id).await?);
         let mut actions = actions(current, terminal, archived, query_servable);
         // Core workflow#990: the redrive decision redrive itself applies.
