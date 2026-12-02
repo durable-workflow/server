@@ -483,11 +483,23 @@ where
         let unavailable = || refuse(StatusCode::CONFLICT, "condition_wait_anchor_unavailable");
         let Some(budget) = budget else {
             // Omitting the policy on an anchored chain is a mismatch.
-            return if chain.iter().any(|wait| wait.policy().is_some() || wait.budget().is_some()) {
-                Err(mismatch())
-            } else {
-                Ok(OccurrenceAnchor::Legacy { open: chain.iter().any(|wait| wait.advanceable()) })
-            };
+            if chain.iter().any(|wait| wait.policy().is_some() || wait.budget().is_some()) {
+                return Err(mismatch());
+            }
+            let open = chain.iter().find(|wait| wait.advanceable());
+            if let Some(wait) = open && super::condition_resolution_clock::marked(command) {
+                // The original timer stays in place. A false wake may report
+                // its remaining time, with the same predicate identity.
+                let timeout = command["timeout_seconds"].as_i64();
+                let valid_timeout = match wait.timeout_seconds() {
+                    Some(original) => timeout.is_some_and(|seconds| (0..=original).contains(&seconds)),
+                    None => timeout.is_none(),
+                };
+                if !valid_timeout || wait.key() != key.as_deref() || wait.fingerprint() != fingerprint.as_deref() {
+                    return Err(super::condition_resolution_clock::mismatch());
+                }
+            }
+            return Ok(OccurrenceAnchor::Legacy { open: open.is_some() });
         };
         let Some(first) = chain.first() else {
             // The first open sets A from its own commit, so the remaining
