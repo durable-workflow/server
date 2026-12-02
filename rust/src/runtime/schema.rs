@@ -11,13 +11,50 @@ use tokio::sync::OnceCell;
 
 use super::{Result, refuse};
 
-pub(super) const VERSION: i64 = 20;
+pub(super) const VERSION: i64 = 21;
 
 fn migrator() -> &'static Migrator {
     static MIGRATOR: OnceLock<Migrator> = OnceLock::new();
     MIGRATOR.get_or_init(|| {
         Migrator::with_migrations(vec![Migration::new(
             VERSION,
+            "full frozen PHP schema, native worker incarnations, session holders, stream reclaim deadlines, service call deadlines, service admission counters and committed external payload deletions and task ready origins and poll expiry indexes and bound run command contracts and task queue activity dispatch pauses and keyed command intents and bounded schedule dispatch summaries and immutable external storage bindings and child supervisions across continue-as-new and maintenance scan indexes and workflow task lease loss and child summary checkpoints and same-run fence index and namespace activity defaults".into(),
+            MigrationType::Simple,
+            concat!(
+                include_str!("../../migrations/sqlite/0003_full_schema.sql"),
+                "\n",
+                include_str!("../../migrations/sqlite/0004_worker_incarnations.sql"),
+                "\n",
+                include_str!("../../migrations/sqlite/0005_worker_session_holders.sql"),
+                "\n",
+                include_str!("../../migrations/sqlite/0006_stream_reclaims.sql"),
+                "\n",
+                include_str!("../../migrations/sqlite/0007_service_calls.sql"),
+                "\n",
+                include_str!("../../migrations/sqlite/0008_external_payload_deletions.sql"),
+                "\n",
+                include_str!("../../migrations/sqlite/0009_task_ready_origin.sql"),
+                "\n",
+                include_str!("../../migrations/sqlite/0010_poll_expiry_indexes.sql"),
+                "\n",
+                include_str!("../../migrations/sqlite/0011_run_command_contracts.sql"),
+                "\n",
+                include_str!("../../migrations/sqlite/0012_task_queue_pauses.sql"),
+                "\n",
+                include_str!("../../migrations/sqlite/0013_command_intents.sql"), "\n", include_str!("../../migrations/sqlite/0014_schedule_dispatch_summary.sql"), "\n", include_str!("../../migrations/sqlite/0015_external_storage_bindings.sql"), "\n", include_str!("../../migrations/sqlite/0016_child_supervisions.sql"), "\n", include_str!("../../migrations/sqlite/0017_maintenance_scan_indexes.sql"), "\n", include_str!("../../migrations/sqlite/0018_workflow_task_lease_loss.sql"), "\n", include_str!("../../migrations/sqlite/0019_child_summary_checkpoints.sql"), "\n", include_str!("../../migrations/sqlite/0020_same_run_fence_index.sql"), "\n", include_str!("../../migrations/sqlite/0021_namespace_activity_defaults.sql")
+            )
+            .into_sql_str(),
+            false,
+        )])
+    })
+}
+
+// Preserve the released schema-20 bootstrap byte for byte.
+fn retained_v20_migrator() -> &'static Migrator {
+    static MIGRATOR: OnceLock<Migrator> = OnceLock::new();
+    MIGRATOR.get_or_init(|| {
+        Migrator::with_migrations(vec![Migration::new(
+            20,
             "full frozen PHP schema, native worker incarnations, session holders, stream reclaim deadlines, service call deadlines, service admission counters and committed external payload deletions and task ready origins and poll expiry indexes and bound run command contracts and task queue activity dispatch pauses and keyed command intents and bounded schedule dispatch summaries and immutable external storage bindings and child supervisions across continue-as-new and maintenance scan indexes and workflow task lease loss and child summary checkpoints and same-run fence index".into(),
             MigrationType::Simple,
             concat!(
@@ -283,6 +320,7 @@ fn earlier_migration(version: i64) -> Option<&'static Migration> {
     static V12: OnceLock<Migration> = OnceLock::new();
     static V13: OnceLock<Migration> = OnceLock::new();
     match version {
+        20 => retained_v20_migrator().iter().next(),
         19 => retained_v19_migrator().iter().next(),
         18 => retained_v18_migrator().iter().next(),
         17 => retained_v17_migrator().iter().next(),
@@ -474,6 +512,7 @@ fn earlier_migration(version: i64) -> Option<&'static Migration> {
 /// Each ends by moving the ownership marker to its own version.
 fn step(version: i64) -> Option<&'static str> {
     match version {
+        20 => Some(include_str!("../../migrations/sqlite/0021_namespace_activity_defaults.sql")),
         19 => Some(include_str!("../../migrations/sqlite/0020_same_run_fence_index.sql")),
         18 => Some(include_str!("../../migrations/sqlite/0019_child_summary_checkpoints.sql")),
         17 => Some(include_str!("../../migrations/sqlite/0018_workflow_task_lease_loss.sql")),
@@ -597,7 +636,7 @@ pub(super) fn native_relations_sql() -> Result<String> {
                 "\n",
                 include_str!("../../migrations/sqlite/0012_task_queue_pauses.sql"),
                 "\n",
-                include_str!("../../migrations/sqlite/0013_command_intents.sql"), "\n", include_str!("../../migrations/sqlite/0014_schedule_dispatch_summary.sql"), "\n", include_str!("../../migrations/sqlite/0015_external_storage_bindings.sql"), "\n", include_str!("../../migrations/sqlite/0016_child_supervisions.sql"), "\n", include_str!("../../migrations/sqlite/0017_maintenance_scan_indexes.sql"), "\n", include_str!("../../migrations/sqlite/0018_workflow_task_lease_loss.sql"), "\n", include_str!("../../migrations/sqlite/0019_child_summary_checkpoints.sql"), "\n", include_str!("../../migrations/sqlite/0020_same_run_fence_index.sql")
+                include_str!("../../migrations/sqlite/0013_command_intents.sql"), "\n", include_str!("../../migrations/sqlite/0014_schedule_dispatch_summary.sql"), "\n", include_str!("../../migrations/sqlite/0015_external_storage_bindings.sql"), "\n", include_str!("../../migrations/sqlite/0016_child_supervisions.sql"), "\n", include_str!("../../migrations/sqlite/0017_maintenance_scan_indexes.sql"), "\n", include_str!("../../migrations/sqlite/0018_workflow_task_lease_loss.sql"), "\n", include_str!("../../migrations/sqlite/0019_child_summary_checkpoints.sql"), "\n", include_str!("../../migrations/sqlite/0020_same_run_fence_index.sql"), "\n", include_str!("../../migrations/sqlite/0021_namespace_activity_defaults.sql")
         ),
     )
 }
@@ -737,6 +776,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn namespace_timeout_upgrade_leaves_existing_activity_policy_unset() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v20-timeout.sqlite");
+        let mut connection = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new().filename(&path).create_if_missing(true),
+        ).await.unwrap();
+        retained_v20_migrator().run(&mut connection).await.unwrap();
+        sqlx::query("INSERT INTO activity_executions(id,workflow_run_id,sequence,activity_class,activity_type,status) VALUES ('existing-activity','old-run',1,'activity','activity','pending')")
+            .execute(&mut connection).await.unwrap();
+        connection.close().await.unwrap();
+
+        let report = super::super::schema_upgrade::upgrade_sqlite(path.to_str().unwrap()).await.unwrap();
+        assert_eq!(report["from_schema_version"], 20);
+        assert_eq!(report["schema_version"], VERSION);
+        let pool = super::super::sqlite::open(path.to_str().unwrap()).await.unwrap();
+        let existing: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT retry_policy,activity_options,close_deadline_at FROM activity_executions WHERE id='existing-activity'",
+        ).fetch_one(&pool).await.unwrap();
+        assert_eq!(existing, (None, None, None));
+        let overrides: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dw_namespace_activity_defaults").fetch_one(&pool).await.unwrap();
+        assert_eq!(overrides, 0);
+        pool.close().await;
+    }
+
+    #[tokio::test]
     async fn version_19_upgrade_adds_the_run_fence_index_and_keeps_tasks() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("v19.sqlite");
@@ -753,7 +817,7 @@ mod tests {
 
         let report = super::super::schema_upgrade::upgrade_sqlite(path.to_str().unwrap()).await.unwrap();
         assert_eq!(report["from_schema_version"], 19);
-        assert_eq!(report["schema_version"], 20);
+        assert_eq!(report["schema_version"], VERSION);
         let pool = super::super::sqlite::open(path.to_str().unwrap()).await.unwrap();
         let kept: (String, i64) = sqlx::query_as("SELECT status,attempt_count FROM workflow_tasks WHERE id='kept-task'")
             .fetch_one(&pool).await.unwrap();

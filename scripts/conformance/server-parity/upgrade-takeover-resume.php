@@ -31,6 +31,11 @@ $expect = static function (array $response, int $status, string $operation) use 
 
     return $response[1];
 };
+// The taken-over namespace has its Native default without an override.
+$namespace = $expect($request('GET', '/api/namespaces/default'), 200, 'taken-over namespace');
+$check(($namespace['default_activity_start_to_close_timeout_seconds'] ?? null) === 3600,
+    'The taken-over namespace did not get the Native activity attempt default');
+
 // Complete events, keys sorted at every level: PHP-written history must read
 // exactly as PHP returned it before the takeover.
 $sorted = static function (mixed $value) use (&$sorted): mixed {

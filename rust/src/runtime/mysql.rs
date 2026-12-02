@@ -23,9 +23,10 @@ use std::{collections::BTreeMap, sync::OnceLock, time::Duration};
 /// MySQL 20 / MariaDB 19. Child summary checkpoints use MySQL 21 / MariaDB 20,
 /// the same-run fence index (server#1327) MySQL 22 / MariaDB 21, and the
 /// checkpoint catalog function's this-database trigger lookup (server#1339)
-/// MySQL 23 / MariaDB 22. `Flavor::version` selects the one a server needs.
-pub const MYSQL_VERSION: i64 = 23;
-pub const MARIADB_VERSION: i64 = 22;
+/// MySQL 23 / MariaDB 22. Namespace activity defaults use MySQL 24 /
+/// MariaDB 23. `Flavor::version` selects the one a server needs.
+pub const MYSQL_VERSION: i64 = 24;
+pub const MARIADB_VERSION: i64 = 23;
 type Catalog = Vec<(String, String)>;
 const CHILD_SUMMARY_CHECKPOINT_SCHEMA: &str = include_str!("../../migrations/mysql/0021_child_summary_checkpoints.sql");
 const CHILD_SUMMARY_CALL_INDEX: &str = "CREATE INDEX dw_child_calls_run_status_sequence ON workflow_child_calls(parent_workflow_run_id,status,sequence);";
@@ -70,6 +71,28 @@ impl Flavor {
         })
     }
     fn migrator(self) -> &'static Migrator {
+        static MYSQL: OnceLock<Migrator> = OnceLock::new();
+        static MARIA: OnceLock<Migrator> = OnceLock::new();
+        let slot = match self { Self::MySql => &MYSQL, Self::MariaDb => &MARIA };
+        slot.get_or_init(|| {
+            let previous = self.activity_defaults_predecessor();
+            let step = self.step(previous.version).expect("namespace activity defaults step");
+            let checkpoint_code = checkpoint_catalog::bootstrap_sql();
+            let relations = previous.sql.as_ref().strip_suffix(checkpoint_code)
+                .expect("compiled checkpoint code at the end of the bootstrap");
+            let sql = format!("{relations}\n{}\n{checkpoint_code}", step.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "));
+            let description = format!("{} and namespace activity defaults", previous.description);
+            let mut migrations = Migrator::with_migrations(vec![Migration::new(
+                self.version(), description.into(), MigrationType::Simple,
+                AssertSqlSafe(sql).into_sql_str(), false,
+            )]);
+            migrations.set_locking(false);
+            migrations
+        })
+    }
+
+    /// The released MySQL 23 / MariaDB 22 bootstrap and checksum.
+    fn retained_activity_defaults_predecessor(self) -> &'static Migrator {
         static MYSQL: OnceLock<Migrator> = OnceLock::new();
         static MARIA: OnceLock<Migrator> = OnceLock::new();
         let (slot, sql) = match self {
@@ -138,7 +161,7 @@ impl Flavor {
                 Self::MariaDb => "full frozen PHP schema, native worker incarnations, session holders, stream reclaim deadlines, service call deadlines, service admission counters and committed external payload deletions and task ready origins and poll expiry indexes and scoped dispatch index and bound run command contracts and task queue activity dispatch pauses and keyed command intents and bounded schedule dispatch summaries and immutable external storage bindings and child supervisions across continue-as-new and maintenance scan indexes and workflow task lease loss and child summary checkpoints and same-run fence index and child summary catalog lookup",
             };
             let mut migrations = Migrator::with_migrations(vec![Migration::new(
-                self.version(),
+                match self { Self::MySql => 23, Self::MariaDb => 22 },
                 description.into(),
                 MigrationType::Simple,
                 AssertSqlSafe(child_summary_checkpoint_bootstrap_sql(self.bootstrap_sql(sql))).into_sql_str(),
@@ -149,6 +172,10 @@ impl Flavor {
             migrations.set_locking(false);
             migrations
         })
+    }
+
+    fn activity_defaults_predecessor(self) -> &'static Migration {
+        self.retained_activity_defaults_predecessor().iter().next().expect("released MySQL migration")
     }
 
     /// The schema MySQL 22 / MariaDB 21 bootstrap, byte for byte: the
@@ -162,7 +189,7 @@ impl Flavor {
             Self::MariaDb => (&MARIA, 21, "full frozen PHP schema, native worker incarnations, session holders, stream reclaim deadlines, service call deadlines, service admission counters and committed external payload deletions and task ready origins and poll expiry indexes and scoped dispatch index and bound run command contracts and task queue activity dispatch pauses and keyed command intents and bounded schedule dispatch summaries and immutable external storage bindings and child supervisions across continue-as-new and maintenance scan indexes and workflow task lease loss and child summary checkpoints and same-run fence index"),
         };
         slot.get_or_init(|| {
-            let current: &str = self.migration().sql.as_ref();
+            let current: &str = self.activity_defaults_predecessor().sql.as_ref();
             let relations = current.strip_suffix(checkpoint_catalog::bootstrap_sql())
                 .expect("compiled checkpoint code at the end of the bootstrap");
             let sql = format!("{relations}{}", checkpoint_catalog::predecessor_bootstrap_sql());
@@ -679,8 +706,8 @@ impl Flavor {
     }
     fn expected(self) -> Result<Catalog> {
         Ok(serde_json::from_str(&canonical(match self {
-            Self::MySql => include_str!("../../migrations/mysql/0022_catalog.json"),
-            Self::MariaDb => include_str!("../../migrations/mariadb/0021_catalog.json"),
+            Self::MySql => include_str!("../../migrations/mysql/0024_catalog.json"),
+            Self::MariaDb => include_str!("../../migrations/mariadb/0023_catalog.json"),
         }))?)
     }
     /// The single native migration, which a takeover records as applied.
@@ -786,6 +813,8 @@ impl Flavor {
     static DISPATCH_MYSQL: OnceLock<Migration> = OnceLock::new();
     static DISPATCH_MARIADB: OnceLock<Migration> = OnceLock::new();
         match (self, version) {
+            (Self::MySql, 23) => Some((self.activity_defaults_predecessor(), include_str!("../../migrations/mysql/0022_catalog.json"))),
+            (Self::MariaDb, 22) => Some((self.activity_defaults_predecessor(), include_str!("../../migrations/mariadb/0021_catalog.json"))),
             (Self::MySql, 22) => self.retained_catalog_lookup_predecessor().iter().next().map(|migration| (migration, include_str!("../../migrations/mysql/0022_catalog.json"))),
             (Self::MariaDb, 21) => self.retained_catalog_lookup_predecessor().iter().next().map(|migration| (migration, include_str!("../../migrations/mariadb/0021_catalog.json"))),
             (Self::MySql, 21) => self.retained_fence_predecessor().iter().next().map(|migration| (migration, include_str!("../../migrations/mysql/0021_catalog.json"))),
@@ -1208,6 +1237,8 @@ impl Flavor {
     /// The step file that moves a native database from `version` to the next.
     fn step(self, version: i64) -> Option<&'static str> {
         match (self, version) {
+            (Self::MySql, 23) => Some(include_str!("../../migrations/mysql/0024_namespace_activity_defaults.sql")),
+            (Self::MariaDb, 22) => Some(include_str!("../../migrations/mariadb/0023_namespace_activity_defaults.sql")),
             (Self::MySql, 22) | (Self::MariaDb, 21) => Some(include_str!("../../migrations/mysql/0023_child_summary_catalog_lookup.sql")),
             (Self::MySql, 21) => Some(include_str!("../../migrations/mysql/0022_same_run_fence_index.sql")),
             (Self::MariaDb, 20) => Some(include_str!("../../migrations/mariadb/0021_same_run_fence_index.sql")),
@@ -1497,6 +1528,11 @@ async fn ensure_native_table(connection: &mut MySqlConnection, flavor: Flavor, s
         return Err(refuse(StatusCode::CONFLICT, "native_schema_catalog_mismatch"));
     }
     Ok(())
+}
+
+pub(super) async fn ensure_namespace_activity_defaults(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {
+    let previous = flavor.activity_defaults_predecessor().version;
+    ensure_native_table(connection, flavor, previous, "dw_namespace_activity_defaults").await
 }
 
 pub(super) async fn ensure_task_queue_pauses(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {
@@ -2138,6 +2174,11 @@ pub(super) async fn child_summary_checkpoint_ddl(connect_options: MySqlConnectOp
             if checksum.as_slice() != previous.checksum.as_ref() || ledger != [(*version, true, checksum.clone())] {
                 return Err(refused());
             }
+            // Older upgrades can pause for checkpoint privileges before the
+            // later namespace-default table has been created.
+            if *version <= child_summary_catalog_lookup_step(flavor) {
+                expected.retain(|(table, _)| table != "dw_namespace_activity_defaults");
+            }
         }
         engine if engine.starts_with(TAKEOVER_ENGINE)
             && *version == super::upgrade::takeover::MYSQL_FINAL_STEP
@@ -2351,7 +2392,9 @@ pub(super) async fn upgrade(connect_options: MySqlConnectOptions) -> Result<(&'s
             // lookup step. Under this marker that step has not started, so
             // only the exact predecessor function is accepted; a resumed
             // upgrade accepts a dropped one.
-            let code_matches = if from > child_summary_checkpoint_step(flavor) {
+            let code_matches = if from > child_summary_catalog_lookup_step(flavor) {
+                installed_code.complete()
+            } else if from > child_summary_checkpoint_step(flavor) {
                 installed_code.predecessor_routine && installed_code.awaiting_routine()
             } else {
                 installed_code.empty()
@@ -4581,12 +4624,12 @@ mod tests {
             (Flavor::MariaDb, 21, include_str!("../../migrations/mariadb/0021_checksum.txt")),
         ] {
             assert_eq!(child_summary_catalog_lookup_step(flavor), version);
-            assert_eq!(flavor.version(), version + 1);
+            assert_eq!(flavor.activity_defaults_predecessor().version, version + 1);
             let (retained, _) = flavor.earlier(version).unwrap();
             assert_eq!(retained.version, version);
             assert_eq!(checksum_hex(retained), pinned.trim());
             let previous: &str = retained.sql.as_ref();
-            let current: &str = flavor.migration().sql.as_ref();
+            let current: &str = flavor.activity_defaults_predecessor().sql.as_ref();
             assert_eq!(previous.matches(previous_body).count(), 1);
             assert_eq!(current.matches(current_body).count(), 1);
             assert_eq!(current.replace(current_body, previous_body), previous);
@@ -4611,9 +4654,11 @@ mod tests {
             assert!(flavor.step(version).unwrap().contains(RUN_FENCE_INDEX));
             let (_, catalog) = flavor.earlier(version).unwrap();
             let catalog: Catalog = serde_json::from_str(&canonical(catalog)).unwrap();
-            assert_eq!(before_run_fence(flavor, flavor.expected().unwrap()).unwrap(), catalog);
+            let (_, with_fence) = flavor.earlier(child_summary_catalog_lookup_step(flavor)).unwrap();
+            let with_fence: Catalog = serde_json::from_str(&canonical(with_fence)).unwrap();
+            assert_eq!(before_run_fence(flavor, with_fence).unwrap(), catalog);
         }
-        assert_eq!((Flavor::MySql.version(), Flavor::MariaDb.version()), (23, 22));
+        assert_eq!((Flavor::MySql.version(), Flavor::MariaDb.version()), (24, 23));
     }
 
     #[tokio::test]
@@ -4648,7 +4693,7 @@ mod tests {
 
     #[test]
     fn current_bootstraps_create_the_lease_loss_columns_once() {
-        assert_eq!((Flavor::MySql.version(), Flavor::MariaDb.version()), (23, 22));
+        assert_eq!((Flavor::MySql.version(), Flavor::MariaDb.version()), (24, 23));
         for flavor in [Flavor::MySql, Flavor::MariaDb] {
             let predecessor = task_lease_loss_step(flavor);
             let (retained, _) = flavor.earlier(predecessor).unwrap();
@@ -4660,6 +4705,31 @@ mod tests {
             }
             assert!(!current.contains(flavor.step(predecessor).unwrap().trim()));
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the existing disposable mysql source suite"]
+    async fn qualification_namespace_activity_defaults_upgrade_preserves_existing_rows() {
+        let db = Database::new().await;
+        let mut connection = db.connection().await;
+        let flavor = Flavor::detect(&mut connection).await.unwrap();
+        connection.close().await.unwrap();
+        let from = flavor.activity_defaults_predecessor().version;
+        retained_version_database(&db, from).await;
+        let mut connection = db.connection().await;
+        connection.execute("INSERT INTO dw_query_cache VALUES ('kept','original',1)").await.unwrap();
+        connection.close().await.unwrap();
+
+        assert_eq!(upgrade(db.options.clone()).await.unwrap(), (flavor.name(), from, flavor.version()));
+        MySqlStorage::check(db.options.clone()).await.unwrap();
+        let mut connection = db.connection().await;
+        let cache: String = sqlx::query_scalar("SELECT value FROM dw_query_cache WHERE `key`='kept'")
+            .fetch_one(&mut connection).await.unwrap();
+        let overrides: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dw_namespace_activity_defaults")
+            .fetch_one(&mut connection).await.unwrap();
+        assert_eq!((cache.as_str(), overrides), ("original", 0));
+        connection.close().await.unwrap();
+        db.remove().await;
     }
 
     #[tokio::test]

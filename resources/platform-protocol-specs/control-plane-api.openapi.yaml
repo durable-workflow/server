@@ -85,6 +85,11 @@ paths:
     post:
       tags: [namespaces]
       operationId: createNamespace
+      description: >
+        Native accepts default_activity_start_to_close_timeout_seconds as a
+        positive integer, or null to reset to 3600. The effective namespace
+        value applies to new remote activities without an explicit attempt,
+        total or heartbeat timeout.
       parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }]
       requestBody: { $ref: "#/components/requestBodies/JsonObject" }
       responses:
@@ -103,6 +108,11 @@ paths:
     put:
       tags: [namespaces]
       operationId: updateNamespace
+      description: >
+        Native accepts default_activity_start_to_close_timeout_seconds as a
+        positive integer, or null to reset to 3600. The effective namespace
+        value applies to new remote activities without an explicit attempt,
+        total or heartbeat timeout.
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/NamespacePath"
