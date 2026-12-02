@@ -2809,10 +2809,10 @@ where
             None
         };
         admission.finish().await;
-        // Only the first probe claims under the lock unconditionally. Later
-        // probes, on a same-node wake or a timed read that also observes
-        // other server processes, claim only after a lock-free read finds
-        // something to claim or refuse.
+        // Both waiting and immediate activity polls can prove their first
+        // probe empty when there is no receipt maintenance to perform.
+        let can_probe_activity_first = kind == "activity"
+            && (body.get("poll_request_id").is_none() || text(&body, "poll_request_id").is_ok());
         let mut first = true;
         let mut pace = super::poll_readiness::ReadPace::new();
         let worker_id = text(&body, "worker_id")?;
@@ -2836,12 +2836,26 @@ where
             // Register the notification before probing.
             let wake = self.wake.notified();
             let first_probe = std::mem::take(&mut first);
-            let (current, mut claimed) = match &poll_request {
-                Some(request) if first_probe => {
+            let first_activity_fence = fence.as_ref().filter(|_| first_probe && can_probe_activity_first
+                && !self.poll_sweeps.is_due(super::poll_sweeps::Kind::Receipts, self.poll_sweep_config.interval));
+            let (current, mut claimed) = match (&poll_request, first_activity_fence) {
+                (Some(request), _) if first_probe => {
                     match self.replay_or_claim(&body, kind, protocol_version, page, request, fence.as_ref(), claim_until).await? {
                         FirstProbe::Replayed(answer) => return replayed_poll(answer, encoding),
                         FirstProbe::Claimed(claimed) => (true, claimed),
                     }
+                }
+                (None, Some(fence)) => {
+                    let (current, ready) = self.first_activity_readiness(&body, fence, worker_id).await?;
+                    check_storage_admission()?;
+                    let claimed = if !current {
+                        Err(super::worker_poll_fence::stale_claim())
+                    } else if ready || self.poll_sweeps.is_due(super::poll_sweeps::Kind::Receipts, self.poll_sweep_config.interval) {
+                        self.claim(&body, kind, protocol_version, page, None, Some(fence), claim_until).await
+                    } else {
+                        Ok(None)
+                    };
+                    (current, claimed)
                 }
                 _ => {
                     // The probe's lock-free reads share one connection, back
@@ -2969,7 +2983,24 @@ where
         Ok(json!({"task": null, "poll_status": poll_status, "server_capabilities": capabilities()}))
     }
 
-    /// Whether a held workflow or activity poll should claim again.
+    /// A duplicate may lease between separate receipt and task reads. Check
+    /// both in one snapshot before returning an immediate empty answer.
+    async fn first_activity_readiness(
+        &self,
+        body: &Value,
+        fence: &super::worker_poll_fence::WorkerPollFence,
+        worker_id: &str,
+    ) -> Result<(bool, bool)> {
+        let mut connection = self.probe_connection().await?;
+        let mut read = DB::begin_repeatable_read_on(connection.get()).await?;
+        let current = self.worker_poll_fence_holds(&mut read, fence, worker_id).await?;
+        let ready = current && self.task_poll_ready(&mut read, body, "activity", None).await?;
+        read.commit().await?;
+        connection.finish().await;
+        Ok((current, ready))
+    }
+
+    /// Whether a workflow or activity poll should claim.
     async fn task_poll_ready(
         &self,
         connection: &mut DB::Connection,
@@ -5743,26 +5774,36 @@ where
         };
         let mut tx = self.begin().await?;
         let prefix = prefix.map(|(through, last_event_id)| super::continuation::Prefix::V1(through, last_event_id));
-        let mut response = self.complete_activity_in(&mut tx, task_id, body, external.as_ref(), result, workflow_poll, prefix).await?;
+        let mut response = self.complete_activity_in(&mut tx, task_id, body, external.as_ref(), result, workflow_poll, prefix, None).await?;
         tx.commit().await?;
         super::carried_polls::refresh_workflow_clock(&mut response);
         self.wake.notify_waiters();
         Ok(response)
     }
 
-    /// The ordinary activity mutation, under a caller-owned transition.
+    /// The ordinary activity mutation, under a caller-owned transition. The
+    /// v2 caller supplies the task from its receipt check and writes the final
+    /// receipt after deciding whether to accept the continuation.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn complete_activity_in(
         &self, tx: &mut Transaction<'_, DB>, task_id: &str, body: Value,
         external: Option<&super::external_resolution::PreparedExternal>, result: String,
         workflow_poll: Option<super::carried_polls::WorkflowPoll>, prefix: Option<super::continuation::Prefix<'_>>,
+        v2_task: Option<&DB::Row>,
     ) -> Result<Value> {
         let attempt_id = text(&body, "activity_attempt_id")?;
-        let task = self.task_row(tx, task_id).await?;
-        if DB::string(&task, "task_type")? != "activity" {
+        let fetched;
+        let task = match v2_task {
+            Some(task) => task,
+            None => {
+                fetched = self.task_row(tx, task_id).await?;
+                &fetched
+            }
+        };
+        if DB::string(task, "task_type")? != "activity" {
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
         }
-        Self::cancelled_activity_outcome(tx, &task, &body).await?;
+        Self::cancelled_activity_outcome(tx, task, &body).await?;
         // A repeat of the result that finished the attempt, identical or not,
         // gets published PHP's stale-attempt receipt below: the attempt is no
         // longer running. The published SDKs read that receipt, with its
@@ -5778,7 +5819,7 @@ where
         // an attempt that is no longer current is stale even after another
         // attempt finished the task.
         if DB::string(&attempt, "status")? != "running"
-            || DB::number(&attempt, "attempt_number")? != DB::number(&task, "attempt_count")?
+            || DB::number(&attempt, "attempt_number")? != DB::number(task, "attempt_count")?
         {
             // Published PHP's stale completion receipt: nothing is recorded,
             // and the owner of that attempt learns where its work stands.
@@ -5796,7 +5837,7 @@ where
                     None => Value::Null,
                 };
                 receipt["attempt_status"] = json!(DB::string(&attempt, "status")?);
-                receipt["task_status"] = json!(DB::string(&task, "status")?);
+                receipt["task_status"] = json!(DB::string(task, "status")?);
             }
             // Every worker answer carries PHP's protocol fields.
             receipt["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
@@ -5806,9 +5847,9 @@ where
                 response: receipt,
             });
         }
-        Self::closed_run_outcome(tx, &task, &body, "completed").await?;
-        Self::fence(&task, &body)?;
-        let run_id = DB::string(&task, "workflow_run_id")?;
+        Self::closed_run_outcome(tx, task, &body, "completed").await?;
+        Self::fence(task, &body)?;
+        let run_id = DB::string(task, "workflow_run_id")?;
         let activity_id = DB::string(&attempt, "activity_execution_id")?;
         let activity =
             Self::query("SELECT * FROM activity_executions WHERE id=$1 AND workflow_run_id=$2")
@@ -5829,7 +5870,7 @@ where
             Some(super::continuation::Prefix::V1(through, last_event_id)) => Some(DB::optional_document_row(&activity, "parallel_group_path")?.is_none()
                 && Self::continuation_prefix_holds(tx, &run_id, through, last_event_id).await?),
             Some(super::continuation::Prefix::V2(request)) => {
-                let decline = self.continuation_v2_decline(tx, &task, &run, &activity, request).await?;
+                let decline = self.continuation_v2_decline(tx, task, &run, &activity, request).await?;
                 v2_decline = Some(decline);
                 Some(decline.is_none())
             }
@@ -5854,10 +5895,10 @@ where
         payload["result"] = wire(&result);
         payload["payload_codec"] = json!("avro");
         payload["task"] = json!({"id":task_id,"type":"activity","status":"leased",
-            "repair_count":DB::number(&task,"repair_count")?,
-            "available_at":DB::optional_instant(&task,"available_at")?,"leased_at":DB::optional_instant(&task,"leased_at")?,
-            "lease_owner":DB::optional_string(&task,"lease_owner")?,"lease_expires_at":DB::optional_instant(&task,"lease_expires_at")?,
-            "attempt_count":DB::number(&task,"attempt_count")?,"queue":DB::string(&task,"queue")?,"connection":DB::PHP_CONNECTION});
+            "repair_count":DB::number(task,"repair_count")?,
+            "available_at":DB::optional_instant(task,"available_at")?,"leased_at":DB::optional_instant(task,"leased_at")?,
+            "lease_owner":DB::optional_string(task,"lease_owner")?,"lease_expires_at":DB::optional_instant(task,"lease_expires_at")?,
+            "attempt_count":DB::number(task,"attempt_count")?,"queue":DB::string(task,"queue")?,"connection":DB::PHP_CONNECTION});
         Self::append(
             tx,
             &run_id,
@@ -5889,7 +5930,9 @@ where
             .bind(task_id)
             .execute(&mut **tx)
             .await?;
-        Self::record_completion(tx, task_id, &body).await?;
+        if v2_task.is_none() {
+            Self::record_completion(tx, task_id, &body).await?;
+        }
         // A standalone activity's host run closes with its result.
         let closed = run_closed
             || Self::close_standalone_host(tx, &run_id, super::standalone_activities::HostClose::Completed { output: &result }).await?;
@@ -5915,7 +5958,7 @@ where
         };
         tx.claim_without_history = tx.claim_only.is_some() && v2_decline.is_some();
         let carried = match workflow_poll.as_ref() {
-            Some(poll) => self.claim_carried_workflow(tx, poll, &DB::string(&task, "lease_owner")?).await?,
+            Some(poll) => self.claim_carried_workflow(tx, poll, &DB::string(task, "lease_owner")?).await?,
             None => super::carried_polls::Outcome::Declined,
         };
         tx.claim_only = None;
