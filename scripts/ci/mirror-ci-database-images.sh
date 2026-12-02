@@ -11,6 +11,11 @@ case "$mode" in
            "${GITHUB_REF:-}" == refs/heads/main && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch ]] || {
             echo 'Registry operations require the Server main manual workflow.' >&2; exit 2;
         }
+        [[ "${GITHUB_RUN_ID:-}" =~ ^[0-9]+$ && "${GITHUB_RUN_ATTEMPT:-}" =~ ^[0-9]+$ &&
+           "${GITHUB_JOB:-}" == "$mode" &&
+           "${RESOURCE_SCOPE:-}" == "server-ci-database-copy-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" ]] || {
+            echo 'Registry operations require the exact run, attempt and job scope.' >&2; exit 2;
+        }
         ;;
     *) echo 'Expected plan, publish or verify.' >&2; exit 2 ;;
 esac
@@ -18,7 +23,7 @@ esac
 run_copy_tool() {
     local input=()
     if [[ "$1" == login ]]; then input=(--interactive); fi
-    docker run --rm "${input[@]}" --pull never --name server-ci-database-copy \
+    docker run --rm "${input[@]}" --pull never --name "$RESOURCE_SCOPE" \
         --mount "type=bind,source=$scratch,target=/mirror" --entrypoint /usr/bin/skopeo "$copy_image" "$@"
 }
 
