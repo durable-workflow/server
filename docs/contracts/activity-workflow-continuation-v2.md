@@ -3,16 +3,16 @@
 This is the native contract for
 [Server #1181](https://github.com/durable-workflow/server/issues/1181).
 
-**Status:** implemented in the native Server (next release), which advertises
-the `v2` member described below. Continuations stay default-off in every SDK
-until the [Qualification](#qualification) benchmark passes. Source references
-are to `rust/src/runtime/` on `main`.
+**Status:** Native Server advertises the `v2` member described below. The
+[published qualification](https://github.com/durable-workflow/server/issues/1181#issuecomment-7236357754)
+verified the PHP worker's explicit opt-in. [Server #1435](https://github.com/durable-workflow/server/issues/1435)
+tracks qualification of the negotiated default. Source references are to
+`rust/src/runtime/` on `main`.
 
 Version 1 (`activity_workflow_continuation` v1,
 [#1078](https://github.com/durable-workflow/server/issues/1078)) stays served
 unchanged. Version 2 is a separate capability version that a worker selects per
-request. Continuations of either version stay default-off in every SDK until
-the qualification in [Qualification](#qualification) passes.
+request.
 
 ## Why v2 exists
 
@@ -83,14 +83,22 @@ A worker uses v2 only when all of the following hold.
 - The worker's registration lists `sticky_execution` and `sticky_history_suffix`,
   and the manifest supports `sticky_execution` (the checks in
   `sticky_execution::registration_supports` and `takes_suffixes`).
-- The SDK's continuation option is enabled. It defaults to off.
+- The SDK's continuation policy permits v2. In the negotiated-default policy
+  tracked by #1435, an omitted option selects v2 when the other conditions
+  hold. An explicit disable selects ordinary completion. An explicit enable
+  retains opt-in eligibility for v1.
 
-A malformed `v2` member disables v2 for that worker. It does not disable v1.
-A Server without the `v2` member refuses a version-2 continuation with `422
-unsupported_continuation_version` before any write (`continuation::parse`), so
-a worker that sends v2 to an older Server loses nothing. No worker protocol
-version change is needed. The capability and the request member carry the
-version.
+A malformed `v2` member makes v2 unavailable. Workers using the negotiated
+default then use ordinary completion.
+
+Pre-v2 Native Server releases such as 3.30.0 evaluate the v1 field shape first.
+A v2-shaped request includes `sticky_cache`, which that parser refuses with
+`422 invalid_continuation` before any write. If a worker reaches an older
+peer with stale capability data, it uses ordinary completion after this
+refusal and refreshes the peer capability on the next poll. Current Native
+Server returns `422 unsupported_continuation_version` for an unrecognized
+version in an otherwise recognized field shape. The capability and request
+member carry the version.
 
 ### Worker opt-in per request
 
@@ -603,10 +611,9 @@ COMMITs per workflow than off. The design expects one write transaction per
 step instead of two. That is a hypothesis for the benchmark to test, not a
 claim.
 
-Until the benchmark passes, continuations stay default-off in sdk-php. The
-documentation keeps saying that enabling them costs throughput. The sdk-php
-consumer lands in the same release window as the Server implementation.
-Retiring v1 is a separate decision after v2 qualifies.
+The [published opt-in benchmark](https://github.com/durable-workflow/server/issues/1181#issuecomment-7236357754)
+passed this qualification. The negotiated-default rollout and its mixed-version
+checks are tracked in #1435.
 
 ## Resolved during implementation
 
@@ -616,9 +623,9 @@ Retiring v1 is a separate decision after v2 qualifies.
   before anything commits.
 - **Routing.** Every continuation whose `version` is the integer `2` takes the
   v2 parser, so a version-2 request without `sticky_cache`, or otherwise
-  malformed, gets `422 invalid_continuation`. `unsupported_continuation_version`
-  is kept for versions the Server does not implement and for non-integer
-  versions, as v1 answers them.
+  malformed, gets `422 invalid_continuation`. Requests that reach the v1 parser
+  first pass its field check. `unsupported_continuation_version` applies to an
+  unrecognized version at that next check.
 - **The leased activity's tail.** Before it speculates on the activity an
   answer leased, an SDK checks that the tail ends in that activity's
   `ActivityStarted` (its `activity_attempt_id`). If it does not, for example

@@ -10,8 +10,10 @@ use axum::{
     middleware::Next,
     response::Response,
 };
+use serde::{Deserialize, Deserializer, de::{MapAccess, SeqAccess, Visitor}};
 use serde_json::{Value, json};
 use futures_util::{StreamExt, stream};
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -197,13 +199,8 @@ fn json_media_type(content_type: Option<&str>) -> bool {
 /// PHP's `json_last_error_msg()` after `json_decode` of the body, or `None`
 /// for valid JSON. PHP's default depth, 512, admits 511 levels of nesting.
 fn json_error(bytes: &[u8]) -> Option<&'static str> {
-    // Skipping a value leaves escapes and UTF-8 unchecked, so decode it.
-    let error = serde_json::from_slice::<Value>(bytes).err()?;
-    let message = error.to_string();
+    let message = super::json_body::from_slice::<DiscardJson>(bytes).err()?.to_string();
     Some(if message.contains("recursion limit exceeded") {
-        if depth(bytes) <= super::json_body::PHP_MAX_DEPTH {
-            return None;
-        }
         "Maximum stack depth exceeded"
     } else if message.contains("control character") {
         "Control character error, possibly incorrectly encoded"
@@ -214,6 +211,41 @@ fn json_error(bytes: &[u8]) -> Option<&'static str> {
     } else {
         "Syntax error"
     })
+}
+
+/// Validate every token, including string escapes and UTF-8, without
+/// collecting arrays, objects, or their contents into a value tree.
+struct DiscardJson;
+
+impl<'de> Deserialize<'de> for DiscardJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Self)
+    }
+}
+
+impl<'de> Visitor<'de> for DiscardJson {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> { Ok(self) }
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> { Ok(self) }
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> { Ok(self) }
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> { Ok(self) }
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> { Ok(self) }
+    fn visit_unit<E>(self) -> Result<Self, E> { Ok(self) }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Self, A::Error> {
+        while sequence.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+        while map.next_entry::<Self, Self>()?.is_some() {}
+        Ok(self)
+    }
 }
 
 /// The deepest array or object nesting, outside strings.
@@ -250,8 +282,11 @@ mod tests {
     fn errors_name_php_s_json_failures() {
         assert_eq!(json_error(br#"{"a":1}"#), None);
         assert_eq!(json_error(b"\"text\""), None);
+        assert_eq!(json_error(br#"{"\u0061":[null,true,false,-1,0,1.25,{"key":"text"}]}"#), None);
         assert_eq!(json_error(br#"{"a":"#), Some("Syntax error"));
         assert_eq!(json_error(b"   "), Some("Syntax error"));
+        assert_eq!(json_error(br#"{"a":1} false"#), Some("Syntax error"));
+        assert_eq!(json_error(br#"{"\q":1}"#), Some("Syntax error"));
         assert_eq!(json_error(b"{\"a\":\"\x01\"}"), Some("Control character error, possibly incorrectly encoded"));
         assert_eq!(json_error(br#"{"a":"\ud800"}"#), Some("Single unpaired UTF-16 surrogate in unicode escape"));
         assert_eq!(json_error(br#"{"a":"\udc00"}"#), Some("Single unpaired UTF-16 surrogate in unicode escape"));
