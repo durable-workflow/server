@@ -9,6 +9,7 @@ pub(super) struct GroupCommitGate {
     pub(super) abort: bool,
 }
 
+#[derive(Clone)]
 struct SeededTurn {
     task_id: String,
     body: Value,
@@ -145,6 +146,10 @@ store_methods! {
             for index in 0..3 {
                 fixtures.push(store.seed_v2_turn(&format!("fifo-{abort}-{index}"), 0).await);
             }
+            // An exact retry must see the first member's receipt only after
+            // that member has run. It cannot record another continuation.
+            let retry_index = fixtures.len();
+            fixtures.push(fixtures[0].clone());
             let ids: Vec<_> = fixtures.iter().map(|fixture| fixture.task_id.clone()).collect();
             let holder = store.queue_transition().await.unwrap();
             let gate = Arc::new(super::commit_handoff_tests::CommitGate::default());
@@ -178,6 +183,7 @@ store_methods! {
                 assert_eq!(store.staged_v2_receipt_count(id).await, 0);
             }
             gate.resume.notify_one();
+            let mut first = None;
             for (index, (task, id)) in tasks.into_iter().zip(ids).enumerate() {
                 let outcome = task.await.unwrap();
                 if abort {
@@ -187,7 +193,15 @@ store_methods! {
                 } else {
                     let answer = outcome.unwrap();
                     assert_eq!(answer["continuation"]["outcome"], "accepted", "{answer}");
-                    assert_eq!(answer["recorded"], true);
+                    assert_eq!(answer["recorded"], index != retry_index, "{answer}");
+                    let next = answer["activity_poll"]["answer"]["task"]["task_id"].as_str().unwrap();
+                    if index == 0 {
+                        first = Some((answer["continuation"].clone(), next.to_owned()));
+                    } else if index == retry_index {
+                        let (continuation, task_id) = first.as_ref().unwrap();
+                        assert_eq!(&answer["continuation"], continuation);
+                        assert_eq!(next, task_id);
+                    }
                 }
                 assert_eq!(store.staged_v2_receipt_count(&id).await, i64::from(!abort && index != 1));
             }
