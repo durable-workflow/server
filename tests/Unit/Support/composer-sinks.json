@@ -37,14 +37,12 @@
     },
     {
       "path": ".github/workflows/phpunit-feature.yml",
-      "line": "-v \"$PWD:/app\" -w /app composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee",
+      "line": "bash scripts/ci/run-composer.sh --rm -v \"$PWD:/app\" -w /app --",
       "count": 1,
-      "confinement": "Pinned Composer 2.10.3 image; PinnedComposerImageTest checks its CA store.",
+      "confinement": "The Composer wrapper uses the pinned image with the fixed Brotli decoder and checked CA pair and retries transient archive downloads.",
       "guards": [
         {
-          "type": "pinned-reference",
-          "line": null,
-          "distance": null
+          "type": "composer-wrapper"
         }
       ]
     },
