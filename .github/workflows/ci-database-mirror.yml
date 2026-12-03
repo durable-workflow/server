@@ -1,4 +1,4 @@
-name: Mirror pinned CI database images
+name: Mirror pinned CI images
 
 on:
   workflow_dispatch:

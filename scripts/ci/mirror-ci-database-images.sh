@@ -53,8 +53,8 @@ fi
 
 while IFS=$'\t' read -r image digest extra; do
     case "$image" in
-        mariadb|mysql|postgres) ;;
-        *) echo 'Unexpected database image name.' >&2; exit 2 ;;
+        mariadb|mysql|postgres|python) ;;
+        *) echo 'Unexpected CI image name.' >&2; exit 2 ;;
     esac
     [[ -z "$extra" && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'Expected a single SHA-256 image digest.' >&2; exit 2; }
     source="docker.io/library/$image@$digest"
