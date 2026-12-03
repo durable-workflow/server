@@ -33,7 +33,10 @@ out=$2
 case "$mode" in fresh|repair) ;; *) echo "unknown mode: $mode" >&2; exit 2 ;; esac
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 : "${RESOURCE_SCOPE:?RESOURCE_SCOPE must be unique to this job}"
-[[ "$RESOURCE_SCOPE" == "${DW_BACKUP_SCOPE_PREFIX:-dw-mysql-backup}-${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}-${GITHUB_JOB:?}-$mode" ]]
+# Container names are database host names: keep the longest one a valid
+# DNS label (63 characters).
+(( ${#RESOURCE_SCOPE} + 7 <= 63 )) || { echo "RESOURCE_SCOPE is too long for a host name" >&2; exit 2; }
+[[ "$RESOURCE_SCOPE" == "${DW_BACKUP_SCOPE_PREFIX:-dw-backup}-${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}-${GITHUB_JOB:?}-$mode" ]]
 mysql_image=${MYSQL_IMAGE:?MYSQL_IMAGE must name a MySQL image by digest}
 runner_image=${NATIVE_RUST_IMAGE:?NATIVE_RUST_IMAGE must name the image SERVER_BIN runs in}
 server=$(realpath "${SERVER_BIN:?SERVER_BIN must name a native server executable}")

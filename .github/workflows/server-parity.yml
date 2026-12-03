@@ -1368,7 +1368,7 @@ jobs:
       matrix:
         mode: [fresh, repair]
     env:
-      RESOURCE_SCOPE: dw-mysql-backup-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.mode }}
+      RESOURCE_SCOPE: dw-backup-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.mode }}
       MYSQL_IMAGE: mirror.gcr.io/library/mysql@sha256:a81d043930e51745522bd5c430961cf8286f0a23f0a9a2a6e0108f7ea71b0902
       PREIMAGE_IMAGE: ghcr.io/durable-workflow/server@sha256:c23dd7b7e288fab2c69d04e6e837998d3f4684e4140a02247d8db16aa5097ec0
     steps:
