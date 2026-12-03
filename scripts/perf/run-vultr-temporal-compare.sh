@@ -29,6 +29,7 @@ TARGET_PLAN="${DW_RACE_TARGET_PLAN:-vhp-2c-4gb-amd}"
 DRIVER_PLAN="vhp-4c-8gb-amd"
 OS_ID="${VULTR_PERF_OS_ID:-2284}"
 DRY_RUN="${DW_RACE_DRY_RUN:-0}"
+DRY_RUN_BUSY_TARGETS="${DW_RACE_DRY_RUN_BUSY_TARGETS:-0}"
 MAX_VM_MINUTES="${DW_RACE_MAX_VM_MINUTES:-180}"
 MAX_SPEND_USD="${DW_RACE_MAX_SPEND_USD:-0.35}"
 RACES="${DW_RACE_RACES:-five-steps,five-local-steps}"
@@ -78,6 +79,9 @@ if [[ "$MODE" != race && "$MODE" != cleanup ]]; then
 fi
 if [[ "$DRY_RUN" != 0 && "$DRY_RUN" != 1 ]]; then
   fail_input "DW_RACE_DRY_RUN must be 0 or 1."
+fi
+if [[ ! "$DRY_RUN_BUSY_TARGETS" =~ ^[012]$ || ( "$DRY_RUN" != 1 && "$DRY_RUN_BUSY_TARGETS" != 0 ) ]]; then
+  fail_input "Simulated busy targets require a dry run and a count from 0 to 2."
 fi
 if [[ "$DRY_RUN" != 1 ]]; then
   : "${VULTR_API_KEY:?VULTR_API_KEY is required}"
@@ -170,7 +174,10 @@ if [[ "$MODE" == race ]]; then
   # Vultr bills by the hour: count every started hour.
   billed_hours=$(((MAX_VM_MINUTES + 59) / 60))
   expected_hours=$(((EXPECTED_MINUTES + 59) / 60))
-  WORST_CASE_USD=$(awk -v t="$target_price" -v d="$driver_price" -v h="$billed_hours" 'BEGIN { printf "%.3f", (t + d) * h }')
+  # A sequential replacement shares the original VM deadline. Separate
+  # hourly rounding can add at most one billed target hour.
+  WORST_CASE_USD=$(awk -v t="$target_price" -v d="$driver_price" -v h="$billed_hours" -v r="$INSTANCE_TRANSITION_ABBA" \
+    'BEGIN { printf "%.3f", (t + d) * h + t * r }')
   EXPECTED_USD=$(awk -v t="$target_price" -v d="$driver_price" -v h="$expected_hours" 'BEGIN { printf "%.3f", (t + d) * h }')
   cat <<EOF
 Cost plan for $RUN_LABEL (prices: https://www.vultr.com/pricing/, read 2026-11-26):
@@ -179,6 +186,9 @@ Cost plan for $RUN_LABEL (prices: https://www.vultr.com/pricing/, read 2026-11-2
   worst case: VM lifetime cap $MAX_VM_MINUTES min -> $billed_hours billed h -> \$$WORST_CASE_USD (limit \$$MAX_SPEND_USD)
   enforcement: remote work stops $((COPY_MINUTES + TEARDOWN_MINUTES)) min before the cap; deletion is verified by the cap and at least $JOB_MARGIN_MINUTES min before the ${JOB_TIMEOUT_MINUTES}-min job timeout
 EOF
+  if [[ "$INSTANCE_TRANSITION_ABBA" == 1 ]]; then
+    printf '  one possible replacement adds one billed target hour ($%s) to the worst case\n' "$target_price"
+  fi
   if awk -v w="$WORST_CASE_USD" -v m="$MAX_SPEND_USD" 'BEGIN { exit !(w > m) }'; then
     fail_input "Refusing to start: worst-case cost \$$WORST_CASE_USD exceeds DW_RACE_MAX_SPEND_USD=\$$MAX_SPEND_USD."
   fi
@@ -503,6 +513,25 @@ runcmd:
   - ufw --force enable
   - systemctl reload ssh
 EOF
+if [[ "$INSTANCE_TRANSITION_ABBA" == 1 ]]; then
+  # Keep Ubuntu package maintenance from starting midway through the manual
+  # comparison. Wait for any transaction already underway to finish.
+  cat >> "$cloud_init" <<'EOF'
+bootcmd:
+  - [timeout, "60", systemctl, disable, --now, unattended-upgrades.service, apt-daily.timer, apt-daily-upgrade.timer]
+  - |
+    timeout --kill-after=5 120 bash -euo pipefail -c '
+      while :; do
+        locks=$(lslocks --raw --noheadings --output PATH)
+        if ! systemctl is-active --quiet apt-daily.service apt-daily-upgrade.service \
+          && ! grep -Eq "^/var/(lib/(dpkg|apt/lists)|cache/apt/archives)/(lock|lock-frontend)$|^/var/lib/apt/daily_lock$" <<<"$locks"; then
+          exit 0
+        fi
+        sleep 2
+      done
+    '
+EOF
+fi
 
 # Deadlines, fixed before anything is created. VM_END: both VMs deleted and
 # verified. WORK_END: the last SSH or scp call ends. RACE_END: the race ends,
@@ -582,12 +611,13 @@ read -r TARGET_PRIVATE TARGET_MAC <<<"$(private_address "$TARGET_ID")"
 read -r DRIVER_PRIVATE DRIVER_MAC <<<"$(private_address "$DRIVER_ID")"
 log "Target $TARGET_ID private $TARGET_PRIVATE; driver $DRIVER_ID private $DRIVER_PRIVATE"
 
-if [[ "$DRY_RUN" == 1 ]]; then
-  experiment_flag=""
+describe_dry_run() {
+  local experiment_flag=""
   if [[ "$GROUP_COMMIT_ABBA" == 1 ]]; then
     experiment_flag=" --group-commit-abba --cargo-build-jobs 2"
   elif [[ "$INSTANCE_TRANSITION_ABBA" == 1 ]]; then
     experiment_flag=" --instance-transition-abba --cargo-build-jobs 2"
+    log "DRY-RUN manual startup: pause guest package timers, drain existing package work, and check target idle CPU with at most one replacement."
   fi
   cat >&2 <<EOF
 DRY-RUN remote steps (no SSH in a dry run):
@@ -603,8 +633,7 @@ DRY-RUN remote steps (no SSH in a dry run):
   copy ~/race-out from the driver to $ARTIFACT_DIR
 EOF
   log "Dry run complete; the exit trap now shows the delete and verify calls"
-  exit 0
-fi
+}
 
 ssh_options=(
   -i "$KEY_FILE"
@@ -650,17 +679,77 @@ scp_bounded() {
   timeout --kill-after=10 "$left" scp "${ssh_options[@]}" "$@"
 }
 
-for host in "$TARGET_IP" "$DRIVER_IP"; do
+wait_for_boot() {
+  local host="$1" ready=false
+  if [[ "$DRY_RUN" == 1 ]]; then return 0; fi
   log "Waiting for SSH and cloud-init on $host"
-  ready=false
   for _ in $(seq 1 90); do
     before "$WORK_END" || break
     if remote "$host" true >/dev/null 2>&1; then ready=true; break; fi
     sleep 10
   done
-  [[ "$ready" == true ]] || { echo "VM $host did not become reachable over SSH." >&2; exit 1; }
-  remote "$host" 'sudo cloud-init status --wait >/dev/null; docker version >/dev/null && docker compose version >/dev/null'
-done
+  [[ "$ready" == true ]] || { echo "VM $host did not become reachable over SSH." >&2; return 1; }
+  if [[ "$INSTANCE_TRANSITION_ABBA" == 1 ]]; then
+    remote "$host" 'sudo cloud-init status --wait >/dev/null && docker version >/dev/null && docker compose version >/dev/null'
+  else
+    remote "$host" 'sudo cloud-init status --wait >/dev/null; docker version >/dev/null && docker compose version >/dev/null'
+  fi
+}
+
+check_target_idle() {
+  local busy
+  if [[ "$DRY_RUN" == 1 ]]; then
+    case "$DRY_RUN_BUSY_TARGETS:$TARGET_ID" in
+      1:dry-run-target|2:dry-run-*) busy=0.5100 ;;
+      *) busy=0.0000 ;;
+    esac
+  else
+    busy="$(remote "$TARGET_IP" 'python3 -I -' <<'PY'
+from pathlib import Path
+import time
+
+def sample():
+    return [int(value) for value in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
+
+before = sample()
+time.sleep(5)
+delta = [after - initial for initial, after in zip(before, sample(), strict=True)]
+total = sum(delta)
+if total <= 0 or any(value < 0 for value in delta):
+    raise SystemExit("unable to sample target CPU")
+print(f"{(total - delta[3] - delta[4]) / total:.4f}")
+PY
+)" || return 1
+  fi
+  [[ "$busy" =~ ^[01]\.[0-9]{4}$ ]] || return 1
+  log "Target idle preflight on $TARGET_ID: CPU busy fraction $busy (limit 0.1000)"
+  awk -v busy="$busy" 'BEGIN { exit (busy > 0.10 ? 3 : 0) }'
+}
+
+wait_for_boot "$TARGET_IP"
+if [[ "$INSTANCE_TRANSITION_ABBA" == 1 ]]; then
+  idle_status=0
+  check_target_idle || idle_status=$?
+  if [[ "$idle_status" == 3 ]]; then
+    delete_verified instances "$TARGET_ID" "$RUN_LABEL-target"
+    # Leave time for the remaining work after the initial provisioning phase.
+    before "$((RACE_END - (EXPECTED_MINUTES - 10) * 60))" \
+      || fail_input "Insufficient time for a replacement target under the original deadline."
+    create_instance target-retry "$TARGET_PLAN"
+    TARGET_ID="${INSTANCE_IDS[2]}"
+    TARGET_IP="$(wait_active "$TARGET_ID")"
+    read -r TARGET_PRIVATE TARGET_MAC <<<"$(private_address "$TARGET_ID")"
+    wait_for_boot "$TARGET_IP"
+    check_target_idle || fail_input "Replacement target failed the idle preflight."
+  elif [[ "$idle_status" != 0 ]]; then
+    fail_input "Initial target CPU could not be sampled."
+  fi
+fi
+wait_for_boot "$DRIVER_IP"
+if [[ "$DRY_RUN" == 1 ]]; then
+  describe_dry_run
+  exit 0
+fi
 
 # The VPC interface is configured by cloud-init on current images; if not,
 # bring it up by its MAC address.

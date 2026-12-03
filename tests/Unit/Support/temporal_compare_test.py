@@ -481,9 +481,8 @@ class InstanceTransitionsTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "did not reflect the selected instance transition mode"):
             tc.read_instance_counts(target, compose, "scoped", "target-mysql")
 
-    def test_slot_warms_before_idle_and_counts_only_timed_repetitions(self):
-        calls = []
-        counts = iter(([7, 2], [3007, 2]))
+    def run_scoped_slot(self, race, count_samples, calls):
+        counts = iter(count_samples)
         target_compose = Mock()
         target_compose.volumes.return_value = []
         target_compose.run.return_value = Namespace(stdout="1\t1\t1\n")
@@ -505,7 +504,7 @@ class InstanceTransitionsTest(unittest.TestCase):
         config = {**self.config, "local_stand_in": False, "workers": 1, "warmup_workflows": 20,
                   "start_concurrency": 1, "native_poll_interval_ms": 100}
         args = Namespace(target_address="127.0.0.1", native_port=8080, rep_timeout=30)
-        record = {"race": "five-steps", "slot": 1, "system": "native-mysql", "variant": "scoped", "reps": []}
+        record = {"race": race, "slot": 1, "system": "native-mysql", "variant": "scoped", "reps": []}
         with (
             tempfile.TemporaryDirectory() as directory,
             patch.object(tc, "Compose", side_effect=[target_compose, driver_compose]),
@@ -520,11 +519,22 @@ class InstanceTransitionsTest(unittest.TestCase):
             (output / "reps").mkdir()
             tc.run_slot(record, args, config, Mock(), Mock(), {"temporal": {"ref": "temporal"}}, set(),
                         {"DW_RACE_LOADGEN_IMAGE": "loadgen"}, "test", output, {})
+        return record
 
-        self.assertEqual([("warmup", 20), ("idle1", 1), ("idle2", 1), ("idle3", 1), ("idle4", 1),
+    def test_slot_warms_before_idle_and_counts_only_timed_repetitions(self):
+        calls = []
+        record = self.run_scoped_slot("five-steps", ([0, 2], [5, 2], [7, 2], [3007, 2]), calls)
+        self.assertEqual(["counters", ("warmup", 20), "counters", ("idle1", 1), ("idle2", 1), ("idle3", 1), ("idle4", 1),
                           ("idle5", 1), "counters", ("rep1", 200), ("rep2", 200), ("rep3", 200), "counters"], calls)
+        self.assertEqual(dict(zip(tc.INSTANCE_METRICS, [5, 0])), record["warmup_instance_transition_commits"])
         self.assertEqual([0.45] * 5, record["idle_samples"])
         self.assertEqual(dict(zip(tc.INSTANCE_METRICS, [3000, 0])), record["instance_transition_commits"])
+
+    def test_scoped_local_warmup_stops_before_timing_when_only_remote_counter_moves(self):
+        calls = []
+        with self.assertRaisesRegex(tc.InstanceTransitionPreflightError, "did not advance local_completions_committed"):
+            self.run_scoped_slot("five-local-steps", ([0, 0], [9, 0]), calls)
+        self.assertEqual(["counters", ("warmup", 20), "counters"], calls)
 
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("ssh-keygen") and shutil.which("bash"), "needs bash, jq and ssh-keygen")
@@ -643,10 +653,13 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn("expected: 94 min", result.stdout + result.stderr)
         self.assertIn("--instance-transition-abba --cargo-build-jobs 2", result.stderr)
-        self.assertIn("-> 2 billed h -> $0.214 (limit $0.35)", result.stdout)
+        self.assertIn("-> 2 billed h -> $0.250 (limit $0.35)", result.stdout)
+        self.assertIn("one possible replacement adds one billed target hour ($0.036)", result.stdout)
+        self.assertIn("manual startup: pause guest package timers", result.stdout + result.stderr)
         check = "Instance-transition worker preflight passed: published PHP SDK 3.38.0"
         self.assertIn(check, result.stdout)
-        for override in ({"GITHUB_EVENT_NAME": "schedule"}, {"DW_RACE_GROUP_COMMIT_ABBA": "1"}, {"DW_RACE_MAX_SPEND_USD": "0.40"}):
+        for override in ({"GITHUB_EVENT_NAME": "schedule"}, {"DW_RACE_GROUP_COMMIT_ABBA": "1"},
+                         {"DW_RACE_MAX_SPEND_USD": "0.40"}, {"DW_RACE_MAX_SPEND_USD": "0.24"}):
             refused = self.run_controller(**(experiment | override))
             self.assertEqual(2, refused.returncode)
             self.assertNotIn("POST /vpcs", refused.stdout + refused.stderr)
@@ -672,6 +685,29 @@ class ControllerTest(unittest.TestCase):
         self.assertIn("qualified for v2 and local activities", result.stderr)
         self.assertNotIn("POST /vpcs", result.stdout + result.stderr)
         self.assertNotIn("POST /instances", result.stdout + result.stderr)
+
+    def test_instance_transition_replaces_only_one_busy_target_after_verified_deletion(self):
+        experiment = {
+            "DW_RACE_INSTANCE_TRANSITION_ABBA": "1", "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "DW_RACE_SERVER_REF": "b" * 40, "DW_RACE_BACKENDS": "mysql",
+            "DW_RACE_REPS": "3", "DW_RACE_MAX_VM_MINUTES": "120",
+        }
+        for busy, status in (("1", 0), ("2", 2)):
+            with self.subTest(busy=busy):
+                result = self.run_controller(**experiment, DW_RACE_DRY_RUN_BUSY_TARGETS=busy)
+                output = result.stdout + result.stderr
+                self.assertEqual(status, result.returncode, output)
+                self.assertEqual(3, output.count("DRY-RUN Vultr API: POST /instances "))
+                deleted = output.index("Verified Vultr instances dry-run-target")
+                replacement = output.index("Creating target-retry VM")
+                self.assertLess(deleted, replacement)
+                self.assertIn("Verified Vultr instances dry-run-retry", output)
+                if status:
+                    self.assertIn("Replacement target failed the idle preflight.", result.stderr)
+        refused = self.run_controller(**experiment, DW_RACE_DRY_RUN="0", DW_RACE_DRY_RUN_BUSY_TARGETS="1")
+        self.assertEqual(2, refused.returncode)
+        self.assertIn("Simulated busy targets require a dry run", refused.stderr)
+        self.assertNotIn("POST /instances", refused.stdout + refused.stderr)
 
     def test_refuses_when_worst_case_exceeds_the_spend_cap(self):
         result = self.run_controller(DW_RACE_MAX_SPEND_USD="0.30")
