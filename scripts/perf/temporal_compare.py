@@ -534,7 +534,64 @@ def render_instance_transition_summary(summary: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+SOURCE_ORDER = ("baseline", "candidate", "candidate", "baseline")
+
+
+def source_comparison_summary(config: dict[str, Any], provenance: dict[str, Any],
+                              slots: list[dict[str, Any]], failures: list[str]) -> dict[str, Any]:
+    races = {}
+    for race in config["races"]:
+        arms = sorted((arm for arm in slots if arm["race"] == race), key=lambda arm: arm["slot"])
+        reasons = [] if tuple(arm["variant"] for arm in arms) == SOURCE_ORDER else ["four A/B/B/A slots are required"]
+        for arm in arms:
+            arm["summary"] = system_summary(arm["reps"])
+            if arm["summary"]["clean_reps"] != config["reps"]:
+                reasons.append(f"slot {arm['slot']} did not complete every repetition")
+            expected = provenance.get("source_images", {}).get(arm["variant"], {})
+            image_id = expected.get("id")
+            if not image_id or arm.get("observed_image_id") != image_id or arm.get("native_source_sha") != expected.get("sha"):
+                reasons.append(f"slot {arm['slot']} lacks exact source and image evidence")
+        variants = {}
+        for variant in ("baseline", "candidate"):
+            results = [arm["summary"] for arm in arms if arm["variant"] == variant]
+            medians = [result["median_race_seconds"] for result in results]
+            p95 = [result["median_p95_workflow_seconds"] for result in results]
+            if len(results) != 2 or any(value is None or value <= 0 for value in medians + p95):
+                reasons.append(f"{variant} lacks two positive wall-time and p95 results")
+                continue
+            if abs(medians[1] - medians[0]) / medians[0] > config["drift_threshold"]:
+                reasons.append(f"{variant} exceeded the drift threshold")
+            variants[variant] = {"wall_seconds": statistics.fmean(medians), "p95_seconds": statistics.fmean(p95)}
+        ratios = {} if reasons else {key: round(variants["candidate"][key] / variants["baseline"][key], 4)
+                                     for key in ("wall_seconds", "p95_seconds")}
+        races[race] = {"slots": arms, "variants": variants, "candidate_to_baseline": ratios, "reasons": reasons}
+    return {"schema": "durable-workflow.native-source-comparison.summary.v1",
+            "generated_at": utc_now(), "usable": not failures and all(not race["reasons"] for race in races.values()),
+            "publishable": False, "config": config, "provenance": provenance, "races": races, "failures": failures}
+
+
+def render_source_comparison(summary: dict[str, Any]) -> str:
+    images = summary["provenance"].get("source_images", {})
+    lines = ["## Native MySQL source revisions A/B/B/A", "",
+             f"Baseline `{images.get('baseline', {}).get('sha', 'unknown')}`.",
+             f"Candidate `{images.get('candidate', {}).get('sha', 'unknown')}`.", "",
+             "| Workload | Baseline wall s | Candidate wall s | Wall ratio | p95 ratio |",
+             "| --- | ---: | ---: | ---: | ---: |"]
+    for label, race in summary["races"].items():
+        variants, ratios = race["variants"], race["candidate_to_baseline"]
+        baseline = variants.get("baseline", {}).get("wall_seconds")
+        candidate = variants.get("candidate", {}).get("wall_seconds")
+        lines.append(f"| {label} | {_fmt(baseline)} | {_fmt(candidate)} | "
+                     f"{_fmt(ratios.get('wall_seconds'))} | {_fmt(ratios.get('p95_seconds'))} |")
+    failures = summary["failures"] + [f"{name}: {reason}" for name, race in summary["races"].items() for reason in race["reasons"]]
+    if failures:
+        lines += ["", *(f"- {failure}" for failure in failures)]
+    return "\n".join(lines) + "\n"
+
+
 def summary_handlers(config: dict[str, Any]):
+    if config.get("native_source_abba"):
+        return source_comparison_summary, render_source_comparison
     if config.get("instance_transition_abba"):
         return instance_transition_summary, render_instance_transition_summary
     if config.get("group_commit_abba"):
@@ -913,14 +970,22 @@ def run_command(args: argparse.Namespace) -> int:
         raise SystemExit("--project-prefix must be lowercase letters, digits and dashes")
     if bool(args.native_image) == bool(args.native_source):
         raise SystemExit("Give exactly one of --native-image or --native-source.")
-    paired = args.group_commit_abba or args.instance_transition_abba
-    approved_races = races == list(RACES) or (args.instance_transition_abba and races == ["five-steps"])
+    source_pair = args.baseline_native_source is not None
+    paired = args.group_commit_abba or args.instance_transition_abba or source_pair
+    approved_races = source_pair or races == list(RACES) or (args.instance_transition_abba and races == ["five-steps"])
     if paired and (
         not args.target_docker_host or args.target_docker_host == args.driver_docker_host
         or backends != ["mysql"] or not args.native_source or args.local_stand_in or args.allow_busy_hosts
         or not approved_races or reps != 3 or workflows != 200
     ):
         raise SystemExit("The paired Native experiment needs a separate target, a source build, MySQL, a reviewed workload selection, 3 reps and 200 workflows.")
+    baseline_source = Path(args.baseline_native_source).resolve() if source_pair else None
+    native_source = Path(args.native_source).resolve() if args.native_source else None
+    if baseline_source:
+        base_sha = clean_source_revision(baseline_source)
+        candidate_sha = clean_source_revision(native_source)
+        if base_sha == candidate_sha:
+            raise SystemExit("The Native source comparison requires distinct revisions.")
     if args.instance_transition_abba and warmup == 0:
         raise SystemExit("Instance transitions require an untimed workload warmup to check scoped commits.")
     output.mkdir(parents=True)
@@ -970,10 +1035,12 @@ def run_command(args: argparse.Namespace) -> int:
     if args.instance_transition_abba:
         config["instance_transition_abba"] = True
         config["system_order"] = ["native-mysql"] * len(INSTANCE_TRANSITIONS_ORDER)
+    if source_pair:
+        config["native_source_abba"] = True
+        config["system_order"] = ["native-mysql"] * len(SOURCE_ORDER)
     (output / "config.json").write_text(json.dumps(config, indent=2) + "\n")
 
     sdk_php_dir = php_worker_directory(paired)
-    native_source = Path(args.native_source).resolve() if args.native_source else None
     provenance: dict[str, Any] = {
         **run_provenance(),
         "images_lock_sha256": file_sha256(IMAGES_LOCK),
@@ -998,7 +1065,20 @@ def run_command(args: argparse.Namespace) -> int:
     try:
         built = build_images(driver, target, images, image_prefix, native_source, args.native_image,
                              args.cargo_build_jobs, provenance, sdk_php_dir)
-        if paired:
+        if baseline_source:
+            built["native-baseline"] = build_native_source(driver, images, image_prefix, baseline_source, base_sha, args.cargo_build_jobs)
+            copy_native_image(driver, target, built["native-baseline"])
+            source_images = {}
+            for variant, sha, ref in (("baseline", base_sha, built["native-baseline"]),
+                                      ("candidate", candidate_sha, built["native"])):
+                driver_id = driver.run("image", "inspect", "--format", "{{.Id}}", ref).stdout.strip()
+                target_id = target.run("image", "inspect", "--format", "{{.Id}}", ref).stdout.strip()
+                if not re.fullmatch(r"sha256:[0-9a-f]{64}", driver_id) or target_id != driver_id:
+                    raise RuntimeError(f"{variant} image identity changed on the target")
+                source_images[variant] = {"sha": sha, "id": driver_id, "ref": ref}
+                provenance["built_image_ids"]["native-baseline" if variant == "baseline" else "native"] = driver_id
+            provenance["source_images"] = source_images
+        if args.group_commit_abba or args.instance_transition_abba:
             target.run("pull", "-q", GROUP_METRICS_IMAGE, timeout=900)
             provenance["group_metrics_image"] = GROUP_METRICS_IMAGE
         provenance["built_images"] = built
@@ -1015,6 +1095,8 @@ def run_command(args: argparse.Namespace) -> int:
         for name in ("mysql", "postgres", "native"):
             image = built["native"] if name == "native" else images[name]["ref"]
             warm_image(target, image, f"{prefix}-warm-{name}")
+        if source_pair:
+            warm_image(target, built["native-baseline"], f"{prefix}-warm-native-baseline")
         for name in ("sdk-php-worker", "loadgen"):
             warm_image(driver, built[name], f"{prefix}-warm-{name}")
         provenance["preflight"] = []
@@ -1041,6 +1123,11 @@ def run_command(args: argparse.Namespace) -> int:
                     record["variant"] = GROUP_COMMIT_ORDER[slot]
                 if args.instance_transition_abba:
                     record["variant"] = INSTANCE_TRANSITIONS_ORDER[slot]
+                if source_pair:
+                    variant = SOURCE_ORDER[slot]
+                    selected = provenance["source_images"][variant]
+                    record.update(variant=variant, native_source_sha=selected["sha"],
+                                  expected_image_id=selected["id"], native_image=selected["ref"])
                 slots.append(record)
                 try:
                     run_slot(record, args, config, driver, target, images, built_refs, compose_env, prefix, output, provenance)
@@ -1074,6 +1161,47 @@ def build_php_worker(driver: DockerHost, image: str, sdk_php_dir: Path) -> None:
             driver.run("build", "-q", "-t", image, temporary, timeout=1800)
 
 
+def clean_source_revision(source: Path) -> str:
+    revision = command_output(["git", "-C", str(source), "rev-parse", "HEAD"])
+    status = subprocess.run(["git", "-C", str(source), "status", "--porcelain"], check=True,
+                            text=True, capture_output=True, timeout=60)
+    if not re.fullmatch(r"[0-9a-f]{40}", revision or "") or status.stdout:
+        raise SystemExit("Native source comparison requires clean exact source checkouts.")
+    return revision
+
+
+def build_native_source(driver: DockerHost, images: dict[str, dict[str, str]], prefix: str,
+                        source: Path, sha: str, jobs: int) -> str:
+    image = f"{prefix}/native:{sha}"
+    errors = dockerfile_pin_errors(source / "Dockerfile.native", images)
+    if errors:
+        raise RuntimeError("; ".join(errors))
+    log(f"building the native Server image from {sha} on the driver")
+    driver.run("build", "-q", "--build-arg", f"CARGO_BUILD_JOBS={jobs}", "-f", str(source / "Dockerfile.native"),
+               "-t", image, str(source), timeout=5400)
+    return image
+
+
+def copy_native_image(driver: DockerHost, target: DockerHost, image: str) -> None:
+    if target.same_engine(driver):
+        return
+    log("copying the native image to the target")
+    save = subprocess.Popen(["docker", "save", image], env=driver.env, stdout=subprocess.PIPE)
+    try:
+        load = subprocess.run(["docker", "load", "-q"], env=target.env, stdin=save.stdout, text=True,
+                              capture_output=True, timeout=1800)
+    finally:
+        save.stdout.close()
+        if save.poll() is None:
+            try:
+                save.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                save.kill()
+                save.wait()
+    if save.returncode != 0 or load.returncode != 0:
+        raise RuntimeError(f"copying the native image to the target failed: {load.stderr.strip()}")
+
+
 def build_images(driver: DockerHost, target: DockerHost, images: dict[str, dict[str, str]], prefix: str,
                  native_source: Path | None, native_image: str | None, cargo_jobs: int, provenance: dict[str, Any],
                  sdk_php_dir: Path = HARNESS / "workers/sdk-php") -> dict[str, str]:
@@ -1089,26 +1217,14 @@ def build_images(driver: DockerHost, target: DockerHost, images: dict[str, dict[
     driver.run("build", "-q", "-t", built["rr-worker"], str(HARNESS / "workers/roadrunner"), timeout=1800)
     driver.run("build", "-q", "-t", built["loadgen"], "-f", str(HARNESS / "loadgen/Dockerfile"), str(REPO_ROOT / "scripts/perf"), timeout=1800)
     if native_source:
-        sha = provenance.get("native_source_sha", "source")[:12]
-        built["native"] = f"{prefix}/native:{sha}"
-        errors = dockerfile_pin_errors(native_source / "Dockerfile.native", images)
-        if errors:
-            raise RuntimeError("; ".join(errors))
-        log(f"building the native Server image from {sha} on the driver")
-        driver.run("build", "-q", "--build-arg", f"CARGO_BUILD_JOBS={cargo_jobs}", "-f", str(native_source / "Dockerfile.native"),
-                   "-t", built["native"], str(native_source), timeout=5400)
+        built["native"] = build_native_source(driver, images, prefix, native_source,
+                                              provenance.get("native_source_sha", "source")[:12], cargo_jobs)
     else:
         if not re.fullmatch(r"durableworkflow/server@sha256:[0-9a-f]{64}", native_image or ""):
             raise RuntimeError("--native-image must be an exact durableworkflow/server@sha256 digest")
         built["native"] = native_image
         driver.run("pull", "-q", native_image, timeout=900)
-    if not target.same_engine(driver):
-        log("copying the native image to the target")
-        save = subprocess.Popen(["docker", "save", built["native"]], env=driver.env, stdout=subprocess.PIPE)
-        load = subprocess.run(["docker", "load", "-q"], env=target.env, stdin=save.stdout, text=True, capture_output=True, timeout=1800)
-        save.wait(timeout=60)
-        if save.returncode != 0 or load.returncode != 0:
-            raise RuntimeError(f"copying the native image to the target failed: {load.stderr.strip()}")
+    copy_native_image(driver, target, built["native"])
     provenance["built_image_ids"] = {
         name: driver.run("image", "inspect", "--format", "{{.Id}}", ref).stdout.strip() for name, ref in built.items()
     }
@@ -1189,6 +1305,8 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
     if config.get("instance_transition_abba"):
         target_files.append(INSTANCE_TRANSITIONS_COMPOSE)
         env["DW_RACE_INSTANCE_TRANSITIONS"] = "1" if record["variant"] == "scoped" else "0"
+    elif config.get("native_source_abba"):
+        env["DW_RACE_NATIVE_IMAGE"] = record["native_image"]
     elif "variant" in record:
         target_files.append(GROUP_COMMIT_COMPOSE)
         env["DW_RACE_GROUP_COMMIT"] = "1" if record["variant"] == "batch" else "0"
@@ -1215,6 +1333,14 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
     try:
         log(f"{label}: starting the target")
         target_compose.run("up", "-d", "--wait", "--wait-timeout", "300", timeout=600)
+        if config.get("native_source_abba"):
+            container = target_compose.run("ps", "-q", "native-mysql").stdout.strip()
+            if not re.fullmatch(r"[0-9a-f]{12,64}", container):
+                raise RuntimeError("expected exactly one running Native service for source verification")
+            image_id = target.run("inspect", "--type", "container", "--format", "{{.Image}}", container).stdout.strip()
+            if image_id != record["expected_image_id"]:
+                raise RuntimeError("running Native container does not match the selected source image")
+            record["observed_image_id"] = image_id
         if system == "native-mysql":
             row = target_compose.run("exec", "-T", "mysql", "sh", "-c",
                                      'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot -N -B -e "SELECT @@innodb_flush_log_at_trx_commit, @@sync_binlog, @@require_secure_transport"').stdout.strip()
@@ -1506,16 +1632,19 @@ def summarize_command(args: argparse.Namespace) -> int:
             slots.append({"race": race, "slot": slot, "system": system, "reps": reps, "warmup": None})
     grouped = previous["config"].get("group_commit_abba", False)
     scoped = previous["config"].get("instance_transition_abba", False)
-    if grouped or scoped:
+    source_pair = previous["config"].get("native_source_abba", False)
+    if grouped or scoped or source_pair:
         original_slots = {
             (race, slot["slot"]): slot
             for race, result in previous["races"].items()
             for slot in result["slots"]
         }
         for slot in slots:
-            slot["variant"] = (INSTANCE_TRANSITIONS_ORDER if scoped else GROUP_COMMIT_ORDER)[slot["slot"]]
+            order = SOURCE_ORDER if source_pair else (INSTANCE_TRANSITIONS_ORDER if scoped else GROUP_COMMIT_ORDER)
+            slot["variant"] = order[slot["slot"]]
             original = original_slots.get((slot["race"], slot["slot"]), {})
-            for field in ("idle", "commits_by_members_1_to_4", "idle_samples", "instance_transition_commits"):
+            for field in ("idle", "commits_by_members_1_to_4", "idle_samples", "instance_transition_commits",
+                          "native_source_sha", "expected_image_id", "observed_image_id", "native_image"):
                 if field in original:
                     slot[field] = original[field]
     builder, renderer = summary_handlers(previous["config"])
@@ -1559,6 +1688,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     paired = run.add_mutually_exclusive_group()
     paired.add_argument("--group-commit-abba", action="store_true", help="run the separate Native MySQL commit batching experiment")
     paired.add_argument("--instance-transition-abba", action="store_true", help="compare instance-scoped and exclusive Native MySQL transitions")
+    paired.add_argument("--baseline-native-source", help="exact second checkout for manual Native source A/B/B/A")
     run.add_argument("--project-prefix", default="dw-race")
     run.add_argument("--image-prefix", default="dw-race")
     run.add_argument("--run-id", default=None)

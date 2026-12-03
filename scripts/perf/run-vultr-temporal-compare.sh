@@ -37,9 +37,12 @@ BACKENDS="${DW_RACE_BACKENDS:-sqlite,mysql,pgsql}"
 REPS="${DW_RACE_REPS:-5}"
 WORKFLOWS="${DW_RACE_WORKFLOWS:-200}"
 SERVER_REF="${DW_RACE_SERVER_REF:-}"
+BASELINE_REF="${DW_RACE_BASELINE_SERVER_REF:-}"
 GROUP_COMMIT_ABBA="${DW_RACE_GROUP_COMMIT_ABBA:-0}"
 INSTANCE_TRANSITION_ABBA="${DW_RACE_INSTANCE_TRANSITION_ABBA:-0}"
 PAIRED_ABBA=0
+SOURCE_ABBA=0
+EARLY_IDLE=0
 ARTIFACT_DIR="${DW_RACE_ARTIFACT_DIR:-build/temporal-compare}"
 LABEL_PREFIX="dw-temporal-compare"
 SSH_USER="perf"
@@ -101,21 +104,33 @@ if [[ "$MODE" == race ]]; then
   if [[ "$INSTANCE_TRANSITION_ABBA" != 0 && "$INSTANCE_TRANSITION_ABBA" != 1 ]]; then
     fail_input "DW_RACE_INSTANCE_TRANSITION_ABBA must be 0 or 1."
   fi
-  if [[ "$GROUP_COMMIT_ABBA" == 1 && "$INSTANCE_TRANSITION_ABBA" == 1 ]]; then
+  if [[ -n "$BASELINE_REF" ]]; then
+    if [[ ! "$BASELINE_REF" =~ ^[0-9a-f]{40}$ || "$BASELINE_REF" == "$SERVER_REF" ]]; then
+      fail_input "The Native source comparison requires a distinct full lowercase baseline SHA."
+    fi
+    SOURCE_ABBA=1
+  fi
+  if (( GROUP_COMMIT_ABBA + INSTANCE_TRANSITION_ABBA + SOURCE_ABBA > 1 )); then
     fail_input "Select exactly one paired Native experiment."
   fi
-  if [[ "$GROUP_COMMIT_ABBA" == 1 || "$INSTANCE_TRANSITION_ABBA" == 1 ]]; then
+  EARLY_IDLE=$((INSTANCE_TRANSITION_ABBA || SOURCE_ABBA))
+  if (( GROUP_COMMIT_ABBA || INSTANCE_TRANSITION_ABBA || SOURCE_ABBA )); then
     PAIRED_ABBA=1
     if [[ "${GITHUB_EVENT_NAME:-}" != workflow_dispatch || -z "$SERVER_REF" ]]; then
       fail_input "This Native experiment needs a manual dispatch and an explicit Native source SHA."
     fi
-    if [[ "$TARGET_PLAN" != vhp-2c-4gb-amd || "$BACKENDS" != mysql ||
-          "$REPS" != 3 || "$WORKFLOWS" != 200 || "$MAX_VM_MINUTES" != 120 ]]; then
-      fail_input "This Native experiment requires the reviewed MySQL A/B/B/A workload and 120-minute cap."
+    paired_minutes=120
+    if (( SOURCE_ABBA )); then
+      paired_minutes=180
     fi
-    if [[ "$RACES" != five-steps,five-local-steps &&
-          ( "$INSTANCE_TRANSITION_ABBA" != 1 || "$RACES" != five-steps ) ]]; then
-      fail_input "Use both workloads, or five-steps alone for the instance-transition experiment."
+    if [[ "$TARGET_PLAN" != vhp-2c-4gb-amd || "$BACKENDS" != mysql ||
+          "$REPS" != 3 || "$WORKFLOWS" != 200 || "$MAX_VM_MINUTES" != "$paired_minutes" ]]; then
+      fail_input "This Native experiment requires the reviewed MySQL A/B/B/A workload and ${paired_minutes}-minute cap."
+    fi
+    if [[ "$RACES" != five-steps,five-local-steps ]] && ! (( SOURCE_ABBA )); then
+      if [[ "$INSTANCE_TRANSITION_ABBA" != 1 || "$RACES" != five-steps ]]; then
+        fail_input "Use both workloads, or five-steps alone for the instance-transition experiment."
+      fi
     fi
   fi
   SERVER_REF="${SERVER_REF:-$GITHUB_SHA}"
@@ -164,14 +179,21 @@ if [[ "$MODE" == race ]]; then
   fi
   EXPECTED_MINUTES=$(awk -v r="$race_count" -v slots="$slots" -v reps="$REPS" -v w="$WORKFLOWS" \
     'BEGIN { m = 40 + r * slots * (2 + reps * 1.5 * w / 200); printf "%d", (m == int(m)) ? m : int(m) + 1 }')
-  if [[ "$INSTANCE_TRANSITION_ABBA" == 1 ]]; then
+  if (( EARLY_IDLE )); then
     EXPECTED_MINUTES=$((EXPECTED_MINUTES + race_count))
+  fi
+  if (( SOURCE_ABBA )); then
+    EXPECTED_MINUTES=$((EXPECTED_MINUTES + 30))
   fi
   if ((EXPECTED_MINUTES + COPY_MINUTES + TEARDOWN_MINUTES > MAX_VM_MINUTES)); then
     fail_input "Expected ${EXPECTED_MINUTES} minutes plus $((COPY_MINUTES + TEARDOWN_MINUTES)) for copying and teardown exceeds DW_RACE_MAX_VM_MINUTES=${MAX_VM_MINUTES}."
   fi
-  if [[ "$PAIRED_ABBA" == 1 ]] && awk -v amount="$MAX_SPEND_USD" 'BEGIN { exit !(amount > 0.35) }'; then
-    fail_input "Paired Native measurements have a maximum campaign ceiling of \$0.35."
+  paired_ceiling=0.35
+  if (( SOURCE_ABBA )); then
+    paired_ceiling=0.40
+  fi
+  if [[ "$PAIRED_ABBA" == 1 ]] && awk -v amount="$MAX_SPEND_USD" -v ceiling="$paired_ceiling" 'BEGIN { exit !(amount > ceiling) }'; then
+    fail_input "Paired Native measurements have a maximum campaign ceiling of \$$paired_ceiling."
   fi
   target_price="$(hourly_price "$TARGET_PLAN")"
   driver_price="$(hourly_price "$DRIVER_PLAN")"
@@ -180,7 +202,7 @@ if [[ "$MODE" == race ]]; then
   expected_hours=$(((EXPECTED_MINUTES + 59) / 60))
   # A sequential replacement shares the original VM deadline. Separate
   # hourly rounding can add at most one billed target hour.
-  WORST_CASE_USD=$(awk -v t="$target_price" -v d="$driver_price" -v h="$billed_hours" -v r="$INSTANCE_TRANSITION_ABBA" \
+  WORST_CASE_USD=$(awk -v t="$target_price" -v d="$driver_price" -v h="$billed_hours" -v r="$EARLY_IDLE" \
     'BEGIN { printf "%.3f", (t + d) * h + t * r }')
   EXPECTED_USD=$(awk -v t="$target_price" -v d="$driver_price" -v h="$expected_hours" 'BEGIN { printf "%.3f", (t + d) * h }')
   cat <<EOF
@@ -190,13 +212,13 @@ Cost plan for $RUN_LABEL (prices: https://www.vultr.com/pricing/, read 2026-11-2
   worst case: VM lifetime cap $MAX_VM_MINUTES min -> $billed_hours billed h -> \$$WORST_CASE_USD (limit \$$MAX_SPEND_USD)
   enforcement: remote work stops $((COPY_MINUTES + TEARDOWN_MINUTES)) min before the cap; deletion is verified by the cap and at least $JOB_MARGIN_MINUTES min before the ${JOB_TIMEOUT_MINUTES}-min job timeout
 EOF
-  if [[ "$INSTANCE_TRANSITION_ABBA" == 1 ]]; then
+  if (( EARLY_IDLE )); then
     printf '  one possible replacement adds one billed target hour ($%s) to the worst case\n' "$target_price"
   fi
   if awk -v w="$WORST_CASE_USD" -v m="$MAX_SPEND_USD" 'BEGIN { exit !(w > m) }'; then
     fail_input "Refusing to start: worst-case cost \$$WORST_CASE_USD exceeds DW_RACE_MAX_SPEND_USD=\$$MAX_SPEND_USD."
   fi
-  if [[ "$INSTANCE_TRANSITION_ABBA" == 1 ]]; then
+  if (( EARLY_IDLE )); then
     env -u VULTR_API_KEY python3 -I "$(dirname "${BASH_SOURCE[0]}")/temporal_compare.py" check --instance-worker \
       || fail_input "Instance-transition worker preflight failed before provisioning."
   fi
@@ -517,7 +539,7 @@ runcmd:
   - ufw --force enable
   - systemctl reload ssh
 EOF
-if [[ "$INSTANCE_TRANSITION_ABBA" == 1 ]]; then
+if (( EARLY_IDLE )); then
   # Keep Ubuntu package maintenance from starting midway through the manual
   # comparison. Wait for any transaction already underway to finish.
   cat >> "$cloud_init" <<'EOF'
@@ -621,6 +643,11 @@ describe_dry_run() {
     experiment_flag=" --group-commit-abba --cargo-build-jobs 2"
   elif [[ "$INSTANCE_TRANSITION_ABBA" == 1 ]]; then
     experiment_flag=" --instance-transition-abba --cargo-build-jobs 2"
+  elif (( SOURCE_ABBA )); then
+    experiment_flag=" --baseline-native-source ~/server-baseline --cargo-build-jobs 2"
+    log "DRY-RUN baseline checkout $BASELINE_REF"
+  fi
+  if (( EARLY_IDLE )); then
     log "DRY-RUN manual startup: pause guest package timers, drain existing package work, and check target idle CPU with at most one replacement."
   fi
   cat >&2 <<EOF
@@ -693,7 +720,7 @@ wait_for_boot() {
     sleep 10
   done
   [[ "$ready" == true ]] || { echo "VM $host did not become reachable over SSH." >&2; return 1; }
-  if [[ "$INSTANCE_TRANSITION_ABBA" == 1 ]]; then
+  if (( EARLY_IDLE )); then
     remote "$host" 'sudo cloud-init status --wait >/dev/null && docker version >/dev/null && docker compose version >/dev/null'
   else
     remote "$host" 'sudo cloud-init status --wait >/dev/null; docker version >/dev/null && docker compose version >/dev/null'
@@ -731,7 +758,7 @@ PY
 }
 
 wait_for_boot "$TARGET_IP"
-if [[ "$INSTANCE_TRANSITION_ABBA" == 1 ]]; then
+if (( EARLY_IDLE )); then
   idle_status=0
   check_target_idle || idle_status=$?
   if [[ "$idle_status" == 3 ]]; then
@@ -799,7 +826,7 @@ timeout 60 ssh "$2@$1" docker version --format '{{.Server.Version}}' >/dev/null
 REMOTE
 
 log "Checking out harness $GITHUB_SHA and Server $SERVER_REF on the driver"
-remote_bash_until "$WORK_END" "$DRIVER_IP" "$GITHUB_SHA" "$SERVER_REF" <<'REMOTE'
+remote_bash_until "$WORK_END" "$DRIVER_IP" "$GITHUB_SHA" "$SERVER_REF" "$BASELINE_REF" <<'REMOTE'
 set -euo pipefail
 checkout() {
   mkdir -p "$2" && cd "$2"
@@ -812,6 +839,9 @@ checkout() {
 }
 checkout "$1" "$HOME/server"
 checkout "$2" "$HOME/server-under-test"
+if [[ -n "$3" ]]; then
+  checkout "$3" "$HOME/server-baseline"
+fi
 REMOTE
 
 remaining=$((RACE_END - $(date -u +%s) - 60))
@@ -825,7 +855,7 @@ remote_bash_until "$RACE_END" "$DRIVER_IP" "$remaining" "$TARGET_PRIVATE" "$RACE
   "$TARGET_PLAN" "$DRIVER_PLAN" "$REGION" "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
   "${GITHUB_REPOSITORY:-}" "${GITHUB_REF:-}" "$GITHUB_SHA" "${GITHUB_WORKFLOW:-}" "${GITHUB_EVENT_NAME:-}" \
   "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "${GITHUB_JOB:-}" "vultr-$DRIVER_ID" \
-  "$GROUP_COMMIT_ABBA" "$INSTANCE_TRANSITION_ABBA" <<'REMOTE'
+  "$GROUP_COMMIT_ABBA" "$INSTANCE_TRANSITION_ABBA" "$SOURCE_ABBA" <<'REMOTE'
 set -euo pipefail
 export GITHUB_REPOSITORY="${11}" GITHUB_REF="${12}" GITHUB_SHA="${13}" GITHUB_WORKFLOW="${14}" \
   GITHUB_EVENT_NAME="${15}" GITHUB_RUN_ID="${16}" GITHUB_RUN_ATTEMPT="${17}" GITHUB_JOB="${18}" \
@@ -839,6 +869,9 @@ if [[ "${20}" == 1 ]]; then
 elif [[ "${21}" == 1 ]]; then
   build_jobs=2
   experiment=(--instance-transition-abba)
+elif [[ "${22}" == 1 ]]; then
+  build_jobs=2
+  experiment=(--baseline-native-source "$HOME/server-baseline")
 fi
 timeout --signal=TERM --kill-after=60 "$1" python3 scripts/perf/temporal_compare.py run \
   --output "$HOME/race-out" --races "$3" --backends "$4" --reps "$5" --workflows "$6" \
