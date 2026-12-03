@@ -143,21 +143,21 @@ where
 
     pub(super) async fn create_activity_wait(
         tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        activity_id: &str,
+        activity: &DB::Row,
+        workflow_instance_id: &str,
         task_id: &str,
         at: DateTime<Utc>,
     ) -> Result<()> {
         // Only the authored ActivityScheduled transition creates this row.
-        // Reads and later events never repair an absent projection implicitly.
-        let activity = Self::query("SELECT a.sequence,a.activity_type,r.workflow_instance_id FROM activity_executions a JOIN workflow_runs r ON r.id=a.workflow_run_id WHERE a.id=$1 AND a.workflow_run_id=$2")
-            .bind(activity_id).bind(run_id).fetch_one(&mut **tx).await?;
+        // Its stored activity row also supplied the scheduled event.
+        let run_id = DB::string(activity, "workflow_run_id")?;
+        let activity_id = DB::string(activity, "id")?;
         let wait_id = format!("activity:{activity_id}");
-        let projection_id = projection_id(run_id, &wait_id);
-        let sequence = DB::number(&activity, "sequence")?;
-        let activity_type = DB::string(&activity, "activity_type")?;
+        let projection_id = projection_id(&run_id, &wait_id);
+        let sequence = DB::number(activity, "sequence")?;
+        let activity_type = DB::string(activity, "activity_type")?;
         Self::query("INSERT INTO workflow_run_waits(id,workflow_run_id,workflow_instance_id,wait_id,position,kind,sequence,status,source_status,summary,opened_at,target_type,task_backed,external_only,resume_source_kind,resume_source_id,task_id,task_type,task_status,history_authority,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,'activity',$6,'open','pending',$7,$8,$9,TRUE,FALSE,'activity_execution',$10,$11,'activity','ready','typed_history',$12,$13)")
-            .bind(projection_id).bind(run_id).bind(DB::string(&activity, "workflow_instance_id")?)
+            .bind(projection_id).bind(run_id).bind(workflow_instance_id)
             .bind(wait_id).bind(sequence - 1).bind(sequence)
             .bind(format!("Waiting for activity {activity_type}."))
             .bind(DB::bind_time(at)).bind(activity_type).bind(activity_id).bind(task_id)
