@@ -591,12 +591,15 @@ where
         until: Option<tokio::time::Instant>,
     ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
         let now = tokio::time::Instant::now();
+        let queue_sample = super::transition_profile::enqueue_sample();
         let deadline = now + self.transition_queue_deadline;
         let floor = now + self.pool.options().get_acquire_timeout();
         let deadline = until.map_or(deadline, |until| until.max(floor).min(deadline));
         let queued = tokio::time::timeout_at(deadline, self.transitions.clone().lock_owned())
             .await
             .map_err(|_| super::RuntimeError::TransitionQueueTimeout)?;
+        super::transition_profile::observe(super::transition_profile::Phase::Queue, now.elapsed());
+        super::transition_profile::record_queue_sample(queue_sample);
         #[cfg(test)]
         self.test_transitions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(queued)

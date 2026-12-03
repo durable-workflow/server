@@ -50,7 +50,10 @@ where
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
     ) -> Result<()> {
-        Self::project_run_summary_mode(tx, run_id, ProjectionMode::Current).await
+        let started = std::time::Instant::now();
+        let summary = Self::project_run_summary_mode(tx, run_id, ProjectionMode::Current).await;
+        super::transition_profile::observe(super::transition_profile::Phase::RunSummary, started.elapsed());
+        summary
     }
 
     async fn project_run_summary_mode(
@@ -83,7 +86,10 @@ where
             Self::delete_run_summary(tx, run_id).await?;
         }
         let last = DB::number(&run, "last_history_sequence")?;
-        let Some(history) = Self::summary_history(tx, run_id, closed, last).await? else {
+        let started = std::time::Instant::now();
+        let overview = Self::summary_history(tx, run_id, closed, last).await;
+        super::transition_profile::observe(super::transition_profile::Phase::SummaryHistory, started.elapsed());
+        let Some(history) = overview? else {
             if upsert { Self::delete_run_summary(tx, run_id).await?; }
             return Ok(());
         };

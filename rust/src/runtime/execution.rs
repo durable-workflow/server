@@ -156,9 +156,9 @@ impl TimerScheduler {
                         let pass = repair.load(Ordering::Relaxed)
                             .then(|| super::repair_pass::PassRequest { respect_throttle: true, ..Default::default() });
                         let result: Result<()> = async { match &*storage {
-                            Storage::Sqlite(store) => { let store = store.for_maintenance(); store.fire_due_timers().await?; store.fire_due_schedules().await?; if let Some(pass) = &pass { store.repair_pass(pass).await?; } Ok(()) },
-                            Storage::Postgres(store) => { let store = store.for_maintenance(); store.fire_due_timers().await?; store.fire_due_schedules().await?; if let Some(pass) = &pass { store.repair_pass(pass).await?; } Ok(()) },
-                            Storage::MySql(store) => { let store = store.for_maintenance(); store.fire_due_timers().await?; store.fire_due_schedules().await?; if let Some(pass) = &pass { store.repair_pass(pass).await?; } Ok(()) },
+                            Storage::Sqlite(store) => { let store = store.for_maintenance(); super::transition_profile::REQUEST_ROUTE.scope("maintenance:timers".into(), store.fire_due_timers()).await?; super::transition_profile::REQUEST_ROUTE.scope("maintenance:schedules".into(), store.fire_due_schedules()).await?; if let Some(pass) = &pass { super::transition_profile::REQUEST_ROUTE.scope("maintenance:repair".into(), store.repair_pass(pass)).await?; } Ok(()) },
+                            Storage::Postgres(store) => { let store = store.for_maintenance(); super::transition_profile::REQUEST_ROUTE.scope("maintenance:timers".into(), store.fire_due_timers()).await?; super::transition_profile::REQUEST_ROUTE.scope("maintenance:schedules".into(), store.fire_due_schedules()).await?; if let Some(pass) = &pass { super::transition_profile::REQUEST_ROUTE.scope("maintenance:repair".into(), store.repair_pass(pass)).await?; } Ok(()) },
+                            Storage::MySql(store) => { let store = store.for_maintenance(); super::transition_profile::REQUEST_ROUTE.scope("maintenance:timers".into(), store.fire_due_timers()).await?; super::transition_profile::REQUEST_ROUTE.scope("maintenance:schedules".into(), store.fire_due_schedules()).await?; if let Some(pass) = &pass { super::transition_profile::REQUEST_ROUTE.scope("maintenance:repair".into(), store.repair_pass(pass)).await?; } Ok(()) },
                         }}.await;
                         let success = result.is_ok();
                         if healthy.swap(success,Ordering::Relaxed) && !success {
