@@ -376,12 +376,15 @@ whose stored trigger bodies kept a trailing `;`. Dumps of those databases
 fail to restore with `ERROR 1064` near `*/` (server#1514). Those triggers
 still work. From 3.35.1, startup only logs
 `native_checkpoint_triggers_need_repair` for them. With every node stopped,
-`schema-upgrade` replaces them with the same definitions:
+`schema-upgrade` recreates them without the stored trailing `;`. Each
+trigger's logic, definer and firing order stay the same:
 
 - It refuses with `native_schema_in_use` while another session uses the
   database.
-- It fences the database: nodes refuse with
-  `native_schema_upgrade_incomplete` until it finishes.
+- It fences the database until it finishes. Nodes refuse with
+  `native_schema_catalog_mismatch` while a shadow trigger exists (partway
+  through one trigger's replacement), and with
+  `native_schema_upgrade_incomplete` otherwise.
 - It replaces each trigger through a shadow trigger, so a watched write always
   fires one.
 - After an interruption, run it again to finish. A database with nothing to
