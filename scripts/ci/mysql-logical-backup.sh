@@ -83,7 +83,12 @@ for name in "$RESOURCE_SCOPE-source" "$RESOURCE_SCOPE-target"; do
   # TCP answer comes from the final server.
   ready=
   for _ in $(seq 1 90); do
-    if sql "$name" -N -e 'SELECT 1' >/dev/null 2>&1; then ready=1; break; fi
+    # Ready once the application account itself can sign in over TCP.
+    if docker exec -e MYSQL_PWD="$app_password" "$name" \
+      mysql -udw_app -h127.0.0.1 -N -e 'SELECT 1' "$database" >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
     sleep 2
   done
   [[ -n "$ready" ]] || { docker logs "$name" 2>&1 | tail -n 40 >&2; echo "$name did not start" >&2; exit 1; }
@@ -111,6 +116,22 @@ preimage_run() {
     "$preimage" "$command"
 }
 
+logged() {
+  # logged FILE COMMAND...: append the command's output to FILE. A first
+  # connection that the server refuses while it settles is retried; any
+  # other failure prints the output and stops the run.
+  local file=$1
+  shift
+  for attempt in 1 2 3 4 5; do
+    if "$@" >> "$file" 2>&1; then return 0; fi
+    if (( attempt == 5 )) || ! tail -n 2 "$file" | grep -q '^storage_unavailable$'; then break; fi
+    sleep 3
+  done
+  cat "$file" >&2
+  echo "failed: $*" >&2
+  exit 1
+}
+
 terminated_triggers() {
   local container=$1
   sql "$container" -N -B "$database" -e "SELECT COUNT(*) FROM information_schema.TRIGGERS
@@ -135,7 +156,7 @@ stored_code() {
 }
 
 if [[ "$mode" == repair ]]; then
-  preimage_run "$RESOURCE_SCOPE-source" schema-bootstrap > "$out/preimage-bootstrap.txt" 2>&1
+  logged "$out/preimage-bootstrap.txt" preimage_run "$RESOURCE_SCOPE-source" schema-bootstrap
   before=$(terminated_triggers "$RESOURCE_SCOPE-source")
   echo "$before" > "$out/preimage-terminated-triggers.txt"
   # The published preimage must actually have the shape being repaired.
@@ -145,7 +166,7 @@ if [[ "$mode" == repair ]]; then
   fi
 fi
 # A fresh bootstrap, or the first start of SERVER_BIN on the preimage.
-native "$RESOURCE_SCOPE-source" schema-bootstrap > "$out/native-bootstrap.txt" 2>&1
+logged "$out/native-bootstrap.txt" native "$RESOURCE_SCOPE-source" schema-bootstrap
 terminated_triggers "$RESOURCE_SCOPE-source" > "$out/terminated-triggers-before-dump.txt"
 stored_code "$RESOURCE_SCOPE-source" > "$out/source-stored-code.tsv"
 
@@ -169,10 +190,10 @@ fi
 [[ $(grep -c '^routine' "$out/restored-stored-code.tsv") -eq 1 ]]
 [[ $(grep -c '^view' "$out/restored-stored-code.tsv") -eq 1 ]]
 
-native "$RESOURCE_SCOPE-target" schema-check > "$out/restored-schema-check.txt" 2>&1
-native "$RESOURCE_SCOPE-target" schema-bootstrap > "$out/restored-open.txt" 2>&1
+logged "$out/restored-schema-check.txt" native "$RESOURCE_SCOPE-target" schema-check
+logged "$out/restored-open.txt" native "$RESOURCE_SCOPE-target" schema-bootstrap
 if [[ "$mode" == repair ]]; then
-  preimage_run "$RESOURCE_SCOPE-target" schema-check > "$out/restored-preimage-schema-check.txt" 2>&1
+  logged "$out/restored-preimage-schema-check.txt" preimage_run "$RESOURCE_SCOPE-target" schema-check
 fi
 
 generation=$(sql "$RESOURCE_SCOPE-target" -N -B "$database" < "$root/scripts/ci/mysql-checkpoint-trigger-probe.sql" | tail -n 1)
@@ -182,5 +203,5 @@ if [[ "$generation" != 27 ]]; then
   exit 1
 fi
 # The probe left no rows or routines behind.
-native "$RESOURCE_SCOPE-target" schema-check >> "$out/restored-schema-check.txt" 2>&1
+logged "$out/restored-schema-check.txt" native "$RESOURCE_SCOPE-target" schema-check
 echo "mysql logical backup round trip ($mode) passed: $(cat "$out/mysql-version.txt"), 27 triggers restored and fired"
