@@ -71,7 +71,7 @@ async fn ordinary_retry_survives_restarts_with_routing_attempts_and_original_his
     first.close().await;
     let second = database.open().await.unwrap();
     let app = router(second.clone());
-    let next = poll(&app, "retry-worker", "workflow").await;
+    let next = poll_with_timeout(&app, "retry-worker", "workflow", 5).await;
     assert_eq!(next["task_id"], accepted.1["next_task_id"]);
     assert_ne!(next["task_id"], original["task_id"]);
     assert_eq!(next["run_id"], started["run_id"]);
@@ -94,7 +94,7 @@ async fn ordinary_retry_survives_restarts_with_routing_attempts_and_original_his
     second.close().await;
     let third = database.open().await.unwrap();
     let app = router(third.clone());
-    let last = poll(&app, "retry-worker", "workflow").await;
+    let last = poll_with_timeout(&app, "retry-worker", "workflow", 5).await;
     assert_eq!(last["task_id"], accepted.1["next_task_id"]);
     assert_eq!(last["workflow_task_attempt"], 3);
     assert_eq!(last["run_id"], started["run_id"]);
@@ -153,7 +153,7 @@ async fn duplicate_failures_from_two_runtimes_create_one_retry() {
         .await,
         2
     );
-    let next = poll(&a, "retry-worker", "workflow").await;
+    let next = poll_with_timeout(&a, "retry-worker", "workflow", 5).await;
     assert_eq!(next["task_id"], accepted.1["next_task_id"]);
     assert_eq!(next["workflow_task_attempt"], 2);
     assert_eq!(next["run_id"], started["run_id"]);
@@ -181,7 +181,7 @@ async fn concurrent_failure_and_completion_have_one_committed_outcome() {
     );
     if failed.0 == StatusCode::OK {
         assert_eq!(completed.0, StatusCode::CONFLICT, "{}", completed.1);
-        let next = poll(&a, "retry-worker", "workflow").await;
+        let next = poll_with_timeout(&a, "retry-worker", "workflow", 5).await;
         assert_eq!(next["task_id"], failed.1["next_task_id"]);
         assert_eq!(finish_task(&a, &next, commands).await.0, StatusCode::OK);
     } else {

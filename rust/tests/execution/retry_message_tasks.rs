@@ -1,5 +1,5 @@
 //! A failed workflow task that carries an update or a signal is retried as
-//! published PHP retries it: a new ready task with the same payload.
+//! PHP retries it: the same payload on a new task with delayed availability.
 use super::*;
 
 async fn fail_task(app: &Router, task: &Value, message: &str) -> (StatusCode, Value) {
@@ -28,7 +28,7 @@ async fn a_failed_update_task_is_retried_with_its_update() {
     let retry_id = failed.1["next_task_id"].clone();
     assert!(retry_id.is_string(), "{}", failed.1);
     // The retry carries the same update, and the worker can complete it.
-    let retry = poll(&app, "update-worker", "workflow").await;
+    let retry = poll_with_timeout(&app, "update-worker", "workflow", 5).await;
     assert_eq!(retry["task_id"], retry_id);
     assert_eq!(retry["workflow_update_id"], receipt.1["update_id"]);
     let completed = request(&app, "POST",
@@ -59,7 +59,7 @@ async fn a_failed_signal_task_is_retried_with_its_signal() {
     assert_eq!(task["resume_source_kind"], "workflow_signal", "{task}");
     let failed = fail_task(&app, &task, "signal handler failed").await;
     assert_eq!(failed.0, StatusCode::OK, "{}", failed.1);
-    let retry = poll(&app, "update-worker", "workflow").await;
+    let retry = poll_with_timeout(&app, "update-worker", "workflow", 5).await;
     assert_eq!(retry["task_id"], failed.1["next_task_id"]);
     assert_eq!(retry["resume_source_kind"], "workflow_signal");
     assert_eq!(retry["signal_wait_id"], task["signal_wait_id"]);

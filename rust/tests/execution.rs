@@ -1378,12 +1378,16 @@ async fn start(app: &Router, workflow: &str) -> Value {
 }
 
 async fn poll(app: &Router, worker: &str, kind: &str) -> Value {
+    poll_with_timeout(app, worker, kind, 0).await
+}
+
+async fn poll_with_timeout(app: &Router, worker: &str, kind: &str, timeout_seconds: u64) -> Value {
     let (status, body) = request(
         app,
         "POST",
         &format!("/api/worker/{kind}-tasks/poll"),
         json!({"worker_id":worker,
-        "task_queue":"test","timeout_seconds":0}),
+        "task_queue":"test","timeout_seconds":timeout_seconds}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");

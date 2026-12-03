@@ -398,6 +398,9 @@ class WorkflowReadEndpointTest extends TestCase
             ])
             ->assertCreated();
 
+        // Test the wrong build after the ordinary fault retry becomes due.
+        $this->travel(2)->seconds();
+
         $this->withHeaders($this->workerHeaders())
             ->postJson('/api/worker/workflow-tasks/poll', [
                 'worker_id' => 'versioned-worker-v2',
