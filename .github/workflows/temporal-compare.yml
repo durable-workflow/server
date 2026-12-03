@@ -1,6 +1,7 @@
 name: Temporal Compare
 run-name: >-
-  ${{ github.event_name == 'workflow_dispatch' && inputs.instance_transition_abba && 'Native instance transitions A/B/B/A' ||
+  ${{ github.event_name == 'workflow_dispatch' && inputs.baseline_server_ref != '' && 'Native source revisions A/B/B/A' ||
+      github.event_name == 'workflow_dispatch' && inputs.instance_transition_abba && 'Native instance transitions A/B/B/A' ||
       github.event_name == 'workflow_dispatch' && inputs.group_commit_abba && 'Native group commit A/B/B/A' ||
       github.event_name == 'workflow_dispatch' && 'Temporal Compare manual' ||
       (vars.DW_TEMPORAL_COMPARE_ENABLED == '' || vars.DW_TEMPORAL_COMPARE_ENABLED == 'false') &&
@@ -18,6 +19,10 @@ on:
     inputs:
       server_ref:
         description: "Server commit SHA to build and race (empty: the dispatched commit)"
+        required: false
+        default: ""
+      baseline_server_ref:
+        description: "Exact base commit for manual Native source A/B/B/A (requires a distinct server_ref)"
         required: false
         default: ""
       target_plan:
@@ -190,7 +195,7 @@ jobs:
         run: scripts/perf/run-vultr-temporal-compare.sh cleanup
 
       - name: Race on a disposable target and driver
-        if: ${{ !inputs.cleanup_only && !inputs.group_commit_abba && !inputs.instance_transition_abba }}
+        if: ${{ !inputs.cleanup_only && !inputs.group_commit_abba && !inputs.instance_transition_abba && (github.event_name != 'workflow_dispatch' || inputs.baseline_server_ref == '') }}
         env:
           VULTR_API_KEY: ${{ secrets.VULTR_PERF_API_KEY }}
           VULTR_PERF_REGION: ${{ vars.VULTR_PERF_REGION }}
@@ -207,19 +212,20 @@ jobs:
           DW_RACE_JOB_TIMEOUT_MINUTES: "210"
         run: scripts/perf/run-vultr-temporal-compare.sh race
 
-      - name: Compare the selected Native MySQL transition modes
-        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.group_commit_abba || inputs.instance_transition_abba) && !inputs.cleanup_only }}
+      - name: Compare the selected Native MySQL variants
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.group_commit_abba || inputs.instance_transition_abba || inputs.baseline_server_ref != '') && !inputs.cleanup_only }}
         env:
           VULTR_API_KEY: ${{ secrets.VULTR_PERF_API_KEY }}
           VULTR_PERF_REGION: ${{ vars.VULTR_PERF_REGION }}
           VULTR_PERF_OS_ID: "2284"
           DW_RACE_TARGET_PLAN: ${{ matrix.target_plan }}
           DW_RACE_SERVER_REF: ${{ inputs.server_ref }}
-          DW_RACE_RACES: ${{ inputs.instance_transition_abba && inputs.races || 'five-steps,five-local-steps' }}
+          DW_RACE_BASELINE_SERVER_REF: ${{ inputs.baseline_server_ref }}
+          DW_RACE_RACES: ${{ (inputs.instance_transition_abba || inputs.baseline_server_ref != '') && inputs.races || 'five-steps,five-local-steps' }}
           DW_RACE_BACKENDS: "mysql"
           DW_RACE_REPS: "3"
           DW_RACE_MAX_SPEND_USD: ${{ inputs.max_spend_usd }}
-          DW_RACE_MAX_VM_MINUTES: "120"
+          DW_RACE_MAX_VM_MINUTES: ${{ inputs.baseline_server_ref != '' && '180' || '120' }}
           DW_RACE_JOB_TIMEOUT_MINUTES: "210"
           DW_RACE_GROUP_COMMIT_ABBA: ${{ inputs.group_commit_abba && '1' || '0' }}
           DW_RACE_INSTANCE_TRANSITION_ABBA: ${{ inputs.instance_transition_abba && '1' || '0' }}
@@ -248,7 +254,7 @@ jobs:
         if: ${{ always() && !inputs.cleanup_only }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
         with:
-          name: ${{ inputs.instance_transition_abba && 'native-instance-transitions' || inputs.group_commit_abba && 'native-group-commit' || github.event.schedule == '43 22 * * 0' && format('temporal-compare-{0}', matrix.target_plan) || 'temporal-compare' }}
+          name: ${{ github.event_name == 'workflow_dispatch' && inputs.baseline_server_ref != '' && 'native-source-comparison' || inputs.instance_transition_abba && 'native-instance-transitions' || inputs.group_commit_abba && 'native-group-commit' || github.event.schedule == '43 22 * * 0' && format('temporal-compare-{0}', matrix.target_plan) || 'temporal-compare' }}
           path: build/temporal-compare/
           if-no-files-found: warn
           retention-days: 90

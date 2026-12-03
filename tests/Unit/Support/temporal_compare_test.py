@@ -435,6 +435,66 @@ class GroupCommitSummaryTest(unittest.TestCase):
         self.assertEqual(3, first["summary"]["clean_reps"])
 
 
+class SourceComparisonTest(unittest.TestCase):
+    def setUp(self):
+        self.config = {"races": ["five-steps"], "reps": 3, "drift_threshold": 0.1,
+                       "system_order": ["native-mysql"] * 4, "native_source_abba": True}
+        self.images = {"baseline": {"sha": "a" * 40, "id": "sha256:" + "a" * 64},
+                       "candidate": {"sha": "b" * 40, "id": "sha256:" + "b" * 64}}
+        self.arms = []
+        for index, name in enumerate(tc.SOURCE_ORDER):
+            result = slot("five-steps", index, "native-mysql", [4 if name == "baseline" else 3] * 3)
+            result.update(variant=name, native_source_sha=self.images[name]["sha"],
+                          observed_image_id=self.images[name]["id"])
+            self.arms.append(result)
+
+    def summary(self):
+        return tc.source_comparison_summary(self.config, {"source_images": self.images}, self.arms, [])
+
+    def test_compares_exact_source_arms_and_withholds_medians_on_drift(self):
+        summary = self.summary()
+        self.assertTrue(summary["usable"])
+        self.assertFalse(summary["publishable"])
+        self.assertEqual({"wall_seconds": 0.75, "p95_seconds": 0.75},
+                         summary["races"]["five-steps"]["candidate_to_baseline"])
+        self.arms[-1]["reps"] = [rep(5)] * 3
+        drift = self.summary()
+        self.assertFalse(drift["usable"])
+        self.assertEqual({}, drift["races"]["five-steps"]["candidate_to_baseline"])
+
+    def test_refuses_an_arm_with_the_wrong_running_image(self):
+        self.arms[1]["observed_image_id"] = self.images["baseline"]["id"]
+        evidence = self.summary()
+        self.assertFalse(evidence["usable"])
+        self.assertIn("slot 1 lacks exact source and image evidence", evidence["races"]["five-steps"]["reasons"])
+
+    def test_slot_checks_running_image_before_starting_the_worker(self):
+        target_compose = Mock()
+        target_compose.volumes.return_value = []
+        target_compose.run.return_value = Namespace(stdout="a" * 64)
+        driver_compose = Mock()
+        driver_compose.run.return_value = Namespace(stdout="")
+        target = Mock()
+        target.run.return_value = Namespace(stdout=self.images["baseline"]["id"])
+        record = self.arms[1] | {"system": "native-mysql", "native_image": "dw-race/native:candidate",
+                                 "expected_image_id": self.images["candidate"]["id"]}
+        config = self.config | {"local_stand_in": False}
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(tc, "Compose", side_effect=[target_compose, driver_compose]) as compose,
+            patch.object(tc, "compose_image_errors", return_value=[]),
+            patch.object(tc, "durability_errors", return_value=[]),
+            patch.object(tc, "wait_for_idle_hosts"),
+        ):
+            output = Path(directory)
+            (output / "logs").mkdir()
+            with self.assertRaisesRegex(RuntimeError, "does not match the selected source image"):
+                tc.run_slot(record, Namespace(), config, Mock(), target, {"temporal": {"ref": "temporal"}},
+                            {"dw-race/native:candidate"}, {"DW_RACE_LOADGEN_IMAGE": "loadgen"}, "test", output, {})
+        self.assertEqual("dw-race/native:candidate", compose.call_args_list[0].args[3]["DW_RACE_NATIVE_IMAGE"])
+        self.assertFalse(any(call.args[0] == "up" for call in driver_compose.run.call_args_list))
+
+
 class InstanceTransitionsTest(unittest.TestCase):
     def setUp(self):
         self.config = {"races": list(tc.RACES), "reps": 3, "workflows": 200,
@@ -683,6 +743,29 @@ class ControllerTest(unittest.TestCase):
         refusal = self.run_controller(**experiment, DW_RACE_RACES="five-local-steps")
         self.assertEqual(2, refusal.returncode, refusal.stderr)
         self.assertNotIn("POST /vpcs", refusal.stderr)
+
+    def test_source_comparison_binds_two_exact_shas_under_one_quiet_target_plan(self):
+        experiment = {"DW_RACE_BASELINE_SERVER_REF": "c" * 40, "GITHUB_EVENT_NAME": "workflow_dispatch",
+                      "DW_RACE_SERVER_REF": "b" * 40, "DW_RACE_BACKENDS": "mysql",
+                      "DW_RACE_REPS": "3", "DW_RACE_MAX_VM_MINUTES": "180", "DW_RACE_MAX_SPEND_USD": "0.40"}
+        result = self.run_controller(**experiment)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("baseline checkout " + "c" * 40, result.stderr)
+        self.assertIn("--baseline-native-source ~/server-baseline", result.stderr)
+        self.assertIn("-> 3 billed h -> $0.357 (limit $0.40)", result.stdout)
+        self.assertIn("manual startup: pause guest package timers", result.stderr)
+        for override in (
+            {"GITHUB_EVENT_NAME": "schedule"},
+            {"DW_RACE_BASELINE_SERVER_REF": "latest"},
+            {"DW_RACE_BASELINE_SERVER_REF": "b" * 40},
+            {"DW_RACE_SERVER_REF": ""},
+            {"DW_RACE_INSTANCE_TRANSITION_ABBA": "1"},
+            {"DW_RACE_MAX_SPEND_USD": "0.35"},
+            {"DW_RACE_MAX_SPEND_USD": "0.41"},
+        ):
+            result = self.run_controller(**(experiment | override))
+            self.assertEqual(2, result.returncode, (override, result.stderr))
+            self.assertNotIn("POST /vpcs", result.stderr)
 
     def test_instance_transition_refuses_the_nightly_worker_before_provisioning(self):
         with tempfile.TemporaryDirectory() as directory:
