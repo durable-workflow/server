@@ -77,12 +77,20 @@ store_methods! {
         use crate::codec::{Value as Payload, ValueCodec};
         use serde_json::json;
         let blob = ValueCodec::new().unwrap().encode(&Payload::Array(vec![])).unwrap();
-        let started = self.start(json!({"workflow_id":"history-allocation", "workflow_type":"probe", "task_queue":"allocation",
-            "input":{"codec":"avro","blob":blob}}), Default::default(), None, None).await.unwrap();
+        let (started, statements) = super::sql_counts::measure(self.start(json!({"workflow_id":"history-allocation",
+            "workflow_type":"probe", "task_queue":"allocation", "input":{"codec":"avro","blob":blob}}),
+            Default::default(), None, None)).await;
+        let started = started.unwrap();
+        assert_eq!(statements.count(DB::HISTORY_BATCH_ADVANCE_SQL), 1);
+        assert_eq!(statements.count(DB::HISTORY_ADVANCE_SQL), 0);
+        assert_eq!(statements.count("SELECT * FROM workflow_commands WHERE id=$1"), 1);
+        assert_eq!(statements.count("UPDATE workflow_runs SET last_command_sequence=1 WHERE id=$1"), 0);
         let run_id = started["run_id"].as_str().unwrap();
-        let initial = Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1")
+        let initial = Self::query("SELECT last_history_sequence,last_command_sequence FROM workflow_runs WHERE id=$1")
             .bind(run_id).fetch_one(&self.pool).await.unwrap();
         let initial_sequence = DB::number(&initial, "last_history_sequence").unwrap();
+        assert_eq!(initial_sequence, 2);
+        assert_eq!(DB::number(&initial, "last_command_sequence").unwrap(), 1);
         let maximum = match DB::NAME {
             "SQLite" => i64::MAX,
             "PostgreSQL" => i32::MAX as i64,
