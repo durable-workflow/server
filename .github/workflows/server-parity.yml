@@ -298,9 +298,10 @@ jobs:
             jq -r '.server.images["linux/amd64"] | sub("^durableworkflow/server@"; "ghcr.io/durable-workflow/server@")' \
               "tests/Fixtures/ServerParityBaselines/$1.json"
           }
+          python_image=$(jq -r '.client_images.python' tests/Fixtures/ServerParityProfiles/query-authority/artifacts.json)
           bash scripts/ci/pull-images.sh \
             mirror.gcr.io/library/rust@sha256:300ec56abce8cc9448ddea2172747d048ed902a3090e6b57babb2bf19f754081 \
-            mirror.gcr.io/library/python@sha256:bf44cdfcb76cd3b41e879bc058fc37ec5872002ccfde7fcb765e218cde0cd79c \
+            "$python_image" \
             "$(baseline php-2.11.8)"
       # Every corpus job replays CLI 2.2.0. Fetch it once for the whole run,
       # bound to its committed digest and size, instead of once per corpus
