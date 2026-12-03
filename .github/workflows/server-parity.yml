@@ -1351,6 +1351,74 @@ jobs:
           path: parity-summary
           retention-days: 1
 
+  # Server #1514: a Native MySQL database must survive mysqldump and a restore
+  # into an empty database on the MySQL 8.4 image the issue used. `fresh`
+  # dumps a database this build bootstrapped; `repair` dumps one that the
+  # published 3.35.0 image bootstrapped with terminated trigger bodies, after
+  # this build started on it once. The restored copy must pass schema-check
+  # and fire every checkpoint trigger; in `repair` 3.35.0 must accept it too.
+  mysql-logical-backup:
+    name: mysql-logical-backup (${{ matrix.mode }})
+    needs: [changes, published-sdk-adapters, native-debug-build]
+    if: ${{ !cancelled() && needs.published-sdk-adapters.result == 'success' && needs.changes.outputs.full != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [fresh, repair]
+    env:
+      RESOURCE_SCOPE: dw-backup-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.mode }}
+      MYSQL_IMAGE: mirror.gcr.io/library/mysql@sha256:a81d043930e51745522bd5c430961cf8286f0a23f0a9a2a6e0108f7ea71b0902
+      PREIMAGE_IMAGE: ghcr.io/durable-workflow/server@sha256:c23dd7b7e288fab2c69d04e6e837998d3f4684e4140a02247d8db16aa5097ec0
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Pull the pinned images, retrying registry errors
+        run: bash scripts/ci/pull-images.sh "$MYSQL_IMAGE" "$NATIVE_RUST_IMAGE" "$PREIMAGE_IMAGE"
+      - name: Require a successful native debug producer
+        env:
+          NATIVE_BUILD_RESULT: ${{ needs.native-debug-build.result }}
+          NATIVE_BUILD_ARTIFACT: ${{ needs.native-debug-build.outputs.artifact_name }}
+          NATIVE_BUILD_RUN_ATTEMPT: ${{ needs.native-debug-build.outputs.producer_attempt }}
+        run: |
+          set -euo pipefail
+          test "$NATIVE_BUILD_RESULT" = success
+          [[ "$NATIVE_BUILD_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,9}$ ]]
+          (( NATIVE_BUILD_RUN_ATTEMPT <= GITHUB_RUN_ATTEMPT ))
+          test "$NATIVE_BUILD_ARTIFACT" = "native-debug-build-$GITHUB_RUN_ID-$NATIVE_BUILD_RUN_ATTEMPT"
+      - name: Fetch this run's native debug server
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: ${{ needs.native-debug-build.outputs.artifact_name }}
+          path: native-debug-build
+          digest-mismatch: error
+      - name: Verify and install this run's native debug server
+        run: |
+          set -euo pipefail
+          mkdir -p backup-evidence rust-target/debug
+          node scripts/ci/native-debug-artifact.mjs verify native-debug-build > backup-evidence/native-debug-build.json
+          install -m 0755 native-debug-build/server rust-target/debug/durable-workflow-server
+      - name: Dump, restore and check the Native MySQL database
+        env:
+          SERVER_BIN: rust-target/debug/durable-workflow-server
+          MODE: ${{ matrix.mode }}
+        run: bash scripts/ci/mysql-logical-backup.sh "$MODE" "backup-evidence/$MODE"
+      - name: Retire owned backup resources
+        if: always()
+        run: |
+          docker rm -f "$RESOURCE_SCOPE-native" "$RESOURCE_SCOPE-source" "$RESOURCE_SCOPE-target" >/dev/null 2>&1 || true
+          docker network rm "$RESOURCE_SCOPE-net" >/dev/null 2>&1 || true
+      - name: Keep the backup round trip evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: mysql-logical-backup-${{ matrix.mode }}-${{ github.run_attempt }}
+          path: backup-evidence
+          retention-days: 7
+          if-no-files-found: ignore
+
   postgres-storage:
     needs: [changes, published-sdk-adapters, native-debug-build]
     if: ${{ !cancelled() && needs.published-sdk-adapters.result == 'success' && needs.changes.outputs.full != 'false' }}
@@ -3051,6 +3119,7 @@ jobs:
       - native-debug-build
       - codec-deadline-health
       - mysql-execution
+      - mysql-logical-backup
       - postgres-storage
       - execution-and-codec
     if: ${{ always() }}

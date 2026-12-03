@@ -211,7 +211,7 @@ test('the fixture jobs run only through the classifier and the result waits for 
   assert.equal(workflowText.match(/actions: read/g).length, 1);
   // Every job other than the classifier and the result is a gated fixture job.
   assert.deepEqual(fixtureJobs.sort(), ['codec-deadline-health', 'codec-native-build', 'native-debug-build', 'execution-and-codec',
-    'mysql-execution', 'postgres-storage', 'published-sdk-adapters'].sort());
+    'mysql-execution', 'mysql-logical-backup', 'postgres-storage', 'published-sdk-adapters'].sort());
   const result = blocks.result;
   assert.equal(ids.at(-1), 'result');
   assert.match(result, /^ {4}name: Shared Server fixtures result$/m);
