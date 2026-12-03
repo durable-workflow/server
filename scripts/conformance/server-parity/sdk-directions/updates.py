@@ -38,7 +38,7 @@ class Updates:
 
 async def main(arguments, fixture):
     phase, url, workflow_id, run_id, _, remaining = arguments
-    if phase not in fixture["sdk_update_direction"]["phase_order"]:
+    if phase not in fixture["sdk_update_direction"]["phase_order"] and phase not in ("evaluation-1", "evaluation-2"):
         raise ValueError("Unknown SDK update phase")
     common = {"pid": os.getpid(), "language": "python",
               "sdk_version": importlib.metadata.version("durable-workflow"),

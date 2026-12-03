@@ -190,27 +190,39 @@ where
         run_id: &str,
         queue: &str,
         task_id: &str,
+        completed_update: bool,
     ) -> Result<Option<String>> {
-        if Self::query(DB::ORDERED_CONDITION_HISTORY).bind(run_id).fetch_optional(&mut **tx).await?.is_none() {
+        let ordered_history = Self::query(DB::ORDERED_CONDITION_HISTORY)
+            .bind(run_id).fetch_optional(&mut **tx).await?.is_some();
+        if !ordered_history && !completed_update {
             return Ok(None);
         }
         let source = Self::query(
             "SELECT e.id,e.event_type FROM workflow_history_events e
              JOIN workflow_runs r ON r.id=e.workflow_run_id
              WHERE e.workflow_run_id=$1 AND e.workflow_task_id=$2
-               AND e.event_type IN ('SignalApplied','UpdateCompleted','MessageCursorAdvanced')
+               AND ((e.event_type='UpdateApplied' AND $3=1)
+                   OR (e.event_type IN ('SignalApplied','UpdateCompleted','MessageCursorAdvanced') AND $4=1))
                AND r.status IN ('pending','running','waiting')
                AND NOT EXISTS (SELECT 1 FROM workflow_tasks pending
                    WHERE pending.workflow_run_id=r.id AND pending.task_type='workflow'
                      AND pending.status IN ('ready','leased'))
              ORDER BY e.sequence DESC LIMIT 1",
-        ).bind(run_id).bind(task_id).fetch_optional(&mut **tx).await?;
+        ).bind(run_id).bind(task_id).bind(i64::from(completed_update)).bind(i64::from(ordered_history))
+            .fetch_optional(&mut **tx).await?;
         let Some(source) = source else { return Ok(None); };
         let waits = Self::waits(tx, run_id).await?;
-        let Some((wait, opening)) = waits.conditions.iter().filter(|wait| wait.is_open())
+        let ordered = waits.conditions.iter().filter(|wait| wait.is_open())
             .filter_map(|wait| waits.condition_opening(&wait.id).map(|opening| (wait, opening)))
-            .find(|(_, opening)| uses_condition_input_order(&opening.payload))
-        else { return Ok(None); };
+            .find(|(_, opening)| uses_condition_input_order(&opening.payload));
+        let condition = ordered.or_else(|| {
+            if !completed_update {
+                return None;
+            }
+            let wait = waits.latest_open_condition()?;
+            waits.condition_opening(&wait.id).map(|opening| (wait, opening))
+        });
+        let Some((wait, opening)) = condition else { return Ok(None); };
         let mut payload = wait_fields(&opening.payload);
         payload["workflow_wait_kind"] = json!("condition");
         payload["open_wait_id"] = json!(wait.id);
@@ -451,16 +463,40 @@ where
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
         command: &Value,
+        task: &DB::Row,
     ) -> Result<OccurrenceAnchor> {
         let budget = occurrence_deadline(command)?;
-        let Some(occurrence) = command["condition_wait_occurrence_id"].as_str().filter(|value| !value.is_empty()) else {
-            return Ok(OccurrenceAnchor::Legacy { open: false });
-        };
         // The opening payload keeps these trimmed, and drops them when empty.
         let normalized = |field: &str| {
-            command[field].as_str().map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned)
+            command[field].as_str().map(str::trim).filter(|value| !value.is_empty())
         };
         let (key, fingerprint) = (normalized("condition_key"), normalized("condition_definition_fingerprint"));
+        let Some(occurrence) = command["condition_wait_occurrence_id"].as_str().filter(|value| !value.is_empty()) else {
+            // An older worker can report the same predicate again when an
+            // update wakes it and it is still false. The evaluation task
+            // names the specific wait, so its keyed, equivalent open is
+            // already durable and keeps the original timeout.
+            let payload = DB::document_row(task, "payload")?;
+            if key.is_some() && budget.is_none()
+                && payload["resume_source_kind"] == "condition_input"
+                && payload["workflow_event_type"] == "UpdateApplied"
+                && let Some(wait_id) = payload["open_wait_id"].as_str()
+            {
+                let waits = Self::waits(tx, run_id).await?;
+                if waits.conditions.iter().any(|wait| {
+                    wait.id == wait_id && wait.advanceable() && wait.occurrence().is_none()
+                        && wait.key() == key && wait.fingerprint() == fingerprint
+                        && wait.timeout_seconds() == command["timeout_seconds"].as_i64()
+                        && waits.condition_opening(wait_id).is_some_and(|opening| {
+                            opening.payload["parallel_group_path"] == command["parallel_group_path"]
+                                && opening.payload["cancellation_scope_id"] == command["cancellation_scope_id"]
+                        })
+                }) {
+                    return Ok(OccurrenceAnchor::StillOpen);
+                }
+            }
+            return Ok(OccurrenceAnchor::Legacy { open: false });
+        };
         let waits = Self::waits(tx, run_id).await?;
         let mut chain: Vec<_> = waits.conditions.iter().filter(|wait| wait.occurrence() == Some(occurrence)).collect();
         chain.sort_by_key(|wait| wait.sequence.unwrap_or(i64::MAX));
@@ -495,7 +531,7 @@ where
                     Some(original) => timeout.is_some_and(|seconds| (0..=original).contains(&seconds)),
                     None => timeout.is_none(),
                 };
-                if !valid_timeout || wait.key() != key.as_deref() || wait.fingerprint() != fingerprint.as_deref() {
+                if !valid_timeout || wait.key() != key || wait.fingerprint() != fingerprint {
                     return Err(super::condition_resolution_clock::mismatch());
                 }
             }
@@ -517,8 +553,8 @@ where
         for wait in &chain {
             if wait.policy() != Some("occurrence")
                 || wait.budget() != Some(budget)
-                || wait.key() != key.as_deref()
-                || wait.fingerprint() != fingerprint.as_deref()
+                || wait.key() != key
+                || wait.fingerprint() != fingerprint
             {
                 return Err(mismatch());
             }
