@@ -197,8 +197,16 @@ async fn local_failure_details_are_bounded_and_preserved_in_durable_history() {
         "message": "gave up", "exception_type": "local.bad_input", "non_retryable": true,
         "failure_details": details,
         "attempts": [{"attempt_number": 1, "outcome": "failed", "message": "gave up", "non_retryable": true}]}));
-    for rejected in [report(&too_large), report(&json!({"codec":"avro", "blob":"invalid"})),
-        report(&Value::Null), record(json!({"failure_details": fit}))] {
+    let (too_nested, too_many_values) = tokio::task::spawn_blocking(|| {
+        let nested_value = (0..65).fold(Payload::Null, |child, _| Payload::Array(vec![child]));
+        (envelope(nested_value), envelope(Payload::Array(vec![Payload::Null; 16_384])))
+    }).await.unwrap();
+    for details in [&too_nested, &too_many_values] {
+        assert!(serde_json::to_vec(details).unwrap().len() < 65_536);
+    }
+    for rejected in [report(&too_large), report(&too_nested), report(&too_many_values),
+        report(&json!({"codec":"avro", "blob":"invalid"})), report(&Value::Null),
+        record(json!({"failure_details": fit}))] {
         let (status, body) = complete(&app, &task, json!([rejected, wait()]), "1.20").await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         let errors = body["errors"].as_object().unwrap();

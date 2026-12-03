@@ -712,10 +712,6 @@ fn failure_details(command: &Value, outcome: &str, index: usize, errors: &mut Er
         errors.set(path, "Local activity failure_details exceeds the encoded envelope byte limit.");
         return Ok(None);
     }
-    if crate::codec::ValueCodec::new().and_then(|codec| codec.decode(blob)).is_err() {
-        errors.set(format!("{path}.blob"), "Local activity failure_details must contain one complete Avro Value.");
-        return Ok(None);
-    }
     Ok(Some(details.clone()))
 }
 
@@ -952,10 +948,15 @@ fn filtered(fields: &[(&str, Value)]) -> Value {
     Value::Object(fields.iter().filter(|(_, value)| !value.is_null()).map(|(key, value)| ((*key).to_owned(), value.clone())).collect())
 }
 
-/// Encodes each record's exception message with the official codec.
+/// Encodes each exception message and validates its optional inline details
+/// on the existing blocking codec lane before the transaction records either.
 pub(super) async fn exceptions(records: &BTreeMap<usize, Record>, codec: Arc<Semaphore>) -> Result<BTreeMap<usize, String>> {
-    let messages: Vec<(usize, String)> = records.iter().filter_map(|(index, record)| record.exception_message().map(|message| (*index, message))).collect();
-    if messages.is_empty() {
+    let failures: Vec<_> = records.iter().filter_map(|(index, record)| {
+        let message = record.exception_message()?;
+        let details = record.failure_details.as_ref().and_then(|envelope| envelope["blob"].as_str()).map(str::to_owned);
+        Some((*index, message, details))
+    }).collect();
+    if failures.is_empty() {
         return Ok(BTreeMap::new());
     }
     let unavailable = || refuse(StatusCode::SERVICE_UNAVAILABLE, "local_activity_codec_unavailable");
@@ -963,9 +964,14 @@ pub(super) async fn exceptions(records: &BTreeMap<usize, Record>, codec: Arc<Sem
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let codec = crate::codec::ValueCodec::new().map_err(|_| unavailable())?;
-        messages.into_iter()
-            .map(|(index, message)| codec.encode(&crate::codec::Value::String(message)).map(|blob| (index, blob)).map_err(|_| unavailable()))
-            .collect()
+        failures.into_iter().map(|(index, message, details)| {
+            if let Some(blob) = details && codec.validate_stored_inline(&blob).is_err() {
+                return Err(failure_messages(vec![(format!("commands.{index}.failure_details.blob"),
+                    vec!["Local activity failure_details must contain one complete Avro Value within the structure limits.".into()])])
+                    .expect("one validation message"));
+            }
+            codec.encode(&crate::codec::Value::String(message)).map(|blob| (index, blob)).map_err(|_| unavailable())
+        }).collect()
     })
     .await
     .map_err(|_| unavailable())?
