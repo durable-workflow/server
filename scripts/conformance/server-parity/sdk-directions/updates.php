@@ -14,7 +14,8 @@ use GuzzleHttp\HandlerStack;
 use Psr\Http\Message\RequestInterface;
 use Psr\Http\Message\ResponseInterface;
 
-if (! in_array($phase, $fixture['sdk_update_direction']['phase_order'], true)) {
+if (! in_array($phase, $fixture['sdk_update_direction']['phase_order'], true)
+    && ! in_array($phase, ['evaluation-1', 'evaluation-2'], true)) {
     throw new InvalidArgumentException('Unknown SDK update phase');
 }
 $deadline = microtime(true) + (float) $remaining;
