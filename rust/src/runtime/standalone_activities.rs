@@ -312,19 +312,22 @@ where
         Self::append(&mut tx, &run_id, "StartAccepted", accepted, None, Some(&command_id)).await?;
         Self::append(&mut tx, &run_id, "WorkflowStarted", identity, None, Some(&command_id)).await?;
         let execution_id = id();
+        let mut options = None;
+        self.capture_activity_timeout_fallback(&mut tx, &request.policy, &mut options).await?;
         let schedule_deadline = super::activity_deadlines::deadline(&request.policy, "schedule_to_start_timeout", started_at)?;
         let close_deadline = super::activity_deadlines::deadline(&request.policy, "schedule_to_close_timeout", started_at)?;
-        Self::query("INSERT INTO activity_executions(id,workflow_run_id,sequence,activity_type,activity_class,status,attempt_count,payload_codec,arguments,queue,retry_policy,schedule_deadline_at,schedule_to_close_deadline_at) VALUES ($1,$2,1,$3,$4,'pending',0,'avro',$5,$6,$7,$8,$9)")
+        Self::query("INSERT INTO activity_executions(id,workflow_run_id,sequence,activity_type,activity_class,status,attempt_count,payload_codec,arguments,queue,retry_policy,schedule_deadline_at,schedule_to_close_deadline_at,activity_options) VALUES ($1,$2,1,$3,$4,'pending',0,'avro',$5,$6,$7,$8,$9,$10)")
             .bind(&execution_id).bind(&run_id).bind(&request.activity_type).bind(&request.activity_class)
             .bind(arguments.as_deref()).bind(queue).bind(DB::document(&request.policy))
             .bind(DB::optional_time(schedule_deadline)).bind(DB::optional_time(close_deadline))
+            .bind(options.as_ref().map(DB::document))
             .execute(&mut *tx).await?;
         let activity = Self::query("SELECT * FROM activity_executions WHERE id=$1")
             .bind(&execution_id)
             .fetch_one(&mut *tx)
             .await?;
         let scheduled_at = now();
-        Self::append_at(&mut tx, &run_id, "ActivityScheduled", Self::activity_payload(&activity)?, None, None, Some(scheduled_at)).await?;
+        Self::append_at(&mut tx, &run_id, "ActivityScheduled", Self::scheduled_activity_payload(&activity)?, None, None, Some(scheduled_at)).await?;
         // PHP dispatches this task when it creates it.
         let task_id = Self::create_task(&mut tx, &run_id, queue, "activity", json!({"activity_execution_id": execution_id})).await?;
         Self::create_activity_wait(&mut tx, &run_id, &execution_id, &task_id, scheduled_at).await?;

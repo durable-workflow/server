@@ -37,6 +37,8 @@ REPS="${DW_RACE_REPS:-5}"
 WORKFLOWS="${DW_RACE_WORKFLOWS:-200}"
 SERVER_REF="${DW_RACE_SERVER_REF:-}"
 GROUP_COMMIT_ABBA="${DW_RACE_GROUP_COMMIT_ABBA:-0}"
+INSTANCE_TRANSITION_ABBA="${DW_RACE_INSTANCE_TRANSITION_ABBA:-0}"
+PAIRED_ABBA=0
 ARTIFACT_DIR="${DW_RACE_ARTIFACT_DIR:-build/temporal-compare}"
 LABEL_PREFIX="dw-temporal-compare"
 SSH_USER="perf"
@@ -92,13 +94,20 @@ if [[ "$MODE" == race ]]; then
   if [[ "$GROUP_COMMIT_ABBA" != 0 && "$GROUP_COMMIT_ABBA" != 1 ]]; then
     fail_input "DW_RACE_GROUP_COMMIT_ABBA must be 0 or 1."
   fi
-  if [[ "$GROUP_COMMIT_ABBA" == 1 ]]; then
+  if [[ "$INSTANCE_TRANSITION_ABBA" != 0 && "$INSTANCE_TRANSITION_ABBA" != 1 ]]; then
+    fail_input "DW_RACE_INSTANCE_TRANSITION_ABBA must be 0 or 1."
+  fi
+  if [[ "$GROUP_COMMIT_ABBA" == 1 && "$INSTANCE_TRANSITION_ABBA" == 1 ]]; then
+    fail_input "Select exactly one paired Native experiment."
+  fi
+  if [[ "$GROUP_COMMIT_ABBA" == 1 || "$INSTANCE_TRANSITION_ABBA" == 1 ]]; then
+    PAIRED_ABBA=1
     if [[ "${GITHUB_EVENT_NAME:-}" != workflow_dispatch || -z "$SERVER_REF" ]]; then
-      fail_input "Commit batching needs a manual dispatch and an explicit Native source SHA."
+      fail_input "This Native experiment needs a manual dispatch and an explicit Native source SHA."
     fi
     if [[ "$TARGET_PLAN" != vhp-2c-4gb-amd || "$BACKENDS" != mysql || "$RACES" != five-steps,five-local-steps ||
           "$REPS" != 3 || "$WORKFLOWS" != 200 || "$MAX_VM_MINUTES" != 120 ]]; then
-      fail_input "Commit batching requires the reviewed MySQL A/B/B/A workload and 120-minute cap."
+      fail_input "This Native experiment requires the reviewed MySQL A/B/B/A workload and 120-minute cap."
     fi
   fi
   SERVER_REF="${SERVER_REF:-$GITHUB_SHA}"
@@ -142,16 +151,19 @@ if [[ "$MODE" == race ]]; then
   race_count=$(tr ',' '\n' <<<"$RACES" | wc -l)
   backend_count=$(tr ',' '\n' <<<"$BACKENDS" | wc -l)
   slots=$((backend_count + 2))
-  if [[ "$GROUP_COMMIT_ABBA" == 1 ]]; then
+  if [[ "$PAIRED_ABBA" == 1 ]]; then
     slots=4
   fi
   EXPECTED_MINUTES=$(awk -v r="$race_count" -v slots="$slots" -v reps="$REPS" -v w="$WORKFLOWS" \
     'BEGIN { m = 40 + r * slots * (2 + reps * 1.5 * w / 200); printf "%d", (m == int(m)) ? m : int(m) + 1 }')
+  if [[ "$INSTANCE_TRANSITION_ABBA" == 1 ]]; then
+    EXPECTED_MINUTES=$((EXPECTED_MINUTES + race_count))
+  fi
   if ((EXPECTED_MINUTES + COPY_MINUTES + TEARDOWN_MINUTES > MAX_VM_MINUTES)); then
     fail_input "Expected ${EXPECTED_MINUTES} minutes plus $((COPY_MINUTES + TEARDOWN_MINUTES)) for copying and teardown exceeds DW_RACE_MAX_VM_MINUTES=${MAX_VM_MINUTES}."
   fi
-  if [[ "$GROUP_COMMIT_ABBA" == 1 ]] && awk -v amount="$MAX_SPEND_USD" 'BEGIN { exit !(amount > 0.35) }'; then
-    fail_input "Commit batching has a maximum campaign ceiling of \$0.35."
+  if [[ "$PAIRED_ABBA" == 1 ]] && awk -v amount="$MAX_SPEND_USD" 'BEGIN { exit !(amount > 0.35) }'; then
+    fail_input "Paired Native measurements have a maximum campaign ceiling of \$0.35."
   fi
   target_price="$(hourly_price "$TARGET_PLAN")"
   driver_price="$(hourly_price "$DRIVER_PLAN")"
@@ -570,6 +582,8 @@ if [[ "$DRY_RUN" == 1 ]]; then
   experiment_flag=""
   if [[ "$GROUP_COMMIT_ABBA" == 1 ]]; then
     experiment_flag=" --group-commit-abba --cargo-build-jobs 2"
+  elif [[ "$INSTANCE_TRANSITION_ABBA" == 1 ]]; then
+    experiment_flag=" --instance-transition-abba --cargo-build-jobs 2"
   fi
   cat >&2 <<EOF
 DRY-RUN remote steps (no SSH in a dry run):
@@ -714,7 +728,7 @@ remote_bash_until "$RACE_END" "$DRIVER_IP" "$remaining" "$TARGET_PRIVATE" "$RACE
   "$TARGET_PLAN" "$DRIVER_PLAN" "$REGION" "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
   "${GITHUB_REPOSITORY:-}" "${GITHUB_REF:-}" "$GITHUB_SHA" "${GITHUB_WORKFLOW:-}" "${GITHUB_EVENT_NAME:-}" \
   "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "${GITHUB_JOB:-}" "vultr-$DRIVER_ID" \
-  "$GROUP_COMMIT_ABBA" <<'REMOTE'
+  "$GROUP_COMMIT_ABBA" "$INSTANCE_TRANSITION_ABBA" <<'REMOTE'
 set -euo pipefail
 export GITHUB_REPOSITORY="${11}" GITHUB_REF="${12}" GITHUB_SHA="${13}" GITHUB_WORKFLOW="${14}" \
   GITHUB_EVENT_NAME="${15}" GITHUB_RUN_ID="${16}" GITHUB_RUN_ATTEMPT="${17}" GITHUB_JOB="${18}" \
@@ -725,6 +739,9 @@ experiment=()
 if [[ "${20}" == 1 ]]; then
   build_jobs=2
   experiment=(--group-commit-abba)
+elif [[ "${21}" == 1 ]]; then
+  build_jobs=2
+  experiment=(--instance-transition-abba)
 fi
 timeout --signal=TERM --kill-after=60 "$1" python3 scripts/perf/temporal_compare.py run \
   --output "$HOME/race-out" --races "$3" --backends "$4" --reps "$5" --workflows "$6" \

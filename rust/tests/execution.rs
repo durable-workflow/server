@@ -4189,10 +4189,12 @@ async fn cooperative_delivery_cleanup_and_original_deadline_survive_fresh_runtim
             assert_eq!(status.1["heartbeat_recorded"], false);
             assert_eq!(status.1["lease_expires_at"], activity["lease_expires_at"]);
             assert_eq!(status.1["last_heartbeat_at"], Value::Null);
-            // An activity without deadlines: PHP omits the claim field and
-            // reports null on status.
-            assert!(activity.get("deadlines").is_none(), "{activity}");
-            assert_eq!(status.1["deadlines"], Value::Null);
+            // A newly scheduled cleanup activity without explicit timeouts
+            // uses the namespace's start-to-close fallback in both views.
+            let deadlines = activity["deadlines"].as_object().expect("activity deadlines");
+            assert_eq!(deadlines.len(), 1, "{deadlines:?}");
+            assert!(deadlines["start_to_close"].is_string(), "{deadlines:?}");
+            assert_eq!(status.1["deadlines"], activity["deadlines"]);
             let mut wrong_owner = status_body.clone();
             wrong_owner["lease_owner"] = json!("other-owner");
             assert_eq!(

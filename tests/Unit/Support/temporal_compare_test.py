@@ -414,6 +414,98 @@ class GroupCommitSummaryTest(unittest.TestCase):
         self.assertEqual(3, first["summary"]["clean_reps"])
 
 
+class InstanceTransitionsTest(unittest.TestCase):
+    def setUp(self):
+        self.config = {"races": list(tc.RACES), "reps": 3, "workflows": 200,
+                       "drift_threshold": 0.1, "system_order": ["native-mysql"] * 4,
+                       "instance_transition_abba": True}
+        self.slots = []
+        for race in self.config["races"]:
+            for index, variant in enumerate(tc.INSTANCE_TRANSITIONS_ORDER):
+                seconds = 4 if variant == "baseline" else 3
+                record = slot(race, index, "native-mysql", [seconds] * 3)
+                record.update(variant=variant, idle_samples=[0.5] * tc.INSTANCE_IDLE_REPS)
+                if variant == "scoped":
+                    record["instance_transition_commits"] = dict(zip(tc.INSTANCE_METRICS, [2600, 590]))
+                self.slots.append(record)
+
+    def test_acceptance_binds_both_workloads_to_scoped_commit_and_latency_evidence(self):
+        summary = tc.instance_transition_summary(self.config, {}, self.slots, [])
+        self.assertTrue(summary["usable"])
+        self.assertTrue(summary["passes_performance_target"])
+        self.assertFalse(summary["publishable"])
+        self.assertEqual({"median_seconds": 0.75, "p95_seconds": 0.75, "idle_p95_seconds": 1.0},
+                         summary["races"]["five-steps"]["ratios_scoped_to_baseline"])
+        self.slots[1]["idle_samples"][-1] = 1.5
+        slower = tc.instance_transition_summary(self.config, {}, self.slots, [])
+        self.assertTrue(slower["usable"])
+        self.assertFalse(slower["passes_performance_target"])
+        self.slots[1]["instance_transition_commits"][tc.INSTANCE_METRICS[0]] = 2399
+        incomplete = tc.instance_transition_summary(self.config, {}, self.slots, [])
+        self.assertFalse(incomplete["usable"])
+        self.assertEqual({}, incomplete["races"]["five-steps"]["ratios_scoped_to_baseline"])
+
+    def test_metrics_required_in_scope_only_and_monotonic(self):
+        target = Mock()
+        compose = Mock()
+        compose.run.return_value = Namespace(stdout="c" * 64)
+        target.run.return_value = Namespace(stdout=json.dumps({
+            "operator_metrics": {"experimental_instance_transitions": dict(zip(tc.INSTANCE_METRICS, [200, 10]))},
+        }))
+        self.assertEqual([200, 10], tc.read_instance_counts(target, compose, "scoped", "target-mysql"))
+        with self.assertRaisesRegex(RuntimeError, "did not reflect the selected instance transition mode"):
+            tc.read_instance_counts(target, compose, "baseline", "target-mysql")
+        target.run.return_value = Namespace(stdout=json.dumps({"operator_metrics": {}}))
+        self.assertIsNone(tc.read_instance_counts(target, compose, "baseline", "target-mysql"))
+        with self.assertRaisesRegex(RuntimeError, "did not reflect the selected instance transition mode"):
+            tc.read_instance_counts(target, compose, "scoped", "target-mysql")
+
+    def test_slot_warms_before_idle_and_counts_only_timed_repetitions(self):
+        calls = []
+        counts = iter(([7, 2], [3007, 2]))
+        target_compose = Mock()
+        target_compose.volumes.return_value = []
+        target_compose.run.return_value = Namespace(stdout="1\t1\t1\n")
+        driver_compose = Mock()
+
+        def driver_run(*command, **options):
+            if command[0] == "run":
+                name = command[command.index("--id-prefix") + 1].rsplit("-", 1)[-1]
+                count = int(command[command.index("--workflows") + 1])
+                calls.append((name, count))
+                return Namespace(stdout=json.dumps(rep(0.5)), stderr="")
+            return Namespace(stdout="worker" if command[0] == "ps" else "")
+
+        def read_counts(*args):
+            calls.append("counters")
+            return next(counts)
+
+        driver_compose.run.side_effect = driver_run
+        config = {**self.config, "local_stand_in": False, "workers": 1, "warmup_workflows": 20,
+                  "start_concurrency": 1, "native_poll_interval_ms": 100}
+        args = Namespace(target_address="127.0.0.1", native_port=8080, rep_timeout=30)
+        record = {"race": "five-steps", "slot": 1, "system": "native-mysql", "variant": "scoped", "reps": []}
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(tc, "Compose", side_effect=[target_compose, driver_compose]),
+            patch.object(tc, "compose_image_errors", return_value=[]),
+            patch.object(tc, "durability_errors", return_value=[]),
+            patch.object(tc, "wait_for_idle_hosts"),
+            patch.object(tc.time, "sleep"),
+            patch.object(tc, "read_instance_counts", side_effect=read_counts),
+        ):
+            output = Path(directory)
+            (output / "logs").mkdir()
+            (output / "reps").mkdir()
+            tc.run_slot(record, args, config, Mock(), Mock(), {"temporal": {"ref": "temporal"}}, set(),
+                        {"DW_RACE_LOADGEN_IMAGE": "loadgen"}, "test", output, {})
+
+        self.assertEqual([("warmup", 20), ("idle1", 1), ("idle2", 1), ("idle3", 1), ("idle4", 1),
+                          ("idle5", 1), "counters", ("rep1", 200), ("rep2", 200), ("rep3", 200), "counters"], calls)
+        self.assertEqual([0.45] * 5, record["idle_samples"])
+        self.assertEqual(dict(zip(tc.INSTANCE_METRICS, [3000, 0])), record["instance_transition_commits"])
+
+
 @unittest.skipUnless(shutil.which("jq") and shutil.which("ssh-keygen") and shutil.which("bash"), "needs bash, jq and ssh-keygen")
 class ControllerTest(unittest.TestCase):
     def run_controller(self, mode: str = "race", **env) -> subprocess.CompletedProcess[str]:
@@ -521,6 +613,20 @@ class ControllerTest(unittest.TestCase):
             self.assertEqual(2, refused.returncode)
             self.assertIn(expected, refused.stderr)
             self.assertNotIn("POST /vpcs", refused.stderr)
+
+    def test_instance_transition_experiment_keeps_the_manual_and_spend_gates(self):
+        experiment = {"DW_RACE_INSTANCE_TRANSITION_ABBA": "1", "GITHUB_EVENT_NAME": "workflow_dispatch",
+                      "DW_RACE_SERVER_REF": "b" * 40, "DW_RACE_BACKENDS": "mysql",
+                      "DW_RACE_REPS": "3", "DW_RACE_MAX_VM_MINUTES": "120"}
+        result = self.run_controller(**experiment)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("expected: 94 min", result.stdout + result.stderr)
+        self.assertIn("--instance-transition-abba --cargo-build-jobs 2", result.stderr)
+        self.assertIn("-> 2 billed h -> $0.214 (limit $0.35)", result.stdout)
+        for override in ({"GITHUB_EVENT_NAME": "schedule"}, {"DW_RACE_GROUP_COMMIT_ABBA": "1"}, {"DW_RACE_MAX_SPEND_USD": "0.40"}):
+            refused = self.run_controller(**(experiment | override))
+            self.assertEqual(2, refused.returncode)
+            self.assertNotIn("POST /vpcs", refused.stdout + refused.stderr)
 
     def test_refuses_when_worst_case_exceeds_the_spend_cap(self):
         result = self.run_controller(DW_RACE_MAX_SPEND_USD="0.30")

@@ -726,6 +726,16 @@ drops the connection mid-statement still surfaces as
 - `POST /api/namespaces/{name}/retention-plan` — Preview a proposed retention policy without applying it (native Server)
 - `POST /api/namespaces/{name}/retention-plan/apply` — Apply a planned retention policy only while the plan still holds (native Server)
 
+New Native remote activities have a one-hour start-to-close deadline when
+the caller supplies neither an attempt deadline, a total deadline, nor a
+heartbeat timeout. Set `default_activity_start_to_close_timeout_seconds` on
+namespace create or update to change the default. A positive integer sets an
+override, and an explicit null resets it to 3,600 seconds. The namespace
+response reports the effective value. New activity schedules record the
+effective policy, and later namespace changes do not alter that policy or
+its retries. Set a per-call `schedule_to_start` when an activity also needs
+a queue wait deadline.
+
 The native Server uses `DW_HISTORY_RETENTION_DAYS` (1–365 days, default 30)
 to seed the initial `default` namespace and when you create a bounded
 namespace without a retention period. The stored policy governs each
