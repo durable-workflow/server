@@ -494,6 +494,49 @@ class SourceComparisonTest(unittest.TestCase):
         self.assertEqual("dw-race/native:candidate", compose.call_args_list[0].args[3]["DW_RACE_NATIVE_IMAGE"])
         self.assertFalse(any(call.args[0] == "up" for call in driver_compose.run.call_args_list))
 
+    def test_source_slot_runs_measured_repetitions_without_experiment_counters(self):
+        image = self.images["candidate"]["id"]
+        record = self.arms[1] | {"native_image": "dw-race/native:candidate", "expected_image_id": image, "reps": []}
+        config = self.config | {"local_stand_in": False, "workers": 1, "warmup_workflows": 20, "workflows": 200,
+                                "start_concurrency": 1, "native_poll_interval_ms": 100}
+        args = Namespace(target_address="127.0.0.1", native_port=8080, rep_timeout=30)
+        target = Mock()
+        target.run.return_value = Namespace(stdout=image)
+        target_compose = Mock()
+        target_compose.volumes.return_value = []
+        target_compose.run.side_effect = lambda command, *args, **kwargs: Namespace(
+            stdout={"ps": "a" * 64, "exec": "1\t1\t1\n"}.get(command, ""),
+        )
+        driver_compose = Mock()
+        batches = []
+
+        def driver_run(command, *arguments, **options):
+            if command == "run":
+                batch = arguments[arguments.index("--id-prefix") + 1].rsplit("-", 1)[-1]
+                batches.append(batch)
+                return Namespace(stdout=json.dumps(rep(4)), stderr="")
+            return Namespace(stdout="worker" if command == "ps" else "")
+
+        driver_compose.run.side_effect = driver_run
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(tc, "Compose", side_effect=[target_compose, driver_compose]),
+            patch.object(tc, "compose_image_errors", return_value=[]),
+            patch.object(tc, "durability_errors", return_value=[]),
+            patch.object(tc, "wait_for_idle_hosts"),
+            patch.object(tc.time, "sleep"),
+            patch.object(tc, "read_group_counts", side_effect=AssertionError("source mode has no group-commit image")),
+            patch.object(tc, "read_instance_counts", side_effect=AssertionError("source mode has no scoped-write image")),
+        ):
+            output = Path(directory)
+            (output / "logs").mkdir()
+            (output / "reps").mkdir()
+            tc.run_slot(record, args, config, Mock(), target, {"temporal": {"ref": "temporal"}}, set(),
+                        {"DW_RACE_LOADGEN_IMAGE": "loadgen"}, "test", output, {})
+        self.assertEqual(["idle", "warmup", "rep1", "rep2", "rep3"], batches)
+        self.assertEqual([rep(4) | {"name": name} for name in ("rep1", "rep2", "rep3")], record["reps"])
+        self.assertEqual(image, record["observed_image_id"])
+
 
 class InstanceTransitionsTest(unittest.TestCase):
     def setUp(self):

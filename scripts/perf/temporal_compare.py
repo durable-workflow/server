@@ -1302,12 +1302,14 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
     env = {**compose_env, "DW_RACE_TASK_QUEUE": task_queue}
     stand_in = config["local_stand_in"]
     target_files = [TARGET_COMPOSE, *([LOCAL_TARGET_COMPOSE] if stand_in else [])]
-    if config.get("instance_transition_abba"):
+    scoped_experiment = config.get("instance_transition_abba", False)
+    group_experiment = config.get("group_commit_abba", False)
+    if scoped_experiment:
         target_files.append(INSTANCE_TRANSITIONS_COMPOSE)
         env["DW_RACE_INSTANCE_TRANSITIONS"] = "1" if record["variant"] == "scoped" else "0"
     elif config.get("native_source_abba"):
         env["DW_RACE_NATIVE_IMAGE"] = record["native_image"]
-    elif "variant" in record:
+    elif group_experiment:
         target_files.append(GROUP_COMMIT_COMPOSE)
         env["DW_RACE_GROUP_COMMIT"] = "1" if record["variant"] == "batch" else "0"
     target_compose = Compose(target, target_project, target_files, env, profile)
@@ -1380,7 +1382,6 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
             return rep
 
         variant = record.get("variant")
-        scoped_experiment = config.get("instance_transition_abba", False)
         scoped_arm = scoped_experiment and variant == "scoped"
         if scoped_arm:
             warmup_before = read_instance_counts(target, target_compose, variant, target_project)
@@ -1409,8 +1410,10 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
                     raise RuntimeError("idle workflow failed: " + "; ".join(result.get("errors", [])[:3]))
                 record["idle_samples"].append(result["workflow_seconds"]["p95"])
             before = read_instance_counts(target, target_compose, variant, target_project)
+        elif group_experiment:
+            before = read_group_counts(target, target_compose, variant, target_project)
         else:
-            before = read_group_counts(target, target_compose, variant, target_project) if variant is not None else None
+            before = None
         for rep in range(1, config["reps"] + 1):
             result = batch(f"rep{rep}", config["workflows"])
             record["reps"].append(result)
@@ -1423,7 +1426,7 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
             if before is not None and after is not None:
                 delta = group_counts_delta(before, after, "instance transition")
                 record["instance_transition_commits"] = dict(zip(INSTANCE_METRICS, delta, strict=True))
-        elif variant is not None:
+        elif group_experiment:
             after = read_group_counts(target, target_compose, variant, target_project)
             if before is not None and after is not None:
                 record["commits_by_members_1_to_4"] = group_counts_delta(before, after)
