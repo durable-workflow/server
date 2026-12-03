@@ -73,6 +73,10 @@ INSTANCE_PHP_WORKER_PIN = ("3.38.0", "4829e89eb779315f2bda4bedf1b12f06a6c69041")
 INSTANCE_PHP_WORKER_ENTRYPOINT_SHA256 = "b3934b1f337b80722f25c60b9a08e231155a1baf236ca251a3965f89b1df1f66"
 
 
+class InstanceTransitionPreflightError(RuntimeError):
+    """A scoped workload cannot exercise the path it is intended to measure."""
+
+
 # The same pinned Python image used by the Native release smoke check.
 GROUP_METRICS_IMAGE = "mirror.gcr.io/library/python@sha256:bf44cdfcb76cd3b41e879bc058fc37ec5872002ccfde7fcb765e218cde0cd79c"
 COMPOSER_LOCK = "composer.lock"
@@ -515,7 +519,7 @@ def render_instance_transition_summary(summary: dict[str, Any]) -> str:
     source = summary["provenance"].get("native_source_sha", "unknown")
     verdict = "passes" if summary["passes_performance_target"] else "has not established the performance target"
     lines = ["## Native MySQL instance-scoped transitions A/B/B/A", "",
-             f"Native source `{source}` {verdict}.", "",
+             f"Native source `{source}` {verdict} for {', '.join(summary['races'])}.", "",
              "| Workload | Baseline wall s | Scoped wall s | Wall ratio | p95 ratio | Idle p95 ratio |",
              "| --- | ---: | ---: | ---: | ---: | ---: |"]
     for name, race in summary["races"].items():
@@ -910,12 +914,15 @@ def run_command(args: argparse.Namespace) -> int:
     if bool(args.native_image) == bool(args.native_source):
         raise SystemExit("Give exactly one of --native-image or --native-source.")
     paired = args.group_commit_abba or args.instance_transition_abba
+    approved_races = races == list(RACES) or (args.instance_transition_abba and races == ["five-steps"])
     if paired and (
         not args.target_docker_host or args.target_docker_host == args.driver_docker_host
         or backends != ["mysql"] or not args.native_source or args.local_stand_in or args.allow_busy_hosts
-        or set(races) != set(RACES) or reps != 3 or workflows != 200
+        or not approved_races or reps != 3 or workflows != 200
     ):
-        raise SystemExit("The paired Native experiment needs a separate target, a source build, MySQL, both workloads, 3 reps and 200 workflows.")
+        raise SystemExit("The paired Native experiment needs a separate target, a source build, MySQL, a reviewed workload selection, 3 reps and 200 workflows.")
+    if args.instance_transition_abba and warmup == 0:
+        raise SystemExit("Instance transitions require an untimed workload warmup to check scoped commits.")
     output.mkdir(parents=True)
     (output / "reps").mkdir()
     (output / "logs").mkdir()
@@ -1037,6 +1044,8 @@ def run_command(args: argparse.Namespace) -> int:
                 slots.append(record)
                 try:
                     run_slot(record, args, config, driver, target, images, built_refs, compose_env, prefix, output, provenance)
+                except InstanceTransitionPreflightError as error:
+                    raise InstanceTransitionPreflightError(f"{race} slot {slot}: {error}") from error
                 except Exception as error:  # noqa: BLE001 - recorded and the next system still runs
                     failures.append(f"{race} slot {slot} {system}: {error}")
                     log(f"{race} slot {slot} {system} failed: {error}")
@@ -1246,6 +1255,9 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
 
         variant = record.get("variant")
         scoped_experiment = config.get("instance_transition_abba", False)
+        scoped_arm = scoped_experiment and variant == "scoped"
+        if scoped_arm:
+            warmup_before = read_instance_counts(target, target_compose, variant, target_project)
         if variant is not None and not scoped_experiment:
             record["idle"] = batch("idle", 1)
             if not record["idle"].get("ok"):
@@ -1254,6 +1266,14 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
             record["warmup"] = batch("warmup", config["warmup_workflows"])
             if not record["warmup"].get("ok"):
                 raise RuntimeError("warmup failed: " + "; ".join(record["warmup"].get("errors", [])[:3]))
+        if scoped_arm:
+            warmup_after = read_instance_counts(target, target_compose, variant, target_project)
+            assert warmup_before is not None and warmup_after is not None
+            delta = group_counts_delta(warmup_before, warmup_after, "instance transition warmup")
+            record["warmup_instance_transition_commits"] = dict(zip(INSTANCE_METRICS, delta, strict=True))
+            required_metric = INSTANCE_METRICS[0 if race == "five-steps" else 1]
+            if record["warmup_instance_transition_commits"][required_metric] == 0:
+                raise InstanceTransitionPreflightError(f"untimed workload did not advance {required_metric}; no repetitions started")
         # Exclude warmup and idle samples from measured commit counts.
         if scoped_experiment:
             record["idle_samples"] = []

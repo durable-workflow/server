@@ -159,6 +159,11 @@ store_methods! {
             assert_eq!(answer["run_status"],expected);
             assert_eq!(count.count("UPDATE workflow_runs SET status='waiting' WHERE id=$1 AND status IN ('pending','running')"),updates,
                 "only pending/running needs the final waiting write: {name}");
+            if expected == "waiting" {
+                assert_eq!(count.count(super::store::NEXT_MESSAGE_CANDIDATES_SQL), 1, "{name}: one next-input read");
+                assert_eq!(count.count_prefix("SELECT id,signal_name,signal_wait_id,command_sequence"), 0,
+                    "{name}: no remaining signal may be scanned");
+            }
             let row = Self::query("SELECT status FROM workflow_runs WHERE id=$1").bind(run_id)
                 .fetch_one(&self.pool).await.unwrap();
             assert_eq!(DB::string(&row,"status").unwrap(),expected);

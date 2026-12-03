@@ -33,6 +33,14 @@ store_methods! {
                 super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default(),default_wait:30},
                 Default::default(),None,None)).await;
             assert_eq!(answer.unwrap()["recorded"],true);
+            assert_eq!(statements.count_prefix("SELECT started.payload AS started_payload,"), 1,
+                "{name}: the terminal dependencies share one read");
+            for prefix in [
+                "SELECT * FROM activity_executions WHERE workflow_run_id=$1 AND status IN ('pending','running')",
+                "SELECT * FROM workflow_run_timers WHERE workflow_run_id=$1 AND status='pending'",
+            ] {
+                assert_eq!(statements.count_prefix(prefix), 0, "{name}: no open activity or timer needs cancellation");
+            }
             let executions = statements.count_prefix("INSERT INTO activity_executions(");
             let attempts = statements.count_prefix("INSERT INTO activity_attempts(");
             let history = statements.count_prefix("INSERT INTO workflow_history_events(");

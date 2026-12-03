@@ -167,6 +167,17 @@ impl SignalOrder {
 /// sequence (unsequenced last), receipt time, then id.
 const RECEIVED_SIGNALS: &str = "SELECT id,signal_name,signal_wait_id,command_sequence,workflow_command_id,received_at,created_at FROM workflow_signal_records WHERE workflow_run_id=$1 AND status='received' AND closed_at IS NULL ORDER BY CASE WHEN command_sequence IS NULL THEN 1 ELSE 0 END,command_sequence,received_at,id LIMIT 100";
 
+pub(super) const NEXT_MESSAGE_CANDIDATES_SQL: &str =
+    "SELECT u.id AS update_id,u.workflow_command_id,u.command_sequence,
+        CASE WHEN EXISTS (SELECT 1 FROM workflow_signal_records s WHERE s.workflow_run_id=r.id
+            AND s.status='received' AND s.closed_at IS NULL) THEN 1 ELSE 0 END AS received_signal
+     FROM workflow_runs r
+     LEFT JOIN workflow_updates u ON u.workflow_run_id=r.id AND u.status='accepted'
+     WHERE r.id=$1 AND NOT EXISTS (SELECT 1 FROM workflow_tasks t WHERE t.workflow_run_id=r.id
+        AND t.task_type='workflow' AND t.status IN ('ready','leased'))
+     ORDER BY CASE WHEN u.command_sequence IS NULL THEN 1 ELSE 0 END,u.command_sequence,u.accepted_at,u.created_at,u.id
+     LIMIT 1";
+
 pub(super) const POLL_RECEIPT_CLEANUP_SQL: &str = "DELETE FROM dw_poll_receipts WHERE (namespace,worker_id,kind,request_id) IN (SELECT namespace,worker_id,kind,request_id FROM (SELECT p.namespace,p.worker_id,p.kind,p.request_id FROM dw_poll_receipts p JOIN workflow_tasks t ON t.id=p.task_id WHERE p.expires_at<=$1 AND (t.status!='leased' OR t.lease_expires_at<=$2) ORDER BY p.expires_at LIMIT $3) AS expired)";
 pub(super) const WORKER_REGISTRATION_SQL: &str = "INSERT INTO workflow_worker_registrations(namespace,worker_id,task_queue,runtime,sdk_version,build_id,supported_workflow_types,supported_activity_types,capabilities,capability_manifest,last_heartbeat_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(worker_id,namespace) DO UPDATE SET task_queue=excluded.task_queue,runtime=excluded.runtime,sdk_version=excluded.sdk_version,build_id=excluded.build_id,supported_workflow_types=excluded.supported_workflow_types,supported_activity_types=excluded.supported_activity_types,capabilities=excluded.capabilities,capability_manifest=excluded.capability_manifest,last_heartbeat_at=excluded.last_heartbeat_at,updated_at=excluded.updated_at";
 /// A registration's build id as the pollers compare it: trimmed, and none
@@ -2173,6 +2184,44 @@ where
         Ok(())
     }
 
+    /// Look for close-time work after applying the task's commands, inside
+    /// the same write transaction. The existing handlers still run when
+    /// their relation is present, preserving their validation and ordering.
+    async fn completion_cleanup(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<CompletionCleanup> {
+        let row = Self::query(
+            "SELECT started.payload AS started_payload,
+                CASE WHEN EXISTS (SELECT 1 FROM activity_executions a
+                    WHERE a.workflow_run_id=started.workflow_run_id AND a.status IN ('pending','running'))
+                    OR EXISTS (SELECT 1 FROM workflow_run_timers t
+                    WHERE t.workflow_run_id=started.workflow_run_id AND t.status='pending')
+                    THEN 1 ELSE 0 END AS open_work,
+                CASE WHEN EXISTS (SELECT 1 FROM workflow_updates u
+                    WHERE u.workflow_run_id=started.workflow_run_id AND u.status='accepted')
+                    THEN 1 ELSE 0 END AS accepted_updates,
+                CASE WHEN EXISTS (SELECT 1 FROM workflow_links l
+                    WHERE l.parent_workflow_run_id=started.workflow_run_id AND l.link_type='child_workflow')
+                    OR EXISTS (SELECT 1 FROM dw_child_supervisions s
+                    WHERE s.supervising_workflow_run_id=started.workflow_run_id)
+                    THEN 1 ELSE 0 END AS child_policies,
+                CASE WHEN EXISTS (SELECT 1 FROM workflow_links l
+                    WHERE l.child_workflow_run_id=started.workflow_run_id AND l.link_type='child_workflow')
+                    THEN 1 ELSE 0 END AS parent_link
+             FROM workflow_history_events started
+             WHERE started.workflow_run_id=$1 AND started.event_type='WorkflowStarted'
+             ORDER BY started.sequence LIMIT 1",
+        ).bind(run_id).fetch_one(&mut **tx).await?;
+        let started = DB::document_row(&row, "started_payload")?;
+        Ok(CompletionCleanup {
+            open_work: DB::number(&row, "open_work")? != 0,
+            accepted_updates: DB::number(&row, "accepted_updates")? != 0,
+            child_policies: DB::number(&row, "child_policies")? != 0,
+            // An imported child can name its parent in its start event even
+            // if the corresponding link is missing. The child handler must
+            // still validate and refuse that inconsistent state.
+            notify_parent: DB::number(&row, "parent_link")? != 0 || !started["parent_workflow_run_id"].is_null(),
+        })
+    }
+
     async fn read_run_status(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<String> {
         let run = Self::query("SELECT status FROM workflow_runs WHERE id=$1")
             .bind(run_id)
@@ -2194,22 +2243,23 @@ where
         attempted: Option<&str>,
         include_received: bool,
     ) -> Result<Option<String>> {
-        let open = Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
-            .bind(run_id).fetch_one(&mut **tx).await?;
-        if open != 0 {
-            return Ok(None);
-        }
-        // `nextReadyUpdate`: the earliest accepted update, unless an earlier
-        // signal is still unapplied. That signal then goes first.
-        let update = Self::query("SELECT id,workflow_command_id,command_sequence FROM workflow_updates WHERE workflow_run_id=$1 AND status='accepted' ORDER BY CASE WHEN command_sequence IS NULL THEN 1 ELSE 0 END,command_sequence,accepted_at,created_at,id LIMIT 1")
+        // No new input can be delivered while another workflow task is ready
+        // or leased. Otherwise take the earliest accepted update and check
+        // whether there is any received signal in the same database read.
+        let Some(candidates) = Self::query(NEXT_MESSAGE_CANDIDATES_SQL)
             .bind(run_id)
             .fetch_optional(&mut **tx)
-            .await?;
-        if let Some(update) = update
+            .await?
+        else {
+            return Ok(None);
+        };
+        // Delivery still respects an earlier unapplied signal command, even
+        // if its received signal record is unavailable.
+        if let Some(update_id) = DB::optional_string(&candidates, "update_id")?
             && Self::blocking_signal(
                 tx,
                 run_id,
-                DB::optional_number(&update, "command_sequence")?,
+                DB::optional_number(&candidates, "command_sequence")?,
                 None,
             )
             .await?
@@ -2219,11 +2269,14 @@ where
                 tx,
                 run_id,
                 queue,
-                &DB::string(&update, "id")?,
-                &DB::string(&update, "workflow_command_id")?,
+                &update_id,
+                &DB::string(&candidates, "workflow_command_id")?,
             )
             .await?;
             return Ok(Some(task_id));
+        }
+        if DB::number(&candidates, "received_signal")? == 0 {
+            return Ok(None);
         }
         let Some(signal) = Self::next_eligible_signal(tx, run_id, attempted, include_received).await? else {
             return Ok(None);
@@ -5155,7 +5208,10 @@ where
                         self.claim_external_in(&mut tx, &prepared.reference, &prepared.uri)
                             .await?;
                     }
-                    Self::settle_closing_open_work(&mut tx, &run_id, task_id, closed_at).await?;
+                    let cleanup = Self::completion_cleanup(&mut tx, &run_id).await?;
+                    if cleanup.open_work {
+                        Self::settle_closing_open_work(&mut tx, &run_id, task_id, closed_at).await?;
+                    }
                     Self::append(
                         &mut tx,
                         &run_id,
@@ -5167,9 +5223,15 @@ where
                     .await?;
                     Self::query("UPDATE workflow_runs SET status='completed',closed_reason='completed',output=$1,closed_at=$2 WHERE id=$3")
                     .bind(&output).bind(DB::bind_time(closed_at)).bind(&run_id).execute(&mut *tx).await?;
-                    Self::close_pending_updates(&mut tx, &run_id, Some(&task)).await?;
-                    Self::enforce_parent_close_policies(&mut tx, &run, "completed", 0).await?;
-                    Self::complete_child(&mut tx, &run, &output, closed_at).await?;
+                    if cleanup.accepted_updates {
+                        Self::close_pending_updates(&mut tx, &run_id, Some(&task)).await?;
+                    }
+                    if cleanup.child_policies {
+                        Self::enforce_parent_close_policies(&mut tx, &run, "completed", 0).await?;
+                    }
+                    if cleanup.notify_parent {
+                        Self::complete_child(&mut tx, &run, &output, closed_at).await?;
+                    }
                 }
             }
         }
@@ -7409,6 +7471,13 @@ pub(super) fn validate_arguments(
         }
     }
     Ok(())
+}
+
+struct CompletionCleanup {
+    open_work: bool,
+    accepted_updates: bool,
+    child_policies: bool,
+    notify_parent: bool,
 }
 
 /// What a workflow task's non-terminal commands are applied with: the run
