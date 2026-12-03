@@ -187,6 +187,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Verify source comparison slot before provisioning
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.baseline_server_ref != '' && !inputs.cleanup_only }}
+        run: python3 tests/Unit/Support/temporal_compare_test.py SourceComparisonTest
+
       - name: Delete leftover race resources
         if: inputs.cleanup_only
         env:
