@@ -182,6 +182,10 @@ EOF
   if awk -v w="$WORST_CASE_USD" -v m="$MAX_SPEND_USD" 'BEGIN { exit !(w > m) }'; then
     fail_input "Refusing to start: worst-case cost \$$WORST_CASE_USD exceeds DW_RACE_MAX_SPEND_USD=\$$MAX_SPEND_USD."
   fi
+  if [[ "$INSTANCE_TRANSITION_ABBA" == 1 ]]; then
+    env -u VULTR_API_KEY python3 -I "$(dirname "${BASH_SOURCE[0]}")/temporal_compare.py" check --instance-worker \
+      || fail_input "Instance-transition worker preflight failed before provisioning."
+  fi
 fi
 
 WORK_DIR="$(mktemp -d)"

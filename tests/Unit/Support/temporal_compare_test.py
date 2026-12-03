@@ -84,6 +84,27 @@ class PinsTest(unittest.TestCase):
         self.assertEqual("3.38.0", experimental["durable-workflow/sdk"])
         self.assertIsNotNone(tc.uv_lock_version(ROOT / "scripts/perf/uv.lock", "temporalio"))
 
+    def test_instance_worker_preflight_accepts_only_the_qualified_selected_lock(self):
+        paired = tc.php_worker_directory(paired=True) / tc.COMPOSER_LOCK
+        shared = tc.php_worker_directory(paired=False)
+        entrypoint = shared / "worker.php"
+        self.assertEqual("3.38.0", tc.verify_instance_worker(paired, entrypoint))
+        with self.assertRaisesRegex(ValueError, "qualified for v2 and local activities"):
+            tc.verify_instance_worker(shared / tc.COMPOSER_LOCK, entrypoint)
+        lock = json.loads(paired.read_text())
+        for package in lock["packages"]:
+            if package["name"] == "durable-workflow/sdk":
+                package["dist"]["reference"] = "0" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            altered = Path(directory) / tc.COMPOSER_LOCK
+            altered.write_text(json.dumps(lock))
+            with self.assertRaisesRegex(ValueError, "qualified for v2 and local activities"):
+                tc.verify_instance_worker(altered, entrypoint)
+            altered = Path(directory) / "worker.php"
+            altered.write_text("<?php\n")
+            with self.assertRaisesRegex(ValueError, "qualified for v2 and local activities"):
+                tc.verify_instance_worker(paired, altered)
+
 
 class DurabilityTest(unittest.TestCase):
     def volume(self, target: str) -> dict:
@@ -508,14 +529,14 @@ class InstanceTransitionsTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("ssh-keygen") and shutil.which("bash"), "needs bash, jq and ssh-keygen")
 class ControllerTest(unittest.TestCase):
-    def run_controller(self, mode: str = "race", **env) -> subprocess.CompletedProcess[str]:
+    def run_controller(self, mode: str = "race", *, controller: Path = CONTROLLER, **env) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as directory:
             base = {
                 key: value for key, value in os.environ.items()
                 if key in ("PATH", "HOME", "LANG", "TMPDIR")
             }
             return subprocess.run(
-                ["bash", str(CONTROLLER), mode],
+                ["bash", str(controller), mode],
                 env={
                     **base,
                     "DW_RACE_DRY_RUN": "1",
@@ -623,10 +644,34 @@ class ControllerTest(unittest.TestCase):
         self.assertIn("expected: 94 min", result.stdout + result.stderr)
         self.assertIn("--instance-transition-abba --cargo-build-jobs 2", result.stderr)
         self.assertIn("-> 2 billed h -> $0.214 (limit $0.35)", result.stdout)
+        check = "Instance-transition worker preflight passed: published PHP SDK 3.38.0"
+        self.assertIn(check, result.stdout)
         for override in ({"GITHUB_EVENT_NAME": "schedule"}, {"DW_RACE_GROUP_COMMIT_ABBA": "1"}, {"DW_RACE_MAX_SPEND_USD": "0.40"}):
             refused = self.run_controller(**(experiment | override))
             self.assertEqual(2, refused.returncode)
             self.assertNotIn("POST /vpcs", refused.stdout + refused.stderr)
+
+    def test_instance_transition_refuses_the_nightly_worker_before_provisioning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scripts = root / "scripts/perf"
+            scripts.mkdir(parents=True)
+            for name in (CONTROLLER.name, "temporal_compare.py", "server_soak.py"):
+                shutil.copyfile(CONTROLLER.parent / name, scripts / name)
+            mistaken_worker = root / "benchmarks/temporal-compare/workers/sdk-php-v2"
+            mistaken_worker.mkdir(parents=True)
+            shutil.copyfile(tc.php_worker_directory(paired=False) / tc.COMPOSER_LOCK,
+                            mistaken_worker / tc.COMPOSER_LOCK)
+            result = self.run_controller(
+                controller=scripts / CONTROLLER.name,
+                DW_RACE_INSTANCE_TRANSITION_ABBA="1", GITHUB_EVENT_NAME="workflow_dispatch",
+                DW_RACE_SERVER_REF="b" * 40, DW_RACE_BACKENDS="mysql",
+                DW_RACE_REPS="3", DW_RACE_MAX_VM_MINUTES="120",
+            )
+        self.assertEqual(2, result.returncode)
+        self.assertIn("qualified for v2 and local activities", result.stderr)
+        self.assertNotIn("POST /vpcs", result.stdout + result.stderr)
+        self.assertNotIn("POST /instances", result.stdout + result.stderr)
 
     def test_refuses_when_worst_case_exceeds_the_spend_cap(self):
         result = self.run_controller(DW_RACE_MAX_SPEND_USD="0.30")
