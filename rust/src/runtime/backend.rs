@@ -443,6 +443,10 @@ pub(super) trait Backend: Database {
     /// already holds (Server #1355). Each backend begins it itself, so generic
     /// callers see only this trait's `Send` future.
     fn begin_read_on(connection: &mut Self::Connection) -> impl Future<Output = Result<Transaction<'_, Self>>> + Send;
+    /// Read one repeatable snapshot on an already budgeted connection.
+    fn begin_repeatable_read_on(connection: &mut Self::Connection) -> impl Future<Output = Result<Transaction<'_, Self>>> + Send {
+        Self::begin_read_on(connection)
+    }
     fn history_ready(pool: &Pool<Self>) -> impl Future<Output = bool> + Send;
 }
 
@@ -1088,6 +1092,9 @@ impl Backend for MySql {
     async fn begin_read_on(connection: &mut Self::Connection) -> Result<Transaction<'_, Self>> {
         Ok(sqlx::Connection::begin_with(connection, Self::READ_SNAPSHOT_BEGIN).await?)
     }
+    async fn begin_repeatable_read_on(connection: &mut Self::Connection) -> Result<Transaction<'_, Self>> {
+        Ok(sqlx::Connection::begin_with(connection, Self::REPEATABLE_READ_SNAPSHOT_BEGIN).await?)
+    }
     async fn history_ready(pool: &Pool<Self>) -> bool {
         let Ok(mut connection) = pool.acquire().await else {
             return false;
@@ -1316,7 +1323,9 @@ mod timestamp_tests {
 /// slice serializes transitions on its single ownership row. MariaDB stays at
 /// 12 while MySQL moved to 13 (server#1016).
 async fn mysql_ownership_lock(tx: &mut Transaction<'_, MySql>) -> Result<()> {
+    let started = std::time::Instant::now();
     sqlx::query("SELECT engine FROM dw_server_schema WHERE engine='rust-development' AND version=IF(VERSION() LIKE '%MariaDB%',?,?) FOR UPDATE")
         .bind(mysql::MARIADB_VERSION).bind(mysql::MYSQL_VERSION).fetch_one(&mut **tx).await?;
+    super::transition_profile::observe(super::transition_profile::Phase::Lock, started.elapsed());
     Ok(())
 }

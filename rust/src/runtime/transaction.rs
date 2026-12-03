@@ -94,6 +94,7 @@ pub(super) struct Transaction<'a, DB: Backend> {
     history_wakes: Option<Arc<super::history_waits::HistoryWakes>>,
     // An implicit failure drops the database transaction before this guard.
     _queue_guard: Option<OwnedMutexGuard<()>>,
+    profile_started: Option<std::time::Instant>,
     #[cfg(test)]
     pub(super) commit_gate: Option<std::sync::Arc<super::commit_handoff_tests::CommitGate>>,
 }
@@ -120,6 +121,8 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
             remembered_events: None,
             fresh_lease_owner: None,
             history_wakes,
+            profile_started: (queue_guard.is_some() && *super::transition_profile::ENABLED)
+                .then(std::time::Instant::now),
             _queue_guard: queue_guard,
             #[cfg(test)]
             commit_gate: None,
@@ -287,6 +290,9 @@ where
             Store::<DB>::order_waits(&mut self, run_id).await?;
             Store::<DB>::project_run_summary(&mut self, run_id).await?;
         }
+        if let Some(started) = self.profile_started {
+            super::transition_profile::observe(super::transition_profile::Phase::HoldBeforeCommit, started.elapsed());
+        }
         // The next writer can now wait on the database lock while this commit
         // finishes. SQLite keeps its process queue through the commit because
         // its busy handler polls rather than handing the lock to a waiter.
@@ -296,7 +302,11 @@ where
             gate.entered.notify_one();
             gate.resume.notified().await;
         }
+        let commit_started = std::time::Instant::now();
         self.inner.commit().await?;
+        if self.profile_started.is_some() {
+            super::transition_profile::observe(super::transition_profile::Phase::Commit, commit_started.elapsed());
+        }
         if !changed_runs.is_empty() && let Some(wakes) = self.history_wakes {
             wakes.committed(changed_runs.keys());
         }
