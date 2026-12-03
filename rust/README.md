@@ -373,13 +373,20 @@ must be defined by the application account Native connects as.
 Native creates each checkpoint trigger in its own statement without a
 terminator. Releases from 3.22.0 through 3.35.0 bootstrapped MySQL databases
 whose stored trigger bodies kept a trailing `;`. Dumps of those databases
-fail to restore with `ERROR 1064` near `*/` (server#1514). From 3.35.1,
-startup and `schema-upgrade` replace those triggers with the same
-definitions under `LOCK TABLES ... WRITE`, so concurrent writes wait instead
-of missing a checkpoint update. A database with nothing to replace is only
-checked, which is always the case on MariaDB. If the account lacks `LOCK TABLES`, or binary logging requires
-a trusted trigger creator, the triggers are left as they are and a
-`native_checkpoint_trigger_terminators_unrepaired` warning is logged.
+fail to restore with `ERROR 1064` near `*/` (server#1514). Those triggers
+still work. From 3.35.1, startup only logs
+`native_checkpoint_triggers_need_repair` for them. With every node stopped,
+`schema-upgrade` replaces them with the same definitions:
+
+- It refuses with `native_schema_in_use` while another session uses the
+  database.
+- It fences the database: nodes refuse with
+  `native_schema_upgrade_incomplete` until it finishes.
+- It replaces each trigger through a shadow trigger, so a watched write always
+  fires one.
+- After an interruption, run it again to finish. A database with nothing to
+  replace is only checked, which is always the case on MariaDB.
+
 The [3.35.1 release notes](../docs/releases/3.35.1.md#restore-a-backup-taken-before-3351)
 show how to restore a dump taken before the repair.
 

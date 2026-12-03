@@ -48,13 +48,6 @@ impl CheckpointCode {
         self.view && self.triggers == definitions().len()
     }
 
-    /// The catalog function and view are current and the triggers are a
-    /// proper prefix of the definitions: a terminator repair that stopped
-    /// between dropping and recreating them. Startup completes it.
-    pub(super) fn awaiting_triggers(self) -> bool {
-        self.routine && self.view && self.triggers < definitions().len()
-    }
-
     pub(super) fn missing_ddl(self) -> Vec<String> {
         missing_ddl(self, ROUTINE_BODY)
     }
@@ -123,36 +116,60 @@ pub(super) fn executable(statement: &str) -> &str {
     statement.strip_suffix(';').unwrap_or(statement).trim_end()
 }
 
-/// The tables the checkpoint triggers watch, then the checkpoint table their
-/// bodies write. A repair holds all of them under `LOCK TABLES ... WRITE`.
-pub(super) fn trigger_tables() -> Vec<&'static str> {
-    let mut tables: Vec<&'static str> = Vec::new();
-    for definition in definitions() {
-        if !tables.contains(&definition.table) {
-            tables.push(definition.table);
-        }
-    }
-    tables.push("dw_child_summary_checkpoints");
-    tables
+/// The suffix of the shadow trigger that keeps a watched table's checkpoint
+/// invalidation in place while its trigger is replaced.
+const SHADOW_SUFFIX: &str = "_repair";
+
+fn shadow_name(name: &str) -> String {
+    format!("{name}{SHADOW_SUFFIX}")
 }
 
-/// The DDL that replaces every checkpoint trigger from the first one in
-/// `terminated` on, in definition order. It drops them from the last
-/// definition back, then creates them forwards, so the installed triggers
-/// are always a prefix of the definitions: an interrupted replacement leaves
-/// a state [`CheckpointCode::awaiting_triggers`] recognises and
-/// [`CheckpointCode::missing_ddl`] completes. Triggers before the first
-/// terminated one stay in place.
-pub(super) fn terminator_repair_ddl(terminated: &[String]) -> Vec<String> {
-    let Some(first) = definitions().iter().position(|definition| terminated.contains(&definition.name)) else {
-        return Vec::new();
-    };
-    let replaced = &definitions()[first..];
-    let mut statements: Vec<String> = replaced.iter().rev()
-        .map(|definition| format!("DROP TRIGGER {}", definition.name))
-        .collect();
-    statements.extend(replaced.iter().map(|definition| executable(&definition.statement()).to_owned()));
+/// The four statements that replace one checkpoint trigger's stored body
+/// without a moment in which no trigger invalidates its checkpoint: a shadow
+/// with the same body is created first, the original is dropped and created
+/// again ahead of the shadow (`PRECEDES`), then the shadow is dropped. MySQL
+/// has no `CREATE OR REPLACE TRIGGER`. A write between the steps fires the
+/// original, the shadow, or both; a second `generation + 1` only makes the
+/// cached summary verify again. None of this depends on the repairing session
+/// staying connected. `None` for a name that is not a checkpoint trigger.
+pub(super) fn terminator_repair_ddl(name: &str) -> Option<[String; 4]> {
+    let definition = definitions().iter().find(|definition| definition.name == name)?;
+    let shadow = shadow_name(&definition.name);
+    let Definition { name, table, event, action, .. } = definition;
+    Some([
+        format!("CREATE TRIGGER {shadow} AFTER {event} ON {table} FOR EACH ROW {action}"),
+        format!("DROP TRIGGER {name}"),
+        format!("CREATE TRIGGER {name} AFTER {event} ON {table} FOR EACH ROW PRECEDES {shadow} {action}"),
+        format!("DROP TRIGGER {shadow}"),
+    ])
+}
+
+/// The statements that finish replacements an interrupted repair left
+/// behind, given every installed trigger name: wherever a shadow is still
+/// installed, the original is created ahead of it if it is missing, and then
+/// the shadow is dropped. Empty when no shadow exists.
+pub(super) fn interrupted_repair_ddl(installed: &[String]) -> Vec<String> {
+    let mut statements = Vec::new();
+    for definition in definitions() {
+        let shadow = shadow_name(&definition.name);
+        if !installed.contains(&shadow) {
+            continue;
+        }
+        if !installed.contains(&definition.name) {
+            let Definition { name, table, event, action, .. } = definition;
+            statements.push(format!("CREATE TRIGGER {name} AFTER {event} ON {table} FOR EACH ROW PRECEDES {shadow} {action}"));
+        }
+        statements.push(format!("DROP TRIGGER {shadow}"));
+    }
     statements
+}
+
+/// Every trigger installed in this database, by name.
+pub(super) async fn installed_triggers(connection: &mut MySqlConnection) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=DATABASE()
+         ORDER BY TRIGGER_NAME LIMIT 64")
+        .fetch_all(connection).await?)
 }
 
 /// Installed checkpoint triggers whose stored body still ends with the
@@ -333,7 +350,6 @@ pub(super) fn first_trigger() -> String {
     definitions()[0].statement()
 }
 
-#[cfg(test)]
 pub(super) fn trigger_count() -> usize {
     definitions().len()
 }
@@ -360,31 +376,43 @@ mod terminator_tests {
     }
 
     #[test]
-    fn terminator_repair_keeps_the_installed_triggers_a_prefix() {
-        let names: Vec<String> = definitions().iter().map(|definition| definition.name.clone()).collect();
-        assert!(terminator_repair_ddl(&[]).is_empty());
-        assert!(terminator_repair_ddl(&["dw_child_summary_unknown".to_owned()]).is_empty());
-        // The released bootstraps left every body but the last one terminated.
-        let all = terminator_repair_ddl(&names[..names.len() - 1]);
-        assert_eq!(all.len(), 2 * names.len());
-        let mut installed = names.clone();
-        for statement in &all {
-            if let Some(name) = statement.strip_prefix("DROP TRIGGER ") {
-                assert_eq!(installed.pop().as_deref(), Some(name));
-            } else {
-                let name = &names[installed.len()];
-                assert_eq!(statement, executable(&definitions()[installed.len()].statement()));
-                assert!(statement.starts_with(&format!("CREATE TRIGGER {name} AFTER ")));
-                installed.push(name.clone());
+    fn terminator_repair_always_leaves_a_trigger_installed() {
+        assert!(terminator_repair_ddl("dw_child_summary_unknown").is_none());
+        for definition in definitions() {
+            let name = definition.name.clone();
+            let shadow = shadow_name(&name);
+            let steps = terminator_repair_ddl(&name).unwrap();
+            // Before the steps only the original is installed. After each
+            // step the original or the shadow still is.
+            let mut installed = vec![name.clone()];
+            for (index, step) in steps.iter().enumerate() {
+                assert!(!step.ends_with(';'), "{step}");
+                if let Some(dropped) = step.strip_prefix("DROP TRIGGER ") {
+                    installed.retain(|trigger| trigger != dropped);
+                } else {
+                    let created = step.strip_prefix("CREATE TRIGGER ").unwrap().split(' ').next().unwrap();
+                    assert!(step.ends_with(&format!(" {}", definition.action)), "{step}");
+                    installed.push(created.to_owned());
+                }
+                assert!(!installed.is_empty(), "{step}");
+                // An interruption after this step is finished exactly.
+                let mut resumed = installed.clone();
+                for statement in interrupted_repair_ddl(&installed) {
+                    if let Some(dropped) = statement.strip_prefix("DROP TRIGGER ") {
+                        resumed.retain(|trigger| trigger != dropped);
+                    } else {
+                        assert!(statement.contains(&format!("PRECEDES {shadow} ")), "{statement}");
+                        resumed.push(name.clone());
+                    }
+                    assert!(!resumed.is_empty());
+                }
+                assert_eq!(resumed, [name.clone()], "after step {index}");
             }
-            assert_eq!(installed[..], names[..installed.len()]);
+            assert_eq!(installed, [name.clone()]);
+            // The re-created original's stored body is exactly the compiled one.
+            assert_eq!(steps[2], format!("CREATE TRIGGER {name} AFTER {} ON {} FOR EACH ROW PRECEDES {shadow} {}",
+                definition.event, definition.table, definition.action));
         }
-        assert_eq!(installed, names);
-        // Clean triggers before the first terminated one stay in place.
-        let tail = terminator_repair_ddl(&[names[20].clone()]);
-        assert_eq!(tail.len(), 2 * (names.len() - 20));
-        assert_eq!(tail[0], format!("DROP TRIGGER {}", names[names.len() - 1]));
-        assert_eq!(trigger_tables().len(), 10);
-        assert_eq!(trigger_tables().last(), Some(&"dw_child_summary_checkpoints"));
+        assert!(interrupted_repair_ddl(&[definitions()[0].name.clone()]).is_empty());
     }
 }

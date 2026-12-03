@@ -6,8 +6,9 @@
 #   fresh   SERVER_BIN bootstraps an empty database.
 #   repair  PREIMAGE_IMAGE, a published release whose bootstrap stored
 #           checkpoint trigger bodies with a trailing semicolon, bootstraps
-#           the database. SERVER_BIN then starts on it once, which repairs
-#           the stored trigger bodies.
+#           the database. SERVER_BIN then starts on it, which must change
+#           nothing and warn, and runs schema-upgrade once, which must
+#           replace the stored trigger bodies on its first attempt.
 #
 # Native is then stopped and the database dumped with mysqldump using the
 # client flags from the issue plus --routines. The dump is restored into an
@@ -120,16 +121,11 @@ preimage_run() {
 }
 
 logged() {
-  # logged FILE COMMAND...: append the command's output to FILE. A first
-  # connection that the server refuses while it settles is retried; any
-  # other failure prints the output and stops the run.
+  # logged FILE COMMAND...: append the command's output to FILE, once. A
+  # failure prints the output and stops the run; nothing is retried.
   local file=$1
   shift
-  for attempt in 1 2 3 4 5; do
-    if "$@" >> "$file" 2>&1; then return 0; fi
-    if (( attempt == 5 )) || ! tail -n 2 "$file" | grep -q '^storage_unavailable$'; then break; fi
-    sleep 3
-  done
+  if "$@" >> "$file" 2>&1; then return 0; fi
   cat "$file" >&2
   echo "failed: $*" >&2
   exit 1
@@ -170,6 +166,14 @@ if [[ "$mode" == repair ]]; then
 fi
 # A fresh bootstrap, or the first start of SERVER_BIN on the preimage.
 logged "$out/native-bootstrap.txt" native "$RESOURCE_SCOPE-source" schema-bootstrap
+if [[ "$mode" == repair ]]; then
+  # Startup only reports the terminated bodies; the stopped-writer
+  # maintenance step replaces them.
+  [[ $(terminated_triggers "$RESOURCE_SCOPE-source") == "$before" ]]
+  grep -q '"event":"native_checkpoint_triggers_need_repair"' "$out/native-bootstrap.txt"
+  logged "$out/native-schema-upgrade.txt" native "$RESOURCE_SCOPE-source" schema-upgrade
+  grep -q "\"replaced_triggers\":$before" "$out/native-schema-upgrade.txt"
+fi
 terminated_triggers "$RESOURCE_SCOPE-source" > "$out/terminated-triggers-before-dump.txt"
 stored_code "$RESOURCE_SCOPE-source" > "$out/source-stored-code.tsv"
 
