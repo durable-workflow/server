@@ -53,6 +53,7 @@ use App\Support\WorkflowQueryTaskBroker;
 use App\Support\WorkflowReplayEligibility;
 use App\Support\WorkflowStreamCommandProcessor;
 use App\Support\WorkflowTaskCompletionValidation;
+use App\Support\WorkflowTaskFaultBackoff;
 use App\Support\WorkflowTaskLeaseRecovery;
 use App\Support\WorkflowTaskPoller;
 use App\Support\WorkflowUpdateValidationTaskBroker;
@@ -3861,8 +3862,8 @@ class WorkerController
     private function workflowTaskFailureBlocksReplay(array $failure): bool
     {
         $reason = strtolower(trim((string) ($failure['reason'] ?? '')));
-        if (in_array($reason, self::STRUCTURED_REPLAY_FAILURE_REASONS, true)) {
-            return true;
+        if ($reason !== '') {
+            return in_array($reason, self::STRUCTURED_REPLAY_FAILURE_REASONS, true);
         }
 
         $message = strtolower(substr((string) ($failure['message'] ?? ''), 0, 4096));
@@ -4145,6 +4146,8 @@ class WorkerController
             );
             $payload['workflow_task_retry_of'] = $failedTask->id;
             $payload['workflow_task_retry_after_error'] = $failedTask->last_error;
+            $faults = WorkflowTaskFaultBackoff::nextFaultCount($payload);
+            $payload[WorkflowTaskFaultBackoff::CONSECUTIVE_FAULTS] = $faults;
             $attemptCount = is_numeric($failedTask->attempt_count)
                 ? max(0, (int) $failedTask->attempt_count)
                 : 0;
@@ -4156,7 +4159,9 @@ class WorkerController
                 'task_type' => TaskType::Workflow->value,
                 'status' => TaskStatus::Ready->value,
                 'attempt_count' => $attemptCount,
-                'available_at' => now(),
+                'available_at' => now()->addMilliseconds(
+                    WorkflowTaskFaultBackoff::delayMilliseconds((string) $run->id, $faults),
+                ),
                 'payload' => $payload,
                 'connection' => $failedTask->connection ?? $run->connection,
                 'queue' => $failedTask->queue ?? $run->queue,

@@ -1,6 +1,23 @@
 //! Ordinary task retry admission. Replay blockage and manual repair remain
 //! unqualified; never turn a published replay failure into an automatic retry.
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+pub(super) const CONSECUTIVE_FAULTS: &str = "workflow_task_consecutive_faults";
+
+pub(super) fn next_fault_count(payload: &Value) -> i64 {
+    payload[CONSECUTIVE_FAULTS]
+        .as_i64()
+        .unwrap_or_default()
+        .max(0)
+        .saturating_add(1)
+}
+
+pub(super) fn fault_delay_ms(run_id: &str, faults: i64) -> i64 {
+    let exponent = faults.saturating_sub(1).clamp(0, 6);
+    let jitter = i64::from(Sha256::digest(run_id.as_bytes())[0]);
+    ((1_000 << exponent) + jitter).min(60_000)
+}
 
 // Keep in sync with PHP WorkerController::STRUCTURED_REPLAY_FAILURE_REASONS.
 const REPLAY_REASONS: &[&str] = &[
@@ -131,6 +148,24 @@ pub(super) fn blocks_replay(failure: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn fault_retry_delay_grows_monotonically_and_stays_capped() {
+        let fixture: Value = serde_json::from_str(include_str!("../../tests/fixtures/workflow-task-fault-backoff-v1.json")).unwrap();
+        let run_id = fixture["run_id"].as_str().unwrap();
+        let expected = fixture["delay_milliseconds"].as_array().unwrap();
+        let mut payload = json!({});
+        let mut delays = Vec::new();
+        for _ in expected {
+            let faults = next_fault_count(&payload);
+            delays.push(json!(fault_delay_ms(run_id, faults)));
+            payload[CONSECUTIVE_FAULTS] = json!(faults);
+        }
+        assert_eq!(payload[CONSECUTIVE_FAULTS], 10);
+        assert_eq!(&delays, expected);
+        assert_eq!(next_fault_count(&json!({CONSECUTIVE_FAULTS: "old"})), 1);
+        assert_eq!(next_fault_count(&json!({CONSECUTIVE_FAULTS: i64::MAX})), i64::MAX);
+    }
 
     #[test]
     fn an_explicit_task_failure_reason_takes_precedence_over_diagnostic_text() {

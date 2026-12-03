@@ -6881,6 +6881,7 @@ class WorkflowWorkerProtocolTest extends TestCase
     public function test_retryable_workflow_task_failure_creates_a_next_workflow_task(): void
     {
         Queue::fake();
+        $this->travelTo(now()->startOfSecond());
 
         $this->configureWorkflowTypes();
         $this->createNamespace('default', 'Default namespace');
@@ -6945,7 +6946,24 @@ class WorkflowWorkerProtocolTest extends TestCase
         $this->assertArrayNotHasKey('failure_sequence', $retryTask->payload);
         $this->assertArrayNotHasKey('failure_type', $retryTask->payload);
         $this->assertSame($taskId, $retryTask->payload['workflow_task_retry_of'] ?? null);
+        $this->assertSame(1, $retryTask->payload['workflow_task_consecutive_faults']);
+        $this->assertTrue($retryTask->available_at->greaterThan(now()));
 
+        $this->withHeaders($this->workerHeaders())
+            ->postJson('/api/worker/workflow-tasks/poll', [
+                'worker_id' => 'php-worker-fail-retry',
+                'task_queue' => 'external-workflows',
+                'timeout_seconds' => 0,
+            ])
+            ->assertOk()
+            ->assertJsonPath('task', null);
+
+        $this->withHeaders($this->apiHeaders())
+            ->getJson('/api/workflows/wf-fail-task-retry/debug')
+            ->assertOk()
+            ->assertJsonPath('pending_workflow_tasks.0.consecutive_fault_count', 1);
+
+        $this->travel(2)->seconds();
         $retryPoll = $this->withHeaders($this->workerHeaders())
             ->postJson('/api/worker/workflow-tasks/poll', [
                 'worker_id' => 'php-worker-fail-retry',
@@ -6989,6 +7007,8 @@ class WorkflowWorkerProtocolTest extends TestCase
         $this->assertSame($retryAttempt, (int) $failedRetryTask->attempt_count);
         $this->assertSame($retryAttempt, (int) $secondRetryTask->attempt_count);
         $this->assertSame($nextTaskId, $secondRetryTask->payload['workflow_task_retry_of'] ?? null);
+        $this->assertSame(2, $secondRetryTask->payload['workflow_task_consecutive_faults']);
+        $this->assertTrue($secondRetryTask->available_at->greaterThanOrEqualTo(now()->addSeconds(2)));
 
         $this->withHeaders($this->apiHeaders())
             ->getJson('/api/system/metrics')
@@ -7009,6 +7029,7 @@ class WorkflowWorkerProtocolTest extends TestCase
                 2,
             );
 
+        $this->travel(3)->seconds();
         $secondRetryPoll = $this->withHeaders($this->workerHeaders())
             ->postJson('/api/worker/workflow-tasks/poll', [
                 'worker_id' => 'php-worker-fail-retry',

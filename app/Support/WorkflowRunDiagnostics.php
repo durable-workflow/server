@@ -5,6 +5,7 @@ namespace App\Support;
 use App\Models\WorkerBuildIdRollout;
 use App\Models\WorkerRegistration;
 use Carbon\CarbonInterface;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Schema;
@@ -261,6 +262,7 @@ class WorkflowRunDiagnostics
     private function workflowTaskRow(string $namespace, WorkflowTask $task, WorkflowRun $run): array
     {
         $compatibility = TaskCompatibility::resolve($task, $run);
+        $faults = $task->payload[WorkflowTaskFaultBackoff::CONSECUTIVE_FAULTS] ?? null;
 
         return [
             'id' => $task->id,
@@ -303,6 +305,7 @@ class WorkflowRunDiagnostics
             'lease_owner' => $task->lease_owner,
             'lease_expires_at' => $task->lease_expires_at,
             'attempt_count' => $task->attempt_count,
+            ...(is_int($faults) && $faults > 0 ? ['consecutive_fault_count' => $faults] : []),
             'repair_count' => $task->repair_count,
             'last_error' => $task->last_error,
             'connection' => $task->connection,
@@ -511,12 +514,15 @@ class WorkflowRunDiagnostics
     private function nextScheduledEvent(?WorkflowRunSummary $summary, array $tasks): ?array
     {
         if ($summary instanceof WorkflowRunSummary && $summary->next_task_id !== null) {
+            $nextTask = Arr::first($tasks, static fn (array $task): bool => ($task['id'] ?? null) === $summary->next_task_id);
+
             return $this->compact([
                 'source' => 'run_summary',
                 'task_id' => $summary->next_task_id,
                 'task_type' => $summary->next_task_type,
                 'task_status' => $summary->next_task_status,
                 'available_at' => $this->timestamp($summary->next_task_at),
+                'consecutive_fault_count' => $nextTask['consecutive_fault_count'] ?? null,
                 'lease_expires_at' => $this->timestamp($summary->next_task_lease_expires_at),
                 'wait_deadline_at' => $this->timestamp($summary->wait_deadline_at),
             ]);
@@ -537,6 +543,7 @@ class WorkflowRunDiagnostics
                 'task_type' => $task['type'] ?? null,
                 'task_status' => $task['status'] ?? null,
                 'available_at' => $availableAt,
+                'consecutive_fault_count' => $task['consecutive_fault_count'] ?? null,
             ]);
         }
 
@@ -646,6 +653,7 @@ class WorkflowRunDiagnostics
             'lease_expires_at' => $this->timestamp($task['lease_expires_at'] ?? null),
             'lease_expired' => $task['lease_expired'] ?? null,
             'attempt_count' => $task['attempt_count'] ?? null,
+            'consecutive_fault_count' => $task['consecutive_fault_count'] ?? null,
             'repair_count' => $task['repair_count'] ?? null,
             'dispatch_failed' => $task['dispatch_failed'] ?? null,
             'dispatch_overdue' => $task['dispatch_overdue'] ?? null,
