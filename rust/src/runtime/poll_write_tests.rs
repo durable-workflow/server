@@ -197,6 +197,19 @@ store_methods! {
                 assert_eq!(count.count_prefix("SELECT id,signal_name,signal_wait_id,command_sequence"), 0,
                     "{name}: no remaining signal may be scanned");
             }
+            if name == "activity" {
+                assert_eq!(count.count_prefix("SELECT a.sequence,a.activity_type,r.workflow_instance_id"), 0,
+                    "the wait projection must reuse the stored activity's scheduling snapshot");
+                let wait = Self::query("SELECT w.workflow_instance_id,w.position,w.sequence,w.target_type,w.task_id,w.task_status,a.sequence AS activity_sequence,a.activity_type FROM workflow_run_waits w JOIN activity_executions a ON a.id=w.resume_source_id AND a.workflow_run_id=w.workflow_run_id WHERE w.workflow_run_id=$1 AND w.kind='activity'")
+                    .bind(run_id).fetch_one(&self.pool).await.unwrap();
+                let sequence = DB::number(&wait, "activity_sequence").unwrap();
+                assert_eq!(DB::string(&wait, "workflow_instance_id").unwrap(), "waiting-status-activity");
+                assert_eq!(DB::number(&wait, "sequence").unwrap(), sequence);
+                assert_eq!(DB::number(&wait, "position").unwrap(), sequence - 1);
+                assert_eq!(DB::string(&wait, "target_type").unwrap(), DB::string(&wait, "activity_type").unwrap());
+                assert_eq!(DB::string(&wait, "task_id").unwrap(), answer["created_task_ids"][0]);
+                assert_eq!(DB::string(&wait, "task_status").unwrap(), "ready");
+            }
             let row = Self::query("SELECT status FROM workflow_runs WHERE id=$1").bind(run_id)
                 .fetch_one(&self.pool).await.unwrap();
             assert_eq!(DB::string(&row,"status").unwrap(),expected);

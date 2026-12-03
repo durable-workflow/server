@@ -5555,8 +5555,8 @@ where
             created.push(activity_task.clone());
             Self::create_activity_wait(
                 tx,
-                &run_id,
-                &activity_id,
+                &activity,
+                &DB::string(run, "workflow_instance_id")?,
                 &activity_task,
                 recorded_at,
             )

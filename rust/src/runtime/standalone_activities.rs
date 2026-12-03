@@ -330,7 +330,7 @@ where
         Self::append_at(&mut tx, &run_id, "ActivityScheduled", Self::scheduled_activity_payload(&activity)?, None, None, Some(scheduled_at)).await?;
         // PHP dispatches this task when it creates it.
         let task_id = Self::create_task(&mut tx, &run_id, queue, "activity", json!({"activity_execution_id": execution_id})).await?;
-        Self::create_activity_wait(&mut tx, &run_id, &execution_id, &task_id, scheduled_at).await?;
+        Self::create_activity_wait(&mut tx, &activity, &activity_id, &task_id, scheduled_at).await?;
         tx.summary_changed(&run_id);
         tx.commit().await?;
         self.wake.notify_waiters();
