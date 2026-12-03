@@ -24,6 +24,9 @@ function sdkUpdateActorOpen(string $language, string $phase, array $fixture, arr
     }
     $proxyEnvironment = getenv();
     $proxyEnvironment['DW_PARITY_HTTP_REQUEST_ARRIVALS'] = $arrivals;
+    if ($language === 'python') {
+        $proxyEnvironment['DW_PARITY_HTTP_SINGLE_WORKFLOW_CLAIM'] = '1';
+    }
     $proxy = proc_open($proxyArguments, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $proxyPipes, null, $proxyEnvironment);
     if (! is_resource($proxy)) {
         unlink($journal);
@@ -93,7 +96,7 @@ function sdkUpdateDirectionHttpObservation(array $fixture, array $options): arra
     };
     $open = static function (string $language, string $phase) use (&$actors, &$runId, $fixture, $options, $deadline, $trace): void {
         $actors[$phase] = sdkUpdateActorOpen($language, $phase, $fixture, $options, $runId, $deadline);
-        $actors[$phase]['started_order'] = $trace('actor_started', $phase);
+        $actors[$phase]['started_order'] = str_starts_with($phase, 'evaluation-') ? null : $trace('actor_started', $phase);
     };
     $finish = static function (string $phase, array $before, array $details = []) use (&$actors, &$records, &$runId, $client, $deadline, $evidence, $workflowId): array {
         $result = sdkUpdateActorFinish($actors[$phase], $deadline, $evidence, $workflowId);
@@ -151,7 +154,8 @@ function sdkUpdateDirectionHttpObservation(array $fixture, array $options): arra
             || count(array_filter($snapshot['events'], static fn (array $event): bool => $event['event_type'] === 'UpdateCompleted')) !== $completedCount) {
             throw new RuntimeException('Actual SDK update '.$phase.' phase did not reach its matching fenced checkpoint; sidecar retained.');
         }
-        $ackOrder = $trace('checkpoint_receipt_observed', $phase, ['task_id' => $ack['task_id'], 'request_index' => $ack['request_index']]);
+        $ackOrder = str_starts_with($phase, 'evaluation-') ? null
+            : $trace('checkpoint_receipt_observed', $phase, ['task_id' => $ack['task_id'], 'request_index' => $ack['request_index']]);
         file_put_contents($actor['receipt'], json_encode($ack, JSON_THROW_ON_ERROR)."\n");
         $result = $finish($phase, $snapshot, ['checkpoint_workflow_ack' => $ack, 'checkpoint_ack_order' => $ackOrder]);
         if (($result['worker_finished'] ?? false) !== true) {
@@ -160,6 +164,7 @@ function sdkUpdateDirectionHttpObservation(array $fixture, array $options): arra
 
         return $snapshot;
     };
+    $evaluations = [];
     try {
         $open($spec['workflow'], 'original');
         $snapshot = $author('original', null, 0);
@@ -226,6 +231,22 @@ function sdkUpdateDirectionHttpObservation(array $fixture, array $options): arra
                 'history_after_acceptance' => $acceptedSnapshot['events'], 'history_after_duplicate' => $pendingSnapshot['events'],
                 'history_before_result' => $beforeDuplicate['events'], 'history_after_result' => $result['snapshot']['events']];
             $snapshot = $result['snapshot'];
+            $ack = $records[$resumed]['checkpoint_workflow_ack'];
+            $completion = $records[$resumed]['requests'][$ack['request_index']];
+            $followups = $completion['response']['created_task_ids'] ?? [];
+            if ($followups !== [] && getenv('DW_PARITY_TARGET') === 'rust') {
+                // The newly generated evaluation can run even before the next input
+                // is accepted. Keep the cold author for that input on its own task.
+                $evaluation = 'evaluation-'.$number;
+                $beforeEvaluation = $snapshot;
+                $open($spec['workflow'], $evaluation);
+                $author($evaluation, null, $number);
+                $snapshot = $records[$evaluation]['snapshot'];
+                $evaluations[] = [
+                    'after_update' => $number,
+                    'snapshot_before' => $beforeEvaluation,
+                ] + $records[$evaluation];
+            }
         }
         $beforeSignal = $snapshot;
         $open('php', 'signal');
@@ -295,6 +316,9 @@ function sdkUpdateDirectionHttpObservation(array $fixture, array $options): arra
         $observation['updates'] = $updates;
         $observation['sdk_update_direction'] = ['applicable' => true, 'phases' => $phases, 'observer_order' => $order,
             'packages' => json_decode(file_get_contents($identity), true, flags: JSON_THROW_ON_ERROR), 'observer_start' => $observerStart];
+        if ($evaluations !== []) {
+            $observation['sdk_update_direction']['condition_evaluations'] = $evaluations;
+        }
 
         return $observation;
     } finally {
@@ -361,8 +385,8 @@ function sdkUpdateSubmission(array &$actor, string $workflowId, string $requestI
 
 function sdkUpdateWorkflowAcknowledgement(array $requests, string $workflowId, string $runId, string $phase, ?string $updateId, string $commandType = 'complete_update'): ?array
 {
-    if ($phase === 'original' || $phase === 'replacement') {
-        return sdkQueryWorkflowAcknowledgement($requests, $workflowId, $runId, $phase === 'original' ? 0 : 2);
+    if ($phase === 'original' || $phase === 'replacement' || str_starts_with($phase, 'evaluation-')) {
+        return sdkQueryWorkflowAcknowledgement($requests, $workflowId, $runId, $phase === 'replacement' ? 2 : 0);
     }
     foreach ($requests as $pollIndex => $poll) {
         $task = $poll['response']['task'] ?? null;

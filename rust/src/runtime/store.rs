@@ -4548,7 +4548,7 @@ where
         // PHP releases the run and schedules its next message together.
         Self::enqueue_next_message(&mut tx, &run_id, &DB::string(&run, "queue")?, false).await?;
         if payload["resume_source_kind"] == "workflow_signal" {
-            Self::enqueue_condition_evaluation(&mut tx, &run_id, &DB::string(&run, "queue")?, task_id).await?;
+            Self::enqueue_condition_evaluation(&mut tx, &run_id, &DB::string(&run, "queue")?, task_id, false).await?;
         }
         if let Some(wait_id) = confirmation {
             Self::enqueue_confirmed_condition_replay(&mut tx, &run_id, &DB::string(&run, "queue")?, wait_id).await?;
@@ -5214,9 +5214,12 @@ where
             {
                 created.push(next);
             }
-            if (task_payload["resume_source_kind"] == "workflow_signal"
-                || commands.iter().any(|command| matches!(command["type"].as_str(), Some("complete_update" | "fail_update"))))
-                && let Some(next) = Self::enqueue_condition_evaluation(&mut tx, &run_id, &queue, task_id).await?
+            let completed_update = commands.iter().any(|command| command["type"] == "complete_update");
+            if (task_payload["resume_source_kind"] == "workflow_signal" || completed_update
+                || commands.iter().any(|command| command["type"] == "fail_update"))
+                && let Some(next) = Self::enqueue_condition_evaluation(
+                    &mut tx, &run_id, &queue, task_id, completed_update,
+                ).await?
             {
                 created.push(next);
             }
@@ -5554,7 +5557,7 @@ where
             let anchor = if direct {
                 super::wait_timeouts::OccurrenceAnchor::Legacy { open: false }
             } else {
-                Self::occurrence_anchor(tx, &run_id, command).await?
+                Self::occurrence_anchor(tx, &run_id, command, task).await?
             };
             // A queued task can replay an occurrence another task already
             // opened. Keep that unresolved wait and its original deadline.

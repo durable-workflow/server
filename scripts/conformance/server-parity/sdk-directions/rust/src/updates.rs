@@ -17,6 +17,7 @@ pub async fn run(arguments: &[String], fixture: Value) -> Result<()> {
     if !phases
         .iter()
         .any(|value| value.as_str() == Some(phase.as_str()))
+        && !matches!(phase.as_str(), "evaluation-1" | "evaluation-2")
     {
         return Err(Error::WorkerLoop("Unknown SDK update phase".into()));
     }
