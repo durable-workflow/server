@@ -50,8 +50,17 @@ After tag creation, the publication, qualification and promotion workflows
 use the tag's workflow files. Run the commands with `gh` signed in.
 
 1. On `main`, check out the merged release commit with the release notes and
-   the matching default image in `docker-compose.published.yml`. Run the
-   dispatch preflight against that commit before creating the immutable tag.
+   the matching default image in `docker-compose.published.yml`.
+
+   For the first Native release after 3.35.0, qualify the terminal-cleanup
+   change in #1503 with transition-level measurements under load on
+   `vhp-2c-4gb-amd` with MySQL TLS and default durability. Record neutral or
+   better performance in [the #1502 release record](https://github.com/durable-workflow/server/issues/1502#issuecomment-7380798654).
+   If that evidence is unavailable, check that the release commit contains the
+   reviewed revert of #1503 before tagging.
+
+   Run the dispatch preflight against that commit before creating the
+   immutable tag.
 
    ```sh
    tag=3.6.0
