@@ -46,8 +46,9 @@ mkdir -p "$out"
 out=$(realpath "$out")
 
 database=dw_native
-root_password=disposable-root
-app_password=disposable-app
+# Throwaway credentials for these disposable servers, new on every run.
+root_password=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+app_password=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 # The client flags from Server #1514, plus --routines: without it a dump
 # omits the checkpoint catalog function and the view that reads it cannot
 # be restored.
@@ -91,31 +92,35 @@ sql "$RESOURCE_SCOPE-source" -N -e 'SELECT VERSION()' > "$out/mysql-version.txt"
 
 native() {
   # native DB_HOST COMMAND: run SERVER_BIN once as the application account.
+  local host=$1 command=$2
   docker run --rm --init --name "$RESOURCE_SCOPE-native" --network "$RESOURCE_SCOPE-net" \
     --cpus=1 --memory=1g --memory-swap=1g --user "$(id -u):$(id -g)" \
-    -e DW_RUST_EXPERIMENTAL=1 -e DB_CONNECTION=mysql -e DB_HOST="$1" -e DB_PORT=3306 \
+    -e DW_RUST_EXPERIMENTAL=1 -e DB_CONNECTION=mysql -e DB_HOST="$host" -e DB_PORT=3306 \
     -e DB_DATABASE="$database" -e DB_USERNAME=dw_app -e DB_PASSWORD="$app_password" \
     -v "$server:/usr/local/bin/dw-native-under-test:ro" \
-    --entrypoint /usr/local/bin/dw-native-under-test "$runner_image" "$2"
+    --entrypoint /usr/local/bin/dw-native-under-test "$runner_image" "$command"
 }
 
 preimage_run() {
   # preimage_run DB_HOST COMMAND: run the published image once.
+  local host=$1 command=$2
   docker run --rm --init --name "$RESOURCE_SCOPE-native" --network "$RESOURCE_SCOPE-net" \
     --cpus=1 --memory=1g --memory-swap=1g \
-    -e DW_RUST_EXPERIMENTAL=1 -e DB_CONNECTION=mysql -e DB_HOST="$1" -e DB_PORT=3306 \
+    -e DW_RUST_EXPERIMENTAL=1 -e DB_CONNECTION=mysql -e DB_HOST="$host" -e DB_PORT=3306 \
     -e DB_DATABASE="$database" -e DB_USERNAME=dw_app -e DB_PASSWORD="$app_password" \
-    "$preimage" "$2"
+    "$preimage" "$command"
 }
 
 terminated_triggers() {
-  sql "$1" -N -B "$database" -e "SELECT COUNT(*) FROM information_schema.TRIGGERS
-    WHERE EVENT_OBJECT_SCHEMA=DATABASE() AND TRIM(ACTION_STATEMENT) LIKE '%;'"
+  local container=$1
+  sql "$container" -N -B "$database" -e "SELECT COUNT(*) FROM information_schema.TRIGGERS
+    WHERE EVENT_OBJECT_SCHEMA=DATABASE() AND ACTION_STATEMENT REGEXP ';[[:space:]]*\$'"
 }
 
 stored_code() {
   # Every stored definition the dump must carry, in a stable order.
-  sql "$1" -N -B "$database" -e "
+  local container=$1
+  sql "$container" -N -B "$database" -e "
     SELECT 'trigger', TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING,
       ACTION_ORDER, DEFINER, SHA2(ACTION_STATEMENT, 256)
     FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=DATABASE()
