@@ -1363,6 +1363,15 @@ handoff for the full matrix, including focused coverage-gap findings for any
 unexecuted cell.
 
 ### Worker Protocol
+
+An ordinary workflow-task fault leaves the run open and schedules another
+attempt of that logical task. The delay starts at one second, doubles with
+each consecutive accepted fault, and includes up to 255 milliseconds of
+stable per-run jitter, capped at 60 seconds. A task created after successful
+progress begins with a fresh count. Run describe exposes the selected pending
+retry in `workflow_task_retry`. That view and run diagnostics show its
+`consecutive_fault_count` and `available_at`. Replay holds
+and waiting-for-history acknowledgements use their own paths.
 - `POST /api/worker/register` — Register a worker
 - `DELETE /api/worker/registrations/{workerId}` — Legacy worker self-deregistration
 - `POST /api/worker/registrations/{workerId}/deregister` — Fenced worker self-deregistration when advertised by the server. See [the retry and authority contract](worker-deregistration-contract.md).

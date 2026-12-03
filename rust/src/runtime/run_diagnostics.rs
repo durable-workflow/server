@@ -531,7 +531,7 @@ where
                 }
             };
             let supported = compatibility.is_none();
-            tasks.push(json!({"id":DB::string(row,"id")?,"type":"workflow","status":state.status,
+            let mut projected = json!({"id":DB::string(row,"id")?,"type":"workflow","status":state.status,
                 "transport_state":state.transport_state(at),"task_missing":false,"synthetic":false,"expected_task_id":null,
                 "summary":summary_text,"compatibility":compatibility,"compatibility_supported":supported,
                 "compatibility_reason":compatibility.as_ref().map(|required| format!("Requires compatibility [{required}]; this worker supports [none].")),
@@ -547,7 +547,11 @@ where
                 "connection":DB::optional_string(row,"connection")?,"queue":queue,
                 "workflow_wait_kind":wait_kind,"workflow_open_wait_id":payload_text("open_wait_id"),
                 "workflow_resume_source_kind":resume,"workflow_resume_source_id":payload_text("resume_source_id"),
-                "replay_blocked":replay_blocked,"replay_blocked_reason":payload_text("replay_blocked_reason")}));
+                "replay_blocked":replay_blocked,"replay_blocked_reason":payload_text("replay_blocked_reason")});
+            if let Some(faults) = payload[super::task_failures::CONSECUTIVE_FAULTS].as_i64().filter(|faults| *faults > 0) {
+                projected["consecutive_fault_count"] = faults.into();
+            }
+            tasks.push(projected);
         }
         // A summary that names a missing open workflow task.
         if (tasks.len() as i64) < TASK_LIMIT
@@ -1152,15 +1156,17 @@ struct Diagnostics<'a> {
 /// with a time.
 fn next_event_view(summary: &Summary, rows: &[Value]) -> Value {
     if let Some(task_id) = summary.text("next_task_id") {
+        let faults = rows.iter().find(|task| task["id"] == task_id.as_str())
+            .map(|task| &task["consecutive_fault_count"]);
         return compact(json!({"source":"run_summary","task_id":task_id,"task_type":summary.get("next_task_type"),
-            "task_status":summary.get("next_task_status"),"available_at":summary.get("next_task_at"),
+            "task_status":summary.get("next_task_status"),"available_at":summary.get("next_task_at"),"consecutive_fault_count":faults,
             "lease_expires_at":summary.get("next_task_lease_expires_at"),"wait_deadline_at":summary.get("wait_deadline_at")}));
     }
     rows.iter()
         .find_map(|task| {
             let available = [&task["available_at"], &task["lease_expires_at"]].into_iter().find(|time| !time.is_null())?;
             Some(compact(json!({"source":"open_task","task_id":task["id"],"task_type":task["type"],
-                "task_status":task["status"],"available_at":available})))
+                "task_status":task["status"],"available_at":available,"consecutive_fault_count":task["consecutive_fault_count"]})))
         })
         .unwrap_or(Value::Null)
 }
@@ -1224,6 +1230,7 @@ fn pending_task_view(task: &Value) -> Value {
         "compatibility_fleet_reason":task["compatibility_fleet_reason"],"available_at":task["available_at"],
         "leased_at":task["leased_at"],"lease_owner":task["lease_owner"],"lease_expires_at":task["lease_expires_at"],
         "lease_expired":task["lease_expired"],"attempt_count":task["attempt_count"],"repair_count":task["repair_count"],
+        "consecutive_fault_count":task["consecutive_fault_count"],
         "dispatch_failed":task["dispatch_failed"],"dispatch_overdue":task["dispatch_overdue"],
         "claim_failed":task["claim_failed"],"last_error":task["last_error"],
         "last_dispatch_error":task["last_dispatch_error"],"last_claim_error":task["last_claim_error"],

@@ -4558,11 +4558,18 @@ where
                 let next = id();
                 // As PHP in poll mode, a task is dispatched to pollers when it is created.
                 let created = now();
+                let available_at = if promoted_refusal {
+                    created
+                } else {
+                    let faults = super::task_failures::next_fault_count(&payload);
+                    payload[super::task_failures::CONSECUTIVE_FAULTS] = json!(faults);
+                    created + chrono::Duration::milliseconds(super::task_failures::fault_delay_ms(&run_id, faults))
+                };
                 // Copy routing in SQL so JSON/null representations remain
                 // native to each backend. A new lease increments this carried
                 // attempt count rather than restarting it at one.
                 Self::query("INSERT INTO workflow_tasks(id,workflow_run_id,namespace,task_type,status,attempt_count,available_at,created_at,updated_at,last_dispatched_at,last_dispatch_attempt_at,payload,connection,queue,compatibility,priority,fairness_key,fairness_weight,ready_origin_at) SELECT $1,r.id,r.namespace,'workflow','ready',t.attempt_count,$2,$3,$4,$5,$6,$7,COALESCE(t.connection,r.connection),COALESCE(t.queue,r.queue),COALESCE(t.compatibility,r.compatibility),COALESCE(t.priority,r.priority,5),COALESCE(t.fairness_key,r.fairness_key),COALESCE(t.fairness_weight,r.fairness_weight,1),$8 FROM workflow_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE t.id=$9")
-                    .bind(&next).bind(DB::bind_time(created)).bind(DB::bind_time(created)).bind(DB::bind_time(created)).bind(DB::bind_time(created)).bind(DB::bind_time(created))
+                    .bind(&next).bind(DB::bind_time(available_at)).bind(DB::bind_time(created)).bind(DB::bind_time(created)).bind(DB::bind_time(created)).bind(DB::bind_time(created))
                     .bind(DB::document(&payload)).bind(DB::bind_time(created)).bind(task_id).execute(&mut *tx).await?;
                 next_task_id = Some(next);
             }

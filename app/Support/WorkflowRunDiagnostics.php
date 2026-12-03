@@ -5,6 +5,7 @@ namespace App\Support;
 use App\Models\WorkerBuildIdRollout;
 use App\Models\WorkerRegistration;
 use Carbon\CarbonInterface;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Schema;
@@ -42,6 +43,35 @@ class WorkflowRunDiagnostics
     private const LAST_EVENT_PAYLOAD_KEY_LIMIT = 20;
 
     public function __construct(private readonly WorkflowDefinitionRouting $definitionRouting) {}
+
+    /** @return array{task_id: string, available_at: string|null, consecutive_fault_count: int}|null */
+    public function pendingFaultRetry(string $namespace, WorkflowRun $run): ?array
+    {
+        $task = WorkflowTask::query()
+            ->select('workflow_tasks.id', 'workflow_tasks.available_at', 'workflow_tasks.payload')
+            ->join('workflow_run_summaries as summaries', 'summaries.next_task_id', '=', 'workflow_tasks.id')
+            ->where('summaries.id', $run->id)
+            ->where('workflow_tasks.workflow_run_id', $run->id)
+            ->where('workflow_tasks.namespace', $namespace)
+            ->where('workflow_tasks.task_type', TaskType::Workflow->value)
+            ->whereIn('workflow_tasks.status', [TaskStatus::Ready->value, TaskStatus::Leased->value])
+            ->whereNotNull('workflow_tasks.payload->'.WorkflowTaskFaultBackoff::CONSECUTIVE_FAULTS)
+            ->first();
+        if (! $task instanceof WorkflowTask) {
+            return null;
+        }
+
+        $faults = $task->payload[WorkflowTaskFaultBackoff::CONSECUTIVE_FAULTS] ?? null;
+        if (! is_int($faults) || $faults < 1) {
+            return null;
+        }
+
+        return [
+            'task_id' => (string) $task->id,
+            'available_at' => $this->timestamp($task->available_at),
+            'consecutive_fault_count' => $faults,
+        ];
+    }
 
     /**
      * @return array<string, mixed>
@@ -261,6 +291,7 @@ class WorkflowRunDiagnostics
     private function workflowTaskRow(string $namespace, WorkflowTask $task, WorkflowRun $run): array
     {
         $compatibility = TaskCompatibility::resolve($task, $run);
+        $faults = $task->payload[WorkflowTaskFaultBackoff::CONSECUTIVE_FAULTS] ?? null;
 
         return [
             'id' => $task->id,
@@ -303,6 +334,7 @@ class WorkflowRunDiagnostics
             'lease_owner' => $task->lease_owner,
             'lease_expires_at' => $task->lease_expires_at,
             'attempt_count' => $task->attempt_count,
+            ...(is_int($faults) && $faults > 0 ? ['consecutive_fault_count' => $faults] : []),
             'repair_count' => $task->repair_count,
             'last_error' => $task->last_error,
             'connection' => $task->connection,
@@ -511,12 +543,15 @@ class WorkflowRunDiagnostics
     private function nextScheduledEvent(?WorkflowRunSummary $summary, array $tasks): ?array
     {
         if ($summary instanceof WorkflowRunSummary && $summary->next_task_id !== null) {
+            $nextTask = Arr::first($tasks, static fn (array $task): bool => ($task['id'] ?? null) === $summary->next_task_id);
+
             return $this->compact([
                 'source' => 'run_summary',
                 'task_id' => $summary->next_task_id,
                 'task_type' => $summary->next_task_type,
                 'task_status' => $summary->next_task_status,
                 'available_at' => $this->timestamp($summary->next_task_at),
+                'consecutive_fault_count' => $nextTask['consecutive_fault_count'] ?? null,
                 'lease_expires_at' => $this->timestamp($summary->next_task_lease_expires_at),
                 'wait_deadline_at' => $this->timestamp($summary->wait_deadline_at),
             ]);
@@ -537,6 +572,7 @@ class WorkflowRunDiagnostics
                 'task_type' => $task['type'] ?? null,
                 'task_status' => $task['status'] ?? null,
                 'available_at' => $availableAt,
+                'consecutive_fault_count' => $task['consecutive_fault_count'] ?? null,
             ]);
         }
 
@@ -646,6 +682,7 @@ class WorkflowRunDiagnostics
             'lease_expires_at' => $this->timestamp($task['lease_expires_at'] ?? null),
             'lease_expired' => $task['lease_expired'] ?? null,
             'attempt_count' => $task['attempt_count'] ?? null,
+            'consecutive_fault_count' => $task['consecutive_fault_count'] ?? null,
             'repair_count' => $task['repair_count'] ?? null,
             'dispatch_failed' => $task['dispatch_failed'] ?? null,
             'dispatch_overdue' => $task['dispatch_overdue'] ?? null,

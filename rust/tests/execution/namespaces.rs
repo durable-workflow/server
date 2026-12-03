@@ -640,7 +640,19 @@ async fn named_namespace_workflow_task_failure_retries_only_in_its_own_namespace
     let foreign = scoped(&app, "beta", "POST", "/api/worker/workflow-tasks/poll", poll.clone()).await;
     assert_eq!(foreign.0, StatusCode::OK, "{}", foreign.1);
     assert!(foreign.1["task"].is_null(), "{}", foreign.1);
-    let retry = scoped(&app, "alpha", "POST", "/api/worker/workflow-tasks/poll", poll).await.1["task"].clone();
+    let deferred = scoped(&app, "alpha", "POST", "/api/worker/workflow-tasks/poll", poll).await;
+    assert_eq!(deferred.0, StatusCode::OK, "{}", deferred.1);
+    assert!(deferred.1["task"].is_null(), "{}", deferred.1);
+    let debug = scoped(&app, "alpha", "GET", "/api/workflows/retry-alpha/debug", Value::Null).await;
+    assert_eq!(debug.0, StatusCode::OK, "{}", debug.1);
+    assert_eq!(debug.1["pending_workflow_tasks"][0]["consecutive_fault_count"], 1);
+    assert!(debug.1["pending_workflow_tasks"][0]["available_at"].is_string(), "{}", debug.1);
+    let described = scoped(&app, "alpha", "GET", "/api/workflows/retry-alpha", Value::Null).await;
+    assert_eq!(described.0, StatusCode::OK, "{}", described.1);
+    assert_eq!(described.1["workflow_task_retry"]["task_id"], failed["next_task_id"]);
+    assert_eq!(described.1["workflow_task_retry"]["consecutive_fault_count"], 1);
+    let retry = scoped(&app, "alpha", "POST", "/api/worker/workflow-tasks/poll",
+        json!({"worker_id":"shared-worker","task_queue":"test","timeout_seconds":3})).await.1["task"].clone();
     assert_eq!(retry["task_id"], failed["next_task_id"], "{retry}");
     assert_eq!([&retry["run_id"], &retry["workflow_task_attempt"]], [&run["run_id"], &json!(2)]);
 }
