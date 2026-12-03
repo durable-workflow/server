@@ -6962,6 +6962,11 @@ class WorkflowWorkerProtocolTest extends TestCase
             ->getJson('/api/workflows/wf-fail-task-retry/debug')
             ->assertOk()
             ->assertJsonPath('pending_workflow_tasks.0.consecutive_fault_count', 1);
+        $this->withHeaders($this->apiHeaders())
+            ->getJson('/api/workflows/wf-fail-task-retry')
+            ->assertOk()
+            ->assertJsonPath('workflow_task_retry.task_id', $nextTaskId)
+            ->assertJsonPath('workflow_task_retry.consecutive_fault_count', 1);
 
         $this->travel(2)->seconds();
         $retryPoll = $this->withHeaders($this->workerHeaders())
@@ -7029,25 +7034,60 @@ class WorkflowWorkerProtocolTest extends TestCase
                 2,
             );
 
-        $this->travel(3)->seconds();
-        $secondRetryPoll = $this->withHeaders($this->workerHeaders())
-            ->postJson('/api/worker/workflow-tasks/poll', [
-                'worker_id' => 'php-worker-fail-retry',
-                'task_queue' => 'external-workflows',
-            ]);
+        $fixture = json_decode(
+            (string) file_get_contents(base_path('rust/tests/fixtures/workflow-task-fault-backoff-v1.json')),
+            true,
+            flags: JSON_THROW_ON_ERROR,
+        );
+        $referenceJitter = $fixture['delay_milliseconds'][0] - 1_000;
+        $previousDelay = 0;
+        $task = $secondRetryTask;
+        $taskAttempt = $retryAttempt;
+        foreach (array_slice($fixture['delay_milliseconds'], 1, preserve_keys: true) as $index => $reference) {
+            $delay = (int) round($task->created_at->diffInMilliseconds($task->available_at));
+            $this->assertGreaterThanOrEqual($previousDelay, $delay);
+            if ($reference === 60_000) {
+                $this->assertSame($reference, $delay);
+            } else {
+                $base = $reference - $referenceJitter;
+                $this->assertGreaterThanOrEqual($base, $delay);
+                $this->assertLessThanOrEqual($base + 255, $delay);
+            }
+            $this->assertSame($index + 1, $task->payload['workflow_task_consecutive_faults']);
 
-        $secondRetryPoll->assertOk()
-            ->assertJsonPath('task.task_id', $secondRetryTaskId)
-            ->assertJsonPath('task.workflow_id', 'wf-fail-task-retry')
-            ->assertJsonPath('task.workflow_task_attempt', $retryAttempt + 1);
+            // Make the checked delay due without a wall-clock sleep or a
+            // simulated worker heartbeat expiry.
+            $task->forceFill(['available_at' => now()])->save();
+            $taskAttempt++;
+            $this->withHeaders($this->workerHeaders())
+                ->postJson('/api/worker/workflow-tasks/poll', [
+                    'worker_id' => 'php-worker-fail-retry',
+                    'task_queue' => 'external-workflows',
+                    'timeout_seconds' => 0,
+                ])
+                ->assertOk()
+                ->assertJsonPath('task.task_id', $task->id)
+                ->assertJsonPath('task.workflow_task_attempt', $taskAttempt);
+            if ($index === array_key_last($fixture['delay_milliseconds'])) {
+                break;
+            }
 
-        $secondRetryAttempt = (int) $secondRetryPoll->json('task.workflow_task_attempt');
-        $this->assertSame($retryAttempt + 1, $secondRetryAttempt);
+            $retryFail = $this->withHeaders($this->workerHeaders())
+                ->postJson("/api/worker/workflow-tasks/{$task->id}/fail", [
+                    'lease_owner' => 'php-worker-fail-retry',
+                    'workflow_task_attempt' => $taskAttempt,
+                    'failure' => ['message' => 'worker process restarted during retry', 'type' => 'RuntimeError'],
+                ])
+                ->assertOk()
+                ->assertJsonPath('recorded', true);
+            $task = WorkflowTask::query()->findOrFail($retryFail->json('next_task_id'));
+            $previousDelay = $delay;
+        }
 
         $complete = $this->withHeaders($this->workerHeaders())
-            ->postJson("/api/worker/workflow-tasks/{$secondRetryTaskId}/complete", [
+            ->postJson("/api/worker/workflow-tasks/{$task->id}/complete", [
                 'lease_owner' => 'php-worker-fail-retry',
-                'workflow_task_attempt' => $secondRetryAttempt,
+                'workflow_task_attempt' => $taskAttempt,
                 'commands' => [
                     [
                         'type' => 'open_condition_wait',
@@ -7063,7 +7103,8 @@ class WorkflowWorkerProtocolTest extends TestCase
         $this->withHeaders($this->apiHeaders())
             ->getJson('/api/workflows/wf-fail-task-retry')
             ->assertOk()
-            ->assertJsonPath('status', 'waiting');
+            ->assertJsonPath('status', 'waiting')
+            ->assertJsonMissingPath('workflow_task_retry');
     }
 
     public function test_fail_workflow_task_rejects_wrong_lease_owner(): void

@@ -325,6 +325,8 @@ paths:
         the SDK or authenticated external-payload endpoint. Native includes
         an optional findings array for pending activities whose queue has no
         active poller or whose exact type no active poller advertises.
+        A pending workflow-task fault retry includes workflow_task_retry with
+        task_id, available_at, and consecutive_fault_count.
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/WorkflowIdPath"
@@ -576,6 +578,8 @@ paths:
       description: >
         Native includes an optional findings array for pending activities whose
         queue has no active poller or whose exact type no active poller advertises.
+        A pending workflow-task fault retry includes workflow_task_retry with
+        task_id, available_at, and consecutive_fault_count.
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/WorkflowIdPath"

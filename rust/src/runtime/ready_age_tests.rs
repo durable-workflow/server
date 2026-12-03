@@ -63,21 +63,49 @@ store_methods! {
             assert_eq!(DB::string(&self.ready_age_row(&task).await,"status").unwrap(),"ready");
             self.ready_age_retire(&task).await;
         }
-        // The ordinary workflow-task failure writer creates a fresh row,
-        // carrying attempt count but not the failed row's readiness clock.
-        let old=self.ready_age_task("workflow").await;
-        let leased=self.poll(json!({"worker_id":"ready-age-worker","task_queue":"ready-age","timeout_seconds":0}),"workflow","1.20").await.unwrap();
+        // Ordinary workflow faults schedule a new readiness episode. Move
+        // each verified availability into the past to exercise the next
+        // real claim without waiting through the full backoff.
+        let mut retry = self.ready_age_task("workflow").await;
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/workflow-task-fault-backoff-v1.json"
+        )).unwrap();
+        let delays = fixture["delay_milliseconds"].as_array().unwrap();
+        let reference_jitter = delays[0].as_i64().unwrap() - 1_000;
+        let mut previous_delay = 0;
         Self::query("UPDATE workflow_tasks SET ready_origin_at=$1 WHERE id=$2")
-            .bind(DB::bind_time(legacy)).bind(&old).execute(&self.pool).await.unwrap();
-        let failed=self.fail_workflow_task(&old,json!({"lease_owner":"ready-age-worker",
-            "workflow_task_attempt":leased["task"]["workflow_task_attempt"],
-            "failure":{"message":"retry source control","type":"RuntimeException"}}),
-            Arc::new(Semaphore::new(1)),None).await.unwrap();
-        let next=failed["next_task_id"].as_str().unwrap();
-        let row=self.ready_age_row(next).await;
-        assert_eq!(self.ready_age_origin(&old).await,Some(legacy));
-        assert_eq!(DB::optional_instant(&row,"ready_origin_at").unwrap(),Some(DB::instant(&row,"created_at").unwrap()));
-        self.ready_age_retire(next).await;
+            .bind(DB::bind_time(legacy)).bind(&retry).execute(&self.pool).await.unwrap();
+        for (index, reference) in delays.iter().enumerate() {
+            let leased = self.poll(json!({"worker_id":"ready-age-worker","task_queue":"ready-age","timeout_seconds":0}), "workflow", "1.20").await.unwrap();
+            assert_eq!(leased["task"]["task_id"], retry);
+            let old_origin = self.ready_age_origin(&retry).await;
+            let failed = self.fail_workflow_task(&retry, json!({"lease_owner":"ready-age-worker",
+                "workflow_task_attempt":leased["task"]["workflow_task_attempt"],
+                "failure":{"message":"retry source control","type":"RuntimeException"}}),
+                Arc::new(Semaphore::new(1)), None).await.unwrap();
+            let next = failed["next_task_id"].as_str().unwrap();
+            let row = self.ready_age_row(next).await;
+            let created = DB::instant(&row, "created_at").unwrap();
+            let available = DB::instant(&row, "available_at").unwrap();
+            let delay = (available - created).num_milliseconds();
+            let reference = reference.as_i64().unwrap();
+            assert_eq!(DB::document_row(&row, "payload").unwrap()[super::task_failures::CONSECUTIVE_FAULTS], index + 1);
+            assert!(delay >= previous_delay);
+            if reference == 60_000 {
+                assert_eq!(delay, reference);
+            } else {
+                let base = reference - reference_jitter;
+                assert!((base..=base + 255).contains(&delay), "fault {} had {delay} ms", index + 1);
+            }
+            assert_eq!(self.ready_age_origin(&retry).await, old_origin);
+            assert_eq!(DB::optional_instant(&row, "ready_origin_at").unwrap(), Some(created));
+            assert_eq!(super::ready_age::origin::<DB>(&row, "workflow"), Some(available));
+            previous_delay = delay;
+            Self::query("UPDATE workflow_tasks SET available_at=$1 WHERE id=$2")
+                .bind(DB::bind_time(now())).bind(next).execute(&self.pool).await.unwrap();
+            retry = next.to_owned();
+        }
+        self.ready_age_retire(&retry).await;
 
         // Repair's already-ready branch preserves its episode. Leased and
         // replay-blocked branches commit a new origin with the repair sample.

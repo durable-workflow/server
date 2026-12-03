@@ -44,6 +44,35 @@ class WorkflowRunDiagnostics
 
     public function __construct(private readonly WorkflowDefinitionRouting $definitionRouting) {}
 
+    /** @return array{task_id: string, available_at: string|null, consecutive_fault_count: int}|null */
+    public function pendingFaultRetry(string $namespace, WorkflowRun $run): ?array
+    {
+        $task = WorkflowTask::query()
+            ->select('workflow_tasks.id', 'workflow_tasks.available_at', 'workflow_tasks.payload')
+            ->join('workflow_run_summaries as summaries', 'summaries.next_task_id', '=', 'workflow_tasks.id')
+            ->where('summaries.id', $run->id)
+            ->where('workflow_tasks.workflow_run_id', $run->id)
+            ->where('workflow_tasks.namespace', $namespace)
+            ->where('workflow_tasks.task_type', TaskType::Workflow->value)
+            ->whereIn('workflow_tasks.status', [TaskStatus::Ready->value, TaskStatus::Leased->value])
+            ->whereNotNull('workflow_tasks.payload->'.WorkflowTaskFaultBackoff::CONSECUTIVE_FAULTS)
+            ->first();
+        if (! $task instanceof WorkflowTask) {
+            return null;
+        }
+
+        $faults = $task->payload[WorkflowTaskFaultBackoff::CONSECUTIVE_FAULTS] ?? null;
+        if (! is_int($faults) || $faults < 1) {
+            return null;
+        }
+
+        return [
+            'task_id' => (string) $task->id,
+            'available_at' => $this->timestamp($task->available_at),
+            'consecutive_fault_count' => $faults,
+        ];
+    }
+
     /**
      * @return array<string, mixed>
      */

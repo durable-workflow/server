@@ -303,12 +303,16 @@ where
         let run_id = DB::string(run, "id")?;
         // One start-payload read serves the description and the query route.
         let started = Self::started_payload(&mut **tx, &run_id).await?;
-        let summary = Self::query("SELECT wait_kind,wait_reason FROM workflow_run_summaries WHERE id=$1")
+        let summary = Self::query("SELECT s.wait_kind,s.wait_reason,t.id AS retry_task_id, \
+            t.available_at AS retry_available_at,t.payload AS retry_payload FROM workflow_run_summaries s \
+            LEFT JOIN workflow_tasks t ON t.id=s.next_task_id AND t.workflow_run_id=s.id \
+                AND t.namespace=s.namespace AND t.task_type='workflow' AND t.status IN ('ready','leased') \
+            WHERE s.id=$1")
             .bind(run_id.as_str())
             .fetch_optional(&mut **tx)
             .await?;
-        let (wait_kind, wait_reason) = match summary {
-            Some(row) => (DB::optional_string(&row, "wait_kind")?, DB::optional_string(&row, "wait_reason")?),
+        let (wait_kind, wait_reason) = match summary.as_ref() {
+            Some(row) => (DB::optional_string(row, "wait_kind")?, DB::optional_string(row, "wait_reason")?),
             None => (None, None),
         };
         let compatibility = self.compatibility_fields_in(&mut **tx, run).await?;
@@ -344,6 +348,17 @@ where
         fields.insert("last_progress_at".into(), iso8601(DB::optional_instant(run, "last_progress_at")?));
         fields.insert("wait_kind".into(), json!(wait_kind));
         fields.insert("wait_reason".into(), json!(wait_reason));
+        if !terminal
+            && let Some(summary) = &summary
+            && let Some(payload) = DB::optional_document_row(summary, "retry_payload")?
+            && let Some(faults) = payload[super::task_failures::CONSECUTIVE_FAULTS].as_i64().filter(|count| *count > 0)
+        {
+            fields.insert("workflow_task_retry".into(), json!({
+                "task_id":DB::string(summary,"retry_task_id")?,
+                "available_at":super::task_queues::json_time(DB::optional_instant(summary,"retry_available_at")?),
+                "consecutive_fault_count":faults,
+            }));
+        }
         let task_attention = if terminal {
             Value::Null
         } else {

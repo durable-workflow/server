@@ -1281,6 +1281,11 @@ class WorkflowController
             'updates' => $this->runUpdateDiagnostics($run),
         ];
 
+        if ($migrationProjection === null && ! $run->status->isTerminal()
+            && ($retry = $this->diagnostics->pendingFaultRetry($namespace, $run)) !== null) {
+            $payload['workflow_task_retry'] = $retry;
+        }
+
         if ($migrationProjection !== null) {
             $payload['migration_projection'] = $migrationProjection;
             $payload['action_blocked_reason'] = 'v1_projection_read_only';
