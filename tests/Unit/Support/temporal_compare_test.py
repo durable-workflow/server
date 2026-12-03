@@ -84,6 +84,27 @@ class PinsTest(unittest.TestCase):
         self.assertEqual("3.38.0", experimental["durable-workflow/sdk"])
         self.assertIsNotNone(tc.uv_lock_version(ROOT / "scripts/perf/uv.lock", "temporalio"))
 
+    def test_instance_worker_preflight_accepts_only_the_qualified_selected_lock(self):
+        paired = tc.php_worker_directory(paired=True) / tc.COMPOSER_LOCK
+        shared = tc.php_worker_directory(paired=False)
+        entrypoint = shared / "worker.php"
+        self.assertEqual("3.38.0", tc.verify_instance_worker(paired, entrypoint))
+        with self.assertRaisesRegex(ValueError, "qualified for v2 and local activities"):
+            tc.verify_instance_worker(shared / tc.COMPOSER_LOCK, entrypoint)
+        lock = json.loads(paired.read_text())
+        for package in lock["packages"]:
+            if package["name"] == "durable-workflow/sdk":
+                package["dist"]["reference"] = "0" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            altered = Path(directory) / tc.COMPOSER_LOCK
+            altered.write_text(json.dumps(lock))
+            with self.assertRaisesRegex(ValueError, "qualified for v2 and local activities"):
+                tc.verify_instance_worker(altered, entrypoint)
+            altered = Path(directory) / "worker.php"
+            altered.write_text("<?php\n")
+            with self.assertRaisesRegex(ValueError, "qualified for v2 and local activities"):
+                tc.verify_instance_worker(paired, altered)
+
 
 class DurabilityTest(unittest.TestCase):
     def volume(self, target: str) -> dict:
@@ -445,6 +466,14 @@ class InstanceTransitionsTest(unittest.TestCase):
         self.assertFalse(incomplete["usable"])
         self.assertEqual({}, incomplete["races"]["five-steps"]["ratios_scoped_to_baseline"])
 
+    def test_remote_only_summary_has_no_local_verdict(self):
+        config = self.config | {"races": ["five-steps"]}
+        summary = tc.instance_transition_summary(config, {}, self.slots, [])
+        self.assertEqual(["five-steps"], list(summary["races"]))
+        self.assertTrue(summary["passes_performance_target"])
+        self.assertFalse(summary["publishable"])
+        self.assertIn("passes for five-steps", tc.render_instance_transition_summary(summary))
+
     def test_metrics_required_in_scope_only_and_monotonic(self):
         target = Mock()
         compose = Mock()
@@ -460,9 +489,8 @@ class InstanceTransitionsTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "did not reflect the selected instance transition mode"):
             tc.read_instance_counts(target, compose, "scoped", "target-mysql")
 
-    def test_slot_warms_before_idle_and_counts_only_timed_repetitions(self):
-        calls = []
-        counts = iter(([7, 2], [3007, 2]))
+    def run_scoped_slot(self, race, count_samples, calls):
+        counts = iter(count_samples)
         target_compose = Mock()
         target_compose.volumes.return_value = []
         target_compose.run.return_value = Namespace(stdout="1\t1\t1\n")
@@ -484,7 +512,7 @@ class InstanceTransitionsTest(unittest.TestCase):
         config = {**self.config, "local_stand_in": False, "workers": 1, "warmup_workflows": 20,
                   "start_concurrency": 1, "native_poll_interval_ms": 100}
         args = Namespace(target_address="127.0.0.1", native_port=8080, rep_timeout=30)
-        record = {"race": "five-steps", "slot": 1, "system": "native-mysql", "variant": "scoped", "reps": []}
+        record = {"race": race, "slot": 1, "system": "native-mysql", "variant": "scoped", "reps": []}
         with (
             tempfile.TemporaryDirectory() as directory,
             patch.object(tc, "Compose", side_effect=[target_compose, driver_compose]),
@@ -499,23 +527,34 @@ class InstanceTransitionsTest(unittest.TestCase):
             (output / "reps").mkdir()
             tc.run_slot(record, args, config, Mock(), Mock(), {"temporal": {"ref": "temporal"}}, set(),
                         {"DW_RACE_LOADGEN_IMAGE": "loadgen"}, "test", output, {})
+        return record
 
-        self.assertEqual([("warmup", 20), ("idle1", 1), ("idle2", 1), ("idle3", 1), ("idle4", 1),
+    def test_slot_warms_before_idle_and_counts_only_timed_repetitions(self):
+        calls = []
+        record = self.run_scoped_slot("five-steps", ([0, 2], [5, 2], [7, 2], [3007, 2]), calls)
+        self.assertEqual(["counters", ("warmup", 20), "counters", ("idle1", 1), ("idle2", 1), ("idle3", 1), ("idle4", 1),
                           ("idle5", 1), "counters", ("rep1", 200), ("rep2", 200), ("rep3", 200), "counters"], calls)
+        self.assertEqual(dict(zip(tc.INSTANCE_METRICS, [5, 0])), record["warmup_instance_transition_commits"])
         self.assertEqual([0.45] * 5, record["idle_samples"])
         self.assertEqual(dict(zip(tc.INSTANCE_METRICS, [3000, 0])), record["instance_transition_commits"])
+
+    def test_scoped_local_warmup_stops_before_timing_when_only_remote_counter_moves(self):
+        calls = []
+        with self.assertRaisesRegex(tc.InstanceTransitionPreflightError, "did not advance local_completions_committed"):
+            self.run_scoped_slot("five-local-steps", ([0, 0], [9, 0]), calls)
+        self.assertEqual(["counters", ("warmup", 20), "counters"], calls)
 
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("ssh-keygen") and shutil.which("bash"), "needs bash, jq and ssh-keygen")
 class ControllerTest(unittest.TestCase):
-    def run_controller(self, mode: str = "race", **env) -> subprocess.CompletedProcess[str]:
+    def run_controller(self, mode: str = "race", *, controller: Path = CONTROLLER, **env) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as directory:
             base = {
                 key: value for key, value in os.environ.items()
                 if key in ("PATH", "HOME", "LANG", "TMPDIR")
             }
             return subprocess.run(
-                ["bash", str(CONTROLLER), mode],
+                ["bash", str(controller), mode],
                 env={
                     **base,
                     "DW_RACE_DRY_RUN": "1",
@@ -622,11 +661,73 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn("expected: 94 min", result.stdout + result.stderr)
         self.assertIn("--instance-transition-abba --cargo-build-jobs 2", result.stderr)
-        self.assertIn("-> 2 billed h -> $0.214 (limit $0.35)", result.stdout)
-        for override in ({"GITHUB_EVENT_NAME": "schedule"}, {"DW_RACE_GROUP_COMMIT_ABBA": "1"}, {"DW_RACE_MAX_SPEND_USD": "0.40"}):
+        self.assertIn("-> 2 billed h -> $0.250 (limit $0.35)", result.stdout)
+        self.assertIn("one possible replacement adds one billed target hour ($0.036)", result.stdout)
+        self.assertIn("manual startup: pause guest package timers", result.stdout + result.stderr)
+        check = "Instance-transition worker preflight passed: published PHP SDK 3.38.0"
+        self.assertIn(check, result.stdout)
+        for override in ({"GITHUB_EVENT_NAME": "schedule"}, {"DW_RACE_GROUP_COMMIT_ABBA": "1"},
+                         {"DW_RACE_MAX_SPEND_USD": "0.40"}, {"DW_RACE_MAX_SPEND_USD": "0.24"}):
             refused = self.run_controller(**(experiment | override))
             self.assertEqual(2, refused.returncode)
             self.assertNotIn("POST /vpcs", refused.stdout + refused.stderr)
+
+    def test_instance_transition_admits_only_the_proven_remote_arm_on_its_own(self):
+        experiment = {"DW_RACE_INSTANCE_TRANSITION_ABBA": "1", "GITHUB_EVENT_NAME": "workflow_dispatch",
+                      "DW_RACE_SERVER_REF": "b" * 40, "DW_RACE_BACKENDS": "mysql",
+                      "DW_RACE_REPS": "3", "DW_RACE_MAX_VM_MINUTES": "120"}
+        result = self.run_controller(**experiment, DW_RACE_RACES="five-steps")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("expected: 67 min (five-steps; mysql; 3 reps x 200 workflows)", result.stdout)
+        self.assertIn("--races five-steps --backends mysql", result.stderr)
+        refusal = self.run_controller(**experiment, DW_RACE_RACES="five-local-steps")
+        self.assertEqual(2, refusal.returncode, refusal.stderr)
+        self.assertNotIn("POST /vpcs", refusal.stderr)
+
+    def test_instance_transition_refuses_the_nightly_worker_before_provisioning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scripts = root / "scripts/perf"
+            scripts.mkdir(parents=True)
+            for name in (CONTROLLER.name, "temporal_compare.py", "server_soak.py"):
+                shutil.copyfile(CONTROLLER.parent / name, scripts / name)
+            mistaken_worker = root / "benchmarks/temporal-compare/workers/sdk-php-v2"
+            mistaken_worker.mkdir(parents=True)
+            shutil.copyfile(tc.php_worker_directory(paired=False) / tc.COMPOSER_LOCK,
+                            mistaken_worker / tc.COMPOSER_LOCK)
+            result = self.run_controller(
+                controller=scripts / CONTROLLER.name,
+                DW_RACE_INSTANCE_TRANSITION_ABBA="1", GITHUB_EVENT_NAME="workflow_dispatch",
+                DW_RACE_SERVER_REF="b" * 40, DW_RACE_BACKENDS="mysql",
+                DW_RACE_REPS="3", DW_RACE_MAX_VM_MINUTES="120",
+            )
+        self.assertEqual(2, result.returncode)
+        self.assertIn("qualified for v2 and local activities", result.stderr)
+        self.assertNotIn("POST /vpcs", result.stdout + result.stderr)
+        self.assertNotIn("POST /instances", result.stdout + result.stderr)
+
+    def test_instance_transition_replaces_only_one_busy_target_after_verified_deletion(self):
+        experiment = {
+            "DW_RACE_INSTANCE_TRANSITION_ABBA": "1", "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "DW_RACE_SERVER_REF": "b" * 40, "DW_RACE_BACKENDS": "mysql",
+            "DW_RACE_REPS": "3", "DW_RACE_MAX_VM_MINUTES": "120",
+        }
+        for busy, status in (("1", 0), ("2", 2)):
+            with self.subTest(busy=busy):
+                result = self.run_controller(**experiment, DW_RACE_DRY_RUN_BUSY_TARGETS=busy)
+                output = result.stdout + result.stderr
+                self.assertEqual(status, result.returncode, output)
+                self.assertEqual(3, output.count("DRY-RUN Vultr API: POST /instances "))
+                deleted = output.index("Verified Vultr instances dry-run-target")
+                replacement = output.index("Creating target-retry VM")
+                self.assertLess(deleted, replacement)
+                self.assertIn("Verified Vultr instances dry-run-retry", output)
+                if status:
+                    self.assertIn("Replacement target failed the idle preflight.", result.stderr)
+        refused = self.run_controller(**experiment, DW_RACE_DRY_RUN="0", DW_RACE_DRY_RUN_BUSY_TARGETS="1")
+        self.assertEqual(2, refused.returncode)
+        self.assertIn("Simulated busy targets require a dry run", refused.stderr)
+        self.assertNotIn("POST /instances", refused.stdout + refused.stderr)
 
     def test_refuses_when_worst_case_exceeds_the_spend_cap(self):
         result = self.run_controller(DW_RACE_MAX_SPEND_USD="0.30")

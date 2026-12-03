@@ -215,6 +215,7 @@ jobs:
           VULTR_PERF_OS_ID: "2284"
           DW_RACE_TARGET_PLAN: ${{ matrix.target_plan }}
           DW_RACE_SERVER_REF: ${{ inputs.server_ref }}
+          DW_RACE_RACES: ${{ inputs.instance_transition_abba && inputs.races || 'five-steps,five-local-steps' }}
           DW_RACE_BACKENDS: "mysql"
           DW_RACE_REPS: "3"
           DW_RACE_MAX_SPEND_USD: ${{ inputs.max_spend_usd }}

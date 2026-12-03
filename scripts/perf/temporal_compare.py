@@ -67,6 +67,14 @@ INSTANCE_TRANSITIONS_COMPOSE = HARNESS / "instance-transitions-target.compose.ym
 INSTANCE_TRANSITIONS_ORDER = ("baseline", "scoped", "scoped", "baseline")
 INSTANCE_IDLE_REPS = 5
 INSTANCE_METRICS = ("activity_continuations_committed", "local_completions_committed")
+# Published PHP worker qualified for negotiated v2 on TLS MySQL in #1435.
+INSTANCE_PHP_WORKER_PIN = ("3.38.0", "4829e89eb779315f2bda4bedf1b12f06a6c69041")
+# The paired build uses the shared remote and local workflow entrypoint.
+INSTANCE_PHP_WORKER_ENTRYPOINT_SHA256 = "b3934b1f337b80722f25c60b9a08e231155a1baf236ca251a3965f89b1df1f66"
+
+
+class InstanceTransitionPreflightError(RuntimeError):
+    """A scoped workload cannot exercise the path it is intended to measure."""
 
 
 # The same pinned Python image used by the Native release smoke check.
@@ -511,7 +519,7 @@ def render_instance_transition_summary(summary: dict[str, Any]) -> str:
     source = summary["provenance"].get("native_source_sha", "unknown")
     verdict = "passes" if summary["passes_performance_target"] else "has not established the performance target"
     lines = ["## Native MySQL instance-scoped transitions A/B/B/A", "",
-             f"Native source `{source}` {verdict}.", "",
+             f"Native source `{source}` {verdict} for {', '.join(summary['races'])}.", "",
              "| Workload | Baseline wall s | Scoped wall s | Wall ratio | p95 ratio | Idle p95 ratio |",
              "| --- | ---: | ---: | ---: | ---: | ---: |"]
     for name, race in summary["races"].items():
@@ -847,6 +855,22 @@ def composer_versions(lock_path: Path) -> dict[str, str]:
     return {package["name"]: package["version"] for package in lock.get("packages", [])}
 
 
+def php_worker_directory(paired: bool) -> Path:
+    return HARNESS / "workers" / ("sdk-php-v2" if paired else "sdk-php")
+
+
+def verify_instance_worker(lock_path: Path, entrypoint: Path) -> str:
+    lock = json.loads(lock_path.read_text())
+    packages = [package for package in lock["packages"] if package["name"] == "durable-workflow/sdk"]
+    if len(packages) == 1:
+        package = packages[0]
+        version, revision = INSTANCE_PHP_WORKER_PIN
+        identity = (package["version"], package["source"]["reference"], package["dist"]["reference"])
+        if identity == (version, revision, revision) and file_sha256(entrypoint) == INSTANCE_PHP_WORKER_ENTRYPOINT_SHA256:
+            return version
+    raise ValueError("instance transitions require the published PHP worker qualified for v2 and local activities")
+
+
 def uv_lock_version(lock_path: Path, package: str) -> str | None:
     text = lock_path.read_text()
     match = re.search(r'\[\[package\]\]\nname = "' + re.escape(package) + r'"\nversion = "([^"]+)"', text)
@@ -890,12 +914,15 @@ def run_command(args: argparse.Namespace) -> int:
     if bool(args.native_image) == bool(args.native_source):
         raise SystemExit("Give exactly one of --native-image or --native-source.")
     paired = args.group_commit_abba or args.instance_transition_abba
+    approved_races = races == list(RACES) or (args.instance_transition_abba and races == ["five-steps"])
     if paired and (
         not args.target_docker_host or args.target_docker_host == args.driver_docker_host
         or backends != ["mysql"] or not args.native_source or args.local_stand_in or args.allow_busy_hosts
-        or set(races) != set(RACES) or reps != 3 or workflows != 200
+        or not approved_races or reps != 3 or workflows != 200
     ):
-        raise SystemExit("The paired Native experiment needs a separate target, a source build, MySQL, both workloads, 3 reps and 200 workflows.")
+        raise SystemExit("The paired Native experiment needs a separate target, a source build, MySQL, a reviewed workload selection, 3 reps and 200 workflows.")
+    if args.instance_transition_abba and warmup == 0:
+        raise SystemExit("Instance transitions require an untimed workload warmup to check scoped commits.")
     output.mkdir(parents=True)
     (output / "reps").mkdir()
     (output / "logs").mkdir()
@@ -945,7 +972,7 @@ def run_command(args: argparse.Namespace) -> int:
         config["system_order"] = ["native-mysql"] * len(INSTANCE_TRANSITIONS_ORDER)
     (output / "config.json").write_text(json.dumps(config, indent=2) + "\n")
 
-    sdk_php_dir = HARNESS / "workers" / ("sdk-php-v2" if paired else "sdk-php")
+    sdk_php_dir = php_worker_directory(paired)
     native_source = Path(args.native_source).resolve() if args.native_source else None
     provenance: dict[str, Any] = {
         **run_provenance(),
@@ -1017,6 +1044,8 @@ def run_command(args: argparse.Namespace) -> int:
                 slots.append(record)
                 try:
                     run_slot(record, args, config, driver, target, images, built_refs, compose_env, prefix, output, provenance)
+                except InstanceTransitionPreflightError as error:
+                    raise InstanceTransitionPreflightError(f"{race} slot {slot}: {error}") from error
                 except Exception as error:  # noqa: BLE001 - recorded and the next system still runs
                     failures.append(f"{race} slot {slot} {system}: {error}")
                     log(f"{race} slot {slot} {system} failed: {error}")
@@ -1226,6 +1255,9 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
 
         variant = record.get("variant")
         scoped_experiment = config.get("instance_transition_abba", False)
+        scoped_arm = scoped_experiment and variant == "scoped"
+        if scoped_arm:
+            warmup_before = read_instance_counts(target, target_compose, variant, target_project)
         if variant is not None and not scoped_experiment:
             record["idle"] = batch("idle", 1)
             if not record["idle"].get("ok"):
@@ -1234,6 +1266,14 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
             record["warmup"] = batch("warmup", config["warmup_workflows"])
             if not record["warmup"].get("ok"):
                 raise RuntimeError("warmup failed: " + "; ".join(record["warmup"].get("errors", [])[:3]))
+        if scoped_arm:
+            warmup_after = read_instance_counts(target, target_compose, variant, target_project)
+            assert warmup_before is not None and warmup_after is not None
+            delta = group_counts_delta(warmup_before, warmup_after, "instance transition warmup")
+            record["warmup_instance_transition_commits"] = dict(zip(INSTANCE_METRICS, delta, strict=True))
+            required_metric = INSTANCE_METRICS[0 if race == "five-steps" else 1]
+            if record["warmup_instance_transition_commits"][required_metric] == 0:
+                raise InstanceTransitionPreflightError(f"untimed workload did not advance {required_metric}; no repetitions started")
         # Exclude warmup and idle samples from measured commit counts.
         if scoped_experiment:
             record["idle_samples"] = []
@@ -1437,6 +1477,15 @@ def race_command(args: argparse.Namespace) -> int:
 
 
 def check_command(args: argparse.Namespace) -> int:
+    if args.instance_worker:
+        try:
+            version = verify_instance_worker(php_worker_directory(paired=True) / COMPOSER_LOCK,
+                                             php_worker_directory(paired=False) / "worker.php")
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(f"Instance-transition worker preflight refused: {error}", file=sys.stderr)
+            return 2
+        print(f"Instance-transition worker preflight passed: published PHP SDK {version}, remote v2 and local activities.")
+        return 0
     images = load_images_lock()
     errors = [error for dockerfile in HARNESS_DOCKERFILES for error in dockerfile_pin_errors(REPO_ROOT / dockerfile, images)]
     for error in errors:
@@ -1532,6 +1581,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     race.set_defaults(handler=race_command)
 
     check = commands.add_parser("check", help="verify pins without starting anything")
+    check.add_argument("--instance-worker", action="store_true", help="verify the selected paired PHP worker before provisioning")
     check.set_defaults(handler=check_command)
 
     summarize = commands.add_parser("summarize", help="rebuild the summary from rep files")
