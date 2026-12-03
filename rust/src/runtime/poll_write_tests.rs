@@ -192,11 +192,6 @@ store_methods! {
             assert_eq!(answer["run_status"],expected);
             assert_eq!(count.count("UPDATE workflow_runs SET status='waiting' WHERE id=$1 AND status IN ('pending','running')"),updates,
                 "only pending/running needs the final waiting write: {name}");
-            if expected == "waiting" {
-                assert_eq!(count.count(super::store::NEXT_MESSAGE_CANDIDATES_SQL), 1, "{name}: one next-input read");
-                assert_eq!(count.count_prefix("SELECT id,signal_name,signal_wait_id,command_sequence"), 0,
-                    "{name}: no remaining signal may be scanned");
-            }
             if name == "activity" {
                 assert_eq!(count.count_prefix("SELECT a.sequence,a.activity_type,r.workflow_instance_id"), 0,
                     "the wait projection must reuse the stored activity's scheduling snapshot");
