@@ -1678,6 +1678,9 @@ pub(super) async fn ensure_child_summary_checkpoints(connection: &mut MySqlConne
 async fn ensure_child_summary_code(connection: &mut MySqlConnection) -> Result<()> {
     let (_, installed) = physical_scope(connection).await?;
     for statement in installed.missing_ddl() {
+        // One statement per request and no terminator, so the stored body
+        // never keeps a `;` that breaks a logical restore (Server #1514).
+        let statement = checkpoint_catalog::executable(&statement).to_owned();
         if let Err(error) = connection.execute(AssertSqlSafe(statement)).await {
             if child_summary_trigger_privilege_required(&error) {
                 return Err(refuse(StatusCode::CONFLICT, "native_child_checkpoint_trigger_privilege_required"));
@@ -2233,6 +2236,108 @@ pub(super) async fn verify(connection: &mut MySqlConnection, flavor: Flavor) -> 
     Ok(())
 }
 
+/// [`verify`], except that the checkpoint triggers may also be a proper
+/// prefix of their definitions, as an interrupted terminator repair leaves
+/// them. Only startup's read-only preflight accepts that; the locked phase
+/// then completes the triggers and verifies exactly.
+async fn verify_repairable(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {
+    let (tables, code) = physical_scope(connection).await?;
+    history(connection, flavor, false, &tables).await?;
+    if !(code.complete() || code.awaiting_triggers())
+        || catalog_tables(connection, tables).await? != flavor.expected()?
+    {
+        return Err(checkpoint_catalog::mismatch());
+    }
+    Ok(())
+}
+
+/// Bring the checkpoint triggers of a current database to their portable
+/// stored form (Server #1514), under the bootstrap named lock.
+///
+/// Every MySQL database a released Native bootstrap created stores all but
+/// the last checkpoint trigger body with a trailing `;`, which makes its
+/// mysqldump output unrestorable. The bodies are otherwise exactly the
+/// compiled definitions, and verification already ignores the terminator.
+/// This drops and recreates the affected triggers from the same definitions
+/// without the terminator. It changes no schema version, checksum, table,
+/// row, definer or trigger order.
+///
+/// Writers on nodes that are still running never miss a trigger: the
+/// replacement holds every watched table and the checkpoint table under
+/// `LOCK TABLES ... WRITE`, so their writes wait the few milliseconds until
+/// the triggers are back. The installed triggers are always a prefix of the
+/// definitions, so a replacement stopped by a crash is completed by the next
+/// startup or `schema-upgrade`, before the exact verification.
+///
+/// A database with nothing to repair, such as every MariaDB database, costs
+/// one catalog query. If this account cannot lock the tables, or cannot
+/// create triggers while binary logging is on, nothing is changed: the
+/// database keeps working and the reason is reported as a warning.
+async fn repair_child_summary_code(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {
+    verify_repairable(connection, flavor).await?;
+    if physical_scope(connection).await?.1.awaiting_triggers() {
+        ensure_child_summary_code(connection).await?;
+    }
+    let terminated = checkpoint_catalog::terminated_triggers(connection).await?;
+    let statements = checkpoint_catalog::terminator_repair_ddl(&terminated);
+    if statements.is_empty() {
+        return Ok(());
+    }
+    let warn = |reason: &str, error: Option<&sqlx::Error>| {
+        eprintln!("{}", serde_json::json!({
+            "event": "native_checkpoint_trigger_terminators_unrepaired",
+            "level": "warning",
+            "reason": reason,
+            "terminated_triggers": terminated.len(),
+            "error": error.map(ToString::to_string),
+        }));
+    };
+    // Creating a trigger on a binlogged server needs a trusted creator.
+    // Check that before dropping anything.
+    let trusted: i64 = sqlx::query_scalar(
+        "SELECT CAST(@@log_bin=0 OR @@log_bin_trust_function_creators=1 OR EXISTS(
+             SELECT 1 FROM information_schema.USER_PRIVILEGES WHERE PRIVILEGE_TYPE='SUPER'
+             AND GRANTEE=CONCAT(QUOTE(SUBSTRING_INDEX(CURRENT_USER(),'@',1)),'@',
+                 QUOTE(SUBSTRING_INDEX(CURRENT_USER(),'@',-1)))) AS SIGNED)")
+        .fetch_one(&mut *connection).await?;
+    if trusted != 1 {
+        warn("native_child_checkpoint_trigger_privilege_required", None);
+        return Ok(());
+    }
+    let previous_wait: i64 = sqlx::query_scalar("SELECT CAST(@@SESSION.lock_wait_timeout AS SIGNED)")
+        .fetch_one(&mut *connection).await?;
+    // A long transaction on a watched table must not hold startup, nor queue
+    // writers behind this lock request, for more than a few seconds.
+    connection.execute("SET SESSION lock_wait_timeout=10").await?;
+    let tables = checkpoint_catalog::trigger_tables().iter()
+        .map(|table| format!("{table} WRITE")).collect::<Vec<_>>().join(",");
+    let replaced = match connection.execute(AssertSqlSafe(format!("LOCK TABLES {tables}"))).await {
+        Err(error) => {
+            warn("native_checkpoint_trigger_lock_unavailable", Some(&error));
+            Ok(())
+        }
+        Ok(_) => {
+            let mut result = Ok(());
+            for statement in statements {
+                if let Err(error) = connection.execute(AssertSqlSafe(statement)).await {
+                    result = Err(error);
+                    break;
+                }
+            }
+            let unlocked = connection.execute("UNLOCK TABLES").await.map(|_| ());
+            result.and(unlocked)
+        }
+    };
+    sqlx::query("SET SESSION lock_wait_timeout=?").bind(previous_wait).execute(&mut *connection).await?;
+    if let Err(error) = replaced {
+        if child_summary_trigger_privilege_required(&error) {
+            return Err(refuse(StatusCode::CONFLICT, "native_child_checkpoint_trigger_privilege_required"));
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 async fn verify_inspection(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {
     let (tables, view) = table_inventory(connection).await?;
     history(connection, flavor, false, &tables).await?;
@@ -2331,7 +2436,7 @@ async fn preflight(connection: &mut MySqlConnection, flavor: Flavor) -> Result<(
         // An interrupted takeover resumes only through upgrade-takeover.
         Err(refuse(StatusCode::CONFLICT, "native_takeover_incomplete"))
     } else {
-        verify(connection, flavor).await
+        verify_repairable(connection, flavor).await
     }
 }
 
@@ -2365,6 +2470,7 @@ pub(super) async fn upgrade(connect_options: MySqlConnectOptions) -> Result<(&'s
         };
         let from = *from;
         if engine == DEVELOPMENT_ENGINE && from == flavor.version() {
+            repair_child_summary_code(&mut connection, flavor).await?;
             verify(&mut connection, flavor).await?;
             return Ok((flavor.name(), from, flavor.version()));
         }
@@ -2540,6 +2646,7 @@ pub(super) async fn upgrade(connect_options: MySqlConnectOptions) -> Result<(&'s
             return Err(refuse(StatusCode::CONFLICT, "unsupported_rust_schema"));
         }
         tx.commit().await?;
+        repair_child_summary_code(&mut connection, flavor).await?;
         verify(&mut connection, flavor).await?;
         Ok::<_, super::RuntimeError>((flavor.name(), from, flavor.version()))
     }
@@ -2642,29 +2749,33 @@ impl MySqlStorage {
             if engine=="rust-initializing" {
                 let applied=verify_initializing(&mut connection,flavor).await?;
                 connection.execute(LEDGER_SQL).await?;
-                if applied==Some(false) {
-                    // SQLx correctly journals interrupted implicit-commit DDL
-                    // as dirty. Resume only after the exact partial catalog,
-                    // checksum and absence of application data were verified.
-                    let migration=flavor.migrator().iter().next().unwrap();
+                if applied!=Some(true) {
+                    // The recorded migration is the whole cumulative
+                    // bootstrap, but it is applied in two parts: the relations
+                    // as one batch, then each checkpoint statement on its own
+                    // without its terminator (Server #1514). It is journaled
+                    // as SQLx does, dirty first, since the DDL commits
+                    // implicitly. A dirty journal resumes only after the exact
+                    // partial catalog, checksum and absence of application
+                    // data were verified.
+                    let migration=flavor.migration();
+                    if applied.is_none() {
+                        sqlx::query("INSERT INTO _sqlx_migrations(version,description,success,checksum,execution_time) VALUES (?,?,FALSE,?,-1)").bind(migration.version).bind(migration.description.as_ref()).bind(migration.checksum.as_ref()).execute(&mut connection).await?;
+                    }
+                    let started=std::time::Instant::now();
                     let tables = migration.sql.as_ref().strip_suffix(checkpoint_catalog::bootstrap_sql())
                         .expect("compiled checkpoint code at the end of the bootstrap");
                     connection.execute(AssertSqlSafe(tables)).await?;
                     ensure_child_summary_code(&mut connection).await?;
-                    sqlx::query("UPDATE _sqlx_migrations SET success=TRUE WHERE version=? AND checksum=? AND success=FALSE").bind(flavor.version()).bind(flavor.checksum()).execute(&mut connection).await?;
-                } else if let Err(error) = flavor.migrator().run(&mut connection).await {
-                    if matches!(&error, sqlx::migrate::MigrateError::ExecuteMigration(cause, _)
-                        if child_summary_trigger_privilege_required(cause))
-                    {
-                        return Err(refuse(StatusCode::CONFLICT, "native_child_checkpoint_trigger_privilege_required"));
-                    }
-                    return Err(error.into());
+                    let elapsed=i64::try_from(started.elapsed().as_nanos()).unwrap_or(i64::MAX);
+                    sqlx::query("UPDATE _sqlx_migrations SET success=TRUE,execution_time=? WHERE version=? AND checksum=? AND success=FALSE").bind(elapsed).bind(flavor.version()).bind(flavor.checksum()).execute(&mut connection).await?;
                 }
                 if catalog(&mut connection).await?!=flavor.expected()? {return Err(refuse(StatusCode::CONFLICT,"native_schema_catalog_mismatch"));}
                 let mut tx=connection.begin().await?;
                 sqlx::query("UPDATE dw_server_schema SET engine='rust-development' WHERE engine='rust-initializing' AND version=? AND bootstrap_checksum=?").bind(flavor.version()).bind(flavor.checksum()).execute(&mut *tx).await?;
                 tx.commit().await?;
             }
+            repair_child_summary_code(&mut connection,flavor).await?;
             verify(&mut connection,flavor).await?;
             Ok::<_,super::RuntimeError>(())
         }.await;
@@ -4762,6 +4873,219 @@ mod tests {
         connection.execute("DROP TRIGGER dw_child_summary_history_insert").await.unwrap();
         let changed = checkpoint_catalog::first_trigger().replace("generation + 1", "generation + 2");
         connection.execute(AssertSqlSafe(changed)).await.unwrap();
+        connection.close().await.unwrap();
+        refused(MySqlStorage::open(db.options.clone()).await, "native_schema_catalog_mismatch");
+        db.remove().await;
+    }
+
+    /// The stored trigger and function bodies that still end with a
+    /// statement terminator (Server #1514).
+    async fn terminated_code(connection: &mut MySqlConnection) -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=DATABASE()
+                 AND ACTION_STATEMENT REGEXP ';[[:space:]]*$'),
+             (SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE()
+                 AND ROUTINE_DEFINITION REGEXP ';[[:space:]]*$')")
+            .fetch_one(connection).await.unwrap()
+    }
+
+    /// Each checkpoint trigger exactly as stored: name, table, body, definer,
+    /// order and creation time.
+    async fn stored_triggers(connection: &mut MySqlConnection) -> Vec<(String, String, String, String, i64, String)> {
+        sqlx::query_as(
+            "SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, ACTION_STATEMENT, DEFINER, CAST(ACTION_ORDER AS SIGNED),
+                 CAST(CREATED AS CHAR)
+             FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=DATABASE() ORDER BY TRIGGER_NAME")
+            .fetch_all(connection).await.unwrap()
+    }
+
+    /// The stored bodies are exactly the compiled ones, without terminators.
+    async fn assert_compiled_trigger_bodies(connection: &mut MySqlConnection) {
+        let mut expected = checkpoint_catalog::trigger_bodies();
+        expected.sort();
+        let mut stored: Vec<_> = stored_triggers(connection).await.into_iter()
+            .map(|(name, table, body, _, order, _)| {
+                assert_eq!(order, 1, "{name}");
+                (name, table, body)
+            })
+            .collect();
+        stored.sort();
+        assert_eq!(stored.len(), expected.len());
+        for ((name, table, body), (want_name, want_table, want_body)) in stored.iter().zip(&expected) {
+            assert_eq!((name, table.as_str(), body), (want_name, *want_table, want_body));
+        }
+    }
+
+    /// Fire each checkpoint trigger once, as
+    /// scripts/ci/mysql-checkpoint-trigger-probe.sql does after a restore,
+    /// and return the probe checkpoint's generation (27 when all fire).
+    async fn fire_checkpoint_triggers(connection: &mut MySqlConnection) -> i64 {
+        const RUN: &str = "dw1514probe";
+        connection.execute("SET SESSION FOREIGN_KEY_CHECKS=0").await.unwrap();
+        sqlx::query("INSERT INTO dw_child_summary_checkpoints(run_id,generation,verified_generation,history_sequence,group_id) VALUES (?,0,0,0,'probe')")
+            .bind(RUN).execute(&mut *connection).await.unwrap();
+        for (table, key) in [
+            ("workflow_history_events", "workflow_run_id"), ("workflow_run_waits", "workflow_run_id"),
+            ("workflow_child_calls", "parent_workflow_run_id"), ("workflow_links", "parent_workflow_run_id"),
+            ("workflow_tasks", "workflow_run_id"), ("workflow_failures", "workflow_run_id"),
+            ("workflow_signal_records", "workflow_run_id"), ("workflow_instances", "current_run_id"),
+            ("workflow_run_summaries", "id"),
+        ] {
+            let columns: Vec<(String, String, String, Option<i64>, i64)> = sqlx::query_as(
+                "SELECT COLUMN_NAME, LOWER(DATA_TYPE), COLUMN_TYPE, CAST(CHARACTER_MAXIMUM_LENGTH AS SIGNED),
+                     CAST(ORDINAL_POSITION AS SIGNED)
+                 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?
+                     AND (COLUMN_NAME=? OR IS_NULLABLE='NO' AND COLUMN_DEFAULT IS NULL
+                         AND EXTRA NOT LIKE '%auto_increment%' AND EXTRA NOT LIKE '%GENERATED%')
+                 ORDER BY ORDINAL_POSITION")
+                .bind(table).bind(key).fetch_all(&mut *connection).await.unwrap();
+            let names = columns.iter().map(|(name, ..)| format!("`{name}`")).collect::<Vec<_>>().join(",");
+            let values = columns.iter().map(|(name, kind, column, length, position)| match kind.as_str() {
+                _ if name == key => format!("'{RUN}'"),
+                "enum" => column[5..].split(',').next().unwrap().trim_end_matches(')').to_owned(),
+                "json" | "text" | "tinytext" | "mediumtext" | "longtext" => "'{}'".to_owned(),
+                "char" | "varchar" => {
+                    let value = format!("p{position}-{RUN}");
+                    format!("'{}'", &value[..value.len().min(length.unwrap_or(26) as usize)])
+                }
+                "binary" | "varbinary" | "blob" | "tinyblob" | "mediumblob" | "longblob" => "0x01".to_owned(),
+                "datetime" | "timestamp" | "date" => "UTC_TIMESTAMP(6)".to_owned(),
+                _ => "1".to_owned(),
+            }).collect::<Vec<_>>().join(",");
+            for statement in [
+                format!("INSERT INTO `{table}` ({names}) VALUES ({values})"),
+                format!("UPDATE `{table}` SET `{key}`=`{key}` WHERE `{key}`='{RUN}'"),
+                format!("DELETE FROM `{table}` WHERE `{key}`='{RUN}'"),
+            ] {
+                connection.execute(AssertSqlSafe(statement)).await.unwrap();
+            }
+        }
+        let generation: i64 = sqlx::query_scalar("SELECT generation FROM dw_child_summary_checkpoints WHERE run_id=?")
+            .bind(RUN).fetch_one(&mut *connection).await.unwrap();
+        sqlx::query("DELETE FROM dw_child_summary_checkpoints WHERE run_id=?").bind(RUN).execute(&mut *connection).await.unwrap();
+        connection.execute("SET SESSION FOREIGN_KEY_CHECKS=1").await.unwrap();
+        generation
+    }
+
+    /// A current database as every released Native bootstrap created it:
+    /// SQLx sent the whole cumulative migration, checkpoint code included, in
+    /// one multi-statement batch (3.35.0 for this schema version).
+    async fn released_bootstrap_database(db: &Database) -> Flavor {
+        let mut connection = db.connection().await;
+        configure(&mut connection).await.unwrap();
+        let flavor = Flavor::detect(&mut connection).await.unwrap();
+        connection.execute(MARKER_SQL).await.unwrap();
+        sqlx::query("INSERT INTO dw_server_schema VALUES ('rust-initializing',?,?)")
+            .bind(flavor.version()).bind(flavor.checksum()).execute(&mut connection).await.unwrap();
+        connection.execute(LEDGER_SQL).await.unwrap();
+        let mut migrator = Migrator::with_migrations(vec![flavor.migration().clone()]);
+        migrator.set_locking(false);
+        migrator.run(&mut connection).await.unwrap();
+        connection.execute("UPDATE dw_server_schema SET engine='rust-development'").await.unwrap();
+        connection.execute("INSERT INTO workflow_namespaces(name,description) VALUES ('kept','released bootstrap')").await.unwrap();
+        connection.close().await.unwrap();
+        flavor
+    }
+
+    /// Server #1514: a fresh bootstrap stores every checkpoint trigger and
+    /// the catalog function without a terminator, so mysqldump output of it
+    /// restores, and every trigger still fires.
+    #[tokio::test]
+    #[ignore = "requires the existing disposable mysql source suite"]
+    async fn qualification_bootstrap_stores_checkpoint_code_without_terminators() {
+        let db = Database::new().await;
+        MySqlStorage::open(db.options.clone()).await.unwrap().close().await;
+        let mut connection = db.connection().await;
+        assert_eq!(terminated_code(&mut connection).await, (0, 0));
+        assert_compiled_trigger_bodies(&mut connection).await;
+        assert_eq!(fire_checkpoint_triggers(&mut connection).await, checkpoint_catalog::trigger_count() as i64);
+        connection.close().await.unwrap();
+        MySqlStorage::check(db.options.clone()).await.unwrap();
+        db.remove().await;
+    }
+
+    /// Server #1514: startup replaces the terminated trigger bodies a
+    /// released bootstrap stored with the same compiled definitions, keeps
+    /// definers, order and rows, and changes nothing on the next start.
+    #[tokio::test]
+    #[ignore = "requires the existing disposable mysql source suite"]
+    async fn qualification_startup_repairs_released_checkpoint_trigger_terminators() {
+        let db = Database::new().await;
+        let flavor = released_bootstrap_database(&db).await;
+        let mut connection = db.connection().await;
+        let (terminated, routine) = terminated_code(&mut connection).await;
+        if matches!(flavor, Flavor::MySql) {
+            // MySQL kept the `;` of every trigger but the batch's last one.
+            assert_eq!(terminated, checkpoint_catalog::trigger_count() as i64 - 1);
+        }
+        let definers: Vec<String> = stored_triggers(&mut connection).await.into_iter().map(|row| row.3).collect();
+        connection.close().await.unwrap();
+        // The earlier verification ignored the terminator: this database was
+        // already accepted, and still is while it is repaired.
+        MySqlStorage::check(db.options.clone()).await.unwrap();
+
+        MySqlStorage::open(db.options.clone()).await.unwrap().close().await;
+        let mut connection = db.connection().await;
+        // The catalog function's terminator does not survive a dump, so it
+        // is left as it is.
+        assert_eq!(terminated_code(&mut connection).await, (0, routine));
+        assert_compiled_trigger_bodies(&mut connection).await;
+        let repaired = stored_triggers(&mut connection).await;
+        assert_eq!(repaired.iter().map(|row| row.3.clone()).collect::<Vec<_>>(), definers);
+        let kept: String = sqlx::query_scalar("SELECT description FROM workflow_namespaces WHERE name='kept'")
+            .fetch_one(&mut connection).await.unwrap();
+        assert_eq!(kept, "released bootstrap");
+        assert_eq!(fire_checkpoint_triggers(&mut connection).await, checkpoint_catalog::trigger_count() as i64);
+        connection.close().await.unwrap();
+        MySqlStorage::check(db.options.clone()).await.unwrap();
+
+        // Idempotent: a repaired database is only verified.
+        MySqlStorage::open(db.options.clone()).await.unwrap().close().await;
+        assert_eq!(upgrade(db.options.clone()).await.unwrap(), (flavor.name(), flavor.version(), flavor.version()));
+        let mut connection = db.connection().await;
+        assert_eq!(stored_triggers(&mut connection).await, repaired);
+        connection.close().await.unwrap();
+        db.remove().await;
+    }
+
+    /// Server #1514: `schema-upgrade` from the previous schema repairs the
+    /// terminated bodies its released bootstrap stored, and a repair that
+    /// stopped between dropping and recreating triggers is completed by the
+    /// next startup or `schema-upgrade`.
+    #[tokio::test]
+    #[ignore = "requires the existing disposable mysql source suite"]
+    async fn qualification_upgrade_repairs_terminators_and_completes_an_interrupted_repair() {
+        let db = Database::new().await;
+        let mut connection = db.connection().await;
+        let flavor = Flavor::detect(&mut connection).await.unwrap();
+        connection.close().await.unwrap();
+        let from = flavor.version() - 1;
+        retained_version_database(&db, from).await;
+        assert_eq!(upgrade(db.options.clone()).await.unwrap(), (flavor.name(), from, flavor.version()));
+        let mut connection = db.connection().await;
+        assert_eq!(terminated_code(&mut connection).await.0, 0);
+        assert_compiled_trigger_bodies(&mut connection).await;
+
+        let names: Vec<String> = checkpoint_catalog::trigger_bodies().into_iter().map(|(name, ..)| name).collect();
+        for resume_with_upgrade in [false, true] {
+            // A repair stops after dropping the last five definitions.
+            for name in names.iter().rev().take(5) {
+                connection.execute(AssertSqlSafe(format!("DROP TRIGGER {name}"))).await.unwrap();
+            }
+            assert!(matches!(MySqlStorage::check(db.options.clone()).await, Err(super::super::RuntimeError::Refused {
+                reason: "native_schema_catalog_mismatch", ..
+            })));
+            if resume_with_upgrade {
+                assert_eq!(upgrade(db.options.clone()).await.unwrap(), (flavor.name(), flavor.version(), flavor.version()));
+            } else {
+                MySqlStorage::open(db.options.clone()).await.unwrap().close().await;
+            }
+            assert_eq!(terminated_code(&mut connection).await.0, 0);
+            assert_compiled_trigger_bodies(&mut connection).await;
+            MySqlStorage::check(db.options.clone()).await.unwrap();
+        }
+        // Any other trigger change is still refused, never repaired.
+        connection.execute(AssertSqlSafe(format!("DROP TRIGGER {}", names[3]))).await.unwrap();
         connection.close().await.unwrap();
         refused(MySqlStorage::open(db.options.clone()).await, "native_schema_catalog_mismatch");
         db.remove().await;

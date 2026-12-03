@@ -48,6 +48,13 @@ impl CheckpointCode {
         self.view && self.triggers == definitions().len()
     }
 
+    /// The catalog function and view are current and the triggers are a
+    /// proper prefix of the definitions: a terminator repair that stopped
+    /// between dropping and recreating them. Startup completes it.
+    pub(super) fn awaiting_triggers(self) -> bool {
+        self.routine && self.view && self.triggers < definitions().len()
+    }
+
     pub(super) fn missing_ddl(self) -> Vec<String> {
         missing_ddl(self, ROUTINE_BODY)
     }
@@ -93,12 +100,72 @@ struct Definition {
 }
 
 impl Definition {
+    /// The statement as released bootstraps record it, terminator included,
+    /// so their migration checksums stay unchanged. Send it with
+    /// [`executable`], never inside a multi-statement batch.
     fn statement(&self) -> String {
         format!(
             "CREATE TRIGGER {} AFTER {} ON {} FOR EACH ROW {};\n",
             self.name, self.event, self.table, self.action
         )
     }
+}
+
+/// A checkpoint DDL statement as it is sent to the server: alone and without
+/// its terminator. MySQL stores a single-statement trigger or function body
+/// up to the token that ends it. When another statement followed in the same
+/// multi-statement batch, as in the released bootstraps, that token was the
+/// `;`, so the stored body kept it. mysqldump then writes the body inside a
+/// version comment, and on restore the `;` ends the statement before the
+/// comment closes (`ERROR 1064` near `*/`, Server #1514).
+pub(super) fn executable(statement: &str) -> &str {
+    let statement = statement.trim_end();
+    statement.strip_suffix(';').unwrap_or(statement).trim_end()
+}
+
+/// The tables the checkpoint triggers watch, then the checkpoint table their
+/// bodies write. A repair holds all of them under `LOCK TABLES ... WRITE`.
+pub(super) fn trigger_tables() -> Vec<&'static str> {
+    let mut tables: Vec<&'static str> = Vec::new();
+    for definition in definitions() {
+        if !tables.contains(&definition.table) {
+            tables.push(definition.table);
+        }
+    }
+    tables.push("dw_child_summary_checkpoints");
+    tables
+}
+
+/// The DDL that replaces every checkpoint trigger from the first one in
+/// `terminated` on, in definition order. It drops them from the last
+/// definition back, then creates them forwards, so the installed triggers
+/// are always a prefix of the definitions: an interrupted replacement leaves
+/// a state [`CheckpointCode::awaiting_triggers`] recognises and
+/// [`CheckpointCode::missing_ddl`] completes. Triggers before the first
+/// terminated one stay in place.
+pub(super) fn terminator_repair_ddl(terminated: &[String]) -> Vec<String> {
+    let Some(first) = definitions().iter().position(|definition| terminated.contains(&definition.name)) else {
+        return Vec::new();
+    };
+    let replaced = &definitions()[first..];
+    let mut statements: Vec<String> = replaced.iter().rev()
+        .map(|definition| format!("DROP TRIGGER {}", definition.name))
+        .collect();
+    statements.extend(replaced.iter().map(|definition| executable(&definition.statement()).to_owned()));
+    statements
+}
+
+/// Installed checkpoint triggers whose stored body still ends with the
+/// statement terminator a released bootstrap left in it (Server #1514).
+pub(super) async fn terminated_triggers(connection: &mut MySqlConnection) -> Result<Vec<String>> {
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS
+         WHERE EVENT_OBJECT_SCHEMA=DATABASE() AND ACTION_STATEMENT REGEXP ';[[:space:]]*$'
+         ORDER BY TRIGGER_NAME LIMIT 28")
+        .fetch_all(connection).await?;
+    Ok(names.into_iter()
+        .filter(|name| definitions().iter().any(|definition| &definition.name == name))
+        .collect())
 }
 
 fn definitions() -> &'static [Definition] {
@@ -269,4 +336,55 @@ pub(super) fn first_trigger() -> String {
 #[cfg(test)]
 pub(super) fn trigger_count() -> usize {
     definitions().len()
+}
+
+/// Each trigger's name, table and exact compiled body.
+#[cfg(test)]
+pub(super) fn trigger_bodies() -> Vec<(String, &'static str, String)> {
+    definitions().iter()
+        .map(|definition| (definition.name.clone(), definition.table, definition.action.clone()))
+        .collect()
+}
+
+#[cfg(test)]
+mod terminator_tests {
+    use super::*;
+
+    #[test]
+    fn executable_checkpoint_statements_carry_no_terminator() {
+        for statement in CheckpointCode::default().missing_ddl() {
+            let sent = executable(&statement);
+            assert!(!sent.ends_with(';') && !sent.ends_with(char::is_whitespace), "{sent}");
+            assert_eq!(format!("{sent};\n"), statement);
+        }
+    }
+
+    #[test]
+    fn terminator_repair_keeps_the_installed_triggers_a_prefix() {
+        let names: Vec<String> = definitions().iter().map(|definition| definition.name.clone()).collect();
+        assert!(terminator_repair_ddl(&[]).is_empty());
+        assert!(terminator_repair_ddl(&["dw_child_summary_unknown".to_owned()]).is_empty());
+        // The released bootstraps left every body but the last one terminated.
+        let all = terminator_repair_ddl(&names[..names.len() - 1]);
+        assert_eq!(all.len(), 2 * names.len());
+        let mut installed = names.clone();
+        for statement in &all {
+            if let Some(name) = statement.strip_prefix("DROP TRIGGER ") {
+                assert_eq!(installed.pop().as_deref(), Some(name));
+            } else {
+                let name = &names[installed.len()];
+                assert_eq!(statement, executable(&definitions()[installed.len()].statement()));
+                assert!(statement.starts_with(&format!("CREATE TRIGGER {name} AFTER ")));
+                installed.push(name.clone());
+            }
+            assert_eq!(installed[..], names[..installed.len()]);
+        }
+        assert_eq!(installed, names);
+        // Clean triggers before the first terminated one stay in place.
+        let tail = terminator_repair_ddl(&[names[20].clone()]);
+        assert_eq!(tail.len(), 2 * (names.len() - 20));
+        assert_eq!(tail[0], format!("DROP TRIGGER {}", names[names.len() - 1]));
+        assert_eq!(trigger_tables().len(), 10);
+        assert_eq!(trigger_tables().last(), Some(&"dw_child_summary_checkpoints"));
+    }
 }
