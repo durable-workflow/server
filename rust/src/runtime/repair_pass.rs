@@ -580,6 +580,14 @@ store_methods! {
 
     /// `recoverExistingTask` for one candidate, under its run's lock.
     async fn recover_candidate_task(&self, task_id: &str) -> Result<Recovered> {
+        let read_started = Instant::now();
+        let candidate = Self::query("SELECT status,lease_expires_at,last_dispatch_attempt_at,last_dispatched_at,last_claim_failed_at,repair_available_at,last_dispatch_error,last_claim_error,available_at,created_at FROM workflow_tasks WHERE id=$1")
+            .bind(task_id).fetch_optional(&self.pool).await?;
+        let eligible = candidate.as_ref().map(|task| super::task_repair::needs_recovery::<DB>(task, now())).transpose()?.unwrap_or(false);
+        if !eligible {
+            super::transition_profile::observe(super::transition_profile::Phase::RepairReadSkipped, read_started.elapsed());
+            return Ok(Recovered::Nothing);
+        }
         let mut tx = self.begin().await?;
         let Some(snapshot) = Self::query("SELECT workflow_run_id FROM workflow_tasks WHERE id=$1").bind(task_id).fetch_optional(&mut *tx).await? else {
             tx.commit().await?;

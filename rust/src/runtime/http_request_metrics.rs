@@ -159,7 +159,11 @@ pub(super) async fn observe(
         "OPTIONS" => "OPTIONS",
         _ => "OTHER",
     };
-    let response = next.run(request).await;
+    let response = if *super::transition_profile::ENABLED {
+        super::transition_profile::REQUEST_ROUTE.scope(format!("{method} {route}"), next.run(request)).await
+    } else {
+        next.run(request).await
+    };
     let seconds = started.elapsed().as_secs_f64();
     let status = response.status().as_u16();
     metrics.record(route, status, kind, seconds);
