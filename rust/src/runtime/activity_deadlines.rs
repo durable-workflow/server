@@ -101,17 +101,34 @@ pub(super) fn expired_kind<DB: Backend>(
     Ok(None)
 }
 
+pub(super) struct AttemptDeadlines {
+    pub(super) start_to_close: Option<DateTime<Utc>>,
+    pub(super) heartbeat: Option<DateTime<Utc>>,
+}
+
 /// PHP's `deadlines` map on activity claims and status reads: each deadline
 /// the execution has, in UTC with microseconds, or null when it has none.
-pub(super) fn deadlines_view<DB: Backend>(activity: &DB::Row) -> Result<Value> {
+pub(super) fn deadlines_view<DB: Backend>(
+    activity: &DB::Row,
+    new_attempt: Option<AttemptDeadlines>,
+) -> Result<Value> {
+    let schedule_to_start = DB::optional_instant(activity, "schedule_deadline_at")?;
+    let schedule_to_close = DB::optional_instant(activity, "schedule_to_close_deadline_at")?;
+    let attempt = match new_attempt {
+        Some(attempt) => attempt,
+        None => AttemptDeadlines {
+            start_to_close: DB::optional_instant(activity, "close_deadline_at")?,
+            heartbeat: DB::optional_instant(activity, "heartbeat_deadline_at")?,
+        },
+    };
     let mut deadlines = serde_json::Map::new();
-    for (kind, field) in [
-        ("schedule_to_start", "schedule_deadline_at"),
-        ("start_to_close", "close_deadline_at"),
-        ("schedule_to_close", "schedule_to_close_deadline_at"),
-        ("heartbeat", "heartbeat_deadline_at"),
+    for (kind, deadline) in [
+        ("schedule_to_start", schedule_to_start),
+        ("start_to_close", attempt.start_to_close),
+        ("schedule_to_close", schedule_to_close),
+        ("heartbeat", attempt.heartbeat),
     ] {
-        if let Some(at) = DB::optional_instant(activity, field)? {
+        if let Some(at) = deadline {
             deadlines.insert(
                 kind.into(),
                 json!(at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)),

@@ -24,13 +24,46 @@ store_methods! {
                     "commands":[{"type":"schedule_activity","activity_type":"snapshot",
                         "arguments":{"codec":"avro","blob":input},
                         "retry_policy":{"max_attempts":2,"backoff_seconds":[]},
-                        "start_to_close_timeout":120,"schedule_to_close_timeout":600}]}),
+                        "start_to_close_timeout":120,"schedule_to_close_timeout":600,"heartbeat_timeout":300}]}),
                 std::sync::Arc::new(tokio::sync::Semaphore::new(1)), BTreeMap::new(), None,
                 super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default(),default_wait:30},
                 Default::default(), None, None).await.unwrap();
-            let task = self.poll(json!({"worker_id":worker,"task_queue":queue,"timeout_seconds":0}),
-                "activity","1.20").await.unwrap()["task"].clone();
+            let activity = Self::query("SELECT id FROM activity_executions WHERE workflow_run_id=$1")
+                .bind(run_id).fetch_one(&self.pool).await.unwrap();
+            let scheduled_id = DB::string(&activity, "id").unwrap();
+            let old_attempt_time = super::store::now() - chrono::Duration::seconds(1);
+            Self::query("UPDATE activity_executions SET last_heartbeat_at=$1,close_deadline_at=$2,heartbeat_deadline_at=$3 WHERE id=$4")
+                .bind(DB::bind_time(old_attempt_time)).bind(DB::bind_time(old_attempt_time))
+                .bind(DB::bind_time(old_attempt_time)).bind(&scheduled_id).execute(&self.pool).await.unwrap();
+            let (claim, counts) = super::sql_counts::measure(self.poll(
+                json!({"worker_id":worker,"task_queue":queue,"timeout_seconds":0}),
+                "activity","1.20")).await;
+            let task = claim.unwrap()["task"].clone();
             let activity_id = task["activity_execution_id"].as_str().unwrap();
+            assert_eq!(activity_id, scheduled_id);
+            assert_eq!(counts.count("SELECT * FROM activity_executions WHERE id=$1"), 0,
+                "claim must not reread the execution it just updated");
+            let stored = Self::query("SELECT * FROM activity_executions WHERE id=$1")
+                .bind(activity_id).fetch_one(&self.pool).await.unwrap();
+            let started = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ActivityStarted'")
+                .bind(run_id).fetch_one(&self.pool).await.unwrap();
+            let mut started = DB::document_row(&started, "payload").unwrap();
+            assert_eq!(started["activity_attempt_id"], task["activity_attempt_id"]);
+            assert_eq!(started["attempt_number"], task["attempt_number"]);
+            assert_eq!(started["task"]["id"], task["task_id"]);
+            for field in ["activity_attempt_id", "attempt_number", "task"] {
+                started.as_object_mut().unwrap().remove(field);
+            }
+            assert_eq!(started, Self::activity_payload(&stored).unwrap(),
+                "the started event must match the stored-row reference");
+            assert_eq!(started["activity"]["status"], "running");
+            assert_eq!(started["activity"]["attempt_count"], task["attempt_number"]);
+            assert_eq!(started["activity"]["attempt_id"], task["activity_attempt_id"]);
+            assert!(started["activity"].get("last_heartbeat_at").is_none());
+            let deadlines = super::activity_deadlines::deadlines_view::<DB>(&stored, None).unwrap();
+            assert_eq!(task["deadlines"], deadlines);
+            assert!(deadlines["start_to_close"].is_string() && deadlines["heartbeat"].is_string());
+
             let old_close = super::store::now() - chrono::Duration::days(1);
             let heartbeat = super::store::now() - chrono::Duration::seconds(1);
             // Retained prior-attempt fields must be overwritten, not copied.
