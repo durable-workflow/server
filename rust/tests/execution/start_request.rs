@@ -49,11 +49,16 @@ async fn start_takes_php_defaults_and_plain_input() {
     // StartAccepted keeps PHP's null visibility fields; WorkflowStarted drops
     // null fields.
     let history = events(&app, &plain).await;
+    assert_eq!(history.len(), 2);
+    assert_eq!((history[0]["event_type"].as_str(), history[0]["sequence"].as_i64()), (Some("StartAccepted"), Some(1)));
+    assert_eq!((history[1]["event_type"].as_str(), history[1]["sequence"].as_i64()), (Some("WorkflowStarted"), Some(2)));
     let accepted = &history[0]["payload"];
     assert_eq!(accepted["business_key"], "order-1");
     assert!(accepted.get("visibility_labels").is_some_and(Value::is_null));
     assert!(accepted.get("search_attributes").is_some_and(Value::is_null));
     let started = &history[1]["payload"];
+    assert_eq!(accepted["command"]["type"], "start");
+    assert_eq!(accepted["command"], started["command"]);
     assert_eq!(started["business_key"], "order-1");
     for field in ["memo", "execution_timeout_seconds", "run_deadline_at"] {
         assert!(started.get(field).is_none(), "{field} in {started}");
