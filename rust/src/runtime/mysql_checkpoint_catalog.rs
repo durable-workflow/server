@@ -172,6 +172,70 @@ pub(super) async fn installed_triggers(connection: &mut MySqlConnection) -> Resu
         .fetch_all(connection).await?)
 }
 
+/// Whether the stored checkpoint code is exactly what a terminator repair
+/// may work on (Server #1514), read only. The catalog function and view
+/// must match exactly, as verification requires, and no event may exist.
+/// For each trigger definition the original must have its exact table,
+/// event, timing, orientation and owner, and a body that is either the
+/// compiled one or the compiled one plus the `;` a released bootstrap kept.
+/// With `shadows`, a fenced repair may also have left the definition's
+/// shadow, with exactly the compiled body, in place of the original or
+/// after it; without, none may exist. No other trigger may exist.
+pub(super) async fn repair_state_valid(connection: &mut MySqlConnection, shadows: bool) -> Result<bool> {
+    type Row = (String, String, String, String, String, i64, String, i64);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT TRIGGER_NAME,EVENT_OBJECT_TABLE,EVENT_MANIPULATION,ACTION_TIMING,ACTION_ORIENTATION,
+         CAST(ACTION_ORDER AS SIGNED),ACTION_STATEMENT,CAST(BINARY DEFINER=BINARY CURRENT_USER() AS SIGNED)
+         FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=DATABASE() ORDER BY TRIGGER_NAME LIMIT 64")
+        .fetch_all(&mut *connection).await?;
+    let mut matched = 0;
+    for definition in definitions() {
+        let shaped = |row: &&Row| {
+            let (_, table, event, timing, orientation, _, _, owner) = row;
+            table == definition.table && event == definition.event && timing == "AFTER"
+                && orientation == "ROW" && *owner == 1
+        };
+        let terminated = format!("{};", definition.action);
+        let original = rows.iter().find(|row| row.0 == definition.name);
+        let shadow = rows.iter().find(|row| row.0 == shadow_name(&definition.name));
+        if original.is_some_and(|row| !shaped(&row) || (row.6 != definition.action && row.6 != terminated))
+            || shadow.is_some_and(|row| !shadows || !shaped(&row) || row.6 != definition.action)
+        {
+            return Ok(false);
+        }
+        let ordered = match (original, shadow) {
+            (Some(original), None) => original.5 == 1,
+            (None, Some(shadow)) => shadow.5 == 1,
+            (Some(original), Some(shadow)) => original.5 == 1 && shadow.5 == 2,
+            (None, None) => false,
+        };
+        if !ordered {
+            return Ok(false);
+        }
+        matched += usize::from(original.is_some()) + usize::from(shadow.is_some());
+    }
+    if matched != rows.len() {
+        return Ok(false);
+    }
+    let routines: Vec<Routine> = sqlx::query_as(
+        "SELECT ROUTINE_TYPE,SECURITY_TYPE,SQL_DATA_ACCESS,COALESCE(DTD_IDENTIFIER,''),IS_DETERMINISTIC,
+         COALESCE(SHA2(TRIM(TRAILING ';' FROM TRIM(ROUTINE_DEFINITION)),256),''),
+         CAST(BINARY DEFINER=BINARY CURRENT_USER() AS SIGNED)
+         FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE() AND ROUTINE_NAME='dw_child_summary_catalog'")
+        .fetch_all(&mut *connection).await?;
+    let others: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE()),
+                (SELECT COUNT(*) FROM information_schema.EVENTS WHERE EVENT_SCHEMA=DATABASE())")
+        .fetch_one(&mut *connection).await?;
+    let view: Option<View> = sqlx::query_as(
+        "SELECT SECURITY_TYPE,CHECK_OPTION,IS_UPDATABLE,SHA2(VIEW_DEFINITION,256),
+         CAST(BINARY DEFINER=BINARY CURRENT_USER() AS SIGNED)
+         FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='dw_child_summary_catalog'")
+        .fetch_optional(connection).await?;
+    Ok(matches!(routines.as_slice(), [routine] if matches_routine(routine)) && others == (1, 0)
+        && view.as_ref().is_some_and(matches_view))
+}
+
 /// Installed checkpoint triggers whose stored body still ends with the
 /// statement terminator a released bootstrap left in it (Server #1514).
 pub(super) async fn terminated_triggers(connection: &mut MySqlConnection) -> Result<Vec<String>> {
@@ -350,6 +414,7 @@ pub(super) fn first_trigger() -> String {
     definitions()[0].statement()
 }
 
+#[cfg(test)]
 pub(super) fn trigger_count() -> usize {
     definitions().len()
 }
