@@ -2173,6 +2173,44 @@ where
         Ok(())
     }
 
+    /// Look for close-time work after applying the task's commands, inside
+    /// the same write transaction. The existing handlers still run when
+    /// their relation is present, preserving their validation and ordering.
+    async fn completion_cleanup(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<CompletionCleanup> {
+        let row = Self::query(
+            "SELECT started.payload AS started_payload,
+                CASE WHEN EXISTS (SELECT 1 FROM activity_executions a
+                    WHERE a.workflow_run_id=started.workflow_run_id AND a.status IN ('pending','running'))
+                    OR EXISTS (SELECT 1 FROM workflow_run_timers t
+                    WHERE t.workflow_run_id=started.workflow_run_id AND t.status='pending')
+                    THEN 1 ELSE 0 END AS open_work,
+                CASE WHEN EXISTS (SELECT 1 FROM workflow_updates u
+                    WHERE u.workflow_run_id=started.workflow_run_id AND u.status='accepted')
+                    THEN 1 ELSE 0 END AS accepted_updates,
+                CASE WHEN EXISTS (SELECT 1 FROM workflow_links l
+                    WHERE l.parent_workflow_run_id=started.workflow_run_id AND l.link_type='child_workflow')
+                    OR EXISTS (SELECT 1 FROM dw_child_supervisions s
+                    WHERE s.supervising_workflow_run_id=started.workflow_run_id)
+                    THEN 1 ELSE 0 END AS child_policies,
+                CASE WHEN EXISTS (SELECT 1 FROM workflow_links l
+                    WHERE l.child_workflow_run_id=started.workflow_run_id AND l.link_type='child_workflow')
+                    THEN 1 ELSE 0 END AS parent_link
+             FROM workflow_history_events started
+             WHERE started.workflow_run_id=$1 AND started.event_type='WorkflowStarted'
+             ORDER BY started.sequence LIMIT 1",
+        ).bind(run_id).fetch_one(&mut **tx).await?;
+        let started = DB::document_row(&row, "started_payload")?;
+        Ok(CompletionCleanup {
+            open_work: DB::number(&row, "open_work")? != 0,
+            accepted_updates: DB::number(&row, "accepted_updates")? != 0,
+            child_policies: DB::number(&row, "child_policies")? != 0,
+            // An imported child can name its parent in its start event even
+            // if the corresponding link is missing. The child handler must
+            // still validate and refuse that inconsistent state.
+            notify_parent: DB::number(&row, "parent_link")? != 0 || !started["parent_workflow_run_id"].is_null(),
+        })
+    }
+
     async fn read_run_status(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<String> {
         let run = Self::query("SELECT status FROM workflow_runs WHERE id=$1")
             .bind(run_id)
@@ -5155,7 +5193,10 @@ where
                         self.claim_external_in(&mut tx, &prepared.reference, &prepared.uri)
                             .await?;
                     }
-                    Self::settle_closing_open_work(&mut tx, &run_id, task_id, closed_at).await?;
+                    let cleanup = Self::completion_cleanup(&mut tx, &run_id).await?;
+                    if cleanup.open_work {
+                        Self::settle_closing_open_work(&mut tx, &run_id, task_id, closed_at).await?;
+                    }
                     Self::append(
                         &mut tx,
                         &run_id,
@@ -5167,9 +5208,15 @@ where
                     .await?;
                     Self::query("UPDATE workflow_runs SET status='completed',closed_reason='completed',output=$1,closed_at=$2 WHERE id=$3")
                     .bind(&output).bind(DB::bind_time(closed_at)).bind(&run_id).execute(&mut *tx).await?;
-                    Self::close_pending_updates(&mut tx, &run_id, Some(&task)).await?;
-                    Self::enforce_parent_close_policies(&mut tx, &run, "completed", 0).await?;
-                    Self::complete_child(&mut tx, &run, &output, closed_at).await?;
+                    if cleanup.accepted_updates {
+                        Self::close_pending_updates(&mut tx, &run_id, Some(&task)).await?;
+                    }
+                    if cleanup.child_policies {
+                        Self::enforce_parent_close_policies(&mut tx, &run, "completed", 0).await?;
+                    }
+                    if cleanup.notify_parent {
+                        Self::complete_child(&mut tx, &run, &output, closed_at).await?;
+                    }
                 }
             }
         }
@@ -7406,6 +7453,13 @@ pub(super) fn validate_arguments(
         }
     }
     Ok(())
+}
+
+struct CompletionCleanup {
+    open_work: bool,
+    accepted_updates: bool,
+    child_policies: bool,
+    notify_parent: bool,
 }
 
 /// What a workflow task's non-terminal commands are applied with: the run
