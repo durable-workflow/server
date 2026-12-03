@@ -466,6 +466,14 @@ class InstanceTransitionsTest(unittest.TestCase):
         self.assertFalse(incomplete["usable"])
         self.assertEqual({}, incomplete["races"]["five-steps"]["ratios_scoped_to_baseline"])
 
+    def test_remote_only_summary_has_no_local_verdict(self):
+        config = self.config | {"races": ["five-steps"]}
+        summary = tc.instance_transition_summary(config, {}, self.slots, [])
+        self.assertEqual(["five-steps"], list(summary["races"]))
+        self.assertTrue(summary["passes_performance_target"])
+        self.assertFalse(summary["publishable"])
+        self.assertIn("passes for five-steps", tc.render_instance_transition_summary(summary))
+
     def test_metrics_required_in_scope_only_and_monotonic(self):
         target = Mock()
         compose = Mock()
@@ -663,6 +671,18 @@ class ControllerTest(unittest.TestCase):
             refused = self.run_controller(**(experiment | override))
             self.assertEqual(2, refused.returncode)
             self.assertNotIn("POST /vpcs", refused.stdout + refused.stderr)
+
+    def test_instance_transition_admits_only_the_proven_remote_arm_on_its_own(self):
+        experiment = {"DW_RACE_INSTANCE_TRANSITION_ABBA": "1", "GITHUB_EVENT_NAME": "workflow_dispatch",
+                      "DW_RACE_SERVER_REF": "b" * 40, "DW_RACE_BACKENDS": "mysql",
+                      "DW_RACE_REPS": "3", "DW_RACE_MAX_VM_MINUTES": "120"}
+        result = self.run_controller(**experiment, DW_RACE_RACES="five-steps")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("expected: 67 min (five-steps; mysql; 3 reps x 200 workflows)", result.stdout)
+        self.assertIn("--races five-steps --backends mysql", result.stderr)
+        refusal = self.run_controller(**experiment, DW_RACE_RACES="five-local-steps")
+        self.assertEqual(2, refusal.returncode, refusal.stderr)
+        self.assertNotIn("POST /vpcs", refusal.stderr)
 
     def test_instance_transition_refuses_the_nightly_worker_before_provisioning(self):
         with tempfile.TemporaryDirectory() as directory:

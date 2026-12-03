@@ -519,7 +519,7 @@ def render_instance_transition_summary(summary: dict[str, Any]) -> str:
     source = summary["provenance"].get("native_source_sha", "unknown")
     verdict = "passes" if summary["passes_performance_target"] else "has not established the performance target"
     lines = ["## Native MySQL instance-scoped transitions A/B/B/A", "",
-             f"Native source `{source}` {verdict}.", "",
+             f"Native source `{source}` {verdict} for {', '.join(summary['races'])}.", "",
              "| Workload | Baseline wall s | Scoped wall s | Wall ratio | p95 ratio | Idle p95 ratio |",
              "| --- | ---: | ---: | ---: | ---: | ---: |"]
     for name, race in summary["races"].items():
@@ -914,12 +914,13 @@ def run_command(args: argparse.Namespace) -> int:
     if bool(args.native_image) == bool(args.native_source):
         raise SystemExit("Give exactly one of --native-image or --native-source.")
     paired = args.group_commit_abba or args.instance_transition_abba
+    approved_races = races == list(RACES) or (args.instance_transition_abba and races == ["five-steps"])
     if paired and (
         not args.target_docker_host or args.target_docker_host == args.driver_docker_host
         or backends != ["mysql"] or not args.native_source or args.local_stand_in or args.allow_busy_hosts
-        or set(races) != set(RACES) or reps != 3 or workflows != 200
+        or not approved_races or reps != 3 or workflows != 200
     ):
-        raise SystemExit("The paired Native experiment needs a separate target, a source build, MySQL, both workloads, 3 reps and 200 workflows.")
+        raise SystemExit("The paired Native experiment needs a separate target, a source build, MySQL, a reviewed workload selection, 3 reps and 200 workflows.")
     if args.instance_transition_abba and warmup == 0:
         raise SystemExit("Instance transitions require an untimed workload warmup to check scoped commits.")
     output.mkdir(parents=True)

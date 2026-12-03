@@ -109,9 +109,13 @@ if [[ "$MODE" == race ]]; then
     if [[ "${GITHUB_EVENT_NAME:-}" != workflow_dispatch || -z "$SERVER_REF" ]]; then
       fail_input "This Native experiment needs a manual dispatch and an explicit Native source SHA."
     fi
-    if [[ "$TARGET_PLAN" != vhp-2c-4gb-amd || "$BACKENDS" != mysql || "$RACES" != five-steps,five-local-steps ||
+    if [[ "$TARGET_PLAN" != vhp-2c-4gb-amd || "$BACKENDS" != mysql ||
           "$REPS" != 3 || "$WORKFLOWS" != 200 || "$MAX_VM_MINUTES" != 120 ]]; then
       fail_input "This Native experiment requires the reviewed MySQL A/B/B/A workload and 120-minute cap."
+    fi
+    if [[ "$RACES" != five-steps,five-local-steps &&
+          ( "$INSTANCE_TRANSITION_ABBA" != 1 || "$RACES" != five-steps ) ]]; then
+      fail_input "Use both workloads, or five-steps alone for the instance-transition experiment."
     fi
   fi
   SERVER_REF="${SERVER_REF:-$GITHUB_SHA}"
