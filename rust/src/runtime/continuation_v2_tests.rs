@@ -81,6 +81,13 @@ store_methods! {
                 "the nested meter charges the remembered result");
             assert_eq!(counts.count("SELECT status,last_heartbeat_at FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2"), 0,
                 "the nested guard reuses the carried claim's fenced owner");
+            assert_eq!(counts.count_prefix("SELECT t.*,c.receipt FROM workflow_tasks t LEFT JOIN dw_task_completions"), 2,
+                "one task read for the activity and one for its resumed workflow task: {:#?}", entries(counts));
+            assert_eq!(counts.count(continuation_v2::PENDING_WORK_SQL), 1);
+            assert_eq!(counts.count(DB::QUERY_CACHE_PUT_PAIR), 1,
+                "the carried workflow claim stores its answer once: {:#?}", entries(counts));
+            assert_eq!(counts.count("INSERT INTO dw_task_completions(task_id,receipt) VALUES ($1,$2)"), 2);
+            assert_eq!(counts.count_prefix("UPDATE dw_task_completions SET receipt="), 0);
         }
         let (short, long) = (entries(&short), entries(&long));
         let differing: Vec<_> = short.iter().filter(|entry| !long.contains(entry))
