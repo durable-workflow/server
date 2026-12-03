@@ -18,11 +18,13 @@ use serde_json::{Value, json};
 pub(super) const VERSION: i64 = 2;
 const RECEIPT: &str = "activity_workflow_continuation_v2";
 const RECEIPT_BYTES: usize = 16 * 1024;
-pub(super) const PENDING_WORK_SQL: &str = "SELECT
+pub(super) const CONTINUATION_PROOF_SQL: &str = "SELECT
     CASE WHEN EXISTS (SELECT 1 FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')) THEN 1 ELSE 0 END AS workflow_pending,
     CASE WHEN EXISTS (SELECT 1 FROM workflow_updates WHERE workflow_run_id=$2 AND status='accepted')
            OR EXISTS (SELECT 1 FROM workflow_update_validation_tasks WHERE workflow_run_id=$3 AND update_name<>'' AND status IN ('pending','leased'))
-         THEN 1 ELSE 0 END AS update_pending";
+         THEN 1 ELSE 0 END AS update_pending,
+    CASE WHEN $4=1 THEN (SELECT id FROM workflow_history_events WHERE workflow_run_id=$5 AND sequence=$6)
+         END AS boundary_event_id";
 /// The decline reasons, in the order the Server checks them.
 const DECLINES: [&str; 12] = ["external_payload", "cache_identity_mismatch", "run_not_open", "standalone_activity",
     "cancellation_requested", "parallel_group", "pending_workflow_task", "pending_update", "history_changed",
@@ -206,15 +208,17 @@ store_methods! {
         if DB::optional_document_row(activity, "parallel_group_path")?.is_some() {
             return Ok(Some("parallel_group"));
         }
-        let pending = Self::query(PENDING_WORK_SQL)
-            .bind(run_id.as_str()).bind(run_id.as_str()).bind(run_id.as_str()).fetch_one(&mut **tx).await?;
-        if DB::number(&pending, "workflow_pending")? != 0 {
+        let last = DB::number(run, "last_history_sequence")?;
+        let proof = Self::query(CONTINUATION_PROOF_SQL)
+            .bind(run_id.as_str()).bind(run_id.as_str()).bind(run_id.as_str())
+            .bind(i64::from(last == request.through)).bind(run_id.as_str()).bind(request.through)
+            .fetch_one(&mut **tx).await?;
+        if DB::number(&proof, "workflow_pending")? != 0 {
             return Ok(Some("pending_workflow_task"));
         }
-        if DB::number(&pending, "update_pending")? != 0 {
+        if DB::number(&proof, "update_pending")? != 0 {
             return Ok(Some("pending_update"));
         }
-        let last = DB::number(run, "last_history_sequence")?;
         // Control 2 of the contract's bypass guard: the O(1) proof trusts the
         // allocator's invariant, which test builds check independently.
         if cfg!(any(test, debug_assertions)) {
@@ -229,12 +233,7 @@ store_methods! {
         if last != request.through {
             return Ok(Some("history_changed"));
         }
-        let event = Self::query("SELECT id FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence=$2")
-            .bind(run_id.as_str()).bind(request.through).fetch_optional(&mut **tx).await?;
-        let same = match event {
-            Some(event) => DB::string(&event, "id")? == request.last_event_id,
-            None => false,
-        };
+        let same = DB::optional_string(&proof, "boundary_event_id")?.as_deref() == Some(request.last_event_id.as_str());
         Ok((!same).then_some("history_changed"))
     }
 
