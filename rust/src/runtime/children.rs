@@ -388,8 +388,8 @@ where
         // its parent's.
         let execution_timeout = super::child_retries::timeout(command, "execution_timeout_seconds");
         let run_timeout = super::child_retries::timeout(command, "run_timeout_seconds");
-        let execution_deadline = super::child_retries::deadline(started_at, execution_timeout)?;
-        let run_deadline = super::child_retries::deadline(started_at, run_timeout)?;
+        let execution_deadline = super::start_request::persisted_deadline::<DB>(started_at, execution_timeout, "execution_timeout_seconds")?;
+        let run_deadline = super::start_request::persisted_deadline::<DB>(started_at, run_timeout, "run_timeout_seconds")?;
         let retry_policy = super::child_retries::retry_snapshot(command);
         let timeout_policy = super::child_retries::timeout_snapshot(execution_timeout, run_timeout);
         // Server #1201: a child has its own opt-in, admitted like a start's

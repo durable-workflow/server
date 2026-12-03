@@ -13,6 +13,7 @@ if (upstream.protocol !== 'http:') throw new Error('Isolated fixture target must
 const arrivalJournal = process.env.DW_PARITY_HTTP_REQUEST_ARRIVALS;
 const captureNamespace = process.env.DW_PARITY_HTTP_CAPTURE_NAMESPACE === '1';
 const captureTiming = process.env.DW_PARITY_HTTP_CAPTURE_TIMING === '1';
+const singleWorkflowClaim = process.env.DW_PARITY_HTTP_SINGLE_WORKFLOW_CLAIM === '1';
 // Opt-in: retry the SQLite reference's documented retryable operation refusal
 // (503 backend_lock_pressure, retryable, nothing recorded) below the SDK, as
 // lockPressureOperationRetryDelay does for PHP clients. Polls are never
@@ -35,8 +36,11 @@ if (arrivalJournal !== undefined && (!arrivalJournal || observationMode !== '--f
 }
 let requestCounter = 0, arrivalCount = 0, arrivalBytes = 0;
 let startObserved = gateMode === undefined;
+let workflowClaimObserved = false;
 const waitingPolls = new Set();
 const server = http.createServer((request, response) => {
+  const isWorkflowPoll = request.method === 'POST'
+    && proxyTargetPath(request.url).pathname === '/api/worker/workflow-tasks/poll';
   const startedAt = Date.now() / 1000;
   const requestObservationId = ++requestCounter;
   const chunks = [];
@@ -70,7 +74,7 @@ const server = http.createServer((request, response) => {
   request.on('data', chunk => chunks.push(chunk));
   request.on('end', () => {
     requestBodyComplete = true;
-    if (recorded) return;
+    if (recorded || (singleWorkflowClaim && workflowClaimObserved && isWorkflowPoll)) return;
     const body = Buffer.concat(chunks);
     forwardRequest = () => {
       if (recorded) return;
@@ -104,6 +108,11 @@ const server = http.createServer((request, response) => {
           record({status: incoming.statusCode, response_encoding: encoding,
             response_retry_after: incoming.headers['retry-after'] ?? null,
             response_bytes_base64: bytes.toString('base64'), response_body: decoded});
+          // One cold author owns one workflow turn. Leave its next poll
+          // unforwarded until that actor is stopped by the receipt observer.
+          if (singleWorkflowClaim && isWorkflowPoll && incoming.statusCode === 200) {
+            try { workflowClaimObserved ||= typeof JSON.parse(decoded).task?.task_id === 'string'; } catch {}
+          }
           response.writeHead(incoming.statusCode, incoming.headers);
           response.end(bytes);
           if (!startObserved && request.method === 'POST' && proxyTargetPath(request.url).pathname === '/api/workflows'
@@ -131,8 +140,7 @@ const server = http.createServer((request, response) => {
     };
     // Keep the real worker request intact until this fixture's accepted start
     // is fully observed. Other cohorts retain their original forwarding behavior.
-    if (!startObserved && request.method === 'POST'
-      && proxyTargetPath(request.url).pathname === '/api/worker/workflow-tasks/poll') waitingPolls.add(forwardRequest);
+    if (!startObserved && isWorkflowPoll) waitingPolls.add(forwardRequest);
     else forwardRequest();
   });
 });
