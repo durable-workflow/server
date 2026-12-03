@@ -410,3 +410,55 @@ async fn every_closed_status_and_the_payload_ceiling_refuse_without_a_write() {
     runtime.close().await;
     database.remove().await;
 }
+
+#[tokio::test]
+async fn signals_reach_the_run_started_before_a_worker_registered() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let workflow = "late-worker-signal";
+    let worker = "late-intake-worker";
+
+    let first = signal_with_start(&app, workflow, "finish", intake(1, Some("before-worker"))).await;
+    assert_eq!(first.0, StatusCode::CREATED, "{}", first.1);
+    let run_id = &first.1["run_id"];
+    let before = run_history(&app, &json!(workflow), run_id).await;
+    let started = before.as_array().unwrap().iter()
+        .find(|event| event["event_type"] == "WorkflowStarted").unwrap();
+    assert!(started["payload"].get("declared_signals").is_none());
+
+    update_worker(&app, worker).await;
+    let mut task = poll(&app, worker, "workflow").await;
+    assert_eq!(task["run_id"], *run_id);
+    let racing = signal_with_start(&app, workflow, "finish", intake(2, Some("while-leased"))).await;
+    assert_eq!(racing.0, StatusCode::ACCEPTED, "{}", racing.1);
+    assert_eq!(racing.1["run_id"], *run_id);
+    assert_ne!(racing.1["command_id"], first.1["command_id"]);
+
+    let mut successor = None;
+    for _ in 0..5 {
+        let (status, body) = finish_task(&app, &task, json!([{"type":"continue_as_new"}])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let current = request(&app, "GET", &format!("/api/workflows/{workflow}"), Value::Null).await.1;
+        if current["run_id"] != *run_id {
+            successor = current["run_id"].as_str().map(str::to_owned);
+            break;
+        }
+        task = poll(&app, worker, "workflow").await;
+        assert_eq!(task["run_id"], *run_id);
+    }
+    assert!(successor.is_some(), "the admitted signals must drain before continuation");
+    let history = run_history(&app, &json!(workflow), run_id).await;
+    let history = history.as_array().unwrap();
+    let applied: Vec<_> = history.iter().filter(|event| event["event_type"] == "SignalApplied")
+        .map(|event| &event["payload"]["workflow_command_id"]).collect();
+    assert_eq!(applied, [&first.1["command_id"], &racing.1["command_id"]]);
+    assert!(!history.iter().any(|event| event["event_type"] == "SignalRejected"));
+    let retry = signal_with_start(&app, workflow, "finish", intake(2, Some("while-leased"))).await;
+    assert_eq!(retry.0, StatusCode::ACCEPTED, "{}", retry.1);
+    assert_eq!((retry.1["retained"].clone(), retry.1["run_id"].clone(), retry.1["command_id"].clone()),
+        (json!(true), run_id.clone(), racing.1["command_id"].clone()));
+
+    runtime.close().await;
+    database.remove().await;
+}

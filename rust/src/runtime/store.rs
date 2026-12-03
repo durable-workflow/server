@@ -147,7 +147,10 @@ impl SignalOrder {
 
 /// `nextEligibleSignal`: a run's received signals in PHP's order: command
 /// sequence (unsequenced last), receipt time, then id.
-const RECEIVED_SIGNALS: &str = "SELECT id,signal_name,signal_wait_id,command_sequence,workflow_command_id,received_at,created_at FROM workflow_signal_records WHERE workflow_run_id=$1 AND status='received' AND closed_at IS NULL ORDER BY CASE WHEN command_sequence IS NULL THEN 1 ELSE 0 END,command_sequence,received_at,id LIMIT 100";
+const RECEIVED_SIGNALS: &str = "SELECT s.id,s.signal_name,s.signal_wait_id,s.command_sequence,s.workflow_command_id,s.received_at,s.created_at,c.context AS command_context
+    FROM workflow_signal_records s LEFT JOIN workflow_commands c ON c.id=s.workflow_command_id AND c.workflow_instance_id=s.workflow_instance_id
+    WHERE s.workflow_run_id=$1 AND s.status='received' AND s.closed_at IS NULL
+    ORDER BY CASE WHEN s.command_sequence IS NULL THEN 1 ELSE 0 END,s.command_sequence,s.received_at,s.id LIMIT 100";
 
 pub(super) const POLL_RECEIPT_CLEANUP_SQL: &str = "DELETE FROM dw_poll_receipts WHERE (namespace,worker_id,kind,request_id) IN (SELECT namespace,worker_id,kind,request_id FROM (SELECT p.namespace,p.worker_id,p.kind,p.request_id FROM dw_poll_receipts p JOIN workflow_tasks t ON t.id=p.task_id WHERE p.expires_at<=$1 AND (t.status!='leased' OR t.lease_expires_at<=$2) ORDER BY p.expires_at LIMIT $3) AS expired)";
 pub(super) const WORKER_REGISTRATION_SQL: &str = "INSERT INTO workflow_worker_registrations(namespace,worker_id,task_queue,runtime,sdk_version,build_id,supported_workflow_types,supported_activity_types,capabilities,capability_manifest,last_heartbeat_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(worker_id,namespace) DO UPDATE SET task_queue=excluded.task_queue,runtime=excluded.runtime,sdk_version=excluded.sdk_version,build_id=excluded.build_id,supported_workflow_types=excluded.supported_workflow_types,supported_activity_types=excluded.supported_activity_types,capabilities=excluded.capabilities,capability_manifest=excluded.capability_manifest,last_heartbeat_at=excluded.last_heartbeat_at,updated_at=excluded.updated_at";
@@ -1819,6 +1822,20 @@ where
         ))
     }
 
+    fn signal_with_start_intake(signal: &DB::Row) -> Result<bool> {
+        let context = DB::optional_document_row(signal, "command_context")?;
+        Ok(context.is_some_and(|value| value["intake"]["mode"] == super::signal_with_start::MODE))
+    }
+
+    /// Atomic intake can accept a signal before its worker registers. Once
+    /// the first completion binds the worker's contract, use its declaration
+    /// to deliver that signal even if the run never opened a named wait.
+    async fn bound_signal_names(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Vec<String>> {
+        let bound = Self::bound_contract(&mut **tx, run_id).await?;
+        let names = bound.as_ref().and_then(|contract| contract["declared_signals"].as_array());
+        Ok(names.into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect())
+    }
+
     /// `PendingMessageTask::signalCanAdvanceRun`: an open condition wait
     /// whose timeout has not fired takes any signal; a signal wait open or
     /// held under the signal's identity takes its own; a run whose durable
@@ -1881,10 +1898,19 @@ where
             None => None,
         };
         let (waits, declared) = Self::signal_delivery(tx, run_id).await?;
+        let mut bound_names = None;
         for signal in signals {
+            let names = if declared.is_none() && Self::signal_with_start_intake(&signal)? {
+                if bound_names.is_none() {
+                    bound_names = Some(Self::bound_signal_names(tx, run_id).await?);
+                }
+                bound_names.as_deref()
+            } else {
+                declared.as_deref()
+            };
             if !Self::signal_can_advance(
                 &waits,
-                declared.as_deref(),
+                names,
                 &DB::string(&signal, "signal_name")?,
                 DB::optional_string(&signal, "signal_wait_id")?.as_deref(),
                 include_received,
@@ -2005,7 +2031,7 @@ where
         }
         let signal_id = text(&payload, "workflow_signal_id")?;
         // The signal's own command, never one of another workflow (Server #765).
-        let Some(signal) = Self::query("SELECT s.*,c.message_sequence FROM workflow_signal_records s JOIN workflow_commands c ON c.id=s.workflow_command_id AND c.workflow_instance_id=s.workflow_instance_id WHERE s.id=$1 AND s.workflow_run_id=$2")
+        let Some(signal) = Self::query("SELECT s.*,c.message_sequence,c.context AS command_context FROM workflow_signal_records s JOIN workflow_commands c ON c.id=s.workflow_command_id AND c.workflow_instance_id=s.workflow_instance_id WHERE s.id=$1 AND s.workflow_run_id=$2")
             .bind(signal_id).bind(run_id).fetch_optional(&mut **tx).await?
         else {
             return if checkpoint { Ok(()) } else { Err(refuse(StatusCode::CONFLICT, "signal_command_unavailable")) };
@@ -2036,9 +2062,13 @@ where
         // A declared signal applies without a sequence
         // (`UnprojectedSignalDelivery`); a wait a cancellation scope cancelled
         // keeps its received signal (`ScopedWaitCancellation::cancelled`).
-        let declared = Self::declared_signals(tx, run_id)
-            .await?
-            .is_some_and(|names| names.contains(&name));
+        let declared = match Self::declared_signals(tx, run_id).await? {
+            Some(names) => names.contains(&name),
+            None if Self::signal_with_start_intake(&signal)? => {
+                Self::bound_signal_names(tx, run_id).await?.contains(&name)
+            }
+            None => false,
+        };
         let applies = (sequence.is_some() || declared)
             && !wait_id.as_deref().is_some_and(|id| waits.scope_cancelled(id));
         // `recordSatisfiedConditionWaitForSignalResume` then satisfies the
