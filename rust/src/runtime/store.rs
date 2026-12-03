@@ -167,6 +167,17 @@ impl SignalOrder {
 /// sequence (unsequenced last), receipt time, then id.
 const RECEIVED_SIGNALS: &str = "SELECT id,signal_name,signal_wait_id,command_sequence,workflow_command_id,received_at,created_at FROM workflow_signal_records WHERE workflow_run_id=$1 AND status='received' AND closed_at IS NULL ORDER BY CASE WHEN command_sequence IS NULL THEN 1 ELSE 0 END,command_sequence,received_at,id LIMIT 100";
 
+pub(super) const NEXT_MESSAGE_CANDIDATES_SQL: &str =
+    "SELECT u.id AS update_id,u.workflow_command_id,u.command_sequence,
+        CASE WHEN EXISTS (SELECT 1 FROM workflow_signal_records s WHERE s.workflow_run_id=r.id
+            AND s.status='received' AND s.closed_at IS NULL) THEN 1 ELSE 0 END AS received_signal
+     FROM workflow_runs r
+     LEFT JOIN workflow_updates u ON u.workflow_run_id=r.id AND u.status='accepted'
+     WHERE r.id=$1 AND NOT EXISTS (SELECT 1 FROM workflow_tasks t WHERE t.workflow_run_id=r.id
+        AND t.task_type='workflow' AND t.status IN ('ready','leased'))
+     ORDER BY CASE WHEN u.command_sequence IS NULL THEN 1 ELSE 0 END,u.command_sequence,u.accepted_at,u.created_at,u.id
+     LIMIT 1";
+
 pub(super) const POLL_RECEIPT_CLEANUP_SQL: &str = "DELETE FROM dw_poll_receipts WHERE (namespace,worker_id,kind,request_id) IN (SELECT namespace,worker_id,kind,request_id FROM (SELECT p.namespace,p.worker_id,p.kind,p.request_id FROM dw_poll_receipts p JOIN workflow_tasks t ON t.id=p.task_id WHERE p.expires_at<=$1 AND (t.status!='leased' OR t.lease_expires_at<=$2) ORDER BY p.expires_at LIMIT $3) AS expired)";
 pub(super) const WORKER_REGISTRATION_SQL: &str = "INSERT INTO workflow_worker_registrations(namespace,worker_id,task_queue,runtime,sdk_version,build_id,supported_workflow_types,supported_activity_types,capabilities,capability_manifest,last_heartbeat_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(worker_id,namespace) DO UPDATE SET task_queue=excluded.task_queue,runtime=excluded.runtime,sdk_version=excluded.sdk_version,build_id=excluded.build_id,supported_workflow_types=excluded.supported_workflow_types,supported_activity_types=excluded.supported_activity_types,capabilities=excluded.capabilities,capability_manifest=excluded.capability_manifest,last_heartbeat_at=excluded.last_heartbeat_at,updated_at=excluded.updated_at";
 /// A registration's build id as the pollers compare it: trimmed, and none
@@ -2194,22 +2205,23 @@ where
         attempted: Option<&str>,
         include_received: bool,
     ) -> Result<Option<String>> {
-        let open = Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
-            .bind(run_id).fetch_one(&mut **tx).await?;
-        if open != 0 {
-            return Ok(None);
-        }
-        // `nextReadyUpdate`: the earliest accepted update, unless an earlier
-        // signal is still unapplied. That signal then goes first.
-        let update = Self::query("SELECT id,workflow_command_id,command_sequence FROM workflow_updates WHERE workflow_run_id=$1 AND status='accepted' ORDER BY CASE WHEN command_sequence IS NULL THEN 1 ELSE 0 END,command_sequence,accepted_at,created_at,id LIMIT 1")
+        // No new input can be delivered while another workflow task is ready
+        // or leased. Otherwise take the earliest accepted update and check
+        // whether there is any received signal in the same database read.
+        let Some(candidates) = Self::query(NEXT_MESSAGE_CANDIDATES_SQL)
             .bind(run_id)
             .fetch_optional(&mut **tx)
-            .await?;
-        if let Some(update) = update
+            .await?
+        else {
+            return Ok(None);
+        };
+        // Delivery still respects an earlier unapplied signal command, even
+        // if its received signal record is unavailable.
+        if let Some(update_id) = DB::optional_string(&candidates, "update_id")?
             && Self::blocking_signal(
                 tx,
                 run_id,
-                DB::optional_number(&update, "command_sequence")?,
+                DB::optional_number(&candidates, "command_sequence")?,
                 None,
             )
             .await?
@@ -2219,11 +2231,14 @@ where
                 tx,
                 run_id,
                 queue,
-                &DB::string(&update, "id")?,
-                &DB::string(&update, "workflow_command_id")?,
+                &update_id,
+                &DB::string(&candidates, "workflow_command_id")?,
             )
             .await?;
             return Ok(Some(task_id));
+        }
+        if DB::number(&candidates, "received_signal")? == 0 {
+            return Ok(None);
         }
         let Some(signal) = Self::next_eligible_signal(tx, run_id, attempted, include_received).await? else {
             return Ok(None);
