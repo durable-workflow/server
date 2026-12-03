@@ -67,6 +67,10 @@ INSTANCE_TRANSITIONS_COMPOSE = HARNESS / "instance-transitions-target.compose.ym
 INSTANCE_TRANSITIONS_ORDER = ("baseline", "scoped", "scoped", "baseline")
 INSTANCE_IDLE_REPS = 5
 INSTANCE_METRICS = ("activity_continuations_committed", "local_completions_committed")
+# Published PHP worker qualified for negotiated v2 on TLS MySQL in #1435.
+INSTANCE_PHP_WORKER_PIN = ("3.38.0", "4829e89eb779315f2bda4bedf1b12f06a6c69041")
+# The paired build uses the shared remote and local workflow entrypoint.
+INSTANCE_PHP_WORKER_ENTRYPOINT_SHA256 = "b3934b1f337b80722f25c60b9a08e231155a1baf236ca251a3965f89b1df1f66"
 
 
 # The same pinned Python image used by the Native release smoke check.
@@ -847,6 +851,22 @@ def composer_versions(lock_path: Path) -> dict[str, str]:
     return {package["name"]: package["version"] for package in lock.get("packages", [])}
 
 
+def php_worker_directory(paired: bool) -> Path:
+    return HARNESS / "workers" / ("sdk-php-v2" if paired else "sdk-php")
+
+
+def verify_instance_worker(lock_path: Path, entrypoint: Path) -> str:
+    lock = json.loads(lock_path.read_text())
+    packages = [package for package in lock["packages"] if package["name"] == "durable-workflow/sdk"]
+    if len(packages) == 1:
+        package = packages[0]
+        version, revision = INSTANCE_PHP_WORKER_PIN
+        identity = (package["version"], package["source"]["reference"], package["dist"]["reference"])
+        if identity == (version, revision, revision) and file_sha256(entrypoint) == INSTANCE_PHP_WORKER_ENTRYPOINT_SHA256:
+            return version
+    raise ValueError("instance transitions require the published PHP worker qualified for v2 and local activities")
+
+
 def uv_lock_version(lock_path: Path, package: str) -> str | None:
     text = lock_path.read_text()
     match = re.search(r'\[\[package\]\]\nname = "' + re.escape(package) + r'"\nversion = "([^"]+)"', text)
@@ -945,7 +965,7 @@ def run_command(args: argparse.Namespace) -> int:
         config["system_order"] = ["native-mysql"] * len(INSTANCE_TRANSITIONS_ORDER)
     (output / "config.json").write_text(json.dumps(config, indent=2) + "\n")
 
-    sdk_php_dir = HARNESS / "workers" / ("sdk-php-v2" if paired else "sdk-php")
+    sdk_php_dir = php_worker_directory(paired)
     native_source = Path(args.native_source).resolve() if args.native_source else None
     provenance: dict[str, Any] = {
         **run_provenance(),
@@ -1437,6 +1457,15 @@ def race_command(args: argparse.Namespace) -> int:
 
 
 def check_command(args: argparse.Namespace) -> int:
+    if args.instance_worker:
+        try:
+            version = verify_instance_worker(php_worker_directory(paired=True) / COMPOSER_LOCK,
+                                             php_worker_directory(paired=False) / "worker.php")
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(f"Instance-transition worker preflight refused: {error}", file=sys.stderr)
+            return 2
+        print(f"Instance-transition worker preflight passed: published PHP SDK {version}, remote v2 and local activities.")
+        return 0
     images = load_images_lock()
     errors = [error for dockerfile in HARNESS_DOCKERFILES for error in dockerfile_pin_errors(REPO_ROOT / dockerfile, images)]
     for error in errors:
@@ -1532,6 +1561,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     race.set_defaults(handler=race_command)
 
     check = commands.add_parser("check", help="verify pins without starting anything")
+    check.add_argument("--instance-worker", action="store_true", help="verify the selected paired PHP worker before provisioning")
     check.set_defaults(handler=check_command)
 
     summarize = commands.add_parser("summarize", help="rebuild the summary from rep files")
