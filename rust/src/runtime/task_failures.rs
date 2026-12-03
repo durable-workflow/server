@@ -2,7 +2,7 @@
 //! unqualified; never turn a published replay failure into an automatic retry.
 use serde_json::Value;
 
-// Frozen Server 2.5.14 WorkerController::STRUCTURED_REPLAY_FAILURE_REASONS.
+// Keep in sync with PHP WorkerController::STRUCTURED_REPLAY_FAILURE_REASONS.
 const REPLAY_REASONS: &[&str] = &[
     "activity_execution_mode_mismatch",
     "activity_identity_mismatch",
@@ -70,6 +70,7 @@ const REPLAY_REASONS: &[&str] = &[
     "version_marker_kind_mismatch",
     "version_marker_sequence_invalid",
     "version_range_invalid",
+    "workflow_entry_arguments_mismatch",
     "workflow_nondeterministic",
 ];
 
@@ -145,6 +146,17 @@ mod tests {
             "reason":" \t ",
             "type":"InvalidArgumentException",
         })));
+    }
+
+    #[test]
+    fn recorded_entry_argument_mismatch_requires_replay_repair() {
+        let mut failure = json!({
+            "type":"WorkflowEntryArgumentsMismatch",
+            "message":"The recorded input cannot bind to the deployed entry.",
+        });
+        assert!(!blocks_replay(&failure));
+        failure["reason"] = json!("workflow_entry_arguments_mismatch");
+        assert!(blocks_replay(&failure));
     }
 
     #[test]
