@@ -2,7 +2,7 @@
 //! unqualified; never turn a published replay failure into an automatic retry.
 use serde_json::Value;
 
-// Frozen Server 2.5.14 WorkerController::STRUCTURED_REPLAY_FAILURE_REASONS.
+// Keep in sync with PHP WorkerController::STRUCTURED_REPLAY_FAILURE_REASONS.
 const REPLAY_REASONS: &[&str] = &[
     "activity_execution_mode_mismatch",
     "activity_identity_mismatch",
@@ -70,6 +70,7 @@ const REPLAY_REASONS: &[&str] = &[
     "version_marker_kind_mismatch",
     "version_marker_sequence_invalid",
     "version_range_invalid",
+    "workflow_entry_arguments_mismatch",
     "workflow_nondeterministic",
 ];
 
@@ -79,12 +80,11 @@ pub(super) fn php_trim(value: &str) -> &str {
 
 pub(super) fn blocks_replay(failure: &Value) -> bool {
     let reason = php_trim(failure["reason"].as_str().unwrap_or(""));
-    if REPLAY_REASONS
-        .iter()
-        .any(|known| reason.eq_ignore_ascii_case(known))
-    {
-        return true;
+    if !reason.is_empty() {
+        return REPLAY_REASONS.iter().any(|known| reason.eq_ignore_ascii_case(known));
     }
+    // Reasons from newer workers take precedence over diagnostic text.
+    // Retain the PHP heuristic for legacy reports without a usable reason.
     // PHP substr() truncates bytes, including a partial UTF-8 character.
     // Searching bytes preserves that boundary without broadening the prefix.
     let mut text = Vec::with_capacity(4609);
@@ -131,6 +131,33 @@ pub(super) fn blocks_replay(failure: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_explicit_task_failure_reason_takes_precedence_over_diagnostic_text() {
+        assert!(!blocks_replay(&json!({
+            "reason":"payload_type_mismatch",
+            "message":"Recorded result does not match the expected type ApplicationServerError",
+        })));
+        assert!(!blocks_replay(&json!({
+            "reason":"new_worker_fault",
+            "type":"ValidationException",
+        })));
+        assert!(blocks_replay(&json!({
+            "reason":" \t ",
+            "type":"InvalidArgumentException",
+        })));
+    }
+
+    #[test]
+    fn recorded_entry_argument_mismatch_requires_replay_repair() {
+        let mut failure = json!({
+            "type":"WorkflowEntryArgumentsMismatch",
+            "message":"The recorded input cannot bind to the deployed entry.",
+        });
+        assert!(!blocks_replay(&failure));
+        failure["reason"] = json!("workflow_entry_arguments_mismatch");
+        assert!(blocks_replay(&failure));
+    }
 
     #[test]
     fn replay_admission_preserves_php_byte_prefixes_and_ascii_trimming() {

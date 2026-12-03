@@ -2380,6 +2380,7 @@ jobs:
               tests/Unit/ServerParityPublishedPatchTransportTest.mjs \
               tests/Unit/ServerParityRecordFileTest.mjs \
               tests/Unit/ServerParityFailureLocationTest.mjs \
+              tests/Unit/ServerParityReplayFailureReasonsTest.mjs \
               tests/Unit/ServerParityFailureExcerptTest.mjs \
               tests/Unit/ServerParityLateWorkflowCompletionContractTest.mjs \
               tests/Unit/ServerParityStorageTestContractTest.mjs \
