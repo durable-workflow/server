@@ -3969,17 +3969,21 @@ where
                 Self::query("INSERT INTO activity_attempts(id,activity_execution_id,workflow_run_id,workflow_task_id,attempt_number,status,lease_owner,lease_expires_at,started_at) VALUES ($1,$2,$3,$4,$5,'running',$6,$7,$8)")
                     .bind(&attempt_id).bind(&activity_id).bind(&run_id).bind(&task_id).bind(attempt)
                     .bind(worker_id).bind(DB::bind_time(expires)).bind(DB::bind_time(started_at)).execute(&mut **tx).await?;
+                let deadlines = super::activity_deadlines::AttemptDeadlines {
+                    start_to_close: Self::activity_start_to_close_deadline(&activity, &policy, started_at)?,
+                    heartbeat: super::activity_deadlines::deadline(&policy, "heartbeat_timeout", started_at)?,
+                };
                 Self::query("UPDATE activity_executions SET status='running',attempt_count=$1,current_attempt_id=$2,started_at=$3,last_heartbeat_at=NULL,close_deadline_at=$4,heartbeat_deadline_at=$5 WHERE id=$6")
                     .bind(attempt).bind(&attempt_id).bind(DB::bind_time(started_at))
-                    .bind(DB::optional_time(Self::activity_start_to_close_deadline(&activity, &policy, started_at)?))
-                    .bind(DB::optional_time(super::activity_deadlines::deadline(&policy, "heartbeat_timeout", started_at)?)).bind(&activity_id)
+                    .bind(DB::optional_time(deadlines.start_to_close))
+                    .bind(DB::optional_time(deadlines.heartbeat)).bind(&activity_id)
                     .execute(&mut **tx)
                     .await?;
-                let activity = Self::query("SELECT * FROM activity_executions WHERE id=$1")
-                    .bind(&activity_id)
-                    .fetch_one(&mut **tx)
-                    .await?;
-                let mut payload = Self::activity_payload(&activity)?;
+                // The locked row and these exact writes determine the started
+                // snapshot, including the heartbeat reset and new deadlines.
+                let mut payload = Self::activity_payload_after(&activity, ActivityPayloadState::Started {
+                    attempt_id: &attempt_id, attempt, started_at,
+                })?;
                 payload["activity_attempt_id"] = json!(attempt_id);
                 payload["attempt_number"] = json!(attempt);
                 payload["task"] = json!({"id":task_id,"type":"activity","status":"leased",
@@ -4026,7 +4030,7 @@ where
                     claim["last_heartbeat_at"] = at;
                 }
                 // PHP omits the field when the activity has no deadline.
-                let deadlines = super::activity_deadlines::deadlines_view::<DB>(&activity)?;
+                let deadlines = super::activity_deadlines::deadlines_view::<DB>(&activity, Some(deadlines))?;
                 if !deadlines.is_null() {
                     claim["deadlines"] = deadlines;
                 }
@@ -5972,7 +5976,7 @@ where
             .bind(&result).bind(DB::bind_time(closed_at)).bind(&activity_id).execute(&mut **tx).await?;
         // The fenced row and these exact writes determine the snapshot.
         // now() is whole milliseconds, preserved by every supported backend.
-        let mut payload = Self::activity_payload_with_completion(&activity, Some(closed_at))?;
+        let mut payload = Self::activity_payload_after(&activity, ActivityPayloadState::Completed(closed_at))?;
         let metadata = super::selections::activity_metadata(DB::optional_document_row(
             &activity,
             "parallel_group_path",
@@ -6978,15 +6982,33 @@ where
     }
 
     pub(super) fn activity_payload(activity: &DB::Row) -> Result<Value> {
-        Self::activity_payload_with_completion(activity, None)
+        Self::activity_payload_after(activity, ActivityPayloadState::Stored)
     }
 
-    fn activity_payload_with_completion(
+    fn activity_payload_after(
         activity: &DB::Row,
-        completed_at: Option<DateTime<Utc>>,
+        state: ActivityPayloadState<'_>,
     ) -> Result<Value> {
-        // Only completion supplies overwritten fields; other callers retain
-        // the original row reads and their decode order.
+        let (status, attempt_count, attempt_id) = match state {
+            ActivityPayloadState::Started { attempt_id, attempt, .. } =>
+                ("running".to_owned(), attempt, Some(attempt_id.to_owned())),
+            _ => (
+                if matches!(state, ActivityPayloadState::Completed(_)) {
+                    "completed".to_owned()
+                } else {
+                    DB::string(activity, "status")?
+                },
+                DB::number(activity, "attempt_count")?,
+                DB::optional_string(activity, "current_attempt_id")?,
+            ),
+        };
+        let (closed_at, exception) = match state {
+            ActivityPayloadState::Completed(at) => (Some(at), None),
+            _ => (
+                DB::optional_instant(activity, "closed_at")?,
+                DB::optional_string(activity, "exception")?.map(|value| wire(&value)),
+            ),
+        };
         let mut payload = json!({"activity_execution_id": DB::string(activity,"id")?, "activity_type": DB::string(activity,"activity_type")?,
         "activity_class": DB::string(activity,"activity_class")?, "sequence": DB::number(activity,"sequence")?,
         "activity": {"id":DB::string(activity,"id")?,"idempotency_key":DB::string(activity,"id")?,
@@ -6994,11 +7016,8 @@ where
             "class":DB::string(activity,"activity_class")?,"local_activity":false,
             "activity_type": DB::string(activity,"activity_type")?, "arguments": DB::optional_string(activity,"arguments")?.map(|arguments| wire(&arguments)),
             "retry_policy":DB::optional_document_row(activity,"retry_policy")?,
-            "status":if completed_at.is_some() { "completed".to_owned() } else { DB::string(activity,"status")? },
-            "attempt_count":DB::number(activity,"attempt_count")?,
-            "closed_at":match completed_at { Some(at) => Some(at), None => DB::optional_instant(activity,"closed_at")? },
-            "attempt_id":DB::optional_string(activity,"current_attempt_id")?,
-            "exception":(if completed_at.is_some() { None } else { DB::optional_string(activity,"exception")? }).map(|value|wire(&value)),
+            "status":status, "attempt_count":attempt_count, "closed_at":closed_at,
+            "attempt_id":attempt_id, "exception":exception,
             "payload_codec": "avro", "queue": DB::string(activity,"queue")?}});
         let metadata = super::selections::activity_metadata(DB::optional_document_row(
             activity,
@@ -7023,9 +7042,13 @@ where
         }
         // Released history readers retain the first claim and heartbeat across
         // a retry even while the next attempt has not produced new progress.
-        for field in ["started_at", "last_heartbeat_at"] {
-            if let Some(value) = DB::optional_instant(activity, field)? {
-                payload["activity"][field] = json!(value);
+        if let ActivityPayloadState::Started { started_at, .. } = state {
+            payload["activity"]["started_at"] = json!(started_at);
+        } else {
+            for field in ["started_at", "last_heartbeat_at"] {
+                if let Some(value) = DB::optional_instant(activity, field)? {
+                    payload["activity"][field] = json!(value);
+                }
             }
         }
         if payload["activity"]["arguments"].is_null() {
@@ -7471,6 +7494,17 @@ pub(super) fn validate_arguments(
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum ActivityPayloadState<'a> {
+    Stored,
+    Started {
+        attempt_id: &'a str,
+        attempt: i64,
+        started_at: DateTime<Utc>,
+    },
+    Completed(DateTime<Utc>),
 }
 
 struct CompletionCleanup {
