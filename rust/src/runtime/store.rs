@@ -854,8 +854,8 @@ where
         let pin = cohort.as_ref().and_then(|cohort| cohort.pin().map(str::to_owned));
         // DefaultWorkflowControlPlane::start: each deadline follows its own
         // timeout, and a run without timeouts has no deadline.
-        let execution_deadline = execution_timeout.map(|seconds| started_at + chrono::Duration::seconds(seconds));
-        let run_deadline = run_timeout.map(|seconds| started_at + chrono::Duration::seconds(seconds));
+        let execution_deadline = super::start_request::persisted_deadline::<DB>(started_at, execution_timeout, "execution_timeout_seconds")?;
+        let run_deadline = super::start_request::persisted_deadline::<DB>(started_at, run_timeout, "run_timeout_seconds")?;
         let authored_memo = body
             .get("memo")
             .filter(|memo| memo.as_object().is_some_and(|entries| !entries.is_empty()))
