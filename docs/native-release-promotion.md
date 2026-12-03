@@ -50,11 +50,32 @@ After tag creation, the publication, qualification and promotion workflows
 use the tag's workflow files. Run the commands with `gh` signed in.
 
 1. On `main`, check out the merged release commit with the release notes and
-   the matching default image in `docker-compose.published.yml`. Run the
-   dispatch preflight against that commit before creating the immutable tag.
+   the matching default image in `docker-compose.published.yml`.
+
+   For the first Native release after 3.35.0, the release operator records
+   matched transition timings with and without #1503 on the same source base
+   and harness. Cover both five-step workloads on `vhp-2c-4gb-amd` with MySQL
+   TLS and default durability. A result is neutral or better when neither
+   workload shows a slowdown beyond the run-to-run noise band established
+   before the comparison. Security confirms the evidence before tagging.
+   [#1502 release record](https://github.com/durable-workflow/server/issues/1502#issuecomment-7380798654)
+
+   If qualifying evidence is missing or the measurements show a slowdown
+   beyond that band, merge the reviewed revert (#1517) first. In that case,
+   verify the revert is in the selected release commit.
 
    ```sh
-   tag=3.6.0
+   commit=$(git rev-parse HEAD)
+   revert_commit=$(gh pr view 1517 --repo durable-workflow/server \
+     --json state,mergeCommit --jq 'select(.state == "MERGED") | .mergeCommit.oid')
+   test -n "$revert_commit" && git merge-base --is-ancestor "$revert_commit" "$commit" || exit 1
+   ```
+
+   Run the dispatch preflight against that commit before creating the
+   immutable tag.
+
+   ```sh
+   tag="${RELEASE_TAG:?Set RELEASE_TAG to the approved version}"
    commit=$(git rev-parse HEAD)
    RELEASE_TAG="$tag" RELEASE_COMMIT="$commit" DISPATCH_REF="refs/tags/$tag" \
      DISPATCH_SHA="$commit" GITHUB_REPOSITORY=durable-workflow/server \
