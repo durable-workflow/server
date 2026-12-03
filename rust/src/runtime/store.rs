@@ -597,6 +597,7 @@ where
         let queued = tokio::time::timeout_at(deadline, self.transitions.clone().lock_owned())
             .await
             .map_err(|_| super::RuntimeError::TransitionQueueTimeout)?;
+        super::transition_profile::observe(super::transition_profile::Phase::Queue, now.elapsed());
         #[cfg(test)]
         self.test_transitions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(queued)

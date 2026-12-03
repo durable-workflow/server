@@ -1323,7 +1323,9 @@ mod timestamp_tests {
 /// slice serializes transitions on its single ownership row. MariaDB stays at
 /// 12 while MySQL moved to 13 (server#1016).
 async fn mysql_ownership_lock(tx: &mut Transaction<'_, MySql>) -> Result<()> {
+    let started = std::time::Instant::now();
     sqlx::query("SELECT engine FROM dw_server_schema WHERE engine='rust-development' AND version=IF(VERSION() LIKE '%MariaDB%',?,?) FOR UPDATE")
         .bind(mysql::MARIADB_VERSION).bind(mysql::MYSQL_VERSION).fetch_one(&mut **tx).await?;
+    super::transition_profile::observe(super::transition_profile::Phase::Lock, started.elapsed());
     Ok(())
 }

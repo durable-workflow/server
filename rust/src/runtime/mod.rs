@@ -230,6 +230,7 @@ mod terminal_updates;
 pub mod timer_holds;
 mod timer_summary;
 mod transaction;
+mod transition_profile;
 mod sticky_execution;
 mod update_contracts;
 mod update_summary;

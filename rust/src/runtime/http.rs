@@ -2347,6 +2347,7 @@ async fn prometheus_exposition(
             // namespace-bound credential must never see other tenants' timing.
             if principal.tenant.is_none() && runtime.namespace() == "default" {
                 request_metrics.append_exposition(&mut text);
+                super::transition_profile::append(&mut text);
             }
             (
                 [
