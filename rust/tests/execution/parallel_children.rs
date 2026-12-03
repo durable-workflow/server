@@ -569,3 +569,59 @@ async fn child_group_projection_failure_rolls_back_all_starts_and_original_lease
     runtime.close().await;
     database.remove().await;
 }
+
+#[tokio::test]
+async fn literal_child_close_measurement() {
+    for size in [10usize, 1000] {
+        let database = TestDatabase::new().await;
+        let TestDatabase::MySql { options, .. } = &database else {
+            panic!("measurement requires isolated MySQL");
+        };
+        let runtime = database.open().await.unwrap();
+        let app = router(runtime.clone());
+        let observer = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.as_ref().clone()).await.unwrap();
+        workers(&app).await;
+        let run = start(&app, &format!("measured-child-fanout-{size}")).await;
+        let initial = poll(&app, "parent-worker", "workflow").await;
+        let start_clock = std::time::Instant::now();
+        let admitted = finish_task(&app, &initial, children(size)).await;
+        assert_eq!(admitted.0, StatusCode::OK, "{}", admitted.1);
+        assert_eq!(admitted.1["created_task_ids"].as_array().unwrap().len(), size);
+        println!("width={size} start_ms={}", start_clock.elapsed().as_millis());
+        let close_clock = std::time::Instant::now();
+        let mut sum = 0;
+        for index in 1..=size {
+            if index % 8 == 1 {
+                for worker in ["parent-worker", "child-worker"] {
+                    let (status, body) = request(&app, "POST", "/api/worker/heartbeat", json!({"worker_id":worker})).await;
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                }
+            }
+            let child = child_poll(&app).await;
+            assert!(child.is_object(), "no child for close {index}");
+            let turn = std::time::Instant::now();
+            let value = index as i64;
+            let receipt = finish_task(&app, &child, done(value)).await;
+            assert_eq!(receipt.0, StatusCode::OK, "{}", receipt.1);
+            sum += value;
+            if [1, 10, 100, 500, 900, size - 1, size].contains(&index) {
+                let measurements: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+                    "SELECT s.SQL_TEXT, CAST(SUM(s.COUNT_EXECUTE) AS SIGNED), CAST(SUM(s.SUM_ROWS_EXAMINED) AS SIGNED), CAST(SUM(s.SUM_ROWS_SENT) AS SIGNED) FROM performance_schema.prepared_statements_instances s JOIN performance_schema.threads t ON t.THREAD_ID=s.OWNER_THREAD_ID WHERE t.PROCESSLIST_DB=DATABASE() AND LOWER(s.SQL_TEXT) LIKE '%workflow_child_calls%sequence%>=%' AND LOWER(s.SQL_TEXT) NOT LIKE '%performance_schema%' GROUP BY s.SQL_TEXT ORDER BY s.SQL_TEXT",
+                ).fetch_all(&observer).await.unwrap();
+                println!("width={size} close={index} close_ms={} range={measurements:?}", turn.elapsed().as_millis());
+            }
+        }
+        assert_eq!(parent_tasks(&database, &run, "ready").await, 1);
+        let resumed = poll(&app, "parent-worker", "workflow").await;
+        assert_eq!(resumed["run_id"], run["run_id"]);
+        let receipt = finish_task(&app, &resumed, done(sum)).await;
+        assert_eq!(receipt.0, StatusCode::OK, "{}", receipt.1);
+        assert!(poll(&app, "parent-worker", "workflow").await.is_null());
+        println!("width={size} closes={size} close_to_parent_terminal_ms={} sum={sum}", close_clock.elapsed().as_millis());
+        observer.close().await;
+        runtime.close().await;
+        database.remove().await;
+    }
+}
