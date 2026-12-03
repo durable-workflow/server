@@ -227,3 +227,69 @@ async fn a_close_cancellation_never_replaces_the_attributed_activity_failure() {
         (json!("ActivityCancelled"), json!("run_closed")), "{history}");
     assert_ne!(sibling["payload"]["activity_execution_id"], failure["activity_execution_id"], "{history}");
 }
+
+#[tokio::test]
+async fn activity_and_signal_resumes_do_not_lease_the_same_run_at_once() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let other_runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let other = router(other_runtime.clone());
+    let (status, body) = request(&app, "POST", "/api/worker/register", signal_worker("resume-a")).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = request(&other, "POST", "/api/worker/register", signal_worker("resume-b")).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let run = start(&app, "concurrent-resumes").await;
+    let first = poll(&app, "resume-a", "workflow").await;
+    let scheduled = json!({"type":"schedule_activity","activity_type":"activity-echo",
+        "arguments":envelope(Payload::Array(vec![]))});
+    assert_eq!(finish_task(&app, &first, json!([scheduled])).await.0, StatusCode::OK);
+    let activity = poll(&app, "resume-a", "activity").await;
+    signal(&app, "concurrent-resumes", "go").await;
+    let (status, body) = request(&app, "POST",
+        &format!("/api/worker/activity-tasks/{}/complete", activity["task_id"].as_str().unwrap()),
+        json!({"lease_owner":"resume-a","activity_attempt_id":activity["activity_attempt_id"],
+            "result":envelope(Payload::Long(1))})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Both authoring wakes are now possible. Two server instances must
+    // agree which worker has this run's live workflow lease.
+    let (left, right) = tokio::join!(poll(&app, "resume-a", "workflow"), poll(&other, "resume-b", "workflow"));
+    assert!(left.is_null() != right.is_null(), "expected one live claim, left={left}, right={right}");
+    let (winner_app, winner, loser_app, loser_worker) = if left.is_null() {
+        (&other, right, &app, "resume-a")
+    } else {
+        (&app, left, &other, "resume-b")
+    };
+    assert_eq!(winner["run_id"], run["run_id"]);
+
+    let unrelated = start(loser_app, "independent-run").await;
+    let other_run = poll(loser_app, loser_worker, "workflow").await;
+    assert_eq!(other_run["run_id"], unrelated["run_id"]);
+    let (status, body) = finish_task(loser_app, &other_run, json!([{"type":"complete_workflow",
+        "result":envelope(Payload::Null)}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(poll(loser_app, loser_worker, "workflow").await.is_null());
+
+    let (status, body) = finish_task(winner_app, &winner,
+        json!([{"type":"start_timer","delay_seconds":3600}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let later = poll(loser_app, loser_worker, "workflow").await;
+    assert_eq!(later["run_id"], run["run_id"], "{later}");
+    assert_ne!(later["task_id"], winner["task_id"]);
+    let history = later["history_events"].as_array().unwrap();
+    assert!(history.iter().any(|event| event["event_type"] == "ActivityCompleted"));
+    assert_eq!(history.iter().filter(|event| event["event_type"] == "TimerScheduled").count(), 1);
+    let (status, body) = request(loser_app, "POST",
+        &format!("/api/worker/workflow-tasks/{}/fail", later["task_id"].as_str().unwrap()),
+        json!({"lease_owner":loser_worker,"workflow_task_attempt":later["workflow_task_attempt"],
+            "failure":{"type":"WorkflowTaskWaitingForHistory","message":"Workflow task waiting for scheduled history."}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    assert_eq!(events_of(&history, "SignalApplied").len(), 1);
+    assert_eq!(events_of(&history, "TimerScheduled").len(), 1);
+    runtime.close().await;
+    other_runtime.close().await;
+    database.remove().await;
+}
