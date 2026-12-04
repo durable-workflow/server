@@ -2,7 +2,7 @@
 set -euo pipefail
 
 manifest="$(dirname "$0")/ci-database-images.tsv"
-copy_image=quay.io/skopeo/stable@sha256:e47b76ec1a1addfec0298b71ffe3f2212fa60593e87139513ccb87c84e4135a6
+copy_image=quay.io/skopeo/stable:v1.25.1-immutable@sha256:497c4983a5dd1bfb85d953edabb534f6d34ddee7db19871d45a3f8eff0173281
 mode=${1:-plan}
 case "$mode" in
     plan) ;;
