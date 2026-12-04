@@ -4140,7 +4140,7 @@ where
                         0
                     };
                     if let Some((_, snapshot, key)) = tracked {
-                        let cursor = super::workflow_turns::HistoryCursor::new(&task_id, attempt, snapshot);
+                        let cursor = super::workflow_turns::HistoryCursor::new(&task_id, attempt, snapshot, after);
                         let size = page.unwrap_or(super::history_pages::HistoryPages::default().default);
                         Self::write_workflow_turn_history_page(&mut **tx, &run_id, self.namespace.as_ref(), cursor, size, &key, &mut claim).await?;
                         snapshot.write_budget(tx.history_budget, &mut claim);
@@ -4156,7 +4156,7 @@ where
                         Self::workflow_history_budget(tx, &run_id, last).await?.write_task(&mut claim);
                     }
                     if suffix_worker {
-                        claim["history_after_sequence"] = json!(if claim.get("workflow_task_turn").is_some() { 0 } else { after });
+                        claim["history_after_sequence"] = json!(after);
                         claim["history_last_sequence"] = json!(last);
                     }
                 }
@@ -4383,7 +4383,7 @@ where
                 snapshot = Self::workflow_turn_history_snapshot(&mut tx, &run_id, snapshot.turn_sequence, last).await?;
             }
             let cursor = if token.is_null() || token == "MA==" {
-                HistoryCursor::new(task_id, attempt, snapshot)
+                HistoryCursor::new(task_id, attempt, snapshot, 0)
             } else {
                 HistoryCursor::read(task_id, attempt, snapshot.turn_sequence, token, key)?
             };

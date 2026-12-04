@@ -100,14 +100,18 @@ async fn an_expired_claim_forces_a_cold_replay() {
 }
 
 async fn suffix_worker(app: &Router, worker: &str) {
+    let (status, body) = request(app, "POST", "/api/worker/register", suffix_registration(worker)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+fn suffix_registration(worker: &str) -> Value {
     let entry = json!({"supported":true,"minimum_protocol_version":"1.18"});
-    let (status, body) = request(app, "POST", "/api/worker/register", json!({"worker_id":worker,"task_queue":"test",
+    json!({"worker_id":worker,"task_queue":"test",
         "runtime":"php","build_id":"build-1","supported_workflow_types":["echo"],"supported_activity_types":[],
         "capabilities":["sticky_execution","sticky_history_suffix"],
         "capability_manifest":{"local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
             "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},"sticky_execution":entry,
-            "sticky_history_suffix":{"supported":true,"minimum_protocol_version":"1.18","version":1}}})).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+            "sticky_history_suffix":{"supported":true,"minimum_protocol_version":"1.18","version":1}}})
 }
 
 fn sequences(task: &Value) -> Vec<i64> {
@@ -159,4 +163,70 @@ async fn only_suffix_workers_report_or_receive_a_boundary() {
     let (status, body) = complete_sticky(&app, &first, sticky).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["reason"], "sticky_history_suffix_not_supported", "{body}");
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_tracked_sticky_suffix_paginates_the_full_logical_projection() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_turn_negotiation();
+    let app = router(runtime.clone());
+    let worker = "tracked-suffix";
+    let mut registration = suffix_registration(worker);
+    registration["capability_manifest"]["workflow_task_turns"] = json!({"supported":true,"minimum_protocol_version":"1.24"});
+    let (status, registered) = request_protocol(&app, "POST", "/api/worker/register", registration, "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "{registered}");
+    assert_eq!(registered["protocol_version"], "1.24");
+    start(&app, "turn-suffix").await;
+    let ordinary = json!({"worker_id":worker,"task_queue":"test","timeout_seconds":0,"build_id":"build-1"});
+    let (status, first) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll", ordinary.clone(), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let first = &first["task"];
+    assert_eq!(first["history_after_sequence"], 0);
+    assert!(first["next_history_page_token"].is_null(), "{first}");
+    let after = *sequences(first).last().unwrap();
+    let mut sticky = claim(first, worker, 300);
+    sticky["history_last_sequence"] = json!(after);
+    let mut body = completion(first, json!([{"type":"open_signal_wait","signal_name":"finish"}]));
+    body["sticky_cache"] = sticky;
+    let complete = format!("/api/worker/workflow-tasks/{}/complete", first["task_id"].as_str().unwrap());
+    let (status, done) = request_protocol(&app, "POST", &complete, body, "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+
+    signal(&app, "turn-suffix").await;
+    let mut small = ordinary;
+    small["history_page_size"] = json!(1);
+    let (status, second) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll", small, "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    let second = &second["task"];
+    assert_eq!(second["history_after_sequence"], after, "{second}");
+    assert_eq!(second["sticky_replay_mode"], "sticky_hit_expected", "{second}");
+    assert_eq!(second["workflow_task_turn"]["turn_sequence"], 2);
+    let last = second["history_last_sequence"].as_i64().unwrap();
+    let mut suffix = sequences(second);
+    let mut turns = second["workflow_task_turns"].as_array().unwrap().clone();
+    let history = format!("/api/worker/workflow-tasks/{}/history", second["task_id"].as_str().unwrap());
+    let mut token = second["next_history_page_token"].clone();
+    assert!(token.is_string(), "{second}");
+    while token.is_string() {
+        let (status, page) = request_protocol(&app, "POST", &history, json!({"lease_owner":worker,
+            "workflow_task_attempt":second["workflow_task_attempt"],"history_page_size":1,"next_history_page_token":token}), "1.24").await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["last_history_sequence"], last);
+        assert_ne!(page["next_history_page_token"], token);
+        suffix.extend(sequences(&page));
+        turns.extend(page["workflow_task_turns"].as_array().unwrap().iter().cloned());
+        token = page["next_history_page_token"].clone();
+    }
+    assert_eq!(suffix, ((after + 1)..=last).collect::<Vec<_>>());
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0]["turn_sequence"], 1);
+    assert_eq!(turns[1], second["workflow_task_turn"]);
+    let (status, refresh) = request_protocol(&app, "POST", &history, json!({"lease_owner":worker,
+        "workflow_task_attempt":second["workflow_task_attempt"],"next_history_page_token":"MA=="}), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{refresh}");
+    assert_eq!(sequences(&refresh).first(), Some(&1));
+    drop(app);
+    runtime.close().await;
+    database.remove().await;
 }

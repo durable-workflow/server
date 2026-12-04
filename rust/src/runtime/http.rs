@@ -663,8 +663,11 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
         .and_then(|path| path.split_once('/'))
         .filter(|(task, _)| !task.is_empty()).map(|(_, operation)| operation);
     let continuation_request = request.method() == Method::POST && matches!(task_operation, Some("complete" | "fail"));
+    let activity_completion = path.strip_prefix("/api/worker/activity-tasks/")
+        .and_then(|path| path.split_once('/'))
+        .is_some_and(|(task, operation)| !task.is_empty() && operation == "complete");
     let turn_request = request.method() == Method::POST && runtime.workflow_turn_negotiation()
-        && (continuation_request || task_operation == Some("history") || path == "/api/worker/workflow-tasks/poll");
+        && (continuation_request || activity_completion || task_operation == Some("history") || path == "/api/worker/workflow-tasks/poll");
     let maximum_worker_minor = if continuation_request {
         super::continuations::TARGET_BUILD_PROTOCOL_MINOR
     } else {

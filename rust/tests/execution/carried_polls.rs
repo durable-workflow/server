@@ -379,6 +379,60 @@ async fn negotiated_turn_claims_require_registration_and_worker_version() {
 
 #[cfg(debug_assertions)]
 #[tokio::test]
+async fn activity_completion_carriers_negotiate_tracked_workflow_claims() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_turn_negotiation();
+    let app = router(runtime.clone());
+    let worker = "negotiated-carrier";
+    let mut registration = registration(worker, "test");
+    registration["capability_manifest"] = json!({
+        "local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
+        "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},
+        "sticky_execution":{"supported":false,"minimum_protocol_version":"1.18"},
+        "workflow_task_turns":{"supported":true,"minimum_protocol_version":"1.24"}
+    });
+    let (status, registered) = request_protocol(&app, "POST", "/api/worker/register", registration, "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "{registered}");
+    assert_eq!(registered["protocol_version"], "1.24");
+    let first = start(&app, "tracked-carrier-first").await;
+    let initial_request = json!({"worker_id":worker,"task_queue":"test","timeout_seconds":0,"poll_request_id":"carrier-original"});
+    let (status, initial) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll", initial_request.clone(), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{initial}");
+    assert_eq!(initial["task"]["run_id"], first["run_id"]);
+    assert_eq!(initial["task"]["workflow_task_turn"]["turn_sequence"], 1);
+    let second = start(&app, "tracked-carrier-second").await;
+
+    for (version, id, poll_request_id) in [("1.20", "older-activity", "carrier-original"), ("1.24", "newer-activity", "carrier-next")] {
+        let (status, created) = request(&app, "POST", "/api/activities", json!({"activity_id":id,
+            "activity_type":"activity","task_queue":"test","input":envelope(Payload::Array(vec![]))})).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let task = poll(&app, worker, "activity").await;
+        let mut carrier = initial_request.clone();
+        carrier["poll_request_id"] = json!(poll_request_id);
+        let path = format!("/api/worker/activity-tasks/{}/complete", task["task_id"].as_str().unwrap());
+        let (status, done) = request_protocol(&app, "POST", &path, json!({"lease_owner":worker,
+            "activity_attempt_id":task["activity_attempt_id"],"result":envelope(Payload::Null),"workflow_poll":carrier}), version).await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_eq!(done["recorded"], true, "{done}");
+        let (status, exact) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll", carrier, "1.24").await;
+        assert_eq!(status, StatusCode::OK, "{exact}");
+        if version == "1.20" {
+            assert!(done.get("workflow_poll").is_none(), "{done}");
+            assert_eq!(exact["task"], initial["task"]);
+        } else {
+            let carried = &assert_granted(&done["workflow_poll"])["task"];
+            assert_eq!(carried["run_id"], second["run_id"]);
+            assert_eq!(carried["workflow_task_turn"]["turn_sequence"], 1);
+            assert_eq!(carried, &exact["task"]);
+        }
+    }
+    drop(app);
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
 async fn carried_claims_take_the_next_turn_and_continue_as_new_restarts_numbering() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap().with_workflow_turn_recording();

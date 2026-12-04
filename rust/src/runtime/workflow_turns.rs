@@ -86,8 +86,8 @@ pub(super) struct HistoryCursor {
 }
 
 impl HistoryCursor {
-    pub(super) fn new(task_id: &str, attempt: i64, snapshot: HistorySnapshot) -> Self {
-        Self { task_id: task_id.into(), attempt, snapshot, event_after: 0, turn_after: 0, input_after: 0 }
+    pub(super) fn new(task_id: &str, attempt: i64, snapshot: HistorySnapshot, event_after: i64) -> Self {
+        Self { task_id: task_id.into(), attempt, snapshot, event_after, turn_after: 0, input_after: 0 }
     }
 
     pub(super) fn read(task_id: &str, attempt: i64, turn_sequence: i64, token: &Value, key: &str) -> Result<Self> {

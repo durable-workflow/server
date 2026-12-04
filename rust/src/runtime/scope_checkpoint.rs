@@ -354,7 +354,7 @@ store_methods! {
                 .bind(&run_id).fetch_one(&mut *tx).await?;
             let last = DB::number(&run, "last_history_sequence")?;
             let snapshot = Self::workflow_turn_history_snapshot(&mut tx, &run_id, ordinal, last).await?;
-            let cursor = super::workflow_turns::HistoryCursor::new(&task_id, attempt, snapshot);
+            let cursor = super::workflow_turns::HistoryCursor::new(&task_id, attempt, snapshot, 0);
             let key = super::text(&payload, super::workflow_turns::CLAIM_CURSOR_KEY)?;
             receipt["history_refresh_page_token"] = json!(cursor.token(key)?);
             payload[super::workflow_turns::CLAIM_SNAPSHOT] = json!(snapshot);
