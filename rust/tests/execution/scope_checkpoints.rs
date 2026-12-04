@@ -400,6 +400,27 @@ async fn assert_signal_checkpoint(clocked: bool, declared: bool, track_turns: bo
         if declared {
             assert_eq!(new_received["payload"]["workflow_sequence"], application["payload"]["sequence"]);
         }
+        let (status, opened) = request_protocol(&app, "POST",
+            &format!("/api/worker/workflow-tasks/{}/cancellation-scopes/open", task["task_id"].as_str().unwrap()),
+            json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],"sequence":4}), "1.20").await;
+        assert_eq!((status, opened["opened"].clone()), (StatusCode::OK, json!(true)), "{opened}");
+        let opened_history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let opened_cut = &opened_history.as_array().unwrap().last().unwrap()["sequence"];
+        let (opened_events, open_turns, open_inputs) = snapshot_pages(&app, &task, opened["history_refresh_page_token"].clone(), opened_cut).await;
+        assert_eq!(opened_events.last().unwrap()["id"], opened["history_event_id"]);
+        assert_eq!(open_turns, old_turns);
+        assert_eq!(open_inputs, new_inputs);
+
+        let path = format!("/api/worker/workflow-tasks/{}/history", task["task_id"].as_str().unwrap());
+        let cursor = task["next_history_page_token"].as_str().unwrap();
+        let (body, _) = cursor.rsplit_once('.').unwrap();
+        let other_signature = format!("{body}.{}", "A".repeat(43));
+        let (status, refused) = request_protocol(&app, "POST", &path, json!({
+            "lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
+            "next_history_page_token":other_signature,"history_page_size":1,
+        }), "1.20").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        assert_eq!(refused["reason"], "invalid_workflow_turn_history_cursor");
     }
     let finished = finish_task(&app, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
     assert_eq!((finished.0, finished.1["run_status"].clone()), (StatusCode::OK, json!("completed")), "{}", finished.1);

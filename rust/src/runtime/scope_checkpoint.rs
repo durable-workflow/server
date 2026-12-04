@@ -355,8 +355,9 @@ store_methods! {
             let last = DB::number(&run, "last_history_sequence")?;
             let snapshot = Self::workflow_turn_history_snapshot(&mut tx, &run_id, ordinal, last).await?;
             let cursor = super::workflow_turns::HistoryCursor::new(&task_id, attempt, snapshot);
+            let key = super::text(&payload, super::workflow_turns::CLAIM_CURSOR_KEY)?;
+            receipt["history_refresh_page_token"] = json!(cursor.token(key)?);
             payload[super::workflow_turns::CLAIM_SNAPSHOT] = json!(snapshot);
-            receipt["history_refresh_page_token"] = json!(cursor.token()?);
         }
         payload[RECEIPT] = receipt.clone();
         Self::query("UPDATE workflow_tasks SET payload=$1 WHERE id=$2")

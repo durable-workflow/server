@@ -1,7 +1,9 @@
 use axum::http::StatusCode;
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::Sha256;
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 
 use super::{Result, backend::Backend, refuse, store::Store, transaction::Transaction};
@@ -9,6 +11,7 @@ use super::{Result, backend::Backend, refuse, store::Store, transaction::Transac
 pub(super) const ENROLLMENT: &str = "_server_workflow_turn_enrollment";
 pub(super) const CLAIM_ORDINAL: &str = "_server_workflow_turn_ordinal";
 pub(super) const CLAIM_SNAPSHOT: &str = "_server_workflow_turn_history_snapshot";
+pub(super) const CLAIM_CURSOR_KEY: &str = "_server_workflow_turn_history_cursor_key";
 
 pub(super) enum Claim {
     Legacy,
@@ -53,31 +56,31 @@ impl HistoryCursor {
         Self { task_id: task_id.into(), attempt, snapshot, event_after: 0, turn_after: 0, input_after: 0 }
     }
 
-    pub(super) fn read(task_id: &str, attempt: i64, latest: HistorySnapshot, token: &Value) -> Result<Self> {
-        if token.is_null() || token == "MA==" {
-            return Ok(Self::new(task_id, attempt, latest));
-        }
+    pub(super) fn read(task_id: &str, attempt: i64, turn_sequence: i64, token: &Value, key: &str) -> Result<Self> {
         let invalid = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_workflow_turn_history_cursor");
         let encoded = token.as_str().and_then(|token| token.strip_prefix("turns1.")).filter(|token| token.len() <= 512).ok_or_else(invalid)?;
-        let bytes = STANDARD.decode(encoded).map_err(|_| invalid())?;
+        let (body, signature) = encoded.split_once('.').ok_or_else(invalid)?;
+        let bytes = URL_SAFE_NO_PAD.decode(body).map_err(|_| invalid())?;
+        let signature = URL_SAFE_NO_PAD.decode(signature).map_err(|_| invalid())?;
+        Self::mac(key, &bytes).verify_slice(&signature).map_err(|_| invalid())?;
         let cursor: Self = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        if cursor.task_id != task_id || cursor.attempt != attempt
-            || cursor.snapshot.turn_sequence != latest.turn_sequence
-            || !(0..=latest.history_sequence).contains(&cursor.snapshot.history_sequence)
-            || !(0..=latest.application_ordinal).contains(&cursor.snapshot.application_ordinal)
-            || !(0..=latest.history_size_bytes).contains(&cursor.snapshot.history_size_bytes)
-            || !(0..=latest.history_fan_out).contains(&cursor.snapshot.history_fan_out)
-            || !(0..=cursor.snapshot.history_sequence).contains(&cursor.event_after)
-            || !(0..=cursor.snapshot.history_sequence).contains(&cursor.input_after)
-            || !(0..=cursor.snapshot.turn_sequence).contains(&cursor.turn_after)
-        {
+        if cursor.task_id != task_id || cursor.attempt != attempt || cursor.snapshot.turn_sequence != turn_sequence {
             return Err(invalid());
         }
         Ok(cursor)
     }
 
-    pub(super) fn token(&self) -> Result<String> {
-        Ok(format!("turns1.{}", STANDARD.encode(serde_json::to_vec(self)?)))
+    fn mac(key: &str, body: &[u8]) -> Hmac<Sha256> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("HMAC accepts any key length");
+        mac.update(b"durable-workflow/workflow-turn-history/v1\0");
+        mac.update(body);
+        mac
+    }
+
+    pub(super) fn token(&self, key: &str) -> Result<String> {
+        let body = serde_json::to_vec(self)?;
+        Ok(format!("turns1.{}.{}", URL_SAFE_NO_PAD.encode(&body),
+            URL_SAFE_NO_PAD.encode(Self::mac(key, &body).finalize().into_bytes())))
     }
 }
 
@@ -175,7 +178,7 @@ where
 
     pub(super) async fn write_workflow_turn_history_page(
         connection: &mut DB::Connection, run_id: &str, namespace: &str, mut cursor: HistoryCursor,
-        size: i64, response: &mut Value,
+        size: i64, cursor_key: &str, response: &mut Value,
     ) -> Result<()> {
         let snapshot = cursor.snapshot;
         let (mut events, event_next) = Self::history_page_through(connection, run_id, cursor.event_after, size, snapshot.history_sequence).await?;
@@ -216,7 +219,7 @@ where
         response["history_events"] = json!(events);
         response["workflow_task_turns"] = json!(projected_turns);
         response["workflow_task_turn_inputs"] = json!(inputs);
-        response["next_history_page_token"] = if more { json!(cursor.token()?) } else { Value::Null };
+        response["next_history_page_token"] = if more { json!(cursor.token(cursor_key)?) } else { Value::Null };
         Ok(())
     }
 

@@ -3843,7 +3843,7 @@ where
                 task_payload = json!({});
             }
             let tracked = if kind == "workflow" && self.record_workflow_turns {
-                use super::workflow_turns::{CLAIM_ORDINAL, CLAIM_SNAPSHOT, Claim, ENROLLMENT};
+                use super::workflow_turns::{CLAIM_CURSOR_KEY, CLAIM_ORDINAL, CLAIM_SNAPSHOT, Claim, ENROLLMENT};
                 let enrolled_at_start = task_payload[ENROLLMENT] == true;
                 match Self::record_workflow_turn_claim(tx, &run, &task_id, enrolled_at_start).await? {
                     Claim::Legacy => None,
@@ -3851,8 +3851,10 @@ where
                         task_payload[CLAIM_ORDINAL] = json!(turn.turn_sequence);
                         let last = DB::number(&run, "last_history_sequence")?;
                         let snapshot = Self::workflow_turn_history_snapshot(tx, &run_id, turn.turn_sequence, last).await?;
+                        let cursor_key = super::worker_incarnations::token().await?;
                         task_payload[CLAIM_SNAPSHOT] = json!(snapshot);
-                        Some((turn, snapshot))
+                        task_payload[CLAIM_CURSOR_KEY] = json!(cursor_key);
+                        Some((turn, snapshot, cursor_key))
                     }
                     Claim::OtherWriter => continue,
                 }
@@ -4016,7 +4018,7 @@ where
                 }
             } else {
                 claim["workflow_task_attempt"] = json!(attempt);
-                if let Some((turn, _)) = &tracked {
+                if let Some((turn, _, _)) = &tracked {
                     claim["workflow_task_turn"] = json!(turn);
                 }
                 if allow_ordered_condition_open {
@@ -4128,10 +4130,10 @@ where
                     } else {
                         0
                     };
-                    if let Some((_, snapshot)) = tracked {
+                    if let Some((_, snapshot, key)) = tracked {
                         let cursor = super::workflow_turns::HistoryCursor::new(&task_id, attempt, snapshot);
                         let size = page.unwrap_or(super::history_pages::HistoryPages::default().default);
-                        Self::write_workflow_turn_history_page(&mut **tx, &run_id, self.namespace.as_ref(), cursor, size, &mut claim).await?;
+                        Self::write_workflow_turn_history_page(&mut **tx, &run_id, self.namespace.as_ref(), cursor, size, &key, &mut claim).await?;
                         snapshot.write_budget(tx.history_budget, &mut claim);
                     } else {
                         let (mut events, next) = match page {
@@ -4355,11 +4357,25 @@ where
         let token = &body["next_history_page_token"];
         let mut response = json!({"task_id":task_id,"workflow_task_attempt":body["workflow_task_attempt"]});
         if let Some(snapshot) = payload.get(super::workflow_turns::CLAIM_SNAPSHOT) {
-            let latest = serde_json::from_value(snapshot.clone())?;
+            use super::workflow_turns::{CLAIM_CURSOR_KEY, HistoryCursor, HistorySnapshot};
+            let mut snapshot: HistorySnapshot = serde_json::from_value(snapshot.clone())?;
+            let key = text(&payload, CLAIM_CURSOR_KEY)?;
             let attempt = DB::number(&task, "attempt_count")?;
-            let cursor = super::workflow_turns::HistoryCursor::read(task_id, attempt, latest, token)?;
+            // Scope opening and cancellation delivery use the legacy start
+            // token to request a fresh view under the same live lease.
+            if token == "MA==" {
+                let run = Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1")
+                    .bind(&run_id).fetch_one(&mut *tx).await?;
+                let last = DB::number(&run, "last_history_sequence")?;
+                snapshot = Self::workflow_turn_history_snapshot(&mut tx, &run_id, snapshot.turn_sequence, last).await?;
+            }
+            let cursor = if token.is_null() || token == "MA==" {
+                HistoryCursor::new(task_id, attempt, snapshot)
+            } else {
+                HistoryCursor::read(task_id, attempt, snapshot.turn_sequence, token, key)?
+            };
             let snapshot = cursor.snapshot;
-            Self::write_workflow_turn_history_page(&mut tx, &run_id, &namespace, cursor, size, &mut response).await?;
+            Self::write_workflow_turn_history_page(&mut tx, &run_id, &namespace, cursor, size, key, &mut response).await?;
             snapshot.write_budget(tx.history_budget, &mut response);
         } else {
             let after = super::http::decode_cursor(token.as_str());
