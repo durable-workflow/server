@@ -1,5 +1,9 @@
-# Inputs are the barrier-wait records, the temporary runner witness, and the
-# PostgreSQL log. The two outputs contain timestamps, backend IDs and labels.
+# Inputs are barrier waits, the runner witness, runner phase intervals and the
+# PostgreSQL log. The outputs contain timestamps, backend IDs and fixed labels.
+BEGIN {
+    print "time_utc\tbackend_pid\ttrace_available\tactive_phases\tactive_intervals\tincomplete_intervals" > phases
+}
+
 FILENAME == ARGV[1] {
     if (split($0, record, "\t") == 3) lagging[record[3]] = 1
     next
@@ -21,6 +25,20 @@ FILENAME == ARGV[2] {
     next
 }
 
+FILENAME == ARGV[3] {
+    if (split($0, record, "\t") != 4 || record[2] !~ /^[0-9]+$/ ||
+        record[3] !~ /^(create|open-runtime|explicit-drop|teardown)$/) next
+    id = record[2]
+    if (record[4] == "start") {
+        phase_start[id] = record[1]
+        operation[id] = record[3]
+        has_phases = 1
+    } else if (record[4] == "finish" && operation[id] == record[3]) {
+        phase_finish[id] = record[1]
+    }
+    next
+}
+
 function client_source(connected, timezone, address) {
     # Leave observations at the coarse timestamp boundaries unattributed.
     # A Docker network address may be reused after its container exits.
@@ -28,6 +46,29 @@ function client_source(connected, timezone, address) {
         connected <= runner_start || connected >= runner_end ||
         !has_runner_address || address == "") return "unattributed"
     return address in runner_addresses ? "rust-test-runner" : "other-client"
+}
+
+function record_active_phases(connected, backend_id, id, active, incomplete, labels) {
+    # A connection can overlap several integration tests. Report the candidates
+    # without inferring which operation made the connection.
+    active = incomplete = 0
+    delete active_operation
+    for (id in phase_start) {
+        if (connected <= phase_start[id]) continue
+        if (!(id in phase_finish)) {
+            incomplete++
+            continue
+        }
+        if (connected >= phase_finish[id]) continue
+        active_operation[operation[id]] = 1
+        active++
+    }
+    labels = (active_operation["create"] ? "create " : "") \
+        (active_operation["open-runtime"] ? "open-runtime " : "") \
+        (active_operation["explicit-drop"] ? "explicit-drop " : "") \
+        (active_operation["teardown"] ? "teardown " : "")
+    sub(/ $/, "", labels)
+    printf "%s\t%s\t%s\t%s\t%d\t%d\n", connected, backend_id, has_phases ? "yes" : "no", labels, active, incomplete > phases
 }
 
 $1 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/ &&
@@ -42,6 +83,7 @@ $2 ~ /^[0-9:.]+$/ && $3 ~ /^[-+A-Za-z0-9:]+$/ && $4 ~ /^\[[0-9]+\]$/ {
             address = $8 ~ /^host=/ ? substr($8, 6) : ""
             source = client_source($1 " " substr($2, 1, 8), $3, address)
             printf "%s %s %s\t%s\t%s\n", $1, $2, $3, pid, source > sources
+            if (source == "rust-test-runner") record_active_phases($1 " " $2, pid)
         } else if ($7 == "authenticated:") phase = "authenticated"
         else if ($7 == "authorized:") phase = "authorized"
     } else if ($5 == "LOG:" && $6 == "disconnection:") {
