@@ -140,6 +140,15 @@ class WorkerCommandContractAdmissionTest extends TestCase
             ->assertJsonPath('command_contract.queries', []);
     }
 
+    public function test_registration_normalizes_portable_parameter_metadata_in_the_admission_snapshot(): void
+    {
+        $vectors = json_decode(file_get_contents(resource_path('platform-protocol-specs/worker-command-declaration-vectors.json')), true, flags: JSON_THROW_ON_ERROR);
+        $this->registerDeclaration(['workflow_command_contracts' => [self::TYPE => $vectors['declaration']]]);
+        $contract = $this->startAndObserve('portable-parameters')['command_contract'];
+        $this->assertSame($vectors['expected_queries'], $contract['queries']);
+        $this->assertSame($vectors['expected_query_contracts'], $contract['query_contracts']);
+    }
+
     #[DataProvider('mismatchedRegistrations')]
     public function test_empty_declaration_requires_the_selected_worker_scope(array $extra, string $namespace): void
     {
@@ -188,6 +197,8 @@ class WorkerCommandContractAdmissionTest extends TestCase
             'null handler' => [['signal_contracts' => [null]]],
             'missing handler name' => [['query_contracts' => [[]]]],
             'invalid handler name' => [['update_contracts' => [['name' => 17]]]],
+            'overlong command name' => [['signals' => [str_repeat('é', 256)]]],
+            'overlong handler name' => [['signal_contracts' => [['name' => str_repeat('é', 256)]]]],
         ];
     }
 

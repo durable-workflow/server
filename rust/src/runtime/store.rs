@@ -2608,7 +2608,7 @@ where
         let supplied_contracts = body
             .get("workflow_command_contracts")
             .map(|contracts| {
-                super::worker_contracts::normalize(contracts, &body["supported_workflow_types"])
+                super::worker_contracts::normalize_supplied(contracts, &body["supported_workflow_types"])
             })
             .transpose()?;
         let token = super::worker_incarnations::token().await?;

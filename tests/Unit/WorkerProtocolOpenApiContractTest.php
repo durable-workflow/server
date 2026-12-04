@@ -52,6 +52,51 @@ class WorkerProtocolOpenApiContractTest extends TestCase
         }
     }
 
+    public function test_registration_accepts_workflow_command_declarations_and_legacy_omission(): void
+    {
+        $schema = OpenApiSchema::fromFile(dirname(__DIR__, 2).'/resources/platform-protocol-specs/worker-protocol-api.openapi.yaml');
+        $ref = '#/components/schemas/WorkerRegistrationRequest';
+        $request = [
+            'task_queue' => 'ledger',
+            'runtime' => 'go',
+            'supported_workflow_types' => ['Ledger'],
+            'capability_manifest' => (object) array_fill_keys(['local_activities', 'worker_sessions', 'sticky_execution'],
+                (object) ['supported' => false, 'minimum_protocol_version' => '1.18']),
+        ];
+        $schema->assertReferenceMatches($ref, (object) $request);
+        $declaration = (object) [
+            'queries' => ['balance'],
+            'signals' => ['posted'],
+            'updates' => ['transfer'],
+            'update_validators' => ['transfer'],
+            'query_contracts' => [(object) ['name' => 'balance', 'parameters' => []]],
+            'signal_contracts' => [(object) ['name' => 'posted']],
+            'update_contracts' => [(object) ['name' => 'transfer', 'parameters' => [(object) [
+                'name' => 'amount', 'position' => 0, 'type' => 'int', 'required' => true,
+            ]]]],
+        ];
+        $vectors = json_decode(file_get_contents(dirname(__DIR__, 2).'/resources/platform-protocol-specs/worker-command-declaration-vectors.json'), flags: JSON_THROW_ON_ERROR);
+        $longest = str_repeat('é', 255);
+        foreach ([null, [], (object) [], (object) ['Ledger' => []],
+            (object) ['Ledger' => (object) []], (object) ['Ledger' => $declaration],
+            (object) ['Ledger' => $vectors->declaration],
+            (object) ['Ledger' => (object) ['signals' => [$longest], 'signal_contracts' => [(object) ['name' => $longest]]]]] as $contracts) {
+            $schema->assertReferenceMatches($ref, (object) ($request + ['workflow_command_contracts' => $contracts]));
+        }
+        foreach ([true, ['Ledger'], (object) ['Ledger' => null], (object) ['Ledger' => (object) ['signals' => 'posted']],
+            (object) ['Ledger' => (object) ['query_contracts' => [(object) ['parameters' => []]]]],
+            (object) ['Ledger' => (object) ['signals' => [$longest.'é']]],
+            (object) ['Ledger' => (object) ['signal_contracts' => [(object) ['name' => $longest.'é']]]],
+            (object) ['Ledger' => (object) ['queries' => ['   ']]]] as $contracts) {
+            try {
+                $schema->assertReferenceMatches($ref, (object) ($request + ['workflow_command_contracts' => $contracts]));
+                $this->fail('Invalid command declarations passed schema validation.');
+            } catch (AssertionFailedError $error) {
+                $this->assertStringNotContainsString('Invalid command declarations passed schema validation.', $error->getMessage());
+            }
+        }
+    }
+
     public function test_workflow_claims_publish_an_additive_observation_clock(): void
     {
         $schema = OpenApiSchema::fromFile(dirname(__DIR__, 2).'/resources/platform-protocol-specs/worker-protocol-api.openapi.yaml');
