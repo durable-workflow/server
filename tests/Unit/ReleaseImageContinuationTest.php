@@ -6,7 +6,6 @@ namespace Tests\Unit;
 
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
-use Symfony\Component\Yaml\Yaml;
 
 final class ReleaseImageContinuationTest extends TestCase
 {
@@ -30,28 +29,6 @@ final class ReleaseImageContinuationTest extends TestCase
 #!/usr/bin/env sh
 set -eu
 printf '%s\n' "$*" >> "$CALL_LOG"
-if [ "$1" = pull ]; then
-    counter="$CALL_LOG-${DOCKER_DEFAULT_PLATFORM##*/}"
-    count=0
-    if [ -f "$counter" ]; then count=$(cat "$counter"); fi
-    count=$((count + 1))
-    printf '%s\n' "$count" > "$counter"
-    if [ "$STATE" = pull_permanent ] || { [ "$STATE" = pull_transient ] && [ "$count" -lt 3 ]; }; then
-        echo '500 Internal Server Error' >&2
-        exit 1
-    fi
-    store="$CALL_LOG-store-${3##*:}"
-    if [ -f "$store" ] && [ "$(cat "$store")" != "$DOCKER_DEFAULT_PLATFORM" ]; then
-        echo "cannot overwrite digest ${3##*@}" >&2
-        exit 1
-    fi
-    printf '%s\n' "$DOCKER_DEFAULT_PLATFORM" > "$store"
-    exit 0
-fi
-if [ "$1" = run ]; then
-    if [ "$STATE" = trust_failure ]; then echo 'trust assertion failed' >&2; exit 1; fi
-    exit 0
-fi
 if [ "$1" = manifest ] && [ "$2" = inspect ]; then
     printf '{"schemaVersion":2}\n'
     exit 0
@@ -235,139 +212,6 @@ SH);
         ]));
         self::assertSame(0, $result['status'], $result['text']);
         self::assertStringContainsString('image_digest='.self::DIGEST, $result['output']);
-    }
-
-    public function test_workflow_wires_continuation_to_all_normal_verification_gates(): void
-    {
-        $workflow = Yaml::parse(file_get_contents(dirname(__DIR__, 2).'/.github/workflows/release.yml'));
-        self::assertArrayHasKey('existing_image_digest', $workflow['on']['workflow_dispatch']['inputs']);
-        self::assertFalse($workflow['on']['workflow_dispatch']['inputs']['existing_image_digest']['required']);
-        $job = $workflow['jobs']['publish'];
-        self::assertSame('dockerhub', $job['environment']);
-        self::assertSame(['contents' => 'write', 'packages' => 'write'], $job['permissions']);
-        $steps = array_column($job['steps'], null, 'name');
-        foreach (['Resolve shared release image cache', 'Refuse replacement of published release images',
-            'Start exact image build timer', 'Build and push exact image tags'] as $producer) {
-            self::assertSame("\${{ steps.release_publish.outputs.verification_only != 'true' }}", $steps[$producer]['if']);
-        }
-        foreach (['Verify published image trust stores' => 'RELEASE_IMAGE',
-            'Verify bare image first-run readiness' => 'DW_SERVER_IMAGE',
-            'Verify source-free Compose bootstrap' => 'DW_SERVER_IMAGE',
-            'Verify published image database TLS and certificate refusals' => 'TLS_TEST_IMAGE',
-            'Verify published protocol catalog convergence' => 'SERVER_IMAGE'] as $name => $image) {
-            self::assertStringContainsString('@${{ steps.exact.outputs.image_digest }}', $steps[$name]['env'][$image]);
-            self::assertStringContainsString('success()', $steps[$name]['if']);
-            self::assertArrayNotHasKey('continue-on-error', $steps[$name]);
-        }
-        self::assertSame('${{ steps.release_publish.outputs.existing_image_digest }}', $steps['Verify exact image publication']['env']['EXPECTED_IMAGE_DIGEST']);
-        self::assertSame('${{ steps.exact.outputs.image_digest }}', $steps['Promote rolling image aliases']['env']['VERIFIED_IMAGE_DIGEST']);
-        $names = array_keys($steps);
-        $guard = $steps['Recheck immutable release identities before promotion'];
-        self::assertLessThan(array_search('Promote rolling image aliases', $names, true), array_search('Recheck immutable release identities before promotion', $names, true));
-        self::assertArrayNotHasKey('if', $guard);
-        self::assertSame('${{ steps.exact.outputs.image_digest }}', $guard['env']['EXPECTED_IMAGE_DIGEST']);
-        self::assertStringContainsString('scripts/ci/verify-release-tag-source.sh', $guard['run']);
-        self::assertStringContainsString('scripts/ci/verify-release-exact-images.sh', $guard['run']);
-        self::assertStringContainsString("needs.publish.result == 'success'", $workflow['jobs']['publish-chart']['if']);
-    }
-
-    public static function trustPullOutcomes(): array
-    {
-        return [
-            'transient pulls recover on both platforms' => ['pull_transient', 0, 6, 2],
-            'permanent pull failure stops without trust execution' => ['pull_permanent', 1, 3, 0],
-            'trust content failure is never retried' => ['trust_failure', 1, 1, 1],
-        ];
-    }
-
-    #[DataProvider('trustPullOutcomes')]
-    public function test_only_pulls_are_retried_and_trust_uses_the_cached_digest(string $state, int $status, int $pulls, int $runs): void
-    {
-        $result = $this->runTrustStep(['STATE' => $state]);
-        self::assertSame($status, $result['status'], $result['text']);
-        self::assertSame($pulls, substr_count($result['calls'], 'pull --quiet'));
-        self::assertSame($runs, substr_count($result['calls'], 'run --rm'));
-        if ($runs > 0) {
-            self::assertSame($runs, substr_count($result['calls'], '--pull never'));
-            self::assertSame($runs, substr_count($result['calls'], '--network none'));
-        }
-        if ($status === 0) {
-            self::assertSame(3, (int) file_get_contents($this->directory.'/calls-amd64'));
-            self::assertSame(3, (int) file_get_contents($this->directory.'/calls-arm64'));
-        }
-    }
-
-    public function test_mock_reproduces_the_same_index_cross_platform_overwrite(): void
-    {
-        $result = $this->runProcess(['bash', '-c', <<<'SH'
-set -e
-DOCKER_DEFAULT_PLATFORM=linux/amd64 docker pull --quiet "$RELEASE_IMAGE"
-DOCKER_DEFAULT_PLATFORM=linux/arm64 docker pull --quiet "$RELEASE_IMAGE"
-SH], ['RELEASE_IMAGE' => 'durableworkflow/server@'.self::DIGEST]);
-        self::assertSame(1, $result['status']);
-        self::assertStringContainsString('cannot overwrite digest '.self::DIGEST, $result['text']);
-    }
-
-    public function test_trust_runs_both_verified_children_without_overwriting_the_local_index(): void
-    {
-        $result = $this->runTrustStep();
-        self::assertSame(0, $result['status'], $result['text']);
-        self::assertStringContainsString('buildx imagetools inspect --raw durableworkflow/server@'.self::DIGEST, $result['calls']);
-        foreach (['linux/amd64' => self::AMD64, 'linux/arm64' => self::ARM64] as $platform => $digest) {
-            self::assertStringContainsString('pull --quiet durableworkflow/server@'.$digest, $result['calls']);
-            self::assertStringContainsString('run --rm --pull never --platform '.$platform.' --network none --entrypoint server-verify-trust durableworkflow/server@'.$digest, $result['calls']);
-        }
-        self::assertStringNotContainsString('pull --quiet durableworkflow/server@'.self::DIGEST, $result['calls']);
-        self::assertSame(2, substr_count($result['calls'], 'pull --quiet'));
-        self::assertSame(2, substr_count($result['calls'], 'run --rm'));
-    }
-
-    public static function invalidTrustIndexes(): iterable
-    {
-        $amd64 = ['mediaType' => 'application/vnd.oci.image.manifest.v1+json', 'digest' => self::AMD64,
-            'platform' => ['os' => 'linux', 'architecture' => 'amd64']];
-        $arm64 = ['mediaType' => 'application/vnd.oci.image.manifest.v1+json', 'digest' => self::ARM64,
-            'platform' => ['os' => 'linux', 'architecture' => 'arm64']];
-        yield 'missing amd64' => [[$arm64]];
-        yield 'missing arm64' => [[$amd64]];
-        yield 'wrong operating system' => [[$amd64, array_replace($arm64, ['platform' => ['os' => 'windows', 'architecture' => 'arm64']])]];
-        yield 'wrong architecture' => [[$amd64, array_replace($arm64, ['platform' => ['os' => 'linux', 'architecture' => 's390x']])]];
-        yield 'foreign attestation is not an arm64 child' => [[$amd64, array_replace($arm64, ['platform' => ['os' => 'unknown', 'architecture' => 'unknown']])]];
-        yield 'ambiguous platform' => [[$amd64, $arm64, $arm64]];
-        yield 'invalid child digest' => [[$amd64, array_replace($arm64, ['digest' => 'latest'])]];
-        yield 'nested index is not a platform image' => [[$amd64, array_replace($arm64, ['mediaType' => 'application/vnd.oci.image.index.v1+json'])]];
-    }
-
-    #[DataProvider('invalidTrustIndexes')]
-    public function test_unverified_platform_selection_fails_before_any_pull_or_trust(array $manifests): void
-    {
-        $result = $this->runTrustStep(['INDEX_JSON' => json_encode(['manifests' => $manifests], JSON_THROW_ON_ERROR)]);
-        self::assertNotSame(0, $result['status']);
-        self::assertStringNotContainsString('pull --quiet', $result['calls']);
-        self::assertStringNotContainsString('run --rm', $result['calls']);
-    }
-
-    public function test_mutable_trust_reference_fails_before_registry_or_container_access(): void
-    {
-        $result = $this->runTrustStep(['RELEASE_IMAGE' => 'durableworkflow/server:latest']);
-        self::assertSame(1, $result['status']);
-        self::assertSame('', $result['calls']);
-    }
-
-    private function runTrustStep(array $environment = []): array
-    {
-        $workflow = Yaml::parse(file_get_contents(dirname(__DIR__, 2).'/.github/workflows/release.yml'));
-        $steps = array_column($workflow['jobs']['publish']['steps'], null, 'name');
-        $step = $steps['Verify published image trust stores'];
-        $script = $this->directory.'/trust.sh';
-        file_put_contents($script, $step['run']);
-
-        return $this->runProcess(['bash', $script], array_replace([
-            'RELEASE_IMAGE_PLATFORMS' => 'linux/amd64,linux/arm64',
-            'RELEASE_IMAGE' => 'durableworkflow/server@'.self::DIGEST,
-            'DW_PULL_ATTEMPTS' => $step['env']['DW_PULL_ATTEMPTS'] ?? '3',
-            'DW_PULL_BACKOFF_SECONDS' => '0',
-        ], $environment));
     }
 
     private function context(array $overrides = []): array

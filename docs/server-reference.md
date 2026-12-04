@@ -299,21 +299,24 @@ operator runbook, and rehearsal expectations live in
 git clone https://github.com/durable-workflow/server.git
 cd server
 
-# Copy environment config
-cp .env.example .env
-
-# Start the server with all dependencies
-docker compose up -d
+# Start Native with a local development credential
+export DW_AUTH_TOKEN=dev-token
+docker compose up -d --wait
 
 # Verify
 curl http://localhost:8080/api/health
 curl http://localhost:8080/api/ready
 ```
 
-Compose runs a one-shot `bootstrap` service before the API and worker
-containers start. That service calls the image's `server-bootstrap` command,
-which runs migrations and seeds the default namespace.
-The long-running `server`, `worker`, and `scheduler` services each pin
+Use Docker Compose v2.20 or later. The default project
+`durable-workflow-server-native-dev` uses the published Native stack and creates
+its own volumes. Native starts after the MySQL schema preparation services
+finish. To migrate an existing PHP database, follow the
+[Native takeover runbook](rust-server-upgrade-takeover.md).
+
+The historical source harness uses `docker-compose.php-source.yml` explicitly.
+It runs the PHP `bootstrap` service before the API and worker containers start.
+The long-running PHP `server`, `worker`, and `scheduler` services each pin
 `DW_SERVER_TOPOLOGY_SHAPE` and `DW_SERVER_PROCESS_CLASS` so
 `GET /api/cluster/info` reports the role class you actually launched during
 local split-role testing.
@@ -882,6 +885,22 @@ variants under `/api/workflows/{id}/runs/{runId}/...` are available for
 signal, query, update, cancel, terminate, repair, and archive; they only forward
 when `{runId}` is the current run and reject historical-run commands with `409`
 and `reason: "historical_run_command_rejected"`.
+
+#### Advancing an ordinary retry
+
+When `GET /api/cluster/info` reports `capabilities.targeted_workflow_retry_repair`,
+send the scheduled task's `retry_task_id` and a caller-chosen `request_id` to
+the workflow repair endpoint. The request advances only that ready ordinary
+fault retry on the current active run. Its response reports `repair_dispatched`
+when the task became available or `repair_not_needed` when it was no longer
+eligible. The command receipt records the action and workers replay the original
+workflow history when they claim the retry.
+
+Resend the same request using the same acting principal and run target to read
+the original command receipt with `retained: true`. A request ID reused for a
+different retry or target returns `409 request_id_conflict`. Use a new request
+ID to advance a subsequent retry. Lease recovery and generic repair keep their
+existing endpoints and behavior.
 
 #### Signal-with-start
 
@@ -2877,7 +2896,7 @@ Workflow runtime tuning uses `DW_*` environment variables. Database settings
 such as the `DB_*` TLS inputs above retain Laravel's configuration boundary.
 `config/dw-contract.php` is the authoritative machine-checkable contract;
 CI (`tests/Unit/EnvContractTest.php`) diffs it against `.env.example`,
-`docker-compose.yml`, and `k8s/secret.yaml` so the three surfaces cannot
+`docker-compose.php-source.yml`, and `k8s/secret.yaml` so the three surfaces cannot
 drift. The Docker entrypoint runs `php artisan env:audit` at boot and
 logs a warning for any unknown `DW_*` variable and any legacy
 `WORKFLOW_*` / `ACTIVITY_*` name that still resolves.

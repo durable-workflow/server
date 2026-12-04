@@ -124,6 +124,63 @@ async fn ordinary_retry_survives_restarts_with_routing_attempts_and_original_his
 }
 
 #[tokio::test]
+async fn targeted_retry_repair_advances_one_task_and_retains_the_receipt() {
+    let database = TestDatabase::new().await;
+    let first_runtime = database.open().await.unwrap();
+    let second_runtime = database.open().await.unwrap();
+    let a = router(first_runtime.clone());
+    let b = router(second_runtime.clone());
+    register(&a, "retry-repair-worker", json!(["echo"]), json!([])).await;
+    let started = start(&a, "targeted-retry").await;
+    let first = poll(&a, "retry-repair-worker", "workflow").await;
+    let report = report(&a, &first, failure(&first)).await;
+    assert_eq!(report.0, StatusCode::OK, "{}", report.1);
+    let retry = report.1["next_task_id"].as_str().unwrap();
+    // Leave enough delay for the concurrent control-plane calls on slow CI.
+    let delay = match &database {
+        TestDatabase::Sqlite(_) => "UPDATE workflow_tasks SET available_at=strftime('%Y-%m-%d %H:%M:%f', 'now', '+2 minutes') WHERE status='ready'",
+        TestDatabase::Postgres { .. } => "UPDATE workflow_tasks SET available_at=(CURRENT_TIMESTAMP AT TIME ZONE 'UTC') + INTERVAL '2 minutes' WHERE status='ready'",
+        TestDatabase::MySql { .. } => "UPDATE workflow_tasks SET available_at=UTC_TIMESTAMP(6) + INTERVAL 2 MINUTE WHERE status='ready'",
+    };
+    database.execute(delay).await;
+    let prefix = run_history(&a, &started["workflow_id"], &started["run_id"]).await;
+    let path = format!("/api/workflows/targeted-retry/runs/{}/repair", started["run_id"].as_str().unwrap());
+    let repair = json!({"request_id":"retry-after-deploy", "retry_task_id":retry});
+
+    let missing_key = request(&a, "POST", &path, json!({"retry_task_id":retry})).await;
+    assert_eq!(missing_key.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let other = request(&a, "POST", &path, json!({"request_id":"old-task", "retry_task_id":first["task_id"]})).await;
+    assert_eq!((other.0, &other.1["outcome"]), (StatusCode::OK, &json!("repair_not_needed")), "{}", other.1);
+    assert!(poll(&a, "retry-repair-worker", "workflow").await.is_null());
+
+    let (one, two) = tokio::join!(request(&a, "POST", &path, repair.clone()), request(&b, "POST", &path, repair.clone()));
+    let (recorded, retained) = if one.1["retained"] == false { (one, two) } else { (two, one) };
+    assert_eq!((recorded.0, &recorded.1["outcome"]), (StatusCode::OK, &json!("repair_dispatched")), "{}", recorded.1);
+    assert_eq!(recorded.1["retry_task_id"], retry);
+    assert_eq!(recorded.1["target_scope"], "run");
+    assert_eq!(recorded.1["requested_run_id"], started["run_id"]);
+    assert_eq!((retained.0, &retained.1["retained"]), (StatusCode::OK, &json!(true)), "{}", retained.1);
+    assert_eq!(retained.1["command_id"], recorded.1["command_id"]);
+    assert_eq!(retained.1["command_sequence"], recorded.1["command_sequence"]);
+
+    let conflict = request(&b, "POST", &path, json!({"request_id":"retry-after-deploy", "retry_task_id":first["task_id"]})).await;
+    assert_eq!((conflict.0, &conflict.1["reason"]), (StatusCode::CONFLICT, &json!("request_id_conflict")), "{}", conflict.1);
+    let next = poll(&b, "retry-repair-worker", "workflow").await;
+    assert_eq!(next["task_id"], retry);
+    assert_eq!(next["workflow_task_attempt"], 2);
+    assert_eq!(run_history(&b, &started["workflow_id"], &started["run_id"]).await, prefix);
+    let completed = finish_task(&b, &next, json!([{"type":"complete_workflow","result":envelope(Payload::Long(9))}])).await;
+    assert_eq!(completed.0, StatusCode::OK, "{}", completed.1);
+    let receipt = request(&a, "POST", &path, repair).await;
+    assert_eq!((receipt.0, &receipt.1["retained"]), (StatusCode::OK, &json!(true)), "{}", receipt.1);
+    assert_eq!(receipt.1["command_id"], recorded.1["command_id"]);
+    assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_commands WHERE command_type='repair'").await, 2);
+    first_runtime.close().await;
+    second_runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
 async fn duplicate_failures_from_two_runtimes_create_one_retry() {
     let database = TestDatabase::new().await;
     let one = database.open().await.unwrap();

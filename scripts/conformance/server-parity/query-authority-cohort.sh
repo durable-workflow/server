@@ -7,6 +7,8 @@ test -n "${RESOURCE_SCOPE:?Set the owning isolated network}"
 docker network inspect "$RESOURCE_SCOPE" >/dev/null
 profile=tests/Fixtures/ServerParityProfiles/query-authority/artifacts.json
 image=$(jq -r '.server.image' "$profile")
+# Pull before the timed client runs so registry delays cannot consume their budget.
+bash scripts/ci/pull-images.sh "$(jq -r '.client_images.python' "$profile")"
 rust_image=mirror.gcr.io/library/rust@sha256:ba81bc3eaa4422af576c0262515d96b0111a628a6ccc2c86557cf55c9a4bbee0
 state=parity-query-authority-state
 evidence=parity-evidence/query-authority

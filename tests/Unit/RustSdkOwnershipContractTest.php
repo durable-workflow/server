@@ -10,7 +10,7 @@ final class RustSdkOwnershipContractTest extends TestCase
     public function test_server_release_has_no_rust_crate_publication_surface(): void
     {
         $root = dirname(__DIR__, 2);
-        $workflow = $this->read('.github/workflows/release.yml');
+        $workflow = $this->read('.github/workflows/native-release.yml');
 
         $this->assertDirectoryDoesNotExist($root.'/sdk-rust');
         $this->assertFileDoesNotExist($root.'/.github/workflows/rust-sdk.yml');
@@ -27,10 +27,10 @@ final class RustSdkOwnershipContractTest extends TestCase
         }
 
         foreach ([
-            'name: Build and push Docker image',
+            'name: Build and push linux/amd64 by digest only',
             'docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a',
-            'scripts/ci/verify-release-exact-images.sh',
-            'name: release-image-publish-evidence',
+            'scripts/ci/native-release-publish.sh',
+            "name: Attest the index's build provenance in GHCR",
         ] as $imageReleaseContract) {
             $this->assertStringContainsString($imageReleaseContract, $workflow);
         }

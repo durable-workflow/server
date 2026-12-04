@@ -22,7 +22,7 @@
 |      environment that is not in `vars`, and for every legacy name that
 |      still resolves. This catches typos and silent-drop renames.
 |
-|   4. CI diffs this contract against `.env.example`, `docker-compose.yml`,
+|   4. CI diffs this contract against `.env.example`, `docker-compose.php-source.yml`,
 |      and `k8s/secret.yaml` via `tests/Unit/EnvContractTest.php` so the
 |      three surfaces cannot drift.
 |

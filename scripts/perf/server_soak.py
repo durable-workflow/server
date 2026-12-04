@@ -610,7 +610,7 @@ def compose_command(project: str, *args: str) -> list[str]:
     root = Path(__file__).resolve().parents[2]
     configured = os.environ.get("DW_PERF_COMPOSE_FILES", "")
     files = configured.split(":") if configured else [
-        str(root / "docker-compose.yml"),
+        str(root / "docker-compose.php-source.yml"),
         str(root / "scripts/perf/standard-workflow.compose.yml"),
     ]
     return ["docker", "compose", "-p", project, *(part for path in files for part in ("-f", path)), *args]

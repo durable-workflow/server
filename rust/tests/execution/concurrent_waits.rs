@@ -2,6 +2,77 @@
 //! published PHP lets a run hold any number of signal and condition waits,
 //! each resolved by its own signal.
 use super::*;
+use std::{collections::BTreeMap, sync::mpsc, thread, time::Duration};
+
+/// The fixture drops its database synchronously. Observe it on a separate
+/// thread so the test still exercises exactly the same teardown.
+fn observe_postgres_teardown(
+    database: &TestDatabase,
+) -> Option<(tokio::sync::oneshot::Sender<()>, thread::JoinHandle<Value>)> {
+    let TestDatabase::Postgres { options, .. } = database else {
+        return None;
+    };
+    let name = options.get_database()?.to_owned();
+    let maintenance = options.as_ref().clone().database("postgres");
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    let (ready, started) = mpsc::channel();
+    let worker = thread::Builder::new().spawn(move || {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+            return json!({"status": "observer_runtime_unavailable"});
+        };
+        runtime.block_on(async {
+            let Ok(Ok(mut connection)) = tokio::time::timeout(
+                Duration::from_secs(2),
+                maintenance.connect(),
+            ).await else {
+                return json!({"status": "observer_connection_unavailable"});
+            };
+            let _ = ready.send(());
+            let mut interval = tokio::time::interval(Duration::from_millis(250));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let limit = tokio::time::sleep(Duration::from_secs(90));
+            tokio::pin!(limit);
+            let mut waits = BTreeMap::new();
+            let mut reads = 0;
+            let mut sqlstate = None;
+            let status = loop {
+                tokio::select! {
+                    _ = &mut stopped => break "finished",
+                    _ = &mut limit => break "observer_deadline",
+                    _ = interval.tick() => {}
+                }
+                let sample = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+                    "SELECT CASE WHEN query LIKE 'DROP DATABASE%' THEN 'drop_database'
+                         ELSE 'terminate_connections' END, wait_event_type, wait_event
+                     FROM pg_stat_activity
+                     WHERE pid <> pg_backend_pid() AND state = 'active'
+                       AND (query LIKE 'DROP DATABASE%' OR query LIKE 'SELECT pg_terminate_backend(%')
+                       AND strpos(query, $1) > 0",
+                ).bind(&name).fetch_all(&mut connection);
+                let rows = match tokio::time::timeout(Duration::from_millis(750), sample).await {
+                    Ok(Ok(rows)) => rows,
+                    Ok(Err(error)) => {
+                        sqlstate = error.as_database_error().and_then(|error| error.code())
+                            .map(|code| code.into_owned());
+                        break "observer_query_failed";
+                    }
+                    Err(_) => break "observer_query_timed_out",
+                };
+                reads += 1;
+                for row in rows {
+                    *waits.entry(row).or_insert(0) += 1;
+                }
+            };
+            let waits: Vec<_> = waits.into_iter().map(|((operation, wait_type, event), count)| {
+                json!({"operation": operation, "wait_type": wait_type, "event": event, "samples": count})
+            }).collect();
+            json!({"status": status, "sqlstate": sqlstate, "reads": reads, "waits": waits})
+        })
+    }).ok()?;
+    // A missing observer does not affect the fixture's assertions or cleanup.
+    let _ = started.recv_timeout(Duration::from_secs(2));
+    Some((stop, worker))
+}
 
 fn kinds(history: &Value) -> Vec<String> {
     history.as_array().unwrap().iter().map(|event| event["event_type"].as_str().unwrap().to_owned()).collect()
@@ -515,8 +586,10 @@ async fn timer_fired(app: &Router, run: &Value) {
 // completion. Only a timeout that fired after the signal arrived does.
 #[tokio::test]
 async fn a_stale_fired_condition_wait_does_not_excuse_an_unapplied_signal() {
+    let started_at = std::time::Instant::now();
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
+    let database_setup = started_at.elapsed();
     register(&app, "stale-worker", json!(["echo"]), json!([])).await;
     let run = start(&app, "stale-condition").await;
     let task = poll(&app, "stale-worker", "workflow").await;
@@ -524,7 +597,9 @@ async fn a_stale_fired_condition_wait_does_not_excuse_an_unapplied_signal() {
         {"type":"open_condition_wait","condition_key":"stale","timeout_seconds":1},
     ])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let wait_started_at = std::time::Instant::now();
     timer_fired(&app, &run).await;
+    let condition_timer_wait = wait_started_at.elapsed();
     let fired = next_task(&app, "stale-worker").await;
     let (status, body) = finish_task(&app, &fired, json!([{"type":"open_condition_wait","condition_key":"live"}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -538,6 +613,28 @@ async fn a_stale_fired_condition_wait_does_not_excuse_an_unapplied_signal() {
     assert_eq!(delivered["signal_name"], "x", "{delivered}");
     let (status, body) = finish_task(&app, &delivered, json!([timer()])).await;
     assert_eq!((status, body["reason"].clone()), (StatusCode::CONFLICT, json!("signal_wait_mismatch")), "{body}");
+    let observer = observe_postgres_teardown(&database);
+    let teardown_started_at = std::time::Instant::now();
+    drop(app);
+    let app_drop = teardown_started_at.elapsed();
+    let database_drop_started_at = std::time::Instant::now();
+    drop(database);
+    let database_drop = database_drop_started_at.elapsed();
+    let teardown = teardown_started_at.elapsed();
+    println!(
+        "execution control timing stale condition wait: database_setup_ms={} condition_timer_wait_ms={} app_drop_ms={} database_drop_ms={} teardown_ms={} total_ms={}",
+        database_setup.as_millis(),
+        condition_timer_wait.as_millis(),
+        app_drop.as_millis(),
+        database_drop.as_millis(),
+        teardown.as_millis(),
+        started_at.elapsed().as_millis(),
+    );
+    if let Some((stop, worker)) = observer {
+        let _ = stop.send(());
+        let report = worker.join().unwrap_or_else(|_| json!({"status": "observer_panicked"}));
+        println!("execution control PostgreSQL teardown waits: {report}");
+    }
 }
 
 // The open-wait view and the "already opened" check read the same

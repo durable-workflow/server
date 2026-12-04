@@ -261,7 +261,7 @@ jq -n --arg mode "$([[ -n "$PUBLISHED_SERVER_IMAGE" ]] && echo published || echo
   '{mode:$mode,image:$image,image_id:$image_id,php_version:$php_version,server_source_sha:$server_source_sha,runner_sha:$runner_sha}' \
   > "$ARTIFACT_DIR/server-image.json"
 
-compose_files=("$ROOT_DIR/docker-compose.yml" "$OVERRIDE_FILE" "$ROOT_DIR/scripts/perf/standard-workflow.compose.yml")
+compose_files=("$ROOT_DIR/docker-compose.php-source.yml" "$OVERRIDE_FILE" "$ROOT_DIR/scripts/perf/standard-workflow.compose.yml")
 if [[ -n "$PUBLISHED_SERVER_IMAGE" ]]; then
   compose_files+=("$PUBLISHED_OVERRIDE_FILE")
 fi

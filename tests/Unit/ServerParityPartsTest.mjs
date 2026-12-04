@@ -168,7 +168,7 @@ for (const [name, key] of [['mysql-execution', 'Compare three runtimes'], ['post
 test('the database bootstraps run the native suites only in the native-tests parts', () => {
   const postgres = steps(job('postgres-storage')).find(step => step.name.startsWith('Bootstrap published '));
   assert.match(postgres.text, /-e DW_PARITY_PART -e DW_EXECUTION_SHARDS \\\n/);
-  assert.match(postgres.text, /'case "\$DW_PARITY_PART" in native-tests\) shard=1 suffix= ;; native-tests-b\) shard=2 suffix=-b ;; \*\) shard= ;; esac; set -o pipefail; if \[ "\$DW_PARITY_PART" = native-tests \]; then cargo test [^']*runtime::postgres::tests::qualification_[^']* > \/evidence\/postgres-tests\.txt \|\| exit 1; fi; if \[ -n "\$shard" \]; then [^']*cargo test --locked --offline --test execution -- --exact --nocapture --test-threads=2 \$\(cat \/evidence\/execution-shard\$suffix\.txt\) > \/evidence\/postgres-execution-tests\$suffix\.txt \|\| exit 1; fi; case "\$DW_PARITY_PART" in native-tests\|native-tests-b\) cargo build --locked --offline ;; \*\) test -x \/target\/debug\/durable-workflow-server ;; esac'/);
+  assert.match(postgres.text, /"\$\{NATIVE_RUST_IMAGE\}" -c \\\n\s+'\n\s+set -o pipefail/);
   const mysql = steps(job('mysql-execution')).find(step => step.name.startsWith('Bootstrap published '));
   assert.match(mysql.text, /-e DW_PARITY_PART -e DW_EXECUTION_SHARDS \\\n/);
   // native-tests runs the database suite and the first half of the execution
@@ -199,7 +199,8 @@ for (const [family, sharded] of [
     assert.ok(entries.filter(entry => !sharded.includes(entry.label)).every(entry => !entry.execution_shards && !entry.part));
     // The selection the bootstrap runs: list, sort bytewise, deal round-robin.
     const bootstrap = steps(block).find(step => step.name.startsWith('Bootstrap published ')).text;
-    const selection = /cargo test --locked --offline --test execution -- --list --format terse \| sed -n "s\/: test\\\$\/\/p" \| LC_ALL=C sort \| tee \/evidence\/execution-listed-tests\.txt \| awk -v count="\$DW_EXECUTION_SHARDS" -v shard="\$shard" "([^"]+)" > \/evidence\/execution-shard\$suffix\.txt && test -s \/evidence\/execution-shard\$suffix\.txt && /.exec(bootstrap);
+    assert.match(bootstrap, /cargo test --locked --offline --test execution -- --list --format terse\s*\|\s*sed -n "s\/: test\\\$\/\/p" \| LC_ALL=C sort \| tee /);
+    const selection = /awk -v count="\$DW_EXECUTION_SHARDS" -v shard="\$shard" "([^"]+)"/.exec(bootstrap);
     assert.ok(selection, 'the execution tests are selected by the listed round-robin');
     const names = Array.from({length: 489}, (_, index) => `suite::test_${String(index).padStart(3, '0')}`);
     const deal = (shard, count) => {
@@ -231,9 +232,9 @@ if (process.env.DW_SELECTION_FAIL === kind) process.exit(7);
 if (kind === 'list') process.stdout.write(process.env.DW_SELECTION_LIST);
 `, {mode: 0o755});
   const bootstrap = steps(job('postgres-storage')).find(step => step.name.startsWith('Bootstrap published '));
-  const literal = /^\s+'(case .*; esac)'$/m.exec(bootstrap.text)?.[1];
+  const literal = /"\$\{NATIVE_RUST_IMAGE\}" -c \\\n\s+'([^']+)'/.exec(bootstrap.text)?.[1];
   assert.ok(literal);
-  const script = literal.replaceAll('/evidence', '"$DW_SELECTION_EVIDENCE"')
+  const script = literal.replace('evidence=/evidence', 'evidence="$DW_SELECTION_EVIDENCE"')
     .replaceAll('/target/debug/durable-workflow-server', '"$DW_SELECTION_BINARY"');
   const names = ['suite::z', 'suite::b', 'suite::a', 'suite::x', 'suite::c'];
   const run = (part, {fail = '', empty = false} = {}) => {
@@ -257,6 +258,15 @@ if (kind === 'list') process.stdout.write(process.env.DW_SELECTION_LIST);
     const selectedNames = readFileSync(join(half.evidence, `execution-shard${index === 0 ? '' : '-b'}.txt`), 'utf8')
       .trim().split('\n');
     assert.deepEqual(executions[0].slice(executions[0].indexOf('--test-threads=2') + 1), selectedNames);
+    const rows = readFileSync(join(half.evidence, 'postgres-native-timings.tsv'), 'utf8').trim().split('\n');
+    assert.equal(rows.shift(), 'stage\telapsed_seconds\texit_code');
+    const stages = rows.map(line => {
+      const [stage, seconds, status] = line.split('\t');
+      assert.match(seconds, /^\d+$/);
+      assert.equal(status, '0');
+      return stage;
+    });
+    assert.deepEqual(stages, [...(index === 0 ? ['qualification'] : []), 'list_and_build', 'execution', 'build_server']);
     return selectedNames;
   });
   assert.deepEqual(selected, [['suite::a', 'suite::c', 'suite::z'], ['suite::b', 'suite::x']]);

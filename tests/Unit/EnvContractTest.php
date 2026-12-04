@@ -9,7 +9,7 @@ use PHPUnit\Framework\TestCase;
 /**
  * Enforces the DW_* operator-facing contract described in
  * config/dw-contract.php. These assertions catch drift between the
- * contract, config/server.php, docker-compose.yml, k8s/secret.yaml, and
+ * contract, config/server.php, docker-compose.php-source.yml, k8s/secret.yaml, and
  * .env.example.
  */
 class EnvContractTest extends TestCase
@@ -130,7 +130,7 @@ class EnvContractTest extends TestCase
 
     public function test_docker_compose_uses_only_dw_or_framework_names(): void
     {
-        $source = file_get_contents(self::$repoRoot.'/docker-compose.yml');
+        $source = file_get_contents(self::$repoRoot.'/docker-compose.php-source.yml');
         $this->assertNotFalse($source);
 
         // Only audit container runtime env vars (under an `environment:`
@@ -150,7 +150,7 @@ class EnvContractTest extends TestCase
                     $this->assertArrayHasKey(
                         $name,
                         self::$contract['vars'],
-                        "docker-compose.yml references {$name} which is not in the contract",
+                        "docker-compose.php-source.yml references {$name} which is not in the contract",
                     );
 
                     continue;
@@ -165,7 +165,7 @@ class EnvContractTest extends TestCase
         $this->assertSame(
             [],
             $violations,
-            'docker-compose.yml still defines legacy runtime env keys; rename to DW_*: '
+            'docker-compose.php-source.yml still defines legacy runtime env keys; rename to DW_*: '
             .implode(', ', array_unique($violations)),
         );
     }
@@ -288,7 +288,7 @@ class EnvContractTest extends TestCase
 
     public function test_local_docker_compose_pins_topology_identity_for_long_running_services(): void
     {
-        $source = file_get_contents(self::$repoRoot.'/docker-compose.yml');
+        $source = file_get_contents(self::$repoRoot.'/docker-compose.php-source.yml');
         $this->assertNotFalse($source);
 
         foreach ([
@@ -300,7 +300,7 @@ class EnvContractTest extends TestCase
             $this->assertStringContainsString(
                 $needle,
                 $source,
-                "docker-compose.yml must contain {$needle} so local role surfaces match the running service class",
+                "docker-compose.php-source.yml must contain {$needle} so local role surfaces match the running service class",
             );
         }
     }

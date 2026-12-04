@@ -35,90 +35,8 @@ class ReleaseImagePublishWorkflowContractTest extends TestCase
         $this->assertStringContainsString('verify-container-logging.mjs', $this->read('scripts/smoke-published-first-run.sh'));
     }
 
-    public function test_release_publish_job_is_guarded_before_registry_login(): void
+    public function test_current_php_dependencies_are_audited_in_ci(): void
     {
-        $workflow = $this->read('.github/workflows/release.yml');
-
-        foreach ([
-            'scripts/ci/validate-release-image-publish.sh',
-            'scripts/ci/sync-source-release.mjs --root release-source --check',
-            'scripts/ci/resolve-workflow-package-authority.php',
-            'DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}',
-            'DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}',
-            'GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}',
-            'push: true',
-        ] as $needle) {
-            $this->assertStringContainsString($needle, $workflow);
-        }
-
-        $parsedWorkflow = Yaml::parse($workflow);
-        $this->assertIsArray($parsedWorkflow);
-        // Retired (server#1002): PHP Server 2.11.8 is final. No tag starts the
-        // workflow, and its publish job never runs, so it never loads the
-        // registry logins or contents: write.
-        $this->assertSame(false, $parsedWorkflow['jobs']['publish']['if'] ?? null);
-        $triggers = $parsedWorkflow['on'] ?? $parsedWorkflow[true] ?? null;
-        $this->assertIsArray($triggers);
-        $this->assertSame(['workflow_dispatch'], array_keys($triggers));
-
-        $guardOffset = strpos($workflow, 'Validate release publish context and credentials');
-        $dockerHubLoginOffset = strpos($workflow, 'Log in to Docker Hub');
-        $ghcrLoginOffset = strpos($workflow, 'Log in to GHCR');
-        $pushOffset = strpos($workflow, '- name: Build and push');
-
-        $this->assertIsInt($guardOffset);
-        $this->assertIsInt($dockerHubLoginOffset);
-        $this->assertIsInt($ghcrLoginOffset);
-        $this->assertIsInt($pushOffset);
-        $this->assertLessThan($dockerHubLoginOffset, $guardOffset);
-        $this->assertLessThan($ghcrLoginOffset, $guardOffset);
-        $this->assertLessThan($pushOffset, $guardOffset);
-    }
-
-    public function test_release_workflow_resolves_locked_workflow_package_before_docker_work(): void
-    {
-        $workflow = $this->read('.github/workflows/release.yml');
-
-        $this->assertStringContainsString('Resolve locked workflow package authority', $workflow);
-        $this->assertStringContainsString('id: workflow', $workflow);
-        $this->assertStringContainsString('scripts/ci/resolve-workflow-package-authority.php', $workflow);
-        $this->assertStringContainsString('COMPOSER_JSON_PATH: release-source/composer.json', $workflow);
-        $this->assertStringContainsString('WORKFLOW_PACKAGE_REF=${{ steps.workflow.outputs.ref }}', $workflow);
-        $this->assertStringNotContainsString('Get latest workflow package version', $workflow);
-        $this->assertStringNotContainsString('LATEST_TAG=$(git ls-remote', $workflow);
-        $this->assertStringNotContainsString('Select compatible workflow package version', $workflow);
-
-        $selectorOffset = strpos($workflow, 'Resolve locked workflow package authority');
-        $qemuOffset = strpos($workflow, 'Set up QEMU');
-        $buildxOffset = strpos($workflow, 'Set up Docker Buildx');
-        $buildOffset = strpos($workflow, 'Build and push exact image tags');
-
-        $this->assertIsInt($selectorOffset);
-        $this->assertIsInt($qemuOffset);
-        $this->assertIsInt($buildxOffset);
-        $this->assertIsInt($buildOffset);
-        $this->assertLessThan($qemuOffset, $selectorOffset);
-        $this->assertLessThan($buildxOffset, $selectorOffset);
-        $this->assertLessThan($buildOffset, $selectorOffset);
-    }
-
-    public function test_php_security_audits_fail_before_release_publication(): void
-    {
-        $workflow = Yaml::parse($this->read('.github/workflows/release.yml'));
-        $steps = $workflow['jobs']['publish']['steps'];
-        $auditIndex = array_search('Audit immutable PHP release dependencies', array_column($steps, 'name'), true);
-        $loginIndex = array_search('Log in to Docker Hub', array_column($steps, 'name'), true);
-
-        $this->assertIsInt($auditIndex);
-        $this->assertIsInt($loginIndex);
-        $this->assertLessThan($loginIndex, $auditIndex);
-        $this->assertSame(
-            'sh scripts/ci/audit-immutable-release.sh release-source',
-            $steps[$auditIndex]['run'],
-        );
-        $this->assertArrayNotHasKey('continue-on-error', $steps[$auditIndex]);
-        $this->assertArrayNotHasKey('if', $steps[$auditIndex]);
-
         $feature = Yaml::parse($this->read('.github/workflows/phpunit-feature.yml'));
         $audits = array_values(array_filter(
             $feature['jobs']['preflight']['steps'],
@@ -128,32 +46,6 @@ class ReleaseImagePublishWorkflowContractTest extends TestCase
         $this->assertSame('docker run --rm --user "$(id -u):$(id -g)" -e COMPOSER_HOME=/tmp/composer -v "$PWD:/app:ro" -w /app composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee audit --locked --no-interaction', $audits[0]['run']);
         $this->assertArrayNotHasKey('continue-on-error', $audits[0]);
         $this->assertArrayNotHasKey('if', $audits[0]);
-    }
-
-    public function test_release_workflow_passes_workflow_package_commit_to_image_and_evidence(): void
-    {
-        $workflow = $this->read('.github/workflows/release.yml');
-
-        foreach ([
-            'dev.durable-workflow.workflow.package=durable-workflow/workflow',
-            'dev.durable-workflow.release.tag=${{ steps.release_publish.outputs.tag }}',
-            'dev.durable-workflow.release.run-id=${{ github.run_id }}',
-            'dev.durable-workflow.release.run-attempt=${{ github.run_attempt }}',
-            'dev.durable-workflow.workflow.source=${{ steps.workflow.outputs.source }}',
-            'dev.durable-workflow.workflow.version=${{ steps.workflow.outputs.ref }}',
-            'dev.durable-workflow.workflow.commit=${{ steps.workflow.outputs.commit }}',
-            'WORKFLOW_PACKAGE_SOURCE=${{ steps.workflow.outputs.source }}',
-            'WORKFLOW_PACKAGE_REF=${{ steps.workflow.outputs.ref }}',
-            'WORKFLOW_PACKAGE_COMMIT=${{ steps.workflow.outputs.commit }}',
-            'WORKFLOW_PACKAGE_SOURCE: ${{ steps.workflow.outputs.source }}',
-            'WORKFLOW_PACKAGE_REF: ${{ steps.workflow.outputs.ref }}',
-            'WORKFLOW_PACKAGE_COMMIT: ${{ steps.workflow.outputs.commit }}',
-        ] as $needle) {
-            $this->assertStringContainsString($needle, $workflow);
-        }
-
-        $this->assertStringNotContainsString('WORKFLOW_PACKAGE_REF: 2.0.0-alpha.218', $workflow);
-        $this->assertStringNotContainsString('WORKFLOW_PACKAGE_COMMIT: 289421c3e5ca65f9c8e3baaa2b8e0ff4f5836b1f', $workflow);
     }
 
     public function test_dockerfile_refreshes_composer_metadata_for_selected_workflow_package(): void
@@ -207,7 +99,6 @@ class ReleaseImagePublishWorkflowContractTest extends TestCase
     public function test_source_admission_can_fetch_the_landed_commit_without_weakening_release_provenance(): void
     {
         $dockerfile = $this->read('Dockerfile');
-        $releaseWorkflow = $this->read('.github/workflows/release.yml');
         $replayWorkflow = $this->read('.github/workflows/replay-query-concurrent-http.yml');
         $helmWorkflow = $this->read('.github/workflows/helm-chart-checks.yml');
         $helmSmoke = $this->read('scripts/helm-chart-kind-smoke.sh');
@@ -233,7 +124,6 @@ class ReleaseImagePublishWorkflowContractTest extends TestCase
             '--build-arg "WORKFLOW_PACKAGE_QUALIFICATION_REF=${WORKFLOW_PACKAGE_QUALIFICATION_REF}"',
             $helmSmoke,
         );
-        $this->assertStringNotContainsString('WORKFLOW_PACKAGE_QUALIFICATION_REF', $releaseWorkflow);
     }
 
     public function test_dockerfile_cannot_replace_workflow_checkout_with_forged_provenance(): void
@@ -416,7 +306,7 @@ class ReleaseImagePublishWorkflowContractTest extends TestCase
         $this->assertStringContainsString('FROM composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee AS composer', $dockerfile);
         $this->assertStringContainsString('FROM node:22.23.4-bookworm-slim@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d AS node', $dockerfile);
         $this->assertDoesNotMatchRegularExpression('/composer:2(?:\s|$)/m', $dockerfile);
-        $this->assertDoesNotMatchRegularExpression('/^FROM (?!php@sha256:)[^@\s]+(?:\s|$)/m', preg_replace('/^FROM (composer|base) AS .+$/m', '', $dockerfile));
+        $this->assertDoesNotMatchRegularExpression('/^FROM (?!php@sha256:)[^@\s]+(?:\s|$)/m', preg_replace('/^FROM (?:(?:composer|base) AS .+|scratch AS dwf_composer_trust)$/m', '', $dockerfile));
 
         $composerVerify = strpos($dockerfile, 'RUN sh /usr/local/lib/server-trust/verify-trust.sh system');
         $clone = strpos($dockerfile, 'git clone --depth 1');
@@ -437,24 +327,11 @@ class ReleaseImagePublishWorkflowContractTest extends TestCase
         $this->assertStringContainsString("'emSign ECC Root CA - G3': 0", $node);
         $this->assertStringContainsString('major === 22 && (minor > 23 || (minor === 23 && patch >= 4))', $node);
         $this->assertStringContainsString("version_compare(\$match[1], '2.10.3', '<')", $composer);
-        // CI reruns the checks on the PR's base image and on every published
-        // architecture before the release smoke tests use the image.
-        $release = $this->read('.github/workflows/release.yml');
         $phpunit = $this->read('.github/workflows/phpunit-feature.yml');
         $this->assertStringContainsString(
             'docker run --rm --network none --entrypoint server-verify-trust durable-workflow-server-phpunit-base',
             $phpunit,
         );
-        $exact = strpos($release, 'Verify exact image publication');
-        $trust = strpos($release, 'Verify published image trust stores');
-        $firstRun = strpos($release, 'Verify bare image first-run readiness');
-        foreach ([$exact, $trust, $firstRun] as $offset) {
-            $this->assertIsInt($offset);
-        }
-        $this->assertLessThan($trust, $exact);
-        $this->assertLessThan($firstRun, $trust);
-        $this->assertStringContainsString('--platform "$platform" --network none', $release);
-        $this->assertStringContainsString('--entrypoint server-verify-trust "$platform_image"', $release);
 
         foreach ([
             'count /etc/ssl/certs/ca-certificates.crt',
@@ -509,7 +386,7 @@ class ReleaseImagePublishWorkflowContractTest extends TestCase
         }
 
         foreach ([
-            'docker-compose.yml',
+            'docker-compose.php-source.yml',
             'docker-compose.small-cluster.yml',
         ] as $path) {
             $source = $this->read($path);
@@ -557,44 +434,6 @@ class ReleaseImagePublishWorkflowContractTest extends TestCase
         $this->assertLessThan($updateOffset, $prepareOffset);
         $this->assertLessThan($installOffset, $updateOffset);
         $this->assertLessThan($installOffset, $removeOffset);
-    }
-
-    public function test_release_workflow_pins_the_composer_authority_ref_and_commit(): void
-    {
-        $workflow = $this->read('.github/workflows/release.yml');
-
-        $this->assertStringContainsString('WORKFLOW_PACKAGE_SOURCE: ${{ steps.workflow.outputs.source }}', $workflow);
-        $this->assertStringContainsString('WORKFLOW_PACKAGE_REF: ${{ steps.workflow.outputs.ref }}', $workflow);
-        $this->assertStringContainsString('WORKFLOW_PACKAGE_COMMIT: ${{ steps.workflow.outputs.commit }}', $workflow);
-        $this->assertStringContainsString('scripts/ci/resolve-workflow-package-authority.php', $workflow);
-        $this->assertStringNotContainsString('Select compatible workflow package version', $workflow);
-    }
-
-    public function test_manual_release_rerun_retains_the_requested_commit_at_each_publication_boundary(): void
-    {
-        $workflow = $this->read('.github/workflows/release.yml');
-
-        foreach ([
-            'release_commit:',
-            "description: 'Full source commit for the existing immutable release tag'",
-            'REQUESTED_COMMIT: ${{ github.event_name == \'workflow_dispatch\' && inputs.release_commit || \'\' }}',
-            'Verify immutable release tag at publication boundary',
-            '&& inputs.release_commit || steps.release_source.outputs.commit }}',
-            'scripts/ci/verify-release-tag-source.sh',
-            'Create the source GitHub Release',
-        ] as $needle) {
-            $this->assertStringContainsString($needle, $workflow);
-        }
-
-        $tagGuardOffset = strpos($workflow, 'Verify immutable release tag at publication boundary');
-        $buildOffset = strpos($workflow, 'Build and push exact image tags');
-        $releaseOffset = strpos($workflow, 'Create the source GitHub Release');
-
-        $this->assertIsInt($tagGuardOffset);
-        $this->assertIsInt($buildOffset);
-        $this->assertIsInt($releaseOffset);
-        $this->assertLessThan($buildOffset, $tagGuardOffset);
-        $this->assertLessThan($releaseOffset, $buildOffset);
     }
 
     public function test_release_publisher_retries_an_initial_transient_view_before_creating_an_absent_release(): void
@@ -850,55 +689,6 @@ SH);
         }
     }
 
-    public function test_release_uses_protected_tooling_with_the_immutable_source_tree(): void
-    {
-        $workflow = Yaml::parseFile($this->repoRoot.'/.github/workflows/release.yml');
-        $steps = [];
-        foreach ($workflow['jobs']['publish']['steps'] as $step) {
-            if (isset($step['name'])) {
-                $steps[$step['name']] = $step;
-            }
-        }
-
-        $tooling = $steps['Check out trusted release tooling'];
-        $source = $steps['Check out immutable release source'];
-        $identity = $steps['Resolve exact source identity'];
-        $sourceRelease = $steps['Resolve source release version'];
-        $selector = $steps['Resolve locked workflow package authority'];
-        $cache = $steps['Resolve shared release image cache'];
-        $build = $steps['Build and push exact image tags'];
-        $metadata = $steps['Extract exact image metadata'];
-
-        $this->assertSame('${{ github.sha }}', $tooling['with']['ref']);
-        $this->assertArrayNotHasKey('path', $tooling['with']);
-        $this->assertSame('release-source', $source['with']['path']);
-        $this->assertSame(
-            '${{ github.event_name == \'workflow_dispatch\' && format(\'refs/tags/{0}\', inputs.tag) || github.ref }}',
-            $source['with']['ref'],
-        );
-        $this->assertStringContainsString('git -C release-source rev-parse HEAD', $identity['run']);
-        $this->assertStringContainsString('git -C release-source rev-list', $identity['run']);
-        $this->assertStringContainsString('resources/release/source-release.json', $sourceRelease['run']);
-        $this->assertStringContainsString('sync-source-release.mjs --root release-source --check', $sourceRelease['run']);
-        $this->assertStringContainsString(
-            'sync-source-release.mjs --root release-source --print-legacy-server-version',
-            $sourceRelease['run'],
-        );
-        $this->assertStringNotContainsString('php -r', $sourceRelease['run']);
-        $this->assertSame(
-            '${{ steps.source_release.outputs.version }}',
-            $steps['Validate release publish context and credentials']['env']['SOURCE_RELEASE_VERSION'],
-        );
-        $this->assertSame('release-source/composer.json', $selector['env']['COMPOSER_JSON_PATH']);
-        $this->assertSame('release-source/composer.lock', $selector['env']['COMPOSER_LOCK_PATH']);
-        $this->assertSame('release-source', $cache['env']['RELEASE_IMAGE_CACHE_ROOT']);
-        $this->assertSame('release-source', $build['with']['context']);
-        $this->assertStringContainsString(
-            'org.opencontainers.image.revision=${{ steps.release_source.outputs.commit }}',
-            $metadata['with']['labels'],
-        );
-    }
-
     public function test_release_tag_source_guard_rejects_missing_wrong_and_moved_refs(): void
     {
         $plannedCommit = str_repeat('a', 40);
@@ -1101,7 +891,7 @@ SH);
             $this->read('app/Http/Controllers/Api/HealthController.php'),
         );
 
-        $compose = Yaml::parse($this->read('docker-compose.yml'));
+        $compose = Yaml::parse($this->read('docker-compose.php-source.yml'));
         $this->assertIsArray($compose);
         foreach (['bootstrap', 'server', 'worker', 'scheduler'] as $service) {
             $this->assertSame(
@@ -1131,356 +921,18 @@ SH);
         );
     }
 
-    public function test_release_workflow_promotes_rolling_aliases_only_after_current_tag_guard(): void
+    public function test_published_release_recovery_does_not_depend_on_the_live_docs_site(): void
     {
-        $workflow = $this->read('.github/workflows/release.yml');
-
-        $this->assertStringContainsString('Extract exact image metadata', $workflow);
-        $this->assertStringContainsString('Build and push exact image tags', $workflow);
-        $this->assertStringContainsString('continue-on-error: true', $workflow);
-        $this->assertStringContainsString('Verify exact image publication', $workflow);
-        $this->assertStringContainsString('BUILT_IMAGE_DIGEST: ${{ steps.build.outputs.digest }}', $workflow);
-        $this->assertStringContainsString('BUILT_IMAGE_METADATA: ${{ steps.build.outputs.metadata }}', $workflow);
-        $this->assertStringContainsString('RELEASE_COMMIT: ${{ steps.release_source.outputs.commit }}', $workflow);
-        $this->assertStringContainsString('RELEASE_RUN_ID: ${{ github.run_id }}', $workflow);
-        $this->assertStringContainsString('RELEASE_RUN_ATTEMPT: ${{ github.run_attempt }}', $workflow);
-        $this->assertStringContainsString('WORKFLOW_PACKAGE_REF: ${{ steps.workflow.outputs.ref }}', $workflow);
-        $this->assertStringContainsString('WORKFLOW_PACKAGE_COMMIT: ${{ steps.workflow.outputs.commit }}', $workflow);
-        $this->assertStringContainsString('scripts/ci/verify-release-exact-images.sh', $workflow);
-        $this->assertStringContainsString('scripts/ci/resolve-release-image-rolling-tags.sh', $workflow);
-        $this->assertStringContainsString("steps.exact.outputs.exact_publish_outcome == 'success'", $workflow);
-        $this->assertStringContainsString('steps.rolling.outputs.rolling_should_promote == \'true\'', $workflow);
-        $this->assertStringContainsString('scripts/ci/promote-release-image-rolling-tags.sh', $workflow);
-        $this->assertStringContainsString('scripts/ci/write-release-image-publish-evidence.sh', $workflow);
-        $this->assertStringContainsString('name: release-image-publish-evidence', $workflow);
-        $this->assertStringContainsString('if-no-files-found: error', $workflow);
-
-        $this->assertStringContainsString('type=semver,pattern={{version}}', $workflow);
-        $this->assertStringContainsString('latest=false', $workflow);
-        $this->assertStringNotContainsString('type=semver,pattern={{major}}.{{minor}}', $workflow);
-        $this->assertStringNotContainsString('type=semver,pattern={{major}}', $workflow);
-        $this->assertStringNotContainsString('type=raw,value=latest', $workflow);
-
-        $buildOffset = strpos($workflow, 'Build and push exact image tags');
-        $exactOffset = strpos($workflow, 'Verify exact image publication');
-        $resolveOffset = strpos($workflow, 'Resolve rolling image aliases');
-        $promoteOffset = strpos($workflow, 'Promote rolling image aliases');
-        $evidenceOffset = strpos($workflow, 'Write release image publish evidence');
-
-        $this->assertIsInt($buildOffset);
-        $this->assertIsInt($exactOffset);
-        $this->assertIsInt($resolveOffset);
-        $this->assertIsInt($promoteOffset);
-        $this->assertIsInt($evidenceOffset);
-        $this->assertLessThan($exactOffset, $buildOffset);
-        $this->assertLessThan($resolveOffset, $exactOffset);
-        $this->assertLessThan($promoteOffset, $resolveOffset);
-        $this->assertLessThan($evidenceOffset, $promoteOffset);
+        $workflow = $this->read('.github/workflows/published-release-recovery.yml');
+        $this->assertStringNotContainsString('docs-release-audit', $workflow);
+        $this->assertStringNotContainsString('check-docs-release-audit.sh', $workflow);
+        $this->assertStringNotContainsString('Classify live docs release readiness', $workflow);
     }
 
-    public function test_release_image_cache_is_shared_across_tags_and_invalidates_behavior_inputs(): void
+    public function test_catalog_runner_compares_the_public_and_published_catalogs(): void
     {
-        $tmpDir = sys_get_temp_dir().'/release-image-cache-'.bin2hex(random_bytes(4));
-        $this->assertTrue(mkdir($tmpDir.'/scripts/ci', recursive: true));
-
-        $dockerfile = <<<'DOCKERFILE'
-FROM composer:2 AS source
-ARG PHPREDIS_VERSION=6.3.0
-ARG PHPREDIS_COMMIT=df4fab2de7fc327c54c94a13af2b9542e4fbd720
-FROM php:8.3-apache AS base
-ARG WORKFLOW_PACKAGE_SOURCE=https://github.com/durable-workflow/workflow.git
-ARG WORKFLOW_PACKAGE_REF=2.0.0-alpha.291
-ARG WORKFLOW_PACKAGE_COMMIT=518a27492d38bd92bca3e2bb91b9ccf82da9589b
-RUN printf '%s' "$WORKFLOW_PACKAGE_REF"
-FROM base AS production
-DOCKERFILE;
-        $dependencyFiles = [
-            'composer.json' => '{"require":{"php":"^8.2"}}',
-            'composer.lock' => '{"packages":[]}',
-            'scripts/ci/WorkflowPackageAuthority.php' => '<?php echo "authority";',
-            'scripts/ci/prepare-release-workflow-composer-metadata.php' => '<?php echo "metadata";',
-            'scripts/ci/resolve-workflow-package-authority.php' => '<?php echo "resolver";',
-        ];
-        file_put_contents($tmpDir.'/Dockerfile', $dockerfile);
-        foreach ($dependencyFiles as $path => $contents) {
-            file_put_contents($tmpDir.'/'.$path, $contents);
-        }
-
-        $dockerBin = $tmpDir.'/docker';
-        $dockerScript = <<<'SH'
-#!/usr/bin/env sh
-set -eu
-image="$4"
-case "$image" in
-    composer:2) prefix="1" ;;
-    php:8.3-apache) prefix="2" ;;
-    *) exit 1 ;;
-esac
-manifest_change="${MOCK_MANIFEST_CHANGE:-0}"
-amd64_change="${MOCK_AMD64_CHANGE:-0}"
-arm64_change="${MOCK_ARM64_CHANGE:-0}"
-printf '{"digest":"sha256:%s","manifests":[{"digest":"sha256:%s","platform":{"os":"linux","architecture":"amd64"}},{"digest":"sha256:%s","platform":{"os":"linux","architecture":"arm64"}}]}\n' \
-    "${prefix}${manifest_change}$(printf 'a%.0s' $(seq 1 62))" \
-    "${prefix}${amd64_change}$(printf 'b%.0s' $(seq 1 62))" \
-    "${prefix}${arm64_change}$(printf 'c%.0s' $(seq 1 62))"
-SH;
-        file_put_contents($dockerBin, $dockerScript);
-        chmod($dockerBin, 0755);
-
-        $baseEnv = [
-            'RELEASE_IMAGE_CACHE_ROOT' => $tmpDir,
-            'RELEASE_IMAGE_PLATFORMS' => 'linux/amd64,linux/arm64',
-            'RELEASE_IMAGE_CACHE_IMAGE' => 'ghcr.io/durable-workflow/server',
-            'DOCKER' => $dockerBin,
-            'RELEASE_SOURCE_COMMIT' => str_repeat('a', 40),
-            'PHPREDIS_VERSION' => '6.3.0',
-            'PHPREDIS_COMMIT' => 'df4fab2de7fc327c54c94a13af2b9542e4fbd720',
-            'WORKFLOW_PACKAGE_SOURCE' => 'https://github.com/durable-workflow/workflow.git',
-            'WORKFLOW_PACKAGE_REF' => '2.0.0-alpha.291',
-            'WORKFLOW_PACKAGE_COMMIT' => '518a27492d38bd92bca3e2bb91b9ccf82da9589b',
-        ];
-
-        try {
-            $first = $this->resolveReleaseImageCache($baseEnv + ['RELEASE_TAG' => '0.2.676']);
-            $sibling = $this->resolveReleaseImageCache($baseEnv + ['RELEASE_TAG' => '0.2.677']);
-
-            $this->assertSame($first['identity'], $sibling['identity']);
-            $this->assertSame($first['ref'], $sibling['ref']);
-            $this->assertSame($first['cache_from'], $sibling['cache_from']);
-            $this->assertSame($first['cache_to'], $sibling['cache_to']);
-            $this->assertSame('linux/amd64,linux/arm64', $first['platforms']);
-            $this->assertSame('type=registry,ref='.$first['ref'], $first['cache_from']);
-            $this->assertSame(
-                'type=registry,ref='.$first['ref'].',mode=max,ignore-error=true',
-                $first['cache_to'],
-            );
-
-            $applicationSibling = $this->resolveReleaseImageCache([
-                'RELEASE_TAG' => '0.2.678',
-                'RELEASE_SOURCE_COMMIT' => str_repeat('d', 40),
-            ] + $baseEnv);
-            $this->assertNotSame($first['identity'], $applicationSibling['identity']);
-            $this->assertSame($first['ref'], $applicationSibling['ref']);
-            $this->assertSame($first['cache_from'], $applicationSibling['cache_from']);
-            $this->assertSame($first['cache_to'], $applicationSibling['cache_to']);
-
-            $platformChange = $this->resolveReleaseImageCache(
-                ['RELEASE_IMAGE_PLATFORMS' => 'linux/amd64'] + $baseEnv,
-            );
-            $this->assertNotSame($first['identity'], $platformChange['identity']);
-            $this->assertNotSame($first['ref'], $platformChange['ref']);
-
-            foreach ([
-                ['MOCK_MANIFEST_CHANGE' => '9'],
-                ['MOCK_AMD64_CHANGE' => '8'],
-                ['MOCK_ARM64_CHANGE' => '7'],
-                ['WORKFLOW_PACKAGE_SOURCE' => 'https://example.invalid/workflow.git'],
-                ['WORKFLOW_PACKAGE_REF' => '2.0.0-alpha.292'],
-                ['WORKFLOW_PACKAGE_COMMIT' => str_repeat('9', 40)],
-                ['PHPREDIS_VERSION' => '6.3.1'],
-                ['PHPREDIS_COMMIT' => str_repeat('8', 40)],
-            ] as $change) {
-                $changed = $this->resolveReleaseImageCache($change + $baseEnv);
-                $this->assertNotSame($first['identity'], $changed['identity']);
-                $this->assertSame($first['ref'], $changed['ref']);
-                $this->assertSame($first['cache_from'], $changed['cache_from']);
-                $this->assertSame($first['cache_to'], $changed['cache_to']);
-            }
-
-            file_put_contents($tmpDir.'/Dockerfile', str_replace(
-                'RUN printf',
-                'RUN echo cache-contract && printf',
-                $dockerfile,
-            ));
-            $dockerfileChange = $this->resolveReleaseImageCache($baseEnv);
-            $this->assertNotSame($first['identity'], $dockerfileChange['identity']);
-            $this->assertSame($first['ref'], $dockerfileChange['ref']);
-            file_put_contents($tmpDir.'/Dockerfile', $dockerfile);
-
-            foreach ($dependencyFiles as $path => $contents) {
-                file_put_contents($tmpDir.'/'.$path, $contents."\nchanged");
-                $dependencyChange = $this->resolveReleaseImageCache($baseEnv);
-                $this->assertNotSame($first['identity'], $dependencyChange['identity'], $path);
-                $this->assertSame($first['ref'], $dependencyChange['ref'], $path);
-                $this->assertSame($first['cache_from'], $dependencyChange['cache_from'], $path);
-                $this->assertSame($first['cache_to'], $dependencyChange['cache_to'], $path);
-                file_put_contents($tmpDir.'/'.$path, $contents);
-            }
-        } finally {
-            foreach (array_keys($dependencyFiles) as $path) {
-                @unlink($tmpDir.'/'.$path);
-            }
-            @unlink($tmpDir.'/Dockerfile');
-            @unlink($dockerBin);
-            @rmdir($tmpDir.'/scripts/ci');
-            @rmdir($tmpDir.'/scripts');
-            @rmdir($tmpDir);
-        }
-    }
-
-    public function test_release_image_cache_preserves_the_real_optional_qualification_argument(): void
-    {
-        $tmpDir = sys_get_temp_dir().'/release-image-cache-real-dockerfile-'.bin2hex(random_bytes(4));
-        $this->assertTrue(mkdir($tmpDir));
-        $dockerBin = $tmpDir.'/docker';
-        file_put_contents($dockerBin, <<<'SH'
-#!/usr/bin/env sh
-set -eu
-image="$4"
-case "$image" in
-    composer:2.10.3@sha256:*) prefix="1" ;;
-    node:22.23.4-bookworm-slim@sha256:*) prefix="3" ;;
-    php:8.3-apache|php@sha256:*) prefix="2" ;;
-    *) exit 1 ;;
-esac
-printf '{"digest":"sha256:%s","manifests":[{"digest":"sha256:%s","platform":{"os":"linux","architecture":"amd64"}},{"digest":"sha256:%s","platform":{"os":"linux","architecture":"arm64"}}]}\n' \
-    "${prefix}0$(printf 'a%.0s' $(seq 1 62))" \
-    "${prefix}0$(printf 'b%.0s' $(seq 1 62))" \
-    "${prefix}0$(printf 'c%.0s' $(seq 1 62))"
-SH);
-        chmod($dockerBin, 0755);
-
-        $baseEnv = [
-            'RELEASE_IMAGE_CACHE_ROOT' => $this->repoRoot,
-            'RELEASE_IMAGE_PLATFORMS' => 'linux/amd64,linux/arm64',
-            'RELEASE_IMAGE_CACHE_IMAGE' => 'ghcr.io/durable-workflow/server',
-            'DOCKER' => $dockerBin,
-            'RELEASE_SOURCE_COMMIT' => str_repeat('a', 40),
-            'PHPREDIS_VERSION' => '6.3.0',
-            'PHPREDIS_COMMIT' => 'df4fab2de7fc327c54c94a13af2b9542e4fbd720',
-            'WORKFLOW_PACKAGE_SOURCE' => 'https://github.com/durable-workflow/workflow.git',
-            'WORKFLOW_PACKAGE_REF' => '2.0.0-rc.31',
-            'WORKFLOW_PACKAGE_COMMIT' => 'a4ce321a31ba5f4d9c25964cde81109bf253c5aa',
-        ];
-
-        try {
-            $omitted = $this->resolveReleaseImageCache($baseEnv);
-            $explicitlyEmpty = $this->resolveReleaseImageCache([
-                'WORKFLOW_PACKAGE_QUALIFICATION_REF' => '',
-            ] + $baseEnv);
-            $qualified = $this->resolveReleaseImageCache([
-                'WORKFLOW_PACKAGE_QUALIFICATION_REF' => str_repeat('b', 40),
-            ] + $baseEnv);
-
-            $this->assertSame($omitted['identity'], $explicitlyEmpty['identity']);
-            $this->assertSame($omitted['ref'], $explicitlyEmpty['ref']);
-            $this->assertNotSame($omitted['identity'], $qualified['identity']);
-
-            foreach ([
-                'PHPREDIS_VERSION',
-                'PHPREDIS_COMMIT',
-                'WORKFLOW_PACKAGE_SOURCE',
-                'WORKFLOW_PACKAGE_REF',
-                'WORKFLOW_PACKAGE_COMMIT',
-            ] as $requiredArgument) {
-                $dockerfilePath = $tmpDir.'/Dockerfile-'.$requiredArgument;
-                $dockerfile = preg_replace(
-                    '/^ARG '.preg_quote($requiredArgument, '/').'=.*$/m',
-                    'ARG '.$requiredArgument,
-                    $this->read('Dockerfile'),
-                );
-                $this->assertIsString($dockerfile);
-                file_put_contents($dockerfilePath, $dockerfile);
-                $requiredEnv = $baseEnv;
-                unset($requiredEnv[$requiredArgument]);
-                $failed = $this->runScript('scripts/ci/resolve-release-image-cache.mjs', [
-                    'RELEASE_IMAGE_DOCKERFILE' => $dockerfilePath,
-                ] + $requiredEnv);
-                $this->assertNotSame(0, $failed['exitCode'], $requiredArgument);
-                $this->assertStringContainsString(
-                    "Docker build argument {$requiredArgument} must have an effective value.",
-                    $failed['stderr'],
-                    $requiredArgument,
-                );
-            }
-        } finally {
-            foreach (glob($tmpDir.'/Dockerfile-*') ?: [] as $dockerfilePath) {
-                @unlink($dockerfilePath);
-            }
-            @unlink($dockerBin);
-            @rmdir($tmpDir);
-        }
-    }
-
-    public function test_release_workflow_consumes_the_shared_cache_contract(): void
-    {
-        $workflow = Yaml::parseFile($this->repoRoot.'/.github/workflows/release.yml');
-        $publish = $workflow['jobs']['publish'];
-        $steps = [];
-        foreach ($publish['steps'] as $offset => $step) {
-            if (isset($step['id'])) {
-                $steps[$step['id']] = $step + ['offset' => $offset];
-            }
-        }
-
-        $this->assertSame(
-            ['linux/amd64', 'linux/arm64'],
-            explode(',', $workflow['env']['RELEASE_IMAGE_PLATFORMS']),
-        );
-        $this->assertSame('node scripts/ci/resolve-release-image-cache.mjs', $steps['cache']['run']);
-        $this->assertSame(
-            '${{ steps.release_source.outputs.commit }}',
-            $steps['cache']['env']['RELEASE_SOURCE_COMMIT'],
-        );
-        $this->assertLessThan($steps['build']['offset'], $steps['cache']['offset']);
-        $this->assertSame('${{ env.RELEASE_IMAGE_PLATFORMS }}', $steps['build']['with']['platforms']);
-        $this->assertTrue($steps['build']['with']['pull']);
-        $this->assertSame('${{ steps.cache.outputs.cache_from }}', $steps['build']['with']['cache-from']);
-        $this->assertSame('${{ steps.cache.outputs.cache_to }}', $steps['build']['with']['cache-to']);
-
-        preg_match_all(
-            '/^ARG\s+([A-Za-z_][A-Za-z0-9_]*)/m',
-            $this->read('Dockerfile'),
-            $dockerfileArgs,
-        );
-        preg_match_all(
-            '/^([A-Za-z_][A-Za-z0-9_]*)=/m',
-            $steps['build']['with']['build-args'],
-            $workflowArgs,
-        );
-        $this->assertContains('WORKFLOW_PACKAGE_QUALIFICATION_REF', $dockerfileArgs[1]);
-        $releaseDockerfileArgs = array_values(array_diff(
-            $dockerfileArgs[1],
-            ['WORKFLOW_PACKAGE_QUALIFICATION_REF'],
-        ));
-        sort($releaseDockerfileArgs);
-        sort($workflowArgs[1]);
-
-        $this->assertSame($releaseDockerfileArgs, $workflowArgs[1]);
-    }
-
-    public function test_release_workflows_do_not_depend_on_the_live_docs_site(): void
-    {
-        foreach ([
-            '.github/workflows/release.yml',
-            '.github/workflows/published-release-recovery.yml',
-        ] as $path) {
-            $workflow = $this->read($path);
-            $this->assertStringNotContainsString('docs-release-audit', $workflow);
-            $this->assertStringNotContainsString('check-docs-release-audit.sh', $workflow);
-            $this->assertStringNotContainsString('Classify live docs release readiness', $workflow);
-        }
-    }
-
-    public function test_release_workflow_verifies_public_catalog_convergence_before_advertising_the_image(): void
-    {
-        $workflow = $this->read('.github/workflows/release.yml');
         $runner = $this->read('scripts/ci/verify-release-protocol-catalog.sh');
         $verifier = $this->read('scripts/ci/verify-release-protocol-catalog.mjs');
-
-        foreach ([
-            'Verify published protocol catalog convergence',
-            'id: protocol_catalog',
-            'scripts/ci/verify-release-protocol-catalog.sh',
-            'PUBLIC_CATALOG_URL: https://durable-workflow.github.io/platform-protocol-specs.json',
-            'PROTOCOL_CATALOG_CONFORMANCE_EVIDENCE: release-protocol-catalog-conformance.json',
-            "steps.protocol_catalog.outputs.protocol_catalog_conformance_outcome == 'success'",
-            'release-protocol-catalog-conformance.json',
-            'release-protocol-catalog-bootstrap.log',
-            'release-protocol-catalog-server.log',
-        ] as $needle) {
-            $this->assertStringContainsString($needle, $workflow);
-        }
 
         foreach ([
             'DW_EXPOSE_PACKAGE_PROVENANCE=1',
@@ -1506,15 +958,6 @@ SH);
             $this->assertStringContainsString($needle, $verifier);
         }
 
-        $exactOffset = strpos($workflow, 'Verify exact image publication');
-        $catalogOffset = strpos($workflow, 'Verify published protocol catalog convergence');
-        $rollingOffset = strpos($workflow, 'Resolve rolling image aliases');
-
-        $this->assertIsInt($exactOffset);
-        $this->assertIsInt($catalogOffset);
-        $this->assertIsInt($rollingOffset);
-        $this->assertLessThan($catalogOffset, $exactOffset);
-        $this->assertLessThan($rollingOffset, $catalogOffset);
     }
 
     public function test_release_protocol_catalog_runner_bootstraps_before_discovery_with_shared_storage(): void
@@ -3605,47 +3048,6 @@ SH);
             @unlink($logPath);
             @rmdir($responsesPath);
             @rmdir($tmpDir);
-        }
-    }
-
-    /**
-     * @param  array<string, string>  $env
-     * @return array{identity:string, transport_scope:string, ref:string, platforms:string, cache_from:string, cache_to:string}
-     */
-    private function resolveReleaseImageCache(array $env): array
-    {
-        $outputFile = tempnam(sys_get_temp_dir(), 'release-image-cache-output-');
-        $this->assertIsString($outputFile);
-
-        try {
-            $result = $this->runScript('scripts/ci/resolve-release-image-cache.mjs', [
-                'GITHUB_OUTPUT' => $outputFile,
-            ] + $env);
-
-            $this->assertSame(0, $result['exitCode'], $result['stderr']);
-            $outputs = [];
-            foreach (file($outputFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $line) {
-                [$name, $value] = explode('=', $line, 2);
-                $outputs[$name] = $value;
-            }
-
-            $this->assertArrayHasKey('identity', $outputs);
-            $this->assertArrayHasKey('transport_scope', $outputs);
-            $this->assertArrayHasKey('ref', $outputs);
-            $this->assertArrayHasKey('platforms', $outputs);
-            $this->assertArrayHasKey('cache_from', $outputs);
-            $this->assertArrayHasKey('cache_to', $outputs);
-
-            return [
-                'identity' => $outputs['identity'],
-                'transport_scope' => $outputs['transport_scope'],
-                'ref' => $outputs['ref'],
-                'platforms' => $outputs['platforms'],
-                'cache_from' => $outputs['cache_from'],
-                'cache_to' => $outputs['cache_to'],
-            ];
-        } finally {
-            @unlink($outputFile);
         }
     }
 
