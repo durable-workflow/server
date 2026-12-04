@@ -22,7 +22,7 @@ is Laravel 13.44.1 or later:
 | [Task-output injection, GHSA-63hm-g96r-2m2q](https://github.com/laravel/framework/security/advisories/GHSA-63hm-g96r-2m2q) | The dependency is affected. No shipped application call to Laravel `Concurrency::run()` was found. The advisory requires that call path and a task that writes attacker-controlled output. |
 | [Numeric-parameter signed-URL injection, GHSA-6rv8-qj5v-p8ch](https://github.com/laravel/framework/security/advisories/GHSA-6rv8-qj5v-p8ch) | The dependency is affected. No shipped signed-URL generation path was found. The advisory requires application code to pass attacker-influenced numeric parameters into signed-URL generation. |
 | [Temporary signed-URL expiration bypass, GHSA-v5ch-g375-82r6](https://github.com/laravel/framework/security/advisories/GHSA-v5ch-g375-82r6) | The dependency is affected and the framework's signed storage routes are present. Exposure is conditional on obtaining or issuing a valid temporary signed URL and the advisory's request-parsing conditions. |
-| [Numeric-validation resource exhaustion, GHSA-c25c-x5r7-2v5m](https://github.com/advisories/GHSA-c25c-x5r7-2v5m) (added 4 December 2026) | The dependency is affected. The shipped worker API applies `numeric` validation to activity heartbeat progress (`current`, `total`) and to worker `process_metrics.cpu_percent` (`numeric`, `min:0`). Those routes require an authenticated worker or caller credential, so a credential holder could send extreme-exponent values to consume Server CPU or memory. No unauthenticated path was found. |
+| [Numeric-validation resource exhaustion, GHSA-c25c-x5r7-2v5m](https://github.com/advisories/GHSA-c25c-x5r7-2v5m) (added 4 December 2026) | The bundled Laravel version is in the affected range. Source review found no use of the affected validation rules in the shipped PHP Server application. Review any custom validation against the upstream advisory. |
 
 The frozen configuration enables local-disk serving. Laravel therefore
 registers signed `GET /storage/{path}` and `PUT /storage/{path}` routes even
@@ -43,8 +43,6 @@ native runtime. Until the PHP service is retired:
    Review extensions that generate signed routes or call Laravel Concurrency.
 3. Preserve a restorable backup of the database and external-payload storage.
    Keep every PHP role stopped during any migration that writes the database.
-4. Limit worker and API credentials to trusted workers. Apply request-size and
-   rate limits at ingress, and set CPU and memory limits on PHP roles.
 
 Blocking these routes reduces the identified storage-route exposure. It does
 not install the upstream fixes or establish that custom extensions are safe.
