@@ -277,9 +277,9 @@ test('consumer preflight refuses a failed producer or missing identity before do
 });
 
 function databaseCommand(id) {
-  const line = workflowJob(id).split('\n').find(value => value.trimStart().startsWith("'case \"$DW_PARITY_PART\""));
-  assert.ok(line?.trim().endsWith("'"));
-  return line.trim().slice(1, -1);
+  const command = /"\$\{NATIVE_RUST_IMAGE\}" -c \\\n\s+'([^']+)'/.exec(workflowJob(id))?.[1];
+  assert.ok(command, id);
+  return command;
 }
 
 function runDatabaseCommand(t, id, part, binary = true, listExit = 0) {
@@ -300,7 +300,9 @@ if(args.includes('--list')) {
   process.exit(Number(process.env.CARGO_LIST_EXIT || 0));
 }
 `, {mode: 0o755});
-  const script = databaseCommand(id).replaceAll('/evidence/', `${root}/evidence/`).replaceAll('/target/', `${root}/target/`);
+  const script = databaseCommand(id)
+    .replace('evidence=/evidence', `evidence="${root}/evidence"`)
+    .replaceAll('/evidence/', `${root}/evidence/`).replaceAll('/target/', `${root}/target/`);
   const run = spawnSync('bash', ['-c', script], {encoding: 'utf8', env: {...process.env,
     PATH: `${root}/bin:${process.env.PATH}`, CARGO_CALL_LOG: log, CARGO_LIST_EXIT: String(listExit),
     DW_PARITY_PART: part, DW_EXECUTION_SHARDS: '2'}});

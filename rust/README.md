@@ -354,6 +354,45 @@ replacement. On a binlogged server the drop can succeed and the creation be
 refused instead; the output then creates only the function, and
 `schema-upgrade` resumes from there.
 
+### Native MySQL logical backups
+
+Stop every Native node before you dump the database. Include stored routines:
+
+```sh
+mysqldump --single-transaction --quick --hex-blob --no-tablespaces --routines \
+  --set-gtid-purged=OFF "$DB_DATABASE" > native-backup.sql
+```
+
+`--routines` carries the checkpoint catalog function. Without it, a restore
+stops at the `dw_child_summary_catalog` view with `ERROR 1305`. Restore into
+an empty database with `mysql --binary-mode`, as an account that may keep the
+dump's definers, or as the application account itself. Then run
+`schema-check` with the image you will start. The triggers, function and view
+must be defined by the application account Native connects as.
+
+Native creates each checkpoint trigger in its own statement without a
+terminator. Releases from 3.22.0 through 3.35.0 bootstrapped MySQL databases
+whose stored trigger bodies kept a trailing `;`. Dumps of those databases
+fail to restore with `ERROR 1064` near `*/` (server#1514). Those triggers
+still work. From 3.35.1, startup only logs
+`native_checkpoint_triggers_need_repair` for them. With every node stopped,
+`schema-upgrade` recreates them without the stored trailing `;`. Each
+trigger's logic, definer and firing order stay the same:
+
+- It refuses with `native_schema_in_use` while another session uses the
+  database.
+- It fences the database until it finishes. Nodes refuse with
+  `native_schema_catalog_mismatch` while a shadow trigger exists (partway
+  through one trigger's replacement), and with
+  `native_schema_upgrade_incomplete` otherwise.
+- It replaces each trigger through a shadow trigger, so a watched write always
+  fires one.
+- After an interruption, run it again to finish. A database with nothing to
+  replace is only checked, which is always the case on MariaDB.
+
+The [3.35.1 release notes](../docs/releases/3.35.1.md#restore-a-backup-taken-before-3351)
+show how to restore a dump taken before the repair.
+
 ## Rolling out durable input ordering for timed waits
 
 Leave `DW_ORDERED_CONDITION_WAIT_AUTHORING` unset while replacing Server
