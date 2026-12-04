@@ -883,6 +883,22 @@ signal, query, update, cancel, terminate, repair, and archive; they only forward
 when `{runId}` is the current run and reject historical-run commands with `409`
 and `reason: "historical_run_command_rejected"`.
 
+#### Advancing an ordinary retry
+
+When `GET /api/cluster/info` reports `capabilities.targeted_workflow_retry_repair`,
+send the scheduled task's `retry_task_id` and a caller-chosen `request_id` to
+the workflow repair endpoint. The request advances only that ready ordinary
+fault retry on the current active run. Its response reports `repair_dispatched`
+when the task became available or `repair_not_needed` when it was no longer
+eligible. The command receipt records the action and workers replay the original
+workflow history when they claim the retry.
+
+Resend the same request using the same acting principal and run target to read
+the original command receipt with `retained: true`. A request ID reused for a
+different retry or target returns `409 request_id_conflict`. Use a new request
+ID to advance a subsequent retry. Lease recovery and generic repair keep their
+existing endpoints and behavior.
+
 #### Signal-with-start
 
 `POST /api/workflows/{id}/signal-with-start/{name}` starts the workflow or

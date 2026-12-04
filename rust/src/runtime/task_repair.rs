@@ -5,6 +5,7 @@
 use super::{
     Result, RuntimeError,
     backend::Backend,
+    command_intent,
     refuse,
     store::{Store, id, now},
     transaction::Transaction,
@@ -135,6 +136,7 @@ where
         {
             return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request"));
         }
+        let targeted = TargetedRetry::from_body(&body, requested_run_id)?;
         let mut tx = self.begin().await?;
         let instance = Self::query("SELECT * FROM workflow_instances WHERE id=$1 AND namespace=$2")
             .bind(workflow_id)
@@ -143,6 +145,9 @@ where
             .await?
             .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "instance_not_found"))?;
         let run_id = DB::string(&instance, "current_run_id")?;
+        if let Some(target) = targeted {
+            return self.repair_delayed_retry(tx, workflow_id, &run_id, &context, target, codec).await;
+        }
         if requested_run_id.is_some_and(|selected| selected != run_id) {
             return Err(RuntimeError::Protocol {
                 status: StatusCode::CONFLICT,
@@ -189,7 +194,7 @@ where
         let task_type = task.as_ref().map(|task| DB::string(task, "task_type")).transpose()?;
         let identity = task.as_ref().map(|task| DB::string(task, "id")).transpose()?.zip(task_type);
         let payload = super::worker_incarnations::repair_command_payload(codec, liveness.clone(), wait_kind.clone(), identity).await?;
-        let recorded = Repair { liveness: liveness.as_deref(), wait_kind: wait_kind.as_deref(), payload: &payload, task: task.as_ref() };
+        let recorded = Repair { liveness: liveness.as_deref(), wait_kind: wait_kind.as_deref(), payload: &payload, task: task.as_ref(), target: None };
         let response = Self::record_repair(&mut tx, workflow_id, &run, &context, recorded).await?;
         if let Some(task) = &task {
             // `TaskDispatcher::markDispatched`, which PHP runs after the commit.
@@ -200,6 +205,79 @@ where
         tx.commit().await?;
         self.wake.notify_waiters();
         Ok((StatusCode::OK, response))
+    }
+
+    async fn repair_delayed_retry(
+        &self,
+        mut tx: Transaction<'_, DB>,
+        workflow_id: &str,
+        run_id: &str,
+        context: &Value,
+        target: TargetedRetry<'_>,
+        codec: Arc<Semaphore>,
+    ) -> Result<(StatusCode, Value)> {
+        let intent = target.intent(context);
+        if let Some((command, digest)) = Self::retained_command(&mut tx, workflow_id, "repair", target.request_id).await? {
+            if command_intent::compare(digest.as_deref(), &intent) != command_intent::Intent::Same {
+                return Err(refuse(StatusCode::CONFLICT, "request_id_conflict"));
+            }
+            let receipt = Self::retained_retry_repair(workflow_id, &command, target)?;
+            tx.commit().await?;
+            return Ok((StatusCode::OK, receipt));
+        }
+        if target.run_id.is_some_and(|requested| requested != run_id) {
+            return Err(refuse(StatusCode::CONFLICT, "historical_run_command_rejected"));
+        }
+        // The Native transition lock serializes task leasing, workflow closure,
+        // and command admission across all three storage backends.
+        let run = Self::active_run(&mut tx, run_id).await?;
+        let task = self.advance_delayed_retry(&mut tx, run_id, target.task_id).await?;
+        let identity = task.as_ref().map(|_| (target.task_id.to_owned(), "workflow".to_owned()));
+        let payload = super::worker_incarnations::repair_command_payload(codec, None, None, identity).await?;
+        let recorded = Repair { liveness: None, wait_kind: None, payload: &payload, task: task.as_ref(), target: Some(target) };
+        let receipt = Self::record_repair(&mut tx, workflow_id, &run, context, recorded).await?;
+        if task.is_some() {
+            Self::project_run_summary(&mut tx, run_id).await?;
+        }
+        tx.commit().await?;
+        if task.is_some() {
+            self.wake.notify_waiters();
+        }
+        Ok((StatusCode::OK, receipt))
+    }
+
+    async fn advance_delayed_retry(
+        &self,
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        task_id: &str,
+    ) -> Result<Option<DB::Row>> {
+        let at = now();
+        let Some(task) = Self::query("SELECT * FROM workflow_tasks WHERE id=$1 AND workflow_run_id=$2 AND namespace=$3 AND task_type='workflow' AND status='ready' AND lease_owner IS NULL AND lease_expires_at IS NULL AND repair_available_at IS NULL AND available_at>$4")
+            .bind(task_id).bind(run_id).bind(self.namespace.as_ref()).bind(DB::bind_time(at)).fetch_optional(&mut **tx).await?
+        else {
+            return Ok(None);
+        };
+        let payload = DB::document_row(&task, "payload")?;
+        if DB::string(&task, "id")? != task_id || payload["replay_blocked"] == true
+            || payload[super::task_failures::CONSECUTIVE_FAULTS].as_i64().is_none_or(|count| count < 1)
+        {
+            return Ok(None);
+        }
+        Self::query("UPDATE workflow_tasks SET available_at=$1,updated_at=$2 WHERE id=$3")
+            .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(task_id).execute(&mut **tx).await?;
+        let task = Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(task_id).fetch_one(&mut **tx).await?;
+        Ok(Some(task))
+    }
+
+    fn retained_retry_repair(workflow_id: &str, command: &DB::Row, target: TargetedRetry<'_>) -> Result<Value> {
+        let run_id = DB::string(command, "workflow_run_id")?;
+        Ok(json!({"accepted":true,"workflow_id":workflow_id,"run_id":run_id,"workflow_type":DB::string(command, "workflow_type")?,
+            "command_id":DB::string(command, "id")?,"command_sequence":DB::number(command, "command_sequence")?,
+            "command_status":"accepted","command_source":"control_plane","outcome":DB::string(command, "outcome")?,
+            "requested_run_id":target.run_id,"resolved_run_id":run_id,"target_scope":target.scope(),
+            "reason":null,"rejection_reason":null,"validation_errors":[],
+            "request_id":target.request_id,"retry_task_id":target.task_id,"retained":true}))
     }
 
     /// `TaskRepair::repairRun`: the run's recoverable task is recovered (an
@@ -648,7 +726,7 @@ where
             .bind(&task_id)
             .fetch_one(&mut **tx)
             .await?;
-        let recorded = Repair { liveness: Some("workflow_replay_blocked"), wait_kind, payload: &payload, task: Some(&repaired) };
+        let recorded = Repair { liveness: Some("workflow_replay_blocked"), wait_kind, payload: &payload, task: Some(&repaired), target: None };
         let response = Self::record_repair(tx, workflow_id, run, context, recorded).await?;
         // `TaskDispatcher::markDispatched`: PHP dispatches a replay-blocked
         // run's repaired task after the commit, as it does an overdue one.
@@ -675,36 +753,54 @@ where
         let outcome = if repair.task.is_some() { "repair_dispatched" } else { "repair_not_needed" };
         let timestamp = now();
         let command_id = id();
-        // PHP guards a selected run then records an instance-targeted repair.
-        // Preserve that command identity rather than treating the URL as scope.
-        Self::query("INSERT INTO workflow_commands(id,workflow_instance_id,workflow_run_id,resolved_workflow_run_id,command_type,source,target_scope,status,outcome,workflow_type,payload_codec,payload,command_sequence,accepted_at,applied_at,context) VALUES ($1,$2,$3,$4,'repair','control_plane','instance','accepted',$5,$6,'avro',$7,$8,$9,$10,$11)")
-            .bind(&command_id).bind(workflow_id).bind(&run_id).bind(&run_id).bind(outcome).bind(DB::string(run, "workflow_type")?)
+        // Generic repair keeps its original instance target. An explicit retry
+        // repair also records the requested run and the caller's request key.
+        let requested_run = repair.target.and_then(|target| target.run_id);
+        let scope = repair.target.map_or("instance", TargetedRetry::scope);
+        let key = repair.target.map(|target| command_intent::key_token("repair", target.request_id));
+        Self::query("INSERT INTO workflow_commands(id,workflow_instance_id,workflow_run_id,resolved_workflow_run_id,command_type,source,target_scope,status,outcome,workflow_type,payload_codec,payload,command_sequence,accepted_at,applied_at,context,requested_workflow_run_id,request_id) VALUES ($1,$2,$3,$4,'repair','control_plane',$5,'accepted',$6,$7,'avro',$8,$9,$10,$11,$12,$13,$14)")
+            .bind(&command_id).bind(workflow_id).bind(&run_id).bind(&run_id).bind(scope).bind(outcome).bind(DB::string(run, "workflow_type")?)
             .bind(repair.payload).bind(sequence).bind(DB::bind_time(timestamp)).bind(DB::bind_time(timestamp))
-            .bind(DB::document(context)).execute(&mut **tx).await?;
-        Self::query(
-            "UPDATE workflow_runs SET last_command_sequence=$1,last_progress_at=$2 WHERE id=$3",
-        )
+            .bind(DB::document(context)).bind(requested_run).bind(key.as_deref()).execute(&mut **tx).await?;
+        if let Some(target) = repair.target {
+            let namespace = DB::string(run, "namespace")?;
+            Self::record_command_intent(tx, &command_id, &namespace, &target.intent(context)).await?;
+        }
+        let progress = (repair.target.is_none() || repair.task.is_some()).then_some(timestamp);
+        Self::query("UPDATE workflow_runs SET last_command_sequence=$1,last_progress_at=COALESCE($2,last_progress_at) WHERE id=$3")
         .bind(sequence)
-        .bind(DB::bind_time(timestamp))
+        .bind(DB::optional_time(progress))
         .bind(&run_id)
         .execute(&mut **tx)
         .await?;
-        let task_id = repair.task.map(|task| DB::string(task, "id")).transpose()?;
-        let task_type = repair.task.map(|task| DB::string(task, "task_type")).transpose()?;
-        let mut event = json!({
-            "workflow_command_id":command_id,"workflow_instance_id":workflow_id,"workflow_run_id":run_id,
-            "command_type":"repair","outcome":outcome,"liveness_state":repair.liveness,
-            "wait_kind":repair.wait_kind,"task_id":task_id,"task_type":task_type,
-        });
-        if let Some(task) = repair.task {
-            event["task"] = Self::task_snapshot(task)?;
+        // Targeted backoff repair is scheduler-only. Its durable command
+        // receipt is the audit record, preserving the original replay prefix
+        // for the worker that claims the retry.
+        if repair.target.is_none() {
+            let task_id = repair.task.map(|task| DB::string(task, "id")).transpose()?;
+            let task_type = repair.task.map(|task| DB::string(task, "task_type")).transpose()?;
+            let mut event = json!({
+                "workflow_command_id":command_id,"workflow_instance_id":workflow_id,"workflow_run_id":run_id,
+                "command_type":"repair","outcome":outcome,"liveness_state":repair.liveness,
+                "wait_kind":repair.wait_kind,"task_id":task_id,"task_type":task_type,
+            });
+            if let Some(task) = repair.task {
+                event["task"] = Self::task_snapshot(task)?;
+            }
+            Self::append(tx, &run_id, "RepairRequested", event, task_id.as_deref(), Some(&command_id)).await?;
         }
-        Self::append(tx, &run_id, "RepairRequested", event, task_id.as_deref(), Some(&command_id)).await?;
-        Ok(json!({"workflow_id":workflow_id,"run_id":run_id,"workflow_type":DB::string(run, "workflow_type")?,
+        let mut receipt = json!({"workflow_id":workflow_id,"run_id":run_id,"workflow_type":DB::string(run, "workflow_type")?,
             "command_id":command_id,"command_sequence":sequence,"command_status":"accepted",
-            "command_source":"control_plane","outcome":outcome,"requested_run_id":null,
-            "resolved_run_id":run_id,"target_scope":"instance","reason":null,"rejection_reason":null,
-            "validation_errors":[]}))
+            "command_source":"control_plane","outcome":outcome,"requested_run_id":requested_run,
+            "resolved_run_id":run_id,"target_scope":scope,"reason":null,"rejection_reason":null,
+            "validation_errors":[]});
+        if let Some(target) = repair.target {
+            receipt["accepted"] = json!(true);
+            receipt["request_id"] = json!(target.request_id);
+            receipt["retry_task_id"] = json!(target.task_id);
+            receipt["retained"] = json!(false);
+        }
+        Ok(receipt)
     }
 
     /// PHP's `rejectCommand` for a closed run: a durable rejected command and
@@ -752,4 +848,39 @@ struct Repair<'a, Row> {
     wait_kind: Option<&'a str>,
     payload: &'a str,
     task: Option<&'a Row>,
+    target: Option<TargetedRetry<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct TargetedRetry<'a> {
+    task_id: &'a str,
+    request_id: &'a str,
+    run_id: Option<&'a str>,
+}
+
+impl<'a> TargetedRetry<'a> {
+    fn from_body(body: &'a Value, run_id: Option<&'a str>) -> Result<Option<Self>> {
+        let Some(value) = body.get("retry_task_id").filter(|value| !value.is_null()) else {
+            return Ok(None);
+        };
+        let invalid = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request");
+        let task_id = value.as_str().filter(|id| ulid::Ulid::from_string(id).is_ok()).ok_or_else(invalid)?;
+        let request_id = command_intent::caller_key(body).filter(|id| !id.trim().is_empty()).ok_or_else(invalid)?;
+        Ok(Some(Self { task_id, request_id, run_id }))
+    }
+
+    fn scope(self) -> &'static str {
+        if self.run_id.is_some() { "run" } else { "instance" }
+    }
+
+    fn intent(self, context: &Value) -> String {
+        use crate::codec::Value as Payload;
+        let text = |value: &Value| value.as_str().map_or(Payload::Null, |text| Payload::String(text.to_owned()));
+        command_intent::digest("repair", "workflow-task-fault-backoff", &[
+            Payload::String(self.task_id.to_owned()),
+            text(&context["principal"]["type"]),
+            text(&context["principal"]["id"]),
+            text(&context["auth"]["principal"]["tenant"]),
+        ], self.run_id)
+    }
 }
