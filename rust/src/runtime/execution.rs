@@ -321,6 +321,17 @@ impl Runtime {
         self.structural = limits;
         self
     }
+    /// Exercise the internal producer before publishing worker protocol support.
+    #[cfg(debug_assertions)]
+    pub fn with_workflow_turn_recording(mut self) -> Self {
+        let storage = match &*self.storage {
+            Storage::Sqlite(store) => Storage::Sqlite(store.with_workflow_turn_recording()),
+            Storage::Postgres(store) => Storage::Postgres(store.with_workflow_turn_recording()),
+            Storage::MySql(store) => Storage::MySql(store.with_workflow_turn_recording()),
+        };
+        self.storage = Arc::new(storage);
+        self
+    }
     /// Allow new ordered waits on workflow tasks claimed by this runtime.
     /// Existing marked waits remain replayable with the setting disabled.
     pub fn with_ordered_condition_wait_authoring(mut self, enabled: bool) -> Self {

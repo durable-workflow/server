@@ -253,6 +253,7 @@ mod worker_management;
 mod worker_admission;
 mod workflow_failures;
 mod workflow_task_guard;
+mod workflow_turns;
 
 pub use execution::Runtime;
 pub use external_config::ExternalPayloadConfig;

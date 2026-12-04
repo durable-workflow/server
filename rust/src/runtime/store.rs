@@ -216,6 +216,7 @@ pub(super) struct Store<DB: Backend> {
     pub(super) history_budget: super::history_budget::Config,
     pub(super) default_history_retention_days: i64,
     pub(super) ordered_condition_wait_authoring: bool,
+    pub(super) record_workflow_turns: bool,
     /// How long a claimed workflow task stays leased (DW_WORKFLOW_TASK_TIMEOUT).
     pub(super) workflow_task_lease_seconds: i64,
     pub(super) workflow_task_lost_lease_attention_threshold: i64,
@@ -420,6 +421,7 @@ where
                 std::env::var("DW_ORDERED_CONDITION_WAIT_AUTHORING").as_deref(),
                 Ok("1" | "true")
             ),
+            record_workflow_turns: false,
             workflow_task_lease_seconds: 60,
             workflow_task_lost_lease_attention_threshold: std::env::var("DW_V2_WORKFLOW_TASK_LOST_LEASE_ATTENTION_THRESHOLD")
                 .ok()
@@ -465,6 +467,7 @@ where
             history_budget: self.history_budget,
             default_history_retention_days: self.default_history_retention_days,
             ordered_condition_wait_authoring: self.ordered_condition_wait_authoring,
+            record_workflow_turns: self.record_workflow_turns,
             workflow_task_lease_seconds: self.workflow_task_lease_seconds,
             workflow_task_lost_lease_attention_threshold: self.workflow_task_lost_lease_attention_threshold,
             activity_task_lease_seconds: self.activity_task_lease_seconds,
@@ -755,7 +758,10 @@ where
             &mut tx,
             &body,
             &self.namespace,
-            StartMetadata { memo: Some(&memo), search_attributes: search_attributes.as_ref(), instance_id: None },
+            StartMetadata {
+                memo: Some(&memo), search_attributes: search_attributes.as_ref(), instance_id: None,
+                record_workflow_turns: self.record_workflow_turns,
+            },
             arguments.as_deref(),
             context.as_ref(),
             self.worker_stale_after_seconds,
@@ -778,7 +784,7 @@ where
         stale_after: i64,
     ) -> Result<Value> {
         let request = super::start_request::validate(body)?;
-        let StartMetadata { memo, search_attributes, instance_id } = metadata;
+        let StartMetadata { memo, search_attributes, instance_id, record_workflow_turns } = metadata;
         // PHP names an instance the request leaves unnamed.
         let workflow_id = request.workflow_id.clone().or_else(|| instance_id.map(str::to_owned)).unwrap_or_else(id);
         let workflow_id = workflow_id.as_str();
@@ -802,7 +808,7 @@ where
             }
             return Self::start_existing(tx, &existing, &request, workflow_id, namespace, &arguments, context).await;
         }
-        Self::seed_run_in(tx, body, &request, workflow_id, namespace, memo, search_attributes, &arguments, context, None, stale_after, None).await
+        Self::seed_run_in(tx, body, &request, workflow_id, namespace, memo, search_attributes, &arguments, context, None, stale_after, None, record_workflow_turns).await
     }
 
     /// A new run of `request`: its first run on a new instance, or, with
@@ -826,6 +832,7 @@ where
         proposed_run_id: Option<&str>,
         stale_after: i64,
         successor: Option<i64>,
+        record_workflow_turns: bool,
     ) -> Result<Value> {
         let workflow_type = request.workflow_type.as_str();
         let queue = request.task_queue.as_str();
@@ -961,7 +968,11 @@ where
             Some(&command_id),
         )
         .await?;
-        Self::create_task(tx, &run_id, queue, "workflow", json!({})).await?;
+        let mut task_payload = json!({});
+        if record_workflow_turns {
+            task_payload[super::workflow_turns::ENROLLMENT] = json!(true);
+        }
+        Self::create_task(tx, &run_id, queue, "workflow", task_payload).await?;
         Ok(
             json!({"workflow_id": workflow_id, "run_id": run_id, "workflow_type": workflow_type,
             "namespace": namespace, "status": "pending", "business_key": request.business_key, "payload_codec": "avro",
@@ -2269,6 +2280,7 @@ where
 
         let confirmation = clock::confirmation(body)?;
         let payload = DB::document_row(task, "payload")?;
+        let turn = payload[super::workflow_turns::CLAIM_ORDINAL].as_i64();
         if confirmation.is_some() && !clock::authorized(&payload) {
             return Err(clock::authoring_required());
         }
@@ -2453,7 +2465,10 @@ where
                 // selection winner the application decides.
                 let group = opening.map(|opening| super::activity_metadata::payload_for_path(&opening.payload)).unwrap_or_default();
                 applied.as_object_mut().unwrap().extend(group.clone());
-                Self::append(tx, run_id, "SignalApplied", applied, Some(task_id), Some(&command_id)).await?;
+                let event = Self::record(tx, run_id, "SignalApplied", applied, Some(task_id), Some(&command_id), None, true).await?;
+                if let Some(ordinal) = turn {
+                    Self::record_workflow_turn_input(tx, run_id, ordinal, task_id, &event).await?;
+                }
                 if let Some(id) = wait_id.as_deref() {
                     winner = Self::claim_wait_selection(tx, run_id, &group, "signal", id, "SignalApplied").await?;
                 }
@@ -2529,7 +2544,10 @@ where
                 if reopened && selected {
                     satisfied["condition_wait_reopened"] = json!(true);
                 }
-                Self::append(tx, run_id, "ConditionWaitSatisfied", satisfied, Some(task_id), None).await?;
+                let event = Self::record(tx, run_id, "ConditionWaitSatisfied", satisfied, Some(task_id), None, None, true).await?;
+                if let Some(ordinal) = turn.filter(|_| !applies) {
+                    Self::record_workflow_turn_input(tx, run_id, ordinal, task_id, &event).await?;
+                }
                 if !reopened {
                     let group = condition_opening.map(|opening| super::activity_metadata::payload_for_path(&opening.payload)).unwrap_or_default();
                     if let Some(selected) =
@@ -3826,6 +3844,15 @@ where
                 }
                 task_payload = json!({});
             }
+            if kind == "workflow" && self.record_workflow_turns {
+                use super::workflow_turns::{CLAIM_ORDINAL, Claim, ENROLLMENT};
+                let enrolled_at_start = task_payload[ENROLLMENT] == true;
+                match Self::record_workflow_turn_claim(tx, &run, &task_id, enrolled_at_start).await? {
+                    Claim::Legacy => {}
+                    Claim::Open(ordinal) => task_payload[CLAIM_ORDINAL] = json!(ordinal),
+                    Claim::OtherWriter => continue,
+                }
+            }
             // `PollRequestLeaseBinding::bindClaimedTask`: a workflow claim
             // records its poll request ID, or clears an older one.
             if kind == "workflow"
@@ -4417,6 +4444,7 @@ where
         // gets. Published 2.11.8 acknowledged the wait and left the run waiting.
         let mut tx = self.close_expired_run(tx, &run, &task, &body["workflow_task_attempt"]).await?;
         let mut payload = DB::document_row(&task, "payload")?;
+        let turn = payload[super::workflow_turns::CLAIM_ORDINAL].as_i64();
         // Published PHP retries a failed task as it is, with any signal or
         // update it carries. A waiting acknowledgement of a signal task
         // applies its signal, as PHP completes that task with no commands; an
@@ -4485,7 +4513,7 @@ where
             let open = Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
                 .bind(&run_id).fetch_one(&mut *tx).await?;
             let mut next_task_id = None;
-            if open == 0 {
+            if open == 0 || turn.is_some() {
                 for field in [
                     "failure_reason",
                     "failure_sequence",
@@ -4522,6 +4550,9 @@ where
                 Self::query("INSERT INTO workflow_tasks(id,workflow_run_id,namespace,task_type,status,attempt_count,available_at,created_at,updated_at,last_dispatched_at,last_dispatch_attempt_at,payload,connection,queue,compatibility,priority,fairness_key,fairness_weight,ready_origin_at) SELECT $1,r.id,r.namespace,'workflow','ready',t.attempt_count,$2,$3,$4,$5,$6,$7,COALESCE(t.connection,r.connection),COALESCE(t.queue,r.queue),COALESCE(t.compatibility,r.compatibility),COALESCE(t.priority,r.priority,5),COALESCE(t.fairness_key,r.fairness_key),COALESCE(t.fairness_weight,r.fairness_weight,1),$8 FROM workflow_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE t.id=$9")
                     .bind(&next).bind(DB::bind_time(available_at)).bind(DB::bind_time(created)).bind(DB::bind_time(created)).bind(DB::bind_time(created)).bind(DB::bind_time(created))
                     .bind(DB::document(&payload)).bind(DB::bind_time(created)).bind(task_id).execute(&mut *tx).await?;
+                if let Some(ordinal) = turn {
+                    Self::transfer_workflow_turn(&mut tx, &run_id, ordinal, task_id, &next).await?;
+                }
                 next_task_id = Some(next);
             }
             tx.commit().await?;
@@ -4548,6 +4579,9 @@ where
         payload["waiting_for_history_message"] = json!(message);
         if !kind.is_empty() {
             payload["waiting_for_history_failure_type"] = json!(kind);
+        }
+        if let Some(ordinal) = turn {
+            Self::advance_workflow_turn(&mut tx, &run_id, ordinal, task_id).await?;
         }
         Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL,payload=$1 WHERE id=$2")
             .bind(DB::document(&payload)).bind(task_id).execute(&mut *tx).await?;
@@ -5197,6 +5231,9 @@ where
         } else {
             false
         };
+        if let Some(ordinal) = task_payload[super::workflow_turns::CLAIM_ORDINAL].as_i64() {
+            Self::advance_workflow_turn(&mut tx, &run_id, ordinal, task_id).await?;
+        }
         // PHP clears a completed task's lease expiry and keeps its owner.
         Self::query("UPDATE workflow_tasks SET status=$1,lease_expires_at=NULL WHERE id=$2")
             .bind(if failed { "failed" } else { "completed" })
@@ -7705,6 +7742,7 @@ mod record_tests;
 /// validated search attributes and, for a start the server names itself, the
 /// instance id.
 pub(super) struct StartMetadata<'a> {
+    pub(super) record_workflow_turns: bool,
     pub(super) memo: Option<&'a super::memos::PreparedMemo>,
     pub(super) search_attributes: Option<&'a super::search_attribute_upserts::StartSearchAttributes>,
     /// An instance id the server derives (a schedule occurrence's), used

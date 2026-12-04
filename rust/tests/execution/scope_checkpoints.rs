@@ -237,16 +237,26 @@ fn events_of<'a>(history: &'a Value, kind: &str) -> Vec<&'a Value> {
 #[tokio::test]
 async fn a_signal_resumed_claim_checkpoints_then_completes() {
     for (clocked, declared) in [(false, true), (true, true), (false, false)] {
-        assert_signal_checkpoint(clocked, declared).await;
+        assert_signal_checkpoint(clocked, declared, false).await;
     }
 }
 
-async fn assert_signal_checkpoint(clocked: bool, declared: bool) {
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_tracked_signal_checkpoint_keeps_its_applying_turn_open() {
+    for declared in [true, false] {
+        assert_signal_checkpoint(false, declared, true).await;
+    }
+}
+
+async fn assert_signal_checkpoint(clocked: bool, declared: bool, track_turns: bool) {
     const CLOCK: &str = "condition_wait_resolution_clock";
     const CONFIRMATION: &str = "condition_wait_resolution_clock_wait_id";
 
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
+    #[cfg(debug_assertions)]
+    let runtime = if track_turns { runtime.with_workflow_turn_recording() } else { runtime };
     let app = router(runtime.clone());
     if declared {
         contract_worker(&app, "signal-worker", clocked).await;
@@ -266,15 +276,36 @@ async fn assert_signal_checkpoint(clocked: bool, declared: bool) {
     };
     let parked = finish_task(&app, &first, json!([open])).await;
     assert_eq!(parked.0, StatusCode::OK, "{}", parked.1);
+    let parked_cut = if track_turns {
+        let parked_history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        Some(parked_history.as_array().unwrap().last().unwrap()["sequence"].to_string())
+    } else {
+        None
+    };
     let signalled = request(&app, "POST", "/api/workflows/scope-signal/signal/finish",
         json!({"input":envelope(Payload::Array(vec![Payload::Long(1)]))})).await;
     assert_eq!(signalled.0, StatusCode::ACCEPTED, "{}", signalled.1);
     let task = claim(&app, "signal-worker").await;
     assert_eq!(task["resume_source_kind"], "workflow_signal", "{task}");
+    let task = if track_turns {
+        let path = format!("/api/worker/workflow-tasks/{}/fail", task["task_id"].as_str().unwrap());
+        let body = json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
+            "failure":{"type":"RuntimeException","message":"retry this fixture"}});
+        let (status, refusal) = request_protocol(&app, "POST", &path, body, "1.20").await;
+        assert_eq!(status, StatusCode::OK, "{refusal}");
+        let replacement = claim(&app, "signal-worker").await;
+        assert_ne!(replacement["task_id"], task["task_id"]);
+        assert_eq!(replacement["task_id"], refusal["next_task_id"]);
+        assert_eq!(replacement["workflow_task_attempt"].as_i64(), task["workflow_task_attempt"].as_i64().map(|attempt| attempt + 1));
+        replacement
+    } else {
+        task
+    };
 
     let application_kind = if declared { "SignalApplied" } else { "ConditionWaitSatisfied" };
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     assert!(events_of(&history, application_kind).is_empty(), "{history}");
+    let claim_cut = history.as_array().unwrap().last().unwrap()["sequence"].to_string();
     let mut prefix = json!({"checkpoint_id":"after-signal","start_sequence":2,"commands":[marker("after-signal")]});
     if clocked {
         prefix[CONFIRMATION] = events_of(&history, "ConditionWaitOpened")[0]["payload"]["condition_wait_id"].clone();
@@ -287,6 +318,14 @@ async fn assert_signal_checkpoint(clocked: bool, declared: bool) {
     let application = applications[0];
     let signal_field = if declared { "signal_id" } else { "workflow_signal_id" };
     assert_eq!(application["payload"][signal_field], task["workflow_signal_id"]);
+    if let Some(parked_cut) = parked_cut {
+        let turns = text_rows(&database,
+            "SELECT CAST(turn_sequence AS TEXT),COALESCE(CAST(history_end_sequence AS TEXT),writing_task_id) FROM dw_workflow_turns ORDER BY turn_sequence",
+            "SELECT turn_sequence::text,COALESCE(history_end_sequence::text,writing_task_id) FROM dw_workflow_turns ORDER BY turn_sequence",
+            "SELECT CAST(turn_sequence AS CHAR),COALESCE(CAST(history_end_sequence AS CHAR),writing_task_id) FROM dw_workflow_turns ORDER BY turn_sequence").await;
+        assert_eq!(turns, [("1".into(), parked_cut), ("2".into(), task["task_id"].as_str().unwrap().into())]);
+        assert_eq!(turn_inputs(&database).await, [(application["sequence"].to_string(), "2".into())]);
+    }
 
     let (status, same) = checkpoint(&app, &task, prefix.clone(), "1.20").await;
     assert_eq!((status, same["duplicate"].clone()), (StatusCode::OK, json!(true)), "{same}");
@@ -319,8 +358,23 @@ async fn assert_signal_checkpoint(clocked: bool, declared: bool) {
         .find(|event| event["sequence"] == application["sequence"]).unwrap();
     assert_eq!(exported["type"], application_kind);
     assert_eq!(exported["workflow_task_id"], task["task_id"]);
+    if track_turns {
+        let cuts = text_rows(&database,
+            "SELECT CAST(history_start_sequence AS TEXT),CAST(history_end_sequence AS TEXT) FROM dw_workflow_turns WHERE turn_sequence=2",
+            "SELECT history_start_sequence::text,history_end_sequence::text FROM dw_workflow_turns WHERE turn_sequence=2",
+            "SELECT CAST(history_start_sequence AS CHAR),CAST(history_end_sequence AS CHAR) FROM dw_workflow_turns WHERE turn_sequence=2").await;
+        assert_eq!(cuts, [(claim_cut, export["workflow"]["last_history_sequence"].to_string())]);
+        assert_eq!(turn_inputs(&database).await, [(application["sequence"].to_string(), "2".into())]);
+    }
     runtime.close().await;
     database.remove().await;
+}
+
+async fn turn_inputs(database: &TestDatabase) -> Vec<(String, String)> {
+    text_rows(database,
+        "SELECT CAST(history_sequence AS TEXT),CAST(turn_sequence AS TEXT) FROM dw_workflow_turn_inputs ORDER BY history_sequence",
+        "SELECT history_sequence::text,turn_sequence::text FROM dw_workflow_turn_inputs ORDER BY history_sequence",
+        "SELECT CAST(history_sequence AS CHAR),CAST(turn_sequence AS CHAR) FROM dw_workflow_turn_inputs ORDER BY history_sequence").await
 }
 
 // Core's nextDurableCommandSequence counts SearchAttributesUpserted, so a
