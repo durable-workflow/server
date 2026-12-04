@@ -30,6 +30,50 @@ fn event_types(history: &Value) -> Vec<String> {
         .map(|event| event["event_type"].as_str().unwrap().to_owned()).collect()
 }
 
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn tracked_turns_record_successful_and_failed_update_applications() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_turn_recording();
+    let app = router(runtime.clone());
+    let workflow = "tracked-updates";
+    let worker = "update-worker";
+    update_worker(&app, worker).await;
+    let run = start(&app, workflow).await;
+    open_update_wait(&app, worker).await;
+    let mut expected = Vec::new();
+    for (index, event_kind) in ["UpdateApplied", "UpdateCompleted"].into_iter().enumerate() {
+        let accepted = update(&app, workflow, 1).await;
+        assert_eq!(accepted.0, StatusCode::ACCEPTED, "{}", accepted.1);
+        let update_id = &accepted.1["update_id"];
+        let task = poll(&app, worker, "workflow").await;
+        assert_eq!(&task["workflow_update_id"], update_id);
+        assert_eq!(turn_inputs(&database).await, expected);
+        let command = if event_kind == "UpdateApplied" {
+            json!({"type":"complete_update","update_id":update_id,"result":envelope(Payload::Long(1))})
+        } else {
+            json!({"type":"fail_update","update_id":update_id,"message":"Update rejected by the workflow"})
+        };
+        let (status, result) = finish_task(&app, &task, json!([command.clone()])).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let application = history.as_array().unwrap().iter()
+            .find(|event| event["event_type"] == event_kind && event["payload"]["update_id"] == *update_id)
+            .unwrap_or_else(|| panic!("no {event_kind} for {update_id}: {history}"));
+        if event_kind == "UpdateCompleted" {
+            assert!(application["payload"]["failure_id"].is_string(), "{application}");
+        }
+        expected.push((application["sequence"].to_string(), (index + 2).to_string()));
+        assert_eq!(turn_inputs(&database).await, expected);
+        let (status, replay) = finish_task(&app, &task, json!([command])).await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["recorded"], false);
+        assert_eq!(turn_inputs(&database).await, expected);
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
 #[tokio::test]
 async fn updates_admitted_during_open_tasks_follow_their_completion_in_order() {
     let database = TestDatabase::new().await;

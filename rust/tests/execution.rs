@@ -564,6 +564,13 @@ async fn text_rows(database: &TestDatabase, sqlite: &str, postgres: &str, mysql:
     }
 }
 
+async fn turn_inputs(database: &TestDatabase) -> Vec<(String, String)> {
+    text_rows(database,
+        "SELECT CAST(history_sequence AS TEXT),CAST(turn_sequence AS TEXT) FROM dw_workflow_turn_inputs ORDER BY history_sequence",
+        "SELECT history_sequence::text,turn_sequence::text FROM dw_workflow_turn_inputs ORDER BY history_sequence",
+        "SELECT CAST(history_sequence AS CHAR),CAST(turn_sequence AS CHAR) FROM dw_workflow_turn_inputs ORDER BY history_sequence").await
+}
+
 /// Every table of the test database, by name, with its row count.
 ///
 /// Base tables only, as SQLite's `type='table'` already lists. A view stores

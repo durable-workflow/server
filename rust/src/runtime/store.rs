@@ -2285,6 +2285,10 @@ where
             return Err(clock::authoring_required());
         }
         if payload["resume_source_kind"] != "workflow_signal" {
+            if let Some(ordinal) = turn.filter(|_| payload["resume_source_kind"] == "timer") {
+                let timer_id = text(&payload, "resume_source_id")?;
+                Self::record_workflow_turn_timer(tx, run_id, ordinal, task_id, timer_id).await?;
+            }
             if let Some(wait_id) = confirmation {
                 let waits = Self::waits(tx, run_id).await?;
                 let wait = waits.conditions.iter()
@@ -2465,10 +2469,7 @@ where
                 // selection winner the application decides.
                 let group = opening.map(|opening| super::activity_metadata::payload_for_path(&opening.payload)).unwrap_or_default();
                 applied.as_object_mut().unwrap().extend(group.clone());
-                let event = Self::record(tx, run_id, "SignalApplied", applied, Some(task_id), Some(&command_id), None, true).await?;
-                if let Some(ordinal) = turn {
-                    Self::record_workflow_turn_input(tx, run_id, ordinal, task_id, &event).await?;
-                }
+                Self::append_turn_application(tx, run_id, task_id, turn, "SignalApplied", applied, Some(&command_id)).await?;
                 if let Some(id) = wait_id.as_deref() {
                     winner = Self::claim_wait_selection(tx, run_id, &group, "signal", id, "SignalApplied").await?;
                 }
@@ -2544,10 +2545,7 @@ where
                 if reopened && selected {
                     satisfied["condition_wait_reopened"] = json!(true);
                 }
-                let event = Self::record(tx, run_id, "ConditionWaitSatisfied", satisfied, Some(task_id), None, None, true).await?;
-                if let Some(ordinal) = turn.filter(|_| !applies) {
-                    Self::record_workflow_turn_input(tx, run_id, ordinal, task_id, &event).await?;
-                }
+                Self::append_turn_application(tx, run_id, task_id, turn.filter(|_| !applies), "ConditionWaitSatisfied", satisfied, None).await?;
                 if !reopened {
                     let group = condition_opening.map(|opening| super::activity_metadata::payload_for_path(&opening.payload)).unwrap_or_default();
                     if let Some(selected) =
@@ -6654,6 +6652,22 @@ where
         recorded_at: Option<DateTime<Utc>>,
     ) -> Result<()> {
         Self::record(tx, run_id, event_type, payload, task_id, command_id, recorded_at, true).await.map(|_| ())
+    }
+
+    pub(super) async fn append_turn_application(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        task_id: &str,
+        ordinal: Option<i64>,
+        event_type: &str,
+        payload: Value,
+        command_id: Option<&str>,
+    ) -> Result<()> {
+        let event = Self::record(tx, run_id, event_type, payload, Some(task_id), command_id, None, true).await?;
+        if let Some(ordinal) = ordinal {
+            Self::record_workflow_turn_input(tx, run_id, ordinal, task_id, &event).await?;
+        }
+        Ok(())
     }
 
     /// Records an event and returns its id. A command id names the command

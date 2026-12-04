@@ -262,6 +262,12 @@ async fn assert_signal_checkpoint(clocked: bool, declared: bool, track_turns: bo
         contract_worker(&app, "signal-worker", clocked).await;
     }
     let run = start(&app, "scope-signal").await;
+    let export_path = format!("/api/workflows/scope-signal/runs/{}/history/export", run["run_id"].as_str().unwrap());
+    if track_turns {
+        let (status, refused) = request(&app, "GET", &export_path, Value::Null).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["reason"], "history_export_workflow_turns_required");
+    }
     if !declared {
         register(&app, "signal-worker", json!(["cooperative_cancellation"])).await;
     }
@@ -351,30 +357,26 @@ async fn assert_signal_checkpoint(clocked: bool, declared: bool, track_turns: bo
         assert!(satisfied[0]["payload"][CLOCK]["resolved_at"].is_string());
     }
 
-    let path = format!("/api/workflows/scope-signal/runs/{}/history/export", run["run_id"].as_str().unwrap());
-    let (status, export) = request(&app, "GET", &path, Value::Null).await;
-    assert_eq!(status, StatusCode::OK, "{export}");
-    let exported = export["history_events"].as_array().unwrap().iter()
-        .find(|event| event["sequence"] == application["sequence"]).unwrap();
-    assert_eq!(exported["type"], application_kind);
-    assert_eq!(exported["workflow_task_id"], task["task_id"]);
+    let (status, export) = request(&app, "GET", &export_path, Value::Null).await;
     if track_turns {
+        assert_eq!(status, StatusCode::CONFLICT, "{export}");
+        assert_eq!(export["reason"], "history_export_workflow_turns_required");
         let cuts = text_rows(&database,
             "SELECT CAST(history_start_sequence AS TEXT),CAST(history_end_sequence AS TEXT) FROM dw_workflow_turns WHERE turn_sequence=2",
             "SELECT history_start_sequence::text,history_end_sequence::text FROM dw_workflow_turns WHERE turn_sequence=2",
             "SELECT CAST(history_start_sequence AS CHAR),CAST(history_end_sequence AS CHAR) FROM dw_workflow_turns WHERE turn_sequence=2").await;
-        assert_eq!(cuts, [(claim_cut, export["workflow"]["last_history_sequence"].to_string())]);
+        let last_sequence = history.as_array().unwrap().last().unwrap()["sequence"].to_string();
+        assert_eq!(cuts, [(claim_cut, last_sequence)]);
         assert_eq!(turn_inputs(&database).await, [(application["sequence"].to_string(), "2".into())]);
+    } else {
+        assert_eq!(status, StatusCode::OK, "{export}");
+        let exported = export["history_events"].as_array().unwrap().iter()
+            .find(|event| event["sequence"] == application["sequence"]).unwrap();
+        assert_eq!(exported["type"], application_kind);
+        assert_eq!(exported["workflow_task_id"], task["task_id"]);
     }
     runtime.close().await;
     database.remove().await;
-}
-
-async fn turn_inputs(database: &TestDatabase) -> Vec<(String, String)> {
-    text_rows(database,
-        "SELECT CAST(history_sequence AS TEXT),CAST(turn_sequence AS TEXT) FROM dw_workflow_turn_inputs ORDER BY history_sequence",
-        "SELECT history_sequence::text,turn_sequence::text FROM dw_workflow_turn_inputs ORDER BY history_sequence",
-        "SELECT CAST(history_sequence AS CHAR),CAST(turn_sequence AS CHAR) FROM dw_workflow_turn_inputs ORDER BY history_sequence").await
 }
 
 // Core's nextDurableCommandSequence counts SearchAttributesUpserted, so a

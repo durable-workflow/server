@@ -72,9 +72,61 @@ where
         task_id: &str,
         event_id: &str,
     ) -> Result<()> {
+        Self::insert_workflow_turn_input(tx, run_id, ordinal, task_id, event_id, false).await
+    }
+
+    /// The continuation names the timer whose durable outcome it applies.
+    /// Receipt-ordered waits resolve later with their own application event.
+    pub(super) async fn record_workflow_turn_timer(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        ordinal: i64,
+        task_id: &str,
+        timer_id: &str,
+    ) -> Result<()> {
+        let events = Self::query(DB::WORKFLOW_TURN_TIMER_SQL)
+            .bind(run_id)
+            .bind(timer_id)
+            .fetch_all(&mut **tx)
+            .await?;
+        let [event] = events.as_slice() else {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                "workflow_turn_timer_outcome_mismatch",
+            ));
+        };
+        if super::wait_timeouts::uses_condition_input_order(&DB::document_row(event, "payload")?) {
+            return Ok(());
+        }
+        if let Some(applied) = DB::optional_number(event, "turn_sequence")? {
+            return if applied <= ordinal {
+                Ok(())
+            } else {
+                Err(refuse(
+                    StatusCode::CONFLICT,
+                    "workflow_turn_timer_outcome_mismatch",
+                ))
+            };
+        }
+        let event_id = DB::string(event, "id")?;
+        Self::insert_workflow_turn_input(tx, run_id, ordinal, task_id, &event_id, true).await
+    }
+
+    async fn insert_workflow_turn_input(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        ordinal: i64,
+        task_id: &str,
+        event_id: &str,
+        earlier_timer: bool,
+    ) -> Result<()> {
         tx.charge_rows(1)?;
-        let changed = Self::query("INSERT INTO dw_workflow_turn_inputs(workflow_run_id,history_sequence,turn_sequence) SELECT t.workflow_run_id,e.sequence,t.turn_sequence FROM dw_workflow_turns t JOIN workflow_history_events e ON e.workflow_run_id=t.workflow_run_id AND e.workflow_task_id=t.writing_task_id WHERE t.workflow_run_id=$1 AND t.turn_sequence=$2 AND t.writing_task_id=$3 AND t.open_guard=1 AND e.id=$4")
-            .bind(run_id).bind(ordinal).bind(task_id).bind(event_id).execute(&mut **tx).await?;
+        let changed = Self::query("INSERT INTO dw_workflow_turn_inputs(workflow_run_id,history_sequence,turn_sequence)
+            SELECT t.workflow_run_id,e.sequence,t.turn_sequence FROM dw_workflow_turns t
+            JOIN workflow_history_events e ON e.workflow_run_id=t.workflow_run_id
+            WHERE t.workflow_run_id=$1 AND t.turn_sequence=$2 AND t.writing_task_id=$3 AND t.open_guard=1 AND e.id=$4
+            AND (e.workflow_task_id=t.writing_task_id OR ($5=1 AND e.event_type='TimerFired' AND e.sequence<=t.history_start_sequence))")
+            .bind(run_id).bind(ordinal).bind(task_id).bind(event_id).bind(i64::from(earlier_timer)).execute(&mut **tx).await?;
         if DB::affected(changed) != 1 {
             return Err(refuse(
                 StatusCode::CONFLICT,

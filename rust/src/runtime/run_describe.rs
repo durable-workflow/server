@@ -180,6 +180,13 @@ where
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| super::refuse(axum::http::StatusCode::NOT_FOUND, "run_not_found"))?;
+        // The current bundle revision cannot preserve run-local turn evidence.
+        // Check inside the same snapshot used by both signed and replay bundles.
+        if Self::query(DB::WORKFLOW_TURN_TRACKING_SQL)
+            .bind(run_id).bind(run_id).fetch_optional(&mut *tx).await?.is_some()
+        {
+            return Err(super::refuse(axum::http::StatusCode::CONFLICT, "history_export_workflow_turns_required"));
+        }
         let mut sections = Vec::with_capacity(12);
         for (sql, columns) in [
             (export::EVENTS_SQL, export::EVENTS),

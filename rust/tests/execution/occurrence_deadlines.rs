@@ -101,6 +101,35 @@ async fn setup(namespace: &str) -> (TestDatabase, Runtime, Router) {
     (database, runtime, app)
 }
 
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn tracked_ordered_timeout_uses_the_committed_condition_outcome() {
+    let namespace = "default";
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap()
+        .with_ordered_condition_wait_authoring(true).with_workflow_turn_recording();
+    let app = router(runtime.clone());
+    author(&app, namespace, "deadline-worker").await;
+    let run = namespaces::start_scoped(&app, namespace, "tracked-ordered-timeout").await;
+    let original = claim(&app, namespace).await;
+    let mut open = anchored("gate:0", 0, 0);
+    open["condition_wait_input_order"] = json!("durable_receipt_order");
+    assert_eq!(finish(&app, namespace, &original, json!([open])).await.0, StatusCode::OK);
+    let fired = wait_for_fire(&app, namespace, &run, 1).await;
+    let wake = claim(&app, namespace).await;
+    assert!(turn_inputs(&database).await.is_empty());
+    let commands = json!([{"type":"resolve_condition_wait","condition_wait_id":fired[0]["condition_wait_id"],"satisfied":false}]);
+    let (status, result) = finish(&app, namespace, &wake, commands).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let events = history(&app, namespace, &run).await;
+    let timer = events.iter().find(|event| event["event_type"] == "TimerFired").unwrap();
+    let outcome = events.iter().find(|event| event["event_type"] == "ConditionWaitTimedOut").unwrap();
+    assert_eq!(outcome["payload"]["timer_fired_sequence"], timer["sequence"]);
+    assert_eq!(turn_inputs(&database).await, [(outcome["sequence"].to_string(), "2".into())]);
+    runtime.close().await;
+    database.remove().await;
+}
+
 #[tokio::test]
 async fn authoring_is_bound_to_the_claim_and_can_be_disabled_while_a_wait_replays() {
     let namespace = "default";
