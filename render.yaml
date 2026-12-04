@@ -1,0 +1,31 @@
+services:
+  - type: web
+    name: durable-workflow-server
+    runtime: docker
+    repo: https://github.com/durable-workflow/server
+    dockerfilePath: ./Dockerfile.deploy
+    plan: starter
+    region: oregon
+    numInstances: 1
+    autoDeployTrigger: 'off'
+    healthCheckPath: /api/ready
+    envVars:
+      - key: PORT
+        value: '8080'
+      - key: DB_CONNECTION
+        value: pgsql
+      - key: DB_URL
+        fromDatabase:
+          name: durable-workflow-db
+          property: connectionString
+      - key: DB_SSLMODE
+        value: require
+      - key: DW_AUTH_TOKEN
+        generateValue: true
+
+databases:
+  - name: durable-workflow-db
+    region: oregon
+    plan: 0.5c-1g
+    postgresMajorVersion: '17'
+    ipAllowList: []
