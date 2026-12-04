@@ -347,6 +347,7 @@ pub(super) trait Backend: Database {
     // cutover of 3.0.1 query rows (Server #964).
     const QUERY_CACHE_PAGE: &str = "SELECT \"key\",value,expiration FROM dw_query_cache WHERE \"key\">$1 ORDER BY \"key\" LIMIT 64";
     // A bounded batch of expired per-request query poll rows.
+    const ACTIVITY_RELEASE_EXPIRED: &str = "SELECT \"key\" FROM dw_query_cache WHERE \"key\" LIKE 'dw-native-activity-release:%' AND expiration<=$1 ORDER BY expiration,\"key\" LIMIT $2";
     const QUERY_POLL_EXPIRED: &str = "SELECT \"key\" FROM dw_query_cache WHERE \"key\" LIKE 'dw-native-query-poll:%' AND expiration<=$1 ORDER BY expiration,\"key\" LIMIT $2";
     const WORKFLOW_POLL_EXPIRED: &str = "SELECT \"key\" FROM dw_query_cache WHERE (\"key\" LIKE 'dw-native-workflow-poll:%' OR \"key\" LIKE 'dw-native-workflow-poll-v2:%') AND expiration<=$1 ORDER BY expiration,\"key\" LIMIT $2";
     const WORKFLOW_POLL_LEGACY_ACTIVE: &str = "SELECT expiration FROM dw_query_cache WHERE \"key\" LIKE 'dw-native-workflow-poll:%' AND expiration>$1 ORDER BY expiration DESC LIMIT 1";
@@ -947,6 +948,7 @@ impl Backend for MySql {
     const OFFER_RECEIPT_REVIEW: &str = "SELECT `key`,value FROM dw_query_cache WHERE `key` LIKE 'dw-native-offer-receipt:%' AND expiration<=$1 ORDER BY expiration,`key` LIMIT $2";
     const OFFER_REQUIRED_KEYS: &str = "SELECT `key`,value FROM dw_query_cache WHERE `key` LIKE 'dw-native-offer-key:%' AND expiration>=$1 ORDER BY expiration DESC LIMIT 5";
     const QUERY_CACHE_PAGE: &str = "SELECT `key`,value,expiration FROM dw_query_cache WHERE `key`>$1 ORDER BY `key` LIMIT 64";
+    const ACTIVITY_RELEASE_EXPIRED: &str = "SELECT `key` FROM dw_query_cache WHERE `key` LIKE 'dw-native-activity-release:%' AND expiration<=$1 ORDER BY expiration,`key` LIMIT $2";
     const QUERY_POLL_EXPIRED: &str = "SELECT `key` FROM dw_query_cache WHERE `key` LIKE 'dw-native-query-poll:%' AND expiration<=$1 ORDER BY expiration,`key` LIMIT $2";
     const WORKFLOW_POLL_EXPIRED: &str = "SELECT `key` FROM dw_query_cache WHERE (`key` LIKE 'dw-native-workflow-poll:%' OR `key` LIKE 'dw-native-workflow-poll-v2:%') AND expiration<=$1 ORDER BY expiration,`key` LIMIT $2";
     const WORKFLOW_POLL_LEGACY_ACTIVE: &str = "SELECT expiration FROM dw_query_cache WHERE `key` LIKE 'dw-native-workflow-poll:%' AND expiration>$1 ORDER BY expiration DESC LIMIT 1";

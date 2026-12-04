@@ -136,27 +136,30 @@ store_methods! {
         &self, body: &Value, fence: &WorkerPollFence,
     ) -> Result<Option<Value>> {
         let mut connection = self.pool.acquire().await?;
-        self.replay_activity_poll_read_only_on(&mut connection, body, fence).await
+        self.replay_activity_poll_read_only_on(&mut connection, body, fence, false).await
     }
 
     /// [`replay_activity_poll_read_only`](Self::replay_activity_poll_read_only)
     /// on a connection the caller holds (a held poll's admission; Server #1355).
     pub(super) async fn replay_activity_poll_read_only_on(
         &self, connection: &mut DB::Connection, body: &Value, fence: &WorkerPollFence,
+        allow_provisional: bool,
     ) -> Result<Option<Value>> {
         let owner = super::text(body, "worker_id")?;
         let request = super::text(body, "poll_request_id")?;
         let mut read = self.begin_read_on(connection).await?;
         if !self.worker_poll_fence_holds_in(&mut read, fence, owner).await? { return Ok(None); }
-        let receipt = Self::query("SELECT p.*,t.status,t.attempt_count,t.lease_owner,t.lease_expires_at FROM dw_poll_receipts p JOIN workflow_tasks t ON t.id=p.task_id WHERE p.worker_id=$1 AND p.kind='activity' AND p.request_id=$2 AND p.namespace=$3")
+        let receipt = Self::query("SELECT p.*,t.status,t.attempt_count,t.lease_owner,t.lease_expires_at,t.payload AS delivery_task_payload FROM dw_poll_receipts p JOIN workflow_tasks t ON t.id=p.task_id WHERE p.worker_id=$1 AND p.kind='activity' AND p.request_id=$2 AND p.namespace=$3")
             .bind(owner).bind(request).bind(self.namespace.as_ref()).fetch_optional(&mut *read).await?;
         let Some(receipt) = receipt else { return Ok(None); };
         if DB::string(&receipt, "status")? != "leased"
-            || DB::number(&receipt, "attempt")? != DB::number(&receipt, "attempt_count")?
             || DB::optional_string(&receipt, "lease_owner")?.as_deref() != Some(owner)
             || DB::optional_instant(&receipt, "lease_expires_at")?.is_none_or(|expires| expires <= super::store::now())
         { return Ok(None); }
         let response = DB::document_row(&receipt, "response")?;
+        if !super::activity_deliveries::poll_receipt_matches::<DB>(&receipt, &response, allow_provisional)? {
+            return Ok(None);
+        }
         if response["task_id"].as_str() != Some(DB::string(&receipt, "task_id")?.as_str())
             || response["lease_owner"].as_str() != Some(owner)
             || response["attempt_number"].as_i64() != Some(DB::number(&receipt, "attempt")?)

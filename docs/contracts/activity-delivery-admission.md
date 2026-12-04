@@ -1,0 +1,43 @@
+# Native activity delivery admission
+
+Native advertises `server_capabilities.activity_delivery_release_v1` with
+`supported: true`, `version: 1` and `receipt_retention_seconds: 600`. Workers
+that implement this contract include `activity_delivery_release_v1` in their
+registration capabilities. Use the registration response's `registration_token`
+for the new operations. A poll with `admission_required: true` reserves an
+ordinary remote activity for that worker. It includes the usual task and queue
+fields, a fresh `activity_attempt_id`, its proposed `attempt_number`, and the
+provisional `lease_expires_at`.
+
+While the reservation is live, send one of these worker-plane requests with
+`activity_attempt_id`, `lease_owner`, and `registration_token` in the JSON body.
+Use the same namespace and worker credentials as the poll.
+
+| Request | Successful outcome |
+| --- | --- |
+| `POST /api/worker/activity-tasks/{task_id}/admit` | `admitted`, with the task and attempt IDs, lease owner, confirmed attempt number, lease expiry and deadlines |
+| `POST /api/worker/activity-tasks/{task_id}/release` | `released`, with the task and attempt IDs and the original lease owner |
+
+Wait for a live admission acknowledgment before invoking the activity callback.
+Admission records the existing `ActivityStarted` event and starts the attempt's
+start-to-close and heartbeat clocks. Then use the ordinary activity operations
+with the admitted attempt ID. Before admission, heartbeat, lease renewal and
+outcome reporting cannot act on the reservation. Retrying an ambiguous admit
+uses the original fence. If it already admitted a still-live attempt, the reply
+reports its existing grant without starting a second attempt or moving deadlines.
+
+A draining worker can release a delivery it has yet to admit. Release returns
+the logical activity to its existing queue and preserves its idempotency key,
+schedule deadlines and next application attempt number. Its next delivery has
+a new attempt ID. Release writes a transport receipt outside workflow history.
+It records neither an activity failure nor an application retry. A repeat with
+the exact original fence returns the earlier receipt during retention, including
+after the task has been leased again. A first release after admission is
+refused. Expiry or incarnation-fenced deregistration returns a still-provisional
+delivery once. When expiry wins, a late release is refused. Business deadlines
+and terminal cancellation still take precedence.
+
+Polls without the negotiated capability, existing admitted leases, local
+activities, worker-session activities, and inline continuation claims keep
+their current protocol. The workflow history vocabulary and shape stay
+unchanged.
