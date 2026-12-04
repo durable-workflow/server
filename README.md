@@ -101,7 +101,7 @@ provider's HTTPS URL in your SDK clients and workers.
 | --- | --- | --- |
 | `DW_AUTH_TOKEN` | Required secret | Shared bearer token with access to all API roles. |
 | `DB_CONNECTION` | Set by template | `pgsql` selects PostgreSQL. |
-| `DB_URL` | Bound by provider | PostgreSQL connection URL for a dedicated database. The database user needs permission to create tables in its `public` schema on first start. |
+| `DB_URL` | Bound by provider | PostgreSQL connection URL. For a new install, use an empty database and grant the Server user permission to create tables in `public`. |
 | `DB_SSLMODE` | Set by template | `require` enforces TLS for database connections. |
 | `DW_BIND_ADDRESS` | Image default | `0.0.0.0:8080`. On Render the template also sets the platform's `PORT` to `8080`. |
 | `DW_WORKER_TOKEN`, `DW_OPERATOR_TOKEN`, `DW_ADMIN_TOKEN` | Optional secrets | Role-scoped bearer tokens. Use the worker token in SDK workers when configured. |
@@ -111,6 +111,9 @@ ephemeral container filesystems. On a Docker host, mount `/app/database` for
 [SQLite](docs/server-reference.md#official-image--sqlite) and `/app/storage`
 if you enable [native local external payload storage](docs/contracts/external-payload-storage.md#native-local-storage-policy-changes).
 For a single-host MySQL deployment, use the [published Compose stack](#run-server).
+
+To upgrade, review the [release notes](https://github.com/durable-workflow/server/releases)
+and back up PostgreSQL before redeploying with a new image pin.
 
 ## Choose an SDK
 
