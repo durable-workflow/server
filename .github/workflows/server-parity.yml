@@ -2227,6 +2227,9 @@ jobs:
           docker inspect --format '{"memory":{{json .HostConfig.Memory}},"memory_swap":{{json .HostConfig.MemorySwap}},"nano_cpus":{{json .HostConfig.NanoCpus}}}' "$RESOURCE_SCOPE-native-b" > parity-evidence/native-b-limits.json 2>&1 || true
           docker logs "$RESOURCE_SCOPE-recovered" > parity-evidence/native-recovered.log 2>&1 || true
           docker logs "$RESOURCE_SCOPE-db" > parity-evidence/postgres.log 2>&1 || true
+          # Retain the timestamp and the waiting and lagging PostgreSQL PIDs without statement logs.
+          LC_ALL=C sed -nE 's/^([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:.]+ [-+A-Za-z0-9:]+) \[([0-9]+)\][[:space:]]+LOG:[[:space:]]+still waiting for backend with PID ([0-9]+) to accept ProcSignalBarrier$/\1\t\2\t\3/p' \
+            parity-evidence/postgres.log > parity-evidence/postgres-barrier-waits.tsv
           bash scripts/conformance/server-parity/range-repair-cleanup.sh pgsql
           bash scripts/conformance/server-parity/range-repair-cleanup.sh pgsql pending-native
           bash scripts/conformance/server-parity/sdk-direction-cleanup.sh pgsql
