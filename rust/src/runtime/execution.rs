@@ -323,14 +323,30 @@ impl Runtime {
     }
     /// Exercise the internal producer before publishing worker protocol support.
     #[cfg(debug_assertions)]
-    pub fn with_workflow_turn_recording(mut self) -> Self {
+    pub fn with_workflow_turn_recording(self) -> Self {
+        self.with_workflow_turn_mode(super::workflow_turns::Mode::Fixture)
+    }
+    /// Qualify turn-aware worker registration and workflow routing.
+    #[cfg(debug_assertions)]
+    pub fn with_workflow_turn_negotiation(self) -> Self {
+        self.with_workflow_turn_mode(super::workflow_turns::Mode::Negotiated)
+    }
+    #[cfg(debug_assertions)]
+    fn with_workflow_turn_mode(mut self, mode: super::workflow_turns::Mode) -> Self {
         let storage = match &*self.storage {
-            Storage::Sqlite(store) => Storage::Sqlite(store.with_workflow_turn_recording()),
-            Storage::Postgres(store) => Storage::Postgres(store.with_workflow_turn_recording()),
-            Storage::MySql(store) => Storage::MySql(store.with_workflow_turn_recording()),
+            Storage::Sqlite(store) => Storage::Sqlite(store.with_workflow_turn_mode(mode)),
+            Storage::Postgres(store) => Storage::Postgres(store.with_workflow_turn_mode(mode)),
+            Storage::MySql(store) => Storage::MySql(store.with_workflow_turn_mode(mode)),
         };
         self.storage = Arc::new(storage);
         self
+    }
+    pub(super) fn workflow_turn_negotiation(&self) -> bool {
+        match &*self.storage {
+            Storage::Sqlite(store) => store.workflow_turn_mode.negotiates(),
+            Storage::Postgres(store) => store.workflow_turn_mode.negotiates(),
+            Storage::MySql(store) => store.workflow_turn_mode.negotiates(),
+        }
     }
     /// Allow new ordered waits on workflow tasks claimed by this runtime.
     /// Existing marked waits remain replayable with the setting disabled.
@@ -1691,9 +1707,16 @@ impl Runtime {
         let kinds = super::update_validation::task_kinds(&body)?;
         let pages = self.history_pages();
         let wait = self.worker_poll_wait();
-        let mark = super::carried_polls::workflow_answer;
+        let mark = |answer: Value| -> Result<Value> {
+            if self.workflow_turn_negotiation() && answer["task"]["workflow_task_turn"].is_object()
+                && protocol_version.trim() != super::workflow_turns::PROTOCOL_VERSION
+            {
+                return Err(refuse(StatusCode::CONFLICT, "workflow_task_turns_required"));
+            }
+            Ok(super::carried_polls::workflow_answer(answer))
+        };
         if kinds == ["workflow"] {
-            return self.poll_with_pages(body, "workflow", protocol_version, pages, wait).await.map(mark);
+            return self.poll_with_pages(body, "workflow", protocol_version, pages, wait).await.and_then(mark);
         }
         let timeout = match body.get("timeout_seconds") {
             None | Some(Value::Null) => wait,
@@ -1708,7 +1731,7 @@ impl Runtime {
             Storage::MySql(store) => store.multiplexed_poll(&body, &kinds, protocol_version, pages, timeout, wait).await?,
         };
         match leased {
-            super::update_validation::Leased::Workflow(answer) => Ok(mark(answer)),
+            super::update_validation::Leased::Workflow(answer) => mark(answer),
             super::update_validation::Leased::Validation(task_id) => {
                 let mut task = self.update_validation_task(&task_id).await?;
                 // The multiplexed poll's history paging field.
@@ -2170,7 +2193,7 @@ impl Runtime {
             Storage::MySql(store) => store.deliver_cancellation(task_id, body, protocol, codec).await,
         }
     }
-    delegate!(task_history(task_id: &str, body: Value, pages: super::history_pages::HistoryPages) -> Result<Value>);
+    delegate!(task_history(task_id: &str, body: Value, pages: super::history_pages::HistoryPages, protocol: &str) -> Result<Value>);
     pub(crate) async fn fail_workflow_task(&self, task_id: &str, body: Value) -> Result<Value> {
         let codec = self.transition_codec.clone();
         // Of the failures, only a waiting acknowledgement applies the task's

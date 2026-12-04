@@ -659,10 +659,12 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
         .map(str::trim)
         .filter(|v| !v.is_empty());
     // The negotiated continuation contract is scoped to its task reports.
-    let continuation_request = request.method() == Method::POST
-        && path.strip_prefix("/api/worker/workflow-tasks/")
-            .and_then(|path| path.split_once('/'))
-            .is_some_and(|(task, operation)| !task.is_empty() && matches!(operation, "complete" | "fail"));
+    let task_operation = path.strip_prefix("/api/worker/workflow-tasks/")
+        .and_then(|path| path.split_once('/'))
+        .filter(|(task, _)| !task.is_empty()).map(|(_, operation)| operation);
+    let continuation_request = request.method() == Method::POST && matches!(task_operation, Some("complete" | "fail"));
+    let turn_request = request.method() == Method::POST && runtime.workflow_turn_negotiation()
+        && (continuation_request || task_operation == Some("history") || path == "/api/worker/workflow-tasks/poll");
     let maximum_worker_minor = if continuation_request {
         super::continuations::TARGET_BUILD_PROTOCOL_MINOR
     } else {
@@ -674,7 +676,8 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
                 major == "1"
                     && !minor.is_empty()
                     && minor.bytes().all(|c| c.is_ascii_digit())
-                    && minor.parse::<u8>().is_ok_and(|n| n <= maximum_worker_minor)
+                    && minor.parse::<u8>().is_ok_and(|n| n <= maximum_worker_minor
+                        || (turn_request && n == super::workflow_turns::PROTOCOL_MINOR && v == super::workflow_turns::PROTOCOL_VERSION))
             })
         })
     } else {
@@ -1366,6 +1369,10 @@ async fn cluster(
     let structural_limits = runtime.cluster_structural_limits(&metrics_config(&runtime)).await?;
     let request_contract = super::visibility::request_contract();
     let client_compatibility = super::cluster_info::client_compatibility(&auth_composition, &request_contract);
+    let mut worker_capabilities = capabilities();
+    if runtime.workflow_turn_negotiation() {
+        worker_capabilities[super::workflow_turns::CAPABILITY] = super::workflow_turns::descriptor();
+    }
     Ok(Json(
         json!({"version": super::cluster_info::version(), "implementation": "rust", "development": super::cluster_info::build_identity().0,
         "capabilities": super::cluster_info::capabilities(), "structural_limits": structural_limits,
@@ -1375,7 +1382,7 @@ async fn cluster(
         "supported_sdk_versions": super::cluster_info::supported_sdk_versions(),
         "client_compatibility": client_compatibility,
         "control_plane": {"version": "2", "request_contract": request_contract},
-        "worker_protocol": {"version": super::WORKER_PROTOCOL_VERSION, "server_capabilities": capabilities(),
+        "worker_protocol": {"version": super::WORKER_PROTOCOL_VERSION, "server_capabilities": worker_capabilities,
             "negotiation": super::cluster_info::worker_protocol_negotiation()},
         "auth_composition_contract": auth_composition,
         "principal_attribution_contract": principal_attribution,
@@ -2090,20 +2097,26 @@ pub(super) fn decode_cursor(token: Option<&str>) -> i64 {
 async fn task_history(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
     let pages = runtime.history_pages();
-    runtime.task_history(&task_id, body, pages).await.map(Json)
+    runtime.task_history(&task_id, body, pages, request_protocol(&headers)?).await.map(Json)
 }
 
 async fn register(
     Extension(runtime): Extension<Runtime>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    Json(raw): Json<Value>,
 ) -> Result<Response> {
     let protocol = request_protocol(&headers)?;
-    let mut body = super::worker_admission::normalize_registration(&body, protocol.trim())
+    let mut body = super::worker_admission::normalize_registration(&raw, protocol.trim())
         .map_err(worker_refusal)?;
+    let turns = runtime.workflow_turn_negotiation() && protocol.trim() == super::WORKER_PROTOCOL_VERSION
+        && super::workflow_turns::supported(&raw["capability_manifest"]);
+    if turns {
+        body["capability_manifest"][super::workflow_turns::CAPABILITY] = super::workflow_turns::descriptor();
+    }
     // PHP names an unnamed worker with a fresh ULID.
     if body["worker_id"].is_null() {
         body["worker_id"] = json!(ulid::Ulid::new().to_string());
@@ -2140,14 +2153,22 @@ async fn register(
     }
     let target_build = super::continuations::target_build_registration(&response["capability_manifest"]);
     if target_build {
-        response["protocol_version"] = json!(super::continuations::TARGET_BUILD_PROTOCOL_VERSION);
         response["server_capabilities"][super::continuations::TARGET_BUILD_CAPABILITY] = json!(true);
     }
+    let selected = if turns {
+        response["server_capabilities"][super::workflow_turns::CAPABILITY] = super::workflow_turns::descriptor();
+        Some(super::workflow_turns::PROTOCOL_VERSION)
+    } else {
+        target_build.then_some(super::continuations::TARGET_BUILD_PROTOCOL_VERSION)
+    };
+    if let Some(version) = selected {
+        response["protocol_version"] = json!(version);
+    }
     let mut response = (StatusCode::CREATED, Json(response)).into_response();
-    if target_build {
+    if let Some(version) = selected {
         response.headers_mut().insert(
             "x-durable-workflow-protocol-version",
-            HeaderValue::from_static(super::continuations::TARGET_BUILD_PROTOCOL_VERSION),
+            HeaderValue::from_static(version),
         );
     }
     Ok(response)

@@ -309,6 +309,76 @@ async fn workflow_completion_vectors_deliver_at_most_one_kind_and_pin_omission()
 
 #[cfg(debug_assertions)]
 #[tokio::test]
+async fn negotiated_turn_claims_require_registration_and_worker_version() {
+    let database = TestDatabase::new().await;
+    let stored = database.open().await.unwrap();
+    let ordinary = router(stored.clone());
+    let legacy = start(&ordinary, "before-turns").await;
+    let opt_in = json!({"worker_id":"turn-aware","runtime":"go","task_queue":"test",
+        "supported_workflow_types":["echo"],"supported_activity_types":[],"capability_manifest":{
+            "local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
+            "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},
+            "sticky_execution":{"supported":false,"minimum_protocol_version":"1.18"},
+            "workflow_task_turns":{"supported":true,"minimum_protocol_version":"1.24"}
+        }});
+    let (status, denied) = request_protocol(&ordinary, "POST", "/api/worker/register", opt_in.clone(), "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "{denied}");
+    assert!(denied["server_capabilities"].get("workflow_task_turns").is_none());
+    let (_, ordinary_info) = request(&ordinary, "GET", "/api/cluster/info", Value::Null).await;
+    assert!(ordinary_info["worker_protocol"]["server_capabilities"].get("workflow_task_turns").is_none());
+
+    let runtime = stored.with_workflow_turn_negotiation();
+    let app = router(runtime.clone());
+    let (status, info) = request(&app, "GET", "/api/cluster/info", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{info}");
+    assert_eq!(info["worker_protocol"]["server_capabilities"]["workflow_task_turns"], json!({"supported":true,"minimum_protocol_version":"1.24"}));
+    let tracked = start(&app, "tracked-with-negotiation").await;
+    register(&app, "legacy-worker", json!(["echo"]), json!([])).await;
+    let legacy_task = poll(&app, "legacy-worker", "workflow").await;
+    assert_eq!(legacy_task["run_id"], legacy["run_id"]);
+    assert!(legacy_task.get("workflow_task_turn").is_none());
+    assert_eq!(poll(&app, "legacy-worker", "workflow").await, Value::Null);
+    let (status, refused) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll",
+        json!({"worker_id":"legacy-worker","task_queue":"test","timeout_seconds":0}), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{refused}");
+    assert_eq!(refused["task"], Value::Null);
+
+    let (status, supported) = request_protocol(&app, "POST", "/api/worker/register", opt_in, "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "{supported}");
+    assert_eq!(supported["server_capabilities"]["workflow_task_turns"], json!({"supported":true,"minimum_protocol_version":"1.24"}));
+    assert_eq!(poll(&app, "turn-aware", "workflow").await, Value::Null);
+    let poll_request = json!({"worker_id":"turn-aware","task_queue":"test","timeout_seconds":0,"history_page_size":1,"poll_request_id":"turn-aware-claim"});
+    let (status, answer) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll", poll_request.clone(), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let task = &answer["task"];
+    assert_eq!(task["run_id"], tracked["run_id"]);
+    assert_eq!(task["workflow_task_turn"], json!({"turn_sequence":1,"history_start_sequence":2,"history_end_sequence":null}));
+    assert_eq!(task["workflow_task_turns"], json!([task["workflow_task_turn"]]));
+    assert!(task["next_history_page_token"].is_string());
+
+    let (status, refused) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll", poll_request.clone(), "1.20").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["reason"], "workflow_task_turns_required");
+    let (status, exact) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll", poll_request, "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{exact}");
+    assert_eq!(&exact["task"], task);
+
+    let path = format!("/api/worker/workflow-tasks/{}/history", task["task_id"].as_str().unwrap());
+    let history = json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],"next_history_page_token":task["next_history_page_token"]});
+    let (status, refused) = request_protocol(&app, "POST", &path, history.clone(), "1.20").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["reason"], "workflow_task_turns_required");
+    let (status, page) = request_protocol(&app, "POST", &path, history, "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["task_id"], task["task_id"]);
+    assert_eq!(page["history_events"][0]["sequence"], 2);
+    assert_eq!(page["workflow_task_turns"], json!([]));
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
 async fn carried_claims_take_the_next_turn_and_continue_as_new_restarts_numbering() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap().with_workflow_turn_recording();

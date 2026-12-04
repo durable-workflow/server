@@ -216,7 +216,7 @@ pub(super) struct Store<DB: Backend> {
     pub(super) history_budget: super::history_budget::Config,
     pub(super) default_history_retention_days: i64,
     pub(super) ordered_condition_wait_authoring: bool,
-    pub(super) record_workflow_turns: bool,
+    pub(super) workflow_turn_mode: super::workflow_turns::Mode,
     /// How long a claimed workflow task stays leased (DW_WORKFLOW_TASK_TIMEOUT).
     pub(super) workflow_task_lease_seconds: i64,
     pub(super) workflow_task_lost_lease_attention_threshold: i64,
@@ -421,7 +421,7 @@ where
                 std::env::var("DW_ORDERED_CONDITION_WAIT_AUTHORING").as_deref(),
                 Ok("1" | "true")
             ),
-            record_workflow_turns: false,
+            workflow_turn_mode: super::workflow_turns::Mode::Disabled,
             workflow_task_lease_seconds: 60,
             workflow_task_lost_lease_attention_threshold: std::env::var("DW_V2_WORKFLOW_TASK_LOST_LEASE_ATTENTION_THRESHOLD")
                 .ok()
@@ -467,7 +467,7 @@ where
             history_budget: self.history_budget,
             default_history_retention_days: self.default_history_retention_days,
             ordered_condition_wait_authoring: self.ordered_condition_wait_authoring,
-            record_workflow_turns: self.record_workflow_turns,
+            workflow_turn_mode: self.workflow_turn_mode,
             workflow_task_lease_seconds: self.workflow_task_lease_seconds,
             workflow_task_lost_lease_attention_threshold: self.workflow_task_lost_lease_attention_threshold,
             activity_task_lease_seconds: self.activity_task_lease_seconds,
@@ -760,7 +760,7 @@ where
             &self.namespace,
             StartMetadata {
                 memo: Some(&memo), search_attributes: search_attributes.as_ref(), instance_id: None,
-                record_workflow_turns: self.record_workflow_turns,
+                record_workflow_turns: self.workflow_turn_mode.records(),
             },
             arguments.as_deref(),
             context.as_ref(),
@@ -3484,6 +3484,15 @@ where
         if !open && kind != "activity" {
             return Ok(None);
         }
+        if kind == "workflow" && self.workflow_turn_mode.negotiates() {
+            let can_read_turns = protocol_version.trim() == super::workflow_turns::PROTOCOL_VERSION
+                && DB::optional_document_row(worker, "capability_manifest")?.as_ref().is_some_and(super::workflow_turns::supported);
+            if !can_read_turns && Self::query(DB::WORKFLOW_TURN_TRACKING_SQL)
+                .bind(&run_id).bind(&run_id).fetch_optional(&mut *connection).await?.is_some()
+            {
+                return Ok(None);
+            }
+        }
         let cancellation = if open { Self::cancellation_request(run)? } else { None };
         if cancellation.is_some()
             && (DB::optional_instant(run, "cancellation_deadline_at")?
@@ -3842,7 +3851,7 @@ where
                 }
                 task_payload = json!({});
             }
-            let tracked = if kind == "workflow" && self.record_workflow_turns {
+            let tracked = if kind == "workflow" && self.workflow_turn_mode.records() {
                 use super::workflow_turns::{CLAIM_CURSOR_KEY, CLAIM_ORDINAL, CLAIM_SNAPSHOT, Claim, ENROLLMENT};
                 let enrolled_at_start = task_payload[ENROLLMENT] == true;
                 match Self::record_workflow_turn_claim(tx, &run, &task_id, enrolled_at_start).await? {
@@ -4342,6 +4351,7 @@ where
         task_id: &str,
         body: Value,
         pages: super::history_pages::HistoryPages,
+        protocol: &str,
     ) -> Result<Value> {
         let size = pages.continuation(super::history_pages::requested_size(&body)?);
         let encoding = super::history_pages::requested(&body)?;
@@ -4357,6 +4367,9 @@ where
         let token = &body["next_history_page_token"];
         let mut response = json!({"task_id":task_id,"workflow_task_attempt":body["workflow_task_attempt"]});
         if let Some(snapshot) = payload.get(super::workflow_turns::CLAIM_SNAPSHOT) {
+            if self.workflow_turn_mode.negotiates() && protocol.trim() != super::workflow_turns::PROTOCOL_VERSION {
+                return Err(refuse(StatusCode::CONFLICT, "workflow_task_turns_required"));
+            }
             use super::workflow_turns::{CLAIM_CURSOR_KEY, HistoryCursor, HistorySnapshot};
             let mut snapshot: HistorySnapshot = serde_json::from_value(snapshot.clone())?;
             let key = text(&payload, CLAIM_CURSOR_KEY)?;

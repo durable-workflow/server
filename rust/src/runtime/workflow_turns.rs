@@ -12,6 +12,40 @@ pub(super) const ENROLLMENT: &str = "_server_workflow_turn_enrollment";
 pub(super) const CLAIM_ORDINAL: &str = "_server_workflow_turn_ordinal";
 pub(super) const CLAIM_SNAPSHOT: &str = "_server_workflow_turn_history_snapshot";
 pub(super) const CLAIM_CURSOR_KEY: &str = "_server_workflow_turn_history_cursor_key";
+pub(super) const CAPABILITY: &str = "workflow_task_turns";
+pub(super) const PROTOCOL_MINOR: u8 = 24;
+pub(super) const PROTOCOL_VERSION: &str = "1.24";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Disabled,
+    #[cfg(debug_assertions)]
+    Fixture,
+    #[cfg(debug_assertions)]
+    Negotiated,
+}
+
+impl Mode {
+    pub(super) fn records(self) -> bool {
+        self != Self::Disabled
+    }
+
+    pub(super) fn negotiates(self) -> bool {
+        #[cfg(debug_assertions)]
+        { self == Self::Negotiated }
+        #[cfg(not(debug_assertions))]
+        { false }
+    }
+}
+
+pub(super) fn supported(manifest: &Value) -> bool {
+    manifest[CAPABILITY]["supported"] == true
+        && manifest[CAPABILITY]["minimum_protocol_version"] == PROTOCOL_VERSION
+}
+
+pub(super) fn descriptor() -> Value {
+    json!({"supported":true,"minimum_protocol_version":PROTOCOL_VERSION})
+}
 
 pub(super) enum Claim {
     Legacy,
@@ -107,9 +141,9 @@ where
     usize: ColumnIndex<DB::Row>,
 {
     #[cfg(debug_assertions)]
-    pub(super) fn with_workflow_turn_recording(&self) -> Self {
+    pub(super) fn with_workflow_turn_mode(&self, mode: Mode) -> Self {
         let mut store = self.in_namespace(&self.namespace);
-        store.record_workflow_turns = true;
+        store.workflow_turn_mode = mode;
         store
     }
 
