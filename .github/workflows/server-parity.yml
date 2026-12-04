@@ -1501,7 +1501,6 @@ jobs:
             image: ghcr.io/durable-workflow/ci-postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826
     env:
       DW_PARITY_PART: ${{ matrix.part }}
-      DW_EXECUTION_SHARDS: ${{ matrix.execution_shards || 1 }}
       RESOURCE_SCOPE: dw-pg-parity-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.label }}
       POSTGRES_IMAGE: ${{ matrix.image }}
     steps:
