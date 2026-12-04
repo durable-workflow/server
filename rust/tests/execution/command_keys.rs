@@ -21,6 +21,63 @@ async fn received(app: &Router, started: &Value) -> usize {
         .filter(|event| event["event_type"] == "SignalReceived").count()
 }
 
+#[tokio::test]
+async fn sqlite_signal_acknowledges_one_committed_event_under_writer_contention() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let database = TestDatabase::Sqlite(tempfile::tempdir().unwrap());
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    update_worker(&app, "unrelated-receipt-poller").await;
+    let (status, run) = request(
+        &app,
+        "POST",
+        "/api/workflows",
+        json!({
+            "workflow_id": "signal-ack", "workflow_type": "echo", "task_queue": "signal-ack",
+            "input": envelope(Payload::Array(vec![])),
+        }),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{run}");
+
+    let polling_app = app.clone();
+    let mut held_poll = tokio::spawn(async move {
+        request(&polling_app, "POST", "/api/worker/workflow-tasks/poll", json!({
+            "worker_id": "unrelated-receipt-poller", "task_queue": "test", "timeout_seconds": 15,
+        })).await
+    });
+    assert!(timeout(Duration::from_millis(50), &mut held_poll).await.is_err());
+
+    let writer = super::read_snapshots::hold_transition_lock(&database).await;
+    let request_body = input(1, Some("signal-ack-under-contention"));
+    let acknowledgement = signal(&app, "signal-ack", "finish", request_body.clone());
+    tokio::pin!(acknowledgement);
+    assert!(timeout(Duration::from_millis(75), &mut acknowledgement).await.is_err());
+    assert_eq!(received(&app, &run).await, 0);
+    writer.release().await;
+
+    let (status, original) = timeout(Duration::from_secs(5), &mut acknowledgement)
+        .await
+        .expect("a signal answers when the writer releases SQLite");
+    assert_eq!(status, StatusCode::ACCEPTED, "{original}");
+    assert_eq!(original["retained"], false);
+    assert_eq!(received(&app, &run).await, 1);
+
+    let (status, retry) = signal(&app, "signal-ack", "finish", request_body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{retry}");
+    assert_eq!(retry["command_id"], original["command_id"], "{retry}");
+    assert_eq!(retry["run_id"], original["run_id"], "{retry}");
+    assert_eq!(retry["retained"], true);
+    assert_eq!(received(&app, &run).await, 1);
+
+    assert!(!held_poll.is_finished(), "the unrelated poll is still waiting");
+    held_poll.abort();
+    assert!(held_poll.await.unwrap_err().is_cancelled());
+    runtime.close().await;
+    database.remove().await;
+}
+
 fn assert_conflict(response: &(StatusCode, Value), retained: &Value, part: &str) {
     assert_eq!(response.0, StatusCode::CONFLICT, "{}", response.1);
     assert_eq!((response.1["reason"].clone(), response.1["outcome"].clone()),
