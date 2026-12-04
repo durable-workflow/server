@@ -431,6 +431,8 @@ jobs:
       RESOURCE_SCOPE: dw-codec-native-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Pull the pinned compiler, retrying registry errors
+        run: bash scripts/ci/pull-images.sh "${NATIVE_RUST_IMAGE}"
       - name: Build one bounded optimized native artifact for deadline health
         run: bash scripts/conformance/server-parity/codec-operations-build.sh codec-native-build
       - name: Share the optimized binary without compiler caches
