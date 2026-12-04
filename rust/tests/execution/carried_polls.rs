@@ -325,17 +325,19 @@ async fn carried_claims_take_the_next_turn_and_continue_as_new_restarts_numberin
     })).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{admitted}");
     let carrier = json!({"worker_id":worker,"task_queue":"test","timeout_seconds":0,"poll_request_id":"tracked-update-carrier"});
-    let mut body = completion(&original, json!([{"type":"open_signal_wait","signal_name":"finish"}]));
-    body["workflow_poll"] = carrier.clone();
+    let mut emitting_completion = completion(&original, json!([{"type":"open_signal_wait","signal_name":"finish"}]));
+    emitting_completion["workflow_poll"] = carrier.clone();
     let path = format!("/api/worker/workflow-tasks/{}/complete", original["task_id"].as_str().unwrap());
-    let (status, answer) = request(&app, "POST", &path, body).await;
-    assert_eq!(status, StatusCode::OK, "{answer}");
-    let carried = &assert_granted(&answer["workflow_poll"])["task"];
+    let (status, original_receipt) = request(&app, "POST", &path, emitting_completion.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{original_receipt}");
+    let carried = &assert_granted(&original_receipt["workflow_poll"])["task"];
     assert_eq!(carried["run_id"], run["run_id"]);
     assert_eq!(carried["workflow_update_id"], admitted["update_id"]);
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     let cut = &history.as_array().unwrap().last().unwrap()["sequence"];
     assert_eq!(carried["workflow_task_turn"], json!({"turn_sequence":2,"history_start_sequence":cut,"history_end_sequence":null}));
+    let retained = json!({"run_id":run["run_id"],"workflow_task_turn":carried["workflow_task_turn"]});
+    assert_eq!(original_receipt["carried_workflow_task_turn"], retained);
     let predecessor = text_rows(&database,
         "SELECT CAST(turn_sequence AS TEXT),CAST(history_end_sequence AS TEXT) FROM dw_workflow_turns WHERE turn_sequence=1",
         "SELECT turn_sequence::text,history_end_sequence::text FROM dw_workflow_turns WHERE turn_sequence=1",
@@ -364,6 +366,18 @@ async fn carried_claims_take_the_next_turn_and_continue_as_new_restarts_numberin
     let history = run_history(&app, &successor["workflow_id"], &successor["run_id"]).await;
     let cut = &history.as_array().unwrap().last().unwrap()["sequence"];
     assert_eq!(successor["workflow_task_turn"], json!({"turn_sequence":1,"history_start_sequence":cut,"history_end_sequence":null}));
+    drop(app);
+    runtime.close().await;
+
+    let runtime = database.open().await.unwrap().with_workflow_turn_recording();
+    let app = router(runtime.clone());
+    let path = format!("/api/worker/workflow-tasks/{}/complete", original["task_id"].as_str().unwrap());
+    let (status, retry) = request(&app, "POST", &path, emitting_completion).await;
+    assert_eq!(status, StatusCode::OK, "{retry}");
+    assert_eq!(retry["recorded"], false);
+    assert_eq!(retry["run_status"], original_receipt["run_status"]);
+    assert_eq!(retry["carried_workflow_task_turn"], retained);
+    assert!(retry.get("workflow_poll").is_none(), "{retry}");
     runtime.close().await;
     database.remove().await;
 }

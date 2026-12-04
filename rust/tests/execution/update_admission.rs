@@ -213,6 +213,43 @@ async fn a_waiting_acknowledgement_delivers_a_pending_update() {
     database.remove().await;
 }
 
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn tracked_waiting_acknowledgement_preserves_distinct_turns_at_equal_cuts() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_turn_recording();
+    let app = router(runtime.clone());
+    let worker = "equal-cut-worker";
+    let workflow = "tracked-equal-cuts";
+    update_worker(&app, worker).await;
+    let run = start(&app, workflow).await;
+    let (status, accepted) = update(&app, workflow, 4).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let prefix = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let cut = &prefix.as_array().unwrap().last().unwrap()["sequence"];
+    let first = poll(&app, worker, "workflow").await;
+    assert_eq!(first["workflow_task_turn"], json!({"turn_sequence":1,"history_start_sequence":cut,"history_end_sequence":null}));
+    let (status, acknowledged) = request(&app, "POST",
+        &format!("/api/worker/workflow-tasks/{}/fail", first["task_id"].as_str().unwrap()),
+        json!({"lease_owner":first["lease_owner"],"workflow_task_attempt":first["workflow_task_attempt"],
+            "failure":{"type":"WorkflowTaskWaitingForHistory","message":"history is not ready yet"}})).await;
+    assert_eq!(status, StatusCode::OK, "{acknowledged}");
+    assert_eq!(acknowledged["outcome"], "waiting_for_history");
+    let second = poll(&app, worker, "workflow").await;
+    assert_eq!(second["task_id"], acknowledged["next_task_id"]);
+    assert_eq!(second["workflow_update_id"], accepted["update_id"]);
+    assert_eq!(second["workflow_task_turn"], json!({"turn_sequence":2,"history_start_sequence":cut,"history_end_sequence":null}));
+    assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, prefix);
+    let cuts = text_rows(&database,
+        "SELECT CAST(history_start_sequence AS TEXT),CAST(history_end_sequence AS TEXT) FROM dw_workflow_turns WHERE turn_sequence=1",
+        "SELECT history_start_sequence::text,history_end_sequence::text FROM dw_workflow_turns WHERE turn_sequence=1",
+        "SELECT CAST(history_start_sequence AS CHAR),CAST(history_end_sequence AS CHAR) FROM dw_workflow_turns WHERE turn_sequence=1").await;
+    assert_eq!(cuts, [(cut.to_string(), cut.to_string())]);
+    complete_update(&app, &second, &accepted["update_id"], 4).await;
+    runtime.close().await;
+    database.remove().await;
+}
+
 #[tokio::test]
 async fn a_child_resolves_while_its_parent_has_an_update_task() {
     let database = TestDatabase::new().await;

@@ -4882,15 +4882,18 @@ where
         };
         if replay {
             let run_id = DB::string(&task, "workflow_run_id")?;
-            let current = Self::query("SELECT status FROM workflow_runs WHERE id=$1")
-                .bind(&run_id)
-                .fetch_one(&mut *tx)
-                .await?;
-            let created = DB::optional_document_row(&task, "receipt")?
-                .and_then(|receipt| receipt.get(COMPLETION_RECEIPT).map(|receipt| receipt["created_task_ids"].clone()))
-                .unwrap_or_else(|| json!([]));
-            let mut response = json!({"task_id": task_id, "run_id": run_id, "run_status": DB::string(&current,"status")?, "workflow_task_attempt": body["workflow_task_attempt"],
+            let receipt = DB::optional_document_row(&task, "receipt")?.unwrap_or_default();
+            let completion = &receipt[COMPLETION_RECEIPT];
+            let created = completion.get("created_task_ids").cloned().unwrap_or_else(|| json!([]));
+            let run_status = match completion["run_status"].as_str() {
+                Some(original) => original.to_owned(),
+                None => Self::read_run_status(&mut tx, &run_id).await?,
+            };
+            let mut response = json!({"task_id": task_id, "run_id": run_id, "run_status": run_status, "workflow_task_attempt": body["workflow_task_attempt"],
                 "outcome": "completed", "recorded": false, "reason": "already_completed", "created_task_ids": created});
+            if let Some(successor) = completion.get("carried_workflow_task_turn") {
+                response["carried_workflow_task_turn"] = successor.clone();
+            }
             // The original tail is not kept, so the worker does not speculate
             // on the activity that completion leased.
             if let Some(request) = tail {
@@ -5280,7 +5283,6 @@ where
                 created.push(next);
             }
         }
-        Self::record_completion(&mut tx, task_id, &json!({COMPLETION_RECEIPT: {COMPLETION_REQUEST_DIGEST: completion_request_digest(&body), "created_task_ids": created}})).await?;
         // PHP's executor leaves every run a completed task did not close
         // waiting, even when the task recorded only markers or side effects.
         if matches!(run_status.as_str(), "pending" | "running") {
@@ -5299,7 +5301,8 @@ where
             self.record_stream_completion(&mut tx, &stream_instance, &run_id, task_id, &streams, transition_codec_for_streams, limits)
                 .await?;
         }
-        if let Some(ordinal) = task_payload[super::workflow_turns::CLAIM_ORDINAL].as_i64() {
+        let turn = task_payload[super::workflow_turns::CLAIM_ORDINAL].as_i64();
+        if let Some(ordinal) = turn {
             Self::advance_workflow_turn(&mut tx, &run_id, ordinal, task_id).await?;
         }
         tx.summary_changed(&run_id);
@@ -5332,12 +5335,29 @@ where
             let cached_through = tail.as_ref().map(super::continuation_tail::Tail::cached_through);
             Self::record_sticky_cache(&mut tx, self.namespace.as_ref(), &run_id, task_id, &body, &run_status, metrics, cached_through).await?;
         }
+        let mut receipt = json!({COMPLETION_REQUEST_DIGEST: completion_request_digest(&body), "created_task_ids": created});
+        // Store the original logical boundary separately from the live poll
+        // answer. Completion replay cannot grant or revive a carried lease.
+        let successor = match &carried_workflow {
+            super::carried_polls::Outcome::Leased(task) => task.get("workflow_task_turn").map(|turn| {
+                json!({"run_id":task["run_id"], "workflow_task_turn":turn})
+            }),
+            _ => None,
+        };
+        if turn.is_some() || successor.is_some() {
+            receipt["run_status"] = json!(run_status);
+        }
+        if let Some(snapshot) = &successor {
+            receipt["carried_workflow_task_turn"] = snapshot.clone();
+        }
+        Self::record_completion(&mut tx, task_id, &json!({COMPLETION_RECEIPT: receipt})).await?;
         let transaction = if deferred { Some(tx) } else {
             tx.commit().await?;
             self.wake.notify_waiters();
             None
         };
         let mut response = json!({"task_id": task_id, "run_id": run_id, "run_status": run_status, "workflow_task_attempt": body["workflow_task_attempt"], "outcome": "completed", "recorded": true, "reason": null, "created_task_ids": created});
+        if let Some(snapshot) = successor { response["carried_workflow_task_turn"] = snapshot; }
         if let Some(tail) = tail { response["continuation_tail"] = tail.answer(); }
         if let Some(poll) = carried.activity_response()? { response["activity_poll"] = poll; }
         if let Some(poll) = carried_workflow.workflow_response(workflow_poll.as_ref())? { response["workflow_poll"] = poll; }
