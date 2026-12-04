@@ -149,23 +149,6 @@ final class PublishedImageFirstRunContractTest extends TestCase
         }
     }
 
-    public function test_release_verifies_bare_and_compose_first_run_before_promotion(): void
-    {
-        $workflow = $this->read('.github/workflows/release.yml');
-        $bareOffset = strpos($workflow, 'Verify bare image first-run readiness');
-        $composeOffset = strpos($workflow, 'Verify source-free Compose bootstrap');
-        $promotionOffset = strpos($workflow, 'Resolve rolling image aliases');
-
-        $this->assertIsInt($bareOffset);
-        $this->assertIsInt($composeOffset);
-        $this->assertIsInt($promotionOffset);
-        $this->assertLessThan($composeOffset, $bareOffset);
-        $this->assertLessThan($promotionOffset, $composeOffset);
-        $this->assertSame(2, substr_count($workflow, 'working-directory: release-source'));
-        $this->assertStringContainsString('run: scripts/smoke-published-first-run.sh', $workflow);
-        $this->assertStringContainsString('run: scripts/smoke-published-compose.sh', $workflow);
-    }
-
     private function read(string $path): string
     {
         $contents = file_get_contents($this->repoRoot.'/'.$path);

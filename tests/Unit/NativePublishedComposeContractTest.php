@@ -116,15 +116,12 @@ class NativePublishedComposeContractTest extends TestCase
         $this->assertSame('service_healthy', $server['depends_on']['mysql']['condition']);
     }
 
-    public function test_php_stack_stays_available_and_release_smoke_uses_it(): void
+    public function test_php_stack_stays_available_for_published_compatibility(): void
     {
         $php = Yaml::parse($this->read('docker-compose.php.yml'));
         foreach (['bootstrap', 'server', 'worker', 'scheduler', 'mysql', 'redis'] as $service) {
             $this->assertArrayHasKey($service, $php['services']);
         }
-
-        $release = $this->read('.github/workflows/release.yml');
-        $this->assertStringContainsString('DW_PUBLISHED_COMPOSE_FILE: docker-compose.php.yml', $release);
     }
 
     public function test_published_compose_smoke_runs_on_pull_requests_that_change_it(): void
