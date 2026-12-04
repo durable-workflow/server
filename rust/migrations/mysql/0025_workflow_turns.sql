@@ -1,0 +1,26 @@
+CREATE TABLE dw_workflow_turns (
+    workflow_run_id VARCHAR(26) NOT NULL,
+    turn_sequence BIGINT NOT NULL CHECK (turn_sequence > 0),
+    history_start_sequence BIGINT NOT NULL CHECK (history_start_sequence >= 0),
+    history_end_sequence BIGINT,
+    writing_task_id VARCHAR(26),
+    open_guard SMALLINT,
+    PRIMARY KEY (workflow_run_id, turn_sequence),
+    UNIQUE KEY dw_workflow_turns_one_open (workflow_run_id, open_guard),
+    CONSTRAINT dw_workflow_turns_run FOREIGN KEY (workflow_run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE,
+    CONSTRAINT dw_workflow_turns_end CHECK (history_end_sequence >= history_start_sequence),
+    CONSTRAINT dw_workflow_turns_writer CHECK (
+        (history_end_sequence IS NULL AND writing_task_id IS NOT NULL AND open_guard IS NOT NULL AND open_guard = 1)
+        OR (history_end_sequence IS NOT NULL AND writing_task_id IS NULL AND open_guard IS NULL)
+    )
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE dw_workflow_turn_inputs (
+    workflow_run_id VARCHAR(26) NOT NULL,
+    history_sequence INT UNSIGNED NOT NULL,
+    turn_sequence BIGINT NOT NULL,
+    PRIMARY KEY (workflow_run_id, history_sequence),
+    KEY dw_workflow_turn_inputs_turn (workflow_run_id, turn_sequence, history_sequence),
+    CONSTRAINT dw_workflow_turn_inputs_turn_fk FOREIGN KEY (workflow_run_id, turn_sequence) REFERENCES dw_workflow_turns(workflow_run_id, turn_sequence) ON DELETE CASCADE,
+    CONSTRAINT dw_workflow_turn_inputs_event FOREIGN KEY (workflow_run_id, history_sequence) REFERENCES workflow_history_events(workflow_run_id, sequence) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
