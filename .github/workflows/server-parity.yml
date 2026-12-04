@@ -1636,6 +1636,18 @@ jobs:
             esac
 
             evidence=/evidence
+            runner="$evidence/postgres-native-runner.tsv"
+            record_runner_exit() {
+              printf "finished\t%s\n" "$(date -u "+%Y-%m-%d %H:%M:%S")" >> "$runner" || true
+            }
+            addresses=""
+            while read -r address host _; do
+              if [[ "$host" == "$HOSTNAME" ]]; then
+                addresses="$addresses $address"
+              fi
+            done < /etc/hosts
+            printf "started\t%s\naddresses\t%s\n" "$(date -u "+%Y-%m-%d %H:%M:%S")" "$addresses" > "$runner" || true
+            trap record_runner_exit EXIT
             timings="$evidence/postgres-native-timings.tsv"
             printf "stage\telapsed_seconds\texit_code\n" > "$timings" || exit 1
             measure() {
@@ -2231,29 +2243,12 @@ jobs:
           # Retain the timestamp and the waiting and lagging PostgreSQL PIDs without statement logs.
           LC_ALL=C sed -nE 's/^([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:.]+ [-+A-Za-z0-9:]+) \[([0-9]+)\][[:space:]]+LOG:[[:space:]]+still waiting for backend with PID ([0-9]+) to accept ProcSignalBarrier$/\1\t\2\t\3/p' \
             parity-evidence/postgres.log > parity-evidence/postgres-barrier-waits.tsv
-          # Record fixed lifecycle labels only for PIDs named by a barrier wait.
-          LC_ALL=C awk '
-            FILENAME == ARGV[1] {
-              if (split($0, record, "\t") == 3) lagging[record[3]] = 1
-              next
-            }
-            $1 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/ &&
-            $2 ~ /^[0-9:.]+$/ && $3 ~ /^[-+A-Za-z0-9:]+$/ && $4 ~ /^\[[0-9]+\]$/ {
-              pid = substr($4, 2, length($4) - 2)
-              if (!(pid in lagging)) next
-              phase = ""
-              if ($5 == "LOG:" && $6 == "connection") {
-                if ($7 == "received:") phase = "received"
-                else if ($7 == "authenticated:") phase = "authenticated"
-                else if ($7 == "authorized:") phase = "authorized"
-              } else if ($5 == "LOG:" && $6 == "disconnection:") {
-                phase = "disconnected"
-              } else if ($5 == "FATAL:") {
-                phase = /canceling authentication due to timeout/ ? "authentication_timeout" : "fatal"
-              }
-              if (phase != "") printf "%s %s %s\t%s\t%s\n", $1, $2, $3, pid, phase
-            }
-          ' parity-evidence/postgres-barrier-waits.tsv parity-evidence/postgres.log \
+          # Retain fixed lifecycle and workload labels for the lagging backends.
+          touch parity-evidence/postgres-native-runner.tsv
+          : > parity-evidence/postgres-barrier-client-sources.tsv
+          LC_ALL=C awk -v sources=parity-evidence/postgres-barrier-client-sources.tsv \
+            -f scripts/conformance/server-parity/postgres-barrier-backends.awk \
+            parity-evidence/postgres-barrier-waits.tsv parity-evidence/postgres-native-runner.tsv parity-evidence/postgres.log \
             > parity-evidence/postgres-barrier-backends.tsv
           bash scripts/conformance/server-parity/range-repair-cleanup.sh pgsql
           bash scripts/conformance/server-parity/range-repair-cleanup.sh pgsql pending-native
