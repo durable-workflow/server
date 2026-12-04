@@ -14,6 +14,8 @@ const PARTS = ['native-tests', 'corpus', 'restarts', 'cohorts', 'sdk-directions'
 const SHARED_NODES = 'Start the published PHP and native nodes the corpus parts share';
 const NATIVE_DEBUG_PREP = new Set(['Require a successful native debug producer',
   "Fetch this run's native debug server", "Verify and install this run's native debug server"]);
+const POSTGRES_TEST_PREP = new Set(['Require a successful PostgreSQL test producer',
+  "Fetch this run's PostgreSQL test executables", "Verify and install this run's PostgreSQL test executables"]);
 const EVERY_PART = [/^actions\/checkout@/, /^Pull the pinned images, retrying registry errors$/, /^Fetch /,
   /^Restore native Cargo dependencies from trusted main$/, /^Discard restored native workspace outputs before rebuilding$/,
   /^Create TLS fixture certificates$/, /^Bootstrap published /, /^Collect /, /^Summarize /, /^Retain /];
@@ -67,6 +69,10 @@ function partsOf(step, parts = PARTS) {
     assert.equal(step.condition, "${{ matrix.part != 'native-tests' && matrix.part != 'native-tests-b' }}", step.name);
     return parts.filter(part => part !== 'native-tests');
   }
+  if (POSTGRES_TEST_PREP.has(step.name)) {
+    assert.equal(step.condition, "${{ matrix.part == 'native-tests' || matrix.part == 'native-tests-b' }}", step.name);
+    return ['native-tests', 'native-tests-b'];
+  }
   if (EVERY_PART.some(pattern => pattern.test(step.name))) return parts;
   const either = /^\$\{\{ (?:matrix\.part == '[a-z-]+' \|\| )+matrix\.part == '[a-z-]+' \}\}$/.test(step.condition ?? '');
   if (either) return [...step.condition.matchAll(/matrix\.part == '([a-z-]+)'/g)].map(match => match[1]);
@@ -102,6 +108,9 @@ for (const [name, key] of [['mysql-execution', 'Compare three runtimes'], ['post
       } else if (NATIVE_DEBUG_PREP.has(step.name)) {
         assert.deepEqual(parts, matrixParts.filter(part => part !== 'native-tests'),
           `${name}: debug preparation runs in exactly the non-native-test parts`);
+      } else if (POSTGRES_TEST_PREP.has(step.name)) {
+        assert.equal(name, 'postgres-storage');
+        assert.deepEqual(parts, ['native-tests', 'native-tests-b']);
       } else if (name === 'execution-and-codec' && step.name.startsWith(key)) {
         assert.deepEqual(parts, ['corpus', 'corpus-b']);
       } else {
@@ -199,7 +208,9 @@ for (const [family, sharded] of [
     assert.ok(entries.filter(entry => !sharded.includes(entry.label)).every(entry => !entry.execution_shards && !entry.part));
     // The selection the bootstrap runs: list, sort bytewise, deal round-robin.
     const bootstrap = steps(block).find(step => step.name.startsWith('Bootstrap published ')).text;
-    assert.match(bootstrap, /cargo test --locked --offline --test execution -- --list --format terse\s*\|\s*sed -n "s\/: test\\\$\/\/p" \| LC_ALL=C sort \| tee /);
+    const listCommand = family === 'postgres-storage' ? '/target/debug/execution' : 'cargo test --locked --offline --test execution --';
+    assert.ok(bootstrap.includes(`${listCommand} --list --format terse`));
+    assert.match(bootstrap, /--list --format terse\s*\|\s*sed -n "s\/: test\\\$\/\/p" \| LC_ALL=C sort \| tee /);
     const selection = /awk -v count="\$DW_EXECUTION_SHARDS" -v shard="\$shard" "([^"]+)"/.exec(bootstrap);
     assert.ok(selection, 'the execution tests are selected by the listed round-robin');
     const names = Array.from({length: 489}, (_, index) => `suite::test_${String(index).padStart(3, '0')}`);
@@ -222,20 +233,25 @@ test('PostgreSQL native selection runs each half once and stops on discovery or 
   t.after(() => rmSync(root, {recursive: true, force: true}));
   const bin = join(root, 'bin');
   mkdirSync(bin);
-  writeFileSync(join(bin, 'cargo'), `#!/usr/bin/env node
+  const testExecutable = `#!/usr/bin/env node
 const {appendFileSync} = require('node:fs');
 const args = process.argv.slice(2);
-appendFileSync(process.env.DW_SELECTION_CALLS, JSON.stringify(args) + '\\n');
-const kind = args[0] === 'build' ? 'build' : args.includes('--list') ? 'list'
-  : args.includes('--lib') ? 'database' : 'execution';
+const name = require('node:path').basename(process.argv[1]);
+appendFileSync(process.env.DW_SELECTION_CALLS, JSON.stringify([name, ...args]) + '\\n');
+const kind = args.includes('--list') ? 'list' : name === 'postgres-qualification' ? 'database' : 'execution';
 if (process.env.DW_SELECTION_FAIL === kind) process.exit(7);
 if (kind === 'list') process.stdout.write(process.env.DW_SELECTION_LIST);
-`, {mode: 0o755});
+`;
+  for (const name of ['execution', 'postgres-qualification']) {
+    writeFileSync(join(bin, name), testExecutable, {mode: 0o755});
+  }
   const bootstrap = steps(job('postgres-storage')).find(step => step.name.startsWith('Bootstrap published '));
   const literal = /"\$\{NATIVE_RUST_IMAGE\}" -c \\\n\s+'([^']+)'/.exec(bootstrap.text)?.[1];
   assert.ok(literal);
   const script = literal.replace('evidence=/evidence', 'evidence="$DW_SELECTION_EVIDENCE"')
-    .replaceAll('/target/debug/durable-workflow-server', '"$DW_SELECTION_BINARY"');
+    .replaceAll('/target/debug/durable-workflow-server', '"$DW_SELECTION_BINARY"')
+    .replaceAll('/target/debug/postgres-qualification', 'postgres-qualification')
+    .replaceAll('/target/debug/execution', 'execution');
   const names = ['suite::z', 'suite::b', 'suite::a', 'suite::x', 'suite::c'];
   const run = (part, {fail = '', empty = false} = {}) => {
     const evidence = mkdtempSync(join(root, 'case-'));
@@ -251,8 +267,7 @@ if (kind === 'list') process.stdout.write(process.env.DW_SELECTION_LIST);
   const halves = ['native-tests', 'native-tests-b'].map(part => run(part));
   const selected = halves.map((half, index) => {
     assert.equal(half.status, 0, half.stderr);
-    assert.equal(half.calls.filter(args => args.includes('--lib')).length, index === 0 ? 1 : 0);
-    assert.equal(half.calls.filter(args => args[0] === 'build').length, 1);
+    assert.equal(half.calls.filter(args => args[0] === 'postgres-qualification').length, index === 0 ? 1 : 0);
     const executions = half.calls.filter(args => args.includes('--exact'));
     assert.equal(executions.length, 1);
     const selectedNames = readFileSync(join(half.evidence, `execution-shard${index === 0 ? '' : '-b'}.txt`), 'utf8')
@@ -266,7 +281,7 @@ if (kind === 'list') process.stdout.write(process.env.DW_SELECTION_LIST);
       assert.equal(status, '0');
       return stage;
     });
-    assert.deepEqual(stages, [...(index === 0 ? ['qualification'] : []), 'list_and_build', 'execution', 'build_server']);
+    assert.deepEqual(stages, [...(index === 0 ? ['qualification'] : []), 'list_execution', 'execution']);
     return selectedNames;
   });
   assert.deepEqual(selected, [['suite::a', 'suite::c', 'suite::z'], ['suite::b', 'suite::x']]);
@@ -274,7 +289,6 @@ if (kind === 'list') process.stdout.write(process.env.DW_SELECTION_LIST);
   for (const options of [{empty: true}, {fail: 'list'}, {fail: 'execution'}, {fail: 'database'}]) {
     const refused = run('native-tests', options);
     assert.notEqual(refused.status, 0);
-    assert.equal(refused.calls.some(args => args[0] === 'build'), false);
     if (options.empty || options.fail === 'list' || options.fail === 'database') {
       assert.equal(refused.calls.some(args => args.includes('--exact')), false);
     }
