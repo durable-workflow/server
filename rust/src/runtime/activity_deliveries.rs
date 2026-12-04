@@ -139,7 +139,15 @@ store_methods! {
     async fn fenced_activity_delivery(
         &self, tx: &mut Transaction<'_, DB>, task_id: &str, body: &Value, request: &Request<'_>,
     ) -> Result<(DB::Row, Value, Delivery)> {
-        let task = self.task_row(tx, task_id).await?;
+        // Read the current registration in the same transaction snapshot as
+        // the task. Check the delivery and lease before returning any result
+        // about the registration.
+        let task = Self::query("SELECT t.*,(SELECT i.token FROM dw_worker_registration_incarnations i
+             WHERE i.namespace=t.namespace AND i.worker_id=$1 AND i.token=$2 AND i.status='active') AS active_delivery_registration
+             FROM workflow_tasks t WHERE t.id=$3 AND t.namespace=$4")
+            .bind(request.owner).bind(request.registration_token).bind(task_id).bind(self.namespace.as_ref())
+            .fetch_optional(&mut **tx).await?
+            .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "task_not_found"))?;
         if DB::string(&task, "task_type")? != "activity" {
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
         }
@@ -149,10 +157,7 @@ store_methods! {
             return Err(stale_delivery());
         }
         Self::fence(&task, body)?;
-        let registration = Self::query("SELECT token FROM dw_worker_registration_incarnations WHERE namespace=$1 AND worker_id=$2 AND token=$3 AND status='active'")
-            .bind(self.namespace.as_ref()).bind(request.owner).bind(request.registration_token)
-            .fetch_optional(&mut **tx).await?;
-        if registration.is_none() {
+        if DB::optional_string(&task, "active_delivery_registration")?.is_none() {
             return Err(refuse(StatusCode::CONFLICT, "stale_worker_registration"));
         }
         Ok((task, payload, delivery))
