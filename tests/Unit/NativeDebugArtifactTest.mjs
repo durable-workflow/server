@@ -280,8 +280,7 @@ test('the producer shares only three files with pinned actions and bounded reten
 test('all non-test consumers verify the same-run artifact before installing the executable', () => {
   for (const id of ['mysql-execution', 'postgres-storage', 'execution-and-codec']) {
     const block = workflowJob(id);
-    const testBuild = id === 'postgres-storage' ? ', native-postgres-test-build' : '';
-    assert.ok(block.includes(`needs: [changes, published-sdk-adapters, native-debug-build${testBuild}]`));
+    assert.ok(block.includes('needs: [changes, published-sdk-adapters, native-debug-build]'));
     // Only execution-and-codec runs on a push to main the merge queue already
     // qualified; its native-tests part saves main's dependency cache.
     assert.match(block, id === 'execution-and-codec'
@@ -289,7 +288,8 @@ test('all non-test consumers verify the same-run artifact before installing the 
       : /if: \$\{\{ !cancelled\(\) && needs\.published-sdk-adapters\.result == 'success' && needs\.changes\.outputs\.full != 'false' \}\}/);
     const download = block.slice(block.indexOf("      - name: Fetch this run's native debug server"),
       block.indexOf("      - name: Verify and install this run's native debug server"));
-    assert.match(download, /matrix\.part != 'native-tests' && matrix\.part != 'native-tests-b'/);
+    if (id === 'postgres-storage') assert.doesNotMatch(download, /matrix\.part/);
+    else assert.match(download, /matrix\.part != 'native-tests' && matrix\.part != 'native-tests-b'/);
     assert.match(download, /actions\/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c/);
     assert.match(download, /name: \$\{\{ needs\.native-debug-build\.outputs\.artifact_name \}\}/);
     assert.match(download, /digest-mismatch: error/);
@@ -306,7 +306,8 @@ test('consumer preflight refuses a failed producer or missing identity before do
     const block = workflowJob(id);
     const guard = block.slice(block.indexOf('      - name: Require a successful native debug producer'),
       block.indexOf("      - name: Fetch this run's native debug server"));
-    assert.match(guard, /matrix\.part != 'native-tests' && matrix\.part != 'native-tests-b'/);
+    if (id === 'postgres-storage') assert.doesNotMatch(guard, /matrix\.part/);
+    else assert.match(guard, /matrix\.part != 'native-tests' && matrix\.part != 'native-tests-b'/);
     assert.match(guard, /NATIVE_BUILD_RESULT: \$\{\{ needs\.native-debug-build\.result \}\}/);
     const body = guard.match(/        run: \|\n((?: {10}[^\n]*\n)+)/)?.[1]
       .split('\n').map(line => line.slice(10)).join('\n');
