@@ -8,8 +8,25 @@ pub(super) const CLAIM_ORDINAL: &str = "_server_workflow_turn_ordinal";
 
 pub(super) enum Claim {
     Legacy,
-    Open(i64),
+    Open(OpenTurn),
     OtherWriter,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct OpenTurn {
+    pub(super) turn_sequence: i64,
+    history_start_sequence: i64,
+    history_end_sequence: Option<i64>,
+}
+
+impl OpenTurn {
+    fn new(turn_sequence: i64, history_start_sequence: i64) -> Self {
+        Self {
+            turn_sequence,
+            history_start_sequence,
+            history_end_sequence: None,
+        }
+    }
 }
 
 impl<DB: Backend> Store<DB>
@@ -40,7 +57,7 @@ where
         enrolled_at_start: bool,
     ) -> Result<Claim> {
         let run_id = DB::string(run, "id")?;
-        let latest = Self::query("SELECT turn_sequence,writing_task_id FROM dw_workflow_turns WHERE workflow_run_id=$1 ORDER BY turn_sequence DESC LIMIT 1")
+        let latest = Self::query("SELECT turn_sequence,history_start_sequence,writing_task_id FROM dw_workflow_turns WHERE workflow_run_id=$1 ORDER BY turn_sequence DESC LIMIT 1")
             .bind(&run_id).fetch_optional(&mut **tx).await?;
         let ordinal = match latest {
             None if !enrolled_at_start => return Ok(Claim::Legacy),
@@ -49,7 +66,10 @@ where
                 let ordinal = DB::number(&row, "turn_sequence")?;
                 if let Some(writer) = DB::optional_string(&row, "writing_task_id")? {
                     return Ok(if writer == task_id {
-                        Claim::Open(ordinal)
+                        Claim::Open(OpenTurn::new(
+                            ordinal,
+                            DB::number(&row, "history_start_sequence")?,
+                        ))
                     } else {
                         Claim::OtherWriter
                     });
@@ -62,7 +82,7 @@ where
         let cut = DB::number(run, "last_history_sequence")?;
         Self::query("INSERT INTO dw_workflow_turns(workflow_run_id,turn_sequence,history_start_sequence,writing_task_id,open_guard) VALUES ($1,$2,$3,$4,1)")
             .bind(&run_id).bind(ordinal).bind(cut).bind(task_id).execute(&mut **tx).await?;
-        Ok(Claim::Open(ordinal))
+        Ok(Claim::Open(OpenTurn::new(ordinal, cut)))
     }
 
     pub(super) async fn record_workflow_turn_input(

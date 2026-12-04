@@ -307,6 +307,67 @@ async fn workflow_completion_vectors_deliver_at_most_one_kind_and_pin_omission()
     database.remove().await;
 }
 
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn carried_claims_take_the_next_turn_and_continue_as_new_restarts_numbering() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_turn_recording();
+    let app = router(runtime.clone());
+    let worker = "tracked-carrier";
+    let workflow = "tracked-carried-turns";
+    update_worker(&app, worker).await;
+    let run = start(&app, workflow).await;
+    let original = poll(&app, worker, "workflow").await;
+    assert_eq!(original["workflow_task_turn"], json!({"turn_sequence":1,"history_start_sequence":2,"history_end_sequence":null}));
+
+    let (status, admitted) = request(&app, "POST", &format!("/api/workflows/{workflow}/update/set"), json!({
+        "input":envelope(Payload::Array(vec![Payload::Long(7)])),"wait_for":"accepted",
+    })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{admitted}");
+    let carrier = json!({"worker_id":worker,"task_queue":"test","timeout_seconds":0,"poll_request_id":"tracked-update-carrier"});
+    let mut body = completion(&original, json!([{"type":"open_signal_wait","signal_name":"finish"}]));
+    body["workflow_poll"] = carrier.clone();
+    let path = format!("/api/worker/workflow-tasks/{}/complete", original["task_id"].as_str().unwrap());
+    let (status, answer) = request(&app, "POST", &path, body).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let carried = &assert_granted(&answer["workflow_poll"])["task"];
+    assert_eq!(carried["run_id"], run["run_id"]);
+    assert_eq!(carried["workflow_update_id"], admitted["update_id"]);
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let cut = &history.as_array().unwrap().last().unwrap()["sequence"];
+    assert_eq!(carried["workflow_task_turn"], json!({"turn_sequence":2,"history_start_sequence":cut,"history_end_sequence":null}));
+    let predecessor = text_rows(&database,
+        "SELECT CAST(turn_sequence AS TEXT),CAST(history_end_sequence AS TEXT) FROM dw_workflow_turns WHERE turn_sequence=1",
+        "SELECT turn_sequence::text,history_end_sequence::text FROM dw_workflow_turns WHERE turn_sequence=1",
+        "SELECT CAST(turn_sequence AS CHAR),CAST(history_end_sequence AS CHAR) FROM dw_workflow_turns WHERE turn_sequence=1").await;
+    assert_eq!(predecessor, [("1".into(), cut.to_string())]);
+    let (status, replay) = request(&app, "POST", "/api/worker/workflow-tasks/poll", carrier).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(&replay["task"], carried);
+    let (status, done) = finish_task(&app, carried, json!([{"type":"complete_update","update_id":admitted["update_id"],
+        "result":envelope(Payload::Long(7))}])).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+
+    let (status, signalled) = request(&app, "POST", &format!("/api/workflows/{workflow}/signal/finish"),
+        json!({"input":envelope(Payload::Array(vec![Payload::Long(7)]))})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{signalled}");
+    let before_continuation = poll(&app, worker, "workflow").await;
+    assert_eq!(before_continuation["workflow_task_turn"]["turn_sequence"], 3);
+    let mut body = completion(&before_continuation, json!([{"type":"continue_as_new"}]));
+    body["workflow_poll"] = json!({"worker_id":worker,"task_queue":"test","timeout_seconds":0,"poll_request_id":"tracked-new-run-carrier"});
+    let path = format!("/api/worker/workflow-tasks/{}/complete", before_continuation["task_id"].as_str().unwrap());
+    let (status, answer) = request(&app, "POST", &path, body).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let successor = &assert_granted(&answer["workflow_poll"])["task"];
+    assert_ne!(successor["run_id"], run["run_id"]);
+    assert_eq!(successor["workflow_id"], run["workflow_id"]);
+    let history = run_history(&app, &successor["workflow_id"], &successor["run_id"]).await;
+    let cut = &history.as_array().unwrap().last().unwrap()["sequence"];
+    assert_eq!(successor["workflow_task_turn"], json!({"turn_sequence":1,"history_start_sequence":cut,"history_end_sequence":null}));
+    runtime.close().await;
+    database.remove().await;
+}
+
 #[tokio::test]
 async fn workflow_carrier_and_ordinary_polls_share_laravel_id_normalization_in_both_orders() {
     let database = TestDatabase::new().await;

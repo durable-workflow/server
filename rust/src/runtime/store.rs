@@ -3842,15 +3842,20 @@ where
                 }
                 task_payload = json!({});
             }
-            if kind == "workflow" && self.record_workflow_turns {
+            let turn = if kind == "workflow" && self.record_workflow_turns {
                 use super::workflow_turns::{CLAIM_ORDINAL, Claim, ENROLLMENT};
                 let enrolled_at_start = task_payload[ENROLLMENT] == true;
                 match Self::record_workflow_turn_claim(tx, &run, &task_id, enrolled_at_start).await? {
-                    Claim::Legacy => {}
-                    Claim::Open(ordinal) => task_payload[CLAIM_ORDINAL] = json!(ordinal),
+                    Claim::Legacy => None,
+                    Claim::Open(turn) => {
+                        task_payload[CLAIM_ORDINAL] = json!(turn.turn_sequence);
+                        Some(turn)
+                    }
                     Claim::OtherWriter => continue,
                 }
-            }
+            } else {
+                None
+            };
             // `PollRequestLeaseBinding::bindClaimedTask`: a workflow claim
             // records its poll request ID, or clears an older one.
             if kind == "workflow"
@@ -4008,6 +4013,9 @@ where
                 }
             } else {
                 claim["workflow_task_attempt"] = json!(attempt);
+                if let Some(turn) = turn {
+                    claim["workflow_task_turn"] = json!(turn);
+                }
                 if allow_ordered_condition_open {
                     claim[super::wait_timeouts::CONDITION_INPUT_AUTHORING] = json!(true);
                 }
@@ -4578,9 +4586,6 @@ where
         if !kind.is_empty() {
             payload["waiting_for_history_failure_type"] = json!(kind);
         }
-        if let Some(ordinal) = turn {
-            Self::advance_workflow_turn(&mut tx, &run_id, ordinal, task_id).await?;
-        }
         Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL,payload=$1 WHERE id=$2")
             .bind(DB::document(&payload)).bind(task_id).execute(&mut *tx).await?;
         Self::query("UPDATE workflow_runs SET status='waiting',last_progress_at=$1 WHERE id=$2")
@@ -4595,6 +4600,9 @@ where
         }
         if let Some(wait_id) = confirmation {
             Self::enqueue_confirmed_condition_replay(&mut tx, &run_id, &DB::string(&run, "queue")?, wait_id).await?;
+        }
+        if let Some(ordinal) = turn {
+            Self::advance_workflow_turn(&mut tx, &run_id, ordinal, task_id).await?;
         }
         let next = Self::query("SELECT id FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='ready' ORDER BY created_at DESC,id DESC LIMIT 1")
             .bind(&run_id)
@@ -5229,9 +5237,6 @@ where
         } else {
             false
         };
-        if let Some(ordinal) = task_payload[super::workflow_turns::CLAIM_ORDINAL].as_i64() {
-            Self::advance_workflow_turn(&mut tx, &run_id, ordinal, task_id).await?;
-        }
         // PHP clears a completed task's lease expiry and keeps its owner.
         Self::query("UPDATE workflow_tasks SET status=$1,lease_expires_at=NULL WHERE id=$2")
             .bind(if failed { "failed" } else { "completed" })
@@ -5293,6 +5298,9 @@ where
         if !streams.is_empty() || commands.iter().any(|command| command["type"] == "continue_as_new") {
             self.record_stream_completion(&mut tx, &stream_instance, &run_id, task_id, &streams, transition_codec_for_streams, limits)
                 .await?;
+        }
+        if let Some(ordinal) = task_payload[super::workflow_turns::CLAIM_ORDINAL].as_i64() {
+            Self::advance_workflow_turn(&mut tx, &run_id, ordinal, task_id).await?;
         }
         tx.summary_changed(&run_id);
         // With a tail, only an activity this completion created can be
