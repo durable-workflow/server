@@ -106,7 +106,7 @@ export function createArtifact(directory, compiler, seconds, {root = process.cwd
 export function verifyArtifact(directory, {root = process.cwd(), env = process.env} = {}) {
   assert.ok(lstatSync(directory).isDirectory(), 'native debug artifact must be a directory');
   const files = ARTIFACTS[artifactKind(env)].files;
-  assert.deepEqual(readdirSync(directory).sort(), ['SHA256SUMS', 'build.json', ...files].sort(),
+  assert.deepEqual(new Set(readdirSync(directory)), new Set(['SHA256SUMS', 'build.json', ...files]),
     files.length === 1 ? 'native debug artifact must contain only the binary and its identity/checksums'
       : 'PostgreSQL test artifact must contain only the expected executables and identity/checksums');
   const record = JSON.parse(regularFile(resolve(directory, 'build.json')).toString('utf8'));
