@@ -1719,8 +1719,10 @@ async fn sequential_children_commit_original_links_results_and_one_parent_resump
 
 #[tokio::test]
 async fn child_lease_expiry_and_fresh_pool_recovery_preserve_original_parent_resolution() {
+    let started_at = std::time::Instant::now();
     let database = TestDatabase::new().await;
     let old_node = database.open().await.unwrap();
+    let database_setup = started_at.elapsed();
     let old_app = router(old_node.clone());
     register(&old_app, "worker", json!(["echo", "child"]), json!([])).await;
     let parent = start(&old_app, "child-recovery").await;
@@ -1740,7 +1742,9 @@ async fn child_lease_expiry_and_fresh_pool_recovery_preserve_original_parent_res
         json!([{"type":"complete_workflow","result":envelope(Payload::Long(9007199254740993))}]);
     old_node.close().await;
     drop(old_app);
+    let reopen_started_at = std::time::Instant::now();
     let replacement = database.open().await.unwrap();
+    let database_reopen = reopen_started_at.elapsed();
     let app = router(replacement.clone());
     register(&app, "replacement", json!(["echo", "child"]), json!([])).await;
     assert!(poll(&app, "replacement", "workflow").await.is_null());
@@ -1750,7 +1754,9 @@ async fn child_lease_expiry_and_fresh_pool_recovery_preserve_original_parent_res
         .to_std()
         .unwrap_or_default()
         + std::time::Duration::from_millis(100);
+    let wait_started_at = std::time::Instant::now();
     tokio::time::sleep(delay).await;
+    let lease_wait = wait_started_at.elapsed();
     // The lease outlasts the 30-second stale window; a registration that has
     // not heartbeated since cannot poll (`WorkerPollFence::isFresh`).
     let (status, body) = request(&app, "POST", "/api/worker/heartbeat", json!({"worker_id":"replacement"})).await;
@@ -1816,8 +1822,17 @@ async fn child_lease_expiry_and_fresh_pool_recovery_preserve_original_parent_res
             .len(),
         6
     );
+    let teardown_started_at = std::time::Instant::now();
     replacement.close().await;
     database.remove().await;
+    println!(
+        "execution control timing child lease recovery: database_setup_ms={} database_reopen_ms={} lease_wait_ms={} teardown_ms={} total_ms={}",
+        database_setup.as_millis(),
+        database_reopen.as_millis(),
+        lease_wait.as_millis(),
+        teardown_started_at.elapsed().as_millis(),
+        started_at.elapsed().as_millis(),
+    );
 }
 
 #[tokio::test]
