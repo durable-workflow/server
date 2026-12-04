@@ -231,28 +231,38 @@ fn events_of<'a>(history: &'a Value, kind: &str) -> Vec<&'a Value> {
 
 // Core's recordAppliedSignalForSignalResume applies a resumed task's signal
 // once: a prefix checkpoint applies it, and the second checkpoint and the
-// completion on the same claim leave it applied.
+// completion on the same claim leave it applied. The retained application
+// reference belongs to the claim that wrote it, including a condition that
+// consumes an undeclared signal without a separate SignalApplied event.
 #[tokio::test]
 async fn a_signal_resumed_claim_checkpoints_then_completes() {
-    for clocked in [false, true] {
-        assert_signal_checkpoint(clocked).await;
+    for (clocked, declared) in [(false, true), (true, true), (false, false)] {
+        assert_signal_checkpoint(clocked, declared).await;
     }
 }
 
-async fn assert_signal_checkpoint(clocked: bool) {
+async fn assert_signal_checkpoint(clocked: bool, declared: bool) {
     const CLOCK: &str = "condition_wait_resolution_clock";
     const CONFIRMATION: &str = "condition_wait_resolution_clock_wait_id";
 
     let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
-    contract_worker(&app, "signal-worker", clocked).await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    if declared {
+        contract_worker(&app, "signal-worker", clocked).await;
+    }
     let run = start(&app, "scope-signal").await;
+    if !declared {
+        register(&app, "signal-worker", json!(["cooperative_cancellation"])).await;
+    }
     let first = claim(&app, "signal-worker").await;
     let open = if clocked {
         json!({"type":"open_condition_wait","condition_wait_occurrence_id":"clock:0",
             "condition_wait_resolution_clock_policy":"task_start_v1"})
-    } else {
+    } else if declared {
         json!({"type":"open_signal_wait","signal_name":"finish"})
+    } else {
+        json!({"type":"open_condition_wait","condition_key":"finish"})
     };
     let parked = finish_task(&app, &first, json!([open])).await;
     assert_eq!(parked.0, StatusCode::OK, "{}", parked.1);
@@ -262,16 +272,26 @@ async fn assert_signal_checkpoint(clocked: bool) {
     let task = claim(&app, "signal-worker").await;
     assert_eq!(task["resume_source_kind"], "workflow_signal", "{task}");
 
+    let application_kind = if declared { "SignalApplied" } else { "ConditionWaitSatisfied" };
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    assert!(events_of(&history, application_kind).is_empty(), "{history}");
     let mut prefix = json!({"checkpoint_id":"after-signal","start_sequence":2,"commands":[marker("after-signal")]});
     if clocked {
-        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
         prefix[CONFIRMATION] = events_of(&history, "ConditionWaitOpened")[0]["payload"]["condition_wait_id"].clone();
     }
     let (status, receipt) = checkpoint(&app, &task, prefix.clone(), "1.20").await;
     assert_eq!((status, receipt["next_sequence"].clone()), (StatusCode::OK, json!(3)), "{receipt}");
+    let checkpointed = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let applications = events_of(&checkpointed, application_kind);
+    assert_eq!(applications.len(), 1, "{checkpointed}");
+    let application = applications[0];
+    let signal_field = if declared { "signal_id" } else { "workflow_signal_id" };
+    assert_eq!(application["payload"][signal_field], task["workflow_signal_id"]);
+
+    let (status, same) = checkpoint(&app, &task, prefix.clone(), "1.20").await;
+    assert_eq!((status, same["duplicate"].clone()), (StatusCode::OK, json!(true)), "{same}");
+    assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, checkpointed);
     if clocked {
-        let (status, same) = checkpoint(&app, &task, prefix.clone(), "1.20").await;
-        assert_eq!((status, same["duplicate"].clone()), (StatusCode::OK, json!(true)), "{same}");
         prefix[CONFIRMATION] = json!("another-wait");
         let (status, conflict) = checkpoint(&app, &task, prefix, "1.20").await;
         assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
@@ -283,13 +303,24 @@ async fn assert_signal_checkpoint(clocked: bool) {
     let finished = finish_task(&app, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
     assert_eq!((finished.0, finished.1["run_status"].clone()), (StatusCode::OK, json!("completed")), "{}", finished.1);
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-    assert_eq!(events_of(&history, "SignalApplied").len(), 1, "{history}");
+    assert_eq!(events_of(&history, application_kind), vec![application], "{history}");
+    assert_eq!(events_of(&history, "SignalApplied").len(), usize::from(declared), "{history}");
     if clocked {
         let satisfied = events_of(&history, "ConditionWaitSatisfied");
         assert_eq!(satisfied.len(), 1, "{history}");
         assert_eq!(satisfied[0]["payload"][CLOCK], task[CLOCK]);
         assert!(satisfied[0]["payload"][CLOCK]["resolved_at"].is_string());
     }
+
+    let path = format!("/api/workflows/scope-signal/runs/{}/history/export", run["run_id"].as_str().unwrap());
+    let (status, export) = request(&app, "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{export}");
+    let exported = export["history_events"].as_array().unwrap().iter()
+        .find(|event| event["sequence"] == application["sequence"]).unwrap();
+    assert_eq!(exported["type"], application_kind);
+    assert_eq!(exported["workflow_task_id"], task["task_id"]);
+    runtime.close().await;
+    database.remove().await;
 }
 
 // Core's nextDurableCommandSequence counts SearchAttributesUpserted, so a
