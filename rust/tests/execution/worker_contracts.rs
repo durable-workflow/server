@@ -123,6 +123,31 @@ async fn legacy_missing_entries_remain_unknown_instead_of_becoming_empty() {
 }
 
 #[tokio::test]
+async fn registration_records_portable_parameter_metadata_for_new_admissions() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../../resources/platform-protocol-specs/worker-command-declaration-vectors.json"
+    )).unwrap();
+    let (status, response) = register_contract(&app, Some(json!({"echo": vectors["declaration"]}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+
+    let first = start(&app, "portable-parameters").await;
+    let payload = snapshot(&app, &first).await;
+    assert_eq!(payload["declared_queries"], vectors["expected_queries"], "{payload}");
+    assert_eq!(payload["declared_query_contracts"], vectors["expected_query_contracts"], "{payload}");
+
+    assert_eq!(register_contract(&app, None).await.0, StatusCode::CREATED);
+    let later = start(&app, "portable-parameters-retained").await;
+    assert_eq!(
+        snapshot(&app, &later).await["declared_query_contracts"],
+        vectors["expected_query_contracts"],
+    );
+    drop(app);
+    database.remove().await;
+}
+
+#[tokio::test]
 async fn invalid_declarations_refuse_before_registration_rotation_or_lease_release() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
@@ -144,6 +169,8 @@ async fn invalid_declarations_refuse_before_registration_rotation_or_lease_relea
         json!({"signal_contracts":[null]}),
         json!({"query_contracts":[{}]}),
         json!({"update_contracts":[{"name":17}]}),
+        json!({"signals":["é".repeat(256)]}),
+        json!({"signal_contracts":[{"name":"é".repeat(256)}]}),
     ] {
         let refused = register_contract(&app, Some(json!({"echo":declaration}))).await;
         assert_eq!(refused.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", refused.1);

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "74"
+  version: "75"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -2169,6 +2169,19 @@ components:
         supported_workflow_types: { type: array, items: { type: string } }
         supported_activity_types: { type: array, items: { type: string } }
         workflow_definition_fingerprints: { type: object, additionalProperties: { type: string } }
+        workflow_command_contracts:
+          description: >
+            Optional command declarations keyed by supported workflow type.
+            Omitting the map retains applicable declarations on an existing
+            registration. Sending null or an empty map clears declarations.
+            An empty entry declares no commands for that workflow type.
+            Admission snapshots the selected cohort's declaration for the new run.
+          oneOf:
+            - type: object
+              additionalProperties: { $ref: "#/components/schemas/WorkerWorkflowCommandDeclaration" }
+            - type: array
+              maxItems: 0
+            - type: "null"
         capabilities:
           type: array
           uniqueItems: true
@@ -2186,6 +2199,62 @@ components:
             prepared_local_activity_cancellation_policies: "1.20"
         capability_manifest:
           $ref: "#/components/schemas/PortableWorkerCapabilityManifest"
+    WorkerWorkflowCommandDeclaration:
+      oneOf:
+        - type: object
+          additionalProperties: true
+          properties:
+            queries: { $ref: "#/components/schemas/WorkerWorkflowCommandNames" }
+            signals: { $ref: "#/components/schemas/WorkerWorkflowCommandNames" }
+            updates: { $ref: "#/components/schemas/WorkerWorkflowCommandNames" }
+            update_validators: { $ref: "#/components/schemas/WorkerWorkflowCommandNames" }
+            query_contracts: { $ref: "#/components/schemas/WorkerWorkflowHandlerContracts" }
+            signal_contracts: { $ref: "#/components/schemas/WorkerWorkflowHandlerContracts" }
+            update_contracts: { $ref: "#/components/schemas/WorkerWorkflowHandlerContracts" }
+        - type: array
+          maxItems: 0
+    WorkerWorkflowCommandNames:
+      type: array
+      items: { $ref: "#/components/schemas/WorkerWorkflowCommandName" }
+      description: The Server trims, validates and deduplicates handler names.
+    WorkerWorkflowCommandName:
+      type: string
+      minLength: 1
+      maxLength: 255
+      pattern: '\S'
+      description: A nonblank name of at most 255 characters. The Server trims surrounding whitespace.
+    WorkerWorkflowHandlerContracts:
+      type: array
+      items:
+        type: object
+        additionalProperties: true
+        required: [name]
+        properties:
+          name: { $ref: "#/components/schemas/WorkerWorkflowCommandName" }
+          parameters:
+            description: >
+              Ordered parameter metadata used for argument admission. Send a
+              list of parameter objects. A missing or non-list value is
+              normalized to an empty list. Unnamed entries and later entries
+              with a duplicate name are ignored. Parameter metadata does not
+              independently cause registration to fail.
+            items:
+              properties:
+                name:
+                  description: A nonblank string, trimmed before use.
+                position:
+                  description: Numeric values and numeric strings are converted to integers. Otherwise the position is the zero-based order of retained parameters.
+                type:
+                  description: A string or null. Blank and non-string values are treated as null.
+                required:
+                  description: A boolean. Defaults to true when no default value is supplied.
+                variadic:
+                  description: A boolean. Defaults to false.
+                allows_null:
+                  description: A boolean. Defaults to true.
+                default_available:
+                  description: A boolean. Defaults to whether the default field is present.
+                default: true
     WorkerHeartbeatRequest:
       type: object
       additionalProperties: true

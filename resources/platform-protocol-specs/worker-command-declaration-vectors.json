@@ -1,0 +1,31 @@
+{
+  "declaration": {
+    "queries": ["balance", "balance"],
+    "query_contracts": [
+      {
+        "name": " balance ",
+        "parameters": [
+          null,
+          {"name": " amount ", "position": "-2", "type": " int ", "allows_null": false},
+          {"name": "amount", "position": 10},
+          {"name": "currency", "position": "unordered", "required": null, "default": "USD"},
+          {"name": "   ", "position": 3},
+          {"name": "flags", "variadic": "1", "required": "0"}
+        ]
+      },
+      {"name": "summary", "parameters": "legacy metadata"}
+    ]
+  },
+  "expected_queries": ["balance", "summary"],
+  "expected_query_contracts": [
+    {
+      "name": "balance",
+      "parameters": [
+        {"name": "amount", "position": -2, "required": true, "variadic": false, "default_available": false, "default": null, "type": "int", "allows_null": false},
+        {"name": "currency", "position": 1, "required": false, "variadic": false, "default_available": true, "default": "USD", "type": null, "allows_null": true},
+        {"name": "flags", "position": 2, "required": false, "variadic": true, "default_available": false, "default": null, "type": null, "allows_null": true}
+      ]
+    },
+    {"name": "summary", "parameters": []}
+  ]
+}
