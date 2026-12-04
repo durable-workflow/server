@@ -79,8 +79,8 @@ export PATH="$HOME/.local/bin:$PATH"
 
 ## Deploy
 
-[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/durable-workflow/server)
-[![Deploy to DigitalOcean](https://www.deploytodo.com/do-btn-blue.svg)](https://cloud.digitalocean.com/apps/new?repo=https://github.com/durable-workflow/server/tree/main)
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/durable-workflow/server/tree/server-deploy-preview-1537)
+[![Deploy to DigitalOcean](https://www.deploytodo.com/do-btn-blue.svg)](https://cloud.digitalocean.com/apps/new?repo=https://github.com/durable-workflow/server/tree/server-deploy-preview-1537)
 
 Both templates run one native Server instance from the published image pinned
 in [`Dockerfile.deploy`](Dockerfile.deploy). The provider terminates HTTPS and

@@ -4,7 +4,7 @@ spec:
     - name: server
       git:
         repo_clone_url: https://github.com/durable-workflow/server.git
-        branch: main
+        branch: server-deploy-preview-1537
       dockerfile_path: Dockerfile.deploy
       instance_size_slug: apps-s-1vcpu-1gb-fixed
       instance_count: 1
