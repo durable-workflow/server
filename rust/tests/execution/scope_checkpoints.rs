@@ -19,6 +19,33 @@ async fn claim(app: &Router, worker: &str) -> Value {
     response.1["task"].clone()
 }
 
+async fn snapshot_pages(app: &Router, task: &Value, mut token: Value, cut: &Value) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    let path = format!("/api/worker/workflow-tasks/{}/history", task["task_id"].as_str().unwrap());
+    let mut events = Vec::new();
+    let mut turns = Vec::new();
+    let mut inputs = Vec::new();
+    for _ in 0..20 {
+        let (status, page) = request_protocol(app, "POST", &path, json!({
+            "lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
+            "next_history_page_token":token,"history_page_size":1,
+        }), "1.20").await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(&page["last_history_sequence"], cut);
+        for (field, records) in [("history_events", &mut events), ("workflow_task_turns", &mut turns), ("workflow_task_turn_inputs", &mut inputs)] {
+            let page = page[field].as_array().unwrap();
+            assert!(page.len() <= 1, "{field}");
+            records.extend_from_slice(page);
+        }
+        let next = &page["next_history_page_token"];
+        if next.is_null() {
+            return (events, turns, inputs);
+        }
+        assert_ne!(next, &token);
+        token = next.clone();
+    }
+    panic!("tracked history pages did not reach the snapshot end")
+}
+
 async fn checkpoint(app: &Router, task: &Value, fields: Value, protocol: &str) -> (StatusCode, Value) {
     let mut body = json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"]});
     for (key, value) in fields.as_object().unwrap() {
@@ -299,7 +326,10 @@ async fn assert_signal_checkpoint(clocked: bool, declared: bool, track_turns: bo
             "failure":{"type":"RuntimeException","message":"retry this fixture"}});
         let (status, refusal) = request_protocol(&app, "POST", &path, body, "1.20").await;
         assert_eq!(status, StatusCode::OK, "{refusal}");
-        let replacement = claim(&app, "signal-worker").await;
+        let (status, replacement) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll",
+            json!({"worker_id":"signal-worker","task_queue":"test","history_page_size":1,"timeout_seconds":2}), "1.20").await;
+        assert_eq!(status, StatusCode::OK, "{replacement}");
+        let replacement = replacement["task"].clone();
         assert_ne!(replacement["task_id"], task["task_id"]);
         assert_eq!(replacement["task_id"], refusal["next_task_id"]);
         assert_eq!(replacement["workflow_task_attempt"].as_i64(), task["workflow_task_attempt"].as_i64().map(|attempt| attempt + 1));
@@ -345,6 +375,32 @@ async fn assert_signal_checkpoint(clocked: bool, declared: bool, track_turns: bo
     let (status, second) = checkpoint(&app, &task,
         json!({"checkpoint_id":"second","start_sequence":3,"commands":[marker("second")]}), "1.20").await;
     assert_eq!((status, second["next_sequence"].clone()), (StatusCode::OK, json!(4)), "{second}");
+    if track_turns {
+        assert_eq!(same["history_refresh_page_token"], receipt["history_refresh_page_token"]);
+        assert_ne!(second["history_refresh_page_token"], receipt["history_refresh_page_token"]);
+        let old_cut = history.as_array().unwrap().last().unwrap()["sequence"].clone();
+        let (mut old_events, mut old_turns, old_inputs) = snapshot_pages(&app, &task, task["next_history_page_token"].clone(), &old_cut).await;
+        old_events.insert(0, task["history_events"][0].clone());
+        old_turns.insert(0, task["workflow_task_turns"][0].clone());
+        assert!(old_inputs.is_empty(), "{old_inputs:?}");
+        assert_eq!(old_events.last().unwrap()["sequence"], old_cut);
+        assert_eq!(old_events.len(), history.as_array().unwrap().len());
+        assert_eq!(old_turns.len(), 2);
+        assert_eq!(old_turns[1], task["workflow_task_turn"]);
+
+        let new_cut = checkpointed.as_array().unwrap().last().unwrap()["sequence"].clone();
+        let (new_events, new_turns, new_inputs) = snapshot_pages(&app, &task, receipt["history_refresh_page_token"].clone(), &new_cut).await;
+        assert_eq!(new_events.len(), checkpointed.as_array().unwrap().len());
+        assert_eq!(new_events.last().unwrap()["sequence"], new_cut);
+        assert_eq!(new_turns, old_turns);
+        assert_eq!(new_inputs, [json!({"history_sequence":application["sequence"],"turn_sequence":2})]);
+        let old_received = old_events.iter().find(|event| event["event_type"] == "SignalReceived").unwrap();
+        let new_received = new_events.iter().find(|event| event["event_type"] == "SignalReceived").unwrap();
+        assert!(old_received["payload"]["workflow_sequence"].is_null());
+        if declared {
+            assert_eq!(new_received["payload"]["workflow_sequence"], application["payload"]["sequence"]);
+        }
+    }
     let finished = finish_task(&app, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
     assert_eq!((finished.0, finished.1["run_status"].clone()), (StatusCode::OK, json!("completed")), "{}", finished.1);
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;

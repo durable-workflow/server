@@ -240,6 +240,15 @@ async fn tracked_waiting_acknowledgement_preserves_distinct_turns_at_equal_cuts(
     assert_eq!(second["workflow_update_id"], accepted["update_id"]);
     assert_eq!(second["workflow_task_turn"], json!({"turn_sequence":2,"history_start_sequence":cut,"history_end_sequence":null}));
     assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, prefix);
+    let path = format!("/api/worker/workflow-tasks/{}/history", second["task_id"].as_str().unwrap());
+    let mut page_request = json!({"lease_owner":second["lease_owner"],"workflow_task_attempt":second["workflow_task_attempt"],"history_page_size":1});
+    let (status, page) = request(&app, "POST", &path, page_request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["workflow_task_turns"], json!([{"turn_sequence":1,"history_start_sequence":cut,"history_end_sequence":cut}]));
+    page_request["next_history_page_token"] = page["next_history_page_token"].clone();
+    let (status, page) = request(&app, "POST", &path, page_request).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["workflow_task_turns"], json!([second["workflow_task_turn"]]));
     let cuts = text_rows(&database,
         "SELECT CAST(history_start_sequence AS TEXT),CAST(history_end_sequence AS TEXT) FROM dw_workflow_turns WHERE turn_sequence=1",
         "SELECT history_start_sequence::text,history_end_sequence::text FROM dw_workflow_turns WHERE turn_sequence=1",

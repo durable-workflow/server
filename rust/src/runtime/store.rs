@@ -3842,14 +3842,17 @@ where
                 }
                 task_payload = json!({});
             }
-            let turn = if kind == "workflow" && self.record_workflow_turns {
-                use super::workflow_turns::{CLAIM_ORDINAL, Claim, ENROLLMENT};
+            let tracked = if kind == "workflow" && self.record_workflow_turns {
+                use super::workflow_turns::{CLAIM_ORDINAL, CLAIM_SNAPSHOT, Claim, ENROLLMENT};
                 let enrolled_at_start = task_payload[ENROLLMENT] == true;
                 match Self::record_workflow_turn_claim(tx, &run, &task_id, enrolled_at_start).await? {
                     Claim::Legacy => None,
                     Claim::Open(turn) => {
                         task_payload[CLAIM_ORDINAL] = json!(turn.turn_sequence);
-                        Some(turn)
+                        let last = DB::number(&run, "last_history_sequence")?;
+                        let snapshot = Self::workflow_turn_history_snapshot(tx, &run_id, turn.turn_sequence, last).await?;
+                        task_payload[CLAIM_SNAPSHOT] = json!(snapshot);
+                        Some((turn, snapshot))
                     }
                     Claim::OtherWriter => continue,
                 }
@@ -4013,7 +4016,7 @@ where
                 }
             } else {
                 claim["workflow_task_attempt"] = json!(attempt);
-                if let Some(turn) = turn {
+                if let Some((turn, _)) = &tracked {
                     claim["workflow_task_turn"] = json!(turn);
                 }
                 if allow_ordered_condition_open {
@@ -4125,25 +4128,26 @@ where
                     } else {
                         0
                     };
-                    let (mut events, next) = match page {
-                        Some(size) => Self::history_page_connection_with_total(&mut **tx, &run_id, after, size, Some(last)).await?,
-                        None if after > 0 => Self::history_page_connection_with_total(&mut **tx, &run_id, after, last - after, Some(last)).await?,
-                        None => (Self::whole_history(&mut **tx, &run_id, last).await?, None),
-                    };
+                    if let Some((_, snapshot)) = tracked {
+                        let cursor = super::workflow_turns::HistoryCursor::new(&task_id, attempt, snapshot);
+                        let size = page.unwrap_or(super::history_pages::HistoryPages::default().default);
+                        Self::write_workflow_turn_history_page(&mut **tx, &run_id, self.namespace.as_ref(), cursor, size, &mut claim).await?;
+                        snapshot.write_budget(tx.history_budget, &mut claim);
+                    } else {
+                        let (mut events, next) = match page {
+                            Some(size) => Self::history_page_connection_with_total(&mut **tx, &run_id, after, size, Some(last)).await?,
+                            None if after > 0 => Self::history_page_connection_with_total(&mut **tx, &run_id, after, last - after, Some(last)).await?,
+                            None => (Self::whole_history(&mut **tx, &run_id, last).await?, None),
+                        };
+                        Self::present_task_history(&mut **tx, &run_id, self.namespace.as_ref(), &mut events).await?;
+                        claim["history_events"] = json!(events);
+                        claim["next_history_page_token"] = json!(next);
+                        Self::workflow_history_budget(tx, &run_id, last).await?.write_task(&mut claim);
+                    }
                     if suffix_worker {
-                        claim["history_after_sequence"] = json!(after);
+                        claim["history_after_sequence"] = json!(if claim.get("workflow_task_turn").is_some() { 0 } else { after });
                         claim["history_last_sequence"] = json!(last);
                     }
-                    Self::present_task_history(&mut **tx, &run_id, &DB::string(&task, "namespace")?, &mut events).await?;
-                    let budget = Self::workflow_history_budget(
-                        tx,
-                        &run_id,
-                        last,
-                    )
-                    .await?;
-                    budget.write_task(&mut claim);
-                    claim["history_events"] = Value::Array(events);
-                    claim["next_history_page_token"] = json!(next);
                 }
             }
             if let Some(request_id) = request_id {
@@ -4337,7 +4341,6 @@ where
         body: Value,
         pages: super::history_pages::HistoryPages,
     ) -> Result<Value> {
-        let after = super::http::decode_cursor(body["next_history_page_token"].as_str());
         let size = pages.continuation(super::history_pages::requested_size(&body)?);
         let encoding = super::history_pages::requested(&body)?;
         let mut tx = self.begin_read().await?;
@@ -4347,16 +4350,28 @@ where
         }
         Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds).await?;
         let run_id = DB::string(&task, "workflow_run_id")?;
-        let (mut events, next) = Self::history_page_connection(&mut tx, &run_id, after, size).await?;
-        Self::present_task_history(&mut tx, &run_id, &DB::string(&task, "namespace")?, &mut events).await?;
-        let run = Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1")
-            .bind(&run_id)
-            .fetch_one(&mut *tx)
-            .await?;
-        let last = DB::number(&run, "last_history_sequence")?;
-        let budget = Self::workflow_history_budget(&mut tx, &run_id, last).await?;
-        let mut response = json!({"task_id":task_id,"workflow_task_attempt":body["workflow_task_attempt"],"history_events":events,"next_history_page_token":next});
-        budget.write_task(&mut response);
+        let namespace = DB::string(&task, "namespace")?;
+        let payload = DB::optional_document_row(&task, "payload")?.unwrap_or_default();
+        let token = &body["next_history_page_token"];
+        let mut response = json!({"task_id":task_id,"workflow_task_attempt":body["workflow_task_attempt"]});
+        if let Some(snapshot) = payload.get(super::workflow_turns::CLAIM_SNAPSHOT) {
+            let latest = serde_json::from_value(snapshot.clone())?;
+            let attempt = DB::number(&task, "attempt_count")?;
+            let cursor = super::workflow_turns::HistoryCursor::read(task_id, attempt, latest, token)?;
+            let snapshot = cursor.snapshot;
+            Self::write_workflow_turn_history_page(&mut tx, &run_id, &namespace, cursor, size, &mut response).await?;
+            snapshot.write_budget(tx.history_budget, &mut response);
+        } else {
+            let after = super::http::decode_cursor(token.as_str());
+            let (mut events, next) = Self::history_page_connection(&mut tx, &run_id, after, size).await?;
+            Self::present_task_history(&mut tx, &run_id, &namespace, &mut events).await?;
+            response["history_events"] = json!(events);
+            response["next_history_page_token"] = json!(next);
+            let run = Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1")
+                .bind(&run_id).fetch_one(&mut *tx).await?;
+            let last = DB::number(&run, "last_history_sequence")?;
+            Self::workflow_history_budget(&mut tx, &run_id, last).await?.write_task(&mut response);
+        }
         tx.commit().await?;
         super::history_pages::compress(&mut response, encoding)?;
         Ok(response)
@@ -7110,10 +7125,17 @@ where
         namespace: &str,
         events: &mut [Value],
     ) -> Result<()> {
+        Self::present_task_history_at(connection, run_id, namespace, events, None).await
+    }
+
+    pub(super) async fn present_task_history_at(
+        connection: &mut DB::Connection, run_id: &str, namespace: &str, events: &mut [Value],
+        snapshot: Option<super::workflow_turns::HistorySnapshot>,
+    ) -> Result<()> {
         for event in events.iter_mut() {
             event["namespace"] = json!(namespace);
         }
-        Self::with_signal_sequences(connection, run_id, events).await
+        Self::with_signal_sequences_at(connection, run_id, events, snapshot).await
     }
 
     /// A poll's whole history, read in bounded pages: published PHP sends
@@ -7123,6 +7145,13 @@ where
     /// its `SignalReceived`, from the signal's record. The run's own history
     /// route shows the events as recorded.
     pub(super) async fn with_signal_sequences(connection: &mut DB::Connection, run_id: &str, events: &mut [Value]) -> Result<()> {
+        Self::with_signal_sequences_at(connection, run_id, events, None).await
+    }
+
+    async fn with_signal_sequences_at(
+        connection: &mut DB::Connection, run_id: &str, events: &mut [Value],
+        snapshot: Option<super::workflow_turns::HistorySnapshot>,
+    ) -> Result<()> {
         if !events.iter().any(|event| event["event_type"] == "SignalReceived") {
             return Ok(());
         }
@@ -7132,12 +7161,16 @@ where
         let ids = page_signal_ids(events);
         let mut sequences = std::collections::HashMap::new();
         for id in ids {
-            if let Some(row) = Self::query("SELECT workflow_sequence FROM workflow_signal_records WHERE id=$1 AND workflow_run_id=$2 AND workflow_sequence IS NOT NULL")
-                .bind(id.as_str())
-                .bind(run_id)
-                .fetch_optional(&mut *connection)
-                .await?
-            {
+            // Later checkpoints can populate the signal's stored sequence.
+            // Only expose it once the application belongs to this view.
+            let row = if let Some(snapshot) = snapshot {
+                Self::query(DB::WORKFLOW_TURN_SIGNAL_SQL).bind(run_id).bind(id.as_str())
+                    .bind(snapshot.history_sequence).bind(snapshot.turn_sequence).fetch_optional(&mut *connection).await?
+            } else {
+                Self::query("SELECT workflow_sequence FROM workflow_signal_records WHERE id=$1 AND workflow_run_id=$2 AND workflow_sequence IS NOT NULL")
+                    .bind(id.as_str()).bind(run_id).fetch_optional(&mut *connection).await?
+            };
+            if let Some(row) = row {
                 sequences.insert(id, DB::number(&row, "workflow_sequence")?);
             }
         }
@@ -7186,14 +7219,6 @@ where
         known_total: Option<i64>,
     ) -> Result<(Vec<Value>, Option<String>)> {
         use base64::{Engine, engine::general_purpose::STANDARD};
-        // Bound serialized history bytes before hydrating JSON. SQLite executes
-        // on SQLx's connection worker, outside Tokio request executor threads.
-        let rows = Self::query(DB::HISTORY_PAGE)
-            .bind(run_id)
-            .bind(after_sequence)
-            .bind(page_size)
-            .fetch_all(&mut *connection)
-            .await?;
         // A workflow claim already read this run under the transition lock.
         // No intervening history write is allowed before its first page.
         let observed_total = if known_total.is_none() || cfg!(debug_assertions) {
@@ -7208,6 +7233,21 @@ where
             }
             None => observed_total.expect("an unknown history total was read"),
         };
+        let (events, next) = Self::history_page_through(connection, run_id, after_sequence, page_size, total).await?;
+        Ok((events, next.map(|sequence| STANDARD.encode(sequence.to_string()))))
+    }
+
+    pub(super) async fn history_page_through(
+        connection: &mut DB::Connection, run_id: &str, after_sequence: i64, page_size: i64, total: i64,
+    ) -> Result<(Vec<Value>, Option<i64>)> {
+        if after_sequence >= total {
+            return Ok((Vec::new(), None));
+        }
+        // Bound serialized history bytes before hydrating JSON. SQLite executes
+        // on SQLx's connection worker, outside Tokio request executor threads.
+        let rows = Self::query(DB::HISTORY_PAGE)
+            .bind(run_id).bind(after_sequence).bind(total).bind(page_size)
+            .fetch_all(&mut *connection).await?;
         let last = match rows.last() {
             Some(row) => DB::number(row, "sequence")?,
             None => after_sequence,
@@ -7228,7 +7268,7 @@ where
                 "history_event_exceeds_page_budget",
             ));
         }
-        let next = (last < total).then(|| STANDARD.encode(last.to_string()));
+        let next = (last < total).then_some(last);
         Ok((
             rows.into_iter().map(Self::event).collect::<Result<_>>()?,
             next,

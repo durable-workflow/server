@@ -1,10 +1,14 @@
 use axum::http::StatusCode;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 
 use super::{Result, backend::Backend, refuse, store::Store, transaction::Transaction};
 
 pub(super) const ENROLLMENT: &str = "_server_workflow_turn_enrollment";
 pub(super) const CLAIM_ORDINAL: &str = "_server_workflow_turn_ordinal";
+pub(super) const CLAIM_SNAPSHOT: &str = "_server_workflow_turn_history_snapshot";
 
 pub(super) enum Claim {
     Legacy,
@@ -12,11 +16,69 @@ pub(super) enum Claim {
     OtherWriter,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Serialize)]
 pub(super) struct OpenTurn {
     pub(super) turn_sequence: i64,
     history_start_sequence: i64,
     history_end_sequence: Option<i64>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub(super) struct HistorySnapshot {
+    pub(super) turn_sequence: i64,
+    pub(super) history_sequence: i64,
+    application_ordinal: i64,
+    history_size_bytes: i64,
+    history_fan_out: i64,
+}
+
+impl HistorySnapshot {
+    pub(super) fn write_budget(self, budget: super::history_budget::Config, response: &mut Value) {
+        budget.summarize(self.history_sequence, self.history_size_bytes, self.history_fan_out).write_task(response);
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct HistoryCursor {
+    task_id: String,
+    attempt: i64,
+    pub(super) snapshot: HistorySnapshot,
+    event_after: i64,
+    turn_after: i64,
+    input_after: i64,
+}
+
+impl HistoryCursor {
+    pub(super) fn new(task_id: &str, attempt: i64, snapshot: HistorySnapshot) -> Self {
+        Self { task_id: task_id.into(), attempt, snapshot, event_after: 0, turn_after: 0, input_after: 0 }
+    }
+
+    pub(super) fn read(task_id: &str, attempt: i64, latest: HistorySnapshot, token: &Value) -> Result<Self> {
+        if token.is_null() || token == "MA==" {
+            return Ok(Self::new(task_id, attempt, latest));
+        }
+        let invalid = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_workflow_turn_history_cursor");
+        let encoded = token.as_str().and_then(|token| token.strip_prefix("turns1.")).filter(|token| token.len() <= 512).ok_or_else(invalid)?;
+        let bytes = STANDARD.decode(encoded).map_err(|_| invalid())?;
+        let cursor: Self = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if cursor.task_id != task_id || cursor.attempt != attempt
+            || cursor.snapshot.turn_sequence != latest.turn_sequence
+            || !(0..=latest.history_sequence).contains(&cursor.snapshot.history_sequence)
+            || !(0..=latest.application_ordinal).contains(&cursor.snapshot.application_ordinal)
+            || !(0..=latest.history_size_bytes).contains(&cursor.snapshot.history_size_bytes)
+            || !(0..=latest.history_fan_out).contains(&cursor.snapshot.history_fan_out)
+            || !(0..=cursor.snapshot.history_sequence).contains(&cursor.event_after)
+            || !(0..=cursor.snapshot.history_sequence).contains(&cursor.input_after)
+            || !(0..=cursor.snapshot.turn_sequence).contains(&cursor.turn_after)
+        {
+            return Err(invalid());
+        }
+        Ok(cursor)
+    }
+
+    pub(super) fn token(&self) -> Result<String> {
+        Ok(format!("turns1.{}", STANDARD.encode(serde_json::to_vec(self)?)))
+    }
 }
 
 impl OpenTurn {
@@ -95,6 +157,69 @@ where
         Self::insert_workflow_turn_input(tx, run_id, ordinal, task_id, event_id, false).await
     }
 
+    async fn latest_application(
+        connection: &mut DB::Connection, run_id: &str, turn_sequence: i64,
+    ) -> Result<i64> {
+        Ok(Self::scalar("SELECT COALESCE(MAX(application_ordinal),0) FROM dw_workflow_turn_inputs WHERE workflow_run_id=$1 AND turn_sequence=$2")
+            .bind(run_id).bind(turn_sequence).fetch_one(connection).await?)
+    }
+
+    pub(super) async fn workflow_turn_history_snapshot(
+        tx: &mut Transaction<'_, DB>, run_id: &str, turn_sequence: i64, history_sequence: i64,
+    ) -> Result<HistorySnapshot> {
+        let application_ordinal = Self::latest_application(&mut **tx, run_id, turn_sequence).await?;
+        let budget = Self::workflow_history_budget(tx, run_id, history_sequence).await?;
+        Ok(HistorySnapshot { turn_sequence, history_sequence, application_ordinal,
+            history_size_bytes: budget.history_size_bytes, history_fan_out: budget.history_fan_out })
+    }
+
+    pub(super) async fn write_workflow_turn_history_page(
+        connection: &mut DB::Connection, run_id: &str, namespace: &str, mut cursor: HistoryCursor,
+        size: i64, response: &mut Value,
+    ) -> Result<()> {
+        let snapshot = cursor.snapshot;
+        let (mut events, event_next) = Self::history_page_through(connection, run_id, cursor.event_after, size, snapshot.history_sequence).await?;
+        Self::present_task_history_at(connection, run_id, namespace, &mut events, Some(snapshot)).await?;
+        let turns = Self::query("SELECT turn_sequence,history_start_sequence,history_end_sequence FROM dw_workflow_turns WHERE workflow_run_id=$1 AND turn_sequence>$2 AND turn_sequence<=$3 ORDER BY turn_sequence LIMIT $4")
+            .bind(run_id).bind(cursor.turn_after).bind(snapshot.turn_sequence).bind(size).fetch_all(&mut *connection).await?;
+        let mut projected_turns = Vec::with_capacity(turns.len());
+        for row in &turns {
+            let ordinal = DB::number(row, "turn_sequence")?;
+            if cursor.turn_after.checked_add(1) != Some(ordinal) {
+                return Err(refuse(StatusCode::CONFLICT, "workflow_turn_history_gap"));
+            }
+            let mut turn = OpenTurn::new(ordinal, DB::number(row, "history_start_sequence")?);
+            if ordinal < snapshot.turn_sequence {
+                turn.history_end_sequence = DB::optional_number(row, "history_end_sequence")?;
+            }
+            projected_turns.push(turn);
+            cursor.turn_after = ordinal;
+        }
+        if turns.len() < size as usize && cursor.turn_after < snapshot.turn_sequence {
+            return Err(refuse(StatusCode::CONFLICT, "workflow_turn_history_gap"));
+        }
+        let rows = Self::query("SELECT history_sequence,turn_sequence FROM dw_workflow_turn_inputs
+            WHERE workflow_run_id=$1 AND history_sequence>$2 AND history_sequence<=$3
+            AND (turn_sequence<$4 OR (turn_sequence=$5 AND application_ordinal<=$6)) ORDER BY history_sequence LIMIT $7")
+            .bind(run_id).bind(cursor.input_after).bind(snapshot.history_sequence)
+            .bind(snapshot.turn_sequence).bind(snapshot.turn_sequence).bind(snapshot.application_ordinal)
+            .bind(size + 1).fetch_all(&mut *connection).await?;
+        let input_more = rows.len() as i64 > size;
+        let mut inputs = Vec::with_capacity(rows.len().min(size as usize));
+        for row in rows.iter().take(size as usize) {
+            let sequence = DB::number(row, "history_sequence")?;
+            inputs.push(json!({"history_sequence": sequence, "turn_sequence": DB::number(row, "turn_sequence")?}));
+            cursor.input_after = sequence;
+        }
+        cursor.event_after = event_next.unwrap_or(snapshot.history_sequence);
+        let more = event_next.is_some() || cursor.turn_after < snapshot.turn_sequence || input_more;
+        response["history_events"] = json!(events);
+        response["workflow_task_turns"] = json!(projected_turns);
+        response["workflow_task_turn_inputs"] = json!(inputs);
+        response["next_history_page_token"] = if more { json!(cursor.token()?) } else { Value::Null };
+        Ok(())
+    }
+
     /// The continuation names the timer whose durable outcome it applies.
     /// Receipt-ordered waits resolve later with their own application event.
     pub(super) async fn record_workflow_turn_timer(
@@ -141,12 +266,14 @@ where
         earlier_timer: bool,
     ) -> Result<()> {
         tx.charge_rows(1)?;
-        let changed = Self::query("INSERT INTO dw_workflow_turn_inputs(workflow_run_id,history_sequence,turn_sequence)
-            SELECT t.workflow_run_id,e.sequence,t.turn_sequence FROM dw_workflow_turns t
+        let application = Self::latest_application(&mut **tx, run_id, ordinal).await?.checked_add(1)
+            .ok_or_else(|| refuse(StatusCode::CONFLICT, "workflow_turn_application_ordinal_exhausted"))?;
+        let changed = Self::query("INSERT INTO dw_workflow_turn_inputs(workflow_run_id,history_sequence,turn_sequence,application_ordinal)
+            SELECT t.workflow_run_id,e.sequence,t.turn_sequence,$1 FROM dw_workflow_turns t
             JOIN workflow_history_events e ON e.workflow_run_id=t.workflow_run_id
-            WHERE t.workflow_run_id=$1 AND t.turn_sequence=$2 AND t.writing_task_id=$3 AND t.open_guard=1 AND e.id=$4
-            AND (e.workflow_task_id=t.writing_task_id OR ($5=1 AND e.event_type='TimerFired' AND e.sequence<=t.history_start_sequence))")
-            .bind(run_id).bind(ordinal).bind(task_id).bind(event_id).bind(i64::from(earlier_timer)).execute(&mut **tx).await?;
+            WHERE t.workflow_run_id=$2 AND t.turn_sequence=$3 AND t.writing_task_id=$4 AND t.open_guard=1 AND e.id=$5
+            AND (e.workflow_task_id=t.writing_task_id OR ($6=1 AND e.event_type='TimerFired' AND e.sequence<=t.history_start_sequence))")
+            .bind(application).bind(run_id).bind(ordinal).bind(task_id).bind(event_id).bind(i64::from(earlier_timer)).execute(&mut **tx).await?;
         if DB::affected(changed) != 1 {
             return Err(refuse(
                 StatusCode::CONFLICT,

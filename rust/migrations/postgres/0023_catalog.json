@@ -1717,6 +1717,19 @@
   ],
   [
     "column",
+    "dw_workflow_turn_inputs.4",
+    {
+      "name": "application_ordinal",
+      "type": "bigint",
+      "default": null,
+      "identity": "",
+      "not_null": true,
+      "collation": null,
+      "generated": ""
+    }
+  ],
+  [
+    "column",
     "dw_workflow_turns.1",
     {
       "name": "workflow_run_id",
@@ -13082,6 +13095,26 @@
   ],
   [
     "constraint",
+    "dw_workflow_turn_inputs.dw_workflow_turn_inputs_application_ordinal_check",
+    {
+      "deferred": false,
+      "validated": true,
+      "deferrable": false,
+      "definition": "CHECK ((application_ordinal > 0))"
+    }
+  ],
+  [
+    "constraint",
+    "dw_workflow_turn_inputs.dw_workflow_turn_inputs_apply_order",
+    {
+      "deferred": false,
+      "validated": true,
+      "deferrable": false,
+      "definition": "UNIQUE (workflow_run_id, turn_sequence, application_ordinal)"
+    }
+  ],
+  [
+    "constraint",
     "dw_workflow_turn_inputs.dw_workflow_turn_inputs_pkey",
     {
       "deferred": false,
@@ -14608,6 +14641,17 @@
       "unique": false,
       "primary": false,
       "definition": "CREATE INDEX dw_workflow_tasks_scoped_dispatch ON public.workflow_tasks USING btree (namespace COLLATE \"C\", queue COLLATE \"C\", task_type COLLATE \"C\", status COLLATE \"C\", priority, available_at, id)"
+    }
+  ],
+  [
+    "index",
+    "dw_workflow_turn_inputs_apply_order",
+    {
+      "ready": true,
+      "valid": true,
+      "unique": true,
+      "primary": false,
+      "definition": "CREATE UNIQUE INDEX dw_workflow_turn_inputs_apply_order ON public.dw_workflow_turn_inputs USING btree (workflow_run_id, turn_sequence, application_ordinal)"
     }
   ],
   [

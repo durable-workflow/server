@@ -200,6 +200,7 @@ pub(super) fn native_object(name: &str) -> bool {
                 | "dw_workflow_turns_pkey"
                 | "dw_workflow_turns_workflow_run_id_open_guard_key"
                 | "dw_workflow_turn_inputs_pkey"
+                | "dw_workflow_turn_inputs_apply_order"
                 | "dw_workflow_turn_inputs_turn"
                 | "dw_command_intents_pkey"
                 | "dw_command_intents_namespace"

@@ -2923,7 +2923,9 @@ async fn checkpoint_cancellation_scope(
         .map_err(|error| completion_refusal(error, &task_id, "workflow_task_attempt", attempt, "Workflow task not found."))?;
     let status = super::scope_checkpoint::status(&response);
     // Server's claim check answers before Core, without the token.
-    if response["reason"] != "active_claim_cancellation_not_supported" {
+    if response["reason"] != "active_claim_cancellation_not_supported"
+        && response.get("history_refresh_page_token").is_none()
+    {
         response["history_refresh_page_token"] = json!("MA==");
     }
     Ok((status, Json(worker_response(response))))

@@ -19,7 +19,9 @@ CREATE TABLE dw_workflow_turn_inputs (
     workflow_run_id VARCHAR(26) NOT NULL,
     history_sequence INT UNSIGNED NOT NULL,
     turn_sequence BIGINT NOT NULL,
+    application_ordinal BIGINT NOT NULL CHECK (application_ordinal > 0),
     PRIMARY KEY (workflow_run_id, history_sequence),
+    CONSTRAINT dw_workflow_turn_inputs_apply_order UNIQUE (workflow_run_id, turn_sequence, application_ordinal),
     KEY dw_workflow_turn_inputs_turn (workflow_run_id, turn_sequence, history_sequence),
     CONSTRAINT dw_workflow_turn_inputs_turn_fk FOREIGN KEY (workflow_run_id, turn_sequence) REFERENCES dw_workflow_turns(workflow_run_id, turn_sequence) ON DELETE CASCADE,
     CONSTRAINT dw_workflow_turn_inputs_event FOREIGN KEY (workflow_run_id, history_sequence) REFERENCES workflow_history_events(workflow_run_id, sequence) ON DELETE CASCADE

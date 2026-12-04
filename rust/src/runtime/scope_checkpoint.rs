@@ -349,6 +349,15 @@ store_methods! {
         if let Some(wait_id) = body.get(confirmation) {
             receipt[confirmation] = wait_id.clone();
         }
+        if let Some(ordinal) = payload[super::workflow_turns::CLAIM_ORDINAL].as_i64() {
+            let run = Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1")
+                .bind(&run_id).fetch_one(&mut *tx).await?;
+            let last = DB::number(&run, "last_history_sequence")?;
+            let snapshot = Self::workflow_turn_history_snapshot(&mut tx, &run_id, ordinal, last).await?;
+            let cursor = super::workflow_turns::HistoryCursor::new(&task_id, attempt, snapshot);
+            payload[super::workflow_turns::CLAIM_SNAPSHOT] = json!(snapshot);
+            receipt["history_refresh_page_token"] = json!(cursor.token()?);
+        }
         payload[RECEIPT] = receipt.clone();
         Self::query("UPDATE workflow_tasks SET payload=$1 WHERE id=$2")
             .bind(DB::document(&payload))
