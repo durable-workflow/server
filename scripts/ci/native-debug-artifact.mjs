@@ -1,12 +1,24 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {lstatSync, readFileSync, readdirSync, writeFileSync} from 'node:fs';
+import {copyFileSync, lstatSync, readFileSync, readdirSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const git = (root, ...args) => execFileSync('/usr/bin/git', args, {cwd: root, encoding: 'utf8'}).trim();
+const ARTIFACTS = {
+  server: {files: ['server'], profile: 'dev', jobs: 2, memory: 6442450944},
+  'postgres-tests': {files: ['execution', 'postgres-qualification', 'server'], profile: 'test', jobs: 1,
+    memory: 8589934592},
+};
+
+function artifactKind(env) {
+  const kind = env.NATIVE_DEBUG_ARTIFACT_KIND ?? 'server';
+  assert.ok(Object.hasOwn(ARTIFACTS, kind), 'unknown native debug artifact kind');
+  return kind;
+}
+
 const required = (env, key, pattern) => {
   const value = env[key];
   assert.equal(typeof value, 'string', `${key} is required`);
@@ -15,6 +27,8 @@ const required = (env, key, pattern) => {
 };
 
 function identity(root, env, consumer) {
+  const kind = artifactKind(env);
+  const artifact = ARTIFACTS[kind];
   const source_revision = git(root, 'rev-parse', 'HEAD');
   assert.equal(required(env, 'GITHUB_SHA', /^[a-f0-9]{40}$/), source_revision,
     'native debug source does not match the workflow checkout');
@@ -34,10 +48,11 @@ function identity(root, env, consumer) {
     github_run_attempt: producerAttempt,
     runner_os: required(env, 'RUNNER_OS', /^Linux$/),
     runner_arch: required(env, 'RUNNER_ARCH', /^(X64|ARM64)$/),
-    profile: 'dev',
+    ...(kind === 'server' ? {} : {kind}),
+    profile: artifact.profile,
     locked: true,
-    jobs: 2,
-    resources: {nano_cpus: 2000000000, memory_bytes: 6442450944, memory_swap_bytes: 6442450944},
+    jobs: artifact.jobs,
+    resources: {nano_cpus: 2000000000, memory_bytes: artifact.memory, memory_swap_bytes: artifact.memory},
   };
 }
 
@@ -46,9 +61,31 @@ function regularFile(path) {
   return readFileSync(path);
 }
 
-function checksums(directory) {
-  return `${digest(regularFile(resolve(directory, 'server')))}  server\n`
-    + `${digest(regularFile(resolve(directory, 'build.json')))}  build.json\n`;
+export function stagePostgresTests(directory, cargoMessages, target) {
+  const selected = new Map();
+  for (const line of cargoMessages.trim().split('\n')) {
+    const message = JSON.parse(line);
+    if (message.reason !== 'compiler-artifact' || message.profile?.test !== true || !message.executable) continue;
+    const name = message.target.name;
+    let filename;
+    if (name === 'execution' && message.target.kind.includes('test')) filename = 'execution';
+    if (name === 'durable_workflow_server' && message.target.kind.includes('lib')) filename = 'postgres-qualification';
+    if (!filename) continue;
+    const executable = /^\/target\/(debug\/deps\/[A-Za-z0-9_-]+)$/.exec(message.executable);
+    assert.ok(executable, `unexpected Cargo executable path for ${filename}`);
+    assert.ok(!selected.has(filename), `duplicate Cargo executable for ${filename}`);
+    selected.set(filename, resolve(target, executable[1]));
+  }
+  assert.equal(selected.size, 2, 'Cargo did not build both PostgreSQL test executables');
+  selected.set('server', resolve(target, 'debug/durable-workflow-server'));
+  for (const [name, source] of selected) {
+    assert.ok(lstatSync(source).isFile(), `expected a regular Cargo executable for ${name}`);
+    copyFileSync(source, resolve(directory, name));
+  }
+}
+
+function checksums(directory, files) {
+  return [...files, 'build.json'].map(file => `${digest(regularFile(resolve(directory, file)))}  ${file}\n`).join('');
 }
 
 export function createArtifact(directory, compiler, seconds, {root = process.cwd(), env = process.env} = {}) {
@@ -62,14 +99,16 @@ export function createArtifact(directory, compiler, seconds, {root = process.cwd
     build_duration_seconds: seconds,
   };
   writeFileSync(resolve(directory, 'build.json'), `${JSON.stringify(record, null, 2)}\n`);
-  writeFileSync(resolve(directory, 'SHA256SUMS'), checksums(directory));
+  writeFileSync(resolve(directory, 'SHA256SUMS'), checksums(directory, ARTIFACTS[artifactKind(env)].files));
   return record;
 }
 
 export function verifyArtifact(directory, {root = process.cwd(), env = process.env} = {}) {
   assert.ok(lstatSync(directory).isDirectory(), 'native debug artifact must be a directory');
-  assert.deepEqual(readdirSync(directory).sort(), ['SHA256SUMS', 'build.json', 'server'],
-    'native debug artifact must contain only the binary and its identity/checksums');
+  const files = ARTIFACTS[artifactKind(env)].files;
+  assert.deepEqual(readdirSync(directory).sort(), ['SHA256SUMS', 'build.json', ...files].sort(),
+    files.length === 1 ? 'native debug artifact must contain only the binary and its identity/checksums'
+      : 'PostgreSQL test artifact must contain only the expected executables and identity/checksums');
   const record = JSON.parse(regularFile(resolve(directory, 'build.json')).toString('utf8'));
   const expected = identity(root, env, true);
   for (const [key, value] of Object.entries(expected)) {
@@ -81,7 +120,7 @@ export function verifyArtifact(directory, {root = process.cwd(), env = process.e
     'invalid native debug build duration');
   assert.equal(record.binary_sha256, digest(regularFile(resolve(directory, 'server'))),
     'native debug binary checksum mismatch');
-  assert.equal(regularFile(resolve(directory, 'SHA256SUMS')).toString('utf8'), checksums(directory),
+  assert.equal(regularFile(resolve(directory, 'SHA256SUMS')).toString('utf8'), checksums(directory, files),
     'native debug artifact checksum list mismatch');
   return record;
 }
@@ -90,7 +129,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   try {
     const [action, directory, compiler, seconds, ...extra] = process.argv.slice(2);
     assert.ok(extra.length === 0 && (directory || action === 'identity'),
-      'usage: native-debug-artifact.mjs identity | create DIR COMPILER SECONDS | verify DIR');
+      'usage: native-debug-artifact.mjs identity | create DIR COMPILER SECONDS | verify DIR | stage-postgres-tests DIR MESSAGES TARGET');
     let record;
     if (action === 'identity' && directory === undefined) {
       record = identity(process.cwd(), process.env, false);
@@ -98,6 +137,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       record = createArtifact(directory, compiler, Number(seconds));
     } else if (action === 'verify' && compiler === undefined) {
       record = verifyArtifact(directory);
+    } else if (action === 'stage-postgres-tests' && compiler && seconds) {
+      stagePostgresTests(directory, readFileSync(compiler, 'utf8'), seconds);
+      process.exit(0);
     } else {
       assert.fail('unknown native debug artifact operation');
     }
