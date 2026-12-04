@@ -29,7 +29,7 @@
     "crate_sha256": "04147fcb82f749ea1e308c0a3836e30454efc415d5933884d615ca4aae76bb2e"
   },
   "client_images": {
-    "python": "mirror.gcr.io/library/python@sha256:bf44cdfcb76cd3b41e879bc058fc37ec5872002ccfde7fcb765e218cde0cd79c",
+    "python": "ghcr.io/durable-workflow/ci-python@sha256:bf44cdfcb76cd3b41e879bc058fc37ec5872002ccfde7fcb765e218cde0cd79c",
     "rust": "mirror.gcr.io/library/rust@sha256:ba81bc3eaa4422af576c0262515d96b0111a628a6ccc2c86557cf55c9a4bbee0"
   },
   "client_cases": [
