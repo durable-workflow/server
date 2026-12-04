@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
 import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
+import {fileURLToPath} from 'node:url';
 import {summarizeEvidence} from '../../scripts/conformance/server-parity/artifact-summary.mjs';
 
 function fixture(t) {
@@ -60,6 +62,45 @@ test('execution inventories retain exact bytes with explicit truncation and omit
   const truncated = summarizeEvidence(other.source, other.output, {outcome: 'success'}).retained[0];
   assert.equal(truncated.retained_bytes, 64 * 1024);
   assert.equal(truncated.tail_only, true);
+});
+
+test('PostgreSQL barrier receipts attribute only connections in the witnessed runner lifetime', t => {
+  const {source, output} = fixture(t);
+  const path = name => join(source, name);
+  const day = '2026-12-04';
+  const candidates = [
+    ['14:10:08.234', 110, '192.0.2.10', 'rust-test-runner'],
+    ['14:10:09.741', 111, '192.0.2.20', 'other-client'],
+    ['14:09:59.012', 112, '192.0.2.10', 'unattributed'],
+    ['14:10:30.001', 113, '192.0.2.10', 'unattributed'],
+    ['14:10:00.328', 114, '192.0.2.10', 'unattributed'],
+  ];
+  const received = candidates.map(([time, pid, address]) =>
+    `${day} ${time} UTC [${pid}] LOG:  connection received: host=${address} port=23456`);
+  received.push(`${day} 14:10:18.000 UTC [115] LOG:  connection received: host=192.0.2.10 port=23456`);
+  received.push(`${day} 14:11:10.000 UTC [110] FATAL:  canceling authentication due to timeout`);
+  writeFileSync(path('postgres.log'), `${received.join('\n')}\n`);
+  writeFileSync(path('postgres-barrier-waits.tsv'), candidates.map(([, pid]) => `${day} 14:10:15.100 UTC\t370\t${pid}\n`).join(''));
+  writeFileSync(path('postgres-native-runner.tsv'), `started\t${day} 14:10:00\naddresses\t192.0.2.10\nfinished\t${day} 14:10:30\n`);
+  const parser = fileURLToPath(new URL('../../scripts/conformance/server-parity/postgres-barrier-backends.awk', import.meta.url));
+  const sources = path('postgres-barrier-client-sources.tsv');
+  const lifecycle = execFileSync('awk', ['-v', `sources=${sources}`, '-f', parser,
+    path('postgres-barrier-waits.tsv'), path('postgres-native-runner.tsv'), path('postgres.log')], {encoding: 'utf8'});
+  writeFileSync(path('postgres-barrier-backends.tsv'), lifecycle);
+
+  summarizeEvidence(source, output, {outcome: 'success'});
+  assert.equal(readFileSync(join(output, 'postgres-barrier-client-sources.tsv'), 'utf8'),
+    candidates.map(([time, pid, , label]) => `${day} ${time} UTC\t${pid}\t${label}\n`).join(''));
+  assert.equal(lifecycle, candidates.map(([time, pid]) => `${day} ${time} UTC\t${pid}\treceived\n`).join('') +
+    `${day} 14:11:10.000 UTC\t110\tauthentication_timeout\n`);
+  assert.equal(existsSync(join(output, 'postgres-native-runner.tsv')), false);
+  assert.equal(existsSync(join(output, 'postgres.log')), false);
+
+  writeFileSync(path('postgres-native-runner.tsv'), `started\t${day} 14:10:00\naddresses\t192.0.2.10\n`);
+  execFileSync('awk', ['-v', `sources=${sources}`, '-f', parser, path('postgres-barrier-waits.tsv'),
+    path('postgres-native-runner.tsv'), path('postgres.log')]);
+  assert.equal(readFileSync(sources, 'utf8'),
+    candidates.map(([time, pid]) => `${day} ${time} UTC\t${pid}\tunattributed\n`).join(''));
 });
 
 test('fixture inventories retain all three targets without retaining raw records', t => {
