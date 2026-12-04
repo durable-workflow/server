@@ -94,8 +94,9 @@ provider's HTTPS URL in your SDK clients and workers.
 - **DigitalOcean App Platform** provisions a paid web service and a PostgreSQL
   dev database for evaluation. Set `DW_AUTH_TOKEN` under **Environment
   Variables** before deploying, using a random value such as the output of
-  `openssl rand -hex 32`. For production, [convert the dev database to managed
-  PostgreSQL](https://docs.digitalocean.com/products/app-platform/how-to/manage-databases/#upgrade-a-dev-database-to-a-managed-database).
+  `openssl rand -hex 32`. Dev databases have [no built-in backup feature](https://docs.digitalocean.com/products/app-platform/support/#how-do-i-back-up-my-dev-database-on-app-platform).
+  Before using it for production, [convert it to managed PostgreSQL](https://docs.digitalocean.com/products/app-platform/how-to/manage-databases/#upgrade-a-dev-database-to-a-managed-database)
+  and confirm your app is a trusted source for the database.
 
 | Variable | Requirement | Purpose |
 | --- | --- | --- |
@@ -112,8 +113,19 @@ ephemeral container filesystems. On a Docker host, mount `/app/database` for
 if you enable [native local external payload storage](docs/contracts/external-payload-storage.md#native-local-storage-policy-changes).
 For a single-host MySQL deployment, use the [published Compose stack](#run-server).
 
-To upgrade, review the [release notes](https://github.com/durable-workflow/server/releases)
-and back up PostgreSQL before redeploying with a new image pin.
+Before upgrading, check the [release notes](https://github.com/durable-workflow/server/releases)
+and back up PostgreSQL. Run `docker buildx imagetools inspect durableworkflow/server:<release-tag>`
+and compare its top-level `Digest` to the `FROM` digest in `Dockerfile.deploy`
+at the revision you want to deploy.
+
+- **Render** has a [Deploy a specific commit](https://render.com/docs/deploys#deploying-a-specific-commit)
+  action under **Manual Deploy**. Select the verified commit there.
+- **DigitalOcean** pulls the latest revision of the connected branch when you
+  choose [Actions → Deploy](https://docs.digitalocean.com/products/app-platform/how-to/manage-deployments/#view-your-apps-deployments-using-the-control-panel).
+  Check that branch’s current revision before deploying.
+
+To control when the pin changes, fork the repository, change the repository
+URL in your provider manifest to your fork, and deploy from that fork.
 
 ## Choose an SDK
 
