@@ -1640,13 +1640,13 @@ jobs:
             record_runner_exit() {
               printf "finished\t%s\n" "$(date -u "+%Y-%m-%d %H:%M:%S")" >> "$runner" || true
             }
-            addresses=""
+            addresses=()
             while read -r address host _; do
               if [[ "$host" == "$HOSTNAME" ]]; then
-                addresses="$addresses $address"
+                addresses+=("$address")
               fi
             done < /etc/hosts
-            printf "started\t%s\naddresses\t%s\n" "$(date -u "+%Y-%m-%d %H:%M:%S")" "$addresses" > "$runner" || true
+            printf "started\t%s\naddresses\t%s\n" "$(date -u "+%Y-%m-%d %H:%M:%S")" "${addresses[*]}" > "$runner" || true
             trap record_runner_exit EXIT
             timings="$evidence/postgres-native-timings.tsv"
             printf "stage\telapsed_seconds\texit_code\n" > "$timings" || exit 1
