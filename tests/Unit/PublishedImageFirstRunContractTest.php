@@ -90,7 +90,7 @@ final class PublishedImageFirstRunContractTest extends TestCase
     public function test_compose_wait_can_observe_every_long_running_cli_process(): void
     {
         $contracts = [
-            'docker-compose.yml' => [
+            'docker-compose.php-source.yml' => [
                 'worker' => 'worker',
                 'scheduler' => 'scheduler',
             ],

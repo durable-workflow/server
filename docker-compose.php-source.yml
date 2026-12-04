@@ -22,7 +22,7 @@ services:
       DB_PORT: 3306
       DB_DATABASE: durable_workflow
       DB_USERNAME: workflow
-      DB_PASSWORD: workflow
+      DB_PASSWORD: ${DB_PASSWORD:-workflow}
       REDIS_HOST: redis
       QUEUE_CONNECTION: redis
       CACHE_STORE: redis
@@ -69,7 +69,7 @@ services:
       DB_PORT: 3306
       DB_DATABASE: durable_workflow
       DB_USERNAME: workflow
-      DB_PASSWORD: workflow
+      DB_PASSWORD: ${DB_PASSWORD:-workflow}
       REDIS_HOST: redis
       QUEUE_CONNECTION: redis
       CACHE_STORE: redis
@@ -130,7 +130,7 @@ services:
       DB_PORT: 3306
       DB_DATABASE: durable_workflow
       DB_USERNAME: workflow
-      DB_PASSWORD: workflow
+      DB_PASSWORD: ${DB_PASSWORD:-workflow}
       REDIS_HOST: redis
       QUEUE_CONNECTION: redis
       CACHE_STORE: redis
@@ -184,7 +184,7 @@ services:
       DB_PORT: 3306
       DB_DATABASE: durable_workflow
       DB_USERNAME: workflow
-      DB_PASSWORD: workflow
+      DB_PASSWORD: ${DB_PASSWORD:-workflow}
       REDIS_HOST: redis
       QUEUE_CONNECTION: redis
       CACHE_STORE: redis
@@ -208,8 +208,8 @@ services:
     environment:
       MYSQL_DATABASE: durable_workflow
       MYSQL_USER: workflow
-      MYSQL_PASSWORD: workflow
-      MYSQL_ROOT_PASSWORD: root
+      MYSQL_PASSWORD: ${DB_PASSWORD:-workflow}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
     ports:
       - "3306:3306"
     volumes:

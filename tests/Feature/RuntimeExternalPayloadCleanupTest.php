@@ -378,7 +378,7 @@ class RuntimeExternalPayloadCleanupTest extends TestCase
 
     public function test_default_maintenance_surfaces_schedule_bounded_cleanup(): void
     {
-        foreach (['docker-compose.yml', 'docker-compose.small-cluster.yml'] as $file) {
+        foreach (['docker-compose.php-source.yml', 'docker-compose.small-cluster.yml'] as $file) {
             $compose = Yaml::parseFile(base_path($file));
             $this->assertStringContainsString(
                 'external-payloads:cleanup --limit=100 --json',

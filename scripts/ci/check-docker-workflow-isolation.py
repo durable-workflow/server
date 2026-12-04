@@ -166,8 +166,9 @@ DYNAMIC_PORT_EVIDENCE = re.compile(
     re.MULTILINE,
 )
 COMPOSE_FILE_NAME = re.compile(
-    r"""(?<![\w.-])(docker-compose(?:\.[A-Za-z0-9_-]+)?\.ya?ml)\b"""
+    r"""(?<![\w.-])((?:docker-)?compose(?:\.[A-Za-z0-9_-]+)?\.ya?ml)\b"""
 )
+COMPOSE_INCLUDE_BLOCK = re.compile(r"^include:[ \t]*\n((?:[ \t]+[^\n]*(?:\n|$))*)", re.MULTILINE)
 COMPOSE_VARIABLE_PORT = re.compile(
     r"""^-\s*["']?\${(?P<variable>[A-Z][A-Z0-9_]*)(?::-[^}]*)?}:[1-9]\d*(?:/tcp)?["']?$"""
 )
@@ -578,16 +579,25 @@ def inspect_compose_files(
     violations: list[str] = []
     file_names = set(COMPOSE_FILE_NAME.findall(resource_source))
     if compose_commands_use_default_file(resource_source):
-        file_names.add("docker-compose.yml")
+        for name in ("compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"):
+            if (root / name).is_file():
+                file_names.add(name)
+                break
 
     _, _, overridden_services = compose_port_contract(resource_source)
 
-    for file_name in sorted(file_names):
+    visited = set()
+    while file_names - visited:
+        file_name = min(file_names - visited)
+        visited.add(file_name)
         compose_file = root / file_name
         if not compose_file.is_file():
             continue
 
         compose_source = compose_file.read_text(encoding="utf-8")
+        include = COMPOSE_INCLUDE_BLOCK.search(compose_source)
+        if include:
+            file_names.update(COMPOSE_FILE_NAME.findall(include[1]))
         fixed_services, variable_services, _ = compose_port_contract(compose_source)
         for service in sorted(fixed_services - overridden_services):
             violations.append(
