@@ -386,7 +386,7 @@ class ReleaseImagePublishWorkflowContractTest extends TestCase
         }
 
         foreach ([
-            'docker-compose.yml',
+            'docker-compose.php-source.yml',
             'docker-compose.small-cluster.yml',
         ] as $path) {
             $source = $this->read($path);
@@ -891,7 +891,7 @@ SH);
             $this->read('app/Http/Controllers/Api/HealthController.php'),
         );
 
-        $compose = Yaml::parse($this->read('docker-compose.yml'));
+        $compose = Yaml::parse($this->read('docker-compose.php-source.yml'));
         $this->assertIsArray($compose);
         foreach (['bootstrap', 'server', 'worker', 'scheduler'] as $service) {
             $this->assertSame(

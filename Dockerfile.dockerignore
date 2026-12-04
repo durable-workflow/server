@@ -12,7 +12,7 @@
 !artisan
 !composer.json
 !composer.lock
-!docker-compose.yml
+!docker-compose.php-source.yml
 !docker-compose.published.yml
 !docker-compose.php.yml
 !docker-compose.small-cluster.yml
