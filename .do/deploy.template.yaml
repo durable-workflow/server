@@ -1,0 +1,32 @@
+spec:
+  name: durable-workflow-server
+  services:
+    - name: server
+      git:
+        repo_clone_url: https://github.com/durable-workflow/server.git
+        branch: main
+      dockerfile_path: Dockerfile.deploy
+      instance_size_slug: apps-s-1vcpu-1gb-fixed
+      instance_count: 1
+      http_port: 8080
+      health_check:
+        http_path: /api/ready
+        initial_delay_seconds: 10
+      envs:
+        - key: DB_CONNECTION
+          scope: RUN_TIME
+          value: pgsql
+        - key: DB_URL
+          scope: RUN_TIME
+          value: ${durable-workflow-db.DATABASE_URL}
+        - key: DB_SSLMODE
+          scope: RUN_TIME
+          value: require
+        - key: DW_AUTH_TOKEN
+          scope: RUN_TIME
+          type: SECRET
+          value: ''
+  databases:
+    - name: durable-workflow-db
+      engine: PG
+      version: '17'
