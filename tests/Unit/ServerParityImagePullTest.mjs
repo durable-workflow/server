@@ -55,7 +55,7 @@ dir=$(dirname "$0")
 echo "$*" >> "$dir/calls"
 test "$1" = pull || exit 3
 remaining=$(cat "$dir/failures")
-if ((remaining > 0)); then echo $((remaining - 1)) > "$dir/failures"; echo "unknown blob" >&2; exit 1; fi
+if ((remaining > 0)); then echo $((remaining - 1)) > "$dir/failures"; printf '%s\\n' "$DOCKER_PULL_ERROR" >&2; exit 1; fi
 `;
 
 function run(failures, args, env = {}) {
@@ -66,7 +66,7 @@ function run(failures, args, env = {}) {
   writeFileSync(join(dir, 'calls'), '');
   const result = spawnSync('bash', [script, ...args], {
     encoding: 'utf8',
-    env: {...process.env, PATH: `${dir}:${process.env.PATH}`, DW_PULL_BACKOFF_SECONDS: '0', ...env},
+    env: {...process.env, PATH: `${dir}:${process.env.PATH}`, DW_PULL_BACKOFF_SECONDS: '0', DOCKER_PULL_ERROR: 'unknown blob', ...env},
   });
   return {...result, calls: readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n').filter(Boolean)};
 }
@@ -87,6 +87,16 @@ test('a pull that keeps failing stops at the attempt bound and fails the step', 
   assert.equal(result.status, 1);
   assert.equal(result.calls.length, 3);
   assert.match(result.stderr, /could not pull registry\/a@sha256:1 after 3 attempts/);
+});
+
+test('pull diagnostics keep the registry error and redact signed URL queries', () => {
+  const result = run(1, ['registry/a@sha256:1'], {
+    DOCKER_PULL_ERROR: 'Get "https://registry.example/v2/layer?signature=fixture&expires=1": connection reset',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.calls.length, 2);
+  assert.match(result.stderr, /Get "https:\/\/registry\.example\/v2\/layer\?\[redacted\]": connection reset/);
+  assert.doesNotMatch(result.stderr, /signature=|expires=/);
 });
 
 test('empty arguments are skipped and malformed bounds are refused', () => {
