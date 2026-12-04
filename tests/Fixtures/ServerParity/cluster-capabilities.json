@@ -481,6 +481,10 @@
         "value": true,
         "reason": "Native serves POST /api/workflows/{workflow_id}/signal-with-start/{signal_name}, one transaction that starts the workflow when it has no open run, or reuses its open run under duplicate_policy use-existing, and admits one signal on that run (Server #1133, .github#222). A closed run is refused unless closed_run_policy is start_new_run; a body request_id is the signal's #934 command key; any refusal writes nothing. Published PHP has no such route."
       },
+      "capabilities.targeted_workflow_retry_repair": {
+        "value": true,
+        "reason": "Native lets an operator release the retry delay for a named workflow task through POST /api/system/repair (Server #1500). The request is scoped to the active run and returns the same receipt on an idempotent retry. Published PHP does not accept these repair fields."
+      },
       "capabilities.worker_build_retirement": {
         "value": true,
         "reason": "Native serves guarded worker build and task queue retirement (Server #519): GET /api/deployments/{name}/retirement and /api/task-queues/{queue}/retirement inventory live dependencies, and POST .../retire records the terminal drained intent only when the same inventory, taken inside the serialized transition, is complete and empty. Published PHP has no such routes; its drain keeps the same emergency-stop contract on both servers."
