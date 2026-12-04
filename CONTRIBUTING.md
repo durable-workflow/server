@@ -1,7 +1,9 @@
 # Contributing
 
-Run focused PHPUnit coverage and the repository's source-quality checks for
-changed code.
+For native Server changes, run focused Cargo tests from `rust/` with
+`cargo test --locked` and a test filter for the behavior you changed. Use
+`rust-toolchain.toml` in that directory to select the toolchain. Run focused
+PHPUnit tests for changes to the PHP Server reference or its test harnesses.
 
 Payload-codec fixes also follow the organization
 [regression-corpus contract](https://github.com/durable-workflow/.github/tree/main/regression-corpus).

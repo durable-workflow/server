@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Native release-candidate tags are their own Git tags, native-<version>
 # (Server #325). Check that:
-# - the retired PHP Release workflow (server#1002) has no push trigger, so
-#   no tag starts it, and its publish job never runs;
+# - the retired PHP publisher is absent from the current source;
 # - the tag verifier accepts native- only when asked for it;
 # - the native publisher accepts only native- tags, and lets only a release
 #   candidate (-rc.N) skip Docker Hub.
@@ -12,18 +11,9 @@ write_call="imagetools create"
 failed="FAILED"
 fail() { printf 'Native release tag check failed: %s\n' "$1" >&2; exit 1; }
 
-# The retired PHP Release workflow (server#1002): no push trigger at all, so
-# no tag of any kind starts it, and its publish job is `if: false`, so it never
-# loads the registry logins or contents: write.
-release_triggers=$(awk '
-  /^on:/ { on = 1; next }
-  on && /^[^ #]/ { on = 0 }
-  on && /^  [a-z_]+:/ { sub(/^  /, ""); sub(/:.*/, ""); print }
-' .github/workflows/release.yml)
-[[ "$release_triggers" = workflow_dispatch ]] \
-  || fail "the retired release.yml must have only workflow_dispatch, not: $(echo $release_triggers)."
-grep -qx '    if: false' <(sed -n '/^  publish:$/,/^  [a-z-]*:$/p' .github/workflows/release.yml) \
-  || fail "the retired release.yml publish job must be if: false."
+for workflow in .github/workflows/release.{yml,yaml}; do
+  [[ ! -e "$workflow" ]] || fail "the retired PHP publisher must stay out of $workflow."
+done
 
 expect() {
   local message=$1; shift
@@ -617,11 +607,9 @@ if env -i PATH="$PATH" DOCKER="$scratch/docker" CALL_LOG="$scratch/calls" RELEAS
 fi
 [[ ! -s "$scratch/calls" ]] || fail "the promoter wrote without a tag inventory."
 rm -f "$scratch/git" "$scratch/git-count"
-# Both workflows hold the one rolling-alias lock, and the PHP promoter takes
-# the resolver's inventory rather than reading the tags again.
-# The GitHub Release job holds it too, so Latest is decided with no alias
-# moving underneath it.
-for workflow in .github/workflows/release.yml .github/workflows/native-alias-promotion.yml .github/workflows/native-github-release.yml; do
+# Alias promotion and GitHub Release share a lock so Latest is decided with no
+# alias moving underneath it.
+for workflow in .github/workflows/native-alias-promotion.yml .github/workflows/native-github-release.yml; do
   [[ "$(grep -c '^      group: durable-workflow-server-rolling-aliases$' "$workflow")" = 1 ]] \
     || fail "$workflow must hold the durable-workflow-server-rolling-aliases lock in one job."
 done
@@ -646,10 +634,6 @@ grep -q '^  workflow_dispatch:$' "$github_release" && [[ "$(sed -n '/^on:/,/^per
   || fail "$github_release must be triggered only by workflow_dispatch."
 [[ "$(grep -c '      contents: write' "$github_release")" = 1 ]] || fail "$github_release must hold contents: write once."
 [[ "$(grep -c '^ *contents: write$' .github/workflows/native-release.yml)" = 0 ]] || fail "native-release.yml must not hold contents: write."
-grep -q 'RELEASE_IMAGE_KNOWN_TAGS: ${{ steps.rolling.outputs.release_inventory }}' .github/workflows/release.yml \
-  || fail "the PHP promoter must use the resolver's inventory."
-awk '/- name: Promote rolling image aliases/,/run: scripts\/ci\/promote-release-image-rolling-tags.sh/' .github/workflows/release.yml \
-  | grep -q RELEASE_IMAGE_TAG_SOURCE_URL && fail "the PHP promoter must not read the tags again."
 # The dispatch verifier: the release tag's own ref, at its commit, on main.
 dispatch=scripts/ci/verify-native-release-dispatch.sh
 dispatch_scratch=$(mktemp -d)
@@ -805,8 +789,4 @@ expect "name the image by digest" bash "$sbom" ghcr.io/example/native:3.1.0 linu
 expect "unsupported platform" bash "$sbom" "ghcr.io/example/native@$index" linux/s390x 3.1.0 out
 expect "VERSION must be" bash "$sbom" "ghcr.io/example/native@$index" linux/amd64 native-3.1.0 out
 expect "a local image must be" NATIVE_SBOM_LOCAL_IMAGE=true bash "$sbom" ghcr.io/example/native:3.1.0 linux/amd64 3.1.0 out
-# The PHP Release workflow refuses a native tag, pushed or dispatched, and only
-# the native Release job may write releases.
-grep -q 'name: Refuse a native release tag' .github/workflows/release.yml \
-  || fail "release.yml must refuse a 3.x or native- tag."
-printf 'Native release tags: retired release.yml cannot start or publish; verifier, publisher and rolling tags behave as intended.\n'
+printf 'Native release tags: retired publisher is absent. Verifier, publisher and rolling tag checks passed.\n'

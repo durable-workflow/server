@@ -88,26 +88,6 @@ class GitHubReleaseCreateRetryContractTest extends TestCase
         }
     }
 
-    public function test_release_workflow_runs_the_retrying_publisher_after_image_provenance_checks(): void
-    {
-        $workflow = (string) file_get_contents($this->repoRoot.'/.github/workflows/release.yml');
-
-        $buildOffset = strpos($workflow, 'Build and push exact image tags');
-        $exactOffset = strpos($workflow, 'Verify exact image publication');
-        $releaseOffset = strpos($workflow, 'scripts/ci/create-github-release.sh');
-
-        $this->assertIsInt($buildOffset);
-        $this->assertIsInt($exactOffset);
-        $this->assertIsInt($releaseOffset);
-        $this->assertLessThan($exactOffset, $buildOffset);
-        $this->assertLessThan($releaseOffset, $exactOffset);
-        $this->assertSame(1, substr_count($workflow, 'Build and push exact image tags'));
-        $this->assertStringContainsString(
-            'RELEASE_TAG: ${{ steps.release_publish.outputs.tag }}',
-            $workflow,
-        );
-    }
-
     /**
      * @return array{exitCode:int, stdout:string, stderr:string, commands:list<string>}
      */

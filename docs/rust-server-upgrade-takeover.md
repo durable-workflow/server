@@ -757,6 +757,13 @@ named. These are the ones a client moving from 2.x can observe:
   schema (SQLite 16, PostgreSQL 17, MySQL 18, MariaDB 17) and needs the
   `schema-upgrade` step below. The parity harness records this as the named
   divergence `continue-as-new-child-supervision`.
+- **Ordinary workflow-task faults (native Server 3.35.1).**
+  Published PHP 2.11.8 made the next attempt available immediately. For faults
+  accepted by native, the retry starts after about one second and the delay
+  grows with consecutive faults, up to 60 seconds. If a worker reconnects
+  after takeover and a newly failed task is waiting, check `workflow_task_retry`
+  in the run description for its next eligible time. Replay-blocking faults
+  still wait for repair. [Server #1500](https://github.com/durable-workflow/server/issues/1500)
 
 ## Design
 

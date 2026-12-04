@@ -70,14 +70,4 @@ SH);
             rmdir($directory);
         }
     }
-
-    public function test_the_guard_runs_before_the_registry_write(): void
-    {
-        $workflow = file_get_contents(dirname(__DIR__, 2).'/.github/workflows/release.yml');
-        $guard = strpos($workflow, 'run: sh scripts/ci/guard-unpublished-release-images.sh');
-        $build = strpos($workflow, '- name: Build and push exact image tags');
-        self::assertNotFalse($guard);
-        self::assertNotFalse($build);
-        self::assertLessThan($build, $guard);
-    }
 }
