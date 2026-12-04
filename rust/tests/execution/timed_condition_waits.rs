@@ -137,6 +137,15 @@ async fn expiry(seconds: i64) {
         assert_eq!(resumed["open_wait_id"], opened["condition_wait_id"]);
         assert_eq!(resumed["resume_source_kind"], "timer");
         assert_eq!(resumed["resume_source_id"], scheduled["timer_id"]);
+        // The outcome is already in the exported history when the worker
+        // claims the continuation. Its resume source connects it to that task.
+        let before_export = read(&app, namespace, &run, "history/export").await;
+        let fired_event = &before_export["history_events"][4];
+        assert_eq!(fired_event["sequence"], events[4]["sequence"]);
+        assert_eq!(fired_event["type"], "TimerFired");
+        assert_eq!(fired_event["payload"]["timer_id"], resumed["resume_source_id"]);
+        assert!(fired_event["workflow_task_id"].is_string());
+        assert_ne!(fired_event["workflow_task_id"], resumed["task_id"]);
         for key in [
             "condition_wait_id",
             "condition_wait_occurrence_id",
@@ -172,7 +181,12 @@ async fn expiry(seconds: i64) {
         assert_eq!(done.1["run_status"], "completed");
         let after = read(&app, namespace, &run, "history").await;
         assert_eq!(after["events"].as_array().unwrap().len(), 6);
+        assert_eq!(after["events"][4], events[4]);
         assert_eq!(after["events"][5]["event_type"], "WorkflowCompleted");
+        let after_export = read(&app, namespace, &run, "history/export").await;
+        assert_eq!(&after_export["history_events"][4], fired_event);
+        assert_eq!(after_export["history_events"][5]["type"], "WorkflowCompleted");
+        assert_eq!(after_export["history_events"][5]["workflow_task_id"], resumed["task_id"]);
         assert_eq!(
             read(&app, namespace, &run, "observation").await["current_waits"]["returned_count"],
             0
