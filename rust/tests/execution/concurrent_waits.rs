@@ -515,8 +515,10 @@ async fn timer_fired(app: &Router, run: &Value) {
 // completion. Only a timeout that fired after the signal arrived does.
 #[tokio::test]
 async fn a_stale_fired_condition_wait_does_not_excuse_an_unapplied_signal() {
+    let started_at = std::time::Instant::now();
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
+    let database_setup = started_at.elapsed();
     register(&app, "stale-worker", json!(["echo"]), json!([])).await;
     let run = start(&app, "stale-condition").await;
     let task = poll(&app, "stale-worker", "workflow").await;
@@ -524,7 +526,9 @@ async fn a_stale_fired_condition_wait_does_not_excuse_an_unapplied_signal() {
         {"type":"open_condition_wait","condition_key":"stale","timeout_seconds":1},
     ])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let wait_started_at = std::time::Instant::now();
     timer_fired(&app, &run).await;
+    let condition_timer_wait = wait_started_at.elapsed();
     let fired = next_task(&app, "stale-worker").await;
     let (status, body) = finish_task(&app, &fired, json!([{"type":"open_condition_wait","condition_key":"live"}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -538,6 +542,16 @@ async fn a_stale_fired_condition_wait_does_not_excuse_an_unapplied_signal() {
     assert_eq!(delivered["signal_name"], "x", "{delivered}");
     let (status, body) = finish_task(&app, &delivered, json!([timer()])).await;
     assert_eq!((status, body["reason"].clone()), (StatusCode::CONFLICT, json!("signal_wait_mismatch")), "{body}");
+    let teardown_started_at = std::time::Instant::now();
+    drop(app);
+    drop(database);
+    println!(
+        "execution control timing stale condition wait: database_setup_ms={} condition_timer_wait_ms={} teardown_ms={} total_ms={}",
+        database_setup.as_millis(),
+        condition_timer_wait.as_millis(),
+        teardown_started_at.elapsed().as_millis(),
+        started_at.elapsed().as_millis(),
+    );
 }
 
 // The open-wait view and the "already opened" check read the same
