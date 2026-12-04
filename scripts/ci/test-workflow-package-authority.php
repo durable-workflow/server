@@ -158,7 +158,6 @@ try {
         'Dockerfile',
         'docker-compose.yml',
         'docker-compose.small-cluster.yml',
-        '.github/workflows/release.yml',
         '.github/workflows/phpunit-feature.yml',
         '.github/workflows/server-perf.yml',
         '.github/workflows/replay-query-concurrent-http.yml',
@@ -187,7 +186,6 @@ try {
 
     foreach ([
         'Dockerfile',
-        '.github/workflows/release.yml',
         '.github/workflows/phpunit-feature.yml',
         '.github/workflows/server-perf.yml',
         '.github/workflows/replay-query-concurrent-http.yml',
@@ -199,24 +197,6 @@ try {
             "{$path} does not resolve the Composer Workflow authority.",
         );
     }
-
-    $releaseWorkflow = (string) file_get_contents($root.'/.github/workflows/release.yml');
-    foreach ([
-        'dev.durable-workflow.workflow.source=${{ steps.workflow.outputs.source }}',
-        'dev.durable-workflow.workflow.version=${{ steps.workflow.outputs.ref }}',
-        'dev.durable-workflow.workflow.commit=${{ steps.workflow.outputs.commit }}',
-        'WORKFLOW_PACKAGE_SOURCE: ${{ steps.workflow.outputs.source }}',
-        'WORKFLOW_PACKAGE_REF: ${{ steps.workflow.outputs.ref }}',
-        'WORKFLOW_PACKAGE_COMMIT: ${{ steps.workflow.outputs.commit }}',
-        'Verify published protocol catalog convergence',
-    ] as $contract) {
-        check(str_contains($releaseWorkflow, $contract), "Release authority consumer is missing {$contract}.");
-    }
-
-    check(
-        ! str_contains($releaseWorkflow, 'Select compatible workflow package version'),
-        'Release must not select an older protocol-compatible Workflow package.',
-    );
 
     $protocolCatalog = (string) file_get_contents($root.'/scripts/ci/verify-release-protocol-catalog.sh');
     check(

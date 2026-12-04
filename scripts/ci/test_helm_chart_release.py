@@ -85,39 +85,22 @@ def evaluate_protected_publish_condition(**context: str) -> bool:
     return bool(evaluate(ast.parse(expression, mode="eval")))
 
 
-def evaluate_recovery_condition(
-    workflow: str,
-    job: str,
-    **context: str,
-) -> bool:
-    expression = job_condition(workflow_source(workflow), job)
+def evaluate_recovery_condition(**context: str) -> bool:
+    expression = job_condition(workflow_source("published-release-recovery.yml"), "publish-chart")
     replacements = {
         "needs.verify.result": context.get("verify_result", "success"),
-        "needs.publish.result": context.get("publish_result", "success"),
-        "needs.publish.outputs.exact_publish_outcome": context.get(
-            "exact_publish_outcome", ""
-        ),
         "needs.verify.outputs.release_verification_outcome": context.get(
             "release_verification_outcome", ""
-        ),
-        "needs.publish.outputs.published_database_tls_outcome": context.get(
-            "database_tls_outcome", ""
         ),
         "needs.verify.outputs.published_database_tls_outcome": context.get(
             "database_tls_outcome", ""
         ),
         "github.repository": context["repository"],
-        "github.event_name": context.get("event_name", "workflow_dispatch"),
         "github.ref": context["ref"],
     }
     for field, value in replacements.items():
         expression = expression.replace(field, repr(value))
     expression = expression.replace("always()", "True")
-    expression = re.sub(
-        r"startsWith\(([^,]+),\s*([^\)]+)\)",
-        r"\1.startswith(\2)",
-        expression,
-    )
     expression = expression.replace("&&", " and ").replace("||", " or ")
     if "github." in expression or "needs." in expression:
         raise AssertionError(f"unsupported workflow context in condition: {expression}")
@@ -854,92 +837,23 @@ esac
             {
                 "helm-chart-release.yml",
                 "published-release-recovery.yml",
-                "release.yml",
             },
             callers,
         )
 
-    def test_release_orders_chart_publication_after_the_verified_image(self) -> None:
-        image_release = workflow_source("release.yml")
-        image_job = workflow_job(image_release, "publish")
-        chart_job = workflow_job(image_release, "publish-chart")
+    def test_protected_chart_release_runs_after_validation(self) -> None:
         protected_release = workflow_source("helm-chart-release.yml")
         protected_publish = workflow_job(protected_release, "publish")
 
-        self.assertIn(
-            "release_source_commit: ${{ steps.release_source.outputs.commit }}",
-            image_job,
-        )
-        self.assertIn(
-            "exact_publish_outcome: ${{ steps.exact.outputs.exact_publish_outcome }}",
-            image_job,
-        )
-        self.assertIn("needs: publish", chart_job)
-        self.assertIn("always()", chart_job)
-        self.assertIn(
-            "needs.publish.outputs.exact_publish_outcome == 'success'",
-            chart_job,
-        )
-        self.assertIn("needs.publish.result == 'success'", chart_job)
-        self.assertIn("github.repository == 'durable-workflow/server'", chart_job)
-        self.assertIn("github.ref == 'refs/heads/main'", chart_job)
-        self.assertIn("startsWith(github.ref, 'refs/tags/')", chart_job)
-        self.assertIn(
-            "source_ref: ${{ needs.publish.outputs.release_source_commit }}",
-            chart_job,
-        )
-        self.assertIn("allow_missing_image: false", chart_job)
         self.assertIn("needs: validate", protected_publish)
         self.assertIn("source_ref: ${{ github.sha }}", protected_publish)
         self.assertIn("allow_missing_image: true", protected_publish)
 
-    def test_chart_publication_requires_the_whole_image_job_to_succeed(self) -> None:
-        for result in ("success", "failure", "cancelled", "skipped", ""):
-            with self.subTest(publish_result=result):
-                self.assertEqual(
-                    result == "success",
-                    evaluate_recovery_condition(
-                        "release.yml",
-                        "publish-chart",
-                        publish_result=result,
-                        exact_publish_outcome="success",
-                        database_tls_outcome="success",
-                        repository="durable-workflow/server",
-                        event_name="workflow_dispatch",
-                        ref="refs/heads/main",
-                    ),
-                )
-
-    def test_successful_release_and_verification_only_recovery_publish_the_chart(
-        self,
-    ) -> None:
+    def test_verification_only_recovery_publishes_the_chart(self) -> None:
         recovery = workflow_source("published-release-recovery.yml")
         recovery_verify = workflow_job(recovery, "verify")
         recovery_chart = workflow_job(recovery, "publish-chart")
 
-        self.assertTrue(
-            evaluate_recovery_condition(
-                "release.yml",
-                "publish-chart",
-                exact_publish_outcome="success",
-                database_tls_outcome="success",
-                repository="durable-workflow/server",
-                event_name="workflow_dispatch",
-                ref="refs/heads/main",
-            ),
-            "a fully successful image publish can publish its matching chart",
-        )
-        self.assertFalse(
-            evaluate_recovery_condition(
-                "release.yml",
-                "publish-chart",
-                exact_publish_outcome="failure",
-                database_tls_outcome="success",
-                repository="durable-workflow/server",
-                event_name="workflow_dispatch",
-                ref="refs/heads/main",
-            )
-        )
         self.assertIn("id: release_verify", recovery_verify)
         self.assertIn(
             "release_verification_outcome: ${{ steps.release_verify.outcome }}",
@@ -957,8 +871,6 @@ esac
         self.assertIn("allow_missing_image: false", recovery_chart)
         self.assertTrue(
             evaluate_recovery_condition(
-                "published-release-recovery.yml",
-                "publish-chart",
                 release_verification_outcome="success",
                 database_tls_outcome="success",
                 repository="durable-workflow/server",
@@ -971,18 +883,14 @@ esac
         self.assertNotIn("create-github-release", recovery)
 
     def test_chart_publication_requires_the_installed_database_tls_gate(self) -> None:
-        for workflow in ["release.yml", "published-release-recovery.yml"]:
-            for outcome in ["failure", "cancelled", "skipped", ""]:
-                with self.subTest(workflow=workflow, outcome=outcome):
-                    self.assertFalse(evaluate_recovery_condition(
-                        workflow,
-                        "publish-chart",
-                        exact_publish_outcome="success",
-                        release_verification_outcome="success",
-                        database_tls_outcome=outcome,
-                        repository="durable-workflow/server",
-                        ref="refs/heads/main",
-                    ))
+        for outcome in ["failure", "cancelled", "skipped", ""]:
+            with self.subTest(outcome=outcome):
+                self.assertFalse(evaluate_recovery_condition(
+                    release_verification_outcome="success",
+                    database_tls_outcome=outcome,
+                    repository="durable-workflow/server",
+                    ref="refs/heads/main",
+                ))
 
     def test_recovery_requires_the_complete_image_verification_job(self) -> None:
         for result in ["success", "failure", "cancelled", "skipped", ""]:
@@ -990,8 +898,6 @@ esac
                 self.assertEqual(
                     result == "success",
                     evaluate_recovery_condition(
-                        "published-release-recovery.yml",
-                        "publish-chart",
                         verify_result=result,
                         release_verification_outcome="success",
                         database_tls_outcome="success",
