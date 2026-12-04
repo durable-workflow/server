@@ -156,7 +156,7 @@ try {
 
     $consumers = [
         'Dockerfile',
-        'docker-compose.yml',
+        'docker-compose.php-source.yml',
         'docker-compose.small-cluster.yml',
         '.github/workflows/phpunit-feature.yml',
         '.github/workflows/server-perf.yml',
@@ -174,7 +174,7 @@ try {
         check(! str_contains($contents, $staleCommit), "{$path} retains the stale Workflow package commit.");
     }
 
-    foreach (['docker-compose.yml', 'docker-compose.small-cluster.yml'] as $path) {
+    foreach (['docker-compose.php-source.yml', 'docker-compose.small-cluster.yml'] as $path) {
         $contents = (string) file_get_contents($root.'/'.$path);
         foreach (['SOURCE', 'REF', 'COMMIT'] as $field) {
             check(

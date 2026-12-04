@@ -2361,6 +2361,35 @@ class DockerWorkflowIsolationPolicyTest(unittest.TestCase):
             result.stderr,
         )
 
+    def test_checks_ports_in_the_stack_included_by_the_default_compose_file(self) -> None:
+        result = self.run_policy(
+            """
+            name: Docker
+            on: workflow_dispatch
+            jobs:
+              smoke:
+                env:
+                  PROJECT: smoke-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+                  SERVER_PORT: "0"
+                steps:
+                  - run: docker compose -p "$PROJECT" up -d
+                  - if: always()
+                    run: docker compose -p "$PROJECT" down -v || true
+            """,
+            {
+                "compose.yaml": "include:\n  - docker-compose.published.yml\n",
+                "docker-compose.published.yml": """
+                    services:
+                      server:
+                        ports:
+                          - "8080:8080"
+                """,
+            },
+        )
+
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("docker-compose.published.yml: service server publishes a fixed host port", result.stderr)
+
     def test_rejects_compose_port_variable_left_at_fixed_default(self) -> None:
         result = self.run_policy(
             """

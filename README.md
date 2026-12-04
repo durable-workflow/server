@@ -39,6 +39,9 @@ installations that pin it. See the
 [native takeover runbook](docs/rust-server-upgrade-takeover.md) to move an
 existing PHP database to native.
 
+In a repository checkout, `docker compose up -d --wait` uses the same Native
+stack under a separate development project. Set `DW_AUTH_TOKEN` before starting.
+
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/durable-workflow/server/main/docker-compose.published.yml
 

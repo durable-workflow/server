@@ -88,6 +88,7 @@ pub(super) fn capabilities() -> Value {
         super::task_queue_pauses::CAPABILITY,
         // Server #934: a signal or update request_id is a durable command key.
         "command_request_keys",
+        "targeted_workflow_retry_repair",
         // Server #1133: POST /api/workflows/{id}/signal-with-start/{name}.
         "signal_with_start",
         // Server #534: GET /metrics, the Prometheus text scrape for autoscalers.
@@ -248,7 +249,7 @@ mod tests {
         // retirement, the Prometheus text scrape, signal-with-start,
         // signal-external, the task-attention workflow list filter and
         // timeout cleanup.
-        assert_eq!(caps.as_object().unwrap().len(), 70);
+        assert_eq!(caps.as_object().unwrap().len(), 71);
         assert_eq!(caps[super::super::timeout_cleanup::CAPABILITY], json!({"supported": true, "version": 1}));
         assert_eq!(caps[super::super::task_attention::VISIBILITY_FILTER_CAPABILITY], json!(true));
         assert_eq!(caps[super::super::external_signals::CAPABILITY], json!(true));
@@ -257,6 +258,7 @@ mod tests {
         assert_eq!(caps["task_queue_activity_dispatch_pause"], json!(true));
         assert_eq!(caps["prometheus_text_metrics"], json!(true));
         assert_eq!(caps["command_request_keys"], json!(true));
+        assert_eq!(caps["targeted_workflow_retry_repair"], json!(true));
         assert_eq!(caps["signal_with_start"], json!(true));
         assert_eq!(caps["update_outcome_reads"], json!(true));
         assert_eq!(caps["child_workflow_start_turn"], json!(true));

@@ -14,7 +14,12 @@ use sqlx::{
     ConnectOptions, MySql, Postgres, migrate::MigrateDatabase, mysql::MySqlConnectOptions,
     postgres::PgConnectOptions,
 };
-use std::str::FromStr;
+use std::{
+    fs::{File, OpenOptions},
+    io::Write,
+    str::FromStr,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 #[path = "execution/schedules.rs"]
 mod schedules;
@@ -466,6 +471,36 @@ enum TestDatabase {
     },
 }
 
+struct PostgresPhase {
+    log: File,
+    operation: &'static str,
+    id: u64,
+}
+
+impl PostgresPhase {
+    fn begin(operation: &'static str) -> Option<Self> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::var_os("DW_EXECUTION_POSTGRES_PHASE_LOG")?;
+        let log = OpenOptions::new().append(true).open(path).ok()?;
+        let mut phase = Self { log, operation, id: NEXT_ID.fetch_add(1, Ordering::Relaxed) };
+        phase.record("start");
+        Some(phase)
+    }
+
+    fn record(&mut self, boundary: &str) {
+        let timestamp = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        // A single append keeps concurrent test threads from interleaving rows.
+        let row = format!("{timestamp}\t{}\t{}\t{boundary}\n", self.id, self.operation);
+        let _ = self.log.write_all(row.as_bytes());
+    }
+}
+
+impl Drop for PostgresPhase {
+    fn drop(&mut self) {
+        self.record("finish");
+    }
+}
+
 /// Server #1204: a test that never calls `remove` still drops its database.
 /// Every database left on the shard's server kept its tables in the server's
 /// memory, so a long shard brought a 1 GiB MariaDB toward its memory limit and
@@ -477,6 +512,7 @@ impl Drop for TestDatabase {
             Self::Postgres { url, .. } => (url.clone(), true),
             Self::MySql { url, .. } => (url.clone(), false),
         };
+        let _phase = if postgres { PostgresPhase::begin("teardown") } else { None };
         // The test's runtime may be single-threaded or unwinding, so the drop
         // runs on a thread and runtime of its own.
         let dropped = std::thread::spawn(move || -> Result<(), String> {
@@ -625,6 +661,7 @@ impl TestDatabase {
                 );
                 let options = PgConnectOptions::from_str(&url).unwrap().database(&name);
                 let url = options.to_url_lossy().to_string();
+                let _phase = PostgresPhase::begin("create");
                 Postgres::create_database(&url).await.unwrap();
                 Self::Postgres {
                     options: Box::new(options),
@@ -645,6 +682,7 @@ impl TestDatabase {
                 .await
             }
             Self::Postgres { options, .. } => {
+                let _phase = PostgresPhase::begin("open-runtime");
                 Runtime::open_postgres(options.as_ref().clone(), "test-token".into()).await
             }
             Self::MySql { options, .. } => {
@@ -978,7 +1016,10 @@ impl TestDatabase {
     /// `Drop` then finds nothing (`IF EXISTS`).
     async fn remove(self) {
         match &self {
-            Self::Postgres { url, .. } => Postgres::drop_database(url).await.unwrap(),
+            Self::Postgres { url, .. } => {
+                let _phase = PostgresPhase::begin("explicit-drop");
+                Postgres::drop_database(url).await.unwrap();
+            }
             Self::MySql { url, .. } => MySql::drop_database(url).await.unwrap(),
             Self::Sqlite(_) => {}
         }

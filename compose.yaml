@@ -1,0 +1,4 @@
+name: durable-workflow-server-native-dev
+
+include:
+  - docker-compose.published.yml

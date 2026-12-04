@@ -82,10 +82,21 @@ test('PostgreSQL barrier receipts attribute only connections in the witnessed ru
   writeFileSync(path('postgres.log'), `${received.join('\n')}\n`);
   writeFileSync(path('postgres-barrier-waits.tsv'), candidates.map(([, pid]) => `${day} 14:10:15.100 UTC\t370\t${pid}\n`).join(''));
   writeFileSync(path('postgres-native-runner.tsv'), `started\t${day} 14:10:00\naddresses\t192.0.2.10\nfinished\t${day} 14:10:30\n`);
+  writeFileSync(path('postgres-execution-phases.tsv'), [
+    `${day} 14:10:02.000\t1\tcreate\tstart`,
+    `${day} 14:10:03.000\t2\tteardown\tstart`,
+    `${day} 14:10:04.000\t3\topen-runtime\tstart`,
+    `${day} 14:10:05.000\t4\texplicit-drop\tstart`,
+    `${day} 14:10:08.234\t3\topen-runtime\tfinish`,
+    `${day} 14:10:10.000\t1\tcreate\tfinish`,
+    `${day} 14:10:13.000\t2\tteardown\tfinish`,
+  ].join('\n') + '\n');
   const parser = fileURLToPath(new URL('../../scripts/conformance/server-parity/postgres-barrier-backends.awk', import.meta.url));
   const sources = path('postgres-barrier-client-sources.tsv');
-  const lifecycle = execFileSync('awk', ['-v', `sources=${sources}`, '-f', parser,
-    path('postgres-barrier-waits.tsv'), path('postgres-native-runner.tsv'), path('postgres.log')], {encoding: 'utf8'});
+  const phases = path('postgres-barrier-runner-phases.tsv');
+  const args = ['-v', `sources=${sources}`, '-v', `phases=${phases}`, '-f', parser,
+    path('postgres-barrier-waits.tsv'), path('postgres-native-runner.tsv'), path('postgres-execution-phases.tsv'), path('postgres.log')];
+  const lifecycle = execFileSync('awk', args, {encoding: 'utf8'});
   writeFileSync(path('postgres-barrier-backends.tsv'), lifecycle);
 
   summarizeEvidence(source, output, {outcome: 'success'});
@@ -93,14 +104,22 @@ test('PostgreSQL barrier receipts attribute only connections in the witnessed ru
     candidates.map(([time, pid, , label]) => `${day} ${time} UTC\t${pid}\t${label}\n`).join(''));
   assert.equal(lifecycle, candidates.map(([time, pid]) => `${day} ${time} UTC\t${pid}\treceived\n`).join('') +
     `${day} 14:11:10.000 UTC\t110\tauthentication_timeout\n`);
+  const phaseHeader = 'time_utc\tbackend_pid\ttrace_available\tactive_phases\tactive_intervals\tincomplete_intervals\n';
+  assert.equal(readFileSync(join(output, 'postgres-barrier-runner-phases.tsv'), 'utf8'),
+    phaseHeader + `${day} 14:10:08.234\t110\tyes\tcreate teardown\t2\t1\n`);
   assert.equal(existsSync(join(output, 'postgres-native-runner.tsv')), false);
+  assert.equal(existsSync(join(output, 'postgres-execution-phases.tsv')), false);
   assert.equal(existsSync(join(output, 'postgres.log')), false);
 
+  writeFileSync(path('postgres-execution-phases.tsv'), '');
+  execFileSync('awk', args);
+  assert.equal(readFileSync(phases, 'utf8'), phaseHeader + `${day} 14:10:08.234\t110\tno\t\t0\t0\n`);
+
   writeFileSync(path('postgres-native-runner.tsv'), `started\t${day} 14:10:00\naddresses\t192.0.2.10\n`);
-  execFileSync('awk', ['-v', `sources=${sources}`, '-f', parser, path('postgres-barrier-waits.tsv'),
-    path('postgres-native-runner.tsv'), path('postgres.log')]);
+  execFileSync('awk', args);
   assert.equal(readFileSync(sources, 'utf8'),
     candidates.map(([time, pid]) => `${day} ${time} UTC\t${pid}\tunattributed\n`).join(''));
+  assert.equal(readFileSync(phases, 'utf8'), phaseHeader);
 });
 
 test('fixture inventories retain all three targets without retaining raw records', t => {
