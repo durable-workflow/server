@@ -147,12 +147,9 @@ covers nullable schema migrations, baggage controls and runtime boundaries.
 
 ## Development
 
-```bash
-git clone https://github.com/durable-workflow/server.git
-cd server
-cp .env.example .env
-docker compose up -d --wait
-```
+Use the [published native Compose stack](#run-server) for local SDK and
+integration work. To build Server from a checkout, use `Dockerfile.native`
+or the pinned Rust toolchain in [`rust/`](rust/).
 
 Repository checks and focused test commands are documented in
 [CONTRIBUTING.md](CONTRIBUTING.md). Bugs and feature requests belong in
