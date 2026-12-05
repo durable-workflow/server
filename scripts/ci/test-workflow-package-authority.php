@@ -158,7 +158,6 @@ try {
         'Dockerfile',
         'docker-compose.php-source.yml',
         '.github/workflows/phpunit-feature.yml',
-        '.github/workflows/server-perf.yml',
         'scripts/ci/prepare-release-workflow-composer-metadata.php',
         'scripts/ci/verify-release-exact-images.sh',
         'scripts/ci/verify-release-protocol-catalog.sh',
@@ -182,7 +181,6 @@ try {
     foreach ([
         'Dockerfile',
         '.github/workflows/phpunit-feature.yml',
-        '.github/workflows/server-perf.yml',
     ] as $path) {
         $contents = (string) file_get_contents($root.'/'.$path);
         check(

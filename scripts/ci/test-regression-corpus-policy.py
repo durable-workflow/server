@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -73,6 +74,9 @@ def load_validator() -> ModuleType:
 
 
 CORPUS_VALIDATOR = load_validator()
+VERIFY_NATIVE_ASSERTION = runpy.run_path(str(VALIDATOR.with_name("replay-native-codec-counterfactual.py")))[
+    "verify_assertion_result"
+]
 
 
 def run(*arguments: str, cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -83,6 +87,26 @@ def run(*arguments: str, cwd: Path) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         text=True,
     )
+
+
+class NativeProofReceiptTest(unittest.TestCase):
+    def test_every_snapshot_requires_the_exact_public_assertion_outcome(self) -> None:
+        receipt = f"durable-workflow-native-codec-assertion/v1:portable-fixture:{'ab' * 32}:workflow_input_envelope"
+        passed = "test result: ok. 1 passed; 0 failed; 0 ignored;"
+        failed = "test result: FAILED. 0 passed; 1 failed; 0 ignored;"
+        for expectation, code, report in ((True, 0, passed), (False, 101, failed)):
+            expected = "pass" if expectation else "fail"
+            with self.subTest(expected=expected):
+                result = subprocess.CompletedProcess([], code, f"{receipt}:{expected}\n{report}\n")
+                self.assertEqual(expected, VERIFY_NATIVE_ASSERTION(result, "snapshot", receipt, expectation))
+
+        later_failure = subprocess.CompletedProcess([], 101, f"{receipt}:pass\n{failed}\n")
+        different_assertion = receipt.replace("workflow_input_envelope", "workflow_input_refusal")
+        wrong_receipt = subprocess.CompletedProcess([], 101, f"{different_assertion}:fail\n{failed}\n")
+        duplicate = subprocess.CompletedProcess([], 101, f"{receipt}:fail\n{receipt}:fail\n{failed}\n")
+        for result in (later_failure, wrong_receipt, duplicate):
+            with self.subTest(output=result.stdout), self.assertRaisesRegex(ValueError, "unexpected proof result"):
+                VERIFY_NATIVE_ASSERTION(result, "defective-base", receipt, False)
 
 
 class RegressionCorpusPolicyTest(unittest.TestCase):
@@ -231,16 +255,10 @@ exercised_boundary(2)
         self.phpunit.chmod(0o755)
         self.write_policy("app/Support/*Payload*.php")
         self.git("init", "--quiet")
+        self.git("config", "--local", "user.name", "Regression Corpus Test")
+        self.git("config", "--local", "user.email", "regression-corpus@example.invalid")
         self.git("add", "--all")
-        self.git(
-            "-c",
-            "user.name=Regression Corpus Test",
-            "-c",
-            "user.email=regression-corpus@example.invalid",
-            "commit",
-            "--quiet",
-            "--message=baseline",
-        )
+        self.git("commit", "--quiet", "--message=baseline")
         self.base_ref = self.git("rev-parse", "HEAD").stdout.strip()
 
     def tearDown(self) -> None:
@@ -1374,6 +1392,59 @@ final class InstrumentedCodecBoundaryRuntimeTest extends TestCase
                     any(re.search(pattern, dependency) for pattern in patterns),
                     f"{guard['glob']}: {dependency}",
                 )
+
+    def add_native_wire_change(self, *, rust_binding: bool = True) -> tuple[str, str, str]:
+        boundary = "rust/src/runtime/store.rs"
+        source = self.root / boundary
+        source.parent.mkdir(parents=True)
+        source.write_text('fn input_envelope() { let payload = "unverified"; }\n')
+        self.git("add", boundary)
+        self.git("commit", "-m", "Native codec boundary baseline")
+        self.base_ref = self.git("rev-parse", "HEAD").stdout.strip()
+        source.write_text('fn input_envelope() { let payload = "verified"; }\n')
+
+        fixture = "tests/Fixtures/CodecRegression/native-wire.json"
+        evidence = self.codec_fixture("native-wire", "19", "Ew==")
+        if rust_binding:
+            evidence["bindings"].append("rust")
+        self.write_json(fixture, evidence)
+
+        proof = "tests/Fixtures/NativeCodecRegressionProofs/native-wire.json"
+        (self.root / proof).parent.mkdir()
+        self.write_json(proof, {
+            "$schema": "https://example.invalid/native-server-codec-counterfactual-schema.json",
+            "proof_schema": "durable-workflow.native-server-codec-counterfactual/v1",
+            "fixture": fixture,
+            "boundaries": [boundary],
+        })
+        return fixture, proof, boundary
+
+    def test_native_wire_growth_requires_a_distinct_runtime_proof(self) -> None:
+        _, proof, _ = self.add_native_wire_change()
+        accepted = self.validate()
+        self.assertEqual(0, accepted.returncode, accepted.stderr)
+        self.assertEqual(1, json.loads(accepted.stdout)["counts"]["codec"]["counterfactual_proofs"])
+
+        (self.root / proof).unlink()
+        missing = self.validate()
+        self.assertNotEqual(0, missing.returncode)
+        self.assertIn("missing_proofs=", missing.stderr)
+
+    def test_native_proof_requires_rust_binding_and_changed_boundary(self) -> None:
+        fixture, proof, _ = self.add_native_wire_change(rust_binding=False)
+        missing_binding = self.validate()
+        self.assertNotEqual(0, missing_binding.returncode)
+        self.assertIn("must name the rust binding", missing_binding.stderr)
+
+        evidence = json.loads((self.root / fixture).read_text())
+        evidence["bindings"].append("rust")
+        self.write_json(fixture, evidence)
+        claim = json.loads((self.root / proof).read_text())
+        claim["boundaries"] = ["rust/src/codec.rs"]
+        self.write_json(proof, claim)
+        unrelated = self.validate()
+        self.assertNotEqual(0, unrelated.returncode)
+        self.assertIn("names unchanged or unguarded paths", unrelated.stderr)
 
     def test_unrelated_passing_fixture_cannot_prove_a_guarded_change(self) -> None:
         boundary = CORE_CODEC_BOUNDARIES[0]

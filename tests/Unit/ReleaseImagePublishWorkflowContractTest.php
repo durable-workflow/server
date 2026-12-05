@@ -359,7 +359,6 @@ class ReleaseImagePublishWorkflowContractTest extends TestCase
     {
         foreach ([
             'Dockerfile',
-            '.github/workflows/server-perf.yml',
             '.github/workflows/phpunit-feature.yml',
         ] as $path) {
             $source = $this->read($path);

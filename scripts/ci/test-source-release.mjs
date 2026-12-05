@@ -41,63 +41,29 @@ function nextPatch(version) {
 async function copyRepositoryFiles(destination) {
   const paths = execFileSync(
     'git',
-    ['ls-files', '--cached', '--others', '--exclude-standard', '-z'],
+    ['ls-files', '--cached', '-z'],
     {cwd: repositoryRoot, encoding: 'utf8'},
-  ).split('\0').filter(Boolean);
+  ).split('\0').filter(path => path &&
+    !['composer.json', 'composer.lock', 'docker-compose.php-source.yml'].includes(path));
 
+  const copied = [];
   for (const path of paths) {
     const source = join(repositoryRoot, path);
     const target = join(destination, path);
     const stat = await lstat(source);
+    if (!stat.isSymbolicLink() && !stat.isFile()) continue;
     await mkdir(dirname(target), {recursive: true});
     if (stat.isSymbolicLink()) {
       await symlink(await readlink(source), target);
-    } else if (stat.isFile()) {
+    } else {
       await copyFile(source, target);
     }
+    copied.push(path);
   }
-  return paths;
+  return copied;
 }
 
-test('legacy recovery resolves a bounded Composer source identity through the generator', async () => {
-  const temporaryRoot = await mkdtemp(join(tmpdir(), 'server-legacy-source-release-'));
-  try {
-    await writeFile(
-      join(temporaryRoot, 'composer.json'),
-      `${JSON.stringify({
-        extra: {
-          'durable-workflow': {
-            'product-train': '2.0.0-rc.46',
-          },
-        },
-      }, null, 2)}\n`,
-    );
-
-    const resolved = runGenerator(temporaryRoot, ['--print-legacy-server-version']);
-    assert.equal(resolved.status, 0, resolved.stderr);
-    assert.equal(resolved.stdout, '2.0.0-rc.46\n');
-
-    await writeFile(
-      join(temporaryRoot, 'composer.json'),
-      '{"extra":{"durable-workflow":{"product-train":"2.0.0"}}}\n',
-    );
-    const stable = runGenerator(temporaryRoot, ['--print-legacy-server-version']);
-    assert.equal(stable.status, 0, stable.stderr);
-    assert.equal(stable.stdout, '2.0.0\n');
-
-    await writeFile(
-      join(temporaryRoot, 'composer.json'),
-      '{"extra":{"durable-workflow":{"product-train":"latest"}}}\n',
-    );
-    const invalid = runGenerator(temporaryRoot, ['--print-legacy-server-version']);
-    assert.equal(invalid.status, 1);
-    assert.match(invalid.stderr, /product-train must be an exact SemVer value/);
-  } finally {
-    await rm(temporaryRoot, {recursive: true, force: true});
-  }
-});
-
-test('a stable server source identity fans out through current release consumers', async () => {
+test('release metadata renders without the historical PHP build inputs', async () => {
   const temporaryRoot = await mkdtemp(join(tmpdir(), 'server-stable-source-release-'));
   try {
     await copyRepositoryFiles(temporaryRoot);
@@ -164,25 +130,6 @@ test('a simulated next release fans out without rewriting history or retaining s
 
     const check = runGenerator(temporaryRoot, ['--check']);
     assert.equal(check.status, 0, check.stderr);
-
-    const expectedComposerHash = execFileSync(
-      'php',
-      [
-        '-r',
-        '$c=json_decode(file_get_contents($argv[1]),true,512,JSON_THROW_ON_ERROR);'
-          + '$r=[];foreach(["name","version","require","require-dev","conflict","replace",'
-          + '"provide","minimum-stability","prefer-stable","repositories","extra"] as $k)'
-          + '{if(isset($c[$k])){$r[$k]=$c[$k];}}'
-          + 'if(isset($c["config"]["platform"])){$r["config"]["platform"]=$c["config"]["platform"];} '
-          + 'ksort($r);echo md5(json_encode($r));',
-        join(temporaryRoot, 'composer.json'),
-      ],
-      {encoding: 'utf8'},
-    );
-    const generatedLock = JSON.parse(
-      await readFile(join(temporaryRoot, 'composer.lock'), 'utf8'),
-    );
-    assert.equal(generatedLock['content-hash'], expectedComposerHash);
 
     assert.equal(
       await readFile(join(temporaryRoot, upgradingPath), 'utf8'),

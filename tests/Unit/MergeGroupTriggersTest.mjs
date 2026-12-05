@@ -5,6 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
 
 const workflow = name => readFileSync(`.github/workflows/${name}`, 'utf8');
 // The top-level `on:` block, up to the next top-level key.
@@ -33,6 +34,28 @@ test('PHPUnit Feature diffs a queue group against its base', () => {
   const bases = text.match(/github\.event_name == 'merge_group' && github\.event\.merge_group\.base_sha/g) ?? [];
   assert.equal(bases.length, 3, 'OpenAPI and both corpus base revisions');
   assert.match(text, /github\.event\.pull_request\.base\.sha \|\| github\.event\.merge_group\.base_sha \|\| github\.event\.before/);
+});
+
+test('the Native source result requires applicable proofs on the exact queue base', () => {
+  const text = workflow('native-source.yml');
+  assert.match(text, /BASE_SHA: \$\{\{ github\.event\.pull_request\.base\.sha \|\| github\.event\.merge_group\.base_sha \|\|/);
+  assert.match(text, /--verify-native-counterfactual --fetch-native-dependencies/);
+  assert.match(text, /name: Native source result\n    needs: \[action-policy, contracts, codec-counterfactual\]\n    if: \$\{\{ always\(\) \}\}/);
+  assert.match(text, /name: Require the central action policy result\n +env:\n +ACTION_POLICY_RESULT: \$\{\{ needs\.action-policy\.result \}\}\n +run: test "\$ACTION_POLICY_RESULT" = success/);
+  const script = text.split('      - name: Require every applicable Native source check\n')[1]
+    .split('\n').slice(1).map(line => line.slice(10)).join('\n');
+  for (const [contracts, required, proofs, expected] of [
+    ['success', 'true', 'success', 0],
+    ['success', 'false', 'skipped', 0],
+    ['success', 'true', 'failure', 1],
+    ['success', 'true', 'skipped', 1],
+    ['success', '', 'skipped', 1],
+    ['failure', 'false', 'skipped', 1],
+  ]) {
+    const run = spawnSync('bash', ['-euc', script], {env: {...process.env,
+      CONTRACTS_RESULT: contracts, NEEDS_CODEC_PROOFS: required, PROOFS_RESULT: proofs}});
+    assert.equal(run.status, expected, `${contracts}/${required}/${proofs}`);
+  }
 });
 
 test('Public Boundary scans a queue group over its exact range and still scans every push', () => {

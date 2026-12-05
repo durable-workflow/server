@@ -8,7 +8,7 @@ use PHPUnit\Framework\TestCase;
 
 /**
  * Enforces the DW_* operator-facing contract described in
- * config/dw-contract.php. These assertions catch drift between the
+ * resources/server-environment-contract.json. These assertions catch drift between the
  * contract, config/server.php, docker-compose.php-source.yml, k8s/secret.yaml, and
  * .env.example.
  */
@@ -48,7 +48,7 @@ class EnvContractTest extends TestCase
             $this->assertArrayHasKey(
                 $name,
                 self::$contract['vars'],
-                "Variable {$name} is read by config/server.php but missing from config/dw-contract.php",
+                "Variable {$name} is read by config/server.php but missing from the Server environment contract",
             );
         }
     }
@@ -410,11 +410,10 @@ class EnvContractTest extends TestCase
             }
         }
 
-        // config/server.php maps both names to the key on one line; the
-        // contract names the variable and its legacy alias. Nothing else.
+        // config/server.php maps both names to the key on one line.
         ksort($found);
         $this->assertSame(
-            ['config/dw-contract.php' => 2, 'config/server.php' => 3],
+            ['config/server.php' => 3],
             $found,
             'Something now reads DW_MAX_HISTORY_EVENTS; change its contract and docs with it (#504)',
         );
