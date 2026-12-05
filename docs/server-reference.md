@@ -2888,7 +2888,7 @@ The runtime's lightweight bootstrap guard remains connection-only.
 
 Workflow runtime tuning uses `DW_*` environment variables. Database settings
 such as the `DB_*` TLS inputs above retain Laravel's configuration boundary.
-`config/dw-contract.php` is the authoritative machine-checkable contract;
+`resources/server-environment-contract.json` is the authoritative machine-checkable contract;
 CI (`tests/Unit/EnvContractTest.php`) diffs it against `.env.example`,
 `docker-compose.php-source.yml`, and `k8s/secret.yaml` so the three surfaces cannot
 drift. The Docker entrypoint runs `php artisan env:audit` at boot and
@@ -2912,7 +2912,7 @@ and restart every role that uses it.
 
 #### Environment variable reference
 
-The full table below is generated from `config/dw-contract.php` and lists
+The full table below is generated from `resources/server-environment-contract.json` and lists
 every operator-facing variable the server honors.
 
 | `DW_*` name | Default | Description |
