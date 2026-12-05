@@ -26,13 +26,20 @@ PUBLIC_ASSERTIONS = {
 }
 
 
-def git(root, *args):
-    return subprocess.check_output(["git", *args], cwd=root)
+def require_commit(root, revision):
+    if not SHA.fullmatch(revision):
+        raise ValueError("the proof requires two exact, full commit SHAs")
+    if subprocess.check_output(["git", "cat-file", "-t", "--", revision], cwd=root).strip() != b"commit":
+        raise ValueError("the proof requires two exact, full commit SHAs")
+
+
+def read_blob(root, revision, path):
+    return subprocess.check_output(["git", "cat-file", "blob", "--", f"{revision}:{path}"], cwd=root)
 
 
 def archive(root, revision, destination):
     with tempfile.TemporaryFile() as packed:
-        subprocess.run(["git", "archive", "--format=tar", revision], cwd=root, stdout=packed, check=True)
+        subprocess.run(["git", "archive", "--format=tar", "--", revision], cwd=root, stdout=packed, check=True)
         packed.seek(0)
         with tarfile.open(fileobj=packed) as source:
             source.extractall(destination, filter="data")
@@ -75,36 +82,44 @@ def run_case(tree, target, fixture, receipt, should_pass):
     return verify_assertion_result(result, tree.name, receipt, should_pass)
 
 
-def verify(root, base, candidate, fixture, boundaries, target, fetch=False):
-    for revision in (base, candidate):
-        if not SHA.fullmatch(revision) or git(root, "rev-parse", "--verify", f"{revision}^{{commit}}").decode().strip() != revision:
-            raise ValueError("the proof requires two exact, full commit SHAs")
-    git(root, "merge-base", "--is-ancestor", base, candidate)
+def load_fixture(root, base, candidate, fixture):
     if not FIXTURE_PATH.fullmatch(fixture):
         raise ValueError("the proof must reference a portable codec fixture")
-    if not boundaries or len(boundaries) != len(set(boundaries)):
-        raise ValueError("a proof must name each claimed boundary once")
 
-    fixture_data = git(root, "show", f"{candidate}:{fixture}")
+    fixture_data = read_blob(root, candidate, fixture)
     case = json.loads(fixture_data)
     wire_digest = hashlib.sha256(base64.b64decode(case["framing"]["wire_base64"], validate=True)).hexdigest()
     assertion = PUBLIC_ASSERTIONS.get(case["failure_policy"]["operation"])
     if assertion is None:
         raise ValueError("the fixture must select a supported public codec assertion")
     receipt = f"{ASSERTION_RECEIPT}{case['id']}:{wire_digest}:{assertion}"
-    inventory = git(root, "show", f"{candidate}:{FIXTURE_INVENTORY}")
-    adapter = git(root, "show", f"{base}:{ADAPTER}")
-    if adapter != git(root, "show", f"{candidate}:{ADAPTER}"):
+    inventory = read_blob(root, candidate, FIXTURE_INVENTORY)
+    if read_blob(root, base, ADAPTER) != read_blob(root, candidate, ADAPTER):
         raise ValueError("qualify changes to the Native proof adapter before using it as evidence")
+    return fixture_data, inventory, wire_digest, assertion, receipt
+
+
+def load_previous_boundaries(root, base, candidate, boundaries):
+    if not boundaries or len(boundaries) != len(set(boundaries)):
+        raise ValueError("a proof must name each claimed boundary once")
 
     previous = {}
     for boundary in boundaries:
         if not BOUNDARY_PATH.fullmatch(boundary) or boundary.endswith("_tests.rs"):
             raise ValueError(f"invalid Native production boundary: {boundary}")
-        original = git(root, "show", f"{base}:{boundary}")
-        if original == git(root, "show", f"{candidate}:{boundary}"):
+        original = read_blob(root, base, boundary)
+        if original == read_blob(root, candidate, boundary):
             raise ValueError(f"the claimed boundary did not change: {boundary}")
         previous[boundary] = original
+    return previous
+
+
+def verify(root, base, candidate, fixture, boundaries, target, fetch=False):
+    require_commit(root, base)
+    require_commit(root, candidate)
+    subprocess.run(["git", "merge-base", "--is-ancestor", "--", base, candidate], cwd=root, check=True)
+    fixture_data, inventory, wire_digest, assertion, receipt = load_fixture(root, base, candidate, fixture)
+    previous = load_previous_boundaries(root, base, candidate, boundaries)
 
     with tempfile.TemporaryDirectory(prefix="native-codec-proof-") as temporary:
         directory = Path(temporary)
