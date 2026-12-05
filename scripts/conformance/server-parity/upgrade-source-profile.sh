@@ -29,6 +29,9 @@ native_tree=$(git rev-parse HEAD:rust)
 binary_sha256=$(sha256sum rust-target/debug/durable-workflow-server | cut -d ' ' -f1)
 test ! -e "$state"
 test ! -e "$evidence"
+if ! docker image inspect "$image" >/dev/null 2>&1; then
+  bash scripts/ci/pull-images.sh "$image"
+fi
 mkdir -p "$state" "$evidence"
 chmod a+rwx "$state" "$evidence"
 printf '%s\n' "$RESOURCE_SCOPE" > "$evidence/owner.txt"
