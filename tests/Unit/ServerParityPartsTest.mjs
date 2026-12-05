@@ -86,7 +86,7 @@ for (const [name, key] of [['mysql-execution', 'Compare three runtimes'], ['post
   test(`${name} keeps every check in its declared parts`, () => {
     const block = job(name);
     const matrixParts = name === 'execution-and-codec'
-      ? ['native-tests', 'corpus', 'corpus-b', ...PARTS.slice(2)] : name === 'postgres-storage' ? PARTS.slice(1) : PARTS;
+      ? ['native-tests', 'corpus', 'corpus-b', ...PARTS.slice(2)] : PARTS.slice(1);
     // A push to main the merge queue already qualified keeps only native-tests
     // in execution-and-codec, so it can save main's native dependency cache.
     const fullParts = name === 'execution-and-codec'
@@ -164,7 +164,7 @@ for (const [name, key] of [['mysql-execution', 'Compare three runtimes'], ['post
     // Each part retains its own summary.
     assert.match(block, /^ {10}name: [a-z-]+(?:-\$\{\{ matrix\.label \}\})?-\$\{\{ matrix\.part \}\}$/m);
     // The native database suites or the codec suite run once, in native-tests.
-    if (name !== 'postgres-storage') {
+    if (name === 'execution-and-codec') {
       assert.ok(inPart('native-tests').some(step => /^(Verify TLS|Execute official Rust codec)/.test(step)), `${name}: native-tests checks`);
     }
   });
@@ -193,44 +193,58 @@ test('PostgreSQL execution runs only the native test parts with their existing b
   assert.match(execution, /name: postgres-storage-\$\{\{ matrix\.label \}\}-\$\{\{ matrix\.part \}\}/);
 });
 
+test('MySQL execution keeps all three database labels and both native shards', () => {
+  const fixtures = job('mysql-execution');
+  const execution = job('mysql-native-execution');
+  const matrixImages = block => [...block.matchAll(/^ {12}image: (ghcr\.io\/durable-workflow\/ci-(?:mysql|mariadb)@sha256:[a-f0-9]{64})$/gm)]
+    .map(match => match[1]);
+  assert.equal(matrixImages(fixtures).length, 3);
+  assert.deepEqual(matrixImages(execution), matrixImages(fixtures));
+  assert.match(execution, /part: \[native-tests, native-tests-b\]/);
+  for (const tag of ['pull', 'certificates', 'bootstrap', 'cleanup', 'summary']) {
+    assert.ok(fixtures.includes(`run: &mysql-${tag} |`), tag);
+    assert.ok(execution.includes(`run: *mysql-${tag}\n`), tag);
+  }
+  assert.equal(steps(execution).find(step => step.name.startsWith('Verify TLS')).condition, "${{ matrix.part == 'native-tests' }}");
+  assert.ok(steps(fixtures).every(step => !step.name.startsWith('Verify TLS')));
+  assert.doesNotMatch(execution, /published-sdk-adapters|cargo (test|build)/);
+  assert.match(execution, /name: mysql-execution-\$\{\{ matrix\.label \}\}-\$\{\{ matrix\.part \}\}/);
+});
+
 test('the database bootstraps run the native suites only in the native-tests parts', () => {
   const postgres = steps(job('postgres-storage')).find(step => step.name.startsWith('Bootstrap published '));
   assert.match(postgres.text, /-e DW_PARITY_PART -e DW_EXECUTION_SHARDS \\\n/);
   assert.match(postgres.text, /"\$\{NATIVE_RUST_IMAGE\}" -c \\\n\s+'\n\s+set -o pipefail/);
   const mysql = steps(job('mysql-execution')).find(step => step.name.startsWith('Bootstrap published '));
   assert.match(mysql.text, /-e DW_PARITY_PART -e DW_EXECUTION_SHARDS \\\n/);
-  // native-tests runs the database suite and the first half of the execution
-  // tests; native-tests-b, where a label has it, runs the second half.
-  assert.match(mysql.text, /'case "\$DW_PARITY_PART" in native-tests\) shard=1 suffix= ;; native-tests-b\) shard=2 suffix=-b ;; \*\) shard= ;; esac; set -o pipefail; if \[ "\$DW_PARITY_PART" = native-tests \]; then cargo test [^']*runtime::mysql::[^']* > \/evidence\/mysql-tests\.txt \|\| exit 1; fi; if \[ -n "\$shard" \]; then [^']*cargo test --locked --offline --test execution -- --exact --nocapture --test-threads=2 \$\(cat \/evidence\/execution-shard\$suffix\.txt\) > \/evidence\/mysql-execution-tests\$suffix\.txt \|\| exit 1; fi; case "\$DW_PARITY_PART" in native-tests\|native-tests-b\) cargo build --locked --offline ;; \*\) test -x \/target\/debug\/durable-workflow-server ;; esac'/);
+  assert.doesNotMatch(mysql.text, /cargo (test|build)/);
+  assert.match(mysql.text, /\/target\/debug\/postgres-qualification runtime::mysql:: --ignored/);
+  assert.match(mysql.text, /\/target\/debug\/execution --exact --nocapture --test-threads=2/);
 });
 
 for (const [family, sharded] of [
-  ['mysql-execution', ['mysql-8.0', 'existing-php-mysql-matrix', 'mariadb-10.11']],
+  ['mysql-native-execution', ['mysql-8.0', 'existing-php-mysql-matrix', 'mariadb-10.11']],
   ['postgres-native-execution', ['existing-php-matrix', 'postgres-17']],
 ]) {
   test(`${family} splits execution tests into two exhaustive disjoint parts`, () => {
     const block = job(family);
     assert.match(block, /^ {6}DW_EXECUTION_SHARDS: \$\{\{ matrix\.execution_shards \|\| 1 \}\}$/m);
-    // Matrix values come from the label's include entry; the added
-    // native-tests-b combination names its own, the same ones.
+    // Both parts receive their database settings from the label's include entry.
     const include = block.slice(block.indexOf('\n        include:\n'), block.indexOf('\n    env:\n'));
     const entries = include.split(/\n {10}- /).slice(1).map(text => Object.fromEntries(
       [...('label: ' + text.replace(/^label: /, '')).matchAll(/^\s*([a-z_]+): (\S+)$/gm)].map(match => match.slice(1))));
     for (const name of sharded) {
       const pair = entries.filter(entry => entry.label === name);
-      const postgres = family === 'postgres-native-execution';
-      assert.equal(pair.length, postgres ? 1 : 2, JSON.stringify(entries));
-      const [label, half] = pair;
+      assert.equal(pair.length, 1, JSON.stringify(entries));
+      const [label] = pair;
       assert.equal(label.part, undefined);
       assert.equal(label.execution_shards, '2');
-      if (!postgres) assert.deepEqual(half, {...label, part: 'native-tests-b'});
     }
     assert.ok(entries.filter(entry => !sharded.includes(entry.label)).every(entry => !entry.execution_shards && !entry.part));
     // The selection the bootstrap runs: list, sort bytewise, deal round-robin.
     const postgres = family === 'postgres-native-execution';
-    const bootstrap = steps(postgres ? job('postgres-storage') : block).find(step => step.name.startsWith('Bootstrap published ')).text;
-    const listCommand = postgres ? '/target/debug/execution' : 'cargo test --locked --offline --test execution --';
-    assert.ok(bootstrap.includes(`${listCommand} --list --format terse`));
+    const bootstrap = steps(job(postgres ? 'postgres-storage' : 'mysql-execution')).find(step => step.name.startsWith('Bootstrap published ')).text;
+    assert.ok(bootstrap.includes('/target/debug/execution --list --format terse'));
     assert.match(bootstrap, /--list --format terse\s*\|\s*sed -n "s\/: test\\\$\/\/p" \| LC_ALL=C sort \| tee /);
     const selection = /awk -v count="\$DW_EXECUTION_SHARDS" -v shard="\$shard" "([^"]+)"/.exec(bootstrap);
     assert.ok(selection, 'the execution tests are selected by the listed round-robin');
