@@ -276,6 +276,85 @@ async fn a_tracked_signal_checkpoint_keeps_its_applying_turn_open() {
     }
 }
 
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_tracked_activity_outcome_is_applied_once_on_the_resuming_turn() {
+    for (outcome, event_type) in [("complete", "ActivityCompleted"), ("fail", "ActivityFailed"), ("timeout", "ActivityTimedOut")] {
+        let database = TestDatabase::new().await;
+        let runtime = database.open().await.unwrap().with_workflow_turn_recording();
+        let app = router(runtime.clone());
+        let worker = "tracked-activity-worker";
+        let registered = request_protocol(&app, "POST", "/api/worker/register", json!({
+            "worker_id":worker,"task_queue":"test","runtime":"php","supported_workflow_types":["echo"],
+            "supported_activity_types":["activity"],"capabilities":["cooperative_cancellation"],
+        }), "1.20").await;
+        assert_eq!(registered.0, StatusCode::CREATED, "{}", registered.1);
+        let run = start(&app, "tracked-activity").await;
+        let first = claim(&app, worker).await;
+        let scheduled = finish_task(&app, &first, json!([{
+            "type":"schedule_activity","activity_type":"activity","arguments":envelope(Payload::Array(vec![])),
+            "retry_policy":{"max_attempts":1,"backoff_seconds":[0],"start_to_close_timeout":60},
+        }])).await;
+        assert_eq!(scheduled.0, StatusCode::OK, "{}", scheduled.1);
+        let activity = poll(&app, worker, "activity").await;
+        let mut body = json!({"lease_owner":worker,"activity_attempt_id":activity["activity_attempt_id"]});
+        let resumed = match outcome {
+            "timeout" => {
+                database.execute("UPDATE activity_executions SET close_deadline_at='2020-01-02 03:04:05'").await;
+                claim(&app, worker).await
+            }
+            "fail" => {
+                body["failure"] = json!({"type":"RuntimeException","message":"terminal fixture"});
+                let path = format!("/api/worker/activity-tasks/{}/fail", activity["task_id"].as_str().unwrap());
+                let failed = request(&app, "POST", &path, body).await;
+                assert_eq!(failed.0, StatusCode::OK, "{}", failed.1);
+                claim(&app, worker).await
+            }
+            _ => {
+                body["result"] = envelope(Payload::Long(7));
+                body["workflow_poll"] = json!({"worker_id":worker,"task_queue":"test","timeout_seconds":0,
+                    "poll_request_id":"tracked-activity-resumption"});
+                let path = format!("/api/worker/activity-tasks/{}/complete", activity["task_id"].as_str().unwrap());
+                let done = request_protocol(&app, "POST", &path, body, "1.20").await;
+                assert_eq!(done.0, StatusCode::OK, "{}", done.1);
+                assert_eq!(done.1["workflow_poll"]["leased"], true, "{}", done.1);
+                done.1["workflow_poll"]["answer"]["task"].clone()
+            }
+        };
+        assert_eq!(resumed["run_id"], run["run_id"], "{outcome}");
+        assert_eq!(resumed["workflow_task_turn"]["turn_sequence"], 2, "{outcome}");
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let events = events_of(&history, event_type);
+        assert_eq!(events.len(), 1, "{history}");
+        assert_eq!(events[0]["payload"]["activity_execution_id"], activity["activity_execution_id"], "{outcome}");
+        let export_path = format!("/api/workflows/tracked-activity/runs/{}/history/export?schema_version=3", run["run_id"].as_str().unwrap());
+        let (status, claimed) = request(&app, "GET", &export_path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{claimed}");
+        assert_eq!(claimed["workflow_task_turn_inputs"], json!([]));
+
+        for (sequence, id) in [(2, "observed-activity"), (3, "retained-activity")] {
+            let (status, receipt) = checkpoint(&app, &resumed,
+                json!({"checkpoint_id":id,"start_sequence":sequence,"commands":[marker(id)]}), "1.20").await;
+            assert_eq!((status, receipt["checkpointed"].clone()), (StatusCode::OK, json!(true)), "{outcome}: {}", receipt["reason"]);
+            let (status, retained) = request(&app, "GET", &export_path, Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{retained}");
+            assert!(retained["workflow_task_turns"][1]["history_end_sequence"].is_null());
+            assert_eq!(retained["workflow_task_turn_inputs"], json!([{"history_sequence":events[0]["sequence"],"turn_sequence":2}]));
+        }
+        if outcome == "complete" {
+            let (status, completed) = finish_task(&app, &resumed, json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}])).await;
+            assert_eq!((status, completed["run_status"].clone()), (StatusCode::OK, json!("completed")), "{completed}");
+            let (status, closed) = request(&app, "GET", &export_path, Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{closed}");
+            assert_eq!(closed["history_complete"], true);
+            assert_eq!(closed["workflow_task_turn_inputs"], json!([{"history_sequence":events[0]["sequence"],"turn_sequence":2}]));
+        }
+        drop(app);
+        runtime.close().await;
+        database.remove().await;
+    }
+}
+
 async fn assert_signal_checkpoint(clocked: bool, declared: bool, track_turns: bool) {
     const CLOCK: &str = "condition_wait_resolution_clock";
     const CONFIRMATION: &str = "condition_wait_resolution_clock_wait_id";

@@ -211,7 +211,7 @@ where
         task_id: &str,
         event_id: &str,
     ) -> Result<()> {
-        Self::insert_workflow_turn_input(tx, run_id, ordinal, task_id, event_id, false).await
+        Self::insert_workflow_turn_input(tx, run_id, ordinal, task_id, event_id, None).await
     }
 
     async fn latest_application(
@@ -329,7 +329,37 @@ where
             };
         }
         let event_id = DB::string(event, "id")?;
-        Self::insert_workflow_turn_input(tx, run_id, ordinal, task_id, &event_id, true).await
+        Self::insert_workflow_turn_input(tx, run_id, ordinal, task_id, &event_id, Some("TimerFired")).await
+    }
+
+    pub(super) async fn record_workflow_turn_activity(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        ordinal: i64,
+        task_id: &str,
+        activity_id: &str,
+    ) -> Result<()> {
+        let mismatch = || refuse(StatusCode::CONFLICT, "workflow_turn_activity_outcome_mismatch");
+        let event = Self::query(DB::ACTIVITY_RESULT_EVENT_SQL)
+            .bind(run_id).bind(activity_id).bind(activity_id)
+            .fetch_optional(&mut **tx).await?.ok_or_else(mismatch)?;
+        let payload = DB::document_row(&event, "payload")?;
+        if payload.get("parallel_group_id").is_some() {
+            // A group wakeup can be coalesced and can represent several member outcomes.
+            return Ok(());
+        }
+        let event_type = DB::string(&event, "event_type")?;
+        if !matches!(event_type.as_str(), "ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut") {
+            return Err(mismatch());
+        }
+        let applied = Self::query("SELECT turn_sequence FROM dw_workflow_turn_inputs WHERE workflow_run_id=$1 AND history_sequence=$2")
+            .bind(run_id).bind(DB::number(&event, "sequence")?)
+            .fetch_optional(&mut **tx).await?;
+        if let Some(row) = applied {
+            return if DB::number(&row, "turn_sequence")? <= ordinal { Ok(()) } else { Err(mismatch()) };
+        }
+        let event_id = DB::string(&event, "id")?;
+        Self::insert_workflow_turn_input(tx, run_id, ordinal, task_id, &event_id, Some(&event_type)).await
     }
 
     async fn insert_workflow_turn_input(
@@ -338,7 +368,7 @@ where
         ordinal: i64,
         task_id: &str,
         event_id: &str,
-        earlier_timer: bool,
+        earlier_event_type: Option<&str>,
     ) -> Result<()> {
         tx.charge_rows(1)?;
         let application = Self::latest_application(&mut **tx, run_id, ordinal).await?.checked_add(1)
@@ -347,8 +377,8 @@ where
             SELECT t.workflow_run_id,e.sequence,t.turn_sequence,$1 FROM dw_workflow_turns t
             JOIN workflow_history_events e ON e.workflow_run_id=t.workflow_run_id
             WHERE t.workflow_run_id=$2 AND t.turn_sequence=$3 AND t.writing_task_id=$4 AND t.open_guard=1 AND e.id=$5
-            AND (e.workflow_task_id=t.writing_task_id OR ($6=1 AND e.event_type='TimerFired' AND e.sequence<=t.history_start_sequence))")
-            .bind(application).bind(run_id).bind(ordinal).bind(task_id).bind(event_id).bind(i64::from(earlier_timer)).execute(&mut **tx).await?;
+            AND (e.workflow_task_id=t.writing_task_id OR (e.event_type=$6 AND e.sequence<=t.history_start_sequence))")
+            .bind(application).bind(run_id).bind(ordinal).bind(task_id).bind(event_id).bind(earlier_event_type).execute(&mut **tx).await?;
         if DB::affected(changed) != 1 {
             return Err(refuse(
                 StatusCode::CONFLICT,

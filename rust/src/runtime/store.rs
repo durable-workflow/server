@@ -2258,6 +2258,7 @@ where
         }
     }
 
+    /// Record the outcomes this turn applies with its checkpoint or completion.
     /// `recordAppliedSignalForSignalResume`: a signal-resumed task applies
     /// its signal once. A signal already applied (by an earlier prefix
     /// checkpoint on the same claim) is left as it is, as Core leaves it.
@@ -2265,7 +2266,7 @@ where
     /// unavailable, its wait not open or another wait open) is skipped as
     /// Core skips it; a completion keeps native's refusals for those.
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn apply_task_signal(
+    pub(super) async fn apply_task_inputs(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
         task_id: &str,
@@ -2281,6 +2282,9 @@ where
         let confirmation = clock::confirmation(body)?;
         let payload = DB::document_row(task, "payload")?;
         let turn = payload[super::workflow_turns::CLAIM_ORDINAL].as_i64();
+        if let (Some(ordinal), Some(activity_id)) = (turn, payload["activity_execution_id"].as_str()) {
+            Self::record_workflow_turn_activity(tx, run_id, ordinal, task_id, activity_id).await?;
+        }
         if confirmation.is_some() && !clock::authorized(&payload) {
             return Err(clock::authoring_required());
         }
@@ -4616,7 +4620,7 @@ where
         // through the bridge, which records its signal as applied.
         let confirmation = super::condition_resolution_clock::confirmation(Some(&body))?;
         let selection_winner =
-            Self::apply_task_signal(&mut tx, &run_id, task_id, &task, transition_codec, false, &[], signal, Some(&body)).await?;
+            Self::apply_task_inputs(&mut tx, &run_id, task_id, &task, transition_codec, false, &[], signal, Some(&body)).await?;
         if let Some(handle) = selection_handle {
             Self::record_child_selection_await(&mut tx, &run_id, task_id, handle).await?;
         } else if let Some(winner) = selection_winner {
@@ -5174,7 +5178,7 @@ where
         // The tasks this batch's commands create, in order, as PHP reports them.
         let mut created = Vec::new();
         let codec = transition_codec.clone();
-        Self::apply_task_signal(&mut tx, &run_id, task_id, &task, transition_codec, false, commands, signal, Some(&body)).await?;
+        Self::apply_task_inputs(&mut tx, &run_id, task_id, &task, transition_codec, false, commands, signal, Some(&body)).await?;
         if let Some(handle) = selection_handle.filter(|_| !selection_waiting) {
             Self::record_child_selection_await(&mut tx, &run_id, task_id, handle).await?;
         }

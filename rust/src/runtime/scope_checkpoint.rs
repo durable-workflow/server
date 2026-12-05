@@ -272,7 +272,7 @@ store_methods! {
         // Metered like a completion (Workflow #930).
         tx.meter = Some(super::history_meter::Meter::new(&limits, &task_id, &body["workflow_task_attempt"]));
         // Core answers its own refusals as a refused checkpoint.
-        match Self::apply_task_signal(&mut tx, &run_id, &task_id, &task, transition_codec, true, commands, signal, Some(body)).await {
+        match Self::apply_task_inputs(&mut tx, &run_id, &task_id, &task, transition_codec, true, commands, signal, Some(body)).await {
             Ok(_) => {}
             Err(RuntimeError::Refused { reason, .. }) => {
                 tx.rollback().await?;
