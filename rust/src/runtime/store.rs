@@ -4437,6 +4437,13 @@ where
             };
             let snapshot = cursor.snapshot;
             Self::write_workflow_turn_history_page(&mut tx, &run_id, &namespace, cursor, size, key, &mut response).await?;
+            // A refresh can move the history cutoff, but the effective
+            // flags are frozen at this claim's logical turn start.
+            if self.workflow_turn_mode.sdk_behavior_flags_fixture()
+                && let Some(effective) = payload.get(super::sdk_behavior_flags::CLAIM_EFFECTIVE)
+            {
+                response[super::sdk_behavior_flags::EFFECTIVE] = effective.clone();
+            }
             snapshot.write_budget(tx.history_budget, &mut response);
         } else {
             let after = super::http::decode_cursor(token.as_str());

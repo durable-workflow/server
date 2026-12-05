@@ -54,6 +54,30 @@ fn activations(history: &Value) -> Vec<&Value> {
     history.as_array().unwrap().iter().filter(|event| event["type"] == ACTIVATED || event["event_type"] == ACTIVATED).collect()
 }
 
+async fn task_history(app: &Router, task: &Value, mut token: Value) -> (Vec<Value>, Vec<Value>) {
+    let path = format!("/api/worker/workflow-tasks/{}/history", task["task_id"].as_str().unwrap());
+    let mut events = Vec::new();
+    let mut turns = Vec::new();
+    for _ in 0..20 {
+        assert!(token.is_string());
+        let (status, page) = request_protocol(app, "POST", &path, json!({
+            "lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
+            "next_history_page_token":token,"history_page_size":1,
+        }), PROTOCOL).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page[EFFECTIVE], task[EFFECTIVE], "{page}");
+        events.extend_from_slice(page["history_events"].as_array().unwrap());
+        turns.extend_from_slice(page["workflow_task_turns"].as_array().unwrap());
+        let next = &page["next_history_page_token"];
+        if next.is_null() {
+            return (events, turns);
+        }
+        assert_ne!(next, &token);
+        token = next.clone();
+    }
+    panic!("the worker history pages did not reach the claim cutoff");
+}
+
 #[tokio::test]
 async fn an_advancing_completion_applies_flags_to_the_carried_turn_only() {
     let database = TestDatabase::new().await;
@@ -80,6 +104,10 @@ async fn an_advancing_completion_applies_flags_to_the_carried_turn_only() {
     let (status, retained) = request_protocol(&app, "POST", &checkpoint_path, checkpoint, PROTOCOL).await;
     assert_eq!(status, StatusCode::OK, "{retained}");
     assert_eq!(retained["checkpointed"], true, "{retained}");
+    let (events, turns) = task_history(&app, &first, retained["history_refresh_page_token"].clone()).await;
+    assert_eq!(turns, [first["workflow_task_turn"].clone()]);
+    assert!(events.iter().any(|event| event["event_type"] == "VersionMarkerRecorded"));
+    assert!(events.iter().all(|event| event["event_type"] != ACTIVATED));
     let repeated = claim(&app, initial_poll).await;
     assert_eq!(repeated, first, "the exact poll still returns its original projection");
 
@@ -105,7 +133,8 @@ async fn an_advancing_completion_applies_flags_to_the_carried_turn_only() {
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     assert!(activations(&history).is_empty(), "{history}");
 
-    let carrier = poll_request(worker, "flag-carried-update");
+    let mut carrier = poll_request(worker, "flag-carried-update");
+    carrier["history_page_size"] = json!(1);
     let mut emitting = completion(&replacement, json!([]));
     emitting[PROPOSAL] = json!(["go.selector-order"]);
     emitting["workflow_poll"] = carrier.clone();
@@ -118,6 +147,11 @@ async fn an_advancing_completion_applies_flags_to_the_carried_turn_only() {
     assert_eq!(successor["workflow_task_turn"]["turn_sequence"], 2);
     assert_eq!(receipt["carried_workflow_task_turn"][EFFECTIVE], successor[EFFECTIVE]);
     assert_eq!(claim(&app, carrier).await, *successor);
+    let (events, turns) = task_history(&app, successor, successor["next_history_page_token"].clone()).await;
+    assert_eq!(turns, [successor["workflow_task_turn"].clone()]);
+    let paged = events.iter().find(|event| event["event_type"] == ACTIVATED).expect("activation on the carried claim's history pages");
+    assert_eq!(paged["payload"], receipt[ACTIVATION]);
+    assert_eq!(paged["sequence"], receipt[ACTIVATION]["effective_history_sequence"]);
     let bundle = export(&app, workflow, &run).await;
     let [event] = activations(&bundle["history_events"])[..] else { panic!("{bundle}") };
     assert_eq!(event["payload"], receipt[ACTIVATION]);
