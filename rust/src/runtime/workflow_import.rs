@@ -1217,9 +1217,13 @@ impl Runtime {
             return Ok(answer("rejected", Some(prepared.eligibility.with_error("target.run_id_conflict",
                 "A workflow run with this run_id already exists and was not imported from the same bundle.")), &empty, None));
         }
+        let instance_id = prepared.summary.instance_id.clone().unwrap_or_default();
+        if super::start_request::reserved_workflow_id(&instance_id) {
+            return Ok(answer("rejected", Some(prepared.eligibility.with_error("workflow.instance_id_reserved",
+                "Bundle workflow.instance_id cannot be a single or double period.")), &empty, None));
+        }
         // Core 2.15.12 (Server 2.11.8): an instance of another namespace is
         // refused before a dry run or a write, not left to the write's failure.
-        let instance_id = prepared.summary.instance_id.clone().unwrap_or_default();
         if let Some(namespace) = self.import_instance_namespace(&instance_id).await?
             && namespace != prepared.summary.namespace
         {
