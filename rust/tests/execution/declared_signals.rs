@@ -144,6 +144,65 @@ async fn pre_registration_false_wakes_record_only_the_declared_handler() {
     }
 }
 
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_pre_registration_signal_settles_the_condition_with_one_tracked_input() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_turn_recording();
+    let app = router(runtime.clone());
+    let workflow = "settles-after-registration";
+    let run = start(&app, workflow).await;
+    let (workflow_id, run_id) = (&run["workflow_id"], &run["run_id"]);
+    let mut worker = declaring_worker("declaring");
+    worker["capabilities"] = json!(["condition_wait_resolution_clock"]);
+    let (status, registered) = request(&app, "POST", "/api/worker/register", worker).await;
+    assert_eq!(status, StatusCode::CREATED, "{registered}");
+
+    let first = poll(&app, "declaring", "workflow").await;
+    let (status, result) = finish_task(&app, &first, json!([
+        {"type":"open_condition_wait","condition_key":"ready","condition_wait_occurrence_id":"ready:0",
+            "condition_wait_resolution_clock_policy":"task_start_v1"},
+    ])).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let history = run_history(&app, workflow_id, run_id).await;
+    assert!(events(&history, "WorkflowStarted")[0]["payload"]["declared_signals"].is_null(), "{history}");
+    let [opening] = events(&history, "ConditionWaitOpened")[..] else { panic!("{history}") };
+    let wait_id = &opening["payload"]["condition_wait_id"];
+
+    signal(&app, workflow, "note").await;
+    let wake = poll(&app, "declaring", "workflow").await;
+    assert_eq!(wake["resume_source_kind"], "workflow_signal", "{wake}");
+    assert_eq!(&wake["condition_wait_resolution_clock_wait_id"], wait_id, "{wake}");
+    let mut body = completion(&wake, json!([{"type":"complete_workflow","result":envelope(Payload::Long(1))}]));
+    body["condition_wait_resolution_clock_wait_id"] = wait_id.clone();
+    let path = format!("/api/worker/workflow-tasks/{}/complete", wake["task_id"].as_str().unwrap());
+    let (status, result) = request(&app, "POST", &path, body).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["run_status"], "completed", "{result}");
+
+    let history = run_history(&app, workflow_id, run_id).await;
+    let [application] = events(&history, "SignalApplied")[..] else { panic!("{history}") };
+    let [satisfaction] = events(&history, "ConditionWaitSatisfied")[..] else { panic!("{history}") };
+    assert_eq!(application["payload"]["signal_id"], wake["workflow_signal_id"], "{history}");
+    assert_eq!(application["payload"]["workflow_command_id"], wake["workflow_command_id"], "{history}");
+    assert_eq!(satisfaction["payload"]["workflow_signal_id"], application["payload"]["signal_id"], "{history}");
+    assert_eq!(&satisfaction["payload"]["condition_wait_id"], wait_id, "{history}");
+    assert_eq!(satisfaction["payload"]["condition_wait_resolution_clock"], wake["condition_wait_resolution_clock"]);
+    assert_eq!(application["payload"]["task"]["id"], wake["task_id"], "{history}");
+    assert_eq!(satisfaction["payload"]["task"]["id"], wake["task_id"], "{history}");
+
+    let export_path = format!("/api/workflows/{workflow}/runs/{}/history/export?schema_version=3", run_id.as_str().unwrap());
+    let (status, bundle) = request(&app, "GET", &export_path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{bundle}");
+    assert_eq!(bundle["schema_version"], 3);
+    assert_eq!(bundle["history_complete"], true);
+    assert_eq!(bundle["workflow_task_turn_inputs"], json!([{
+        "history_sequence":application["sequence"],"turn_sequence":wake["workflow_task_turn"]["turn_sequence"],
+    }]));
+    runtime.close().await;
+    database.remove().await;
+}
+
 // Server 2.10.0 holds a worker's close when a deliverable signal committed
 // after the worker read history. A declared signal is deliverable without a
 // wait, so it holds the close too.
