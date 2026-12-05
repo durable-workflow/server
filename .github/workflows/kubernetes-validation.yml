@@ -19,12 +19,12 @@ jobs:
       - name: Run kubeconform
         run: |
           docker run --rm \
-            -v "${PWD}:/work:ro" \
+            -v "${PWD}:/work:ro" -w /work \
             ghcr.io/yannh/kubeconform:v0.6.7 \
             -strict \
             -summary \
             -kubernetes-version 1.29.0 \
-            /work/k8s
+            k8s/*.yaml
 
   kind-smoke:
     name: Smoke raw manifests in kind
