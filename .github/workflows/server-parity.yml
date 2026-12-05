@@ -1681,7 +1681,8 @@ jobs:
             -e DB_USERNAME=parity -e DB_PASSWORD=parity-disposable-password \
             -e CACHE_STORE=file -e QUEUE_CONNECTION=database -e DW_AUTH_TOKEN=parity-test-token \
             "$layout" artisan server:bootstrap --force > parity-evidence/published-bootstrap.txt
-          if [[ "$DW_PARITY_PART" == native-tests || "$DW_PARITY_PART" == native-tests-b ]]; then
+          case "$DW_PARITY_PART" in
+          native-tests|native-tests-b)
             runtime_network="$RESOURCE_SCOPE-runtime"
             rust_runner="$RESOURCE_SCOPE-rust-tests"
             # Both routes reach the same PostgreSQL listener. A connection log
@@ -1700,7 +1701,9 @@ jobs:
             docker network connect "$runtime_network" "$rust_runner"
             direct_address=$(docker inspect --format "{{(index .NetworkSettings.Networks \"$RESOURCE_SCOPE\").IPAddress}}" "$rust_runner")
             runtime_address=$(docker inspect --format "{{(index .NetworkSettings.Networks \"$runtime_network\").IPAddress}}" "$rust_runner")
-            [[ -n "$direct_address" && -n "$runtime_address" && "$direct_address" != "$runtime_address" ]]
+            test -n "$direct_address"
+            test -n "$runtime_address"
+            test "$direct_address" != "$runtime_address"
             docker exec -e "DIRECT_ADDRESS=$direct_address" -e "RUNTIME_ADDRESS=$runtime_address" -i "$rust_runner" bash -s <<'RUST_TESTS'
             set -o pipefail
             case "$DW_PARITY_PART" in
@@ -1744,8 +1747,8 @@ jobs:
               /target/debug/execution --exact --nocapture --test-threads=2 \
               "${selected[@]}" < /dev/null > "$evidence/postgres-execution-tests$suffix.txt" || exit 1
           RUST_TESTS
-            docker rm -f "$rust_runner"
-          fi
+            ;;
+          esac
           test -x rust-target/debug/durable-workflow-server
           docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" \
             -e DW_RUST_EXPERIMENTAL=1 -e DB_CONNECTION=pgsql -e DB_HOST=parity-pg -e DB_DATABASE=native_ref \
@@ -2289,10 +2292,12 @@ jobs:
             docker rm -f "$RESOURCE_SCOPE-role-$target" || true
           done
           docker rm -f "$RESOURCE_SCOPE-php" "$RESOURCE_SCOPE-php-maintenance" "$RESOURCE_SCOPE-native-a" "$RESOURCE_SCOPE-native-b" "$RESOURCE_SCOPE-recovered" "$RESOURCE_SCOPE-db" || true
-          if [[ "$DW_PARITY_PART" == native-tests || "$DW_PARITY_PART" == native-tests-b ]]; then
-            docker rm -f "$RESOURCE_SCOPE-rust-tests" || true
-            docker network rm "$RESOURCE_SCOPE-runtime" || true
-          fi
+          case "$DW_PARITY_PART" in
+            native-tests|native-tests-b)
+              docker rm -f "$RESOURCE_SCOPE-rust-tests" || true
+              docker network rm "$RESOURCE_SCOPE-runtime" || true
+              ;;
+          esac
           docker network rm "$RESOURCE_SCOPE" || true
       - name: Summarize PostgreSQL storage evidence
         if: always()

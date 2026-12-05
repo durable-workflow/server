@@ -221,7 +221,7 @@ test('MySQL execution keeps all three database labels and both native shards', (
 
 test('the database bootstraps run the native suites only in the native-tests parts', () => {
   const postgres = steps(job('postgres-storage')).find(step => step.name.startsWith('Bootstrap published '));
-  assert.match(postgres.text, /if \[\[ "\$DW_PARITY_PART" == native-tests \|\| "\$DW_PARITY_PART" == native-tests-b \]\]; then\n/);
+  assert.match(postgres.text, /case "\$DW_PARITY_PART" in\n\s+native-tests\|native-tests-b\)\n[^]*?docker exec /);
   assert.match(postgres.text, /-e DW_PARITY_PART -e DW_EXECUTION_SHARDS \\\n/);
   assert.match(postgres.text, /docker network connect "\$runtime_network" "\$rust_runner"\n[^]*?docker exec [^\n]+"\$rust_runner" bash -s <<'RUST_TESTS'\n\s+set -o pipefail/);
   const mysql = steps(job('mysql-execution')).find(step => step.name.startsWith('Bootstrap published '));
