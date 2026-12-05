@@ -3489,11 +3489,16 @@ where
             return Ok(None);
         }
         if kind == "workflow" && self.workflow_turn_mode.negotiates() {
+            let manifest = DB::optional_document_row(worker, "capability_manifest")?.unwrap_or(Value::Null);
             let can_read_turns = protocol_version.trim() == super::workflow_turns::PROTOCOL_VERSION
-                && DB::optional_document_row(worker, "capability_manifest")?.as_ref().is_some_and(super::workflow_turns::supported);
+                && super::workflow_turns::supported(&manifest);
             if !can_read_turns && Self::query(DB::WORKFLOW_TURN_TRACKING_SQL)
                 .bind(&run_id).bind(&run_id).fetch_optional(&mut *connection).await?.is_some()
             {
+                return Ok(None);
+            }
+            let replay_manifest = if can_read_turns { &manifest } else { &Value::Null };
+            if !Self::staged_patches_replayable(connection, &run_id, replay_manifest).await? {
                 return Ok(None);
             }
         }
@@ -5506,18 +5511,18 @@ where
         } else if command["type"] == "record_version_marker" {
             sequence += 1;
             let mut payload = version_marker_payload(command)?;
-            self.validate_staged_patch_marker(tx, run_id, task_id, task, &payload).await?;
+            let staged = self.validate_staged_patch_marker(tx, run_id, task_id, task, &payload).await?;
             payload["sequence"] = json!(sequence);
             payload["task"] = Self::task_snapshot(&task)?;
-            Self::append(
-                tx,
-                &run_id,
-                "VersionMarkerRecorded",
-                payload,
-                Some(task_id),
-                None,
-            )
-            .await?;
+            if staged {
+                let change_id = payload["change_id"].as_str().expect("normalized version marker").to_owned();
+                let version = payload["version"].as_i64().expect("normalized version marker");
+                payload["staged_workflow_patch"] = json!(true);
+                let event = Self::append_returning(tx, run_id, "VersionMarkerRecorded", payload, Some(task_id), None).await?;
+                Self::bind_staged_patch_marker(tx, run_id, &event, &change_id, version).await?;
+            } else {
+                Self::append(tx, run_id, "VersionMarkerRecorded", payload, Some(task_id), None).await?;
+            }
         } else if command["type"] == "upsert_memo" {
             sequence += 1;
             self.upsert_memo(tx, &run, &task, command, sequence)

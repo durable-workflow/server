@@ -52,6 +52,10 @@
     "CREATE TABLE `dw_service_call_deadlines` (\n  `service_call_id` varchar(26) NOT NULL,\n  `namespace` varchar(128) NOT NULL,\n  `call_deadline_at` datetime(6) NOT NULL,\n  PRIMARY KEY (`service_call_id`),\n  KEY `dw_service_call_deadlines_due` (`call_deadline_at`,`service_call_id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
   ],
   [
+    "dw_staged_workflow_patch_markers",
+    "CREATE TABLE `dw_staged_workflow_patch_markers` (\n  `workflow_run_id` varchar(26) NOT NULL,\n  `history_sequence` int(10) unsigned NOT NULL CHECK (`history_sequence` > 0),\n  `change_id` text NOT NULL,\n  `version` smallint(6) NOT NULL CHECK (`version` in (-1,1)),\n  PRIMARY KEY (`workflow_run_id`,`history_sequence`),\n  CONSTRAINT `dw_staged_patch_markers_run` FOREIGN KEY (`workflow_run_id`) REFERENCES `workflow_runs` (`id`) ON DELETE CASCADE\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+  ],
+  [
     "dw_staged_workflow_patches",
     "CREATE TABLE `dw_staged_workflow_patches` (\n  `namespace` varchar(255) NOT NULL,\n  `task_queue` varchar(255) NOT NULL,\n  `patches` longtext NOT NULL CHECK (json_valid(`patches`)),\n  PRIMARY KEY (`namespace`,`task_queue`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
   ],

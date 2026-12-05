@@ -546,6 +546,100 @@ async fn activity_completion_carriers_negotiate_tracked_workflow_claims() {
 
 #[cfg(debug_assertions)]
 #[tokio::test]
+async fn a_committed_staged_marker_routes_workflow_claims_to_a_compatible_worker() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_turn_negotiation();
+    let app = router(runtime.clone());
+    let registration = |worker: &str, ids| {
+        let mut offer = registration(worker, "test");
+        offer["capability_manifest"] = json!({
+            "local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
+            "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},
+            "sticky_execution":{"supported":false,"minimum_protocol_version":"1.18"},
+            "workflow_task_turns":{"supported":true,"minimum_protocol_version":"1.24"},
+            "staged_workflow_patches":{"supported":true,"minimum_protocol_version":"1.24"},
+        });
+        offer["supported_patch_ids"] = ids;
+        offer
+    };
+    let register_path = "/api/worker/register";
+    let (status, capable) = request_protocol(&app, "POST", register_path, registration("capable", json!(["rate"])), "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "{capable}");
+    database.execute(r#"INSERT INTO dw_staged_workflow_patches(namespace,task_queue,patches) VALUES('default','test','{"rate":true}')"#).await;
+    let marked = start(&app, "marked-rate").await;
+    let scoped_poll = |worker: &str, request_id: &str| json!({
+        "worker_id":worker,"task_queue":"test","timeout_seconds":0,"poll_request_id":request_id,
+    });
+    let poll_path = "/api/worker/workflow-tasks/poll";
+    let (status, first) = request_protocol(&app, "POST", poll_path, scoped_poll("capable", "first"), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let first = &first["task"];
+    assert_eq!(first["staged_workflow_patch_state"]["states"]["rate"], "active");
+    let marker = json!({"type":"record_version_marker","change_id":"rate","version":1,"min_supported":-1,"max_supported":1});
+    let prefix = |task: &Value| format!("/api/worker/workflow-tasks/{}", task["task_id"].as_str().unwrap());
+    let (status, completed) = request_protocol(&app, "POST", &format!("{}/complete", prefix(first)), completion(first, json!([marker, {
+        "type":"schedule_activity","activity_type":"activity","arguments":envelope(Payload::Array(vec![])),
+    }])), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    assert_eq!(completed["recorded"], true);
+
+    drop(app);
+    runtime.close().await;
+    let runtime = database.open().await.unwrap().with_workflow_turn_negotiation();
+    let app = router(runtime.clone());
+    let (status, old) = request_protocol(&app, "POST", register_path, registration("without-rate", json!([])), "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "{old}");
+    // Model an existing sticky hint or an affinity carried into this session.
+    let sticky_until = chrono::Utc::now() + chrono::Duration::minutes(5);
+    database.execute(sqlx::AssertSqlSafe(format!(
+        "UPDATE workflow_runs SET sticky_worker_id='without-rate',sticky_until='{}'",
+        sticky_until.format("%Y-%m-%d %H:%M:%S"),
+    ))).await;
+    // Exercise replay from the recorded decision after dropping the test's rollout setting.
+    database.execute("DELETE FROM dw_staged_workflow_patches WHERE namespace='default' AND task_queue='test'").await;
+    let activity = poll(&app, "without-rate", "activity").await;
+    assert_eq!(activity["run_id"], marked["run_id"]);
+    let (status, advance) = request_protocol(&app, "POST", &format!("/api/worker/activity-tasks/{}/complete", activity["task_id"].as_str().unwrap()), json!({
+        "lease_owner":"without-rate","activity_attempt_id":activity["activity_attempt_id"],"result":envelope(Payload::Long(7)),
+        "workflow_poll":scoped_poll("without-rate", "carried-without-rate"),
+    }), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{advance}");
+    assert_eq!(advance["recorded"], true);
+    assert_eq!(advance["workflow_poll"]["leased"], false, "{advance}");
+    let (status, empty) = request_protocol(&app, "POST", poll_path, scoped_poll("without-rate", "only-marked"), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert_eq!(empty["task"], Value::Null);
+
+    let other = start(&app, "ordinary-rate").await;
+    let (status, eligible) = request_protocol(&app, "POST", poll_path, scoped_poll("without-rate", "with-ordinary"), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{eligible}");
+    assert_eq!(eligible["task"]["run_id"], other["run_id"]);
+    let (status, eligible) = request_protocol(&app, "POST", poll_path, scoped_poll("capable", "with-rate"), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{eligible}");
+    let resume = &eligible["task"];
+    assert_eq!(resume["run_id"], marked["run_id"]);
+    assert_eq!(resume["sticky_replay_mode"], "forced_cold_replay");
+    let changes: Vec<_> = resume["history_events"].as_array().unwrap().iter()
+        .filter(|event| event["event_type"] == "VersionMarkerRecorded").collect();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0]["payload"]["staged_workflow_patch"], true);
+    assert_eq!(changes[0]["payload"]["version"], 1);
+    let cut = run_history(&app, &marked["workflow_id"], &marked["run_id"]).await;
+    let path = format!("{}/complete", prefix(resume));
+    let finish = json!({"type":"complete_workflow","result":envelope(Payload::Long(7))});
+    let (status, refused) = request_protocol(&app, "POST", &path, completion(resume, json!([marker, finish])), "1.24").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["reason"], "staged_workflow_patch_already_recorded");
+    assert_eq!(run_history(&app, &marked["workflow_id"], &marked["run_id"]).await, cut);
+    let (status, finished) = request_protocol(&app, "POST", &path, completion(resume, json!([finish])), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{finished}");
+    assert_eq!(finished["run_status"], "completed");
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
 async fn negotiated_claims_present_only_the_pending_resume_input() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap().with_workflow_turn_negotiation();

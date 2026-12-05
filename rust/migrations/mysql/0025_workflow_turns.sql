@@ -34,3 +34,12 @@ CREATE TABLE dw_staged_workflow_patches (
     patches JSON NOT NULL,
     PRIMARY KEY (namespace, task_queue)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE dw_staged_workflow_patch_markers (
+    workflow_run_id VARCHAR(26) NOT NULL,
+    history_sequence INT UNSIGNED NOT NULL CHECK (history_sequence > 0),
+    change_id TEXT NOT NULL,
+    version SMALLINT NOT NULL CHECK (version IN (-1, 1)),
+    PRIMARY KEY (workflow_run_id, history_sequence),
+    CONSTRAINT dw_staged_patch_markers_run FOREIGN KEY (workflow_run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

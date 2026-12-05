@@ -1569,7 +1569,7 @@ pub(super) async fn ensure_workflow_turns(connection: &mut MySqlConnection, flav
     let sql = flavor.step(previous).expect("compiled workflow turns step");
     connection.execute(AssertSqlSafe(sql.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "))).await?;
     let tables = |rows: Catalog| rows.into_iter().filter(|(name, _)| {
-        matches!(name.as_str(), "dw_workflow_turns" | "dw_workflow_turn_inputs" | "dw_staged_workflow_patches")
+        matches!(name.as_str(), "dw_workflow_turns" | "dw_workflow_turn_inputs" | "dw_staged_workflow_patches" | "dw_staged_workflow_patch_markers")
     }).collect::<Catalog>();
     if tables(catalog(connection).await?) != tables(flavor.expected()?) {
         return Err(refuse(StatusCode::CONFLICT, "native_schema_catalog_mismatch"));
@@ -2223,7 +2223,7 @@ pub(super) async fn child_summary_checkpoint_ddl(connect_options: MySqlConnectOp
             // later namespace-default table has been created.
             if *version <= child_summary_catalog_lookup_step(flavor) {
                 expected.retain(|(table, _)| !matches!(table.as_str(),
-                    "dw_namespace_activity_defaults" | "dw_workflow_turns" | "dw_workflow_turn_inputs" | "dw_staged_workflow_patches"));
+                    "dw_namespace_activity_defaults" | "dw_workflow_turns" | "dw_workflow_turn_inputs" | "dw_staged_workflow_patches" | "dw_staged_workflow_patch_markers"));
             }
         }
         engine if engine.starts_with(TAKEOVER_ENGINE)

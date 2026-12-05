@@ -308,15 +308,20 @@ where
 
     pub(super) async fn validate_staged_patch_marker(
         &self, tx: &mut Transaction<'_, DB>, run_id: &str, task_id: &str, task: &DB::Row, marker: &Value,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !self.workflow_turn_mode.negotiates() {
-            return Ok(());
+            return Ok(false);
+        }
+        let id = marker["change_id"].as_str().expect("normalized version marker");
+        for recorded in Self::staged_patch_markers(&mut **tx, run_id).await? {
+            if DB::string(&recorded, "change_id")? == id {
+                return Err(refuse(StatusCode::CONFLICT, "staged_workflow_patch_already_recorded"));
+            }
         }
         let queue = DB::string(task, "queue")?;
         let states = self.staged_patch_states(tx, &queue).await?;
-        let id = marker["change_id"].as_str().expect("normalized version marker");
         let Some(current) = states.get(id) else {
-            return Ok(());
+            return Ok(false);
         };
         let unready = || refuse(StatusCode::CONFLICT, "staged_workflow_patch_unready");
         if current == "unready" {
@@ -334,6 +339,38 @@ where
             _ => return Err(unready()),
         };
         if marker["version"] != version || marker["min_supported"] != -1 || marker["max_supported"] != 1 {
+            return Err(refuse(StatusCode::CONFLICT, "staged_workflow_patch_marker_mismatch"));
+        }
+        Ok(true)
+    }
+
+    async fn staged_patch_markers(connection: &mut DB::Connection, run_id: &str) -> Result<Vec<DB::Row>> {
+        Ok(Self::query("SELECT change_id FROM dw_staged_workflow_patch_markers WHERE workflow_run_id=$1")
+            .bind(run_id).fetch_all(connection).await?)
+    }
+
+    pub(super) async fn staged_patches_replayable(
+        connection: &mut DB::Connection, run_id: &str, manifest: &Value,
+    ) -> Result<bool> {
+        let ids = patch_support(manifest).unwrap_or_default();
+        for marker in Self::staged_patch_markers(connection, run_id).await? {
+            let id = DB::string(&marker, "change_id")?;
+            if !ids.iter().any(|declared| declared.as_str() == Some(&id)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) async fn bind_staged_patch_marker(
+        tx: &mut Transaction<'_, DB>, run_id: &str, event_id: &str, change_id: &str, version: i64,
+    ) -> Result<()> {
+        tx.charge_rows(1)?;
+        let added = Self::query("INSERT INTO dw_staged_workflow_patch_markers(workflow_run_id,history_sequence,change_id,version)
+            SELECT workflow_run_id,sequence,$1,$2 FROM workflow_history_events
+            WHERE workflow_run_id=$3 AND id=$4 AND event_type='VersionMarkerRecorded'")
+            .bind(change_id).bind(version).bind(run_id).bind(event_id).execute(&mut **tx).await?;
+        if DB::affected(added) != 1 {
             return Err(refuse(StatusCode::CONFLICT, "staged_workflow_patch_marker_mismatch"));
         }
         Ok(())

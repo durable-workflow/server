@@ -1353,6 +1353,58 @@
   ],
   [
     "column",
+    "dw_staged_workflow_patch_markers.1",
+    {
+      "name": "workflow_run_id",
+      "type": "character varying(26)",
+      "default": null,
+      "identity": "",
+      "not_null": true,
+      "collation": "default",
+      "generated": ""
+    }
+  ],
+  [
+    "column",
+    "dw_staged_workflow_patch_markers.2",
+    {
+      "name": "history_sequence",
+      "type": "integer",
+      "default": null,
+      "identity": "",
+      "not_null": true,
+      "collation": null,
+      "generated": ""
+    }
+  ],
+  [
+    "column",
+    "dw_staged_workflow_patch_markers.3",
+    {
+      "name": "change_id",
+      "type": "text",
+      "default": null,
+      "identity": "",
+      "not_null": true,
+      "collation": "default",
+      "generated": ""
+    }
+  ],
+  [
+    "column",
+    "dw_staged_workflow_patch_markers.4",
+    {
+      "name": "version",
+      "type": "smallint",
+      "default": null,
+      "identity": "",
+      "not_null": true,
+      "collation": null,
+      "generated": ""
+    }
+  ],
+  [
+    "column",
     "dw_staged_workflow_patches.1",
     {
       "name": "namespace",
@@ -13077,6 +13129,46 @@
   ],
   [
     "constraint",
+    "dw_staged_workflow_patch_markers.dw_staged_patch_markers_run",
+    {
+      "deferred": false,
+      "validated": true,
+      "deferrable": false,
+      "definition": "FOREIGN KEY (workflow_run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE"
+    }
+  ],
+  [
+    "constraint",
+    "dw_staged_workflow_patch_markers.dw_staged_workflow_patch_markers_history_sequence_check",
+    {
+      "deferred": false,
+      "validated": true,
+      "deferrable": false,
+      "definition": "CHECK ((history_sequence > 0))"
+    }
+  ],
+  [
+    "constraint",
+    "dw_staged_workflow_patch_markers.dw_staged_workflow_patch_markers_pkey",
+    {
+      "deferred": false,
+      "validated": true,
+      "deferrable": false,
+      "definition": "PRIMARY KEY (workflow_run_id, history_sequence)"
+    }
+  ],
+  [
+    "constraint",
+    "dw_staged_workflow_patch_markers.dw_staged_workflow_patch_markers_version_check",
+    {
+      "deferred": false,
+      "validated": true,
+      "deferrable": false,
+      "definition": "CHECK ((version = ANY (ARRAY['-1'::integer, 1])))"
+    }
+  ],
+  [
+    "constraint",
     "dw_staged_workflow_patches.dw_staged_workflow_patches_pkey",
     {
       "deferred": false,
@@ -14560,6 +14652,17 @@
       "unique": true,
       "primary": true,
       "definition": "CREATE UNIQUE INDEX dw_service_call_deadlines_pkey ON public.dw_service_call_deadlines USING btree (service_call_id)"
+    }
+  ],
+  [
+    "index",
+    "dw_staged_workflow_patch_markers_pkey",
+    {
+      "ready": true,
+      "valid": true,
+      "unique": true,
+      "primary": true,
+      "definition": "CREATE UNIQUE INDEX dw_staged_workflow_patch_markers_pkey ON public.dw_staged_workflow_patch_markers USING btree (workflow_run_id, history_sequence)"
     }
   ],
   [
@@ -19039,6 +19142,21 @@
   [
     "relation",
     "dw_service_call_deadlines",
+    {
+      "kind": "r",
+      "view": null,
+      "options": null,
+      "partition": false,
+      "persistence": "p",
+      "row_security": false,
+      "access_method": "heap",
+      "partition_key": null,
+      "force_row_security": false
+    }
+  ],
+  [
+    "relation",
+    "dw_staged_workflow_patch_markers",
     {
       "kind": "r",
       "view": null,
