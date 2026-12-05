@@ -817,7 +817,7 @@ class TransportTests(unittest.TestCase):
         commands = ReadCommands(b"{}")
         provider = T.GitHubRegistryProvider(commands)
         prefix = "repos/" + E.REPOSITORY + "/compare/"
-        allowed = [prefix + SOURCE + "...main?per_page=1&page=2"]
+        allowed = [prefix + SOURCE + "...main"]
         for path in allowed:
             self.assertEqual(provider.api(path), {})
         self.assertEqual([call[0] for call in commands.calls],
@@ -827,8 +827,7 @@ class TransportTests(unittest.TestCase):
         refused = [prefix + SOURCE + "..." + RUNNER + "?per_page=100", prefix + RUNNER + "...main?per_page=1"]
         refused += [prefix + SOURCE + suffix for suffix in (
             ".." + RUNNER, "...." + RUNNER, "...main/../secrets", "...main?per_page=2",
-            "...main", "...main?per_page=100", "...main&per_page=1", "...main?per_page=1&page=1",
-            "...main?per_page=2&page=2", "...main?per_page=1&page=2&ref=foreign",
+            "...main?per_page=100", "...main&per_page=1", "...main?per_page=1&page=2",
             "..." + RUNNER, "..." + RUNNER + "?per_page=1", "...foreign?per_page=1")]
         refused += [prefix + "main..." + RUNNER + "?per_page=100",
                     prefix + "A" * 40 + "...main", prefix + SOURCE + "...%2e%2e",
@@ -886,27 +885,32 @@ class TransportTests(unittest.TestCase):
         value = {"release": {"tag": "3.2.0", "source_commit": SOURCE}}
         context = {**CONTEXT, "GITHUB_WORKFLOW_REF": E.REPOSITORY + "/.github/workflows/native-alias-promotion.yml@refs/tags/3.2.0"}
         from unittest.mock import Mock
-        provider = Mock()
+        commands = Mock()
         main_comparison = {"base_commit": {"sha": SOURCE}, "merge_base_commit": {"sha": SOURCE}}
+        argv = ["gh", "api", "--hostname", T.GITHUB_HOST, "--method", "GET",
+                f"repos/{E.REPOSITORY}/compare/{SOURCE}...main?per_page=1&page=2"]
         with patch.dict(os.environ, context, clear=True):
             for response in ({**main_comparison, "status": "ahead"},
                              {**main_comparison, "status": "identical", "files": []}):
-                provider.api.return_value = response
-                P.plan(value, provider)
-                provider.api.assert_called_with(f"repos/{E.REPOSITORY}/compare/{SOURCE}...main?per_page=1&page=2")
+                commands.run.return_value = E.canonical(response)
+                P.plan(value, commands)
+                commands.run.assert_called_with(argv, E.JSON_LIMIT)
             for comparison in ({**main_comparison, "status": "behind"},
                                {**main_comparison, "status": "diverged"},
                                {**main_comparison, "status": "ahead", "base_commit": {"sha": "f" * 40}},
                                {**main_comparison, "status": "ahead", "merge_base_commit": {"sha": "f" * 40}},
                                {**main_comparison, "status": "ahead", "files": [{"filename": "example"}]},
                                {"status": "ahead", "base_commit": {"sha": SOURCE}}, {}):
-                provider.api.return_value = comparison
+                commands.run.return_value = E.canonical(comparison)
                 with self.subTest(comparison=comparison), self.assertRaisesRegex(E.Refusal, "promotion_source_not_on_main"):
-                    P.plan(value, provider)
-            provider.reset_mock()
+                    P.plan(value, commands)
+            commands.reset_mock()
             with patch.dict(os.environ, {"PROMOTION_TAG": "3.2.1"}), self.assertRaisesRegex(E.Refusal, "promotion_dispatch_identity"):
-                P.plan(value, provider)
-            provider.api.assert_not_called()
+                P.plan(value, commands)
+            wrong_source = {"release": {"tag": "3.2.0", "source_commit": "main"}}
+            with patch.dict(os.environ, {"GITHUB_SHA": "main"}), self.assertRaisesRegex(E.Refusal, "promotion_source_not_on_main"):
+                P.plan(wrong_source, commands)
+            commands.run.assert_not_called()
 
     def test_api_only_targets_fixed_owning_repository_and_host(self):
         commands = ReadCommands(b"{}")

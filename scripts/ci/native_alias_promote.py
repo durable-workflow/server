@@ -9,9 +9,11 @@ from pathlib import Path
 import subprocess
 import sys
 
-from native_alias_evidence import (DOCKERHUB_IMAGE, GHCR_IMAGE, MANIFEST_LIMIT,
-                                   REPOSITORY, Refusal, canonical, manifest, require, verify)
-from native_alias_transport import GitHubRegistryProvider
+from native_alias_evidence import (DOCKERHUB_IMAGE, GHCR_IMAGE, JSON_LIMIT,
+                                   MANIFEST_LIMIT, REPOSITORY, SHA,
+                                   Refusal, canonical, manifest, matching, require,
+                                   strict_json, verify)
+from native_alias_transport import GITHUB_HOST, Commands, GitHubRegistryProvider
 
 
 def dispatch(value: dict) -> None:
@@ -35,12 +37,16 @@ def qualify(value: dict, provider, mode: str) -> dict:
     return proof
 
 
-def plan(value: dict, provider) -> None:
+def plan(value: dict, commands: Commands) -> None:
     dispatch(value)
     source = value["release"]["source_commit"]
+    require(matching(source, SHA), "promotion_source_not_on_main")
     # GitHub includes changed-file patches only on page one. The ancestry
     # metadata is available on page two even when it contains no commits.
-    comparison = provider.api(f"repos/{REPOSITORY}/compare/{source}...main?per_page=1&page=2")
+    path = f"repos/{REPOSITORY}/compare/{source}...main?per_page=1&page=2"
+    comparison = strict_json(commands.run(
+        ["gh", "api", "--hostname", GITHUB_HOST, "--method", "GET", path], JSON_LIMIT
+    ), JSON_LIMIT)
     require(type(comparison) is dict and comparison.get("status") in ("ahead", "identical")
             and type(comparison.get("base_commit")) is dict
             and comparison["base_commit"].get("sha") == source
@@ -56,10 +62,10 @@ def main() -> None:
     raw = os.environ.get("PROMOTION_EVIDENCE", "").encode("utf-8")
     require(len(raw) <= MANIFEST_LIMIT, "manifest_size")
     value = manifest(raw)
-    provider = GitHubRegistryProvider()
     if args.mode == "plan":
-        plan(value, provider)
+        plan(value, Commands())
         return
+    provider = GitHubRegistryProvider()
     proof = qualify(value, provider, args.mode)
     if args.mode == "verify":
         sys.stdout.buffer.write(canonical(proof))
