@@ -35,6 +35,13 @@ def archive(root, revision, destination):
 
 def run_case(tree, target, fixture, token, should_pass):
     environment = {**os.environ, "DW_NATIVE_CODEC_PROOF_FIXTURE": fixture, "CARGO_INCREMENTAL": "0"}
+    # Cargo can reuse a workspace binary across archived snapshots. Refresh
+    # the Server package for each revision while keeping built dependencies.
+    subprocess.run(
+        ["cargo", "clean", "--locked", "--offline", "--target-dir", str(target),
+         "--package", "durable-workflow-server"],
+        cwd=tree / "rust", env=environment, check=True, timeout=90,
+    )
     result = subprocess.run(
         ["cargo", "test", "--locked", "--offline", "--jobs", "2", "--target-dir", str(target),
          "--lib", SUITE, "--", "--exact", "--nocapture", "--test-threads=1"],
@@ -47,7 +54,7 @@ def run_case(tree, target, fixture, token, should_pass):
     return "pass" if should_pass else "fail"
 
 
-def verify(root, base, candidate, fixture, boundaries, target):
+def verify(root, base, candidate, fixture, boundaries, target, fetch=False):
     for revision in (base, candidate):
         if not SHA.fullmatch(revision) or git(root, "rev-parse", "--verify", f"{revision}^{{commit}}").decode().strip() != revision:
             raise ValueError("the proof requires two exact, full commit SHAs")
@@ -83,6 +90,8 @@ def verify(root, base, candidate, fixture, boundaries, target):
         for label, revision, boundary in snapshots:
             tree = directory / label
             archive(root, revision, tree)
+            if fetch and boundary is None:
+                subprocess.run(["cargo", "fetch", "--locked"], cwd=tree / "rust", check=True, timeout=240)
             if revision == base:
                 fixture_copy = tree / fixture
                 fixture_copy.parent.mkdir(parents=True, exist_ok=True)
@@ -102,9 +111,11 @@ def main():
     parser.add_argument("--fixture", required=True)
     parser.add_argument("--boundary", action="append", required=True)
     parser.add_argument("--target-dir", required=True, type=Path)
+    parser.add_argument("--fetch", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
-    print(json.dumps(verify(root, args.base, args.candidate, args.fixture, args.boundary, args.target_dir.resolve())))
+    print(json.dumps(verify(root, args.base, args.candidate, args.fixture, args.boundary,
+                            args.target_dir.resolve(), fetch=args.fetch)))
 
 
 if __name__ == "__main__":
