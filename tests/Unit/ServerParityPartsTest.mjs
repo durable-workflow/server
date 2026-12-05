@@ -221,8 +221,9 @@ test('MySQL execution keeps all three database labels and both native shards', (
 
 test('the database bootstraps run the native suites only in the native-tests parts', () => {
   const postgres = steps(job('postgres-storage')).find(step => step.name.startsWith('Bootstrap published '));
+  assert.match(postgres.text, /if \[\[ "\$DW_PARITY_PART" == native-tests \|\| "\$DW_PARITY_PART" == native-tests-b \]\]; then\n/);
   assert.match(postgres.text, /-e DW_PARITY_PART -e DW_EXECUTION_SHARDS \\\n/);
-  assert.match(postgres.text, /"\$\{NATIVE_RUST_IMAGE\}" -c \\\n\s+'\n\s+set -o pipefail/);
+  assert.match(postgres.text, /docker network connect "\$runtime_network" "\$rust_runner"\n[^]*?docker exec [^\n]+"\$rust_runner" bash -s <<'RUST_TESTS'\n\s+set -o pipefail/);
   const mysql = steps(job('mysql-execution')).find(step => step.name.startsWith('Bootstrap published '));
   assert.match(mysql.text, /-e DW_PARITY_PART -e DW_EXECUTION_SHARDS \\\n/);
   assert.doesNotMatch(mysql.text, /cargo (test|build)/);
@@ -289,10 +290,9 @@ if (kind === 'list') process.stdout.write(process.env.DW_SELECTION_LIST);
     writeFileSync(join(bin, name), testExecutable, {mode: 0o755});
   }
   const bootstrap = steps(job('postgres-storage')).find(step => step.name.startsWith('Bootstrap published '));
-  const literal = /"\$\{NATIVE_RUST_IMAGE\}" -c \\\n\s+'([^']+)'/.exec(bootstrap.text)?.[1];
+  const literal = /<<'RUST_TESTS'\n([^]*?)\n\s+RUST_TESTS\n/.exec(bootstrap.text)?.[1];
   assert.ok(literal);
   const script = literal.replace('evidence=/evidence', 'evidence="$DW_SELECTION_EVIDENCE"')
-    .replaceAll('/target/debug/durable-workflow-server', '"$DW_SELECTION_BINARY"')
     .replaceAll('/target/debug/postgres-qualification', 'postgres-qualification')
     .replaceAll('/target/debug/execution', 'execution');
   const names = ['suite::z', 'suite::b', 'suite::a', 'suite::x', 'suite::c'];
@@ -302,7 +302,7 @@ if (kind === 'list') process.stdout.write(process.env.DW_SELECTION_LIST);
     const result = spawnSync('bash', ['-c', script], {encoding: 'utf8', timeout: 10000,
       env: {...process.env, PATH: `${bin}:${process.env.PATH}`, DW_PARITY_PART: part,
         DW_EXECUTION_SHARDS: '2', DW_SELECTION_EVIDENCE: evidence, DW_SELECTION_CALLS: calls,
-        DW_SELECTION_BINARY: process.execPath, DW_SELECTION_FAIL: fail,
+        DIRECT_ADDRESS: '192.0.2.10', RUNTIME_ADDRESS: '192.0.2.20', DW_SELECTION_FAIL: fail,
         DW_SELECTION_LIST: empty ? '' : names.map(name => `${name}: test\n`).join('')}});
     return {...result, evidence, calls: existsSync(calls)
       ? readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : []};
@@ -325,6 +325,8 @@ if (kind === 'list') process.stdout.write(process.env.DW_SELECTION_LIST);
       return stage;
     });
     assert.deepEqual(stages, [...(index === 0 ? ['qualification'] : []), 'list_execution', 'execution']);
+    const witness = readFileSync(join(half.evidence, 'postgres-native-runner.tsv'), 'utf8');
+    assert.match(witness, /^started\t[^\n]+\ndirect_address\t192\.0\.2\.10\nruntime_address\t192\.0\.2\.20\nexecution_started\t[^\n]+\nfinished\t[^\n]+\n$/);
     return selectedNames;
   });
   assert.deepEqual(selected, [['suite::a', 'suite::c', 'suite::z'], ['suite::b', 'suite::x']]);
@@ -336,9 +338,6 @@ if (kind === 'list') process.stdout.write(process.env.DW_SELECTION_LIST);
       assert.equal(refused.calls.some(args => args.includes('--exact')), false);
     }
   }
-  const corpus = run('corpus');
-  assert.equal(corpus.status, 0, corpus.stderr);
-  assert.deepEqual(corpus.calls, []);
 });
 
 test('every readiness probe bounds each request, so one silent connection cannot stall a part', () => {
