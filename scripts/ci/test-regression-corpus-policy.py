@@ -105,9 +105,8 @@ class NativeProofReceiptTest(unittest.TestCase):
         wrong_receipt = subprocess.CompletedProcess([], 101, f"{different_assertion}:fail\n{failed}\n")
         duplicate = subprocess.CompletedProcess([], 101, f"{receipt}:fail\n{receipt}:fail\n{failed}\n")
         for result in (later_failure, wrong_receipt, duplicate):
-            with self.subTest(output=result.stdout):
-                with self.assertRaisesRegex(ValueError, "unexpected proof result"):
-                    VERIFY_NATIVE_ASSERTION(result, "defective-base", receipt, False)
+            with self.subTest(output=result.stdout), self.assertRaisesRegex(ValueError, "unexpected proof result"):
+                VERIFY_NATIVE_ASSERTION(result, "defective-base", receipt, False)
 
 
 class RegressionCorpusPolicyTest(unittest.TestCase):

@@ -2109,6 +2109,18 @@ def _counterfactual_proof(
     )
 
 
+def _verify_proof_adapter(
+    proof: CounterfactualProof, current_files: Mapping[str, bytes], changed_paths: set[str]
+) -> None:
+    if proof.test is None:
+        if "rust" not in _json(current_files[proof.fixture], proof.fixture).get("bindings", []):
+            raise CorpusError(f"{proof.fixture} must name the rust binding for a Native proof")
+        return
+    if proof.test not in changed_paths or proof.test not in current_files:
+        raise CorpusError(f"{proof.path}.test must be added or changed with its guarded codec defect")
+    _require_official_proof_adapter(current_files[proof.test], proof.test)
+
+
 def _counterfactual_proofs(
     *,
     current_files: Mapping[str, bytes],
@@ -2139,14 +2151,7 @@ def _counterfactual_proofs(
     claimed_boundaries: list[str] = []
     revertible_guarded_paths = guarded_paths - added_paths
     for proof in proofs:
-        if proof.test is not None:
-            if proof.test not in changed_paths or proof.test not in current_files:
-                raise CorpusError(
-                    f"{proof.path}.test must be added or changed with its guarded codec defect"
-                )
-            _require_official_proof_adapter(current_files[proof.test], proof.test)
-        elif "rust" not in _json(current_files[proof.fixture], proof.fixture).get("bindings", []):
-            raise CorpusError(f"{proof.fixture} must name the rust binding for a Native proof")
+        _verify_proof_adapter(proof, current_files, changed_paths)
         added_boundary_claims = set(proof.boundaries) & guarded_paths & added_paths
         if added_boundary_claims:
             raise CorpusError(
