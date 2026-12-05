@@ -624,6 +624,10 @@ where
                     "remediation": "Restart and register the worker with a new worker_id."}),
             });
         }
+        // A worker that proves its leases with its registration token proves
+        // its liveness the same way, so another worker cannot keep it listed
+        // as active after it stopped.
+        Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), worker_id, &body).await?;
         let capacity = [
             DB::number(&worker, "max_concurrent_workflow_tasks")?,
             DB::number(&worker, "max_concurrent_activity_tasks")?,

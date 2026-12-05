@@ -1514,7 +1514,9 @@ continuation complete; cancellation scopes and deliver-cancellation; query
 complete and fail; and update-validation approve and reject. A missing or
 stale token is refused with `409 lease_credential_mismatch`, and such a
 worker is deregistered only through
-`POST /api/worker/registrations/{worker_id}/deregister`.
+`POST /api/worker/registrations/{worker_id}/deregister`. Its fleet heartbeat
+(`POST /api/worker/heartbeat`) carries the same token, so no other caller can
+keep a stopped worker listed as active.
 `DW_WORKER_LEASE_CREDENTIAL=required` applies this to every worker.
 
 Registering again rotates the token and releases the replaced registration's

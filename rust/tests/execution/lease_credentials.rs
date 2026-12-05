@@ -156,3 +156,26 @@ async fn ordinary_registration_rotation_moves_the_lease_credential_to_the_new_to
     runtime.close().await;
     database.remove().await;
 }
+
+/// A declaring worker's fleet heartbeat carries its token too, so another
+/// worker cannot keep a stopped worker listed as active.
+#[tokio::test]
+async fn a_declaring_worker_proves_its_heartbeat_with_its_registration_token() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let token = register_with(&app, "beating-keyed", json!(["lease_registration_token"])).await;
+    for presented in [None, Some("0123456789abcdef0123456789abcdef")] {
+        let (status, body) = request(&app, "POST", "/api/worker/heartbeat",
+            with_token(json!({"worker_id":"beating-keyed"}), presented)).await;
+        assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some("lease_credential_mismatch")), "{body}");
+    }
+    let (status, body) = request(&app, "POST", "/api/worker/heartbeat",
+        with_token(json!({"worker_id":"beating-keyed"}), Some(&token))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    register_with(&app, "beating-plain", json!([])).await;
+    let (status, body) = request(&app, "POST", "/api/worker/heartbeat", json!({"worker_id":"beating-plain"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    runtime.close().await;
+    database.remove().await;
+}

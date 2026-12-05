@@ -908,7 +908,7 @@
       "roles": [
         "worker"
       ],
-      "lease_proof": "none"
+      "lease_proof": "registration_token"
     },
     {
       "method": "POST",
