@@ -86,6 +86,23 @@ fn patch_support(manifest: &Value) -> Option<&[Value]> {
         .map(Vec::as_slice)
 }
 
+pub(super) fn staged_patches_supported(manifest: &Value) -> bool {
+    supported(manifest) && patch_support(manifest).is_some()
+}
+
+pub(super) fn unsupported_patch_report(body: &Value) -> Result<(&str, i64, &str)> {
+    let invalid = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_staged_workflow_patch_release");
+    let failure = &body["failure"];
+    let change_id = failure["change_id"].as_str()
+        .filter(|id| !id.is_empty() && trim_change_id(id) == *id).ok_or_else(invalid)?;
+    let version = failure["recorded_version"].as_i64()
+        .filter(|version| matches!(version, -1 | 1)).ok_or_else(invalid)?;
+    let token = body["registration_token"].as_str()
+        .filter(|token| token.len() == 32 && token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        .ok_or_else(invalid)?;
+    Ok((change_id, version, token))
+}
+
 fn incarnation_digest(token: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()))
 }
@@ -401,16 +418,10 @@ where
         if !self.workflow_turn_mode.negotiates() {
             return Err(refuse(StatusCode::CONFLICT, "staged_workflow_patches_not_negotiated"));
         }
-        let failure = super::store::workflow_task_failure_shape(&body)?;
+        super::store::workflow_task_failure_shape(&body)?;
         let worker = super::text(&body, "lease_owner")?;
         let invalid = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_staged_workflow_patch_release");
-        let change_id = failure.get("change_id").and_then(Value::as_str)
-            .filter(|id| !id.is_empty() && trim_change_id(id) == *id).ok_or_else(invalid)?;
-        let version = failure.get("recorded_version").and_then(Value::as_i64)
-            .filter(|version| matches!(version, -1 | 1)).ok_or_else(invalid)?;
-        let supplied = body["registration_token"].as_str()
-            .filter(|token| token.len() == 32 && token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-            .ok_or_else(invalid)?;
+        let (change_id, version, supplied) = unsupported_patch_report(&body)?;
         let lost = || refuse(StatusCode::CONFLICT, "worker_registration_lost_authority");
         let mut tx = self.begin().await?;
         let task = self.task_row(&mut tx, task_id).await?;
@@ -439,17 +450,7 @@ where
         }
         Self::active_run(&mut tx, &run_id).await?;
         let snapshot: HistorySnapshot = serde_json::from_value(payload[CLAIM_SNAPSHOT].clone())?;
-        let rows = Self::query("SELECT change_id,version FROM dw_staged_workflow_patch_markers
-            WHERE workflow_run_id=$1 AND history_sequence<=$2")
-            .bind(&run_id).bind(snapshot.history_sequence).fetch_all(&mut *tx).await?;
-        let mut recorded = false;
-        for row in rows {
-            if DB::string(&row, "change_id")? == change_id && DB::number(&row, "version")? == version {
-                recorded = true;
-                break;
-            }
-        }
-        if !recorded {
+        if !Self::has_staged_patch_marker(&mut tx, &run_id, snapshot.history_sequence, change_id, version).await? {
             return Err(refuse(StatusCode::CONFLICT, "staged_workflow_patch_release_marker_mismatch"));
         }
         let refusals = payload.as_object_mut().ok_or_else(invalid)?
@@ -470,8 +471,33 @@ where
     pub(super) async fn staged_patches_replayable(
         connection: &mut DB::Connection, run_id: &str, manifest: &Value,
     ) -> Result<bool> {
+        Self::staged_patches_replayable_through(connection, run_id, manifest, DB::HISTORY_SEQUENCE_MAX).await
+    }
+
+    async fn staged_patch_markers_through(
+        connection: &mut DB::Connection, run_id: &str, cutoff: i64,
+    ) -> Result<Vec<DB::Row>> {
+        Ok(Self::query("SELECT change_id,version FROM dw_staged_workflow_patch_markers
+            WHERE workflow_run_id=$1 AND history_sequence<=$2")
+            .bind(run_id).bind(cutoff).fetch_all(connection).await?)
+    }
+
+    pub(super) async fn has_staged_patch_marker(
+        connection: &mut DB::Connection, run_id: &str, cutoff: i64, change_id: &str, version: i64,
+    ) -> Result<bool> {
+        for marker in Self::staged_patch_markers_through(connection, run_id, cutoff).await? {
+            if DB::string(&marker, "change_id")? == change_id && DB::number(&marker, "version")? == version {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) async fn staged_patches_replayable_through(
+        connection: &mut DB::Connection, run_id: &str, manifest: &Value, cutoff: i64,
+    ) -> Result<bool> {
         let ids = patch_support(manifest).unwrap_or_default();
-        for marker in Self::staged_patch_markers(connection, run_id).await? {
+        for marker in Self::staged_patch_markers_through(connection, run_id, cutoff).await? {
             let id = DB::string(&marker, "change_id")?;
             if !ids.iter().any(|declared| declared.as_str() == Some(&id)) {
                 return Ok(false);
@@ -523,18 +549,25 @@ where
     pub(super) async fn workflow_turn_export(
         connection: &mut DB::Connection, run_id: &str,
     ) -> Result<ExportProjection> {
+        Self::workflow_turn_projection_through(connection, run_id, DB::HISTORY_SEQUENCE_MAX).await
+    }
+
+    pub(super) async fn workflow_turn_projection_through(
+        connection: &mut DB::Connection, run_id: &str, cutoff: i64,
+    ) -> Result<ExportProjection> {
         let turn_rows = Self::query("SELECT turn_sequence,history_start_sequence,history_end_sequence
-            FROM dw_workflow_turns WHERE workflow_run_id=$1 ORDER BY turn_sequence")
-            .bind(run_id).fetch_all(&mut *connection).await?;
-        let turns = turn_rows.iter().map(|row| Ok(OpenTurn {
+            FROM dw_workflow_turns WHERE workflow_run_id=$1 AND history_start_sequence<=$2 ORDER BY turn_sequence")
+            .bind(run_id).bind(cutoff).fetch_all(&mut *connection).await?;
+        let turns: Vec<OpenTurn> = turn_rows.iter().map(|row| Ok(OpenTurn {
             turn_sequence: DB::number(row, "turn_sequence")?,
             history_start_sequence: DB::number(row, "history_start_sequence")?,
-            history_end_sequence: DB::optional_number(row, "history_end_sequence")?,
+            history_end_sequence: DB::optional_number(row, "history_end_sequence")?.filter(|end| *end <= cutoff),
             patch_states: None,
         })).collect::<Result<_>>()?;
         let input_rows = Self::query("SELECT history_sequence,turn_sequence FROM dw_workflow_turn_inputs
-            WHERE workflow_run_id=$1 ORDER BY history_sequence")
-            .bind(run_id).fetch_all(connection).await?;
+            WHERE workflow_run_id=$1 AND history_sequence<=$2 AND turn_sequence<=$3 ORDER BY history_sequence")
+            .bind(run_id).bind(cutoff).bind(turns.last().map_or(0, |turn| turn.turn_sequence))
+            .fetch_all(connection).await?;
         let inputs = input_rows.iter().map(InputApplication::from_row::<DB>).collect::<Result<_>>()?;
         Ok(ExportProjection { turns, inputs })
     }

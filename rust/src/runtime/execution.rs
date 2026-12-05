@@ -1851,6 +1851,14 @@ impl Runtime {
             Storage::MySql(store) => store.poll_query(body, &self.queries).await,
         }
     }
+
+    pub(crate) async fn release_unsupported_query_patch(&self, task_id: &str, body: Value) -> Result<Value> {
+        match &*self.storage {
+            Storage::Sqlite(store) => store.release_unsupported_query_patch(task_id, &body, &self.queries).await,
+            Storage::Postgres(store) => store.release_unsupported_query_patch(task_id, &body, &self.queries).await,
+            Storage::MySql(store) => store.release_unsupported_query_patch(task_id, &body, &self.queries).await,
+        }
+    }
     pub(crate) async fn query_status(&self, id: &str, owner: &str, attempt: i64) -> Result<Value> {
         match &*self.storage {
             Storage::Sqlite(store) => store.query_status(id, owner, attempt, &self.queries).await,

@@ -552,6 +552,7 @@ async fn a_committed_staged_marker_routes_workflow_claims_to_a_compatible_worker
     let app = router(runtime.clone());
     let registration = |worker: &str, ids| {
         let mut offer = registration(worker, "test");
+        offer["capabilities"] = json!(["query_tasks"]);
         offer["capability_manifest"] = json!({
             "local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
             "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},
@@ -698,6 +699,42 @@ async fn a_committed_staged_marker_routes_workflow_claims_to_a_compatible_worker
     let (status, finished) = request_protocol(&app, "POST", &path, completion(reassigned, json!([finish])), "1.24").await;
     assert_eq!(status, StatusCode::OK, "{finished}");
     assert_eq!(finished["run_status"], "completed");
+
+    query_worker(&app, "legacy-marker-query").await;
+    let caller = app.clone();
+    let waiting = tokio::spawn(async move {
+        request(&caller, "POST", "/api/workflows/marked-rate/query/state",
+            json!({"input":envelope(Payload::Array(vec![]))})).await
+    });
+    let query = await_query(&app, "capable").await;
+    assert_eq!(query["run_id"], marked["run_id"]);
+    assert_eq!(query["workflow_task_turns"][1]["history_end_sequence"], query["last_history_sequence"]);
+    assert_eq!(query["workflow_task_turn_inputs"].as_array().unwrap().len(), 1);
+    let query_path = format!("/api/worker/query-tasks/{}", query["query_task_id"].as_str().unwrap());
+    let refusal = json!({"lease_owner":query["lease_owner"],"query_task_attempt":query["query_task_attempt"],
+        "registration_token":replacement["registration_token"],"failure":{
+            "type":"worker_incompatibility","message":"Worker lacks support for this patch.",
+            "reason":"unsupported_workflow_patch","change_id":"rate","recorded_version":1,
+        }});
+    let (status, released_query) = request_protocol(&app, "POST", &format!("{query_path}/fail"), refusal, "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{released_query}");
+    assert_eq!(released_query["outcome"], "released");
+    assert!(!waiting.is_finished());
+    assert!(poll(&app, "legacy-marker-query", "query").await.is_null());
+    assert!(poll(&app, "without-rate", "query").await.is_null());
+    assert!(poll(&app, "capable", "query").await.is_null());
+    let picked = await_query(&app, "standby").await;
+    assert_eq!(picked["query_task_id"], query["query_task_id"]);
+    assert_eq!(picked["query_task_attempt"], 2);
+    assert_eq!(picked["workflow_task_turns"], query["workflow_task_turns"]);
+    assert_eq!(picked["workflow_task_turn_inputs"], query["workflow_task_turn_inputs"]);
+    let (status, answered) = request_protocol(&app, "POST", &format!("{query_path}/complete"), json!({
+        "lease_owner":"standby","query_task_attempt":picked["query_task_attempt"],
+        "result_envelope":envelope(Payload::Long(7)),
+    }), "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    assert_eq!(waiting.await.unwrap().0, StatusCode::OK);
+
     runtime.close().await;
     database.remove().await;
 }

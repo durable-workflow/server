@@ -3369,6 +3369,9 @@ async fn fail_query(
     Path(task_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
+    if body["failure"]["reason"] == super::workflow_turns::UNSUPPORTED_PATCH {
+        return runtime.release_unsupported_query_patch(&task_id, body).await.map(Json);
+    }
     runtime.finish_query(&task_id, body, true).await.map(Json)
 }
 /// `GET /api/service-catalog/{catalog}`: endpoints, services, operations or calls.
