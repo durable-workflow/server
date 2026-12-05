@@ -671,6 +671,8 @@ impl Runtime {
     }
     delegate!(initialize_namespace_registry() -> Result<()>);
     delegate!(namespace_exists(name: &str) -> Result<bool>);
+    delegate!(list_staged_workflow_patches(queue: &str) -> Result<Value>);
+    delegate!(update_staged_workflow_patch(queue: &str, change_id: &str, operation: super::staged_patch_rollouts::Operation, actor: Value) -> Result<Value>);
     delegate!(list_namespaces() -> Result<Value>);
     delegate!(describe_namespace(name: &str) -> Result<Value>);
     delegate!(operator_metrics(config: &super::operator_metrics::MetricsConfig) -> Result<Value>);

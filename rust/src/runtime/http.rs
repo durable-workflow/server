@@ -28,7 +28,7 @@ pub fn router(runtime: Runtime) -> Router {
     let request_metrics = HttpRequestMetrics::new(matches!(
         std::env::var("DW_HTTP_ACCESS_LOG").as_deref(), Ok("1" | "true"),
     ));
-    Router::new()
+    let app = Router::new()
         .route("/api/health", get(health))
         .route("/api/ready", get(ready))
         .route("/api/cluster/info", get(cluster))
@@ -424,7 +424,14 @@ pub fn router(runtime: Runtime) -> Router {
         .route(
             "/api/worker/update-validation-tasks/{task_id}/reject",
             post(reject_update_validation),
-        )
+        );
+    let app = if runtime.workflow_turn_negotiation() {
+        app.route("/api/task-queues/{task_queue}/staged-workflow-patches", get(list_staged_workflow_patches).post(stage_workflow_patch))
+            .route("/api/task-queues/{task_queue}/staged-workflow-patches/activate", post(activate_workflow_patch))
+    } else {
+        app
+    };
+    app
         .fallback(route_fallback)
         .method_not_allowed_fallback(route_fallback)
         .layer(middleware::from_fn(super::waterline_import::read_only_guard))
@@ -1055,6 +1062,8 @@ fn task_queue_route(rest: &str) -> Option<Allowed> {
     match rest.split('/').collect::<Vec<_>>().as_slice() {
         [queue, ..] if queue.is_empty() => None,
         [_] | [_, "build-ids" | "priority-fairness" | "activity-dispatch"] => Some(READ),
+        [_, "staged-workflow-patches"] => Some(READ_WRITE),
+        [_, "staged-workflow-patches", "activate"] => Some(WRITE),
         // Server #519: retirement inspection reads; the guarded action writes.
         [_, "retirement"] => Some(READ),
         [_, "build-ids", "promote" | "drain" | "resume"] | [_, "activity-dispatch", "pause" | "resume"] | [_, "retire"] => Some(WRITE),
@@ -2590,6 +2599,53 @@ async fn resume_activity_dispatch(
 ) -> Result<Json<Value>> {
     let resumed_by = super::command_context::server_principal(request.principal());
     runtime.resume_activity_dispatch(&task_queue, resumed_by).await.map(Json)
+}
+
+fn staged_patch_actor(request: &CommandRequest) -> Result<Value> {
+    let principal = request.principal();
+    if principal.method != "none"
+        && let Some(actor) = super::command_context::server_principal(principal)
+    {
+        return Ok(actor);
+    }
+    Err(refuse(StatusCode::FORBIDDEN, "staged_workflow_patch_requires_operator_identity"))
+}
+
+async fn list_staged_workflow_patches(
+    Extension(runtime): Extension<Runtime>,
+    request: CommandRequest,
+    Path(task_queue): Path<String>,
+) -> Result<Json<Value>> {
+    staged_patch_actor(&request)?;
+    runtime.list_staged_workflow_patches(&task_queue).await.map(Json)
+}
+
+async fn stage_workflow_patch(
+    Extension(runtime): Extension<Runtime>,
+    request: CommandRequest,
+    Path(task_queue): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    change_staged_patch(&runtime, &request, &task_queue, &body, super::staged_patch_rollouts::Operation::Stage).await
+}
+
+async fn activate_workflow_patch(
+    Extension(runtime): Extension<Runtime>,
+    request: CommandRequest,
+    Path(task_queue): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    change_staged_patch(&runtime, &request, &task_queue, &body, super::staged_patch_rollouts::Operation::Activate).await
+}
+
+async fn change_staged_patch(
+    runtime: &Runtime, request: &CommandRequest, task_queue: &str, body: &Value,
+    operation: super::staged_patch_rollouts::Operation,
+) -> Result<Json<Value>> {
+    let actor = staged_patch_actor(request)?;
+    let change_id = body["change_id"].as_str()
+        .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_staged_workflow_patch_change_id"))?;
+    runtime.update_staged_workflow_patch(task_queue, change_id, operation, actor).await.map(Json)
 }
 /// `GET /api/task-queues/{name}/priority-fairness`.
 async fn priority_fairness(

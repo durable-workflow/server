@@ -492,6 +492,151 @@ async fn staged_patch_claims_freeze_readiness_and_recheck_it_before_writing() {
 
 #[cfg(debug_assertions)]
 #[tokio::test]
+async fn an_operator_activates_a_staged_patch_once_for_the_live_workflow_cohort() {
+    let database = TestDatabase::new().await;
+    let configure = |runtime: Runtime| runtime.with_workflow_turn_negotiation().with_role_tokens(
+        Some("patch-worker".into()), Some("patch-operator".into()), Some("patch-admin".into()),
+    );
+    let runtime = configure(database.open().await.unwrap());
+    let peer = configure(database.open().await.unwrap());
+    let app = router(runtime.clone());
+    let other = router(peer.clone());
+    let base = "/api/task-queues/test/staged-workflow-patches";
+    let activate = "/api/task-queues/test/staged-workflow-patches/activate";
+    let control = async |app: &Router, role: &str, service: &str, method: &str, path: &str, body: Value| {
+        let (status, _, body) = admission::admission_http(app, method, path, false, Some(role), Some("2"), Some(service), body).await;
+        (status, body)
+    };
+    let worker = async |path: &str, body: Value, version: &str| {
+        let (status, _, body) = admission::admission_http(&app, "POST", path, true, Some("patch-worker"), Some(version), Some("default"), body).await;
+        (status, body)
+    };
+    let patch = json!({"change_id":"rate"});
+    let forged_label = json!({"change_id":"rate","staged":{"actor":{"id":"untrusted-input"}}});
+    let (status, denied) = control(&app, "patch-worker", "default", "POST", base, patch.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    let anonymous = router(runtime.clone().with_auth_options(true, false));
+    let (status, denied) = control(&anonymous, "patch-operator", "default", "POST", base, patch.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["reason"], "staged_workflow_patch_requires_operator_identity");
+    let (status, missing) = control(&app, "patch-operator", "default", "POST", activate, patch.clone()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+    let (status, stage) = control(&app, "patch-operator", "default", "POST", base, forged_label).await;
+    assert_eq!(status, StatusCode::OK, "{stage}");
+    assert_eq!(stage["outcome"], "staged");
+    assert_eq!(stage["patch"]["state"], "unready");
+    assert_eq!(stage["patch"]["staged"]["actor"], json!({"type":"auth:token","id":"role:operator","label":"Operator"}));
+    assert!(stage["patch"]["activation"].is_null());
+    let (status, refused) = control(&app, "patch-operator", "default", "POST", activate, patch.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["reason"], "staged_workflow_patch_unready");
+
+    let staged = |name, ids: Value| {
+        let mut body = registration(name, "test");
+        body["capability_manifest"] = json!({
+            "local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
+            "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},
+            "sticky_execution":{"supported":false,"minimum_protocol_version":"1.18"},
+            "workflow_task_turns":{"supported":true,"minimum_protocol_version":"1.24"},
+            "staged_workflow_patches":{"supported":true,"minimum_protocol_version":"1.24"},
+        });
+        body["supported_patch_ids"] = ids;
+        body
+    };
+    let mut activity_only = registration("activity-only", "test");
+    activity_only["supported_workflow_types"] = json!([]);
+    let mut no_slots = staged("no-slots", json!([]));
+    no_slots["max_concurrent_workflow_tasks"] = json!(0);
+    for body in [registration("older", "test"), staged("compatible", json!(["rate"])), activity_only, no_slots] {
+        let (status, registered) = worker("/api/worker/register", body, "1.20").await;
+        assert_eq!(status, StatusCode::CREATED, "{registered}");
+    }
+    let (status, refused) = control(&other, "patch-operator", "default", "POST", activate, patch.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    database.execute("UPDATE workflow_worker_registrations SET last_heartbeat_at='2001-01-01 00:00:00' WHERE worker_id='older'").await;
+
+    let (status, start) = control(&app, "patch-operator", "default", "POST", "/api/workflows",
+        json!({"workflow_id":"staged-before","workflow_type":"echo","task_queue":"test","input":envelope(Payload::Array(vec![]))})).await;
+    assert_eq!(status, StatusCode::CREATED, "{start}");
+    let poll_for = |name, request_id| json!({"worker_id":name,"task_queue":"test","timeout_seconds":0,"poll_request_id":request_id});
+    let poll_path = "/api/worker/workflow-tasks/poll";
+    let (status, none) = worker(poll_path, poll_for("no-slots", "disabled-workflow-poller"), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{none}");
+    assert!(none["task"].is_null());
+    let before = poll_for("compatible", "before-activation");
+    let (status, claimed) = worker(poll_path, before.clone(), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    assert_eq!(claimed["task"]["run_id"], start["run_id"]);
+    assert_eq!(claimed["task"]["staged_workflow_patch_state"]["states"]["rate"], "inactive");
+    let ((s1, answer1), (s2, answer2)) = tokio::join!(
+        control(&app, "patch-operator", "default", "POST", activate, patch.clone()),
+        control(&other, "patch-admin", "default", "POST", activate, patch.clone())
+    );
+    assert_eq!((s1, s2), (StatusCode::OK, StatusCode::OK), "{answer1} {answer2}");
+    let (winner, duplicate, actor) = if answer1["outcome"] == "activated" {
+        (&answer1, &answer2, "role:operator")
+    } else {
+        (&answer2, &answer1, "role:admin")
+    };
+    assert_eq!(winner["outcome"], "activated");
+    assert_eq!(duplicate["outcome"], "already_active");
+    assert_eq!(winner["patch"], duplicate["patch"]);
+    assert_eq!(winner["patch"]["activation"]["actor"]["id"], actor);
+    assert_eq!(winner["patch"]["staged"], stage["patch"]["staged"]);
+    let (status, duplicate_stage) = control(&other, "patch-admin", "default", "POST", base, patch.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{duplicate_stage}");
+    assert_eq!(duplicate_stage["outcome"], "already_staged");
+    assert_eq!(duplicate_stage["patch"], winner["patch"]);
+    let (_, retried) = worker(poll_path, before, "1.24").await;
+    assert_eq!(claimed["task"], retried["task"]);
+    let before_task = &claimed["task"];
+    let path = format!("/api/worker/workflow-tasks/{}/complete", before_task["task_id"].as_str().unwrap());
+    let (status, completed) = worker(&path, completion(before_task, json!([
+        {"type":"record_version_marker","change_id":"rate","version":-1,"min_supported":-1,"max_supported":1},
+        {"type":"complete_workflow","result":envelope(Payload::Long(1))}
+    ])), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    assert_eq!(completed["run_status"], "completed");
+
+    let (status, start) = control(&app, "patch-operator", "default", "POST", "/api/workflows",
+        json!({"workflow_id":"staged-after","workflow_type":"echo","task_queue":"test","input":envelope(Payload::Array(vec![]))})).await;
+    assert_eq!(status, StatusCode::CREATED, "{start}");
+    let (_, fresh) = worker(poll_path, poll_for("compatible", "after-activation"), "1.24").await;
+    assert_eq!(fresh["task"]["staged_workflow_patch_state"]["states"]["rate"], "active");
+    let (status, heartbeat) = worker("/api/worker/heartbeat", json!({"worker_id":"older"}), "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{heartbeat}");
+    let (status, state) = control(&other, "patch-admin", "default", "GET", base, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{state}");
+    let patch_state = &state["patches"][0];
+    assert_eq!(patch_state["state"], "unready");
+    assert_eq!(patch_state["active"], true);
+    assert_eq!(patch_state["activation"], winner["patch"]["activation"]);
+
+    let namespace = json!({"name":"patch-tenant"});
+    for recreated in [false, true] {
+        let (status, created) = control(&app, "patch-admin", "default", "POST", "/api/namespaces", namespace.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let (status, state) = control(&other, "patch-operator", "patch-tenant", "GET", base, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{state}");
+        assert_eq!(state["patches"], json!([]));
+        if !recreated {
+            let (status, staged) = control(&app, "patch-operator", "patch-tenant", "POST", base, patch.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{staged}");
+            assert_eq!(staged["patch"]["active"], false);
+            let (status, deleted) = control(&app, "patch-admin", "default", "DELETE", "/api/namespaces/patch-tenant", Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{deleted}");
+        }
+    }
+    drop(anonymous);
+    drop(other);
+    drop(app);
+    peer.close().await;
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
 async fn activity_completion_carriers_negotiate_tracked_workflow_claims() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap().with_workflow_turn_negotiation();

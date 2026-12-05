@@ -90,6 +90,11 @@ pub(super) fn staged_patches_supported(manifest: &Value) -> bool {
     supported(manifest) && patch_support(manifest).is_some()
 }
 
+pub(super) fn staged_patch_declared(manifest: &Value, change_id: &str) -> bool {
+    supported(manifest) && patch_support(manifest)
+        .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(change_id)))
+}
+
 pub(super) fn unsupported_patch_report(body: &Value) -> Result<(&str, i64, &str)> {
     let invalid = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_staged_workflow_patch_release");
     let failure = &body["failure"];
@@ -288,46 +293,6 @@ where
             .bind(&run_id).bind(ordinal).bind(cut).bind(task_id).bind(patch_states)
             .execute(&mut **tx).await?;
         Ok(Claim::Open(turn))
-    }
-
-    async fn staged_patch_states(&self, tx: &mut Transaction<'_, DB>, queue: &str) -> Result<Value> {
-        let namespace = self.namespace.as_ref();
-        let Some(config) = Self::query("SELECT namespace,task_queue,patches FROM dw_staged_workflow_patches WHERE namespace=$1 AND task_queue=$2")
-            .bind(namespace).bind(queue).fetch_optional(&mut **tx).await?
-        else {
-            return Ok(json!({}));
-        };
-        if DB::string(&config, "namespace")? != namespace || DB::string(&config, "task_queue")? != queue {
-            return Ok(json!({}));
-        }
-        let patches: std::collections::BTreeMap<String, bool> =
-            serde_json::from_value(DB::document_row(&config, "patches")?)?;
-        if patches.is_empty() {
-            return Ok(json!({}));
-        }
-        let cutoff = super::store::now() - chrono::Duration::seconds(self.worker_stale_after_seconds);
-        let workers = Self::query("SELECT namespace,task_queue,capability_manifest FROM workflow_worker_registrations
-            WHERE namespace=$1 AND task_queue=$2 AND status='active'
-            AND last_heartbeat_at >= $3 AND max_concurrent_workflow_tasks > 0")
-            .bind(namespace).bind(queue).bind(DB::bind_time(cutoff)).fetch_all(&mut **tx).await?;
-        let mut cohort = Vec::with_capacity(workers.len());
-        for worker in &workers {
-            if DB::string(worker, "namespace")? == namespace && DB::string(worker, "task_queue")? == queue {
-                cohort.push(DB::optional_document_row(worker, "capability_manifest")?.unwrap_or(Value::Null));
-            }
-        }
-        let states = patches.into_iter().map(|(id, activated)| {
-            let ready = !cohort.is_empty() && cohort.iter().all(|manifest| {
-                patch_support(manifest).is_some_and(|ids| ids.iter().any(|listed| listed.as_str() == Some(&id)))
-            });
-            let state = match (ready, activated) {
-                (false, _) => "unready",
-                (true, false) => "inactive",
-                (true, true) => "active",
-            };
-            (id, json!(state))
-        }).collect::<serde_json::Map<_, _>>();
-        Ok(Value::Object(states))
     }
 
     pub(super) async fn validate_staged_patch_marker(

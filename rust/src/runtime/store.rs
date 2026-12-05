@@ -3489,6 +3489,9 @@ where
             return Ok(None);
         }
         if kind == "workflow" && self.workflow_turn_mode.negotiates() {
+            if DB::number(worker, "max_concurrent_workflow_tasks")? == 0 {
+                return Ok(None);
+            }
             let manifest = DB::optional_document_row(worker, "capability_manifest")?.unwrap_or(Value::Null);
             let can_read_turns = protocol_version.trim() == super::workflow_turns::PROTOCOL_VERSION
                 && super::workflow_turns::supported(&manifest);
