@@ -36,9 +36,6 @@ pub(crate) fn capability() -> serde_json::Value {
         "required_for_every_worker": LeaseCredentialPolicy::configured() == LeaseCredentialPolicy::Required})
 }
 
-/// The setting that requires the token from every worker.
-pub(crate) const LEASE_CREDENTIAL_SETTING: &str = "DW_WORKER_LEASE_CREDENTIAL";
-
 const CURRENT_TOKEN: &str = "SELECT token FROM dw_worker_registration_incarnations WHERE namespace=$1 AND worker_id=$2 AND status='active' ORDER BY created_at DESC LIMIT 1";
 const REGISTRATION_CAPABILITIES: &str = "SELECT capabilities FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2";
 
