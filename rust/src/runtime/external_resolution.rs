@@ -82,7 +82,9 @@ impl Runtime {
         let commands = body["commands"]
             .as_array()
             .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_commands"))?;
-        if commands.is_empty() && super::condition_resolution_clock::confirmation(Some(body))?.is_none() {
+        if commands.is_empty() && !super::sdk_behavior_flags::has_additions(body)
+            && super::condition_resolution_clock::confirmation(Some(body))?.is_none()
+        {
             return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_commands"));
         }
         let selected: Vec<_> = commands

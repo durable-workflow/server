@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Result, json_body, transaction::Transaction, workflow_turns::PortableOpenTurn};
+use super::{Result, json_body, sdk_behavior_flags, transaction::Transaction, workflow_turns::PortableOpenTurn};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,8 +44,6 @@ fn invalid(rule: &'static str, message: &'static str) -> Invalid {
     Invalid { rule, message }
 }
 
-pub(super) const SDK_BEHAVIOR_FLAGS_ACTIVATED: &str = "SdkBehaviorFlagsActivated";
-
 fn validate_sdk_behavior_flag_activations(history: &[Value], turns: &[Turn]) -> std::result::Result<(), Invalid> {
     let bad_flags = || invalid(
         "turns.invalid_sdk_behavior_flags",
@@ -53,13 +51,19 @@ fn validate_sdk_behavior_flag_activations(history: &[Value], turns: &[Turn]) -> 
     );
     let mut activated = BTreeSet::new();
     let mut activation_turns = BTreeSet::new();
-    for event in history.iter().filter(|event| event["type"] == SDK_BEHAVIOR_FLAGS_ACTIVATED) {
+    let mut terminal = false;
+    for event in history {
+        terminal |= matches!(event["type"].as_str(), Some("WorkflowCompleted" | "WorkflowFailed" | "WorkflowTimedOut"
+            | "WorkflowCancelled" | "WorkflowTerminated" | "WorkflowContinuedAsNew"));
+        if event["type"] != sdk_behavior_flags::ACTIVATED {
+            continue;
+        }
         let position = event["sequence"].as_i64().ok_or_else(bad_flags)?;
         let payload = &event["payload"];
         let ordinal = payload["turn_sequence"].as_i64().ok_or_else(bad_flags)?;
         let turn = ordinal.checked_sub(1).and_then(|index| usize::try_from(index).ok())
             .and_then(|index| turns.get(index)).ok_or_else(bad_flags)?;
-        if payload["schema_version"] != 1
+        if terminal || payload["schema_version"] != 1
             || payload["effective_history_sequence"] != position
             || position <= turn.history_start_sequence
             || !turn.history_end_sequence.is_some_and(|end| position <= end)
@@ -68,10 +72,9 @@ fn validate_sdk_behavior_flag_activations(history: &[Value], turns: &[Turn]) -> 
             return Err(bad_flags());
         }
 
-        let flags = payload["added_sdk_behavior_flags"].as_array().filter(|flags| !flags.is_empty())
-            .ok_or_else(bad_flags)?;
-        for flag in flags {
-            let id = flag.as_str().filter(|id| !id.is_empty() && id.trim() == *id).ok_or_else(bad_flags)?;
+        let flags = sdk_behavior_flags::ids(&payload["added_sdk_behavior_flags"])
+            .filter(|flags| !flags.is_empty()).ok_or_else(bad_flags)?;
+        for id in flags {
             if !activated.insert(id) {
                 return Err(bad_flags());
             }
@@ -248,7 +251,7 @@ mod tests {
 
     fn activation(position: i64, ordinal: i64, flags: Value) -> Value {
         json!({
-            "type": SDK_BEHAVIOR_FLAGS_ACTIVATED,
+            "type": sdk_behavior_flags::ACTIVATED,
             "sequence": position,
             "payload": {
                 "schema_version": 1,
@@ -301,5 +304,13 @@ mod tests {
 
         assert!(validate_sdk_behavior_flag_activations(&[first.clone(), duplicate], &turns).is_err());
         assert!(validate_sdk_behavior_flag_activations(&[first, same_turn], &turns).is_err());
+    }
+
+    #[test]
+    fn refuses_an_activation_after_the_terminal_event() {
+        let turns = [turn(1, 2, Some(5))];
+        let terminal = json!({"type":"WorkflowCompleted","sequence":4});
+        let added = activation(5, 1, json!(["go.selector-order"]));
+        assert!(validate_sdk_behavior_flag_activations(&[terminal, added], &turns).is_err());
     }
 }
