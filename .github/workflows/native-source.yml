@@ -84,6 +84,11 @@ jobs:
           python -I -B tests/Unit/Support/native_sbom_policy_test.py
           python -I -B tests/Unit/Support/native_sbom_scan_test.py
 
+      - name: Check the generated Helm and published image references
+        run: |
+          node scripts/ci/sync-source-release.mjs --check
+          node --test scripts/ci/test-source-release.mjs
+
       - name: Require versioned worker OpenAPI evolution
         run: bash scripts/ci/check-worker-openapi-reference.sh "$BASE_SHA"
 

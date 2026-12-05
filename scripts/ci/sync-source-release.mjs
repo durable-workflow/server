@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 
-import {createHash} from 'node:crypto';
 import {readFile, writeFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -62,25 +61,6 @@ export async function sourceRelease(repositoryRoot = defaultRepositoryRoot) {
   };
 }
 
-export async function legacyServerVersion(repositoryRoot = defaultRepositoryRoot) {
-  const path = resolve(repositoryRoot, 'composer.json');
-  let composer;
-  try {
-    composer = JSON.parse(await readFile(path, 'utf8'));
-  } catch (error) {
-    fail(`legacy source composer.json is not valid JSON: ${error.message}`);
-  }
-
-  return exact(
-    object(
-      object(composer.extra, 'legacy source composer extra')['durable-workflow'],
-      'legacy source composer durable-workflow extra',
-    )['product-train'],
-    serverVersion,
-    'legacy source composer product-train',
-  );
-}
-
 function replaceExactly(source, pattern, replacement, expectedCount, path, label) {
   let count = 0;
   const rendered = source.replace(pattern, (...args) => {
@@ -93,81 +73,8 @@ function replaceExactly(source, pattern, replacement, expectedCount, path, label
   return rendered;
 }
 
-function phpJsonEncode(value) {
-  return JSON.stringify(value)
-    .replaceAll('/', '\\/')
-    .replace(/[\u0080-\uffff]/g, (character) => (
-      `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`
-    ));
-}
-
-function composerContentHash(composerSource) {
-  let composer;
-  try {
-    composer = JSON.parse(composerSource);
-  } catch (error) {
-    fail(`composer.json is not valid JSON: ${error.message}`);
-  }
-  const relevantKeys = [
-    'name',
-    'version',
-    'require',
-    'require-dev',
-    'conflict',
-    'replace',
-    'provide',
-    'minimum-stability',
-    'prefer-stable',
-    'repositories',
-    'extra',
-  ];
-  const relevant = {};
-  for (const key of relevantKeys) {
-    if (Object.hasOwn(composer, key)) {
-      relevant[key] = composer[key];
-    }
-  }
-  if (composer.config?.platform !== undefined) {
-    relevant.config = {platform: composer.config.platform};
-  }
-  const sorted = Object.fromEntries(
-    Object.entries(relevant).sort(([left], [right]) => (
-      left < right ? -1 : left > right ? 1 : 0
-    )),
-  );
-  return createHash('md5').update(phpJsonEncode(sorted)).digest('hex');
-}
-
 const consumers = [
-  {
-    path: 'composer.json',
-    render(source, release) {
-      return replaceExactly(
-        source,
-        new RegExp(`("durable-workflow"\\s*:\\s*\\{\\s*"product-train"\\s*:\\s*")${serverVersion}(")`),
-        (_match, prefix, suffix) => `${prefix}${release.serverVersion}${suffix}`,
-        1,
-        this.path,
-        'durable-workflow product-train value',
-      );
-    },
-  },
-  {
-    path: 'composer.lock',
-    render(source, _release, rendered) {
-      const contentHash = composerContentHash(rendered.get('composer.json'));
-      return replaceExactly(
-        source,
-        /("content-hash"\s*:\s*")[0-9a-f]{32}(")/,
-        (_match, prefix, suffix) => `${prefix}${contentHash}${suffix}`,
-        1,
-        this.path,
-        'Composer content hash',
-      );
-    },
-  },
   ...[
-    ['docker-compose.php-source.yml', 4],
     ['docker-compose.small-cluster.yml', 1],
     ['docker-compose.memo-rolling.yml', 2],
   ].map(([path, count]) => ({
@@ -342,7 +249,7 @@ export async function renderSourceRelease(repositoryRoot, release) {
       const source = rendered.has(consumer.path)
         ? rendered.get(consumer.path)
         : await readFile(resolve(repositoryRoot, consumer.path), 'utf8');
-      rendered.set(consumer.path, consumer.render(source, release, rendered));
+      rendered.set(consumer.path, consumer.render(source, release));
     } catch (error) {
       errors.push(error.message);
     }
@@ -387,7 +294,7 @@ async function synchronize(repositoryRoot, write) {
 
 function usage() {
   process.stderr.write(
-    'Usage: node scripts/ci/sync-source-release.mjs (--check | --write | --print <server-version|chart-version|chart-app-version> | --print-legacy-server-version) [--root <repository>]\n',
+    'Usage: node scripts/ci/sync-source-release.mjs (--check | --write | --print <server-version|chart-version|chart-app-version>) [--root <repository>]\n',
   );
 }
 
@@ -426,10 +333,6 @@ async function main() {
       return;
     }
     process.stdout.write(`${fields[args[1]]}\n`);
-    return;
-  }
-  if (args.length === 1 && args[0] === '--print-legacy-server-version') {
-    process.stdout.write(`${await legacyServerVersion(repositoryRoot)}\n`);
     return;
   }
   usage();
