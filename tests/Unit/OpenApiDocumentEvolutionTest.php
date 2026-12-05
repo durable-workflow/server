@@ -42,19 +42,20 @@ class OpenApiDocumentEvolutionTest extends TestCase
     {
         $root = dirname(__DIR__, 2);
         $workflow = Yaml::parseFile($root.'/.github/workflows/native-source.yml');
-        $steps = array_column($workflow['jobs']['contracts']['steps'], 'run', 'name');
+        $contracts = $workflow['jobs']['contracts'] ?? [];
+        $steps = array_column($contracts['steps'] ?? [], 'run', 'name');
 
         $this->assertSame(
             '${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || inputs.base_sha }}',
-            $workflow['env']['BASE_SHA'],
+            $contracts['env']['BASE_SHA'] ?? null,
         );
         $this->assertSame(
             'bash scripts/ci/check-worker-openapi-reference.sh "$BASE_SHA"',
-            $steps['Require versioned worker OpenAPI evolution'],
+            $steps['Require versioned worker OpenAPI evolution'] ?? null,
         );
         $this->assertSame(
             'bash scripts/ci/portable-reference-contracts.sh',
-            $steps['Run portable repository contracts without Laravel source'],
+            $steps['Run portable repository contracts without Laravel source'] ?? null,
         );
         $this->assertStringContainsString(
             'OpenApiDocumentEvolutionTest.php',
