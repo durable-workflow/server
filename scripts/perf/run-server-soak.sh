@@ -25,8 +25,6 @@ if [ -n "$SERVER_PORT" ]; then
     SERVER_PORT_MAPPING="${SERVER_PORT}:8080"
   fi
 fi
-MYSQL_PORT="${DW_PERF_MYSQL_PORT:-13306}"
-REDIS_PORT="${DW_PERF_REDIS_PORT:-16379}"
 METRICS_PORT="${DW_PERF_METRICS_PORT:-$(choose_free_port)}"
 AUTH_TOKEN="${DW_PERF_AUTH_TOKEN:-perf-token}"
 POLL_TIMEOUT="${DW_PERF_POLL_TIMEOUT:-1}"
@@ -72,9 +70,18 @@ if [[ "$MYSQL_LOCK_DIAGNOSTICS" != 0 && "$MYSQL_LOCK_DIAGNOSTICS" != 1 ]]; then
   echo "DW_PERF_MYSQL_LOCK_DIAGNOSTICS must be 0 or 1." >&2
   exit 2
 fi
-if [[ -n "$PUBLISHED_SERVER_IMAGE" \
-  && ! "$PUBLISHED_SERVER_IMAGE" =~ ^durableworkflow/server@sha256:[0-9a-f]{64}$ ]]; then
-  echo "DW_PERF_PUBLISHED_SERVER_IMAGE must be an exact durableworkflow/server sha256 digest." >&2
+reference_source_sha=""
+if [[ -z "$PUBLISHED_SERVER_IMAGE" ]]; then
+  reference="$ROOT_DIR/tests/Fixtures/ServerParityBaselines/php-2.11.8.json"
+  platform="$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')"
+  if ! PUBLISHED_SERVER_IMAGE="$(jq -er --arg platform "$platform" '.server.images[$platform] | strings | sub("^durableworkflow/server@"; "ghcr.io/durable-workflow/server@")' "$reference")"; then
+    echo "No published PHP Server reference for Docker platform $platform." >&2
+    exit 2
+  fi
+  reference_source_sha="$(jq -er '.server.source_commit | select(test("^[0-9a-f]{40}$"))' "$reference")"
+fi
+if [[ ! "$PUBLISHED_SERVER_IMAGE" =~ ^(durableworkflow/server|ghcr.io/durable-workflow/server)@sha256:[0-9a-f]{64}$ ]]; then
+  echo "DW_PERF_PUBLISHED_SERVER_IMAGE must be an exact published Server sha256 digest." >&2
   exit 2
 fi
 LOAD_TIMEOUT_SECONDS="${DW_PERF_LOAD_TIMEOUT_SECONDS:-}"
@@ -98,7 +105,8 @@ if [ -z "${DW_SERVER_KEY:-}" ]; then
   export DW_SERVER_KEY
 fi
 
-export APP_VERSION="${APP_VERSION:-2.0.0-perf}"
+export DW_SERVER_IMAGE="$PUBLISHED_SERVER_IMAGE"
+export DB_ROOT_PASSWORD="${DB_ROOT_PASSWORD:-${MYSQL_ROOT_PASSWORD:-root}}"
 export DW_AUTH_DRIVER="${DW_AUTH_DRIVER:-token}"
 export DW_AUTH_TOKEN="${DW_AUTH_TOKEN:-$AUTH_TOKEN}"
 export DW_WORKER_TOKEN="${DW_WORKER_TOKEN:-}"
@@ -108,9 +116,6 @@ export DW_AUTH_BACKWARD_COMPATIBLE="${DW_AUTH_BACKWARD_COMPATIBLE:-true}"
 export DW_PERF_STANDARD_WORKFLOWS="${DW_PERF_STANDARD_WORKFLOWS:-true}"
 
 OVERRIDE_FILE="$ARTIFACT_DIR/docker-compose.perf.yml"
-PUBLISHED_OVERRIDE_FILE="$ARTIFACT_DIR/docker-compose.php.yml"
-published_image_id=""
-server_php_version=""
 cat > "$OVERRIDE_FILE" <<YAML
 services:
   bootstrap:
@@ -149,122 +154,105 @@ services:
     ports: !override []
 YAML
 
-if [[ -n "$PUBLISHED_SERVER_IMAGE" ]]; then
-  cat > "$PUBLISHED_OVERRIDE_FILE" <<'YAML'
-services:
-  bootstrap:
-    build: !reset null
-    image: ${DW_PERF_PUBLISHED_SERVER_IMAGE}
-  server:
-    build: !reset null
-    image: ${DW_PERF_PUBLISHED_SERVER_IMAGE}
-  worker:
-    build: !reset null
-    image: ${DW_PERF_PUBLISHED_SERVER_IMAGE}
-  scheduler:
-    build: !reset null
-    image: ${DW_PERF_PUBLISHED_SERVER_IMAGE}
-YAML
-  if [[ "$IMAGE_DISTRIBUTION_METRICS" == 1 ]]; then
-    docker_root="$(docker info --format '{{.DockerRootDir}}')"
-    containerd_root="${DW_PERF_CONTAINERD_ROOT:-/var/lib/containerd}"
-    image_count_before="$(docker image ls -q | wc -l | tr -d ' ')"
-    if [[ "$image_count_before" != 0 ]]; then
-      echo "Image distribution measurements require a host with no cached Docker images." >&2
-      exit 1
-    fi
-    docker_bytes_before="$(sudo du -s -B1 "$docker_root" | awk '{print $1}')"
-    containerd_bytes_before=0
-    if [[ -d "$containerd_root" ]]; then
-      containerd_bytes_before="$(sudo du -s -B1 "$containerd_root" | awk '{print $1}')"
-    fi
-    pull_started_ns="$(date +%s%N)"
-  fi
-  docker image pull "$PUBLISHED_SERVER_IMAGE"
-  if [[ "$IMAGE_DISTRIBUTION_METRICS" == 1 ]]; then
-    pull_completed_ns="$(date +%s%N)"
-    docker_bytes_after="$(sudo du -s -B1 "$docker_root" | awk '{print $1}')"
-    containerd_bytes_after=0
-    if [[ -d "$containerd_root" ]]; then
-      containerd_bytes_after="$(sudo du -s -B1 "$containerd_root" | awk '{print $1}')"
-    fi
-    docker_bytes_delta="$((docker_bytes_after - docker_bytes_before))"
-    containerd_bytes_delta="$((containerd_bytes_after - containerd_bytes_before))"
-    if (( docker_bytes_delta <= 0 && containerd_bytes_delta <= 0 )); then
-      echo "Image pull caused no measured allocation in Docker or containerd roots; inspect the engine store before using disk results." >&2
-      exit 1
-    fi
-    rootfs_allocated_bytes="$(docker run --rm --network none --read-only --user 0:0 --entrypoint du "$PUBLISHED_SERVER_IMAGE" -sx --block-size=1 / | awk 'NR == 1 {print $1}')"
-    image_inspect_size_bytes="$(docker image inspect "$PUBLISHED_SERVER_IMAGE" --format '{{.Size}}')"
-    if [[ ! "$rootfs_allocated_bytes" =~ ^[0-9]+$ || "$rootfs_allocated_bytes" == 0 || ! "$image_inspect_size_bytes" =~ ^[0-9]+$ ]]; then
-      echo "Image rootfs or engine-reported size is missing." >&2
-      exit 1
-    fi
-    jq -n \
-      --arg image "$PUBLISHED_SERVER_IMAGE" \
-      --arg platform "$(docker image inspect "$PUBLISHED_SERVER_IMAGE" --format '{{.Os}}/{{.Architecture}}')" \
-      --arg storage_driver "$(docker info --format '{{.Driver}}')" \
-      --arg docker_root "$docker_root" \
-      --arg containerd_root "$containerd_root" \
-      --argjson image_count_before "$image_count_before" \
-      --argjson pull_elapsed_ms "$(((pull_completed_ns - pull_started_ns) / 1000000))" \
-      --argjson docker_root_allocated_bytes_before "$docker_bytes_before" \
-      --argjson docker_root_allocated_bytes_after "$docker_bytes_after" \
-      --argjson docker_root_allocated_bytes_delta "$docker_bytes_delta" \
-      --argjson containerd_root_allocated_bytes_before "$containerd_bytes_before" \
-      --argjson containerd_root_allocated_bytes_after "$containerd_bytes_after" \
-      --argjson containerd_root_allocated_bytes_delta "$containerd_bytes_delta" \
-      --argjson docker_image_inspect_size_bytes "$image_inspect_size_bytes" \
-      --argjson rootfs_visible_allocated_bytes "$rootfs_allocated_bytes" \
-      '{
-        image: $image,
-        platform: $platform,
-        storage_driver: $storage_driver,
-        image_count_before: $image_count_before,
-        pull_elapsed_ms: $pull_elapsed_ms,
-        docker_root: $docker_root,
-        docker_root_allocated_bytes_before: $docker_root_allocated_bytes_before,
-        docker_root_allocated_bytes_after: $docker_root_allocated_bytes_after,
-        docker_root_allocated_bytes_delta: $docker_root_allocated_bytes_delta,
-        containerd_root: $containerd_root,
-        containerd_root_allocated_bytes_before: $containerd_root_allocated_bytes_before,
-        containerd_root_allocated_bytes_after: $containerd_root_allocated_bytes_after,
-        containerd_root_allocated_bytes_delta: $containerd_root_allocated_bytes_delta,
-        docker_image_inspect_size_bytes: $docker_image_inspect_size_bytes,
-        rootfs_visible_allocated_bytes: $rootfs_visible_allocated_bytes,
-        rootfs_measurement: "du -sx --block-size=1 / inside a read-only container",
-        stack_ready_scope: "compose up --wait after backend image pulls"
-      }' \
-      > "$ARTIFACT_DIR/image-distribution.json"
-  fi
-  docker image inspect "$PUBLISHED_SERVER_IMAGE" | jq -e --arg image "$PUBLISHED_SERVER_IMAGE" \
-    '.[0].RepoDigests | index($image) != null' >/dev/null
-  server_source_sha="$(docker image inspect "$PUBLISHED_SERVER_IMAGE" \
-    --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')"
-  if [[ ! "$server_source_sha" =~ ^[0-9a-f]{40}$ ]]; then
-    echo "Published Server image lacks a full source revision label." >&2
+if [[ "$IMAGE_DISTRIBUTION_METRICS" == 1 ]]; then
+  docker_root="$(docker info --format '{{.DockerRootDir}}')"
+  containerd_root="${DW_PERF_CONTAINERD_ROOT:-/var/lib/containerd}"
+  image_count_before="$(docker image ls -q | wc -l | tr -d ' ')"
+  if [[ "$image_count_before" != 0 ]]; then
+    echo "Image distribution measurements require a host with no cached Docker images." >&2
     exit 1
   fi
-  published_image_id="$(docker image inspect "$PUBLISHED_SERVER_IMAGE" --format '{{.Id}}')"
-  server_php_version="$(docker run --rm --entrypoint php "$PUBLISHED_SERVER_IMAGE" -r 'echo PHP_VERSION;')"
-  export DW_PERF_SERVER_SOURCE_SHA="$server_source_sha"
-  export DW_PERF_SERVER_IMAGE="$PUBLISHED_SERVER_IMAGE"
-else
-  export DW_PERF_SERVER_SOURCE_SHA="${GITHUB_SHA:-}"
-  export DW_PERF_SERVER_IMAGE=""
+  docker_bytes_before="$(sudo du -s -B1 "$docker_root" | awk '{print $1}')"
+  containerd_bytes_before=0
+  if [[ -d "$containerd_root" ]]; then
+    containerd_bytes_before="$(sudo du -s -B1 "$containerd_root" | awk '{print $1}')"
+  fi
+  pull_started_ns="$(date +%s%N)"
 fi
+bash "$ROOT_DIR/scripts/ci/pull-images.sh" "$PUBLISHED_SERVER_IMAGE"
+if [[ "$IMAGE_DISTRIBUTION_METRICS" == 1 ]]; then
+  pull_completed_ns="$(date +%s%N)"
+  docker_bytes_after="$(sudo du -s -B1 "$docker_root" | awk '{print $1}')"
+  containerd_bytes_after=0
+  if [[ -d "$containerd_root" ]]; then
+    containerd_bytes_after="$(sudo du -s -B1 "$containerd_root" | awk '{print $1}')"
+  fi
+  docker_bytes_delta="$((docker_bytes_after - docker_bytes_before))"
+  containerd_bytes_delta="$((containerd_bytes_after - containerd_bytes_before))"
+  if (( docker_bytes_delta <= 0 && containerd_bytes_delta <= 0 )); then
+    echo "Image pull caused no measured allocation in Docker or containerd roots; inspect the engine store before using disk results." >&2
+    exit 1
+  fi
+  rootfs_allocated_bytes="$(docker run --rm --network none --read-only --user 0:0 --entrypoint du "$PUBLISHED_SERVER_IMAGE" -sx --block-size=1 / | awk 'NR == 1 {print $1}')"
+  image_inspect_size_bytes="$(docker image inspect "$PUBLISHED_SERVER_IMAGE" --format '{{.Size}}')"
+  if [[ ! "$rootfs_allocated_bytes" =~ ^[0-9]+$ || "$rootfs_allocated_bytes" == 0 || ! "$image_inspect_size_bytes" =~ ^[0-9]+$ ]]; then
+    echo "Image rootfs or engine-reported size is missing." >&2
+    exit 1
+  fi
+  jq -n \
+    --arg image "$PUBLISHED_SERVER_IMAGE" \
+    --arg platform "$(docker image inspect "$PUBLISHED_SERVER_IMAGE" --format '{{.Os}}/{{.Architecture}}')" \
+    --arg storage_driver "$(docker info --format '{{.Driver}}')" \
+    --arg docker_root "$docker_root" \
+    --arg containerd_root "$containerd_root" \
+    --argjson image_count_before "$image_count_before" \
+    --argjson pull_elapsed_ms "$(((pull_completed_ns - pull_started_ns) / 1000000))" \
+    --argjson docker_root_allocated_bytes_before "$docker_bytes_before" \
+    --argjson docker_root_allocated_bytes_after "$docker_bytes_after" \
+    --argjson docker_root_allocated_bytes_delta "$docker_bytes_delta" \
+    --argjson containerd_root_allocated_bytes_before "$containerd_bytes_before" \
+    --argjson containerd_root_allocated_bytes_after "$containerd_bytes_after" \
+    --argjson containerd_root_allocated_bytes_delta "$containerd_bytes_delta" \
+    --argjson docker_image_inspect_size_bytes "$image_inspect_size_bytes" \
+    --argjson rootfs_visible_allocated_bytes "$rootfs_allocated_bytes" \
+    '{
+      image: $image,
+      platform: $platform,
+      storage_driver: $storage_driver,
+      image_count_before: $image_count_before,
+      pull_elapsed_ms: $pull_elapsed_ms,
+      docker_root: $docker_root,
+      docker_root_allocated_bytes_before: $docker_root_allocated_bytes_before,
+      docker_root_allocated_bytes_after: $docker_root_allocated_bytes_after,
+      docker_root_allocated_bytes_delta: $docker_root_allocated_bytes_delta,
+      containerd_root: $containerd_root,
+      containerd_root_allocated_bytes_before: $containerd_root_allocated_bytes_before,
+      containerd_root_allocated_bytes_after: $containerd_root_allocated_bytes_after,
+      containerd_root_allocated_bytes_delta: $containerd_root_allocated_bytes_delta,
+      docker_image_inspect_size_bytes: $docker_image_inspect_size_bytes,
+      rootfs_visible_allocated_bytes: $rootfs_visible_allocated_bytes,
+      rootfs_measurement: "du -sx --block-size=1 / inside a read-only container",
+      stack_ready_scope: "compose up --wait after backend image pulls"
+    }' \
+    > "$ARTIFACT_DIR/image-distribution.json"
+fi
+docker image inspect "$PUBLISHED_SERVER_IMAGE" | jq -e --arg image "$PUBLISHED_SERVER_IMAGE" \
+  '.[0].RepoDigests | index($image) != null' >/dev/null
+server_source_sha="$(docker image inspect "$PUBLISHED_SERVER_IMAGE" \
+  --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')"
+if [[ ! "$server_source_sha" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "Published Server image lacks a full source revision label." >&2
+  exit 1
+fi
+if [[ -n "$reference_source_sha" && "$server_source_sha" != "$reference_source_sha" ]]; then
+  echo "Published Server source revision differs from the PHP reference manifest." >&2
+  exit 1
+fi
+image_version="$(docker image inspect "$PUBLISHED_SERVER_IMAGE" \
+  --format '{{ index .Config.Labels "org.opencontainers.image.version" }}')"
+export APP_VERSION="${APP_VERSION:-${image_version:-2.0.0-perf}}"
+published_image_id="$(docker image inspect "$PUBLISHED_SERVER_IMAGE" --format '{{.Id}}')"
+server_php_version="$(docker run --rm --entrypoint php "$PUBLISHED_SERVER_IMAGE" -r 'echo PHP_VERSION;')"
+export DW_PERF_SERVER_SOURCE_SHA="$server_source_sha"
+export DW_PERF_SERVER_IMAGE="$PUBLISHED_SERVER_IMAGE"
 
-jq -n --arg mode "$([[ -n "$PUBLISHED_SERVER_IMAGE" ]] && echo published || echo source_build)" \
-  --arg image "$PUBLISHED_SERVER_IMAGE" --arg server_source_sha "$DW_PERF_SERVER_SOURCE_SHA" \
+jq -n --arg image "$PUBLISHED_SERVER_IMAGE" --arg server_source_sha "$DW_PERF_SERVER_SOURCE_SHA" \
   --arg image_id "$published_image_id" --arg php_version "$server_php_version" \
   --arg runner_sha "${GITHUB_SHA:-}" \
-  '{mode:$mode,image:$image,image_id:$image_id,php_version:$php_version,server_source_sha:$server_source_sha,runner_sha:$runner_sha}' \
+  '{mode:"published",image:$image,image_id:$image_id,php_version:$php_version,server_source_sha:$server_source_sha,runner_sha:$runner_sha}' \
   > "$ARTIFACT_DIR/server-image.json"
 
-compose_files=("$ROOT_DIR/docker-compose.php-source.yml" "$OVERRIDE_FILE" "$ROOT_DIR/scripts/perf/standard-workflow.compose.yml")
-if [[ -n "$PUBLISHED_SERVER_IMAGE" ]]; then
-  compose_files+=("$PUBLISHED_OVERRIDE_FILE")
-fi
+compose_files=("$ROOT_DIR/docker-compose.php.yml" "$OVERRIDE_FILE" "$ROOT_DIR/scripts/perf/standard-workflow.compose.yml")
 if [[ "$FIXED_ENVELOPE" == 1 ]]; then
   compose_files+=("$ROOT_DIR/scripts/perf/soak-fixed-envelope.compose.yml")
 fi
@@ -286,7 +274,8 @@ compose=(docker compose -p "$PROJECT")
 for compose_file in "${compose_files[@]}"; do
   compose+=(-f "$compose_file")
 done
-export DW_PERF_COMPOSE_FILES="$(IFS=:; echo "${compose_files[*]}")"
+DW_PERF_COMPOSE_FILES="$(IFS=:; echo "${compose_files[*]}")"
+export DW_PERF_COMPOSE_FILES
 
 if [[ "$HTTP_VARIANT" == nginx-fpm || "$HTTP_VARIANT" == apache-event-fpm ]]; then
   if ! "${compose[@]}" config --format json | jq -e '
@@ -310,7 +299,7 @@ cleanup() {
   local status=$?
 
   if [[ "$MYSQL_LOCK_DIAGNOSTICS" == 1 ]]; then
-    timeout 15s docker exec -i -e MYSQL_PWD=root "${PROJECT}-mysql-1" \
+    timeout 15s docker exec -i -e "MYSQL_PWD=$DB_ROOT_PASSWORD" "${PROJECT}-mysql-1" \
       mysql --user=root --batch --raw \
       < "$ROOT_DIR/scripts/perf/mysql-lock-diagnostics.sql" \
       > "$ARTIFACT_DIR/mysql-lock-diagnostics.txt" 2>&1 || true
@@ -486,34 +475,32 @@ if [ "$setup_status" -ne 0 ]; then
 fi
 
 if [[ "$MYSQL_LOCK_DIAGNOSTICS" == 1 ]]; then
-  timeout 15s docker exec -e MYSQL_PWD=root "${PROJECT}-mysql-1" \
+  timeout 15s docker exec -e "MYSQL_PWD=$DB_ROOT_PASSWORD" "${PROJECT}-mysql-1" \
     mysql --user=root --execute="SET GLOBAL log_error_verbosity=3; SET GLOBAL innodb_print_all_deadlocks=ON; UPDATE performance_schema.setup_consumers SET ENABLED='YES' WHERE NAME='events_statements_history_long';" \
     > "$ARTIFACT_DIR/mysql-lock-diagnostics-setup.txt" 2>&1
 fi
 
-if [[ -n "$PUBLISHED_SERVER_IMAGE" ]]; then
-  for service in bootstrap server worker scheduler; do
-    actual_image_id="$(docker inspect "${PROJECT}-${service}-1" --format '{{.Image}}')"
-    if [[ "$service" == server && "$HTTP_VARIANT" != apache ]]; then
-      if [[ "$HTTP_VARIANT" == nginx-fpm ]]; then
-        expected_server_image="$(docker image inspect 'nginx@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236' --format '{{.Id}}')"
-      else
-        expected_server_image="$(docker image inspect "${PROJECT}-apache-event-fpm:local" --format '{{.Id}}')"
-      fi
-      if [[ "$actual_image_id" != "$expected_server_image" ]]; then
-        echo "Experimental HTTP server does not match the selected derived/proxy image." >&2
-        write_environment_setup_failure 1 "experimental_image_identity" "experimental HTTP image differs from selected derived/proxy image"
-        exit 1
-      fi
-      continue
+for service in bootstrap server worker scheduler; do
+  actual_image_id="$(docker inspect "${PROJECT}-${service}-1" --format '{{.Image}}')"
+  if [[ "$service" == server && "$HTTP_VARIANT" != apache ]]; then
+    if [[ "$HTTP_VARIANT" == nginx-fpm ]]; then
+      expected_server_image="$(docker image inspect 'nginx@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236' --format '{{.Id}}')"
+    else
+      expected_server_image="$(docker image inspect "${PROJECT}-apache-event-fpm:local" --format '{{.Id}}')"
     fi
-    if [[ "$actual_image_id" != "$published_image_id" ]]; then
-      echo "Perf ${service} did not start from the selected published Server image." >&2
-      write_environment_setup_failure 1 "published_image_identity" "runtime role image differs from selected published Server digest"
+    if [[ "$actual_image_id" != "$expected_server_image" ]]; then
+      echo "Experimental HTTP server does not match the selected derived/proxy image." >&2
+      write_environment_setup_failure 1 "experimental_image_identity" "experimental HTTP image differs from selected derived/proxy image"
       exit 1
     fi
-  done
-fi
+    continue
+  fi
+  if [[ "$actual_image_id" != "$published_image_id" ]]; then
+    echo "Perf ${service} did not start from the selected published Server image." >&2
+    write_environment_setup_failure 1 "published_image_identity" "runtime role image differs from selected published Server digest"
+    exit 1
+  fi
+done
 if [[ "$HTTP_VARIANT" == nginx-fpm || "$HTTP_VARIANT" == apache-event-fpm ]]; then
   expected_fpm_image="$(docker image inspect "${PROJECT}-fpm:local" --format '{{.Id}}')"
   actual_fpm_image="$(docker inspect "${PROJECT}-fpm-1" --format '{{.Image}}')"

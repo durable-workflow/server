@@ -24,7 +24,7 @@ on:
         type: boolean
         default: false
       published_server_image:
-        description: "Optional exact durableworkflow/server@sha256 digest for published-image qualification"
+        description: "Exact published PHP Server digest. Omit to use the shared PHP Server 2.11.8 reference."
         required: false
         default: ""
       http_variant:
