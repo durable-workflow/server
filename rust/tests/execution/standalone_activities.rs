@@ -232,6 +232,12 @@ async fn standalone_activity_requests_are_validated_and_listed_like_php() {
         "heartbeat_timeout_seconds":["The heartbeat timeout seconds field must be at least 1."],
         "retry_policy.backoff_seconds.0":["The retry_policy.backoff_seconds.0 field must be at least 0."]}), "{refused}");
 
+    for activity_id in [".", ".."] {
+        let (status, refused) = start_activity(&app, json!({"activity_id":activity_id,"activity_type":"greet"})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        assert_eq!(refused["errors"], json!({"activity_id":["The activity id field format is invalid."]}));
+    }
+
     start(&app, "wf-x").await;
     let (status, reserved) = start_activity(&app, json!({"activity_id":"wf-x","activity_type":"greet"})).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reserved}");

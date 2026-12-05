@@ -170,6 +170,21 @@ impl TestDatabase {
 }
 
 #[tokio::test]
+async fn import_refuses_reserved_workflow_ids_before_writing() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    for instance in [".", ".."] {
+        let document = bundle("terminated", instance, &[], |_| {});
+        let (status, report) = import(&app, "default", &document).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{report}");
+        refused(&report, "workflow.instance_id_reserved", "single or double period");
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
 async fn lineage_into_another_namespace_is_refused_in_both_directions() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
