@@ -16,7 +16,7 @@ restarts.
 Pin an immutable version tag or digest for production change control.
 
 ```bash
-export DW_SERVER_IMAGE="durableworkflow/server:3.28.0"
+export DW_SERVER_IMAGE="${DW_SERVER_IMAGE:-durableworkflow/server:3.28.0}"
 export DW_AUTH_TOKEN=dev-token
 docker volume create durable-workflow-sqlite
 
@@ -2366,48 +2366,22 @@ built-in token or signature credentials are not required for readiness.
 
 ### Docker
 
-The PHP image uses a source allowlist for BuildKit. It excludes local environment
-files, credentials, Git metadata, cached configuration, databases and storage data.
-The root `.env.example` template and directory scaffolding remain available;
-the build creates a fresh empty SQLite file. Supply deployment credentials
-through runtime environment variables or secrets.
+Use the [published Native image](#official-image--sqlite) or build Native
+from a checkout with `Dockerfile.native`. Supply deployment credentials through
+runtime environment variables or secrets. The SQLite quickstart above also
+works with the image built below.
 
 ```bash
-DOCKER_BUILDKIT=1 docker build -t durable-workflow-server .
-export DW_AUTH_TOKEN=dev-token
-docker volume create durable-workflow-sqlite
-
-# Bootstrap schema + default namespace once
-docker run --rm \
-  -v durable-workflow-sqlite:/app/database \
-  -e DW_AUTH_DRIVER=token \
-  -e DW_AUTH_TOKEN="$DW_AUTH_TOKEN" \
-  durable-workflow-server server-bootstrap
-
-# Start the API server
-docker run --rm -p 8080:8080 \
-  -v durable-workflow-sqlite:/app/database \
-  -e DW_AUTH_DRIVER=token \
-  -e DW_AUTH_TOKEN="$DW_AUTH_TOKEN" \
-  durable-workflow-server
-
-# In a separate terminal, run the database queue worker that fires timers
-docker run --rm \
-  -v durable-workflow-sqlite:/app/database \
-  -e DW_AUTH_DRIVER=token \
-  -e DW_AUTH_TOKEN="$DW_AUTH_TOKEN" \
-  durable-workflow-server php artisan queue:work database --sleep=1 --tries=3
+docker build -f Dockerfile.native -t durable-workflow-server:native-local .
+export DW_SERVER_IMAGE=durable-workflow-server:native-local
 ```
 
-The Dockerfile clones the exact `durable-workflow/workflow` commit locked by
-Composer and refreshes the package metadata from that verified source before
-installing production dependencies. Optional `WORKFLOW_PACKAGE_SOURCE`,
-`WORKFLOW_PACKAGE_REF`, and `WORKFLOW_PACKAGE_COMMIT` build arguments must match
-the Composer authority. Source-admission jobs may additionally set
-`WORKFLOW_PACKAGE_QUALIFICATION_REF` to the same landed commit when its release
-tag is not available yet; any mismatch fails before the image is assembled.
+#### Retired PHP Server behavior
 
-The production image defaults to `DB_CONNECTION=sqlite`,
+Use the [retirement and recovery notice](security/retired-php-server-2026-11-13.md)
+to recover an existing PHP Server deployment and prepare its Native takeover.
+
+The published PHP image defaults to `DB_CONNECTION=sqlite`,
 `DB_DATABASE=/app/database/database.sqlite`, `QUEUE_CONNECTION=database`, and
 `CACHE_STORE=file` so the plain Docker quickstart works without external
 services. The entrypoint creates the SQLite file when a fresh volume is mounted.
