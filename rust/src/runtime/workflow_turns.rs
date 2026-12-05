@@ -60,6 +60,26 @@ pub(super) struct OpenTurn {
     history_end_sequence: Option<i64>,
 }
 
+#[derive(Serialize)]
+pub(super) struct InputApplication {
+    history_sequence: i64,
+    turn_sequence: i64,
+}
+
+impl InputApplication {
+    fn from_row<DB: Backend>(row: &DB::Row) -> Result<Self> {
+        Ok(Self {
+            history_sequence: DB::number(row, "history_sequence")?,
+            turn_sequence: DB::number(row, "turn_sequence")?,
+        })
+    }
+}
+
+pub(super) struct ExportProjection {
+    pub(super) turns: Vec<OpenTurn>,
+    pub(super) inputs: Vec<InputApplication>,
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub(super) struct HistorySnapshot {
     pub(super) turn_sequence: i64,
@@ -210,6 +230,24 @@ where
             history_size_bytes: budget.history_size_bytes, history_fan_out: budget.history_fan_out })
     }
 
+    pub(super) async fn workflow_turn_export(
+        connection: &mut DB::Connection, run_id: &str,
+    ) -> Result<ExportProjection> {
+        let turn_rows = Self::query("SELECT turn_sequence,history_start_sequence,history_end_sequence
+            FROM dw_workflow_turns WHERE workflow_run_id=$1 ORDER BY turn_sequence")
+            .bind(run_id).fetch_all(&mut *connection).await?;
+        let turns = turn_rows.iter().map(|row| Ok(OpenTurn {
+            turn_sequence: DB::number(row, "turn_sequence")?,
+            history_start_sequence: DB::number(row, "history_start_sequence")?,
+            history_end_sequence: DB::optional_number(row, "history_end_sequence")?,
+        })).collect::<Result<_>>()?;
+        let input_rows = Self::query("SELECT history_sequence,turn_sequence FROM dw_workflow_turn_inputs
+            WHERE workflow_run_id=$1 ORDER BY history_sequence")
+            .bind(run_id).fetch_all(connection).await?;
+        let inputs = input_rows.iter().map(InputApplication::from_row::<DB>).collect::<Result<_>>()?;
+        Ok(ExportProjection { turns, inputs })
+    }
+
     pub(super) async fn write_workflow_turn_history_page(
         connection: &mut DB::Connection, run_id: &str, namespace: &str, mut cursor: HistoryCursor,
         size: i64, cursor_key: &str, response: &mut Value,
@@ -244,9 +282,9 @@ where
         let input_more = rows.len() as i64 > size;
         let mut inputs = Vec::with_capacity(rows.len().min(size as usize));
         for row in rows.iter().take(size as usize) {
-            let sequence = DB::number(row, "history_sequence")?;
-            inputs.push(json!({"history_sequence": sequence, "turn_sequence": DB::number(row, "turn_sequence")?}));
-            cursor.input_after = sequence;
+            let input = InputApplication::from_row::<DB>(row)?;
+            cursor.input_after = input.history_sequence;
+            inputs.push(input);
         }
         cursor.event_after = event_next.unwrap_or(snapshot.history_sequence);
         let more = event_next.is_some() || cursor.turn_after < snapshot.turn_sequence || input_more;

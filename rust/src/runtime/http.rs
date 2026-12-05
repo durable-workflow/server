@@ -2037,12 +2037,18 @@ async fn activities(
     runtime.activities(&workflow_id, &run_id).await.map(Json)
 }
 
+#[derive(Deserialize)]
+struct HistoryExportQuery {
+    schema_version: Option<String>,
+}
+
 /// `HistoryController::export`: the run's replay bundle.
 async fn history_export(
     Extension(runtime): Extension<Runtime>,
     Path((workflow_id, run_id)): Path<(String, String)>,
+    Query(query): Query<HistoryExportQuery>,
 ) -> Result<Json<Value>> {
-    runtime.history_export(&workflow_id, &run_id).await.map(Json).map_err(|error| {
+    runtime.history_export(&workflow_id, &run_id, query.schema_version.as_deref()).await.map(Json).map_err(|error| {
         super::control_plane::Operation::History.refusal(error, &workflow_id, Some(&run_id))
     })
 }

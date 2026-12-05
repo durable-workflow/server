@@ -290,10 +290,17 @@ async fn assert_signal_checkpoint(clocked: bool, declared: bool, track_turns: bo
     }
     let run = start(&app, "scope-signal").await;
     let export_path = format!("/api/workflows/scope-signal/runs/{}/history/export", run["run_id"].as_str().unwrap());
+    let tracked_export_path = format!("{export_path}?schema_version=3");
     if track_turns {
         let (status, refused) = request(&app, "GET", &export_path, Value::Null).await;
         assert_eq!(status, StatusCode::CONFLICT, "{refused}");
         assert_eq!(refused["reason"], "history_export_workflow_turns_required");
+        let (status, pending) = request(&app, "GET", &tracked_export_path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{pending}");
+        assert_eq!(pending["schema_version"], 3);
+        assert_eq!(pending["history_complete"], false);
+        assert_eq!(pending["workflow_task_turns"], json!([]));
+        assert_eq!(pending["workflow_task_turn_inputs"], json!([]));
     }
     if !declared {
         register(&app, "signal-worker", json!(["cooperative_cancellation"])).await;
@@ -341,7 +348,7 @@ async fn assert_signal_checkpoint(clocked: bool, declared: bool, track_turns: bo
     let application_kind = if declared { "SignalApplied" } else { "ConditionWaitSatisfied" };
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     assert!(events_of(&history, application_kind).is_empty(), "{history}");
-    let claim_cut = history.as_array().unwrap().last().unwrap()["sequence"].to_string();
+    let claim_cut = history.as_array().unwrap().last().unwrap()["sequence"].as_i64().unwrap();
     let mut prefix = json!({"checkpoint_id":"after-signal","start_sequence":2,"commands":[marker("after-signal")]});
     if clocked {
         prefix[CONFIRMATION] = events_of(&history, "ConditionWaitOpened")[0]["payload"]["condition_wait_id"].clone();
@@ -361,6 +368,16 @@ async fn assert_signal_checkpoint(clocked: bool, declared: bool, track_turns: bo
             "SELECT CAST(turn_sequence AS CHAR),COALESCE(CAST(history_end_sequence AS CHAR),writing_task_id) FROM dw_workflow_turns ORDER BY turn_sequence").await;
         assert_eq!(turns, [("1".into(), parked_cut), ("2".into(), task["task_id"].as_str().unwrap().into())]);
         assert_eq!(turn_inputs(&database).await, [(application["sequence"].to_string(), "2".into())]);
+        let (status, open) = request(&app, "GET", &tracked_export_path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{open}");
+        assert_eq!(open["history_complete"], false);
+        assert_eq!(open["workflow_task_turns"].as_array().unwrap().len(), 2);
+        assert_eq!(open["workflow_task_turns"][1], json!({
+            "turn_sequence": 2, "history_start_sequence": claim_cut, "history_end_sequence": null,
+        }));
+        assert_eq!(open["workflow_task_turn_inputs"], json!([
+            {"history_sequence":application["sequence"],"turn_sequence":2},
+        ]));
     }
 
     let (status, same) = checkpoint(&app, &task, prefix.clone(), "1.20").await;
@@ -442,9 +459,24 @@ async fn assert_signal_checkpoint(clocked: bool, declared: bool, track_turns: bo
             "SELECT CAST(history_start_sequence AS TEXT),CAST(history_end_sequence AS TEXT) FROM dw_workflow_turns WHERE turn_sequence=2",
             "SELECT history_start_sequence::text,history_end_sequence::text FROM dw_workflow_turns WHERE turn_sequence=2",
             "SELECT CAST(history_start_sequence AS CHAR),CAST(history_end_sequence AS CHAR) FROM dw_workflow_turns WHERE turn_sequence=2").await;
-        let last_sequence = history.as_array().unwrap().last().unwrap()["sequence"].to_string();
-        assert_eq!(cuts, [(claim_cut, last_sequence)]);
+        let last_sequence = history.as_array().unwrap().last().unwrap()["sequence"].as_i64().unwrap();
+        assert_eq!(cuts, [(claim_cut.to_string(), last_sequence.to_string())]);
         assert_eq!(turn_inputs(&database).await, [(application["sequence"].to_string(), "2".into())]);
+        let (status, tracked) = request(&app, "GET", &tracked_export_path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{tracked}");
+        assert_eq!(tracked["history_complete"], true);
+        assert_eq!(tracked["schema_version"], 3);
+        let turns = tracked["workflow_task_turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0]["turn_sequence"], 1);
+        assert_eq!(turns[1], json!({"turn_sequence":2,"history_start_sequence":claim_cut,"history_end_sequence":last_sequence}));
+        assert_eq!(tracked["workflow_task_turn_inputs"], json!([
+            {"history_sequence":application["sequence"],"turn_sequence":2},
+        ]));
+        assert_eq!(tracked["history_events"][(application["sequence"].as_u64().unwrap() - 1) as usize]["type"], application_kind);
+        assert_eq!(tracked["integrity"]["checksum"], super::history_export::checksum(&tracked));
+        let (_, repeated) = request(&app, "GET", &tracked_export_path, Value::Null).await;
+        assert_eq!(repeated["dedupe_key"], tracked["dedupe_key"]);
     } else {
         assert_eq!(status, StatusCode::OK, "{export}");
         let exported = export["history_events"].as_array().unwrap().iter()

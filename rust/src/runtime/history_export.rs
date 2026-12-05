@@ -15,6 +15,21 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub(super) const SCHEMA: &str = "durable-workflow.v2.history-export";
+#[derive(Clone, Copy)]
+pub(super) enum Revision {
+    Legacy = 2,
+    WorkflowTurns = 3,
+}
+
+impl Revision {
+    pub(super) fn requested(revision: Option<&str>) -> super::Result<Self> {
+        match revision {
+            None | Some("2") => Ok(Self::Legacy),
+            Some("3") => Ok(Self::WorkflowTurns),
+            Some(_) => Err(super::refuse(axum::http::StatusCode::UNPROCESSABLE_ENTITY, "history_export_schema_version_unsupported")),
+        }
+    }
+}
 /// CRC-64-AVRO of the protocol Value schema, as single-object frames carry it.
 pub(super) const VALUE_FINGERPRINT: &str = "e2a33dff55802237";
 const ACTIVITY_EVENTS: &[&str] = &[
@@ -167,6 +182,7 @@ pub(super) struct Rows {
     pub(super) memo_payload: Value,
     pub(super) search_attributes: Value,
     pub(super) task_problem_badge: Value,
+    pub(super) workflow_turns: Option<super::workflow_turns::ExportProjection>,
 }
 
 /// `DW_V2_HISTORY_EXPORT_SIGNING_KEY` and its optional key id.
@@ -714,7 +730,7 @@ pub(super) fn bundle(rows: &Rows, exported_at: &str, signing: Option<&Signing>) 
     let timeline = super::export_timeline::timeline(rows, &timers, &failures, codec.as_ref(), super::previews::project);
     let waits = super::export_waits::waits(rows, &timers);
     let mut bundle = json!({
-        "schema": SCHEMA, "schema_version": 2, "exported_at": exported_at, "dedupe_key": dedupe_key,
+        "schema": SCHEMA, "schema_version": Revision::Legacy as i64, "exported_at": exported_at, "dedupe_key": dedupe_key,
         "history_complete": terminal && pruned_at.is_none(), "workflow": workflow(rows), "payloads": payloads(run), "summary": summary(rows),
         "selected_run": {"waits_projection_source": "workflow_run_waits",
             "timeline_projection_source": "workflow_run_timeline_entries_rebuilt",
@@ -740,6 +756,15 @@ pub(super) fn bundle(rows: &Rows, exported_at: &str, signing: Option<&Signing>) 
     // provenance, and the integrity block covers it.
     if run["import_source"] == super::waterline_import::IMPORT_SOURCE {
         bundle["migration_projection"] = projection_metadata(rows);
+    }
+    if let Some(turns) = &rows.workflow_turns {
+        bundle["schema_version"] = json!(Revision::WorkflowTurns as i64);
+        bundle["workflow_task_turns"] = json!(turns.turns);
+        bundle["workflow_task_turn_inputs"] = json!(turns.inputs);
+        // An advancing turn can close without appending an event.
+        let projection = json!([bundle["workflow_task_turns"], bundle["workflow_task_turn_inputs"]]);
+        let projection_digest = hex(&Sha256::digest(canonical_json(&projection).as_bytes()));
+        bundle["dedupe_key"] = json!(format!("{dedupe_key}:turns:{projection_digest}"));
     }
     bundle["integrity"] = integrity(&bundle, signing);
     bundle

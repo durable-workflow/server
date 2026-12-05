@@ -1696,7 +1696,7 @@ impl Runtime {
         if task.get("history_events").is_some()
             && let (Some(workflow_id), Some(run_id)) = (task["workflow_id"].as_str(), task["run_id"].as_str())
         {
-            let export = self.history_bundle(&workflow_id.to_owned(), &run_id.to_owned(), false).await?;
+            let export = self.history_bundle(workflow_id, run_id, false, super::history_export::Revision::Legacy).await?;
             task["history_export"] = export;
         }
         Ok(task)
@@ -1953,16 +1953,17 @@ impl Runtime {
         ) -> Result<(Vec<Value>, Vec<Value>)>
     );
     /// `HistoryController::export`: one run's replay bundle.
-    pub(crate) async fn history_export(&self, workflow_id: &str, run_id: &str) -> Result<Value> {
-        self.history_bundle(workflow_id, run_id, true).await
+    pub(crate) async fn history_export(&self, workflow_id: &str, run_id: &str, revision: Option<&str>) -> Result<Value> {
+        let revision = super::history_export::Revision::requested(revision)?;
+        self.history_bundle(workflow_id, run_id, true, revision).await
     }
     /// One run's replay bundle, signed when asked and configured.
     /// `HistoryExport::forRun` itself, as replay tasks carry it, is unsigned.
-    async fn history_bundle(&self, workflow_id: &str, run_id: &str, signed: bool) -> Result<Value> {
+    async fn history_bundle(&self, workflow_id: &str, run_id: &str, signed: bool, revision: super::history_export::Revision) -> Result<Value> {
         let (mut rows, memo) = match &*self.storage {
-            Storage::Sqlite(store) => store.history_export_rows(workflow_id, run_id).await?,
-            Storage::Postgres(store) => store.history_export_rows(workflow_id, run_id).await?,
-            Storage::MySql(store) => store.history_export_rows(workflow_id, run_id).await?,
+            Storage::Sqlite(store) => store.history_export_rows(workflow_id, run_id, revision).await?,
+            Storage::Postgres(store) => store.history_export_rows(workflow_id, run_id, revision).await?,
+            Storage::MySql(store) => store.history_export_rows(workflow_id, run_id, revision).await?,
         };
         (rows.memo, rows.memo_payload) = super::memos::export(self.signal_codec.clone(), memo).await?;
         let setting = |names: [&str; 2]| {
