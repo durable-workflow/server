@@ -1187,7 +1187,7 @@ where
             "is_terminal": terminal, "closed_reason": DB::optional_string(&row,"closed_reason")?, "run_number": DB::number(&row,"run_number")?,
             "continued_from_run_id": DB::optional_string(&row,"continued_from_run_id")?,
             "payload_codec": "avro", "input": null, "output": null, "memo": memo,
-            "input_envelope": Value::Null, "output_envelope": output_envelope,
+            "input_envelope": input_envelope, "output_envelope": output_envelope,
             // `toJSON()` for start and close; the run description's
             // `toIso8601String()` for deadlines.
             "started_at": super::task_queues::json_time(DB::optional_instant(&row,"started_at")?),
