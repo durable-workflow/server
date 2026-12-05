@@ -564,6 +564,8 @@ impl Runtime {
 
     async fn open_database(database: DatabaseOptions<'_>, token: String) -> Result<Self> {
         Self::validate_token(&token)?;
+        super::lease_credentials::LeaseCredentialPolicy::load_configured()
+            .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_worker_lease_credential_configuration"))?;
         let offer_keys = Self::configured_offer_keys()?;
         let external = super::ExternalPayloadConfig::from_env()?;
         let queries = super::QueryTaskConfig::from_env()?;

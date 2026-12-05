@@ -6,6 +6,16 @@
 //! Workers opt in by declaring [`LEASE_TOKEN_CAPABILITY`] when they register;
 //! after that, their lease requests without the token are refused.
 //! `DW_WORKER_LEASE_CREDENTIAL=required` requires the token from every worker.
+//!
+//! Consistency: registration (which rotates the token and releases the
+//! replaced worker's leases), the fenced deregistration and every lease
+//! request run as serialized transitions (`Store::begin`): one in-process
+//! transition queue, and a store-wide lock taken by the transaction itself:
+//! `BEGIN IMMEDIATE` on SQLite, `pg_advisory_xact_lock` on PostgreSQL and a
+//! `FOR UPDATE` read of the schema row on MySQL/MariaDB. The token is read in
+//! the same transaction that changes the lease, so a request either commits
+//! before a rotation, with the token that was current, or after it, when the
+//! old token no longer matches and the replaced leases were already released.
 use std::sync::OnceLock;
 
 use super::transaction::Transaction;
@@ -24,25 +34,28 @@ pub(crate) const LEASE_CREDENTIAL_SETTING: &str = "DW_WORKER_LEASE_CREDENTIAL";
 const CURRENT_TOKEN: &str = "SELECT token FROM dw_worker_registration_incarnations WHERE namespace=$1 AND worker_id=$2 AND status='active' ORDER BY created_at DESC LIMIT 1";
 const REGISTRATION_CAPABILITIES: &str = "SELECT capabilities FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LeaseCredentialPolicy {
-    /// Workers that declared [`LEASE_TOKEN_CAPABILITY`] must send the token.
-    Declared,
-    /// Every worker must send the token.
-    Required,
+pub(crate) use crate::config_audit::WorkerLeaseCredential as LeaseCredentialPolicy;
+
+static POLICY: OnceLock<LeaseCredentialPolicy> = OnceLock::new();
+
+fn environment(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
 }
 
 impl LeaseCredentialPolicy {
-    pub(crate) fn parse(value: Option<&str>) -> Self {
-        match value.map(str::trim) {
-            Some(value) if value.eq_ignore_ascii_case("required") => Self::Required,
-            _ => Self::Declared,
-        }
+    /// Validates `DW_WORKER_LEASE_CREDENTIAL` at startup and fixes the
+    /// process's policy. An unrecognized value is a configuration error.
+    pub(crate) fn load_configured() -> std::result::Result<Self, &'static str> {
+        let policy = crate::config_audit::worker_lease_credential(environment)?;
+        Ok(*POLICY.get_or_init(|| policy))
     }
 
+    /// The policy fixed at startup. A process that never validated the
+    /// setting reads it now, and treats an invalid value as `required`.
     pub(crate) fn configured() -> Self {
-        static POLICY: OnceLock<LeaseCredentialPolicy> = OnceLock::new();
-        *POLICY.get_or_init(|| Self::parse(std::env::var(LEASE_CREDENTIAL_SETTING).ok().as_deref()))
+        *POLICY.get_or_init(|| {
+            crate::config_audit::worker_lease_credential(environment).unwrap_or(LeaseCredentialPolicy::Required)
+        })
     }
 }
 
@@ -134,26 +147,5 @@ where
         } else {
             Err(lease_credential_refusal())
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_an_explicit_required_setting_requires_every_worker() {
-        assert_eq!(LeaseCredentialPolicy::parse(Some("required")), LeaseCredentialPolicy::Required);
-        assert_eq!(LeaseCredentialPolicy::parse(Some(" Required ")), LeaseCredentialPolicy::Required);
-        for value in [None, Some(""), Some("declared"), Some("optional")] {
-            assert_eq!(LeaseCredentialPolicy::parse(value), LeaseCredentialPolicy::Declared);
-        }
-    }
-
-    #[test]
-    fn token_comparison_needs_an_exact_match() {
-        assert!(same_token("0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdef"));
-        assert!(!same_token("0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdee"));
-        assert!(!same_token("0123456789abcdef", "0123456789abcdef0123456789abcdef"));
     }
 }

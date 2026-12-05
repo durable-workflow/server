@@ -1504,6 +1504,28 @@ applied before the page is cut. An out-of-range `page_size` is refused with
 `400 invalid_page_token`. The response also reports
 `registration_retention_seconds`.
 
+A lease's owner and attempt number are visible to other workers in the
+namespace, so they do not prove that a request comes from the lease holder.
+A worker that declares the `lease_registration_token` capability when it
+registers sends the `registration_token` that registration returned with
+every lease request: workflow-task complete, fail, heartbeat and history;
+activity complete, fail, heartbeat, renew-lease, acknowledge-cancellation and
+continuation complete; cancellation scopes and deliver-cancellation; query
+complete and fail; and update-validation approve and reject. A missing or
+stale token is refused with `409 lease_credential_mismatch`, and such a
+worker is deregistered only through
+`POST /api/worker/registrations/{worker_id}/deregister`.
+`DW_WORKER_LEASE_CREDENTIAL=required` applies this to every worker.
+
+Registering again rotates the token and releases the replaced registration's
+leases. Registration, fenced deregistration and every lease request are
+serialized transitions: the token is read in the same transaction that
+changes the lease, under the store-wide transition lock (`BEGIN IMMEDIATE` on
+SQLite, a PostgreSQL transaction advisory lock, and a `FOR UPDATE` read of the
+schema row on MySQL and MariaDB). A request therefore commits either before a
+rotation, with the token that was current, or after it, when its old token no
+longer matches and its leases were already released.
+
 The native server deletes a registration that has had no heartbeat for
 `DW_WORKER_REGISTRATION_RETENTION_SECONDS` (default 86400, 24 hours; never
 less than the stale window). A worker that crashed, was OOM-killed or
@@ -3048,6 +3070,7 @@ compatibility checks. The Native startup audit classifies each setting.
 | `DW_ACTIVITY_TASK_TIMEOUT` | `300` | Default activity-task lease timeout (seconds). |
 | `DW_WORKER_STALE_AFTER_SECONDS` | `max(DW_WORKER_HEARTBEAT_INTERVAL_SECONDS * 3, 30)` | Seconds before a worker heartbeat is considered stale. |
 | `DW_WORKER_REGISTRATION_RETENTION_SECONDS` | `86400` | Native server only: seconds without a heartbeat after which a worker registration is deleted. Never less than `DW_WORKER_STALE_AFTER_SECONDS`. |
+| `DW_WORKER_LEASE_CREDENTIAL` | `declared` | Native server only: which workers must send their current `registration_token` with lease requests. `declared`: workers whose registration declares the `lease_registration_token` capability. `required`: every worker. Unset or blank means `declared`; any other value stops startup with `invalid_worker_lease_credential_configuration`. |
 | `DW_WORKER_HEARTBEAT_INTERVAL_SECONDS` | `10` | Cadence in seconds advertised to SDK workers for fleet heartbeats. |
 | `DW_MAX_HISTORY_EVENTS` | `50000` | Has no effect. No Server release reads it and history per run is not capped. Bound long histories with continue-as-new. |
 | `DW_HISTORY_RETENTION_DAYS` | `30` | Default retention for closed-run history (namespaces can override). |
