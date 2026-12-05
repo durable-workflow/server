@@ -479,7 +479,7 @@ where
         }
         Self::attach_workflow_contract(tx, &queue, workflow_type, None, &mut child_started).await?;
         Self::append(tx, &child_run, "WorkflowStarted", child_started, None, None).await?;
-        let child_task = Self::create_task(tx, &child_run, &queue, "workflow", json!({})).await?;
+        let child_task = Self::create_initial_workflow_task(tx, &child_run, &queue).await?;
         Self::query("UPDATE workflow_runs SET status='waiting' WHERE id=$1")
             .bind(&parent_run)
             .execute(&mut **tx)
@@ -902,7 +902,7 @@ where
         let queue = DB::string(failed, "queue")?;
         Self::attach_workflow_contract(tx, &queue, &workflow_type, None, &mut child_started).await?;
         Self::append(tx, &retry_run, "WorkflowStarted", child_started, None, None).await?;
-        let task = Self::create_task(tx, &retry_run, &queue, "workflow", json!({})).await?;
+        let task = Self::create_initial_workflow_task(tx, &retry_run, &queue).await?;
         if backoff > 0 {
             Self::query("UPDATE workflow_tasks SET available_at=$1,ready_origin_at=$2 WHERE id=$3")
                 .bind(DB::bind_time(available_at)).bind(DB::bind_time(available_at)).bind(&task).execute(&mut **tx).await?;

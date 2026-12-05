@@ -272,7 +272,7 @@ store_methods! {
         // Metered like a completion (Workflow #930).
         tx.meter = Some(super::history_meter::Meter::new(&limits, &task_id, &body["workflow_task_attempt"]));
         // Core answers its own refusals as a refused checkpoint.
-        match Self::apply_task_signal(&mut tx, &run_id, &task_id, &task, transition_codec, true, commands, signal, Some(body)).await {
+        match Self::apply_task_inputs(&mut tx, &run_id, &task_id, &task, transition_codec, true, commands, signal, Some(body)).await {
             Ok(_) => {}
             Err(RuntimeError::Refused { reason, .. }) => {
                 tx.rollback().await?;
@@ -348,6 +348,16 @@ store_methods! {
         let confirmation = super::condition_resolution_clock::CONFIRMATION;
         if let Some(wait_id) = body.get(confirmation) {
             receipt[confirmation] = wait_id.clone();
+        }
+        if let Some(ordinal) = payload[super::workflow_turns::CLAIM_ORDINAL].as_i64() {
+            let run = Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1")
+                .bind(&run_id).fetch_one(&mut *tx).await?;
+            let last = DB::number(&run, "last_history_sequence")?;
+            let snapshot = Self::workflow_turn_history_snapshot(&mut tx, &run_id, ordinal, last).await?;
+            let cursor = super::workflow_turns::HistoryCursor::new(&task_id, attempt, snapshot, 0);
+            let key = super::text(&payload, super::workflow_turns::CLAIM_CURSOR_KEY)?;
+            receipt["history_refresh_page_token"] = json!(cursor.token(key)?);
+            payload[super::workflow_turns::CLAIM_SNAPSHOT] = json!(snapshot);
         }
         payload[RECEIPT] = receipt.clone();
         Self::query("UPDATE workflow_tasks SET payload=$1 WHERE id=$2")

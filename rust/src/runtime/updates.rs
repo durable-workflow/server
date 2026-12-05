@@ -1311,14 +1311,14 @@ where
         let message_sequence = DB::number(&update, "message_sequence")?;
         // `validateUpdateCommands`: an update applies only after every
         // earlier signal, except the one this task itself carries.
-        let carried = DB::document_row(task, "payload")?["workflow_command_id"]
-            .as_str()
-            .map(str::to_owned);
+        let task_payload = DB::document_row(task, "payload")?;
+        let carried = task_payload["workflow_command_id"].as_str();
+        let turn = task_payload[super::workflow_turns::CLAIM_ORDINAL].as_i64();
         if Self::blocking_signal(
             tx,
             &run_id,
             DB::optional_number(&update, "command_sequence")?,
-            carried.as_deref(),
+            carried,
         )
         .await?
         .is_some()
@@ -1361,12 +1361,13 @@ where
             completed["code"] = json!(0);
             completed["exception"] = json!({"class":failure.exception_class,"type":failure.exception_type,
                 "message":failure.message,"code":0,"file":"","line":0,"trace":[],"properties":[]});
-            Self::append(
+            Self::append_turn_application(
                 tx,
                 &run_id,
+                &task_id,
+                turn,
                 "UpdateCompleted",
                 completed,
-                Some(&task_id),
                 Some(&command_id),
             )
             .await?;
@@ -1394,12 +1395,13 @@ where
             };
             let mut applied = payload.clone();
             applied["arguments"] = wire(&arguments);
-            Self::append(
+            Self::append_turn_application(
                 tx,
                 &run_id,
+                &task_id,
+                turn,
                 "UpdateApplied",
                 applied,
-                Some(&task_id),
                 Some(&command_id),
             )
             .await?;

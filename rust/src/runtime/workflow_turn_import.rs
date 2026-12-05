@@ -1,0 +1,196 @@
+//! Portable logical-turn data is validated independently of physical attempts.
+//! The importer writes it in the same transition as the run and history.
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::{Result, json_body, transaction::Transaction, workflow_turns::PortableOpenTurn};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Turn {
+    pub(super) turn_sequence: i64,
+    pub(super) history_start_sequence: i64,
+    pub(super) history_end_sequence: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Application {
+    pub(super) history_sequence: i64,
+    pub(super) turn_sequence: i64,
+}
+
+pub(super) struct Projection {
+    pub(super) turns: Vec<Turn>,
+    pub(super) inputs: Vec<Application>,
+    pub(super) open: Option<PortableOpenTurn>,
+    pub(super) markers: Vec<StagedMarker>,
+}
+
+pub(super) struct StagedMarker {
+    pub(super) event_id: String,
+    pub(super) change_id: String,
+    pub(super) version: i64,
+}
+
+pub(super) struct Invalid {
+    pub(super) rule: &'static str,
+    pub(super) message: &'static str,
+}
+
+fn invalid(rule: &'static str, message: &'static str) -> Invalid {
+    Invalid { rule, message }
+}
+
+impl Projection {
+    pub(super) fn parse(body: &[u8]) -> std::result::Result<Self, Invalid> {
+        let raw: Value = json_body::from_slice(body)
+            .map_err(|_| invalid("turns.invalid_bundle", "The portable bundle must be a JSON object."))?;
+        let bundle = raw.get("bundle").filter(|bundle| bundle.is_object()).unwrap_or(&raw);
+        let bad_turns = || invalid("turns.invalid_records", "The logical turns must contain consecutive ordinals and valid history cuts.");
+        let raw_turns = bundle["workflow_task_turns"].as_array().ok_or_else(bad_turns)?;
+        if raw_turns.iter().any(|turn| turn.get("history_end_sequence").is_none()) {
+            return Err(bad_turns());
+        }
+        let turns: Vec<Turn> = serde_json::from_value(bundle["workflow_task_turns"].clone()).map_err(|_| bad_turns())?;
+        let inputs: Vec<Application> = serde_json::from_value(bundle["workflow_task_turn_inputs"].clone())
+            .map_err(|_| invalid("turns.invalid_inputs", "The committed workflow input references must be an array of positions and turn ordinals."))?;
+
+        let bad_history = || invalid("turns.incomplete_history", "A portable import needs every original event through the recorded history head.");
+        let head = bundle["workflow"]["last_history_sequence"].as_i64().ok_or_else(bad_history)?;
+        let history = bundle["history_events"].as_array().ok_or_else(bad_history)?;
+        if head <= 0 || history.len() as i64 != head || bundle["workflow"]["details_state"] == "pruned" {
+            return Err(bad_history());
+        }
+        for (index, event) in history.iter().enumerate() {
+            if event["sequence"].as_i64() != Some(index as i64 + 1)
+                || !event["type"].as_str().is_some_and(|kind| super::workflow_import::HISTORY_EVENT_TYPES.contains(&kind))
+                || !event["id"].as_str().is_some_and(|id| !id.is_empty())
+            {
+                return Err(bad_history());
+            }
+        }
+        let mut previous_end = 0;
+        for (index, turn) in turns.iter().enumerate() {
+            if turn.turn_sequence != index as i64 + 1
+                || turn.history_start_sequence < previous_end
+                || turn.history_start_sequence > head
+                || turn.history_end_sequence.is_some_and(|end| end < turn.history_start_sequence || end > head)
+                || turn.history_end_sequence.is_none() && index + 1 != turns.len()
+            {
+                return Err(bad_turns());
+            }
+            previous_end = turn.history_end_sequence.unwrap_or(head);
+        }
+        let bad_open = || invalid("turns.invalid_open_turn", "An open turn needs its portable writer and frozen decisions.");
+        let open: Option<PortableOpenTurn> = bundle.get("workflow_task_open_turn").cloned()
+            .map(serde_json::from_value).transpose().map_err(|_| bad_open())?;
+        let tail = turns.last().filter(|turn| turn.history_end_sequence.is_none());
+        if tail.map(|turn| turn.turn_sequence) != open.as_ref().map(|open| open.turn_sequence) {
+            return Err(bad_open());
+        }
+        let tasks = bundle["tasks"].as_array().ok_or_else(bad_open)?;
+        if let Some(open) = &open {
+            let terminal = bundle["history_complete"] == true;
+            if open.workflow_task_id.is_empty()
+                || tasks.iter().filter(|task| task["id"] == open.workflow_task_id
+                    && task["type"] == "workflow"
+                    && (task["status"] == "ready" || terminal && matches!(task["status"].as_str(), Some("cancelled" | "completed" | "failed"))))
+                    .count() != 1
+                || open.staged_patch_states.iter().any(|(id, state)| id.is_empty()
+                    || super::workflow_turns::trim_change_id(id) != id
+                    || !matches!(state.as_str(), "active" | "inactive" | "unready"))
+            {
+                return Err(bad_open());
+            }
+        } else if turns.is_empty() && !tasks.iter().any(|task| task["type"] == "workflow"
+            && (task["status"] == "ready" || bundle["history_complete"] == true))
+        {
+            return Err(bad_open());
+        }
+
+        let mut previous_input = 0;
+        for input in &inputs {
+            let bad_input = || invalid("turns.invalid_input_reference", "Each committed input must identify one outcome in its applying turn's history.");
+            let turn = input.turn_sequence.checked_sub(1).and_then(|index| usize::try_from(index).ok())
+                .and_then(|index| turns.get(index)).ok_or_else(bad_input)?;
+            if input.history_sequence <= previous_input || input.history_sequence > turn.history_end_sequence.unwrap_or(head) {
+                return Err(bad_input());
+            }
+            let event = &history[input.history_sequence as usize - 1];
+            let (kind, earlier) = match event["type"].as_str() {
+                Some(kind @ ("TimerFired" | "ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut")) => (kind, true),
+                Some(kind @ ("SignalApplied" | "ConditionWaitSatisfied" | "ConditionWaitTimedOut" | "UpdateCompleted" | "UpdateApplied")) => (kind, false),
+                _ => return Err(bad_input()),
+            };
+            if (input.history_sequence <= turn.history_start_sequence) != earlier
+                || kind == "TimerFired" && super::wait_timeouts::uses_condition_input_order(&event["payload"])
+                || matches!(kind, "ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut")
+                    && event["payload"].get("parallel_group_id").is_some()
+            {
+                return Err(bad_input());
+            }
+            previous_input = input.history_sequence;
+        }
+
+        let mut markers = Vec::new();
+        let mut marker_ids = BTreeSet::new();
+        for event in history.iter().filter(|event| event["payload"]["staged_workflow_patch"] == true) {
+            let bad_marker = || invalid("turns.invalid_staged_marker", "A staged marker must carry a unique change ID, its recorded decision and a committed history position.");
+            let sequence = event["sequence"].as_i64().expect("checked event position");
+            let turn = turns.partition_point(|turn| turn.history_start_sequence < sequence)
+                .checked_sub(1).and_then(|index| turns.get(index)).ok_or_else(bad_marker)?;
+            let payload = &event["payload"];
+            let change_id = payload["change_id"].as_str().filter(|id| !id.is_empty() && super::workflow_turns::trim_change_id(id) == *id).ok_or_else(bad_marker)?;
+            let version = payload["version"].as_i64().filter(|version| matches!(version, -1 | 1)).ok_or_else(bad_marker)?;
+            if event["type"] != "VersionMarkerRecorded" || sequence > turn.history_end_sequence.unwrap_or(head)
+                || payload["min_supported"] != -1 || payload["max_supported"] != 1 || !marker_ids.insert(change_id)
+            {
+                return Err(bad_marker());
+            }
+            markers.push(StagedMarker {
+                event_id: event["id"].as_str().expect("checked event id").to_owned(),
+                change_id: change_id.to_owned(),
+                version,
+            });
+        }
+        let digest = super::history_export::turn_projection_digest(bundle);
+        if !bundle["dedupe_key"].as_str().is_some_and(|key| key.ends_with(&format!(":turns:{digest}"))) {
+            return Err(invalid("turns.dedupe_mismatch", "The deduplication key must bind the logical turns and their input references."));
+        }
+        if bundle["redaction"]["applied"] == true || bundle["redaction"]["paths"].as_array().is_some_and(|paths| !paths.is_empty()) {
+            return Err(invalid("bundle.redacted_payloads", "A runnable history import requires its original payloads."));
+        }
+        Ok(Self { turns, inputs, open, markers })
+    }
+}
+
+store_methods! {
+    pub(super) async fn restore_workflow_turns(
+        tx: &mut Transaction<'_, DB>, run_id: &str, projection: &Projection,
+    ) -> Result<()> {
+        for turn in &projection.turns {
+            let open = projection.open.as_ref().filter(|open| open.turn_sequence == turn.turn_sequence);
+            let states = open.map(|open| serde_json::to_value(&open.staged_patch_states)).transpose()?;
+            Self::query("INSERT INTO dw_workflow_turns(workflow_run_id,turn_sequence,history_start_sequence,history_end_sequence,writing_task_id,open_guard,staged_patch_states)
+                VALUES ($1,$2,$3,NULLIF($4,-1),$5,NULLIF($6,0),$7)")
+                .bind(run_id).bind(turn.turn_sequence).bind(turn.history_start_sequence).bind(turn.history_end_sequence.unwrap_or(-1))
+                .bind(open.map(|open| open.workflow_task_id.as_str())).bind(i64::from(open.is_some()))
+                .bind(states.as_ref().map(DB::document)).execute(&mut **tx).await?;
+        }
+        let mut ordinals = BTreeMap::new();
+        for input in &projection.inputs {
+            let ordinal = ordinals.entry(input.turn_sequence).or_insert(0i64);
+            *ordinal += 1;
+            Self::query("INSERT INTO dw_workflow_turn_inputs(workflow_run_id,history_sequence,turn_sequence,application_ordinal) VALUES ($1,$2,$3,$4)")
+                .bind(run_id).bind(input.history_sequence).bind(input.turn_sequence).bind(*ordinal)
+                .execute(&mut **tx).await?;
+        }
+        for marker in &projection.markers {
+            Self::bind_staged_patch_marker(tx, run_id, &marker.event_id, &marker.change_id, marker.version).await?;
+        }
+        Ok(())
+    }
+}

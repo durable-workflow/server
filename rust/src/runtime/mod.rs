@@ -165,6 +165,7 @@ mod schedule_http;
 mod run_diagnostics;
 mod task_queue_build_ids;
 mod task_queue_pauses;
+mod staged_patch_rollouts;
 mod task_queues;
 mod query_route;
 mod run_describe;
@@ -255,6 +256,8 @@ mod worker_management;
 mod worker_admission;
 mod workflow_failures;
 mod workflow_task_guard;
+mod workflow_turn_import;
+mod workflow_turns;
 
 pub use execution::Runtime;
 pub use external_config::ExternalPayloadConfig;

@@ -26,6 +26,13 @@ pub(super) struct WorkflowPoll {
     request: super::workflow_poll_requests::WorkflowPollRequest,
 }
 
+impl WorkflowPoll {
+    fn can_replay(&self, mode: super::workflow_turns::Mode, answer: &Value) -> bool {
+        !mode.negotiates() || answer["task"].get("workflow_task_turn").is_none()
+            || (self.fence.workflow_turns && self.protocol.trim() == super::workflow_turns::PROTOCOL_VERSION)
+    }
+}
+
 pub(super) enum Outcome {
     Declined,
     Empty,
@@ -285,6 +292,7 @@ store_methods! {
         let Some(answer) = self.replay_workflow_poll_read_only(&poll.request, owner, queue, &poll.fence).await? else {
             return Ok(None);
         };
+        if !poll.can_replay(self.workflow_turn_mode, &answer) { return Ok(None); }
         let outcome = if answer["task"].is_object() { Outcome::Leased(answer["task"].clone()) } else { Outcome::Empty };
         outcome.workflow_response(Some(poll))
     }
@@ -305,6 +313,7 @@ store_methods! {
             // A preceding ordinary empty poll is already an answer for this
             // ID. A carrier must honor it instead of claiming past it.
             if let Some(answer) = self.replay_workflow_poll_in(tx, &poll.request, owner, super::text(&poll.body, "task_queue")?).await? {
+                if !poll.can_replay(self.workflow_turn_mode, &answer) { return Ok(Outcome::Declined); }
                 return Ok(if answer["task"].is_object() { Outcome::Leased(answer["task"].clone()) } else { Outcome::Empty });
             }
             let task = self.claim_with_registration(tx, &poll.body, "workflow", &poll.protocol, poll.page, Some(&poll.request), Some(registration)).await?;

@@ -336,14 +336,15 @@ where
             payload["timer_fired_sequence"] = json!(fire);
             payload["timer_id"] = json!(wait.timer_id().ok_or_else(mismatch)?);
         }
+        let task_payload = DB::document_row(task, "payload")?;
         if decision.satisfied && super::condition_resolution_clock::marked(&opening.payload) {
-            let task_payload = DB::document_row(task, "payload")?;
             if let Some(clock) = super::condition_resolution_clock::claimed_candidate(&task_payload, &wait.id) {
                 payload[super::condition_resolution_clock::CLOCK] = clock.clone();
             }
         }
         let event = if decision.satisfied { "ConditionWaitSatisfied" } else { "ConditionWaitTimedOut" };
-        Self::append(tx, run_id, event, payload, Some(task_id), None).await?;
+        let turn = task_payload[super::workflow_turns::CLAIM_ORDINAL].as_i64().filter(|_| !decision.satisfied);
+        Self::append_turn_application(tx, run_id, task_id, turn, event, payload, None).await?;
         let winner = Self::claim_wait_selection(tx, run_id, &group, "condition", &wait.id, event).await?;
         if timeout.is_none() {
             Self::cancel_wait_timeout(tx, run_id,

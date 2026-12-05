@@ -248,6 +248,7 @@ pub(super) trait Backend: Database {
     type EncodedFloat: for<'q> Encode<'q, Self> + Type<Self> + Send + Sync + 'static;
     type EncodedFlag: for<'q> Encode<'q, Self> + Type<Self> + Send + Sync + 'static;
     const HISTORY_PAGE: &str;
+    const WORKFLOW_TURN_SIGNAL_SQL: &str;
     // Multi-statement reads that must observe one committed state. SQLite's
     // deferred read transaction already keeps one WAL snapshot.
     const READ_SNAPSHOT_BEGIN: &str = "BEGIN";
@@ -284,7 +285,7 @@ pub(super) trait Backend: Database {
         AND json_typeof(payload->'activity_execution_id')='string' AND payload->>'activity_execution_id'=$2 \
         AND payload #>> '{progress,details}' IS NOT NULL ORDER BY sequence DESC LIMIT 1";
     const HISTORY_EXTERNAL_PAYLOAD_QUERIES: [[&str; 2]; 2] = history_payload_reference_queries!("h.payload->'result'->'external_payload'->>'reference_id'");
-    const ACTIVITY_RESULT_EVENT_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','ActivityStarted','ActivityHeartbeatRecorded','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityTimedOut','ActivityCancelled') AND (payload->>'activity_execution_id'=$2 OR payload->'activity'->>'id'=$3) ORDER BY sequence DESC LIMIT 1";
+    const ACTIVITY_RESULT_EVENT_SQL: &str = "SELECT id,sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','ActivityStarted','ActivityHeartbeatRecorded','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityTimedOut','ActivityCancelled') AND (payload->>'activity_execution_id'=$2 OR payload->'activity'->>'id'=$3) ORDER BY sequence DESC LIMIT 1";
     const EXTERNAL_PAYLOAD_BYTES: &str = "SELECT CAST(COALESCE(SUM(size_bytes),0) AS BIGINT) FROM runtime_external_payloads WHERE namespace=$1";
     const VISIBILITY_PAGE: &str = super::visibility::VISIBILITY_PAGE;
     const WORKER_REGISTRATION_SQL: &str = super::store::WORKER_REGISTRATION_SQL;
@@ -295,6 +296,8 @@ pub(super) trait Backend: Database {
     const POLL_RECEIPT_CLEANUP_SQL: &str = super::store::POLL_RECEIPT_CLEANUP_SQL;
     const TIMER_TASK_SQL: &str;
     const TIMER_SCHEDULE_SQL: &str = "SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='TimerScheduled' AND payload->>'timer_id'=$2 ORDER BY sequence DESC LIMIT 1";
+    const WORKFLOW_TURN_TIMER_SQL: &str = "SELECT e.id,e.sequence,e.payload,i.turn_sequence FROM workflow_history_events e LEFT JOIN dw_workflow_turn_inputs i ON i.workflow_run_id=e.workflow_run_id AND i.history_sequence=e.sequence WHERE e.workflow_run_id=$1 AND e.event_type='TimerFired' AND e.payload->>'timer_id'=$2 ORDER BY e.sequence LIMIT 2";
+    const WORKFLOW_TURN_TRACKING_SQL: &str = "SELECT 1 FROM dw_workflow_turns WHERE workflow_run_id=$1 UNION ALL SELECT 1 FROM workflow_tasks WHERE workflow_run_id=$2 AND task_type='workflow' AND json_typeof(payload->'_server_workflow_turn_enrollment')='boolean' AND payload->>'_server_workflow_turn_enrollment'='true' LIMIT 1";
     const CANCEL_TIMER_TASK_SQL: &str = "UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL WHERE workflow_run_id=$1 AND task_type='timer' AND status IN ('ready','leased') AND payload->>'timer_id'=$2";
     /// The history sequence of a signal's `SignalReceived` event.
     const SIGNAL_RECEIVED_SEQUENCE_SQL: &str = "SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='SignalReceived' AND payload->>'signal_id'=$2 ORDER BY sequence LIMIT 1";
@@ -524,7 +527,7 @@ SELECT id,ordinal FROM ordinals WHERE position IS NOT ordinal ORDER BY ordinal L
         AND json_extract(payload,'$.activity_execution_id') COLLATE BINARY=$2 \
         AND json_type(payload,'$.progress.details')<>'null' ORDER BY sequence DESC LIMIT 1";
     const HISTORY_EXTERNAL_PAYLOAD_QUERIES: [[&str; 2]; 2] = history_payload_reference_queries!("json_extract(h.payload,'$.result.external_payload.reference_id') COLLATE BINARY");
-    const ACTIVITY_RESULT_EVENT_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','ActivityStarted','ActivityHeartbeatRecorded','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityTimedOut','ActivityCancelled') AND (json_extract(payload,'$.activity_execution_id') COLLATE BINARY=$2 OR json_extract(payload,'$.activity.id') COLLATE BINARY=$3) ORDER BY sequence DESC LIMIT 1";
+    const ACTIVITY_RESULT_EVENT_SQL: &str = "SELECT id,sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','ActivityStarted','ActivityHeartbeatRecorded','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityTimedOut','ActivityCancelled') AND (json_extract(payload,'$.activity_execution_id') COLLATE BINARY=$2 OR json_extract(payload,'$.activity.id') COLLATE BINARY=$3) ORDER BY sequence DESC LIMIT 1";
     const QUERY_CACHE_SCAN: &str = "SELECT \"key\",value,expiration FROM dw_query_cache WHERE \"key\" LIKE 'dw-native-query:%' AND json_extract(value,'$.namespace')=$1 ORDER BY \"key\" LIMIT 65";
     const SESSION_RUNNING_ATTEMPTS: &str = "SELECT COUNT(*) FROM activity_attempts p JOIN activity_executions e ON e.id=p.activity_execution_id JOIN workflow_tasks t ON t.id=p.workflow_task_id WHERE t.namespace=$1 AND p.status='running' AND p.lease_expires_at>$2 AND p.lease_owner=$3 AND json_extract(e.activity_options,'$.worker_session.session_id')=$4 AND p.workflow_task_id<>$5";
     const POLL_WAKE_TASKS_SQL: &str = r#"
@@ -570,6 +573,8 @@ ORDER BY t.available_order,t.id LIMIT 100
     type EncodedDocument = String;
     const TIMER_TASK_SQL: &str = "SELECT id,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='timer' AND status='ready' AND json_extract(payload,'$.timer_id')=$2 AND namespace=$3";
     const TIMER_SCHEDULE_SQL: &str = "SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='TimerScheduled' AND json_extract(payload,'$.timer_id')=$2 ORDER BY sequence DESC LIMIT 1";
+    const WORKFLOW_TURN_TIMER_SQL: &str = "SELECT e.id,e.sequence,e.payload,i.turn_sequence FROM workflow_history_events e LEFT JOIN dw_workflow_turn_inputs i ON i.workflow_run_id=e.workflow_run_id AND i.history_sequence=e.sequence WHERE e.workflow_run_id=$1 AND e.event_type='TimerFired' AND json_extract(e.payload,'$.timer_id')=$2 ORDER BY e.sequence LIMIT 2";
+    const WORKFLOW_TURN_TRACKING_SQL: &str = "SELECT 1 FROM dw_workflow_turns WHERE workflow_run_id=$1 UNION ALL SELECT 1 FROM workflow_tasks WHERE workflow_run_id=$2 AND task_type='workflow' AND json_type(payload,'$._server_workflow_turn_enrollment')='true' LIMIT 1";
     const CANCEL_TIMER_TASK_SQL: &str = "UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL WHERE workflow_run_id=$1 AND task_type='timer' AND status IN ('ready','leased') AND json_extract(payload,'$.timer_id')=$2";
     const SIGNAL_RECEIVED_SEQUENCE_SQL: &str = "SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='SignalReceived' AND json_extract(payload,'$.signal_id')=$2 ORDER BY sequence LIMIT 1";
     const ORDERED_CONDITION_HISTORY: &str = "SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ConditionWaitOpened' AND json_extract(payload,'$.condition_wait_input_order')='durable_receipt_order' LIMIT 1";
@@ -584,7 +589,8 @@ ORDER BY t.available_order,t.id LIMIT 100
         "substr(c.payload,1,30) COLLATE BINARY='dw-native-external-payload-v1:'",
         "substr(c.payload,1,23) COLLATE BINARY='dw-external-payload:v1:'"
     );
-    const HISTORY_PAGE: &str = "SELECT * FROM (SELECT *,SUM(length(CAST(payload AS BLOB))) OVER (ORDER BY sequence) AS page_bytes FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 ORDER BY sequence LIMIT $3) AS page WHERE page_bytes<=8388608 ORDER BY sequence";
+    const WORKFLOW_TURN_SIGNAL_SQL: &str = "SELECT s.workflow_sequence FROM workflow_signal_records s WHERE s.workflow_run_id=$1 AND s.id=$2 AND s.workflow_sequence IS NOT NULL AND EXISTS (SELECT 1 FROM dw_workflow_turn_inputs i JOIN workflow_history_events e ON e.workflow_run_id=i.workflow_run_id AND e.sequence=i.history_sequence WHERE i.workflow_run_id=s.workflow_run_id AND i.history_sequence<=$3 AND i.turn_sequence<=$4 AND ((e.event_type='SignalApplied' AND e.workflow_command_id=s.workflow_command_id) OR (e.event_type='ConditionWaitSatisfied' AND json_extract(e.payload,'$.workflow_signal_id')=s.id)))";
+    const HISTORY_PAGE: &str = "SELECT * FROM (SELECT *,SUM(length(CAST(payload AS BLOB))) OVER (ORDER BY sequence) AS page_bytes FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 ORDER BY sequence LIMIT $4) AS page WHERE page_bytes<=8388608 ORDER BY sequence";
     // Normalize only the two supported UTC storage shapes. Removing trailing
     // fractional zeros preserves exact decimal ordering, including earlier
     // native precision; SQLite's floating-point date functions are avoided.
@@ -713,7 +719,8 @@ impl Backend for Postgres {
     type EncodedOptionalTime = Option<NaiveDateTime>;
     type EncodedDocument = PostgresDocument;
     const TIMER_TASK_SQL: &str = "SELECT id,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='timer' AND status='ready' AND payload->>'timer_id'=$2 AND namespace=$3";
-    const HISTORY_PAGE: &str = "SELECT * FROM (SELECT *,SUM(octet_length(payload::text)) OVER (ORDER BY sequence) AS page_bytes FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 ORDER BY sequence LIMIT $3) AS page WHERE page_bytes<=8388608 ORDER BY sequence";
+    const WORKFLOW_TURN_SIGNAL_SQL: &str = "SELECT s.workflow_sequence FROM workflow_signal_records s WHERE s.workflow_run_id=$1 AND s.id=$2 AND s.workflow_sequence IS NOT NULL AND EXISTS (SELECT 1 FROM dw_workflow_turn_inputs i JOIN workflow_history_events e ON e.workflow_run_id=i.workflow_run_id AND e.sequence=i.history_sequence WHERE i.workflow_run_id=s.workflow_run_id AND i.history_sequence<=$3 AND i.turn_sequence<=$4 AND ((e.event_type='SignalApplied' AND e.workflow_command_id=s.workflow_command_id) OR (e.event_type='ConditionWaitSatisfied' AND e.payload->>'workflow_signal_id'=s.id)))";
+    const HISTORY_PAGE: &str = "SELECT * FROM (SELECT *,SUM(octet_length(payload::text)) OVER (ORDER BY sequence) AS page_bytes FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 ORDER BY sequence LIMIT $4) AS page WHERE page_bytes<=8388608 ORDER BY sequence";
     fn bind_time(time: DateTime<Utc>) -> NaiveDateTime {
         time.naive_utc()
     }
@@ -911,7 +918,7 @@ impl Backend for MySql {
         AND CAST(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.activity_execution_id')) AS BINARY)=CAST($2 AS BINARY) \
         AND JSON_TYPE(JSON_EXTRACT(payload,'$.progress.details'))<>'NULL' ORDER BY sequence DESC LIMIT 1";
     const HISTORY_EXTERNAL_PAYLOAD_QUERIES: [[&str; 2]; 2] = history_payload_reference_queries!("CAST(JSON_UNQUOTE(JSON_EXTRACT(h.payload,'$.result.external_payload.reference_id')) AS BINARY)");
-    const ACTIVITY_RESULT_EVENT_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE CAST(workflow_run_id AS BINARY)=CAST(? AS BINARY) AND event_type IN ('ActivityScheduled','ActivityStarted','ActivityHeartbeatRecorded','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityTimedOut','ActivityCancelled') AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.activity_execution_id')) AS BINARY)=CAST(? AS BINARY) OR CAST(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.activity.id')) AS BINARY)=CAST(? AS BINARY)) ORDER BY sequence DESC LIMIT 1";
+    const ACTIVITY_RESULT_EVENT_SQL: &str = "SELECT id,sequence,event_type,payload FROM workflow_history_events WHERE CAST(workflow_run_id AS BINARY)=CAST(? AS BINARY) AND event_type IN ('ActivityScheduled','ActivityStarted','ActivityHeartbeatRecorded','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityTimedOut','ActivityCancelled') AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.activity_execution_id')) AS BINARY)=CAST(? AS BINARY) OR CAST(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.activity.id')) AS BINARY)=CAST(? AS BINARY)) ORDER BY sequence DESC LIMIT 1";
     const QUERY_CACHE_SCAN: &str = "SELECT `key`,value,expiration FROM dw_query_cache WHERE `key` LIKE 'dw-native-query:%' AND BINARY JSON_UNQUOTE(JSON_EXTRACT(value,'$.namespace'))=BINARY ? ORDER BY `key` LIMIT 65";
     const EXTERNAL_PAYLOAD_BYTES: &str = "SELECT CAST(COALESCE(SUM(size_bytes),0) AS SIGNED) FROM runtime_external_payloads WHERE namespace=$1";
     const MEMO_UPSERT: &str = "INSERT INTO workflow_memos(workflow_run_id,workflow_instance_id,`key`,value,upserted_at_sequence,inherited_from_parent,created_at,updated_at,portable_value,portable_value_sequence) VALUES ($1,$2,$3,$4,$5,false,$6,$7,$8,$9) ON DUPLICATE KEY UPDATE value=VALUES(value),upserted_at_sequence=VALUES(upserted_at_sequence),inherited_from_parent=false,updated_at=VALUES(updated_at),portable_value=VALUES(portable_value),portable_value_sequence=VALUES(portable_value_sequence)";
@@ -955,6 +962,8 @@ impl Backend for MySql {
     const TASK_KIND_CURSOR_LOCK: &str = "INSERT INTO workflow_task_poll_cursors(namespace,task_queue,next_task_kind,created_at,updated_at) VALUES ($1,$2,'update_validation',$3,$4) ON DUPLICATE KEY UPDATE next_task_kind=next_task_kind";
     const TIMER_TASK_SQL: &str = "SELECT id,payload FROM workflow_tasks WHERE workflow_run_id=? AND task_type='timer' AND status='ready' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.timer_id'))=? AND BINARY namespace=BINARY ?";
     const TIMER_SCHEDULE_SQL: &str = "SELECT payload FROM workflow_history_events WHERE workflow_run_id=? AND event_type='TimerScheduled' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.timer_id'))=? ORDER BY sequence DESC LIMIT 1";
+    const WORKFLOW_TURN_TIMER_SQL: &str = "SELECT e.id,e.sequence,e.payload,i.turn_sequence FROM workflow_history_events e LEFT JOIN dw_workflow_turn_inputs i ON i.workflow_run_id=e.workflow_run_id AND i.history_sequence=e.sequence WHERE e.workflow_run_id=? AND e.event_type='TimerFired' AND BINARY JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.timer_id'))=BINARY ? ORDER BY e.sequence LIMIT 2";
+    const WORKFLOW_TURN_TRACKING_SQL: &str = "SELECT 1 FROM dw_workflow_turns WHERE workflow_run_id=? UNION ALL SELECT 1 FROM workflow_tasks WHERE workflow_run_id=? AND task_type='workflow' AND JSON_TYPE(JSON_EXTRACT(payload,'$._server_workflow_turn_enrollment'))='BOOLEAN' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$._server_workflow_turn_enrollment'))='true' LIMIT 1";
     const CANCEL_TIMER_TASK_SQL: &str = "UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL WHERE workflow_run_id=? AND task_type='timer' AND status IN ('ready','leased') AND BINARY JSON_UNQUOTE(JSON_EXTRACT(payload,'$.timer_id'))=BINARY ?";
     const SIGNAL_RECEIVED_SEQUENCE_SQL: &str = "SELECT sequence FROM workflow_history_events WHERE workflow_run_id=? AND event_type='SignalReceived' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.signal_id'))=? ORDER BY sequence LIMIT 1";
     const ORDERED_CONDITION_HISTORY: &str = "SELECT 1 FROM workflow_history_events WHERE workflow_run_id=? AND event_type='ConditionWaitOpened' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.condition_wait_input_order'))='durable_receipt_order' LIMIT 1";
@@ -973,7 +982,8 @@ impl Backend for MySql {
     // First use the preserved run/sequence index to materialize only IDs and
     // byte counts for this bounded page. Sorting JSON payloads in the window
     // exhausts MySQL's default sort buffer before the size rejection can run.
-    const HISTORY_PAGE: &str = "SELECT h.* FROM (SELECT id,sequence,SUM(payload_bytes) OVER (ORDER BY sequence) AS page_bytes FROM (SELECT id,sequence,LENGTH(CAST(payload AS CHAR CHARACTER SET utf8mb4)) AS payload_bytes FROM workflow_history_events FORCE INDEX (workflow_history_events_workflow_run_id_sequence_unique) WHERE workflow_run_id=? AND sequence>? ORDER BY sequence LIMIT ?) AS sizes) AS page JOIN workflow_history_events h ON h.id=page.id WHERE page.page_bytes<=8388608 ORDER BY page.sequence";
+    const WORKFLOW_TURN_SIGNAL_SQL: &str = "SELECT s.workflow_sequence FROM workflow_signal_records s WHERE s.workflow_run_id=? AND s.id=? AND s.workflow_sequence IS NOT NULL AND EXISTS (SELECT 1 FROM dw_workflow_turn_inputs i JOIN workflow_history_events e ON e.workflow_run_id=i.workflow_run_id AND e.sequence=i.history_sequence WHERE i.workflow_run_id=s.workflow_run_id AND i.history_sequence<=? AND i.turn_sequence<=? AND ((e.event_type='SignalApplied' AND e.workflow_command_id=s.workflow_command_id) OR (e.event_type='ConditionWaitSatisfied' AND JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.workflow_signal_id'))=s.id)))";
+    const HISTORY_PAGE: &str = "SELECT h.* FROM (SELECT id,sequence,SUM(payload_bytes) OVER (ORDER BY sequence) AS page_bytes FROM (SELECT id,sequence,LENGTH(CAST(payload AS CHAR CHARACTER SET utf8mb4)) AS payload_bytes FROM workflow_history_events FORCE INDEX (workflow_history_events_workflow_run_id_sequence_unique) WHERE workflow_run_id=? AND sequence>? AND sequence<=? ORDER BY sequence LIMIT ?) AS sizes) AS page JOIN workflow_history_events h ON h.id=page.id WHERE page.page_bytes<=8388608 ORDER BY page.sequence";
     const WORKER_REGISTRATION_SQL: &str = "INSERT INTO workflow_worker_registrations(namespace,worker_id,task_queue,runtime,sdk_version,build_id,supported_workflow_types,supported_activity_types,capabilities,capability_manifest,last_heartbeat_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE task_queue=VALUES(task_queue),runtime=VALUES(runtime),sdk_version=VALUES(sdk_version),build_id=VALUES(build_id),supported_workflow_types=VALUES(supported_workflow_types),supported_activity_types=VALUES(supported_activity_types),capabilities=VALUES(capabilities),capability_manifest=VALUES(capability_manifest),last_heartbeat_at=VALUES(last_heartbeat_at),updated_at=VALUES(updated_at)";
     // MySQL quotes the reserved `key` column with backticks.
     const MEMO_REDRIVE_COPY: &str = memo_redrive_copy!("`key`");
@@ -984,6 +994,9 @@ impl Backend for MySql {
         if !sql.contains('$')
             || sql == Self::TIMER_TASK_SQL
             || sql == Self::TIMER_SCHEDULE_SQL
+            || sql == Self::WORKFLOW_TURN_TIMER_SQL
+            || sql == Self::WORKFLOW_TURN_SIGNAL_SQL
+            || sql == Self::WORKFLOW_TURN_TRACKING_SQL
             || sql == Self::SIGNAL_RECEIVED_SEQUENCE_SQL
             || sql == Self::RANGE_REPAIR_TASK_SQL
             || sql == Self::SELECTION_RESOLUTION_SQL

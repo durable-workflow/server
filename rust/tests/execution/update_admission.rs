@@ -30,6 +30,50 @@ fn event_types(history: &Value) -> Vec<String> {
         .map(|event| event["event_type"].as_str().unwrap().to_owned()).collect()
 }
 
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn tracked_turns_record_successful_and_failed_update_applications() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_turn_recording();
+    let app = router(runtime.clone());
+    let workflow = "tracked-updates";
+    let worker = "update-worker";
+    update_worker(&app, worker).await;
+    let run = start(&app, workflow).await;
+    open_update_wait(&app, worker).await;
+    let mut expected = Vec::new();
+    for (index, event_kind) in ["UpdateApplied", "UpdateCompleted"].into_iter().enumerate() {
+        let accepted = update(&app, workflow, 1).await;
+        assert_eq!(accepted.0, StatusCode::ACCEPTED, "{}", accepted.1);
+        let update_id = &accepted.1["update_id"];
+        let task = poll(&app, worker, "workflow").await;
+        assert_eq!(&task["workflow_update_id"], update_id);
+        assert_eq!(turn_inputs(&database).await, expected);
+        let command = if event_kind == "UpdateApplied" {
+            json!({"type":"complete_update","update_id":update_id,"result":envelope(Payload::Long(1))})
+        } else {
+            json!({"type":"fail_update","update_id":update_id,"message":"Update rejected by the workflow"})
+        };
+        let (status, result) = finish_task(&app, &task, json!([command.clone()])).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let application = history.as_array().unwrap().iter()
+            .find(|event| event["event_type"] == event_kind && event["payload"]["update_id"] == *update_id)
+            .unwrap_or_else(|| panic!("no {event_kind} for {update_id}: {history}"));
+        if event_kind == "UpdateCompleted" {
+            assert!(application["payload"]["failure_id"].is_string(), "{application}");
+        }
+        expected.push((application["sequence"].to_string(), (index + 2).to_string()));
+        assert_eq!(turn_inputs(&database).await, expected);
+        let (status, replay) = finish_task(&app, &task, json!([command])).await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["recorded"], false);
+        assert_eq!(turn_inputs(&database).await, expected);
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
 #[tokio::test]
 async fn updates_admitted_during_open_tasks_follow_their_completion_in_order() {
     let database = TestDatabase::new().await;
@@ -165,6 +209,52 @@ async fn a_waiting_acknowledgement_delivers_a_pending_update() {
     assert_eq!(delivered["task_id"], next);
     assert_eq!(delivered["workflow_update_id"], accepted.1["update_id"], "{delivered}");
     complete_update(&app, &delivered, &accepted.1["update_id"], 4).await;
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn tracked_waiting_acknowledgement_preserves_distinct_turns_at_equal_cuts() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_turn_recording();
+    let app = router(runtime.clone());
+    let worker = "equal-cut-worker";
+    let workflow = "tracked-equal-cuts";
+    update_worker(&app, worker).await;
+    let run = start(&app, workflow).await;
+    let (status, accepted) = update(&app, workflow, 4).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let prefix = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let cut = &prefix.as_array().unwrap().last().unwrap()["sequence"];
+    let first = poll(&app, worker, "workflow").await;
+    assert_eq!(first["workflow_task_turn"], json!({"turn_sequence":1,"history_start_sequence":cut,"history_end_sequence":null}));
+    let (status, acknowledged) = request(&app, "POST",
+        &format!("/api/worker/workflow-tasks/{}/fail", first["task_id"].as_str().unwrap()),
+        json!({"lease_owner":first["lease_owner"],"workflow_task_attempt":first["workflow_task_attempt"],
+            "failure":{"type":"WorkflowTaskWaitingForHistory","message":"history is not ready yet"}})).await;
+    assert_eq!(status, StatusCode::OK, "{acknowledged}");
+    assert_eq!(acknowledged["outcome"], "waiting_for_history");
+    let second = poll(&app, worker, "workflow").await;
+    assert_eq!(second["task_id"], acknowledged["next_task_id"]);
+    assert_eq!(second["workflow_update_id"], accepted["update_id"]);
+    assert_eq!(second["workflow_task_turn"], json!({"turn_sequence":2,"history_start_sequence":cut,"history_end_sequence":null}));
+    assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, prefix);
+    let path = format!("/api/worker/workflow-tasks/{}/history", second["task_id"].as_str().unwrap());
+    let mut page_request = json!({"lease_owner":second["lease_owner"],"workflow_task_attempt":second["workflow_task_attempt"],"history_page_size":1});
+    let (status, page) = request(&app, "POST", &path, page_request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["workflow_task_turns"], json!([{"turn_sequence":1,"history_start_sequence":cut,"history_end_sequence":cut}]));
+    page_request["next_history_page_token"] = page["next_history_page_token"].clone();
+    let (status, page) = request(&app, "POST", &path, page_request).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["workflow_task_turns"], json!([second["workflow_task_turn"]]));
+    let cuts = text_rows(&database,
+        "SELECT CAST(history_start_sequence AS TEXT),CAST(history_end_sequence AS TEXT) FROM dw_workflow_turns WHERE turn_sequence=1",
+        "SELECT history_start_sequence::text,history_end_sequence::text FROM dw_workflow_turns WHERE turn_sequence=1",
+        "SELECT CAST(history_start_sequence AS CHAR),CAST(history_end_sequence AS CHAR) FROM dw_workflow_turns WHERE turn_sequence=1").await;
+    assert_eq!(cuts, [(cut.to_string(), cut.to_string())]);
+    complete_update(&app, &second, &accepted["update_id"], 4).await;
     runtime.close().await;
     database.remove().await;
 }

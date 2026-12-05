@@ -24,6 +24,7 @@ pub(super) enum Operation<'a> {
     SignalWithStart(&'a str),
     Query(&'a str),
     ImportEmbeddedV2,
+    ImportHistoryV3,
     ImportWaterlineV1,
 }
 
@@ -149,6 +150,7 @@ impl Operation<'_> {
             ),
             // PHP defines no contract for the import, so its defaults apply.
             Self::ImportEmbeddedV2 => ("import_embedded_v2", &[], &[]),
+            Self::ImportHistoryV3 => ("import_history_v3", &[], &["status"]),
             Self::ImportWaterlineV1 => ("import_waterline_v1", &[], &["status", "identity"]),
         };
         let mut metadata = json!({"schema":"durable-workflow.v2.control-plane-response", "version":1,
@@ -358,7 +360,7 @@ impl Operation<'_> {
                  unknown_signal invalid_signal_arguments structural_limit_exceeded runtime_reserved_signal \
                  request_id_conflict request_id_ambiguous v1_projection_read_only",
             ),
-            Self::List | Self::VersionUsage | Self::ListRuns | Self::Describe | Self::Observe | Self::Debug | Self::ImportEmbeddedV2 => return None,
+            Self::List | Self::VersionUsage | Self::ListRuns | Self::Describe | Self::Observe | Self::Debug | Self::ImportEmbeddedV2 | Self::ImportHistoryV3 => return None,
         })
     }
 }
@@ -373,6 +375,7 @@ pub(super) async fn admission_response(request: Request, mut body: Value) -> Val
     let segments: Vec<_> = path.trim_start_matches('/').split('/').collect();
     let operation = match (request.method().as_str(), segments.as_slice()) {
         ("POST", ["api", "workflows", "import", "embedded-v2"]) => Operation::ImportEmbeddedV2,
+        ("POST", ["api", "workflows", "import", "history"]) => Operation::ImportHistoryV3,
         ("POST", ["api", "workflows", "import", "waterline-v1"]) => Operation::ImportWaterlineV1,
         ("POST", ["api", "workflows"]) => Operation::Start,
         ("POST", ["api", "workflows", _, "signal", name])

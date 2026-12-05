@@ -321,6 +321,41 @@ impl Runtime {
         self.structural = limits;
         self
     }
+    /// Exercise the internal producer before publishing worker protocol support.
+    #[cfg(debug_assertions)]
+    pub fn with_workflow_turn_recording(self) -> Self {
+        self.with_workflow_turn_mode(super::workflow_turns::Mode::Fixture)
+    }
+    /// Qualify the wire behavior with runs enrolled regardless of the cohort.
+    #[cfg(debug_assertions)]
+    pub fn with_workflow_turn_negotiation(self) -> Self {
+        self.with_workflow_turn_mode(super::workflow_turns::Mode::Negotiated)
+    }
+    /// Replay and advance runs that already use the logical turn format.
+    /// New runs keep the legacy format until enrollment is enabled.
+    pub fn with_workflow_turn_replay(self) -> Self {
+        self.with_workflow_turn_mode(super::workflow_turns::Mode::Replay)
+    }
+    /// Enroll new runs when every live workflow poller on their queue can replay turns.
+    pub fn with_workflow_turn_rollout(self) -> Self {
+        self.with_workflow_turn_mode(super::workflow_turns::Mode::Rolling)
+    }
+    fn with_workflow_turn_mode(mut self, mode: super::workflow_turns::Mode) -> Self {
+        let storage = match &*self.storage {
+            Storage::Sqlite(store) => Storage::Sqlite(store.with_workflow_turn_mode(mode)),
+            Storage::Postgres(store) => Storage::Postgres(store.with_workflow_turn_mode(mode)),
+            Storage::MySql(store) => Storage::MySql(store.with_workflow_turn_mode(mode)),
+        };
+        self.storage = Arc::new(storage);
+        self
+    }
+    pub(super) fn workflow_turn_negotiation(&self) -> bool {
+        match &*self.storage {
+            Storage::Sqlite(store) => store.workflow_turn_mode.negotiates(),
+            Storage::Postgres(store) => store.workflow_turn_mode.negotiates(),
+            Storage::MySql(store) => store.workflow_turn_mode.negotiates(),
+        }
+    }
     /// Allow new ordered waits on workflow tasks claimed by this runtime.
     /// Existing marked waits remain replayable with the setting disabled.
     pub fn with_ordered_condition_wait_authoring(mut self, enabled: bool) -> Self {
@@ -644,6 +679,8 @@ impl Runtime {
     }
     delegate!(initialize_namespace_registry() -> Result<()>);
     delegate!(namespace_exists(name: &str) -> Result<bool>);
+    delegate!(list_staged_workflow_patches(queue: &str) -> Result<Value>);
+    delegate!(update_staged_workflow_patch(queue: &str, change_id: &str, operation: super::staged_patch_rollouts::Operation, actor: Value) -> Result<Value>);
     delegate!(list_namespaces() -> Result<Value>);
     delegate!(describe_namespace(name: &str) -> Result<Value>);
     delegate!(operator_metrics(config: &super::operator_metrics::MetricsConfig) -> Result<Value>);
@@ -1638,7 +1675,7 @@ impl Runtime {
             Storage::MySql(store) => store.update_validation_poll(worker_id, task_queue, timeout).await?,
         };
         let task = match leased {
-            Some(task_id) => Some(self.update_validation_task(&task_id).await?),
+            Some(claim) => Some(self.update_validation_task(&claim.task_id, claim.attempt).await?),
             None => None,
         };
         let status = if task.is_some() { "leased" } else { "empty" };
@@ -1656,20 +1693,20 @@ impl Runtime {
     }
     /// A leased validation task as a worker receives it, with the run's
     /// replay bundle.
-    async fn update_validation_task(&self, task_id: &str) -> Result<Value> {
+    async fn update_validation_task(&self, task_id: &str, attempt: i64) -> Result<Value> {
         let task = match &*self.storage {
-            Storage::Sqlite(store) => store.update_validation_payload(task_id).await?,
-            Storage::Postgres(store) => store.update_validation_payload(task_id).await?,
-            Storage::MySql(store) => store.update_validation_payload(task_id).await?,
+            Storage::Sqlite(store) => store.update_validation_payload(task_id, attempt).await?,
+            Storage::Postgres(store) => store.update_validation_payload(task_id, attempt).await?,
+            Storage::MySql(store) => store.update_validation_payload(task_id, attempt).await?,
         };
         self.with_validation_history(task).await
     }
 
     async fn with_validation_history(&self, mut task: Value) -> Result<Value> {
-        if task.get("history_events").is_some()
+        if task.get("history_events").is_some() && task.get("workflow_task_turns").is_none()
             && let (Some(workflow_id), Some(run_id)) = (task["workflow_id"].as_str(), task["run_id"].as_str())
         {
-            let export = self.history_bundle(&workflow_id.to_owned(), &run_id.to_owned(), false).await?;
+            let export = self.history_bundle(workflow_id, run_id, false, super::history_export::Revision::Legacy).await?;
             task["history_export"] = export;
         }
         Ok(task)
@@ -1680,9 +1717,16 @@ impl Runtime {
         let kinds = super::update_validation::task_kinds(&body)?;
         let pages = self.history_pages();
         let wait = self.worker_poll_wait();
-        let mark = super::carried_polls::workflow_answer;
+        let mark = |answer: Value| -> Result<Value> {
+            if self.workflow_turn_negotiation() && answer["task"]["workflow_task_turn"].is_object()
+                && protocol_version.trim() != super::workflow_turns::PROTOCOL_VERSION
+            {
+                return Err(refuse(StatusCode::CONFLICT, "workflow_task_turns_required"));
+            }
+            Ok(super::carried_polls::workflow_answer(answer))
+        };
         if kinds == ["workflow"] {
-            return self.poll_with_pages(body, "workflow", protocol_version, pages, wait).await.map(mark);
+            return self.poll_with_pages(body, "workflow", protocol_version, pages, wait).await.and_then(mark);
         }
         let timeout = match body.get("timeout_seconds") {
             None | Some(Value::Null) => wait,
@@ -1697,9 +1741,9 @@ impl Runtime {
             Storage::MySql(store) => store.multiplexed_poll(&body, &kinds, protocol_version, pages, timeout, wait).await?,
         };
         match leased {
-            super::update_validation::Leased::Workflow(answer) => Ok(mark(answer)),
-            super::update_validation::Leased::Validation(task_id) => {
-                let mut task = self.update_validation_task(&task_id).await?;
+            super::update_validation::Leased::Workflow(answer) => mark(answer),
+            super::update_validation::Leased::Validation(task_id, attempt) => {
+                let mut task = self.update_validation_task(&task_id, attempt).await?;
                 // The multiplexed poll's history paging field.
                 task["next_history_page_token"] = Value::Null;
                 Ok(json!({"task":task,"poll_status":"leased","server_capabilities":super::store::capabilities()}))
@@ -1817,6 +1861,14 @@ impl Runtime {
             Storage::MySql(store) => store.poll_query(body, &self.queries).await,
         }
     }
+
+    pub(crate) async fn release_unsupported_query_patch(&self, task_id: &str, body: Value) -> Result<Value> {
+        match &*self.storage {
+            Storage::Sqlite(store) => store.release_unsupported_query_patch(task_id, &body, &self.queries).await,
+            Storage::Postgres(store) => store.release_unsupported_query_patch(task_id, &body, &self.queries).await,
+            Storage::MySql(store) => store.release_unsupported_query_patch(task_id, &body, &self.queries).await,
+        }
+    }
     pub(crate) async fn query_status(&self, id: &str, owner: &str, attempt: i64) -> Result<Value> {
         match &*self.storage {
             Storage::Sqlite(store) => store.query_status(id, owner, attempt, &self.queries).await,
@@ -1919,16 +1971,17 @@ impl Runtime {
         ) -> Result<(Vec<Value>, Vec<Value>)>
     );
     /// `HistoryController::export`: one run's replay bundle.
-    pub(crate) async fn history_export(&self, workflow_id: &str, run_id: &str) -> Result<Value> {
-        self.history_bundle(workflow_id, run_id, true).await
+    pub(crate) async fn history_export(&self, workflow_id: &str, run_id: &str, revision: Option<&str>) -> Result<Value> {
+        let revision = super::history_export::Revision::requested(revision)?;
+        self.history_bundle(workflow_id, run_id, true, revision).await
     }
     /// One run's replay bundle, signed when asked and configured.
     /// `HistoryExport::forRun` itself, as replay tasks carry it, is unsigned.
-    async fn history_bundle(&self, workflow_id: &str, run_id: &str, signed: bool) -> Result<Value> {
+    async fn history_bundle(&self, workflow_id: &str, run_id: &str, signed: bool, revision: super::history_export::Revision) -> Result<Value> {
         let (mut rows, memo) = match &*self.storage {
-            Storage::Sqlite(store) => store.history_export_rows(workflow_id, run_id).await?,
-            Storage::Postgres(store) => store.history_export_rows(workflow_id, run_id).await?,
-            Storage::MySql(store) => store.history_export_rows(workflow_id, run_id).await?,
+            Storage::Sqlite(store) => store.history_export_rows(workflow_id, run_id, revision).await?,
+            Storage::Postgres(store) => store.history_export_rows(workflow_id, run_id, revision).await?,
+            Storage::MySql(store) => store.history_export_rows(workflow_id, run_id, revision).await?,
         };
         (rows.memo, rows.memo_payload) = super::memos::export(self.signal_codec.clone(), memo).await?;
         let setting = |names: [&str; 2]| {
@@ -2159,7 +2212,8 @@ impl Runtime {
             Storage::MySql(store) => store.deliver_cancellation(task_id, body, protocol, codec).await,
         }
     }
-    delegate!(task_history(task_id: &str, body: Value, pages: super::history_pages::HistoryPages) -> Result<Value>);
+    delegate!(task_history(task_id: &str, body: Value, pages: super::history_pages::HistoryPages, protocol: &str) -> Result<Value>);
+    delegate!(release_unsupported_workflow_patch(task_id: &str, body: Value) -> Result<Value>);
     pub(crate) async fn fail_workflow_task(&self, task_id: &str, body: Value) -> Result<Value> {
         let codec = self.transition_codec.clone();
         // Of the failures, only a waiting acknowledgement applies the task's

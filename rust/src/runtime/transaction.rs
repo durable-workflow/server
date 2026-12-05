@@ -71,6 +71,8 @@ pub(super) struct Transaction<'a, DB: Backend> {
     summaries: BTreeMap<String, Option<ChildSummaryChange>>,
     pub(super) workflow_poll_replayed: Option<String>,
     pub(super) history_budget: super::history_budget::Config,
+    /// The write transaction uses the same admission policy for starts and retries.
+    pub(super) workflow_turn_enrollment: super::workflow_turns::Enrollment,
     /// The namespace attempt default, read on the first unbounded activity
     /// scheduled in this transaction.
     pub(super) activity_start_to_close_default: Option<i64>,
@@ -105,6 +107,7 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
     pub(super) fn new(
         inner: sqlx::Transaction<'a, DB>,
         history_budget: super::history_budget::Config,
+        workflow_turn_enrollment: super::workflow_turns::Enrollment,
         queue_guard: Option<OwnedMutexGuard<()>>,
         history_wakes: Option<Arc<super::history_waits::HistoryWakes>>,
     ) -> Self {
@@ -114,6 +117,7 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
             summaries: BTreeMap::new(),
             workflow_poll_replayed: None,
             history_budget,
+            workflow_turn_enrollment,
             activity_start_to_close_default: None,
             meter: None,
             scope_history: None,

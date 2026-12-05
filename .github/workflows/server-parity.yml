@@ -1467,8 +1467,9 @@ jobs:
   # into an empty database on the MySQL 8.4 image the issue used. `fresh`
   # dumps a database this build bootstrapped; `repair` dumps one that the
   # published 3.35.0 image bootstrapped with terminated trigger bodies, after
-  # this build started on it once. The restored copy must pass schema-check
-  # and fire every checkpoint trigger; in `repair` 3.35.0 must accept it too.
+  # this build repairs them. The restored copy must pass schema-check and fire
+  # every checkpoint trigger. If the schema upgrades, the rollback test first
+  # restores the pre-upgrade backup for 3.35.0.
   mysql-logical-backup:
     name: mysql-logical-backup (${{ matrix.mode }})
     needs: [changes, published-sdk-adapters, native-debug-build]

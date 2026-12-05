@@ -46,12 +46,15 @@ pub(super) struct Reused {
     pub kind: String,
     pub payload: Value,
     pub recorded_at: DateTime<Utc>,
+    pub history_sequence: i64,
     pub scheduled_payload: Option<Value>,
 }
 
 /// An accepted plan.
 pub(super) struct Plan {
     pub resume: i64,
+    /// The original history event that delimits the replayed prefix.
+    pub resume_history_sequence: Option<i64>,
     pub failed_step_kind: String,
     pub reused: Vec<Reused>,
     /// A reused signal wait, completed child call, applied update, or memo
@@ -625,7 +628,8 @@ pub(super) fn plan(run: &SourceRun, events: &[Event], decodes: Decodes) -> Resul
                 fields.remove("command");
             }
             service_unqualified |= matches!(event.kind.as_str(), "MemoUpserted" | "SearchAttributesUpserted");
-            reused.push(Reused { kind: event.kind.clone(), payload, recorded_at: event.recorded_at, scheduled_payload: None });
+            reused.push(Reused { kind: event.kind.clone(), payload, recorded_at: event.recorded_at,
+                history_sequence: event.sequence, scheduled_payload: None });
             continue;
         }
         // A completed signal wait or child call is a reused step in Core's
@@ -636,7 +640,8 @@ pub(super) fn plan(run: &SourceRun, events: &[Event], decodes: Decodes) -> Resul
             children.get(&sequence).and_then(|events| events.last()).map(|event| ("ChildRunCompleted", *event))
         };
         if let Some((kind, event)) = reported {
-            reused.push(Reused { kind: kind.to_owned(), payload: event.payload.clone(), recorded_at: event.recorded_at, scheduled_payload: None });
+            reused.push(Reused { kind: kind.to_owned(), payload: event.payload.clone(), recorded_at: event.recorded_at,
+                history_sequence: event.sequence, scheduled_payload: None });
             continue;
         }
         if let Some(events) = timers.get(&sequence) {
@@ -656,7 +661,7 @@ pub(super) fn plan(run: &SourceRun, events: &[Event], decodes: Decodes) -> Resul
                 }
             }
             reused.push(Reused { kind: "TimerFired".to_owned(), payload: fired_payload, recorded_at: fired.recorded_at,
-                scheduled_payload: Some(scheduled_payload) });
+                history_sequence: fired.sequence, scheduled_payload: Some(scheduled_payload) });
             continue;
         }
         let Some(events) = activities.get(&sequence) else {
@@ -709,12 +714,18 @@ pub(super) fn plan(run: &SourceRun, events: &[Event], decodes: Decodes) -> Resul
             return Err("unavailable_activity_result");
         }
         reused.push(Reused { kind: "ActivityCompleted".to_owned(), payload: payload.clone(), recorded_at: completion.recorded_at,
-            scheduled_payload: None });
+            history_sequence: completion.sequence, scheduled_payload: None });
     }
     if failed_activity && last_activity.is_none_or(|event| event.kind != "ActivityFailed" || event.payload["sequence"].as_i64() != Some(boundary)) {
         return Err("unrecorded_failure_boundary");
     }
-    Ok(Plan { resume: boundary, failed_step_kind: failed_step_kind.to_owned(), reused, service_unqualified })
+    let resume_history_sequence = if failed_activity {
+        activities.get(&boundary).and_then(|events| events.iter().find(|event| event.kind == "ActivityScheduled"))
+            .map(|event| event.sequence)
+    } else {
+        Some(failure.sequence)
+    };
+    Ok(Plan { resume: boundary, resume_history_sequence, failed_step_kind: failed_step_kind.to_owned(), reused, service_unqualified })
 }
 
 #[cfg(test)]

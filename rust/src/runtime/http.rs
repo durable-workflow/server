@@ -28,7 +28,7 @@ pub fn router(runtime: Runtime) -> Router {
     let request_metrics = HttpRequestMetrics::new(matches!(
         std::env::var("DW_HTTP_ACCESS_LOG").as_deref(), Ok("1" | "true"),
     ));
-    Router::new()
+    let app = Router::new()
         .route("/api/health", get(health))
         .route("/api/ready", get(ready))
         .route("/api/cluster/info", get(cluster))
@@ -424,7 +424,15 @@ pub fn router(runtime: Runtime) -> Router {
         .route(
             "/api/worker/update-validation-tasks/{task_id}/reject",
             post(reject_update_validation),
-        )
+        );
+    let app = if runtime.workflow_turn_negotiation() {
+        app.route("/api/task-queues/{task_queue}/staged-workflow-patches", get(list_staged_workflow_patches).post(stage_workflow_patch))
+            .route("/api/task-queues/{task_queue}/staged-workflow-patches/activate", post(activate_workflow_patch))
+            .route("/api/workflows/import/history", post(import_history_v3))
+    } else {
+        app
+    };
+    app
         .fallback(route_fallback)
         .method_not_allowed_fallback(route_fallback)
         .layer(middleware::from_fn(super::waterline_import::read_only_guard))
@@ -659,10 +667,17 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
         .map(str::trim)
         .filter(|v| !v.is_empty());
     // The negotiated continuation contract is scoped to its task reports.
-    let continuation_request = request.method() == Method::POST
-        && path.strip_prefix("/api/worker/workflow-tasks/")
-            .and_then(|path| path.split_once('/'))
-            .is_some_and(|(task, operation)| !task.is_empty() && matches!(operation, "complete" | "fail"));
+    let task_operation = path.strip_prefix("/api/worker/workflow-tasks/")
+        .and_then(|path| path.split_once('/'))
+        .filter(|(task, _)| !task.is_empty()).map(|(_, operation)| operation);
+    let continuation_request = request.method() == Method::POST && matches!(task_operation, Some("complete" | "fail"));
+    let activity_completion = path.strip_prefix("/api/worker/activity-tasks/")
+        .and_then(|path| path.split_once('/'))
+        .is_some_and(|(task, operation)| !task.is_empty() && operation == "complete");
+    let turn_request = request.method() == Method::POST && runtime.workflow_turn_negotiation()
+        && (continuation_request || activity_completion
+            || matches!(task_operation, Some("history" | "cancellation-scopes/checkpoint"))
+            || path == "/api/worker/workflow-tasks/poll");
     let maximum_worker_minor = if continuation_request {
         super::continuations::TARGET_BUILD_PROTOCOL_MINOR
     } else {
@@ -674,7 +689,8 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
                 major == "1"
                     && !minor.is_empty()
                     && minor.bytes().all(|c| c.is_ascii_digit())
-                    && minor.parse::<u8>().is_ok_and(|n| n <= maximum_worker_minor)
+                    && minor.parse::<u8>().is_ok_and(|n| n <= maximum_worker_minor
+                        || (turn_request && n == super::workflow_turns::PROTOCOL_MINOR && v == super::workflow_turns::PROTOCOL_VERSION))
             })
         })
     } else {
@@ -1007,7 +1023,7 @@ fn exact_namespace_route(path: &str) -> Option<Allowed> {
         METRICS_PATH => READ,
         // An import writes into the requested namespace.
         "/api/external-payloads/v1" | "/api/storage/test" | "/api/workflows/import/embedded-v2"
-        | "/api/workflows/import/waterline-v1" => WRITE,
+        | "/api/workflows/import/waterline-v1" | "/api/workflows/import/history" => WRITE,
         "/api/task-queues"
         | "/api/deployments"
         | "/api/workers"
@@ -1047,6 +1063,8 @@ fn task_queue_route(rest: &str) -> Option<Allowed> {
     match rest.split('/').collect::<Vec<_>>().as_slice() {
         [queue, ..] if queue.is_empty() => None,
         [_] | [_, "build-ids" | "priority-fairness" | "activity-dispatch"] => Some(READ),
+        [_, "staged-workflow-patches"] => Some(READ_WRITE),
+        [_, "staged-workflow-patches", "activate"] => Some(WRITE),
         // Server #519: retirement inspection reads; the guarded action writes.
         [_, "retirement"] => Some(READ),
         [_, "build-ids", "promote" | "drain" | "resume"] | [_, "activity-dispatch", "pause" | "resume"] | [_, "retire"] => Some(WRITE),
@@ -1366,6 +1384,11 @@ async fn cluster(
     let structural_limits = runtime.cluster_structural_limits(&metrics_config(&runtime)).await?;
     let request_contract = super::visibility::request_contract();
     let client_compatibility = super::cluster_info::client_compatibility(&auth_composition, &request_contract);
+    let mut worker_capabilities = capabilities();
+    if runtime.workflow_turn_negotiation() {
+        worker_capabilities[super::workflow_turns::CAPABILITY] = super::workflow_turns::descriptor();
+        worker_capabilities[super::workflow_turns::PATCH_CAPABILITY] = super::workflow_turns::descriptor();
+    }
     Ok(Json(
         json!({"version": super::cluster_info::version(), "implementation": "rust", "development": super::cluster_info::build_identity().0,
         "capabilities": super::cluster_info::capabilities(), "structural_limits": structural_limits,
@@ -1375,7 +1398,7 @@ async fn cluster(
         "supported_sdk_versions": super::cluster_info::supported_sdk_versions(),
         "client_compatibility": client_compatibility,
         "control_plane": {"version": "2", "request_contract": request_contract},
-        "worker_protocol": {"version": super::WORKER_PROTOCOL_VERSION, "server_capabilities": capabilities(),
+        "worker_protocol": {"version": super::WORKER_PROTOCOL_VERSION, "server_capabilities": worker_capabilities,
             "negotiation": super::cluster_info::worker_protocol_negotiation()},
         "auth_composition_contract": auth_composition,
         "principal_attribution_contract": principal_attribution,
@@ -1518,11 +1541,32 @@ async fn import_embedded_v2(
     uri: axum::http::Uri,
     body: axum::body::Bytes,
 ) -> Result<(StatusCode, Json<Value>)> {
+    import_workflow_history(runtime, uri, body, super::history_export::Revision::Legacy).await
+}
+
+async fn import_history_v3(
+    Extension(runtime): Extension<Runtime>,
+    request: CommandRequest,
+    uri: axum::http::Uri,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<Value>)> {
+    if request.principal().method == "none" {
+        return Err(refuse(StatusCode::FORBIDDEN, "history_import_requires_admin_identity"));
+    }
+    import_workflow_history(runtime, uri, body, super::history_export::Revision::WorkflowTurns).await
+}
+
+async fn import_workflow_history(
+    runtime: Runtime,
+    uri: axum::http::Uri,
+    body: axum::body::Bytes,
+    revision: super::history_export::Revision,
+) -> Result<(StatusCode, Json<Value>)> {
     let query: Vec<(String, String)> = uri
         .query()
         .map(|query| form_urlencoded::parse(query.as_bytes()).into_owned().collect())
         .unwrap_or_default();
-    let (status, answer) = runtime.import_embedded_v2(&body, &query).await?;
+    let (status, answer) = runtime.import_history(body, &query, revision).await?;
     Ok((status, Json(answer)))
 }
 
@@ -2027,12 +2071,18 @@ async fn activities(
     runtime.activities(&workflow_id, &run_id).await.map(Json)
 }
 
+#[derive(Deserialize)]
+struct HistoryExportQuery {
+    schema_version: Option<String>,
+}
+
 /// `HistoryController::export`: the run's replay bundle.
 async fn history_export(
     Extension(runtime): Extension<Runtime>,
     Path((workflow_id, run_id)): Path<(String, String)>,
+    Query(query): Query<HistoryExportQuery>,
 ) -> Result<Json<Value>> {
-    runtime.history_export(&workflow_id, &run_id).await.map(Json).map_err(|error| {
+    runtime.history_export(&workflow_id, &run_id, query.schema_version.as_deref()).await.map(Json).map_err(|error| {
         super::control_plane::Operation::History.refusal(error, &workflow_id, Some(&run_id))
     })
 }
@@ -2090,20 +2140,31 @@ pub(super) fn decode_cursor(token: Option<&str>) -> i64 {
 async fn task_history(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
     let pages = runtime.history_pages();
-    runtime.task_history(&task_id, body, pages).await.map(Json)
+    runtime.task_history(&task_id, body, pages, request_protocol(&headers)?).await.map(Json)
 }
 
 async fn register(
     Extension(runtime): Extension<Runtime>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    Json(raw): Json<Value>,
 ) -> Result<Response> {
     let protocol = request_protocol(&headers)?;
-    let mut body = super::worker_admission::normalize_registration(&body, protocol.trim())
+    let mut body = super::worker_admission::normalize_registration(&raw, protocol.trim())
         .map_err(worker_refusal)?;
+    let turns = runtime.workflow_turn_negotiation() && protocol.trim() == super::WORKER_PROTOCOL_VERSION
+        && super::workflow_turns::supported(&raw["capability_manifest"]);
+    let mut patches = false;
+    if turns {
+        body["capability_manifest"][super::workflow_turns::CAPABILITY] = super::workflow_turns::descriptor();
+        if let Some(registration) = super::workflow_turns::patch_registration(&raw).map_err(worker_refusal)? {
+            body["capability_manifest"][super::workflow_turns::PATCH_CAPABILITY] = registration;
+            patches = true;
+        }
+    }
     // PHP names an unnamed worker with a fresh ULID.
     if body["worker_id"].is_null() {
         body["worker_id"] = json!(ulid::Ulid::new().to_string());
@@ -2140,14 +2201,25 @@ async fn register(
     }
     let target_build = super::continuations::target_build_registration(&response["capability_manifest"]);
     if target_build {
-        response["protocol_version"] = json!(super::continuations::TARGET_BUILD_PROTOCOL_VERSION);
         response["server_capabilities"][super::continuations::TARGET_BUILD_CAPABILITY] = json!(true);
     }
+    let selected = if turns {
+        response["server_capabilities"][super::workflow_turns::CAPABILITY] = super::workflow_turns::descriptor();
+        if patches {
+            response["server_capabilities"][super::workflow_turns::PATCH_CAPABILITY] = super::workflow_turns::descriptor();
+        }
+        Some(super::workflow_turns::PROTOCOL_VERSION)
+    } else {
+        target_build.then_some(super::continuations::TARGET_BUILD_PROTOCOL_VERSION)
+    };
+    if let Some(version) = selected {
+        response["protocol_version"] = json!(version);
+    }
     let mut response = (StatusCode::CREATED, Json(response)).into_response();
-    if target_build {
+    if let Some(version) = selected {
         response.headers_mut().insert(
             "x-durable-workflow-protocol-version",
-            HeaderValue::from_static(super::continuations::TARGET_BUILD_PROTOCOL_VERSION),
+            HeaderValue::from_static(version),
         );
     }
     Ok(response)
@@ -2550,6 +2622,53 @@ async fn resume_activity_dispatch(
     let resumed_by = super::command_context::server_principal(request.principal());
     runtime.resume_activity_dispatch(&task_queue, resumed_by).await.map(Json)
 }
+
+fn staged_patch_actor(request: &CommandRequest) -> Result<Value> {
+    let principal = request.principal();
+    if principal.method != "none"
+        && let Some(actor) = super::command_context::server_principal(principal)
+    {
+        return Ok(actor);
+    }
+    Err(refuse(StatusCode::FORBIDDEN, "staged_workflow_patch_requires_operator_identity"))
+}
+
+async fn list_staged_workflow_patches(
+    Extension(runtime): Extension<Runtime>,
+    request: CommandRequest,
+    Path(task_queue): Path<String>,
+) -> Result<Json<Value>> {
+    staged_patch_actor(&request)?;
+    runtime.list_staged_workflow_patches(&task_queue).await.map(Json)
+}
+
+async fn stage_workflow_patch(
+    Extension(runtime): Extension<Runtime>,
+    request: CommandRequest,
+    Path(task_queue): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    change_staged_patch(&runtime, &request, &task_queue, &body, super::staged_patch_rollouts::Operation::Stage).await
+}
+
+async fn activate_workflow_patch(
+    Extension(runtime): Extension<Runtime>,
+    request: CommandRequest,
+    Path(task_queue): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    change_staged_patch(&runtime, &request, &task_queue, &body, super::staged_patch_rollouts::Operation::Activate).await
+}
+
+async fn change_staged_patch(
+    runtime: &Runtime, request: &CommandRequest, task_queue: &str, body: &Value,
+    operation: super::staged_patch_rollouts::Operation,
+) -> Result<Json<Value>> {
+    let actor = staged_patch_actor(request)?;
+    let change_id = body["change_id"].as_str()
+        .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_staged_workflow_patch_change_id"))?;
+    runtime.update_staged_workflow_patch(task_queue, change_id, operation, actor).await.map(Json)
+}
 /// `GET /api/task-queues/{name}/priority-fairness`.
 async fn priority_fairness(
     Extension(runtime): Extension<Runtime>,
@@ -2923,7 +3042,9 @@ async fn checkpoint_cancellation_scope(
         .map_err(|error| completion_refusal(error, &task_id, "workflow_task_attempt", attempt, "Workflow task not found."))?;
     let status = super::scope_checkpoint::status(&response);
     // Server's claim check answers before Core, without the token.
-    if response["reason"] != "active_claim_cancellation_not_supported" {
+    if response["reason"] != "active_claim_cancellation_not_supported"
+        && response.get("history_refresh_page_token").is_none()
+    {
         response["history_refresh_page_token"] = json!("MA==");
     }
     Ok((status, Json(worker_response(response))))
@@ -2958,6 +3079,13 @@ async fn fail_workflow_task(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
+    if body["failure"]["reason"] == super::workflow_turns::UNSUPPORTED_PATCH {
+        if request_protocol(&headers)? != super::workflow_turns::PROTOCOL_VERSION {
+            return Err(worker_refusal(refuse(StatusCode::CONFLICT, "staged_workflow_patches_not_negotiated")));
+        }
+        return runtime.release_unsupported_workflow_patch(&task_id, body).await
+            .map(|body| Json(worker_response(body))).map_err(worker_refusal);
+    }
     if body["failure"]["reason"] == super::continuations::PROMOTED_BUILD_UNAVAILABLE
         && !super::continuations::target_build_protocol(Some(request_protocol(&headers)?))
     {
@@ -3319,6 +3447,9 @@ async fn fail_query(
     Path(task_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
+    if body["failure"]["reason"] == super::workflow_turns::UNSUPPORTED_PATCH {
+        return runtime.release_unsupported_query_patch(&task_id, body).await.map(Json);
+    }
     runtime.finish_query(&task_id, body, true).await.map(Json)
 }
 /// `GET /api/service-catalog/{catalog}`: endpoints, services, operations or calls.

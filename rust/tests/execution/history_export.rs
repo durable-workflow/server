@@ -16,7 +16,7 @@ fn ksorted(value: &Value) -> Value {
     }
 }
 
-fn checksum(bundle: &Value) -> String {
+pub(super) fn checksum(bundle: &Value) -> String {
     let mut unsigned = bundle.clone();
     unsigned.as_object_mut().unwrap().remove("integrity");
     let digest = Sha256::digest(serde_json::to_string(&ksorted(&unsigned)).unwrap().as_bytes());
@@ -102,6 +102,18 @@ async fn history_export_bundles_a_completed_run_like_php() {
     assert_eq!(bundle["integrity"]["canonicalization"], "json-recursive-ksort-v1");
     assert_eq!(bundle["integrity"]["checksum"], checksum(&bundle));
     assert!(bundle["integrity"]["signature"].is_null());
+
+    let path = format!("/api/workflows/exported/runs/{run}/history/export");
+    let (status, explicit_legacy) = request(&app, "GET", &format!("{path}?schema_version=2"), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{explicit_legacy}");
+    assert_eq!(explicit_legacy["schema_version"], 2);
+    assert!(explicit_legacy.get("workflow_task_turns").is_none());
+    let (status, untracked) = request(&app, "GET", &format!("{path}?schema_version=3"), Value::Null).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{untracked}");
+    assert_eq!(untracked["reason"], "history_export_workflow_turns_unavailable");
+    let (status, unsupported) = request(&app, "GET", &format!("{path}?schema_version=4"), Value::Null).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{unsupported}");
+    assert_eq!(unsupported["reason"], "history_export_schema_version_unsupported");
 
     let (status, missing) = request(&app, "GET", "/api/workflows/exported/runs/missing/history/export", Value::Null).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");

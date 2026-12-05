@@ -5,11 +5,14 @@
 //! timers before the failed step. The workflow resumes at that step.
 use super::laravel_rules::{self, Rule};
 use super::redrive_plan::{self, Event, Plan, SourceRun};
+use super::workflow_turn_import::{Application, Projection, StagedMarker, Turn};
+use super::workflow_turns::PortableOpenTurn;
 use super::{Result, RuntimeError, backend::Backend, refuse, store::{Store, id, now}, transaction::Transaction};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// `WorkflowController::redriveRun`'s rules.
 const RULES: &laravel_rules::Rules = &[("request_id", &[Rule::Nullable, Rule::String, Rule::Max(191)])];
@@ -36,6 +39,14 @@ struct Decision {
     resume: i64,
     reused: Vec<redrive_plan::Reused>,
     started: Value,
+    tracked: Option<TrackedRedrive>,
+}
+
+struct TrackedRedrive {
+    events: Vec<Event>,
+    turns: Vec<Turn>,
+    inputs: Vec<Application>,
+    staged_patch_states: BTreeMap<String, String>,
 }
 
 /// `Serializer::unserializeWithCodec` for the codec native writes. Another
@@ -100,7 +111,7 @@ where
         let payload_codec = DB::optional_string(source, "payload_codec")?;
         let run = SourceRun { id: source_id, instance_id: &instance_id, workflow_class: &workflow_class, workflow_type: &workflow_type,
             status: &status, payload_codec: payload_codec.as_deref(), earlier_runs: &earlier_runs };
-        let Plan { resume, failed_step_kind, reused, service_unqualified } = match redrive_plan::plan(&run, &events, &decodes) {
+        let Plan { resume, resume_history_sequence, failed_step_kind, reused, service_unqualified } = match redrive_plan::plan(&run, &events, &decodes) {
             Ok(plan) => plan,
             Err(reason) => return Ok(Err(reason)),
         };
@@ -176,7 +187,76 @@ where
         if service_unqualified {
             return Ok(Err("service_redrive_history_not_qualified"));
         }
-        Ok(Ok(Decision { resume, reused, started }))
+        let tracked = match Self::tracked_redrive(tx, source_id, events, &reused, resume_history_sequence).await? {
+            Ok(tracked) => tracked,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        Ok(Ok(Decision { resume, reused, started, tracked }))
+    }
+
+    /// Retain the command and outcome history that a turn-aware worker
+    /// replays. The failed step is authored again in its original turn.
+    async fn tracked_redrive(
+        tx: &mut Transaction<'_, DB>,
+        source_id: &str,
+        events: Vec<Event>,
+        reused: &[redrive_plan::Reused],
+        resume_history_sequence: Option<i64>,
+    ) -> Result<std::result::Result<Option<TrackedRedrive>, &'static str>> {
+        const UNSUPPORTED: &str = "redrive_turn_projection_not_qualified";
+        let projection = Self::workflow_turn_projection_through(tx, source_id, DB::HISTORY_SEQUENCE_MAX).await?;
+        if projection.turns.is_empty() {
+            return Ok(if reused.iter().any(|step| step.payload["staged_workflow_patch"] == true) {
+                Err(UNSUPPORTED)
+            } else {
+                Ok(None)
+            });
+        }
+        let Some(resume) = resume_history_sequence else {
+            return Ok(Err(UNSUPPORTED));
+        };
+        let Some(resume_turn) = projection.turns.iter().find(|turn| {
+            turn.history_start_sequence < resume && turn.history_end_sequence.is_none_or(|end| resume <= end)
+        }) else {
+            return Ok(Err(UNSUPPORTED));
+        };
+        let events: Vec<Event> = events.into_iter().take_while(|event| event.sequence < resume)
+            .filter(|event| !matches!(event.kind.as_str(), "StartAccepted" | "WorkflowStarted" | "MessageCursorAdvanced"))
+            .collect();
+        // The successor has two new start events. Remap every retained cut
+        // and reference against the same ordered set of copied source events.
+        let cut = |sequence| 2 + events.partition_point(|event| event.sequence <= sequence) as i64;
+        let mapped = |sequence| events.binary_search_by_key(&sequence, |event| event.sequence)
+            .ok().map(|index| 3 + index as i64);
+        if reused.iter().any(|step| mapped(step.history_sequence).is_none()) {
+            return Ok(Err(UNSUPPORTED));
+        }
+        let mut inputs = Vec::new();
+        for source in &projection.inputs {
+            if let Some(history_sequence) = mapped(source.history_sequence) {
+                if source.turn_sequence > resume_turn.turn_sequence {
+                    return Ok(Err(UNSUPPORTED));
+                }
+                inputs.push(Application { history_sequence, turn_sequence: source.turn_sequence });
+            }
+        }
+        let applied: BTreeSet<_> = inputs.iter().map(|input| input.history_sequence).collect();
+        if reused.iter().any(|step| matches!(step.kind.as_str(), "ActivityCompleted" | "TimerFired")
+            && !mapped(step.history_sequence).is_some_and(|sequence| applied.contains(&sequence)))
+        {
+            return Ok(Err(UNSUPPORTED));
+        }
+        let turns = projection.turns.iter().take_while(|turn| turn.turn_sequence <= resume_turn.turn_sequence)
+            .map(|turn| Turn {
+                turn_sequence: turn.turn_sequence,
+                history_start_sequence: cut(turn.history_start_sequence),
+                history_end_sequence: turn.history_end_sequence.filter(|_| turn.turn_sequence < resume_turn.turn_sequence).map(cut),
+            }).collect();
+        let row = Self::query("SELECT staged_patch_states FROM dw_workflow_turns WHERE workflow_run_id=$1 AND turn_sequence=$2")
+            .bind(source_id).bind(resume_turn.turn_sequence).fetch_one(&mut **tx).await?;
+        let staged_patch_states = DB::optional_document_row(&row, "staged_patch_states")?
+            .map(serde_json::from_value).transpose()?.unwrap_or_default();
+        Ok(Ok(Some(TrackedRedrive { events, turns, inputs, staged_patch_states })))
     }
 
     /// `FailedRunRedriveEligibility::blockedReason` for describe: the reason
@@ -219,7 +299,7 @@ where
         }
         let conflict = |reason: &str| Ok(rejected(workflow_id, source_id, reason, StatusCode::CONFLICT));
         let current = DB::optional_string(&instance, "current_run_id")?.as_deref() == Some(source_id);
-        let Decision { resume, reused, started } = match self.redrive_decision(&mut tx, &source, current, true).await? {
+        let Decision { resume, reused, started, tracked } = match self.redrive_decision(&mut tx, &source, current, true).await? {
             Ok(decision) => decision,
             Err(reason) => return conflict(reason),
         };
@@ -276,6 +356,22 @@ where
             started[super::timeout_cleanup::STARTED_KEY] = super::timeout_cleanup::started_payload(allowance, execution_deadline, run_deadline);
         }
         Self::append(&mut tx, &run_id, "WorkflowStarted", started, None, Some(&command_id)).await?;
+        let task_id = if let Some(tracked) = tracked {
+            Self::write_tracked_redrive(&mut tx, source_id, &run_id, &queue, tracked).await?
+        } else {
+            Self::write_legacy_redrive(&mut tx, source_id, &run_id, &queue, reused).await?
+        };
+        tx.summary_changed(source_id);
+        tx.summary_changed(&run_id);
+        tx.commit().await?;
+        self.wake.notify_waiters();
+        Ok((StatusCode::ACCEPTED, json!({"workflow_run_id":run_id,"continued_from_run_id":source_id,"resume_step_sequence":resume,
+            "task_id":task_id,"reason":null,"run_id":run_id,"command_status":"accepted","outcome":"redriven","workflow_id":workflow_id})))
+    }
+
+    async fn write_legacy_redrive(
+        tx: &mut Transaction<'_, DB>, source_id: &str, run_id: &str, queue: &str, reused: Vec<redrive_plan::Reused>,
+    ) -> Result<String> {
         // Core's redrive writer copies each reused step in step
         // order. A step reused more than once keeps the time it first ran.
         for step in reused {
@@ -286,34 +382,70 @@ where
                 // identity, without inserting a timer row or runnable task.
                 let timer_id = id();
                 scheduled["timer_id"] = json!(timer_id);
-                Self::append(&mut tx, &run_id, "TimerScheduled", scheduled, None, None).await?;
+                Self::append(tx, run_id, "TimerScheduled", scheduled, None, None).await?;
                 let mut fired = step.payload;
                 fired["timer_id"] = json!(timer_id);
                 fired["reused_from_run_id"] = json!(source_id);
                 fired["reused_recorded_at"] = json!(recorded_at);
-                Self::append(&mut tx, &run_id, "TimerFired", fired, None, None).await?;
+                Self::append(tx, run_id, "TimerFired", fired, None, None).await?;
                 continue;
             }
             if step.kind != "ActivityCompleted" {
                 let mut marker = step.payload.clone();
                 marker["reused_from_run_id"] = json!(source_id);
                 marker["reused_recorded_at"] = json!(recorded_at);
-                Self::append(&mut tx, &run_id, &step.kind, marker, None, None).await?;
+                Self::append(tx, run_id, &step.kind, marker, None, None).await?;
                 continue;
             }
-            Self::append(&mut tx, &run_id, "ActivityCompleted", json!({"activity_execution_id":id(),
+            Self::append(tx, run_id, "ActivityCompleted", json!({"activity_execution_id":id(),
                 "activity_class":payload["activity_class"],"activity_type":payload["activity_type"],"sequence":payload["sequence"],
                 "result":payload["result"],"payload_codec":payload["payload_codec"].as_str().unwrap_or("avro"),
                 "reused_from_run_id":source_id,"reused_activity_execution_id":payload["activity_execution_id"],
                 "reused_recorded_at":recorded_at}), None, None).await?;
         }
-        let task_id = Self::create_task(&mut tx, &run_id, &queue, "workflow", json!({})).await?;
-        tx.summary_changed(source_id);
-        tx.summary_changed(&run_id);
-        tx.commit().await?;
-        self.wake.notify_waiters();
-        Ok((StatusCode::ACCEPTED, json!({"workflow_run_id":run_id,"continued_from_run_id":source_id,"resume_step_sequence":resume,
-            "task_id":task_id,"reason":null,"run_id":run_id,"command_status":"accepted","outcome":"redriven","workflow_id":workflow_id})))
+        Self::create_task(tx, run_id, queue, "workflow", json!({})).await
+    }
+
+    async fn write_tracked_redrive(
+        tx: &mut Transaction<'_, DB>, source_id: &str, run_id: &str, queue: &str, tracked: TrackedRedrive,
+    ) -> Result<String> {
+        let mut markers = Vec::new();
+        let mut timer_ids = BTreeMap::new();
+        for event in tracked.events {
+            let mut payload = event.payload;
+            // History export rebuilds timers from these events. Each run
+            // needs its own identity so both histories can be imported.
+            if matches!(event.kind.as_str(), "TimerScheduled" | "TimerFired") {
+                let previous = super::text(&payload, "timer_id")?.to_owned();
+                let timer = timer_ids.entry(previous).or_insert_with(id);
+                payload["timer_id"] = json!(timer);
+            }
+            let fields = payload.as_object_mut().ok_or_else(|| refuse(StatusCode::CONFLICT, "redrive_turn_projection_not_qualified"))?;
+            fields.remove("task");
+            fields.remove("command");
+            fields.insert("reused_from_run_id".into(), json!(source_id));
+            fields.entry("reused_recorded_at").or_insert_with(|| json!(replay_time(event.recorded_at)));
+            let staged = if event.kind == "VersionMarkerRecorded" && payload["staged_workflow_patch"] == true {
+                let change_id = super::text(&payload, "change_id")?.to_owned();
+                let version = payload["version"].as_i64().filter(|version| matches!(version, -1 | 1))
+                    .ok_or_else(|| refuse(StatusCode::CONFLICT, "redrive_turn_projection_not_qualified"))?;
+                Some((change_id, version))
+            } else {
+                None
+            };
+            let event_id = Self::append_returning(tx, run_id, &event.kind, payload, None, None).await?;
+            if let Some((change_id, version)) = staged {
+                markers.push(StagedMarker { event_id, change_id, version });
+            }
+        }
+        let task_id = Self::create_task(tx, run_id, queue, "workflow", json!({})).await?;
+        let resume = tracked.turns.last().expect("tracked redrive has a resume turn");
+        let open = PortableOpenTurn { turn_sequence: resume.turn_sequence, workflow_task_id: task_id.clone(),
+            staged_patch_states: tracked.staged_patch_states };
+        Self::restore_workflow_turns(tx, run_id, &Projection {
+            turns: tracked.turns, inputs: tracked.inputs, open: Some(open), markers,
+        }).await?;
+        Ok(task_id)
     }
 }
 
