@@ -61,6 +61,8 @@ mod continuations;
 mod definition_routing;
 #[cfg(test)]
 mod describe_snapshot_tests;
+#[cfg(test)]
+mod codec_regression_tests;
 mod control_plane;
 mod cooperative;
 mod timeout_cleanup;
