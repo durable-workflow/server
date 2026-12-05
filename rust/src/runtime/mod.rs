@@ -276,6 +276,8 @@ pub use execution::Runtime;
 pub use external_config::ExternalPayloadConfig;
 pub use memo_limits::StructuralLimits;
 pub use http::router;
+#[doc(hidden)]
+pub use http::route_roles;
 
 /// The worker protocol version native implements and advertises.
 pub const WORKER_PROTOCOL_VERSION: &str = "1.20";
