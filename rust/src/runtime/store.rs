@@ -5316,13 +5316,13 @@ where
     ) -> Result<()> {
         let Apply { run, task, task_id, run_id, attempt, limits, external, local, exceptions, start_turn, codec, grouped_condition_repeats } = *apply;
         let ordered_open = super::wait_timeouts::uses_condition_input_order(command);
-        if ordered_open || command["type"] == super::wait_timeouts::RESOLVE_CONDITION_WAIT {
+        if ordered_open {
             let payload = DB::document_row(task, "payload")?;
             let claim = &payload[super::cooperative::CLAIM_KEY];
             if !super::wait_timeouts::supports_condition_input_order(&claim["capabilities"]) {
                 return Err(refuse(StatusCode::CONFLICT, "condition_wait_input_order_not_supported"));
             }
-            if ordered_open && claim[super::wait_timeouts::CONDITION_INPUT_AUTHORING] != true {
+            if claim[super::wait_timeouts::CONDITION_INPUT_AUTHORING] != true {
                 return Err(refuse(StatusCode::CONFLICT, "condition_wait_input_order_authoring_disabled"));
             }
         }
@@ -5348,7 +5348,7 @@ where
             Self::apply_update(tx, &run, &task, command, sequence, external.get(&index)).await?;
         } else if command["type"] == super::wait_timeouts::RESOLVE_CONDITION_WAIT {
             let decision = super::wait_timeouts::ConditionDecision::parse(command)?;
-            if let Some(next) = Self::record_ordered_condition_decision(tx, run_id, &DB::string(run, "queue")?, task_id, task, decision).await? {
+            if let Some(next) = Self::record_condition_decision(tx, run_id, &DB::string(run, "queue")?, task_id, task, decision).await? {
                 created.push(next);
             }
         } else if command["type"] == "start_child_workflow" {
@@ -7652,6 +7652,7 @@ fn capabilities_template() -> Value {
         "workflow_task_completion_activity_poll": true, "activity_completion_workflow_poll": true, "workflow_task_completion_workflow_poll": true});
     value[super::children::CAPABILITY_EXPLICIT_ID] = json!(true);
     value[super::wait_timeouts::CONDITION_INPUT_ORDER_FIELD] = json!(super::wait_timeouts::DURABLE_RECEIPT_ORDER);
+    value[super::wait_timeouts::UPDATE_CONDITION_SETTLEMENT] = json!(true);
     value["supported_workflow_task_commands"]
         .as_array_mut()
         .expect("commands")
