@@ -264,7 +264,7 @@ async fn malformed_or_unsupported_continuation_refuses_without_a_successor() {
 #[tokio::test]
 async fn explicit_continue_as_new_target_refuses_without_consuming_the_lease() {
     let database = TestDatabase::new().await;
-    let runtime = database.open().await.unwrap();
+    let runtime = database.open().await.unwrap().with_workflow_turn_replay();
     let app = router(runtime.clone());
     register(&app, "continuation-worker", json!(["echo"]), json!([])).await;
     let original = start(&app, "continuation-target-build").await;
