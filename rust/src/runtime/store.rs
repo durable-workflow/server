@@ -760,7 +760,7 @@ where
             &self.namespace,
             StartMetadata {
                 memo: Some(&memo), search_attributes: search_attributes.as_ref(), instance_id: None,
-                record_workflow_turns: self.workflow_turn_mode.records(),
+                workflow_turn_mode: self.workflow_turn_mode,
             },
             arguments.as_deref(),
             context.as_ref(),
@@ -784,7 +784,7 @@ where
         stale_after: i64,
     ) -> Result<Value> {
         let request = super::start_request::validate(body)?;
-        let StartMetadata { memo, search_attributes, instance_id, record_workflow_turns } = metadata;
+        let StartMetadata { memo, search_attributes, instance_id, workflow_turn_mode } = metadata;
         // PHP names an instance the request leaves unnamed.
         let workflow_id = request.workflow_id.clone().or_else(|| instance_id.map(str::to_owned)).unwrap_or_else(id);
         let workflow_id = workflow_id.as_str();
@@ -808,7 +808,7 @@ where
             }
             return Self::start_existing(tx, &existing, &request, workflow_id, namespace, &arguments, context).await;
         }
-        Self::seed_run_in(tx, body, &request, workflow_id, namespace, memo, search_attributes, &arguments, context, None, stale_after, None, record_workflow_turns).await
+        Self::seed_run_in(tx, body, &request, workflow_id, namespace, memo, search_attributes, &arguments, context, None, stale_after, None, workflow_turn_mode).await
     }
 
     /// A new run of `request`: its first run on a new instance, or, with
@@ -832,7 +832,7 @@ where
         proposed_run_id: Option<&str>,
         stale_after: i64,
         successor: Option<i64>,
-        record_workflow_turns: bool,
+        workflow_turn_mode: super::workflow_turns::Mode,
     ) -> Result<Value> {
         let workflow_type = request.workflow_type.as_str();
         let queue = request.task_queue.as_str();
@@ -969,7 +969,7 @@ where
         )
         .await?;
         let mut task_payload = json!({});
-        if record_workflow_turns {
+        if Self::enroll_workflow_turns(tx, namespace, queue, stale_after, workflow_turn_mode).await? {
             task_payload[super::workflow_turns::ENROLLMENT] = json!(true);
         }
         Self::create_task(tx, &run_id, queue, "workflow", task_payload).await?;
@@ -7880,7 +7880,7 @@ mod record_tests;
 /// validated search attributes and, for a start the server names itself, the
 /// instance id.
 pub(super) struct StartMetadata<'a> {
-    pub(super) record_workflow_turns: bool,
+    pub(super) workflow_turn_mode: super::workflow_turns::Mode,
     pub(super) memo: Option<&'a super::memos::PreparedMemo>,
     pub(super) search_attributes: Option<&'a super::search_attribute_upserts::StartSearchAttributes>,
     /// An instance id the server derives (a schedule occurrence's), used

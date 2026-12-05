@@ -326,10 +326,15 @@ impl Runtime {
     pub fn with_workflow_turn_recording(self) -> Self {
         self.with_workflow_turn_mode(super::workflow_turns::Mode::Fixture)
     }
-    /// Qualify turn-aware worker registration and workflow routing.
+    /// Qualify the wire behavior with runs enrolled regardless of the cohort.
     #[cfg(debug_assertions)]
     pub fn with_workflow_turn_negotiation(self) -> Self {
         self.with_workflow_turn_mode(super::workflow_turns::Mode::Negotiated)
+    }
+    /// Qualify a rolling deployment while keeping mixed queues available.
+    #[cfg(debug_assertions)]
+    pub fn with_workflow_turn_rollout(self) -> Self {
+        self.with_workflow_turn_mode(super::workflow_turns::Mode::Rolling)
     }
     #[cfg(debug_assertions)]
     fn with_workflow_turn_mode(mut self, mode: super::workflow_turns::Mode) -> Self {

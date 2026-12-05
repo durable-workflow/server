@@ -494,7 +494,7 @@ async fn staged_patch_claims_freeze_readiness_and_recheck_it_before_writing() {
 #[tokio::test]
 async fn an_operator_activates_a_staged_patch_once_for_the_live_workflow_cohort() {
     let database = TestDatabase::new().await;
-    let configure = |runtime: Runtime| runtime.with_workflow_turn_negotiation().with_role_tokens(
+    let configure = |runtime: Runtime| runtime.with_workflow_turn_rollout().with_role_tokens(
         Some("patch-worker".into()), Some("patch-operator".into()), Some("patch-admin".into()),
     );
     let runtime = configure(database.open().await.unwrap());
@@ -511,6 +511,14 @@ async fn an_operator_activates_a_staged_patch_once_for_the_live_workflow_cohort(
         let (status, _, body) = admission::admission_http(&app, "POST", path, true, Some("patch-worker"), Some(version), Some("default"), body).await;
         (status, body)
     };
+    let start_run = async |name: &str| {
+        let (status, started) = control(&app, "patch-operator", "default", "POST", "/api/workflows",
+            json!({"workflow_id":name,"workflow_type":"echo","task_queue":"test","input":envelope(Payload::Array(vec![]))})).await;
+        assert_eq!(status, StatusCode::CREATED, "{started}");
+        started
+    };
+    let poll_for = |name: &str, request_id: &str| json!({"worker_id":name,"task_queue":"test","timeout_seconds":0,"poll_request_id":request_id});
+    let poll_path = "/api/worker/workflow-tasks/poll";
     let patch = json!({"change_id":"rate"});
     let forged_label = json!({"change_id":"rate","staged":{"actor":{"id":"untrusted-input"}}});
     let (status, denied) = control(&app, "patch-worker", "default", "POST", base, patch.clone()).await;
@@ -553,13 +561,25 @@ async fn an_operator_activates_a_staged_patch_once_for_the_live_workflow_cohort(
     }
     let (status, refused) = control(&other, "patch-operator", "default", "POST", activate, patch.clone()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+
+    for (name, version) in [("older", "1.20"), ("compatible", "1.24")] {
+        let started = start_run(&format!("mixed-{name}")).await;
+        let (status, claimed) = worker(poll_path, poll_for(name, &format!("mixed-{name}")), version).await;
+        assert_eq!(status, StatusCode::OK, "{claimed}");
+        let task = &claimed["task"];
+        assert_eq!(task["run_id"], started["run_id"], "{claimed}");
+        assert!(task.get("workflow_task_turn").is_none());
+        assert!(task.get("staged_workflow_patch_state").is_none());
+        let path = format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap());
+        let (status, receipt) = worker(&path, completion(task, json!([
+            {"type":"complete_workflow","result":envelope(Payload::Long(0))}
+        ])), version).await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["run_status"], "completed");
+    }
     database.execute("UPDATE workflow_worker_registrations SET last_heartbeat_at='2001-01-01 00:00:00' WHERE worker_id='older'").await;
 
-    let (status, start) = control(&app, "patch-operator", "default", "POST", "/api/workflows",
-        json!({"workflow_id":"staged-before","workflow_type":"echo","task_queue":"test","input":envelope(Payload::Array(vec![]))})).await;
-    assert_eq!(status, StatusCode::CREATED, "{start}");
-    let poll_for = |name, request_id| json!({"worker_id":name,"task_queue":"test","timeout_seconds":0,"poll_request_id":request_id});
-    let poll_path = "/api/worker/workflow-tasks/poll";
+    let start = start_run("staged-before").await;
     let (status, none) = worker(poll_path, poll_for("no-slots", "disabled-workflow-poller"), "1.24").await;
     assert_eq!(status, StatusCode::OK, "{none}");
     assert!(none["task"].is_null());
@@ -598,11 +618,11 @@ async fn an_operator_activates_a_staged_patch_once_for_the_live_workflow_cohort(
     assert_eq!(status, StatusCode::OK, "{completed}");
     assert_eq!(completed["run_status"], "completed");
 
-    let (status, start) = control(&app, "patch-operator", "default", "POST", "/api/workflows",
-        json!({"workflow_id":"staged-after","workflow_type":"echo","task_queue":"test","input":envelope(Payload::Array(vec![]))})).await;
-    assert_eq!(status, StatusCode::CREATED, "{start}");
+    let start = start_run("staged-after").await;
     let (_, fresh) = worker(poll_path, poll_for("compatible", "after-activation"), "1.24").await;
+    assert_eq!(fresh["task"]["run_id"], start["run_id"]);
     assert_eq!(fresh["task"]["staged_workflow_patch_state"]["states"]["rate"], "active");
+    let tracked = start_run("enrolled-before-rejoin").await;
     let (status, heartbeat) = worker("/api/worker/heartbeat", json!({"worker_id":"older"}), "1.20").await;
     assert_eq!(status, StatusCode::OK, "{heartbeat}");
     let (status, state) = control(&other, "patch-admin", "default", "GET", base, Value::Null).await;
@@ -611,6 +631,18 @@ async fn an_operator_activates_a_staged_patch_once_for_the_live_workflow_cohort(
     assert_eq!(patch_state["state"], "unready");
     assert_eq!(patch_state["active"], true);
     assert_eq!(patch_state["activation"], winner["patch"]["activation"]);
+
+    let legacy = start_run("started-after-rejoin").await;
+    let (status, ordinary) = worker(poll_path, poll_for("older", "after-rejoin"), "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{ordinary}");
+    assert_eq!(ordinary["task"]["run_id"], legacy["run_id"], "{ordinary}");
+    assert!(ordinary["task"].get("workflow_task_turn").is_none());
+    let (_, excluded) = worker(poll_path, poll_for("older", "after-ordinary"), "1.20").await;
+    assert!(excluded["task"].is_null(), "{excluded}");
+    let (status, qualified) = worker(poll_path, poll_for("compatible", "tracked-after-rejoin"), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{qualified}");
+    assert_eq!(qualified["task"]["run_id"], tracked["run_id"], "{qualified}");
+    assert_eq!(qualified["task"]["staged_workflow_patch_state"]["states"]["rate"], "unready");
 
     let namespace = json!({"name":"patch-tenant"});
     for recreated in [false, true] {

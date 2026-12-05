@@ -88,9 +88,13 @@ store_methods! {
         Ok(Some(serde_json::from_value(DB::document_row(&row, "patches")?)?))
     }
 
-    async fn staged_patch_cohort(&self, connection: &mut DB::Connection, queue: &str) -> Result<Vec<Value>> {
-        let namespace = self.namespace.as_ref();
-        let cutoff = now() - chrono::Duration::seconds(self.worker_stale_after_seconds);
+    pub(super) async fn live_workflow_poller_manifests(
+        connection: &mut DB::Connection,
+        namespace: &str,
+        queue: &str,
+        stale_after: i64,
+    ) -> Result<Vec<Value>> {
+        let cutoff = now() - chrono::Duration::seconds(stale_after);
         let rows = Self::query("SELECT namespace,task_queue,supported_workflow_types,capability_manifest FROM workflow_worker_registrations
             WHERE namespace=$1 AND task_queue=$2 AND status='active'
             AND last_heartbeat_at >= $3 AND max_concurrent_workflow_tasks > 0")
@@ -105,6 +109,10 @@ store_methods! {
             }
         }
         Ok(cohort)
+    }
+
+    async fn staged_patch_cohort(&self, connection: &mut DB::Connection, queue: &str) -> Result<Vec<Value>> {
+        Self::live_workflow_poller_manifests(connection, &self.namespace, queue, self.worker_stale_after_seconds).await
     }
 
     pub(super) async fn staged_patch_states(&self, connection: &mut DB::Connection, queue: &str) -> Result<Value> {
