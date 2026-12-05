@@ -394,6 +394,11 @@ curl -X POST $SERVER/api/namespaces \
 
 ### 3. Start a Workflow
 
+Caller-supplied workflow IDs can use periods within an ID. Native refuses `.`
+and `..` as complete workflow IDs because HTTP treats them as path segments
+with special meaning. This applies to starts, explicit child IDs, standalone
+activity IDs that identify a host workflow, and new embedded history imports.
+
 ```bash
 curl -X POST $SERVER/api/workflows \
   -H "Authorization: Bearer $OPERATOR_TOKEN" \

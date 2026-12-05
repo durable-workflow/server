@@ -24,12 +24,21 @@ pub(super) struct StartRequest {
 
 pub(super) const WORKFLOW_ID_MAX_LENGTH: usize = 128;
 
-pub(super) fn workflow_id_pattern(text: &str) -> bool {
+fn identifier_pattern(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
 }
 
+/// An explicit workflow ID must survive when used as one HTTP path segment.
+pub(super) fn reserved_workflow_id(text: &str) -> bool {
+    matches!(text, "." | "..")
+}
+
+pub(super) fn workflow_id_pattern(text: &str) -> bool {
+    !reserved_workflow_id(text) && identifier_pattern(text)
+}
+
 fn fairness_key_pattern(text: &str) -> bool {
-    text.len() <= 64 && workflow_id_pattern(text)
+    text.len() <= 64 && identifier_pattern(text)
 }
 
 use Rule::{Array, In, Integer, Max, Min, Nullable, Pattern, Required};
@@ -266,6 +275,25 @@ mod tests {
             errors(json!({"workflow_type":"t","workflow_id":"x".repeat(129)})),
             json!({"workflow_id":["The workflow id field must not be greater than 128 characters."]})
         );
+    }
+
+    #[test]
+    fn start_rejects_reserved_path_segments_as_workflow_ids() {
+        for workflow_id in [".", ".."] {
+            let body = json!({"workflow_type":"t","workflow_id":workflow_id});
+            let Err(super::super::RuntimeError::Protocol { status, response }) = validate(&body) else {
+                panic!("reserved workflow ID {workflow_id} was not rejected by validation");
+            };
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(response["reason"], "validation_failed");
+            assert_eq!(response["errors"], json!({"workflow_id":["The workflow id field format is invalid."]}));
+        }
+        for workflow_id in ["...", "order.42"] {
+            let body = json!({"workflow_type":"t","workflow_id":workflow_id,"fairness_key":"."});
+            let started = validate(&body).unwrap();
+            assert_eq!(started.workflow_id.as_deref(), Some(workflow_id));
+            assert_eq!(started.fairness_key.as_deref(), Some("."));
+        }
     }
 
     #[test]

@@ -137,7 +137,7 @@ async fn a_child_id_collision_rolls_back_the_entire_completion_and_preserves_the
     assert_eq!(child_calls(&database, &loser["run_id"]).await, 0);
     assert!(child_poll(&app).await.is_null());
 
-    for invalid in [json!(null), json!("an/id"), json!("x".repeat(129))] {
+    for invalid in [json!(null), json!("an/id"), json!("x".repeat(129)), json!("."), json!("..")] {
         second["workflow_id"] = invalid;
         let (status, rejected) = finish_task(&app, &parent, json!([second.clone()])).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejected}");

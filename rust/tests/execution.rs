@@ -676,7 +676,13 @@ impl TestDatabase {
             }
             Self::Postgres { options, .. } => {
                 let _phase = PostgresPhase::begin("open-runtime");
-                Runtime::open_postgres(options.as_ref().clone(), "test-token".into()).await
+                let mut options = options.as_ref().clone();
+                // The hosted execution cells reach the same fixture database over a
+                // separate route so PostgreSQL can identify runtime connections before login.
+                if let Ok(host) = std::env::var("DW_EXECUTION_POSTGRES_RUNTIME_HOST") {
+                    options = options.host(&host);
+                }
+                Runtime::open_postgres(options, "test-token".into()).await
             }
             Self::MySql { options, .. } => {
                 Runtime::open_mysql(options.as_ref().clone(), "test-token".into()).await
