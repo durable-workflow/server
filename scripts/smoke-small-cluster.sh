@@ -10,6 +10,8 @@ WORKER_ID="${DW_SMALL_CLUSTER_WORKER_ID:-small-cluster-worker}"
 TASK_QUEUE="${DW_SMALL_CLUSTER_TASK_QUEUE:-small-cluster}"
 WORKFLOW_TYPE="${DW_SMALL_CLUSTER_WORKFLOW_TYPE:-small.cluster.workflow}"
 CURL_IMAGE="${DW_SMALL_CLUSTER_CURL_IMAGE:-curlimages/curl:8.10.1}"
+DW_SMALL_CLUSTER_IMAGE="${DW_SMALL_CLUSTER_IMAGE:-$(bash "$ROOT_DIR/scripts/ci/published-php-server-reference.sh")}"
+export DW_SMALL_CLUSTER_IMAGE
 
 normalize_project() {
   printf '%s' "$1" | tr -c '[:alnum:]_-' '-'
@@ -172,7 +174,8 @@ run_database_smoke() {
   echo "  server-a: ${server_a_url} (host port ${server_a_port})"
   echo "  server-b: ${server_b_url} (host port ${server_b_port})"
 
-  compose up -d --build --wait
+  compose up -d --wait "$database" redis
+  compose up -d --wait
 
   if ! compose ps --status running --services | grep -Fxq 'queue-worker'; then
     echo "The Redis queue worker did not remain running." >&2

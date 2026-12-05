@@ -20,13 +20,15 @@ jobs:
       - name: Checkout server
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c  # v4
+      - name: Pull the published PHP reference
+        run: |
+          image=$(bash scripts/ci/published-php-server-reference.sh linux/amd64)
+          bash scripts/ci/pull-images.sh "$image"
+          echo "DW_SMALL_CLUSTER_IMAGE=$image" >> "$GITHUB_ENV"
 
       - name: Run small cluster smoke
         env:
           DW_SMALL_CLUSTER_DATABASES: ${{ github.event_name == 'workflow_dispatch' && inputs.databases || 'mysql,pgsql' }}
-          DW_SMALL_CLUSTER_IMAGE: durable-workflow/server-small-cluster:${{ github.run_id }}-${{ github.run_attempt }}
           DW_SMALL_CLUSTER_COMPOSE_PROJECT: small-cluster-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
           DW_SMALL_CLUSTER_LB_PORT: "0"
           DW_SMALL_CLUSTER_SERVER_A_PORT: "0"

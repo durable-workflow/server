@@ -19,12 +19,12 @@ jobs:
       - name: Run kubeconform
         run: |
           docker run --rm \
-            -v "${PWD}:/work:ro" \
+            -v "${PWD}:/work:ro" -w /work \
             ghcr.io/yannh/kubeconform:v0.6.7 \
             -strict \
             -summary \
             -kubernetes-version 1.29.0 \
-            /work/k8s
+            k8s/*.yaml
 
   kind-smoke:
     name: Smoke raw manifests in kind
@@ -34,9 +34,6 @@ jobs:
     steps:
       - name: Checkout server
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c  # v4
 
       - name: Install kind and kubectl
         run: |
@@ -60,7 +57,6 @@ jobs:
       - name: Run kind smoke
         env:
           K8S_SMOKE_CLUSTER: durable-workflow-server-${{ github.run_id }}-${{ github.run_attempt }}
-          K8S_SMOKE_IMAGE: durableworkflow/server:k8s-smoke-${{ github.run_id }}-${{ github.run_attempt }}
           K8S_SMOKE_KIND_NODE_IMAGE: kindest/node:v1.29.4
           K8S_SMOKE_ARTIFACT_DIR: ${{ runner.temp }}/k8s-kind-smoke-artifacts
         run: scripts/k8s-kind-smoke.sh

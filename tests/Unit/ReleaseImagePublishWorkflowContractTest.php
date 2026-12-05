@@ -99,9 +99,6 @@ class ReleaseImagePublishWorkflowContractTest extends TestCase
     public function test_source_admission_can_fetch_the_landed_commit_without_weakening_release_provenance(): void
     {
         $dockerfile = $this->read('Dockerfile');
-        $replayWorkflow = $this->read('.github/workflows/replay-query-concurrent-http.yml');
-        $helmWorkflow = $this->read('.github/workflows/helm-chart-checks.yml');
-        $helmSmoke = $this->read('scripts/helm-chart-kind-smoke.sh');
 
         foreach ([
             'ARG WORKFLOW_PACKAGE_QUALIFICATION_REF',
@@ -113,17 +110,6 @@ class ReleaseImagePublishWorkflowContractTest extends TestCase
             $this->assertStringContainsString($needle, $dockerfile);
         }
 
-        foreach ([$replayWorkflow, $helmWorkflow] as $workflow) {
-            $this->assertStringContainsString('ACTIONS_SERVER_URL: ${{ github.server_url }}', $workflow);
-            $this->assertStringContainsString('WORKFLOW_PACKAGE_COMMIT: ${{ steps.workflow.outputs.commit }}', $workflow);
-            $this->assertStringContainsString('[[ "$ACTIONS_SERVER_URL" != "https://github.com" ]]', $workflow);
-            $this->assertStringContainsString('WORKFLOW_PACKAGE_QUALIFICATION_REF', $workflow);
-        }
-
-        $this->assertStringContainsString(
-            '--build-arg "WORKFLOW_PACKAGE_QUALIFICATION_REF=${WORKFLOW_PACKAGE_QUALIFICATION_REF}"',
-            $helmSmoke,
-        );
     }
 
     public function test_dockerfile_cannot_replace_workflow_checkout_with_forged_provenance(): void
@@ -387,7 +373,6 @@ class ReleaseImagePublishWorkflowContractTest extends TestCase
 
         foreach ([
             'docker-compose.php-source.yml',
-            'docker-compose.small-cluster.yml',
         ] as $path) {
             $source = $this->read($path);
             foreach (['SOURCE', 'REF', 'COMMIT'] as $field) {

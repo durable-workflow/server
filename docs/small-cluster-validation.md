@@ -62,9 +62,9 @@ running bootstrap or migrations, then starting workers and scheduler again.
 
 ## CI Harness
 
-`docker-compose.small-cluster.yml` and `scripts/smoke-small-cluster.sh` validate
-the first supported shape in CI. The smoke runs once with MySQL and once with
-PostgreSQL. Each run starts:
+`docker-compose.small-cluster.yml` and `scripts/smoke-small-cluster.sh` exercise
+the historical PHP 2.11.8 topology with the shared published reference digest.
+The smoke runs once with MySQL and once with PostgreSQL. Each run starts:
 
 - 2 API nodes behind an nginx load balancer;
 - one bootstrap or migration job;
