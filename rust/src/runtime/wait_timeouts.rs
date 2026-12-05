@@ -16,6 +16,7 @@ pub(super) const CONDITION_INPUT_ORDER_FIELD: &str = "condition_wait_input_order
 pub(super) const CONDITION_INPUT_AUTHORING: &str = "condition_wait_input_order_authoring";
 pub(super) const DURABLE_RECEIPT_ORDER: &str = "durable_receipt_order";
 pub(super) const RESOLVE_CONDITION_WAIT: &str = "resolve_condition_wait";
+pub(super) const UPDATE_CONDITION_SETTLEMENT: &str = "condition_wait_update_settlement";
 pub(super) const PENDING_CONDITION_INPUT: &str = "condition_wait_pending_input_sequence";
 
 pub(super) struct ConditionDecision<'a> {
@@ -258,7 +259,7 @@ where
         })).await.map(Some)
     }
 
-    pub(super) async fn record_ordered_condition_decision(
+    pub(super) async fn record_condition_decision(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
         queue: &str,
@@ -270,9 +271,49 @@ where
         let waits = Self::waits(tx, run_id).await?;
         let wait = waits.conditions.iter().find(|wait| wait.id == decision.wait_id && wait.is_open())
             .ok_or_else(mismatch)?;
-        let opening = waits.condition_opening(&wait.id)
-            .filter(|opening| uses_condition_input_order(&opening.payload))
-            .ok_or_else(mismatch)?;
+        let opening = waits.condition_opening(&wait.id).ok_or_else(mismatch)?;
+        let payload = DB::document_row(task, "payload")?;
+        let capabilities = &payload[super::cooperative::CLAIM_KEY]["capabilities"];
+        if !uses_condition_input_order(&opening.payload) {
+            // An update's evaluation can continue a scalar wait without a
+            // signal task. Persist the outcome before its next durable command.
+            if !capabilities.as_array().is_some_and(|flags| flags.iter().any(|flag| flag == UPDATE_CONDITION_SETTLEMENT)) {
+                return Err(refuse(StatusCode::CONFLICT, "condition_wait_update_settlement_not_supported"));
+            }
+            let receipt = decision.receipt.filter(|_| decision.satisfied && wait.advanceable()
+                && !super::condition_resolution_clock::marked(&opening.payload)
+                && opening.payload["cancellation_scope_id"].is_null()
+                && !super::selections::present(&opening.payload)
+                && payload["resume_source_kind"] == "condition_input"
+                && payload["workflow_event_type"] == "UpdateApplied"
+                && payload["open_wait_id"] == wait.id
+            ).ok_or_else(mismatch)?;
+            let applied = payload["resume_source_id"].as_str().ok_or_else(mismatch)?;
+            let evidence = Self::query(
+                "SELECT 1 FROM workflow_history_events received
+                 JOIN workflow_history_events applied
+                   ON applied.workflow_run_id=received.workflow_run_id
+                   AND applied.workflow_command_id=received.workflow_command_id
+                 WHERE received.workflow_run_id=$1 AND received.sequence=$2
+                   AND received.event_type='UpdateAccepted'
+                   AND applied.event_type='UpdateApplied' AND applied.id=$3
+                   AND applied.sequence>$4 LIMIT 1",
+            ).bind(run_id).bind(receipt).bind(applied).bind(opening.history_sequence)
+                .fetch_optional(&mut **tx).await?;
+            if evidence.is_none() {
+                return Err(mismatch());
+            }
+            let mut satisfied = wait.satisfied(Some(opening), &payload);
+            satisfied["input_receipt_sequence"] = json!(receipt);
+            let sequence = wait.sequence.ok_or_else(mismatch)?;
+            Self::append(tx, run_id, "ConditionWaitSatisfied", satisfied, Some(task_id), None).await?;
+            Self::cancel_wait_timeout(tx, run_id,
+                &json!({"sequence":sequence,"condition_wait_id":wait.id}), task_id, now()).await?;
+            return Ok(None);
+        }
+        if !supports_condition_input_order(capabilities) {
+            return Err(refuse(StatusCode::CONFLICT, "condition_wait_input_order_not_supported"));
+        }
         let timeout = wait.fired_at;
         let candidate = Self::unresolved_selection_candidate(tx, run_id, &opening.payload).await?;
         let competing_sequence = candidate.as_ref()
