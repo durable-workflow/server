@@ -57,6 +57,15 @@ class PublishedReferenceTest(unittest.TestCase):
         self.assertIn("No published PHP Server reference for Docker platform linux/s390x.", result.stderr)
         self.assertNotIn("Docker invocation:", result.stderr)
 
+    def test_report_uses_the_policy_hash_from_the_tested_image(self):
+        with patch.object(server_soak, "run_provenance", return_value={"checked_out_sha": "a" * 40}):
+            with patch.dict(os.environ, {"DW_PERF_BOUNDED_GROWTH_POLICY_SHA256": "b" * 64}, clear=True):
+                report = server_soak.evidence_provenance("http://fixture", "fixture")
+                self.assertEqual("b" * 64, report["bounded_growth_policy_sha256"])
+            with patch.dict(os.environ, {}, clear=True):
+                report = server_soak.evidence_provenance("http://fixture", "fixture")
+                self.assertEqual("", report["bounded_growth_policy_sha256"])
+
 
 class WorkflowGrowthResultGateTest(unittest.TestCase):
     def test_synthetic_starts_follow_the_configured_offer_schedule(self) -> None:

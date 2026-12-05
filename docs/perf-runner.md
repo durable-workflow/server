@@ -96,8 +96,9 @@ Prometheus series for every run.
 The polling-cache harness runs the historical PHP Server Compose stack in an isolated
 project. By default it selects the exact PHP Server image for the Docker engine's
 platform from the [shared reference manifest](../tests/Fixtures/ServerParityBaselines/php-2.11.8.json)
-and verifies the running image identities. The report records the Workflow
-package version installed in that image. It then drives the real worker polling
+and verifies the running image identities. The report records the installed
+Workflow package version and the hash of the image's bounded-growth policy.
+The harness then drives the real worker polling
 route:
 
 - creates perf namespaces,
