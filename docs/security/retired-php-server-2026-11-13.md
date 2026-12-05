@@ -59,3 +59,10 @@ native release. Subsequent native schema upgrades have their own
 See [Server #1214](https://github.com/durable-workflow/server/issues/1214) for
 the exact published-artifact inventory, independent exposure assessment and
 retirement decision. The PHP publisher remains disabled.
+
+## Historical source
+
+The retired Laravel implementation and its source-only checks are available
+at the recorded archival revision. Published image tags and the Native
+takeover runbook retain their existing references.
+[Archived PHP Server source](https://github.com/durable-workflow/server/tree/e52fea43a70b490598732e27fabaf275bc823e24)

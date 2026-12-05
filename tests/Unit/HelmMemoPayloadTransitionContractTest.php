@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 namespace Tests\Unit;
 
+use PHPUnit\Framework\TestCase;
 use Symfony\Component\Yaml\Yaml;
-use Tests\TestCase;
 
 final class HelmMemoPayloadTransitionContractTest extends TestCase
 {
@@ -96,7 +96,7 @@ final class HelmMemoPayloadTransitionContractTest extends TestCase
     public function test_helm_checks_execute_the_live_upgrade_guard_matrix(): void
     {
         $workflow = $this->read('.github/workflows/helm-chart-checks.yml');
-        $scriptPath = base_path('scripts/ci/helm-memo-transition-upgrade.sh');
+        $scriptPath = dirname(__DIR__, 2).'/scripts/ci/helm-memo-transition-upgrade.sh';
         $script = $this->read('scripts/ci/helm-memo-transition-upgrade.sh');
 
         $this->assertStringContainsString('scripts/ci/helm-memo-transition-upgrade.sh', $workflow);
@@ -139,7 +139,10 @@ YAML, $script);
     {
         $script = $this->read('scripts/smoke-workflow-memo-rolling-upgrade.sh');
 
-        $this->assertStringContainsString('durableworkflow/server:2.0.0-rc.48', $script);
+        $this->assertMatchesRegularExpression(
+            '/DW_MEMO_ENVELOPE_PREDECESSOR_IMAGE:-durableworkflow\/server@sha256:[a-f0-9]{64}/',
+            $script,
+        );
         $this->assertStringContainsString('CREATE TRIGGER interrupt_published_memo_rewrite', $script);
         $this->assertStringContainsString("SELECT CONCAT(id, ':', SHA2(value, 256))", $script);
         $this->assertStringContainsString('raw_row_identities="$(mysql_memo_value_identities)"', $script);
@@ -157,7 +160,7 @@ YAML, $script);
     public function test_mysql_rolling_service_allows_the_scoped_interruption_trigger(): void
     {
         $compose = Yaml::parseFile(
-            base_path('docker-compose.memo-rolling.yml'),
+            dirname(__DIR__, 2).'/docker-compose.memo-rolling.yml',
             Yaml::PARSE_CUSTOM_TAGS,
         );
 
@@ -170,7 +173,7 @@ YAML, $script);
 
     private function read(string $path): string
     {
-        $contents = file_get_contents(base_path($path));
+        $contents = file_get_contents(dirname(__DIR__, 2).'/'.$path);
         $this->assertIsString($contents);
 
         return $contents;

@@ -17,7 +17,7 @@ const triggers = text => {
   return end === -1 ? rest : rest.slice(0, end);
 };
 
-for (const name of ['phpunit-feature.yml', 'native-source.yml', 'server-parity.yml', 'public-boundary.yml']) {
+for (const name of ['native-source.yml', 'server-parity.yml', 'public-boundary.yml']) {
   test(`${name} runs for merge queue groups`, () => {
     assert.match(triggers(workflow(name)), /^ {2}merge_group:\s*$/m);
   });
@@ -27,13 +27,6 @@ for (const name of ['phpunit-feature.yml', 'native-source.yml', 'server-parity.y
 // merge group, so candidate source must not reach it through the queue.
 test('candidate-controlled merge_group workflows never receive the Sonar token', () => {
   assert.doesNotMatch(triggers(workflow('sonar.yml')), /merge_group/);
-});
-
-test('PHPUnit Feature diffs a queue group against its base', () => {
-  const text = workflow('phpunit-feature.yml');
-  const bases = text.match(/github\.event_name == 'merge_group' && github\.event\.merge_group\.base_sha/g) ?? [];
-  assert.equal(bases.length, 3, 'OpenAPI and both corpus base revisions');
-  assert.match(text, /github\.event\.pull_request\.base\.sha \|\| github\.event\.merge_group\.base_sha \|\| github\.event\.before/);
 });
 
 test('the Native source result requires applicable proofs on the exact queue base', () => {
@@ -66,10 +59,9 @@ test('Public Boundary scans a queue group over its exact range and still scans e
 });
 
 // A workflow the queue waits for may cancel only a superseded pull request
-// run. PHPUnit Feature has no concurrency group (its required gate runs with
-// always(), per the central action policy), so it never cancels anything.
+// run.
 test('superseded-run cancellation never cancels a queue group', () => {
-  for (const name of ['phpunit-feature.yml', 'native-source.yml', 'server-parity.yml', 'public-boundary.yml']) {
+  for (const name of ['native-source.yml', 'server-parity.yml', 'public-boundary.yml']) {
     for (const line of workflow(name).match(/^ *cancel-in-progress:.*$/gm) ?? []) {
       assert.match(line, /^ {2}cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/, name);
     }

@@ -22,12 +22,13 @@ explicit plaintext behavior.
 
 For verification of an existing PHP Server release, dispatch
 `published-release-recovery.yml` from `main` with the exact `release_tag` and
-full `release_commit`. This verification-only workflow checks the published
-registry identities and runs the probes packaged in the verified image digest.
-Follow the [retired PHP Server notice](security/retired-php-server-2026-11-13.md)
-for migration guidance.
+full `release_commit`. The workflow checks the published registry identities
+and runs the probes packaged in the verified image digest. Once verification
+passes, the chart job can recover the matching immutable Helm chart. Follow the
+[retired PHP Server notice](security/retired-php-server-2026-11-13.md) for
+migration guidance.
 
-For a local repeat of the historical PHP probes, set `TLS_TEST_MODE=published`,
+For a local repeat of the historical PHP probes, set
 `TLS_TEST_IMAGE` to an immutable `repository@sha256:...` reference, and unique
 `TLS_TEST_PROJECT` and `TLS_TEST_ROOT` values. Then run
 `scripts/ci/qualify-database-tls.sh`.

@@ -352,7 +352,7 @@ function pullRequest(change) {
   mkdirSync(join(root, dirname(classifierWrapper)), {recursive: true});
   for (const file of [classifierWrapper, 'scripts/conformance/server-parity/changes.mjs']) copyFileSync(file, join(root, file));
   write('README.md', 'base\n');
-  write('config/dw-contract.php', '<?php\nreturn [];\n');
+  write('resources/server-environment-contract.json', '{}\n');
   write('tests/Fixtures/ServerParity/case.json', '{}\n');
   git('add', '-A');
   git('commit', '-q', '-m', 'base');
@@ -395,8 +395,6 @@ for (const [label, change, expected] of [
     write('rust/src/lib.rs', 'x\n');
   }, 'run=true'],
   ['a Rust change runs the fixtures', ({write}) => write('rust/src/lib.rs', 'x\n'), 'run=true'],
-  ['a configuration-audit contract edit runs the fixtures', ({write}) =>
-    write('config/dw-contract.php', "<?php\nreturn ['fixture.option' => ['env' => 'FIXTURE_OPTION']];\n"), 'run=true'],
   ['a Rust file whose name holds a newline runs the fixtures', ({write}) => write('rust/hidden\nfixture.rs', 'x\n'), 'run=true'],
   ['a Rust file whose name holds a tab runs the fixtures', ({write}) => write('rust/hidden\tfixture.rs', 'x\n'), 'run=true'],
   ['a fixture whose name holds a newline runs the fixtures', ({write}) => write('tests/Fixtures/ServerParity/a\nb.json', '{}\n'), 'run=true'],
@@ -545,7 +543,7 @@ for (const [label, change, expected] of [
   ['a transitive parity import runs the fixtures', ({write}) => write('scripts/conformance/proxy-target.mjs', 'export {};\n'), 'run=true'],
   ['shared contract test changes run the fixtures', ({write}) => write('tests/Unit/ServerParityAggregateTest.mjs', 'export {};\n'), 'run=true'],
   ['shared observation helper changes run the fixtures', ({write}) => write('tests/Support/ServerParityNewObservation.mjs', 'export {};\n'), 'run=true'],
-  ['the shared environment contract runs the fixtures', ({write}) => write('resources/server-environment-contract.json', '{}\n'), 'run=true'],
+  ['the shared environment contract runs the fixtures', ({write}) => write('resources/server-environment-contract.json', '{"prefix":"DW_"}\n'), 'run=true'],
   ['codec fixtures run the fixtures', ({write}) => write('tests/Fixtures/CodecRegression/value.json', '{}\n'), 'run=true'],
   ['upgrade fixtures run the fixtures', ({write}) => write('tests/Fixtures/ServerUpgrade/run.json', '{}\n'), 'run=true'],
   ['activity metadata fixtures run the fixtures', ({write}) => write('tests/Fixtures/ActivityMetadataProjection/v1.json', '{}\n'), 'run=true'],

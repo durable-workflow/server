@@ -107,13 +107,11 @@ services:
     cpus: 1
     mem_limit: 768m
     memswap_limit: 768m
-    working_dir: /work
+    working_dir: /app
     volumes:
-      - "${TLS_TEST_ROOT}/app:/work"
       - "${TLS_TEST_ROOT}/certs:/certs:ro"
     environment:
       HOME: /tmp
-      COMPOSER_HOME: /tmp/composer
       APP_CONFIG_CACHE: /tmp/config.php
       APP_ENV: local
       APP_KEY: base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=

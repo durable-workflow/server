@@ -56,6 +56,7 @@ SERVER_CODEC_EXECUTOR_FILES = (
     "tests/Support/ServerCodecRegressionFixtureExecutorV3.php",
     "tests/Support/ServerCodecRegressionLegacyRegistry.php",
 )
+PHP_SOURCE_ARCHIVE = "resources/release/retired-php-source.json"
 SERVER_CODEC_EXECUTOR_CLASS = "ServerCodecRegressionFixtureExecutor"
 SERVER_CODEC_EXECUTOR_METHOD = "exercise"
 SERVER_CODEC_BOUNDARY_PROXIES = {
@@ -2024,10 +2025,39 @@ def _require_official_proof_adapter(content: bytes, path: str) -> None:
 def _require_server_codec_executor(
     policy: Mapping[str, Any],
     *,
+    root: Path,
+    base_ref: str | None,
     current_files: Mapping[str, bytes],
     base_files: Mapping[str, bytes],
 ) -> None:
     if policy.get("repository") != "server":
+        return
+    archive = current_files.get(PHP_SOURCE_ARCHIVE)
+    if PHP_SOURCE_ARCHIVE in base_files and archive != base_files[PHP_SOURCE_ARCHIVE]:
+        raise CorpusError("the historical PHP source reference is immutable")
+    if archive is not None:
+        if any(path.startswith("app/") or path in {"artisan", "composer.json", "composer.lock",
+                                                   ".github/workflows/phpunit-feature.yml"}
+               for path in current_files):
+            raise CorpusError("the retired PHP application and source workflow belong in the archive")
+        record = _json(archive, PHP_SOURCE_ARCHIVE)
+        revision = _string(record.get("revision"), f"{PHP_SOURCE_ARCHIVE}.revision")
+        if (set(record) != {"schema", "revision"}
+                or record["schema"] != "durable-workflow.server.retired-php-source/v1"
+                or re.fullmatch(r"[a-f0-9]{40}", revision) is None):
+            raise CorpusError("the PHP source archive requires one exact historical commit")
+        _run(["git", "merge-base", "--is-ancestor", revision, base_ref or "HEAD"], root)
+        paths = set(SERVER_CODEC_EXECUTOR_FILES)
+        for manifest in _proof_paths(current_files):
+            if not _matches(manifest, SERVER_CODEC_PROOF_GLOB):
+                continue
+            proof = _counterfactual_proof(_json(current_files[manifest], manifest), manifest)
+            if proof.test is not None:
+                paths.add(proof.test)
+        for path in sorted(paths):
+            retained = _run_bytes(["git", "show", f"{revision}:{path}"], root)
+            if path in base_files and base_files[path] != retained:
+                raise CorpusError(f"{path} must be preserved exactly at the PHP source archive revision")
         return
     for path in SERVER_CODEC_EXECUTOR_FILES:
         if path not in current_files:
@@ -2668,6 +2698,8 @@ def validate(
         base_evidence = _inventory(base_policy, base_files)
     _require_server_codec_executor(
         policy,
+        root=root,
+        base_ref=base_ref,
         current_files=current_files,
         base_files=base_files,
     )
