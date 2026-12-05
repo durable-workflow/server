@@ -2507,6 +2507,8 @@ components:
       additionalProperties: true
       required: [worker_id]
       properties:
+        registration_token:
+          $ref: "#/components/schemas/LeaseRegistrationToken"
         worker_id: { type: string, minLength: 1 }
         task_queues: { type: array, items: { type: string } }
         active_slots: { type: integer, minimum: 0 }
