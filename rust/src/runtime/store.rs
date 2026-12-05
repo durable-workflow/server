@@ -2357,8 +2357,15 @@ where
         let declared = Self::declared_signals(tx, run_id)
             .await?
             .is_some_and(|names| names.contains(&name));
-        let applies = (sequence.is_some() || declared)
-            && !wait_id.as_deref().is_some_and(|id| waits.scope_cancelled(id));
+        let scope_cancelled = wait_id.as_deref().is_some_and(|id| waits.scope_cancelled(id));
+        let applies = (sequence.is_some() || declared) && !scope_cancelled;
+        // An ordinary run may have started before its worker registered. A
+        // signal task leased to a worker declaring this handler still records
+        // its application on a successful turn, including a false condition
+        // wake. Older workers could send fail_workflow when a handler threw.
+        let records_application = applies || (!scope_cancelled
+            && payload[super::cooperative::CLAIM_KEY]["declared_signal_handler"].as_str() == Some(name.as_str())
+            && !commands.iter().any(|command| command["type"] == "fail_workflow"));
         // `recordSatisfiedConditionWaitForSignalResume` then satisfies the
         // latest open condition wait whose timeout has not fired.
         let condition = if let Some(wait_id) = confirmation {
@@ -2373,7 +2380,7 @@ where
             }
         }
         let ordered_input = waits.ordered_condition_can_consume(signal_id);
-        if !applies && condition.is_none() && !ordered_input {
+        if !records_application && condition.is_none() && !ordered_input {
             // Core leaves the signal received and completes the task. Native
             // refuses such a completion, unless Core's own history explains
             // it: the signal names a wait the run has had, or a condition wait
@@ -2388,12 +2395,12 @@ where
             let reason = if waits.any_current() { "signal_wait_mismatch" } else { "signal_wait_not_open" };
             return Err(refuse(StatusCode::CONFLICT, reason));
         }
-        // A signal without a declared handler or named wait is consumed
-        // without `SignalApplied`. A marked condition can also consume that
-        // input after its timer fired so it cannot block the eligible prefix.
+        // A wait keeps its existing storage sequence. A worker's declaration
+        // on the claim provides application evidence without turning a
+        // condition input into a named signal wait.
         let record_sequence = if applies { sequence } else { condition.and_then(|wait| wait.sequence) };
         let mut winner = None;
-        if applies || record_sequence.is_some() || ordered_input {
+        if records_application || record_sequence.is_some() || ordered_input {
             // Arguments stored by reference were resolved before this
             // transaction, for exactly this reference (Server #979).
             let stored = DB::string(&signal, "arguments")?;
@@ -2447,7 +2454,7 @@ where
                 .execute(&mut **tx)
                 .await?;
             Self::append(tx, run_id, "MessageCursorAdvanced", json!({"stream_key":format!("instance:{}",DB::string(&run,"workflow_instance_id")?),"previous_position":previous,"new_position":position,"task":Self::task_snapshot(task)?}), Some(task_id), None).await?;
-            if applies {
+            if records_application {
                 if let (Some(sequence), Some(id)) = (sequence, wait_id.as_deref()) {
                     Self::cancel_wait_timeout(tx, run_id, &json!({"sequence":sequence,"signal_wait_id":id}), task_id, applied_at).await?;
                 }
@@ -2547,7 +2554,7 @@ where
                 if reopened && selected {
                     satisfied["condition_wait_reopened"] = json!(true);
                 }
-                Self::append_turn_application(tx, run_id, task_id, turn.filter(|_| !applies), "ConditionWaitSatisfied", satisfied, None).await?;
+                Self::append_turn_application(tx, run_id, task_id, turn.filter(|_| !records_application), "ConditionWaitSatisfied", satisfied, None).await?;
                 if !reopened {
                     let group = condition_opening.map(|opening| super::activity_metadata::payload_for_path(&opening.payload)).unwrap_or_default();
                     if let Some(selected) =
@@ -3909,6 +3916,16 @@ where
                     "capabilities":DB::optional_document_row(&worker,"capabilities")?.unwrap_or(json!([])),
                     "updated_at":DB::instant(&worker,"updated_at")?,"last_heartbeat_at":DB::instant(&worker,"last_heartbeat_at")?,
                     "task_id":task_id,"run_id":run_id,"lease_owner":worker_id,"attempt":attempt});
+            }
+            if kind == "workflow" && task_payload["resume_source_kind"] == "workflow_signal"
+                && let Some(name) = task_payload["signal_name"].as_str()
+                && DB::optional_document_row(&worker, "workflow_command_contracts")?
+                    .is_some_and(|contracts| contracts[&type_name]["signals"].as_array().is_some_and(|signals| {
+                        signals.iter().any(|signal| signal.as_str() == Some(name))
+                    }))
+            {
+                let handler = json!(name);
+                task_payload[super::cooperative::CLAIM_KEY]["declared_signal_handler"] = handler;
             }
             let allow_ordered_condition_open = kind == "workflow"
                 && self.ordered_condition_wait_authoring
