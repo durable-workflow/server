@@ -29,7 +29,7 @@ use super::execution::Runtime;
 use super::history_export::Revision;
 use super::php_value::{self, Flags, Key, Php, PhpArray};
 use super::store::{id, now};
-use super::workflow_turn_import::Projection;
+use super::workflow_turn_import::{Projection, SDK_BEHAVIOR_FLAGS_ACTIVATED};
 use super::{Result, refuse};
 use axum::http::StatusCode;
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -65,7 +65,7 @@ pub(super) const HISTORY_EVENT_TYPES: &[&str] = &[
     "ArchiveRequested", "WorkflowArchived", "ActivityScheduled", "ActivityStarted", "ActivityHeartbeatRecorded",
     "ActivityRetryScheduled", "ActivityCompleted", "ActivityFailed", "ActivityCancelled",
     "ActivityCancellationAcknowledged", "ActivityTimedOut", "FailureHandled", "SideEffectRecorded",
-    "VersionMarkerRecorded", "TimerScheduled", "TimerFired", "TimerCancelled", "SelectionResolved",
+    "VersionMarkerRecorded", SDK_BEHAVIOR_FLAGS_ACTIVATED, "TimerScheduled", "TimerFired", "TimerCancelled", "SelectionResolved",
     "SelectionOperationCancelled", "SearchAttributesUpserted", "MemoUpserted", "WorkflowTimedOut",
     "WorkflowTimeoutCleanupStarted", "WorkflowCompleted",
     "WorkflowFailed", "ParentClosePolicyApplied", "ParentClosePolicyFailed", "ParentCloseCancellationRequested",
@@ -384,6 +384,11 @@ fn eligibility(bundle: &PhpArray, integrity: &str, signature_verified: bool, sum
         matches!(event.at(&["payload", "staged_workflow_patch"]), Some(Php::Bool(true)))
     }) {
         errors.push(finding("turns.revision_required", "Staged workflow decisions require a revision 3 portable history."));
+    }
+    if revision == Revision::Legacy && list(bundle.get("history_events")).iter().any(|event| {
+        text(event.get("type")) == Some(SDK_BEHAVIOR_FLAGS_ACTIVATED)
+    }) {
+        errors.push(finding("turns.revision_required", "SDK behavior flag activations require a revision 3 portable history."));
     }
     Eligibility { errors, warnings }
 }
