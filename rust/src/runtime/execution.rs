@@ -331,12 +331,15 @@ impl Runtime {
     pub fn with_workflow_turn_negotiation(self) -> Self {
         self.with_workflow_turn_mode(super::workflow_turns::Mode::Negotiated)
     }
-    /// Qualify a rolling deployment while keeping mixed queues available.
-    #[cfg(debug_assertions)]
+    /// Replay and advance runs that already use the logical turn format.
+    /// New runs keep the legacy format until enrollment is enabled.
+    pub fn with_workflow_turn_replay(self) -> Self {
+        self.with_workflow_turn_mode(super::workflow_turns::Mode::Replay)
+    }
+    /// Enroll new runs when every live workflow poller on their queue can replay turns.
     pub fn with_workflow_turn_rollout(self) -> Self {
         self.with_workflow_turn_mode(super::workflow_turns::Mode::Rolling)
     }
-    #[cfg(debug_assertions)]
     fn with_workflow_turn_mode(mut self, mode: super::workflow_turns::Mode) -> Self {
         let storage = match &*self.storage {
             Storage::Sqlite(store) => Storage::Sqlite(store.with_workflow_turn_mode(mode)),

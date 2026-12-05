@@ -25,11 +25,11 @@ pub(super) const PROTOCOL_VERSION: &str = "1.24";
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Disabled,
+    Replay,
     #[cfg(debug_assertions)]
     Fixture,
     #[cfg(debug_assertions)]
     Negotiated,
-    #[cfg(debug_assertions)]
     Rolling,
 }
 
@@ -39,7 +39,6 @@ pub(super) enum Enrollment {
     Disabled,
     #[cfg(debug_assertions)]
     Always,
-    #[cfg(debug_assertions)]
     ReadyCohort { stale_after: i64 },
 }
 
@@ -49,19 +48,29 @@ impl Mode {
     }
 
     pub(super) fn negotiates(self) -> bool {
-        #[cfg(debug_assertions)]
-        { matches!(self, Self::Negotiated | Self::Rolling) }
-        #[cfg(not(debug_assertions))]
-        { false }
+        match self {
+            Self::Replay | Self::Rolling => true,
+            #[cfg(debug_assertions)]
+            Self::Negotiated => true,
+            _ => false,
+        }
     }
 
-    pub(super) fn enrollment(self, _stale_after: i64) -> Enrollment {
+    pub(super) fn manages_staged_patches(self) -> bool {
         match self {
-            Self::Disabled => Enrollment::Disabled,
+            Self::Rolling => true,
+            #[cfg(debug_assertions)]
+            Self::Negotiated => true,
+            _ => false,
+        }
+    }
+
+    pub(super) fn enrollment(self, stale_after: i64) -> Enrollment {
+        match self {
+            Self::Disabled | Self::Replay => Enrollment::Disabled,
             #[cfg(debug_assertions)]
             Self::Fixture | Self::Negotiated => Enrollment::Always,
-            #[cfg(debug_assertions)]
-            Self::Rolling => Enrollment::ReadyCohort { stale_after: _stale_after },
+            Self::Rolling => Enrollment::ReadyCohort { stale_after },
         }
     }
 }
@@ -280,7 +289,6 @@ where
     for<'r> i64: Decode<'r, DB>,
     usize: ColumnIndex<DB::Row>,
 {
-    #[cfg(debug_assertions)]
     pub(super) fn with_workflow_turn_mode(&self, mode: Mode) -> Self {
         let mut store = self.in_namespace(&self.namespace);
         store.workflow_turn_mode = mode;

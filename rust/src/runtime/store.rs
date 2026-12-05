@@ -6678,7 +6678,6 @@ where
             Enrollment::Disabled => false,
             #[cfg(debug_assertions)]
             Enrollment::Always => true,
-            #[cfg(debug_assertions)]
             Enrollment::ReadyCohort { stale_after } => {
                 let namespace = Self::run_tags(tx, run_id).await?.namespace;
                 let cohort = Self::live_workflow_poller_manifests(tx, &namespace, queue, stale_after).await?;

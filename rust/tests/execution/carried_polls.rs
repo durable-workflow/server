@@ -501,6 +501,7 @@ async fn an_operator_activates_a_staged_patch_once_for_the_live_workflow_cohort(
     let peer = configure(database.open().await.unwrap());
     let app = router(runtime.clone());
     let other = router(peer.clone());
+    let replay_only = router(runtime.clone().with_workflow_turn_replay());
     let base = "/api/task-queues/test/staged-workflow-patches";
     let activate = "/api/task-queues/test/staged-workflow-patches/activate";
     let control = async |app: &Router, role: &str, service: &str, method: &str, path: &str, body: Value| {
@@ -529,6 +530,11 @@ async fn an_operator_activates_a_staged_patch_once_for_the_live_workflow_cohort(
     assert_eq!(denied["reason"], "staged_workflow_patch_requires_operator_identity");
     let (status, missing) = control(&app, "patch-operator", "default", "POST", activate, patch.clone()).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+    for path in [base, activate] {
+        let (status, refused) = control(&replay_only, "patch-operator", "default", "POST", path, patch.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["reason"], "workflow_turn_enrollment_disabled");
+    }
     let (status, stage) = control(&app, "patch-operator", "default", "POST", base, forged_label).await;
     assert_eq!(status, StatusCode::OK, "{stage}");
     assert_eq!(stage["outcome"], "staged");
@@ -611,12 +617,27 @@ async fn an_operator_activates_a_staged_patch_once_for_the_live_workflow_cohort(
     assert_eq!(claimed["task"], retried["task"]);
     let before_task = &claimed["task"];
     let path = format!("/api/worker/workflow-tasks/{}/complete", before_task["task_id"].as_str().unwrap());
-    let (status, completed) = worker(&path, completion(before_task, json!([
+    let (status, _, completed) = admission::admission_http(&replay_only, "POST", &path, true, Some("patch-worker"), Some("1.24"),
+        Some("default"), completion(before_task, json!([
         {"type":"record_version_marker","change_id":"rate","version":-1,"min_supported":-1,"max_supported":1},
         {"type":"complete_workflow","result":envelope(Payload::Long(1))}
-    ])), "1.24").await;
+    ]))).await;
     assert_eq!(status, StatusCode::OK, "{completed}");
     assert_eq!(completed["run_status"], "completed");
+
+    let (status, replay_start) = control(&replay_only, "patch-operator", "default", "POST", "/api/workflows",
+        json!({"workflow_id":"started-with-enrollment-disabled","workflow_type":"echo","task_queue":"test",
+            "input":envelope(Payload::Array(vec![]))})).await;
+    assert_eq!(status, StatusCode::CREATED, "{replay_start}");
+    let (status, legacy_claim) = worker(poll_path, poll_for("compatible", "enrollment-disabled"), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{legacy_claim}");
+    let legacy_task = &legacy_claim["task"];
+    assert_eq!(legacy_task["run_id"], replay_start["run_id"], "{legacy_claim}");
+    assert!(legacy_task.get("workflow_task_turn").is_none());
+    let path = format!("/api/worker/workflow-tasks/{}/complete", legacy_task["task_id"].as_str().unwrap());
+    let (status, receipt) = worker(&path, completion(legacy_task,
+        json!([{"type":"complete_workflow","result":envelope(Payload::Long(0))}])), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
 
     let start = start_run("staged-after").await;
     let (_, fresh) = worker(poll_path, poll_for("compatible", "after-activation"), "1.24").await;
@@ -660,6 +681,7 @@ async fn an_operator_activates_a_staged_patch_once_for_the_live_workflow_cohort(
         }
     }
     drop(anonymous);
+    drop(replay_only);
     drop(other);
     drop(app);
     peer.close().await;

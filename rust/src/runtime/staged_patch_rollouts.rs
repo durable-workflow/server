@@ -140,6 +140,9 @@ store_methods! {
     pub(super) async fn update_staged_workflow_patch(
         &self, queue: &str, change_id: &str, operation: Operation, actor: Value,
     ) -> Result<Value> {
+        if !self.workflow_turn_mode.manages_staged_patches() {
+            return Err(refuse(StatusCode::CONFLICT, "workflow_turn_enrollment_disabled"));
+        }
         validate_queue(queue)?;
         if change_id.is_empty() || workflow_turns::trim_change_id(change_id) != change_id {
             return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_staged_workflow_patch_change_id"));
