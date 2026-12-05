@@ -77,6 +77,8 @@ jobs:
             tests/Unit/TestedMergeTest.mjs tests/Unit/ServerParityAggregateTest.mjs tests/Unit/ServerParityPartsTest.mjs
           python -m unittest tests/Unit/Support/patched_pip_test.py \
             tests/Unit/Support/cargo_trust_test.py tests/Unit/Support/cargo_lock_trust_test.py
+          python -m unittest tests/Unit/Support/composer_trust_test.py \
+            tests/Unit/Support/release_composer_audit_test.py
 
       - name: Check bounded Native SBOM components
         run: |
