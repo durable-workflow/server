@@ -5,11 +5,12 @@ CREATE TABLE dw_workflow_turns (
     history_end_sequence BIGINT,
     writing_task_id VARCHAR(26),
     open_guard SMALLINT,
-    staged_patch_states JSON,
+    staged_patch_states longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin,
     PRIMARY KEY (workflow_run_id, turn_sequence),
     UNIQUE KEY dw_workflow_turns_one_open (workflow_run_id, open_guard),
     CONSTRAINT dw_workflow_turns_run FOREIGN KEY (workflow_run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE,
     CONSTRAINT dw_workflow_turns_end CHECK (history_end_sequence >= history_start_sequence),
+    CONSTRAINT dw_workflow_turns_states_json CHECK (json_valid(staged_patch_states)),
     CONSTRAINT dw_workflow_turns_writer CHECK (
         (history_end_sequence IS NULL AND writing_task_id IS NOT NULL AND open_guard IS NOT NULL AND open_guard = 1)
         OR (history_end_sequence IS NOT NULL AND writing_task_id IS NULL AND open_guard IS NULL)
@@ -31,8 +32,9 @@ CREATE TABLE dw_workflow_turn_inputs (
 CREATE TABLE dw_staged_workflow_patches (
     namespace VARCHAR(255) NOT NULL,
     task_queue VARCHAR(255) NOT NULL,
-    patches JSON NOT NULL,
-    PRIMARY KEY (namespace, task_queue)
+    patches longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    PRIMARY KEY (namespace, task_queue),
+    CONSTRAINT dw_staged_workflow_patches_json CHECK (json_valid(patches))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE dw_staged_workflow_patch_markers (
@@ -46,6 +48,7 @@ CREATE TABLE dw_staged_workflow_patch_markers (
 
 CREATE TABLE dw_update_validation_replay (
     validation_task_id VARCHAR(26) NOT NULL PRIMARY KEY,
-    replay_state JSON NOT NULL,
+    replay_state longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    CONSTRAINT dw_update_validation_replay_json CHECK (json_valid(replay_state)),
     CONSTRAINT dw_update_validation_replay_task FOREIGN KEY (validation_task_id) REFERENCES workflow_update_validation_tasks(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

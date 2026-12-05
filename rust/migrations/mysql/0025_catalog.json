@@ -61,7 +61,7 @@
   ],
   [
     "dw_staged_workflow_patches",
-    "CREATE TABLE `dw_staged_workflow_patches` (\n  `namespace` varchar(255) COLLATE utf8mb4_bin NOT NULL,\n  `task_queue` varchar(255) COLLATE utf8mb4_bin NOT NULL,\n  `patches` json NOT NULL,\n  PRIMARY KEY (`namespace`,`task_queue`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+    "CREATE TABLE `dw_staged_workflow_patches` (\n  `namespace` varchar(255) COLLATE utf8mb4_bin NOT NULL,\n  `task_queue` varchar(255) COLLATE utf8mb4_bin NOT NULL,\n  `patches` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,\n  PRIMARY KEY (`namespace`,`task_queue`),\n  CONSTRAINT `dw_staged_workflow_patches_json` CHECK (json_valid(`patches`))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
   ],
   [
     "dw_stream_reclaims",
@@ -77,7 +77,7 @@
   ],
   [
     "dw_update_validation_replay",
-    "CREATE TABLE `dw_update_validation_replay` (\n  `validation_task_id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,\n  `replay_state` json NOT NULL,\n  PRIMARY KEY (`validation_task_id`),\n  CONSTRAINT `dw_update_validation_replay_task` FOREIGN KEY (`validation_task_id`) REFERENCES `workflow_update_validation_tasks` (`id`) ON DELETE CASCADE\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+    "CREATE TABLE `dw_update_validation_replay` (\n  `validation_task_id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,\n  `replay_state` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,\n  PRIMARY KEY (`validation_task_id`),\n  CONSTRAINT `dw_update_validation_replay_task` FOREIGN KEY (`validation_task_id`) REFERENCES `workflow_update_validation_tasks` (`id`) ON DELETE CASCADE,\n  CONSTRAINT `dw_update_validation_replay_json` CHECK (json_valid(`replay_state`))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
   ],
   [
     "dw_worker_registration_incarnations",
@@ -93,7 +93,7 @@
   ],
   [
     "dw_workflow_turns",
-    "CREATE TABLE `dw_workflow_turns` (\n  `workflow_run_id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,\n  `turn_sequence` bigint NOT NULL,\n  `history_start_sequence` bigint NOT NULL,\n  `history_end_sequence` bigint DEFAULT NULL,\n  `writing_task_id` varchar(26) COLLATE utf8mb4_unicode_ci DEFAULT NULL,\n  `open_guard` smallint DEFAULT NULL,\n  `staged_patch_states` json DEFAULT NULL,\n  PRIMARY KEY (`workflow_run_id`,`turn_sequence`),\n  UNIQUE KEY `dw_workflow_turns_one_open` (`workflow_run_id`,`open_guard`),\n  CONSTRAINT `dw_workflow_turns_run` FOREIGN KEY (`workflow_run_id`) REFERENCES `workflow_runs` (`id`) ON DELETE CASCADE,\n  CONSTRAINT `dw_workflow_turns_chk_1` CHECK ((`turn_sequence` > 0)),\n  CONSTRAINT `dw_workflow_turns_chk_2` CHECK ((`history_start_sequence` >= 0)),\n  CONSTRAINT `dw_workflow_turns_end` CHECK ((`history_end_sequence` >= `history_start_sequence`)),\n  CONSTRAINT `dw_workflow_turns_writer` CHECK ((((`history_end_sequence` is null) and (`writing_task_id` is not null) and (`open_guard` is not null) and (`open_guard` = 1)) or ((`history_end_sequence` is not null) and (`writing_task_id` is null) and (`open_guard` is null))))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+    "CREATE TABLE `dw_workflow_turns` (\n  `workflow_run_id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,\n  `turn_sequence` bigint NOT NULL,\n  `history_start_sequence` bigint NOT NULL,\n  `history_end_sequence` bigint DEFAULT NULL,\n  `writing_task_id` varchar(26) COLLATE utf8mb4_unicode_ci DEFAULT NULL,\n  `open_guard` smallint DEFAULT NULL,\n  `staged_patch_states` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin,\n  PRIMARY KEY (`workflow_run_id`,`turn_sequence`),\n  UNIQUE KEY `dw_workflow_turns_one_open` (`workflow_run_id`,`open_guard`),\n  CONSTRAINT `dw_workflow_turns_run` FOREIGN KEY (`workflow_run_id`) REFERENCES `workflow_runs` (`id`) ON DELETE CASCADE,\n  CONSTRAINT `dw_workflow_turns_chk_1` CHECK ((`turn_sequence` > 0)),\n  CONSTRAINT `dw_workflow_turns_chk_2` CHECK ((`history_start_sequence` >= 0)),\n  CONSTRAINT `dw_workflow_turns_end` CHECK ((`history_end_sequence` >= `history_start_sequence`)),\n  CONSTRAINT `dw_workflow_turns_states_json` CHECK (json_valid(`staged_patch_states`)),\n  CONSTRAINT `dw_workflow_turns_writer` CHECK ((((`history_end_sequence` is null) and (`writing_task_id` is not null) and (`open_guard` is not null) and (`open_guard` = 1)) or ((`history_end_sequence` is not null) and (`writing_task_id` is null) and (`open_guard` is null))))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
   ],
   [
     "failed_jobs",

@@ -4563,8 +4563,8 @@ mod tests {
         let sql: &str = Flavor::MySql.migration().sql.as_ref();
         assert!(!sql.contains("ALTER TABLE `activity_executions`"), "upgrade ALTERs are folded into the bootstrap");
         assert!(!regex_lite::Regex::new(r"(?i)`?\w+`? json( |,)").unwrap().is_match(sql), "no json column remains");
-        assert_eq!(sql.matches("CHECK (json_valid(").count(), 75);
-        assert_eq!(sql.matches("longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin").count(), 75);
+        assert_eq!(sql.matches("CHECK (json_valid(").count(), 78);
+        assert_eq!(sql.matches("longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin").count(), 78);
         let step = Flavor::MySql.step(12).unwrap();
         assert_eq!(step.matches("ALTER TABLE `").count(), 36);
         assert_eq!(step.matches("ADD CONSTRAINT `dw_json_text_").count(), 75);
