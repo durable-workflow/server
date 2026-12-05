@@ -16,7 +16,7 @@ const triggers = text => {
   return end === -1 ? rest : rest.slice(0, end);
 };
 
-for (const name of ['phpunit-feature.yml', 'server-parity.yml', 'public-boundary.yml']) {
+for (const name of ['phpunit-feature.yml', 'native-source.yml', 'server-parity.yml', 'public-boundary.yml']) {
   test(`${name} runs for merge queue groups`, () => {
     assert.match(triggers(workflow(name)), /^ {2}merge_group:\s*$/m);
   });
@@ -46,7 +46,7 @@ test('Public Boundary scans a queue group over its exact range and still scans e
 // run. PHPUnit Feature has no concurrency group (its required gate runs with
 // always(), per the central action policy), so it never cancels anything.
 test('superseded-run cancellation never cancels a queue group', () => {
-  for (const name of ['phpunit-feature.yml', 'server-parity.yml', 'public-boundary.yml']) {
+  for (const name of ['phpunit-feature.yml', 'native-source.yml', 'server-parity.yml', 'public-boundary.yml']) {
     for (const line of workflow(name).match(/^ *cancel-in-progress:.*$/gm) ?? []) {
       assert.match(line, /^ {2}cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/, name);
     }

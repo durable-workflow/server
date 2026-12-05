@@ -17,6 +17,9 @@ test -f "$sdk/vendor/autoload.php"
 test "$(sha256sum "$sdk/composer.lock" | cut -d ' ' -f1)" = "$(jq -r '.artifacts.sdk_php_lock_sha256' "$profile")"
 test ! -e "$state"
 test ! -e "$evidence"
+if ! docker image inspect "$image" >/dev/null 2>&1; then
+  bash scripts/ci/pull-images.sh "$image"
+fi
 mkdir -p "$state"/{php,native}/objects "$evidence"/{php,native}
 chmod -R a+rwX "$state" "$evidence"
 jq -n --arg runner "$(git rev-parse HEAD)" --arg tree "$(git rev-parse HEAD:rust)" --arg scope "$RESOURCE_SCOPE" \

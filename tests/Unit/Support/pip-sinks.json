@@ -3,6 +3,45 @@
   "advisory": "GHSA-6q48-6c7w-9gw2",
   "rule": "Every place pip can make a request is listed here with how it is confined. A new or changed sink fails tests/Unit/Support/patched_pip_test.py until it is confined and recorded.",
   "sinks": [
+      {
+        "path": ".github/workflows/native-source.yml",
+        "line": "uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust",
+        "count": 1,
+        "confinement": "The pinned central action installs patched pip and exports the verified CA bundle for the Native source contracts.",
+        "guards": [
+          {
+            "type": "accepted-action",
+            "line": null,
+            "distance": null
+          }
+        ]
+      },
+      {
+        "path": ".github/workflows/native-source.yml",
+        "line": "python -I -m pip install --only-binary :all: PyYAML==6.0.2",
+        "count": 1,
+        "confinement": "Isolated pip installs pinned wheels using the verified CA bundle and legacy-certs. SBOM tool dependencies also require recorded hashes.",
+        "guards": [
+          {
+            "type": "bootstrap",
+            "line": "uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust",
+            "distance": 6
+          }
+        ]
+      },
+      {
+        "path": ".github/workflows/native-source.yml",
+        "line": "python -I -m pip install --no-deps --require-hashes --only-binary=:all: \\",
+        "count": 1,
+        "confinement": "Isolated pip installs pinned wheels using the verified CA bundle and legacy-certs. SBOM tool dependencies also require recorded hashes.",
+        "guards": [
+          {
+            "type": "bootstrap",
+            "line": "uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust",
+            "distance": 7
+          }
+        ]
+      },
     {
       "path": ".github/workflows/helm-chart-checks.yml",
       "line": "python -I -m pip install --only-binary :all: PyYAML==6.0.2",

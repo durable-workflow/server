@@ -6,22 +6,29 @@ declare(strict_types=1);
 use DurableWorkflow\Server\Ci\OpenApiDocumentEvolution;
 use Symfony\Component\Yaml\Yaml;
 
-require dirname(__DIR__, 2).'/vendor/autoload.php';
-require __DIR__.'/OpenApiDocumentEvolution.php';
+require_once __DIR__.'/OpenApiDocumentEvolution.php';
 
-$specPath = 'resources/platform-protocol-specs/worker-protocol-api.openapi.yaml';
-$baseRef = $argv[1] ?? 'HEAD^';
-
-if (preg_match('/^[A-Za-z0-9][A-Za-z0-9._\/-]*(?:\^)?$/', $baseRef) !== 1) {
-    throw new RuntimeException('The OpenAPI evolution base ref contains unsupported characters.');
+if (($argv[1] ?? null) === '--files') {
+    if ($argc !== 4) {
+        throw new InvalidArgumentException('Usage: check-worker-openapi-evolution.php --files PREVIOUS CANDIDATE');
+    }
+    require_once '/app/vendor/autoload.php';
+    $previousSource = file_get_contents($argv[2]);
+    $candidateSource = file_get_contents($argv[3]);
+} else {
+    require_once dirname(__DIR__, 2).'/vendor/autoload.php';
+    $specPath = 'resources/platform-protocol-specs/worker-protocol-api.openapi.yaml';
+    $baseRef = $argv[1] ?? 'HEAD^';
+    if (preg_match('/^[A-Za-z0-9][A-Za-z0-9._\/-]*(?:\^)?$/', $baseRef) !== 1) {
+        throw new RuntimeException('The OpenAPI evolution base ref contains unsupported characters.');
+    }
+    $baseCommit = runGit(['rev-parse', '--verify', $baseRef.'^{commit}']);
+    $previousSource = runGit(['show', $baseCommit.':'.$specPath]);
+    $candidateSource = file_get_contents(dirname(__DIR__, 2).'/'.$specPath);
 }
 
-$baseCommit = runGit(['rev-parse', '--verify', $baseRef.'^{commit}']);
-$previousSource = runGit(['show', $baseCommit.':'.$specPath]);
-$candidateSource = file_get_contents(dirname(__DIR__, 2).'/'.$specPath);
-
-if ($candidateSource === false) {
-    throw new RuntimeException("Could not read candidate worker OpenAPI at {$specPath}.");
+if ($previousSource === false || $candidateSource === false) {
+    throw new UnexpectedValueException('Could not read both worker OpenAPI documents.');
 }
 
 $previous = Yaml::parse($previousSource);

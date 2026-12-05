@@ -76,9 +76,8 @@ class KubernetesManifestContractTest extends TestCase
         $source = $this->read('scripts/k8s-kind-smoke.sh');
 
         foreach ([
-            'build -t "${image}" "${repo_root}"',
+            'scripts/ci/published-php-server-reference.sh',
             'kindest/node:v1.29.4',
-            'load docker-image "${image}"',
             'wait_for_kubernetes_api',
             'rollout status deploy/durable-workflow-mysql',
             '/api/ready',
@@ -90,7 +89,7 @@ class KubernetesManifestContractTest extends TestCase
         }
     }
 
-    public function test_kind_smoke_replaces_the_pinned_manifest_image_with_the_local_image(): void
+    public function test_kind_smoke_replaces_the_manifest_image_with_the_published_reference(): void
     {
         $source = $this->read('scripts/k8s-kind-smoke.sh');
 

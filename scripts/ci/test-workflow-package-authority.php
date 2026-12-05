@@ -157,11 +157,8 @@ try {
     $consumers = [
         'Dockerfile',
         'docker-compose.php-source.yml',
-        'docker-compose.small-cluster.yml',
         '.github/workflows/phpunit-feature.yml',
         '.github/workflows/server-perf.yml',
-        '.github/workflows/replay-query-concurrent-http.yml',
-        '.github/workflows/helm-chart-checks.yml',
         'scripts/ci/prepare-release-workflow-composer-metadata.php',
         'scripts/ci/verify-release-exact-images.sh',
         'scripts/ci/verify-release-protocol-catalog.sh',
@@ -174,22 +171,18 @@ try {
         check(! str_contains($contents, $staleCommit), "{$path} retains the stale Workflow package commit.");
     }
 
-    foreach (['docker-compose.php-source.yml', 'docker-compose.small-cluster.yml'] as $path) {
-        $contents = (string) file_get_contents($root.'/'.$path);
-        foreach (['SOURCE', 'REF', 'COMMIT'] as $field) {
-            check(
-                str_contains($contents, "WORKFLOW_PACKAGE_{$field}: \${WORKFLOW_PACKAGE_{$field}:-}"),
-                "{$path} must pass only an optional Workflow package {$field} override to the Dockerfile.",
-            );
-        }
+    $sourceCompose = (string) file_get_contents($root.'/docker-compose.php-source.yml');
+    foreach (['SOURCE', 'REF', 'COMMIT'] as $field) {
+        check(
+            str_contains($sourceCompose, "WORKFLOW_PACKAGE_{$field}: \${WORKFLOW_PACKAGE_{$field}:-}"),
+            "The PHP source Compose file must pass only an optional Workflow package {$field} override to the Dockerfile.",
+        );
     }
 
     foreach ([
         'Dockerfile',
         '.github/workflows/phpunit-feature.yml',
         '.github/workflows/server-perf.yml',
-        '.github/workflows/replay-query-concurrent-http.yml',
-        '.github/workflows/helm-chart-checks.yml',
     ] as $path) {
         $contents = (string) file_get_contents($root.'/'.$path);
         check(

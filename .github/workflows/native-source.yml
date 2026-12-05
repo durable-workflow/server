@@ -1,0 +1,93 @@
+name: Native source
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      base_sha:
+        description: Full Git commit SHA to compare protocol and corpus changes against
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-source-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  contracts:
+    name: Native source qualification
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || inputs.base_sha }}
+      RESOURCE_SCOPE: dw-openapi-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+    steps:
+      - name: Check out the candidate and comparison history
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out central action policy
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: durable-workflow/.github
+          ref: main
+          path: .central-action-policy
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+
+      - name: Bootstrap patched pip trust
+        uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
+
+      - name: Install source contract tools
+        env:
+          PIP_USE_DEPRECATED: legacy-certs
+        run: |
+          python -I -m pip install --only-binary :all: PyYAML==6.0.2
+          python -I -m pip install --no-deps --require-hashes --only-binary=:all: \
+            --requirement scripts/ci/native-sbom/source-test.requirements.txt
+
+      - name: Require centrally approved immutable action commits
+        run: >-
+          python .central-action-policy/scripts/qualification_policy.py validate
+          --policy .central-action-policy/qualification/policy.json
+          --target server
+          --workflow-directory .github/workflows
+
+      - name: Check queue, fixture and tool trust contracts
+        env:
+          DW_REQUIRE_CARGO_TRUST_TEST: "1"
+        run: |
+          node --test tests/Unit/MergeGroupTriggersTest.mjs tests/Unit/MergeQueueSonarTest.mjs \
+            tests/Unit/TestedMergeTest.mjs tests/Unit/ServerParityAggregateTest.mjs tests/Unit/ServerParityPartsTest.mjs
+          python -m unittest tests/Unit/Support/patched_pip_test.py \
+            tests/Unit/Support/cargo_trust_test.py tests/Unit/Support/cargo_lock_trust_test.py
+
+      - name: Check bounded Native SBOM components
+        run: |
+          python -I -B tests/Unit/Support/native_sbom_archive_test.py
+          python -I -B tests/Unit/Support/native_sbom_policy_test.py
+          python -I -B tests/Unit/Support/native_sbom_scan_test.py
+
+      - name: Require versioned worker OpenAPI evolution
+        run: bash scripts/ci/check-worker-openapi-reference.sh "$BASE_SHA"
+
+      - name: Check regression corpus policy against the exact base
+        run: |
+          python scripts/ci/validate-regression-corpus.py --base-ref "$BASE_SHA"
+          python scripts/ci/test-regression-corpus-policy.py
+
+      - name: Remove the parser container
+        if: always()
+        run: docker rm -f "$RESOURCE_SCOPE-parser" >/dev/null 2>&1 || true
