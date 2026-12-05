@@ -5,11 +5,12 @@ declare(strict_types=1);
 namespace Tests\Unit;
 
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\Yaml\Yaml;
 
 /**
  * Enforces the DW_* operator-facing contract described in
  * config/dw-contract.php. These assertions catch drift between the
- * contract, config/server.php, docker-compose.php-source.yml, k8s/secret.yaml, and
+ * contract, config/server.php, docker-compose.php.yml, k8s/secret.yaml, and
  * .env.example.
  */
 class EnvContractTest extends TestCase
@@ -130,27 +131,16 @@ class EnvContractTest extends TestCase
 
     public function test_docker_compose_uses_only_dw_or_framework_names(): void
     {
-        $source = file_get_contents(self::$repoRoot.'/docker-compose.php-source.yml');
-        $this->assertNotFalse($source);
-
-        // Only audit container runtime env vars (under an `environment:`
-        // block). Build args under `build.args:` are a separate surface
-        // and intentionally keep the `WORKFLOW_PACKAGE_*` names because
-        // they reference the bundled workflow package, not the server's
-        // runtime configuration contract.
-        $envBlocks = self::yamlBlocks($source, 'environment:');
-
+        $compose = Yaml::parseFile(self::$repoRoot.'/docker-compose.php.yml');
         $violations = [];
 
-        foreach ($envBlocks as $block) {
-            preg_match_all('/^\s{6,}([A-Z][A-Z0-9_]*):\s/m', $block, $matches);
-
-            foreach (array_unique($matches[1] ?? []) as $name) {
+        foreach ($compose['services'] as $service => $configuration) {
+            foreach (array_keys($configuration['environment'] ?? []) as $name) {
                 if (str_starts_with($name, 'DW_')) {
                     $this->assertArrayHasKey(
                         $name,
                         self::$contract['vars'],
-                        "docker-compose.php-source.yml references {$name} which is not in the contract",
+                        "docker-compose.php.yml service {$service} references {$name} which is not in the contract",
                     );
 
                     continue;
@@ -165,57 +155,9 @@ class EnvContractTest extends TestCase
         $this->assertSame(
             [],
             $violations,
-            'docker-compose.php-source.yml still defines legacy runtime env keys; rename to DW_*: '
+            'docker-compose.php.yml defines legacy runtime environment keys: '
             .implode(', ', array_unique($violations)),
         );
-    }
-
-    /**
-     * Extract the text under each `$header:` block using leading-space
-     * indentation as the block boundary. Good enough for docker-compose
-     * where every `environment:` key lives under a service with a
-     * predictable indent.
-     *
-     * @return list<string>
-     */
-    private static function yamlBlocks(string $source, string $header): array
-    {
-        $lines = preg_split("/\r?\n/", $source) ?: [];
-        $blocks = [];
-        $current = null;
-        $headerIndent = null;
-
-        foreach ($lines as $line) {
-            if ($current !== null) {
-                if (trim($line) === '') {
-                    $current .= "\n";
-
-                    continue;
-                }
-
-                $indent = strlen($line) - strlen(ltrim($line));
-                if ($indent <= $headerIndent) {
-                    $blocks[] = $current;
-                    $current = null;
-                    $headerIndent = null;
-                } else {
-                    $current .= $line."\n";
-
-                    continue;
-                }
-            }
-
-            if (preg_match("/^(\s*){$header}\s*$/", $line, $m)) {
-                $headerIndent = strlen($m[1]);
-                $current = '';
-            }
-        }
-
-        if ($current !== null) {
-            $blocks[] = $current;
-        }
-
-        return $blocks;
     }
 
     public function test_k8s_secret_uses_only_dw_or_framework_names(): void
@@ -286,22 +228,18 @@ class EnvContractTest extends TestCase
         );
     }
 
-    public function test_local_docker_compose_pins_topology_identity_for_long_running_services(): void
+    public function test_published_php_compose_pins_topology_identity_for_long_running_services(): void
     {
-        $source = file_get_contents(self::$repoRoot.'/docker-compose.php-source.yml');
-        $this->assertNotFalse($source);
+        $compose = Yaml::parseFile(self::$repoRoot.'/docker-compose.php.yml');
 
         foreach ([
-            'DW_SERVER_TOPOLOGY_SHAPE: standalone_server',
-            'DW_SERVER_PROCESS_CLASS: server_http_node',
-            'DW_SERVER_PROCESS_CLASS: worker_node',
-            'DW_SERVER_PROCESS_CLASS: scheduler_node',
-        ] as $needle) {
-            $this->assertStringContainsString(
-                $needle,
-                $source,
-                "docker-compose.php-source.yml must contain {$needle} so local role surfaces match the running service class",
-            );
+            'server' => 'server_http_node',
+            'worker' => 'worker_node',
+            'scheduler' => 'scheduler_node',
+        ] as $service => $role) {
+            $environment = $compose['services'][$service]['environment'] ?? [];
+            $this->assertSame('standalone_server', $environment['DW_SERVER_TOPOLOGY_SHAPE'] ?? null, $service);
+            $this->assertSame($role, $environment['DW_SERVER_PROCESS_CLASS'] ?? null, $service);
         }
     }
 

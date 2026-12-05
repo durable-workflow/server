@@ -314,18 +314,13 @@ its own volumes. Native starts after the MySQL schema preparation services
 finish. To migrate an existing PHP database, follow the
 [Native takeover runbook](rust-server-upgrade-takeover.md).
 
-The historical source harness uses `docker-compose.php-source.yml` explicitly.
-It runs the PHP `bootstrap` service before the API and worker containers start.
+The historical PHP stack uses the published image through
+`docker-compose.php.yml`. It runs the PHP `bootstrap` service before the API and
+worker containers start.
 The long-running PHP `server`, `worker`, and `scheduler` services each pin
 `DW_SERVER_TOPOLOGY_SHAPE` and `DW_SERVER_PROCESS_CLASS` so
 `GET /api/cluster/info` reports the role class you actually launched during
-local split-role testing.
-The local compose files leave the Workflow build arguments empty, so the
-Dockerfile derives the exact package source, version, and commit from
-`composer.json` and `composer.lock`. Supplying `WORKFLOW_PACKAGE_SOURCE`,
-`WORKFLOW_PACKAGE_REF`, or `WORKFLOW_PACKAGE_COMMIT` turns that value into a
-consistency guard; a value that disagrees with Composer metadata fails the
-build.
+split-role testing.
 
 ### Using the CLI
 
@@ -2890,7 +2885,7 @@ Workflow runtime tuning uses `DW_*` environment variables. Database settings
 such as the `DB_*` TLS inputs above retain Laravel's configuration boundary.
 `config/dw-contract.php` is the authoritative machine-checkable contract;
 CI (`tests/Unit/EnvContractTest.php`) diffs it against `.env.example`,
-`docker-compose.php-source.yml`, and `k8s/secret.yaml` so the three surfaces cannot
+`docker-compose.php.yml`, and `k8s/secret.yaml` so the three surfaces cannot
 drift. The Docker entrypoint runs `php artisan env:audit` at boot and
 logs a warning for any unknown `DW_*` variable and any legacy
 `WORKFLOW_*` / `ACTIVITY_*` name that still resolves.

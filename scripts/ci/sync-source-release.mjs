@@ -167,7 +167,6 @@ const consumers = [
     },
   },
   ...[
-    ['docker-compose.php-source.yml', 4],
     ['docker-compose.small-cluster.yml', 1],
     ['docker-compose.memo-rolling.yml', 2],
   ].map(([path, count]) => ({
