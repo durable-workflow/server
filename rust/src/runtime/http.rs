@@ -428,6 +428,7 @@ pub fn router(runtime: Runtime) -> Router {
     let app = if runtime.workflow_turn_negotiation() {
         app.route("/api/task-queues/{task_queue}/staged-workflow-patches", get(list_staged_workflow_patches).post(stage_workflow_patch))
             .route("/api/task-queues/{task_queue}/staged-workflow-patches/activate", post(activate_workflow_patch))
+            .route("/api/workflows/import/history", post(import_history_v3))
     } else {
         app
     };
@@ -1022,7 +1023,7 @@ fn exact_namespace_route(path: &str) -> Option<Allowed> {
         METRICS_PATH => READ,
         // An import writes into the requested namespace.
         "/api/external-payloads/v1" | "/api/storage/test" | "/api/workflows/import/embedded-v2"
-        | "/api/workflows/import/waterline-v1" => WRITE,
+        | "/api/workflows/import/waterline-v1" | "/api/workflows/import/history" => WRITE,
         "/api/task-queues"
         | "/api/deployments"
         | "/api/workers"
@@ -1540,11 +1541,32 @@ async fn import_embedded_v2(
     uri: axum::http::Uri,
     body: axum::body::Bytes,
 ) -> Result<(StatusCode, Json<Value>)> {
+    import_workflow_history(runtime, uri, body, super::history_export::Revision::Legacy).await
+}
+
+async fn import_history_v3(
+    Extension(runtime): Extension<Runtime>,
+    request: CommandRequest,
+    uri: axum::http::Uri,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<Value>)> {
+    if request.principal().method == "none" {
+        return Err(refuse(StatusCode::FORBIDDEN, "history_import_requires_admin_identity"));
+    }
+    import_workflow_history(runtime, uri, body, super::history_export::Revision::WorkflowTurns).await
+}
+
+async fn import_workflow_history(
+    runtime: Runtime,
+    uri: axum::http::Uri,
+    body: axum::body::Bytes,
+    revision: super::history_export::Revision,
+) -> Result<(StatusCode, Json<Value>)> {
     let query: Vec<(String, String)> = uri
         .query()
         .map(|query| form_urlencoded::parse(query.as_bytes()).into_owned().collect())
         .unwrap_or_default();
-    let (status, answer) = runtime.import_embedded_v2(&body, &query).await?;
+    let (status, answer) = runtime.import_history(body, &query, revision).await?;
     Ok((status, Json(answer)))
 }
 

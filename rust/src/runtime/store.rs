@@ -3502,6 +3502,7 @@ where
             }
             let replay_manifest = if can_read_turns { &manifest } else { &Value::Null };
             if !Self::staged_patches_replayable(connection, &run_id, replay_manifest).await?
+                || !Self::staged_open_turn_replayable(connection, &run_id, replay_manifest).await?
                 || !self.staged_patch_claim_allowed(connection, task_payload, &DB::string(worker, "worker_id")?).await?
             {
                 return Ok(None);

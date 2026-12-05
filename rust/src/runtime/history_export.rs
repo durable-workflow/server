@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub(super) const SCHEMA: &str = "durable-workflow.v2.history-export";
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Revision {
     Legacy = 2,
     WorkflowTurns = 3,
@@ -761,13 +761,27 @@ pub(super) fn bundle(rows: &Rows, exported_at: &str, signing: Option<&Signing>) 
         bundle["schema_version"] = json!(Revision::WorkflowTurns as i64);
         bundle["workflow_task_turns"] = json!(turns.turns);
         bundle["workflow_task_turn_inputs"] = json!(turns.inputs);
+        if let Some(open) = &turns.open {
+            bundle["workflow_task_open_turn"] = json!(open);
+        }
+        for task in bundle["tasks"].as_array_mut().into_iter().flatten() {
+            super::workflow_turns::remove_local_claim_fields(&mut task["payload"]);
+        }
         // An advancing turn can close without appending an event.
-        let projection = json!([bundle["workflow_task_turns"], bundle["workflow_task_turn_inputs"]]);
-        let projection_digest = hex(&Sha256::digest(canonical_json(&projection).as_bytes()));
+        let projection_digest = turn_projection_digest(&bundle);
         bundle["dedupe_key"] = json!(format!("{dedupe_key}:turns:{projection_digest}"));
     }
     bundle["integrity"] = integrity(&bundle, signing);
     bundle
+}
+
+pub(super) fn turn_projection_digest(bundle: &Value) -> String {
+    let mut projection = vec![bundle["workflow_task_turns"].clone(), bundle["workflow_task_turn_inputs"].clone()];
+    if let Some(open) = bundle.get("workflow_task_open_turn") {
+        projection.push(open.clone());
+    }
+    let projection = Value::Array(projection);
+    hex(&Sha256::digest(canonical_json(&projection).as_bytes()))
 }
 
 #[cfg(test)]

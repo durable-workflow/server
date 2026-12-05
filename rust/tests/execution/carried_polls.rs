@@ -637,6 +637,130 @@ async fn an_operator_activates_a_staged_patch_once_for_the_live_workflow_cohort(
 
 #[cfg(debug_assertions)]
 #[tokio::test]
+async fn portable_history_restores_the_open_turn_and_recorded_patch() {
+    let source_db = TestDatabase::new().await;
+    let target_db = TestDatabase::new().await;
+    let source_runtime = source_db.open().await.unwrap().with_workflow_turn_negotiation();
+    let target_runtime = target_db.open().await.unwrap().with_workflow_turn_negotiation();
+    let source = router(source_runtime.clone());
+    let target = router(target_runtime.clone());
+    let register = async |app: &Router, name: &str, ids: Value| {
+        let mut body = registration(name, "test");
+        body["capability_manifest"] = json!({
+            "local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
+            "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},
+            "sticky_execution":{"supported":false,"minimum_protocol_version":"1.18"},
+            "workflow_task_turns":{"supported":true,"minimum_protocol_version":"1.24"},
+            "staged_workflow_patches":{"supported":true,"minimum_protocol_version":"1.24"},
+        });
+        body["supported_patch_ids"] = ids;
+        let (status, body) = request_protocol(app, "POST", "/api/worker/register", body, "1.20").await;
+        assert_eq!(status, StatusCode::CREATED, "portable worker registration");
+        assert_eq!(body["protocol_version"], "1.24");
+    };
+    let activate = async |app: &Router, change_id: &str| {
+        let change = json!({"change_id":change_id});
+        let (status, staged) = request(app, "POST", "/api/task-queues/test/staged-workflow-patches", change.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{staged}");
+        let (status, activated) = request(app, "POST", "/api/task-queues/test/staged-workflow-patches/activate", change).await;
+        assert_eq!(status, StatusCode::OK, "{activated}");
+        assert_eq!(activated["outcome"], "activated");
+    };
+    let claim = async |app: &Router, worker: &str, request_id: &str, timeout| {
+        let (status, body) = request_protocol(app, "POST", "/api/worker/workflow-tasks/poll",
+            json!({"worker_id":worker,"task_queue":"test","timeout_seconds":timeout,"poll_request_id":request_id}), "1.24").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["task"].clone()
+    };
+    let finish = async |app: &Router, task: &Value, commands| {
+        let route = format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap());
+        let (status, body) = request_protocol(app, "POST", &route, completion(task, commands), "1.24").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["recorded"], true);
+    };
+    let milestone = |id: &str| json!({"type":"record_version_marker","change_id":id,"version":1,"min_supported":-1,"max_supported":1});
+    let export = async |app: &Router, route: &str| {
+        let (status, body) = request(app, "GET", route, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["schema_version"], 3);
+        body
+    };
+    let ids = json!(["rate", "tail"]);
+    register(&source, "portable-source", ids.clone()).await;
+    activate(&source, "rate").await;
+    activate(&source, "tail").await;
+    let started = start(&source, "portable-turn-run").await;
+    let run_id = started["run_id"].as_str().unwrap();
+    let export_path = format!("/api/workflows/portable-turn-run/runs/{run_id}/history/export?schema_version=3");
+    let first = claim(&source, "portable-source", "portable-initial", 0).await;
+    finish(&source, &first, json!([milestone("rate"),{"type":"start_timer","delay_seconds":0}])).await;
+    let second = claim(&source, "portable-source", "portable-first-timer", 2).await;
+    let applied_input = second["workflow_task_pending_input"].clone();
+    assert!(applied_input.is_object());
+    finish(&source, &second, json!([{"type":"start_timer","delay_seconds":0}])).await;
+    let open = claim(&source, "portable-source", "portable-second-timer", 2).await;
+    assert_eq!(open["workflow_task_turn"]["turn_sequence"], 3);
+    let leased_export = export(&source, &export_path).await;
+    let import_path = "/api/workflows/import/history";
+    let (status, refused) = request(&target, "POST", import_path, json!({"bundle":leased_export})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    workflow_import_fences::refused(&refused, "tasks.leased_task_present", "released before import");
+
+    // Normal registration replacement releases the attempt while retaining
+    // its logical writer and original cutoff.
+    register(&source, "portable-source", ids.clone()).await;
+    let bundle = export(&source, &export_path).await;
+    assert_eq!(bundle["workflow_task_open_turn"]["workflow_task_id"], open["task_id"]);
+    assert_eq!(bundle["workflow_task_open_turn"]["staged_patch_states"]["tail"], "active");
+    assert_eq!(bundle["workflow_task_turn_inputs"], json!([applied_input]));
+    for task in bundle["tasks"].as_array().unwrap() {
+        assert!(task["payload"].get("_server_workflow_turn_history_cursor_key").is_none());
+    }
+    let mut incorrect = bundle.clone();
+    incorrect["workflow_task_turns"][1]["turn_sequence"] = json!(9);
+    workflow_import_fences::with_integrity(&mut incorrect);
+    let (status, refused) = request(&target, "POST", import_path, json!({"bundle":incorrect,"dry_run":true})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    workflow_import_fences::refused(&refused, "turns.invalid_records", "consecutive ordinals");
+    let (status, dry_run) = request(&target, "POST", import_path, json!({"bundle":bundle,"dry_run":true})).await;
+    assert_eq!((status, dry_run["status"].as_str()), (StatusCode::OK, Some("dry_run")), "{dry_run}");
+    let (status, imported) = request(&target, "POST", import_path, json!({"bundle":bundle})).await;
+    assert_eq!((status, imported["status"].as_str()), (StatusCode::CREATED, Some("imported")), "{imported}");
+    let (_, duplicate) = request(&target, "POST", import_path, json!({"bundle":bundle})).await;
+    assert_eq!(duplicate["status"], "already_imported");
+
+    register(&target, "portable-target", json!(["tail"])).await;
+    assert!(claim(&target, "portable-target", "without-recorded-patch", 0).await.is_null());
+    register(&target, "portable-target", json!(["rate"])).await;
+    assert!(claim(&target, "portable-target", "without-frozen-decision", 0).await.is_null());
+    register(&target, "portable-target", ids).await;
+    activate(&target, "tail").await;
+    let resumed = claim(&target, "portable-target", "portable-resume", 0).await;
+    assert_eq!(resumed["task_id"], open["task_id"]);
+    assert_eq!(resumed["workflow_task_attempt"], 2);
+    assert_eq!(resumed["workflow_task_turn"], open["workflow_task_turn"]);
+    assert_eq!(resumed["workflow_task_pending_input"], open["workflow_task_pending_input"]);
+    assert_eq!(resumed["workflow_task_turn_inputs"], json!([applied_input]));
+    assert_eq!(resumed["staged_workflow_patch_state"], open["staged_workflow_patch_state"]);
+    finish(&target, &resumed, json!([milestone("tail"),{"type":"complete_workflow","result":envelope(Payload::Long(7))}])).await;
+    let finished = export(&target, &export_path).await;
+    assert_eq!(finished["history_complete"], true);
+    assert_eq!(finished["workflow_task_turns"].as_array().unwrap().len(), 3);
+    assert!(finished.get("workflow_task_open_turn").is_none());
+    assert_eq!(finished["workflow_task_turn_inputs"], json!([applied_input, resumed["workflow_task_pending_input"]]));
+    let markers: Vec<_> = finished["history_events"].as_array().unwrap().iter().filter(|event| event["type"] == "VersionMarkerRecorded")
+        .map(|event| (&event["payload"]["change_id"], &event["payload"]["staged_workflow_patch"])).collect();
+    assert_eq!(markers, [(&json!("rate"), &json!(true)), (&json!("tail"), &json!(true))]);
+    drop(target);
+    drop(source);
+    target_runtime.close().await;
+    source_runtime.close().await;
+    target_db.remove().await;
+    source_db.remove().await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
 async fn activity_completion_carriers_negotiate_tracked_workflow_claims() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap().with_workflow_turn_negotiation();

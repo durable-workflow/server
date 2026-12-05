@@ -72,11 +72,15 @@ pub(super) fn bundle(template: &str, instance: &str, fixed: &[(&str, &str)], mut
     });
     let mut document: Value = serde_json::from_str(&text).unwrap();
     mutate(&mut document);
+    with_integrity(&mut document);
+    document
+}
+
+pub(super) fn with_integrity(document: &mut Value) {
     document.as_object_mut().unwrap().remove("integrity");
-    let checksum: String = Sha256::digest(canonical(&document).as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+    let checksum: String = Sha256::digest(canonical(document).as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
     document["integrity"] = json!({"canonicalization":"json-recursive-ksort-v1","checksum_algorithm":"sha256",
         "checksum":checksum,"signature_algorithm":null,"signature":null,"key_id":null});
-    document
 }
 
 pub(super) fn fresh_id() -> String {

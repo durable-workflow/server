@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Result, backend::Backend, refuse, store::now, workflow_turns};
+use super::{Result, refuse, store::now, workflow_turns};
 
 const PATCHES_SQL: &str = "SELECT namespace,task_queue,patches FROM dw_staged_workflow_patches WHERE namespace=$1 AND task_queue=$2";
 

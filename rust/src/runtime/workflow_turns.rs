@@ -149,9 +149,26 @@ impl InputApplication {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PortableOpenTurn {
+    pub(super) turn_sequence: i64,
+    pub(super) workflow_task_id: String,
+    pub(super) staged_patch_states: std::collections::BTreeMap<String, String>,
+}
+
 pub(super) struct ExportProjection {
     pub(super) turns: Vec<OpenTurn>,
     pub(super) inputs: Vec<InputApplication>,
+    pub(super) open: Option<PortableOpenTurn>,
+}
+
+/// A portable task preserves durable enrollment and resume data. The target
+/// issues a fresh claim and pagination cursor when it leases the task.
+pub(super) fn remove_local_claim_fields(payload: &mut Value) {
+    if let Some(fields) = payload.as_object_mut() {
+        fields.retain(|key, _| key == ENROLLMENT || !key.starts_with("_server_"));
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -309,22 +326,23 @@ where
         }
         let queue = DB::string(task, "queue")?;
         let states = self.staged_patch_states(tx, &queue).await?;
-        let Some(current) = states.get(id) else {
-            return Ok(false);
-        };
+        let current = states.get(id).and_then(Value::as_str);
         let unready = || refuse(StatusCode::CONFLICT, "staged_workflow_patch_unready");
-        if current == "unready" {
+        if current == Some("unready") {
             return Err(unready());
         }
         let payload = DB::document_row(task, "payload")?;
-        let ordinal = payload[CLAIM_ORDINAL].as_i64().ok_or_else(unready)?;
-        let row = Self::query("SELECT staged_patch_states FROM dw_workflow_turns
-            WHERE workflow_run_id=$1 AND turn_sequence=$2 AND writing_task_id=$3")
-            .bind(run_id).bind(ordinal).bind(task_id).fetch_optional(&mut **tx).await?.ok_or_else(unready)?;
-        let states = DB::optional_document_row(&row, "staged_patch_states")?.ok_or_else(unready)?;
-        let version = match states[id].as_str() {
-            Some("inactive") => -1,
-            Some("active") => 1,
+        let frozen = if let Some(ordinal) = payload[CLAIM_ORDINAL].as_i64() {
+            let row = Self::query("SELECT staged_patch_states FROM dw_workflow_turns
+                WHERE workflow_run_id=$1 AND turn_sequence=$2 AND writing_task_id=$3")
+                .bind(run_id).bind(ordinal).bind(task_id).fetch_optional(&mut **tx).await?;
+            row.as_ref().map(|row| DB::optional_document_row(row, "staged_patch_states")).transpose()?.flatten()
+        } else { None };
+        let frozen = frozen.as_ref().and_then(|states| states.get(id)).and_then(Value::as_str);
+        let version = match (current, frozen) {
+            (None, None) => return Ok(false),
+            (Some("inactive" | "active"), Some("inactive")) => -1,
+            (Some("active"), Some("active")) => 1,
             _ => return Err(unready()),
         };
         if marker["version"] != version || marker["min_supported"] != -1 || marker["max_supported"] != 1 {
@@ -471,6 +489,22 @@ where
         Ok(true)
     }
 
+    /// A retained or imported writer keeps its frozen ready decisions. A
+    /// replacement must understand those changes as well as committed ones.
+    pub(super) async fn staged_open_turn_replayable(
+        connection: &mut DB::Connection, run_id: &str, manifest: &Value,
+    ) -> Result<bool> {
+        let Some(row) = Self::query("SELECT staged_patch_states FROM dw_workflow_turns WHERE workflow_run_id=$1 AND open_guard=1")
+            .bind(run_id).fetch_optional(connection).await?
+        else {
+            return Ok(true);
+        };
+        let states = DB::optional_document_row(&row, "staged_patch_states")?;
+        Ok(states.as_ref().and_then(Value::as_object).is_none_or(|states| {
+            states.iter().all(|(id, state)| state == "unready" || staged_patch_declared(manifest, id))
+        }))
+    }
+
     pub(super) async fn bind_staged_patch_marker(
         tx: &mut Transaction<'_, DB>, run_id: &str, event_id: &str, change_id: &str, version: i64,
     ) -> Result<()> {
@@ -514,7 +548,18 @@ where
     pub(super) async fn workflow_turn_export(
         connection: &mut DB::Connection, run_id: &str,
     ) -> Result<ExportProjection> {
-        Self::workflow_turn_projection_through(connection, run_id, DB::HISTORY_SEQUENCE_MAX).await
+        let mut projection = Self::workflow_turn_projection_through(&mut *connection, run_id, DB::HISTORY_SEQUENCE_MAX).await?;
+        if let Some(tail) = projection.turns.last().filter(|turn| turn.history_end_sequence.is_none()) {
+            let row = Self::query("SELECT writing_task_id,staged_patch_states FROM dw_workflow_turns WHERE workflow_run_id=$1 AND turn_sequence=$2 AND open_guard=1")
+                .bind(run_id).bind(tail.turn_sequence).fetch_one(connection).await?;
+            let states = DB::optional_document_row(&row, "staged_patch_states")?;
+            projection.open = Some(PortableOpenTurn {
+                turn_sequence: tail.turn_sequence,
+                workflow_task_id: DB::string(&row, "writing_task_id")?,
+                staged_patch_states: states.map(serde_json::from_value).transpose()?.unwrap_or_default(),
+            });
+        }
+        Ok(projection)
     }
 
     pub(super) async fn workflow_turn_projection_through(
@@ -534,7 +579,7 @@ where
             .bind(run_id).bind(cutoff).bind(turns.last().map_or(0, |turn| turn.turn_sequence))
             .fetch_all(connection).await?;
         let inputs = input_rows.iter().map(InputApplication::from_row::<DB>).collect::<Result<_>>()?;
-        Ok(ExportProjection { turns, inputs })
+        Ok(ExportProjection { turns, inputs, open: None })
     }
 
     pub(super) async fn write_workflow_turn_history_page(
