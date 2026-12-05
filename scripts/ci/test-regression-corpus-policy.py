@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -73,6 +74,9 @@ def load_validator() -> ModuleType:
 
 
 CORPUS_VALIDATOR = load_validator()
+VERIFY_NATIVE_ASSERTION = runpy.run_path(str(VALIDATOR.with_name("replay-native-codec-counterfactual.py")))[
+    "verify_assertion_result"
+]
 
 
 def run(*arguments: str, cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -83,6 +87,27 @@ def run(*arguments: str, cwd: Path) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         text=True,
     )
+
+
+class NativeProofReceiptTest(unittest.TestCase):
+    def test_every_snapshot_requires_the_exact_public_assertion_outcome(self) -> None:
+        receipt = f"durable-workflow-native-codec-assertion/v1:portable-fixture:{'ab' * 32}:workflow_input_envelope"
+        passed = "test result: ok. 1 passed; 0 failed; 0 ignored;"
+        failed = "test result: FAILED. 0 passed; 1 failed; 0 ignored;"
+        for expectation, code, report in ((True, 0, passed), (False, 101, failed)):
+            expected = "pass" if expectation else "fail"
+            with self.subTest(expected=expected):
+                result = subprocess.CompletedProcess([], code, f"{receipt}:{expected}\n{report}\n")
+                self.assertEqual(expected, VERIFY_NATIVE_ASSERTION(result, "snapshot", receipt, expectation))
+
+        later_failure = subprocess.CompletedProcess([], 101, f"{receipt}:pass\n{failed}\n")
+        different_assertion = receipt.replace("workflow_input_envelope", "workflow_input_refusal")
+        wrong_receipt = subprocess.CompletedProcess([], 101, f"{different_assertion}:fail\n{failed}\n")
+        duplicate = subprocess.CompletedProcess([], 101, f"{receipt}:fail\n{receipt}:fail\n{failed}\n")
+        for result in (later_failure, wrong_receipt, duplicate):
+            with self.subTest(output=result.stdout):
+                with self.assertRaisesRegex(ValueError, "unexpected proof result"):
+                    VERIFY_NATIVE_ASSERTION(result, "defective-base", receipt, False)
 
 
 class RegressionCorpusPolicyTest(unittest.TestCase):
@@ -231,16 +256,10 @@ exercised_boundary(2)
         self.phpunit.chmod(0o755)
         self.write_policy("app/Support/*Payload*.php")
         self.git("init", "--quiet")
+        self.git("config", "--local", "user.name", "Regression Corpus Test")
+        self.git("config", "--local", "user.email", "regression-corpus@example.invalid")
         self.git("add", "--all")
-        self.git(
-            "-c",
-            "user.name=Regression Corpus Test",
-            "-c",
-            "user.email=regression-corpus@example.invalid",
-            "commit",
-            "--quiet",
-            "--message=baseline",
-        )
+        self.git("commit", "--quiet", "--message=baseline")
         self.base_ref = self.git("rev-parse", "HEAD").stdout.strip()
 
     def tearDown(self) -> None:
