@@ -288,7 +288,7 @@ test('all non-test consumers verify the same-run artifact before installing the 
       : /if: \$\{\{ !cancelled\(\) && needs\.published-sdk-adapters\.result == 'success' && needs\.changes\.outputs\.full != 'false' \}\}/);
     const download = block.slice(block.indexOf("      - name: Fetch this run's native debug server"),
       block.indexOf("      - name: Verify and install this run's native debug server"));
-    if (id === 'postgres-storage') assert.doesNotMatch(download, /matrix\.part/);
+    if (id !== 'execution-and-codec') assert.doesNotMatch(download, /matrix\.part/);
     else assert.match(download, /matrix\.part != 'native-tests' && matrix\.part != 'native-tests-b'/);
     assert.match(download, /actions\/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c/);
     assert.match(download, /name: \$\{\{ needs\.native-debug-build\.outputs\.artifact_name \}\}/);
@@ -306,7 +306,7 @@ test('consumer preflight refuses a failed producer or missing identity before do
     const block = workflowJob(id);
     const guard = block.slice(block.indexOf('      - name: Require a successful native debug producer'),
       block.indexOf("      - name: Fetch this run's native debug server"));
-    if (id === 'postgres-storage') assert.doesNotMatch(guard, /matrix\.part/);
+    if (id !== 'execution-and-codec') assert.doesNotMatch(guard, /matrix\.part/);
     else assert.match(guard, /matrix\.part != 'native-tests' && matrix\.part != 'native-tests-b'/);
     assert.match(guard, /NATIVE_BUILD_RESULT: \$\{\{ needs\.native-debug-build\.result \}\}/);
     const body = guard.match(/        run: \|\n((?: {10}[^\n]*\n)+)/)?.[1]
@@ -376,19 +376,18 @@ if(args.includes('--list')) {
 }
 
 for (const part of ['native-tests', 'native-tests-b']) {
-  test(`MySQL ${part} retains the original Cargo tests, sharding and build`, t => {
+  test(`MySQL ${part} runs the same qualified inventory from the verified bundle`, t => {
     const run = runDatabaseCommand(t, 'mysql-execution', part);
     assert.equal(run.status, 0, run.stderr);
-    const flags = ['--locked', '--offline'];
     const expected = part === 'native-tests' ? [
-      ['test', ...flags, '--lib', 'runtime::mysql::', '--', '--ignored', '--skip',
+      ['postgres-qualification', 'runtime::mysql::', '--ignored', '--skip',
         'runtime::mysql::tests::bootstrap_child', '--skip',
         'runtime::mysql::tests::binlogged_checkpoint_upgrade_resumes_with_scoped_trigger_definer',
         '--nocapture', '--test-threads=2'],
     ] : [];
-    expected.push(['test', ...flags, '--test', 'execution', '--', '--list', '--format', 'terse'],
-      ['test', ...flags, '--test', 'execution', '--', '--exact', '--nocapture', '--test-threads=2',
-        part === 'native-tests' ? 'case_a' : 'case_b'], ['build', ...flags]);
+    expected.push(['execution', '--list', '--format', 'terse'],
+      ['execution', '--exact', '--nocapture', '--test-threads=2',
+        part === 'native-tests' ? 'case_a' : 'case_b']);
     assert.deepEqual(run.calls, expected);
     assert.equal(run.listed, 'case_a\ncase_b\n');
     assert.equal(run.selected, part === 'native-tests' ? 'case_a\n' : 'case_b\n');
@@ -423,7 +422,7 @@ for (const part of ['native-tests', 'native-tests-b']) {
 }
 
 test('database corpus/profile parts never invoke Cargo and fail without their executable', t => {
-  for (const id of ['mysql-execution', 'postgres-storage']) {
+  for (const id of ['postgres-storage']) {
     for (const part of ['corpus', 'restarts', 'cohorts', 'sdk-directions', 'corrected-markers']) {
       const present = runDatabaseCommand(t, id, part);
       assert.equal(present.status, 0, `${id}/${part}: ${present.stderr}`);
