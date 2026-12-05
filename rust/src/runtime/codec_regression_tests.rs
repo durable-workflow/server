@@ -1,4 +1,4 @@
-use super::{Runtime, RuntimeError, envelope, router};
+use super::{Runtime, RuntimeError, bundle_verifier::hex, envelope, router};
 use crate::codec::{OrderedValue, ValueCodec, ingress_diagnosis};
 use axum::{
     Router,
@@ -165,8 +165,8 @@ async fn native_executes_the_versioned_server_codec_corpus() {
         )
         .await;
         if proof_fixture.is_some() {
-            let digest = Sha256::digest(STANDARD.decode(blob).unwrap());
-            println!("durable-workflow-native-codec-proof/v1:{id}:{digest:x}");
+            let digest = hex(&Sha256::digest(STANDARD.decode(blob).unwrap()));
+            println!("durable-workflow-native-codec-proof/v1:{id}:{digest}");
         }
         if failure["operation"] == "round_trip" {
             assert_eq!(status, StatusCode::CREATED, "{id}: {response}");
