@@ -614,7 +614,8 @@ where
         DB::begin(&self.pool)
             .await
             .map(|inner| {
-                Transaction::new(inner, self.history_budget, Some(queued), Some(self.history_wakes.clone()))
+                Transaction::new(inner, self.history_budget, self.workflow_turn_mode.enrollment(self.worker_stale_after_seconds),
+                    Some(queued), Some(self.history_wakes.clone()))
             })
     }
     /// A background transition (Server #1355): its turn on the transition
@@ -642,12 +643,13 @@ where
         queued: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<Transaction<'c, DB>> {
         let inner = DB::begin_on(connection).await?;
-        Ok(Transaction::new(inner, self.history_budget, Some(queued), Some(self.history_wakes.clone())))
+        Ok(Transaction::new(inner, self.history_budget, self.workflow_turn_mode.enrollment(self.worker_stale_after_seconds),
+            Some(queued), Some(self.history_wakes.clone())))
     }
 
     /// [`begin_read`](Self::begin_read) on a connection the caller holds.
     pub(super) async fn begin_read_on<'c>(&self, connection: &'c mut DB::Connection) -> Result<Transaction<'c, DB>> {
-        Ok(Transaction::new(DB::begin_read_on(connection).await?, self.history_budget, None, None))
+        Ok(Transaction::new(DB::begin_read_on(connection).await?, self.history_budget, Default::default(), None, None))
     }
 
     // Reads that change nothing use one consistent read-only snapshot instead
@@ -656,6 +658,7 @@ where
         Ok(Transaction::new(
             self.pool.begin_with(DB::READ_SNAPSHOT_BEGIN).await?,
             self.history_budget,
+            Default::default(),
             None,
             None,
         ))
@@ -667,6 +670,7 @@ where
         Ok(Transaction::new(
             self.pool.begin_with(DB::REPEATABLE_READ_SNAPSHOT_BEGIN).await?,
             self.history_budget,
+            Default::default(),
             None,
             None,
         ))
@@ -760,7 +764,6 @@ where
             &self.namespace,
             StartMetadata {
                 memo: Some(&memo), search_attributes: search_attributes.as_ref(), instance_id: None,
-                workflow_turn_mode: self.workflow_turn_mode,
             },
             arguments.as_deref(),
             context.as_ref(),
@@ -784,7 +787,7 @@ where
         stale_after: i64,
     ) -> Result<Value> {
         let request = super::start_request::validate(body)?;
-        let StartMetadata { memo, search_attributes, instance_id, workflow_turn_mode } = metadata;
+        let StartMetadata { memo, search_attributes, instance_id } = metadata;
         // PHP names an instance the request leaves unnamed.
         let workflow_id = request.workflow_id.clone().or_else(|| instance_id.map(str::to_owned)).unwrap_or_else(id);
         let workflow_id = workflow_id.as_str();
@@ -808,7 +811,7 @@ where
             }
             return Self::start_existing(tx, &existing, &request, workflow_id, namespace, &arguments, context).await;
         }
-        Self::seed_run_in(tx, body, &request, workflow_id, namespace, memo, search_attributes, &arguments, context, None, stale_after, None, workflow_turn_mode).await
+        Self::seed_run_in(tx, body, &request, workflow_id, namespace, memo, search_attributes, &arguments, context, None, stale_after, None).await
     }
 
     /// A new run of `request`: its first run on a new instance, or, with
@@ -832,7 +835,6 @@ where
         proposed_run_id: Option<&str>,
         stale_after: i64,
         successor: Option<i64>,
-        workflow_turn_mode: super::workflow_turns::Mode,
     ) -> Result<Value> {
         let workflow_type = request.workflow_type.as_str();
         let queue = request.task_queue.as_str();
@@ -968,11 +970,7 @@ where
             Some(&command_id),
         )
         .await?;
-        let mut task_payload = json!({});
-        if Self::enroll_workflow_turns(tx, namespace, queue, stale_after, workflow_turn_mode).await? {
-            task_payload[super::workflow_turns::ENROLLMENT] = json!(true);
-        }
-        Self::create_task(tx, &run_id, queue, "workflow", task_payload).await?;
+        Self::create_initial_workflow_task(tx, &run_id, queue).await?;
         Ok(
             json!({"workflow_id": workflow_id, "run_id": run_id, "workflow_type": workflow_type,
             "namespace": namespace, "status": "pending", "business_key": request.business_key, "payload_codec": "avro",
@@ -6666,6 +6664,34 @@ where
         Self::create_task_dispatched(tx, run_id, queue, kind, payload, true).await
     }
 
+    /// Select a new run's replay format before publishing its first workflow task.
+    /// Retries get their own decision. A continue-as-new successor inherits its
+    /// predecessor's format through the continuation transition.
+    pub(super) async fn create_initial_workflow_task(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        queue: &str,
+    ) -> Result<String> {
+        use super::workflow_turns::{ENROLLMENT, Enrollment};
+
+        let enrolled = match tx.workflow_turn_enrollment {
+            Enrollment::Disabled => false,
+            #[cfg(debug_assertions)]
+            Enrollment::Always => true,
+            #[cfg(debug_assertions)]
+            Enrollment::ReadyCohort { stale_after } => {
+                let namespace = Self::run_tags(tx, run_id).await?.namespace;
+                let cohort = Self::live_workflow_poller_manifests(tx, &namespace, queue, stale_after).await?;
+                !cohort.is_empty() && cohort.iter().all(super::workflow_turns::supported)
+            }
+        };
+        let mut payload = json!({});
+        if enrolled {
+            payload[ENROLLMENT] = json!(true);
+        }
+        Self::create_task(tx, run_id, queue, "workflow", payload).await
+    }
+
     /// A signal, update or follow-on predicate evaluation starts with one
     /// clock candidate. Keep it in the task payload so retries copy the
     /// original value and repairs cannot invent a value for a lost task.
@@ -7880,7 +7906,6 @@ mod record_tests;
 /// validated search attributes and, for a start the server names itself, the
 /// instance id.
 pub(super) struct StartMetadata<'a> {
-    pub(super) workflow_turn_mode: super::workflow_turns::Mode,
     pub(super) memo: Option<&'a super::memos::PreparedMemo>,
     pub(super) search_attributes: Option<&'a super::search_attribute_upserts::StartSearchAttributes>,
     /// An instance id the server derives (a schedule occurrence's), used

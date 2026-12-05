@@ -401,7 +401,6 @@ where
         };
         let started = Self::start_in(tx, &start, &self.namespace, super::store::StartMetadata {
             memo: Some(&memo), search_attributes: None, instance_id: instance_id.as_deref(),
-            workflow_turn_mode: self.workflow_turn_mode,
         }, None, None, self.worker_stale_after_seconds).await?;
         let workflow = started["workflow_id"].as_str().unwrap_or_default().to_owned();
         let run = started["run_id"].as_str().unwrap_or_default().to_owned();

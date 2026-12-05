@@ -33,6 +33,88 @@ fn events_of<'a>(history: &'a Value, kind: &str) -> Vec<&'a Value> {
     history.as_array().unwrap().iter().filter(|event| event["event_type"] == kind).collect()
 }
 
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn each_child_attempt_uses_the_live_cohort_on_its_own_queue() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_turn_rollout();
+    let app = router(runtime.clone());
+    let worker = |name: &str, queue: &str, workflow_type: &str| {
+        json!({"worker_id":name,"runtime":"go","task_queue":queue,
+            "supported_workflow_types":[workflow_type],"supported_activity_types":[]})
+    };
+    let mut compatible = worker("turn-child", "children", "child");
+    compatible["capability_manifest"] = json!({
+        "local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
+        "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},
+        "sticky_execution":{"supported":false,"minimum_protocol_version":"1.18"},
+        "workflow_task_turns":{"supported":true,"minimum_protocol_version":"1.24"},
+    });
+    for registration in [worker("old-parent", "parents", "echo"), worker("old-child", "children", "child"), compatible] {
+        let (status, receipt) = request_protocol(&app, "POST", "/api/worker/register", registration, "1.20").await;
+        assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    }
+
+    let claim = async |name: &str, queue: &str, version: &str| {
+        let (status, answer) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll",
+            json!({"worker_id":name,"task_queue":queue,"timeout_seconds":0}), version).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer["task"].clone()
+    };
+    let finish = async |task: &Value, commands: Value, version: &str| {
+        let path = format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap());
+        let (status, receipt) = request_protocol(&app, "POST", &path, completion(task, commands), version).await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["recorded"], true, "{receipt}");
+    };
+    let start_child = async |parent_id: &str| {
+        let (status, parent) = request(&app, "POST", "/api/workflows",
+            json!({"workflow_id":parent_id,"workflow_type":"echo","task_queue":"parents",
+                "input":envelope(Payload::Array(vec![]))})).await;
+        assert_eq!(status, StatusCode::CREATED, "{parent}");
+        let task = claim("old-parent", "parents", "1.20").await;
+        assert_eq!(task["run_id"], parent["run_id"]);
+        assert!(task.get("workflow_task_turn").is_none());
+        let mut command = child_with("abandon", Some(3));
+        command["queue"] = json!("children");
+        finish(&task, json!([command]), "1.20").await;
+        let history = run_history(&app, &parent["workflow_id"], &parent["run_id"]).await;
+        events_of(&history, "ChildRunStarted")[0]["payload"]["child_workflow_run_id"].clone()
+    };
+
+    let mixed_first = start_child("rolling-child-mixed").await;
+    let first = claim("turn-child", "children", "1.24").await;
+    assert_eq!(first["run_id"], mixed_first);
+    assert!(first.get("workflow_task_turn").is_none());
+
+    database.execute("UPDATE workflow_worker_registrations SET last_heartbeat_at='2001-01-01 00:00:00' WHERE worker_id='old-child'").await;
+    finish(&first, fail(), "1.24").await;
+    let second = claim("turn-child", "children", "1.24").await;
+    assert_eq!(second["workflow_id"], first["workflow_id"]);
+    assert_ne!(second["run_id"], first["run_id"]);
+    assert_eq!(second["workflow_task_turn"]["turn_sequence"], 1);
+
+    let ready_first = start_child("rolling-child-ready").await;
+    let (status, heartbeat) = request_protocol(&app, "POST", "/api/worker/heartbeat",
+        json!({"worker_id":"old-child"}), "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{heartbeat}");
+    assert!(claim("old-child", "children", "1.20").await.is_null());
+    let ready = claim("turn-child", "children", "1.24").await;
+    assert_eq!(ready["run_id"], ready_first);
+    assert_eq!(ready["workflow_task_turn"]["turn_sequence"], 1);
+    finish(&ready, complete(), "1.24").await;
+
+    finish(&second, fail(), "1.24").await;
+    let third = claim("old-child", "children", "1.20").await;
+    assert_eq!(third["workflow_id"], second["workflow_id"]);
+    assert_ne!(third["run_id"], second["run_id"]);
+    assert!(third.get("workflow_task_turn").is_none());
+    finish(&third, complete(), "1.20").await;
+
+    runtime.close().await;
+    database.remove().await;
+}
+
 async fn count(database: &TestDatabase, sql: String) -> i64 {
     task_retry::rows(database, Box::leak(sql.into_boxed_str())).await
 }

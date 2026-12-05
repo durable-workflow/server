@@ -351,7 +351,7 @@ where
                 Value::Object(block)));
         }
         Self::seed_run_in(tx, request.start, start, workflow_id, &self.namespace, Some(request.memo), search_attributes,
-            arguments, Some(context), proposed_run_id, self.worker_stale_after_seconds, successor, self.workflow_turn_mode).await
+            arguments, Some(context), proposed_run_id, self.worker_stale_after_seconds, successor).await
     }
 
     /// The intake a key already admitted: its signal and start receipts when

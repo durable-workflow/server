@@ -33,6 +33,16 @@ pub(super) enum Mode {
     Rolling,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) enum Enrollment {
+    #[default]
+    Disabled,
+    #[cfg(debug_assertions)]
+    Always,
+    #[cfg(debug_assertions)]
+    ReadyCohort { stale_after: i64 },
+}
+
 impl Mode {
     pub(super) fn records(self) -> bool {
         self != Self::Disabled
@@ -45,11 +55,14 @@ impl Mode {
         { false }
     }
 
-    pub(super) fn rolls_out(self) -> bool {
-        #[cfg(debug_assertions)]
-        { self == Self::Rolling }
-        #[cfg(not(debug_assertions))]
-        { false }
+    pub(super) fn enrollment(self, _stale_after: i64) -> Enrollment {
+        match self {
+            Self::Disabled => Enrollment::Disabled,
+            #[cfg(debug_assertions)]
+            Self::Fixture | Self::Negotiated => Enrollment::Always,
+            #[cfg(debug_assertions)]
+            Self::Rolling => Enrollment::ReadyCohort { stale_after: _stale_after },
+        }
     }
 }
 
@@ -267,21 +280,6 @@ where
     for<'r> i64: Decode<'r, DB>,
     usize: ColumnIndex<DB::Row>,
 {
-    /// Select the replay format in the same transaction as admission.
-    pub(super) async fn enroll_workflow_turns(
-        connection: &mut DB::Connection,
-        namespace: &str,
-        queue: &str,
-        stale_after: i64,
-        mode: Mode,
-    ) -> Result<bool> {
-        if !mode.rolls_out() {
-            return Ok(mode.records());
-        }
-        let cohort = Self::live_workflow_poller_manifests(connection, namespace, queue, stale_after).await?;
-        Ok(!cohort.is_empty() && cohort.iter().all(supported))
-    }
-
     #[cfg(debug_assertions)]
     pub(super) fn with_workflow_turn_mode(&self, mode: Mode) -> Self {
         let mut store = self.in_namespace(&self.namespace);
