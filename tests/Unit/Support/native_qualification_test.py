@@ -817,7 +817,7 @@ class TransportTests(unittest.TestCase):
         commands = ReadCommands(b"{}")
         provider = T.GitHubRegistryProvider(commands)
         prefix = "repos/" + E.REPOSITORY + "/compare/"
-        allowed = [prefix + SOURCE + "...main"]
+        allowed = [prefix + SOURCE + "...main?per_page=1&page=2"]
         for path in allowed:
             self.assertEqual(provider.api(path), {})
         self.assertEqual([call[0] for call in commands.calls],
@@ -827,7 +827,8 @@ class TransportTests(unittest.TestCase):
         refused = [prefix + SOURCE + "..." + RUNNER + "?per_page=100", prefix + RUNNER + "...main?per_page=1"]
         refused += [prefix + SOURCE + suffix for suffix in (
             ".." + RUNNER, "...." + RUNNER, "...main/../secrets", "...main?per_page=2",
-            "...main?per_page=100", "...main&per_page=1", "...main?per_page=1&page=2",
+            "...main", "...main?per_page=100", "...main&per_page=1", "...main?per_page=1&page=1",
+            "...main?per_page=2&page=2", "...main?per_page=1&page=2&ref=foreign",
             "..." + RUNNER, "..." + RUNNER + "?per_page=1", "...foreign?per_page=1")]
         refused += [prefix + "main..." + RUNNER + "?per_page=100",
                     prefix + "A" * 40 + "...main", prefix + SOURCE + "...%2e%2e",
@@ -886,13 +887,19 @@ class TransportTests(unittest.TestCase):
         context = {**CONTEXT, "GITHUB_WORKFLOW_REF": E.REPOSITORY + "/.github/workflows/native-alias-promotion.yml@refs/tags/3.2.0"}
         from unittest.mock import Mock
         provider = Mock()
+        main_comparison = {"base_commit": {"sha": SOURCE}, "merge_base_commit": {"sha": SOURCE}}
         with patch.dict(os.environ, context, clear=True):
-            for status in ("ahead", "identical"):
-                provider.api.return_value = {"status": status, "base_commit": {"sha": SOURCE}}
+            for response in ({**main_comparison, "status": "ahead"},
+                             {**main_comparison, "status": "identical", "files": []}):
+                provider.api.return_value = response
                 P.plan(value, provider)
-            for comparison in ({"status": "behind", "base_commit": {"sha": SOURCE}},
-                               {"status": "diverged", "base_commit": {"sha": SOURCE}},
-                               {"status": "ahead", "base_commit": {"sha": "f" * 40}}, {}):
+                provider.api.assert_called_with(f"repos/{E.REPOSITORY}/compare/{SOURCE}...main?per_page=1&page=2")
+            for comparison in ({**main_comparison, "status": "behind"},
+                               {**main_comparison, "status": "diverged"},
+                               {**main_comparison, "status": "ahead", "base_commit": {"sha": "f" * 40}},
+                               {**main_comparison, "status": "ahead", "merge_base_commit": {"sha": "f" * 40}},
+                               {**main_comparison, "status": "ahead", "files": [{"filename": "example"}]},
+                               {"status": "ahead", "base_commit": {"sha": SOURCE}}, {}):
                 provider.api.return_value = comparison
                 with self.subTest(comparison=comparison), self.assertRaisesRegex(E.Refusal, "promotion_source_not_on_main"):
                     P.plan(value, provider)

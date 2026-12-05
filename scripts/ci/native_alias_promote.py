@@ -38,10 +38,15 @@ def qualify(value: dict, provider, mode: str) -> dict:
 def plan(value: dict, provider) -> None:
     dispatch(value)
     source = value["release"]["source_commit"]
-    comparison = provider.api(f"repos/{REPOSITORY}/compare/{source}...main")
+    # GitHub includes changed-file patches only on page one. The ancestry
+    # metadata is available on page two even when it contains no commits.
+    comparison = provider.api(f"repos/{REPOSITORY}/compare/{source}...main?per_page=1&page=2")
     require(type(comparison) is dict and comparison.get("status") in ("ahead", "identical")
             and type(comparison.get("base_commit")) is dict
-            and comparison["base_commit"].get("sha") == source, "promotion_source_not_on_main")
+            and comparison["base_commit"].get("sha") == source
+            and type(comparison.get("merge_base_commit")) is dict
+            and comparison["merge_base_commit"].get("sha") == source
+            and comparison.get("files", []) == [], "promotion_source_not_on_main")
 
 
 def main() -> None:

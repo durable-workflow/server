@@ -118,7 +118,7 @@ class GitHubRegistryProvider:
         # segment. Only the protected-main read of an exact source may contain
         # it; every other path keeps the original dot/traversal refusal.
         comparison = type(path) is str and re.fullmatch(
-            rf"repos/{REPOSITORY}/compare/[0-9a-f]{{40}}\.\.\.main", path) is not None
+            rf"repos/{REPOSITORY}/compare/[0-9a-f]{{40}}\.\.\.main\?per_page=1&page=2", path) is not None
         require(type(path) is str and path.startswith(f"repos/{REPOSITORY}/")
                 and re.fullmatch(r"[A-Za-z0-9_./?=&-]+", path) is not None
                 and (".." not in path or comparison), "provider_api_path")
