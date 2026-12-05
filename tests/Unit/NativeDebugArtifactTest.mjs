@@ -327,8 +327,15 @@ test('consumer preflight refuses a failed producer or missing identity before do
   }
 });
 
-function databaseCommand(id) {
-  const command = /"\$\{NATIVE_RUST_IMAGE\}" -c \\\n\s+'([^']+)'/.exec(workflowJob(id))?.[1];
+function databaseCommand(id, part) {
+  const workflow = workflowJob(id);
+  if (id === 'postgres-storage') {
+    const command = /<<'RUST_TESTS'\n([^]*?)\n\s+RUST_TESTS\n/.exec(workflow)?.[1];
+    const preflight = /^\s*(test -x rust-target\/debug\/durable-workflow-server)$/m.exec(workflow)?.[1];
+    assert.ok(command && preflight, id);
+    return part === 'native-tests' || part === 'native-tests-b' ? `${command}\n${preflight}` : preflight;
+  }
+  const command = /"\$\{NATIVE_RUST_IMAGE\}" -c \\\n\s+'([^']+)'/.exec(workflow)?.[1];
   assert.ok(command, id);
   return command;
 }
@@ -362,12 +369,13 @@ if(args.includes('--list')) {
 }
 `, {mode: 0o755});
   }
-  const script = databaseCommand(id)
+  const script = databaseCommand(id, part)
     .replace('evidence=/evidence', `evidence="${root}/evidence"`)
-    .replaceAll('/evidence/', `${root}/evidence/`).replaceAll('/target/', `${root}/target/`);
+    .replaceAll('/evidence/', `${root}/evidence/`).replaceAll('/target/', `${root}/target/`)
+    .replaceAll('rust-target/', `${root}/target/`);
   const run = spawnSync('bash', ['-c', script], {encoding: 'utf8', env: {...process.env,
     PATH: `${root}/bin:${process.env.PATH}`, CARGO_CALL_LOG: log, CARGO_LIST_EXIT: String(listExit),
-    DW_PARITY_PART: part, DW_EXECUTION_SHARDS: '2'}});
+    DW_PARITY_PART: part, DW_EXECUTION_SHARDS: '2', DIRECT_ADDRESS: '192.0.2.10', RUNTIME_ADDRESS: '192.0.2.20'}});
   const calls = readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
   const listed = join(root, 'evidence/execution-listed-tests.txt');
   const selected = join(root, `evidence/execution-shard${part === 'native-tests-b' ? '-b' : ''}.txt`);
