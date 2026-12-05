@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Helm-chart kind smoke. Mirrors scripts/k8s-kind-smoke.sh but exercises the
 # self-serve chart at k8s/helm/durable-workflow/ end-to-end in PHP mode:
-#   1. build a server image and load it into kind
+#   1. select the published PHP Server reference digest
 #   2. provision in-cluster MySQL + Redis (the chart never bundles them)
 #   3. helm install the chart
 #   4. verify the bootstrap Job ran, /api/ready returns 200, and a worker
@@ -18,7 +18,6 @@ fixture_manifest="${repo_root}/scripts/helm-chart-kind-fixtures.yaml"
 namespace="${K8S_HELM_SMOKE_NAMESPACE:-durable-workflow}"
 release="${K8S_HELM_SMOKE_RELEASE:-durable-workflow}"
 cluster="${K8S_HELM_SMOKE_CLUSTER:-durable-workflow-helm-smoke}"
-image="${K8S_HELM_SMOKE_IMAGE:-durableworkflow/server:helm-kind-smoke}"
 kind_node_image="${K8S_HELM_SMOKE_KIND_NODE_IMAGE:-kindest/node:v1.29.4}"
 artifact_dir="${K8S_HELM_SMOKE_ARTIFACT_DIR:-/tmp/durable-workflow-helm-kind-smoke}"
 port="${K8S_HELM_SMOKE_PORT:-18180}"
@@ -26,7 +25,6 @@ reuse_cluster="${K8S_HELM_SMOKE_REUSE_CLUSTER:-0}"
 
 kubectl_bin="${KUBECTL:-kubectl}"
 kind_bin="${KIND:-kind}"
-docker_bin="${DOCKER:-docker}"
 helm_bin="${HELM:-helm}"
 
 created_cluster=0
@@ -178,7 +176,7 @@ resolve_chart_resource_name() {
   printf '%s\n' "${name}"
 }
 
-require_bin "${docker_bin}"
+require_bin jq
 require_bin "${kind_bin}"
 require_bin "${kubectl_bin}"
 require_bin "${helm_bin}"
@@ -189,22 +187,9 @@ mkdir -p "${artifact_dir}"
 rm -rf "${artifact_dir}"
 mkdir -p "${artifact_dir}"
 
-# 1. Build the server image.
-docker_build_args=()
-if [ -n "${WORKFLOW_PACKAGE_SOURCE:-}" ]; then
-  docker_build_args+=(--build-arg "WORKFLOW_PACKAGE_SOURCE=${WORKFLOW_PACKAGE_SOURCE}")
-fi
-if [ -n "${WORKFLOW_PACKAGE_REF:-}" ]; then
-  docker_build_args+=(--build-arg "WORKFLOW_PACKAGE_REF=${WORKFLOW_PACKAGE_REF}")
-fi
-if [ -n "${WORKFLOW_PACKAGE_COMMIT:-}" ]; then
-  docker_build_args+=(--build-arg "WORKFLOW_PACKAGE_COMMIT=${WORKFLOW_PACKAGE_COMMIT}")
-fi
-if [ -n "${WORKFLOW_PACKAGE_QUALIFICATION_REF:-}" ]; then
-  docker_build_args+=(--build-arg "WORKFLOW_PACKAGE_QUALIFICATION_REF=${WORKFLOW_PACKAGE_QUALIFICATION_REF}")
-fi
-
-"${docker_bin}" build "${docker_build_args[@]}" -t "${image}" "${repo_root}"
+# 1. Bind the chart to the digest-pinned PHP reference for this platform.
+image="$(bash "${repo_root}/scripts/ci/published-php-server-reference.sh")"
+echo "PHP Helm smoke image: ${image}"
 
 # 2. Provision the kind cluster (or reuse one provided by the runner).
 if "${kind_bin}" get clusters | grep -Fxq "${cluster}"; then
@@ -217,7 +202,6 @@ else
   created_cluster=1
 fi
 
-"${kind_bin}" load docker-image "${image}" --name "${cluster}"
 wait_for_kubernetes_api
 
 # 3. Provision in-cluster MySQL + Redis fixtures (the chart never bundles them).
@@ -225,20 +209,19 @@ apply_dependencies
 "${kubectl_bin}" -n "${namespace}" rollout status deploy/durable-workflow-mysql --timeout=180s
 "${kubectl_bin}" -n "${namespace}" rollout status deploy/durable-workflow-redis --timeout=120s
 
-# 4. Render install values pointing at the kind-loaded image and inline secrets.
+# 4. Render install values using the published image and synthetic credentials.
 app_key="base64:$(openssl rand -base64 32)"
 install_values="${artifact_dir}/install-values.yaml"
 cat >"${install_values}" <<EOF
-# The PHP 2.x Server built from this checkout. The chart defaults to native;
+# The published PHP 2.x Server reference. The chart defaults to native;
 # scripts/helm-chart-native-kind-smoke.sh covers that runtime.
 runtime: php
 
 image:
-  registry: $(echo "${image}" | awk -F/ '{print $1}')
-  repository: $(echo "${image}" | sed -E 's#^[^/]+/([^:]+).*#\1#')
-  tag: $(echo "${image}" | awk -F: '{print $2}')
-  # This image is built from the checked-out Server source above, which writes
-  # both memo representations. Custom tags must attest that verified identity.
+  registry: ${image%%/*}
+  repository: durable-workflow/server
+  digest: ${image##*@}
+  # The PHP 2.11.8 reference writes both memo representations.
   memoPayloadStorage: dual-v1
   pullPolicy: IfNotPresent
 

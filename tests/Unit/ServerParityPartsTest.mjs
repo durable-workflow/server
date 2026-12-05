@@ -153,7 +153,10 @@ for (const [name, key] of [['mysql-execution', 'Compare three runtimes'], ['post
       'Compare corrected markers, ranges, clocks and activity expiry', 'Retire corrected cohort resources'], name);
     // Cleanups still run after a failure within their part.
     for (const step of all.filter(step => step.name.startsWith('Retire '))) {
-      const part = step.name === 'Retire corrected cohort resources' ? 'corrected-markers' : 'cohorts';
+      const part = {
+        'Retire corrected cohort resources': 'corrected-markers',
+        'Retire Native database TLS fixtures': 'native-tests',
+      }[step.name] ?? 'cohorts';
       assert.equal(step.condition, `\${{ always() && matrix.part == '${part}' }}`, step.name);
     }
     const corrected = all.find(step => step.name.startsWith('Compare corrected markers'));
@@ -166,6 +169,11 @@ for (const [name, key] of [['mysql-execution', 'Compare three runtimes'], ['post
     // The native database suites or the codec suite run once, in native-tests.
     if (name !== 'postgres-storage') {
       assert.ok(inPart('native-tests').some(step => /^(Verify TLS|Execute official Rust codec)/.test(step)), `${name}: native-tests checks`);
+    }
+    if (name === 'execution-and-codec') {
+      const tls = all.find(step => step.text.includes('scripts/conformance/native-database-tls.sh'));
+      assert.ok(tls);
+      assert.deepEqual(partsOf(tls, matrixParts), ['native-tests']);
     }
   });
 }

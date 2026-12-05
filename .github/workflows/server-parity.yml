@@ -33,6 +33,7 @@ on:
       - tests/Fixtures/ActivityMetadataProjection/**
       - tests/Fixtures/AuthConfiguration/static-credentials-v1.json
       - tests/Fixtures/CodecRegression/**
+      - regression-corpus-policy.json
       - tests/Fixtures/CommandIntent/**
       - tests/Fixtures/HistoryBudget/**
       - tests/Fixtures/ScheduleVisibilityQuery/system-fields.json
@@ -2551,6 +2552,32 @@ jobs:
             "${NATIVE_RUST_IMAGE}" \
             cargo run --locked --offline --example codec-fixtures -- \
             ../tests/Fixtures/ServerParity/Codec/v1.json /evidence/php-codec.json > parity-evidence/cross-decode.json
+      - name: Qualify Native database TLS across PostgreSQL, MySQL and MariaDB
+        if: ${{ matrix.part == 'native-tests' }}
+        timeout-minutes: 10
+        env:
+          TLS_TEST_PROJECT: dw-native-tls-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          TLS_TEST_ROOT: ${{ runner.temp }}/dw-server-tls-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+        run: |
+          set -euo pipefail
+          bash scripts/conformance/native-database-tls.sh rust-target/debug/durable-workflow-server \
+            | tee parity-evidence/native-database-tls.jsonl
+      - name: Retire Native database TLS fixtures
+        if: ${{ always() && matrix.part == 'native-tests' }}
+        env:
+          TLS_TEST_PROJECT: dw-native-tls-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          TLS_TEST_ROOT: ${{ runner.temp }}/dw-server-tls-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          TLS_TEST_IMAGE: unused-for-cleanup
+          TLS_TEST_PASSWORD: unused-for-cleanup
+          TLS_TEST_ROOT_PASSWORD: unused-for-cleanup
+        run: |
+          docker rm -f "$TLS_TEST_PROJECT-native" "$TLS_TEST_PROJECT-certificates" "$TLS_TEST_PROJECT-probe" >/dev/null 2>&1 || true
+          TLS_TEST_UID="$(id -u)"
+          TLS_TEST_GID="$(id -g)"
+          export TLS_TEST_UID TLS_TEST_GID
+          docker compose -p "$TLS_TEST_PROJECT" -f scripts/ci/database-tls-compose.yaml \
+            --profile plaintext down --volumes --remove-orphans || true
+          bash scripts/ci/cleanup-database-tls.sh
       - name: Start the published PHP and native nodes the corpus parts share
         if: ${{ matrix.part == 'corpus' || matrix.part == 'corpus-b' || matrix.part == 'restarts' }}
         id: prepare_runtime_comparison

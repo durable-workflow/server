@@ -59,7 +59,7 @@ class OpenApiDocumentEvolutionTest extends TestCase
             $preflightStep[0]['env']['OPENAPI_BASE_REF'] ?? null,
         );
         $this->assertSame(
-            'php scripts/ci/check-worker-openapi-evolution.php "$OPENAPI_BASE_REF"',
+            'bash scripts/ci/check-worker-openapi-reference.sh "$OPENAPI_BASE_REF"',
             $preflightStep[0]['run'] ?? null,
         );
 

@@ -37,17 +37,6 @@
     },
     {
       "path": ".github/workflows/phpunit-feature.yml",
-      "line": "bash scripts/ci/run-composer.sh --rm -v \"$PWD:/app\" -w /app --",
-      "count": 1,
-      "confinement": "The Composer wrapper uses the pinned image with the fixed Brotli decoder and checked CA pair and retries transient archive downloads.",
-      "guards": [
-        {
-          "type": "composer-wrapper"
-        }
-      ]
-    },
-    {
-      "path": ".github/workflows/phpunit-feature.yml",
       "line": "composer install --no-interaction --no-progress --prefer-dist",
       "count": 1,
       "confinement": "Runs in this repository's Server base image; `server-verify-trust final` checks its system bundle, hashed directory and Composer selection at build. (dw-server-prepared-local-base is `docker build --target base`.)",
