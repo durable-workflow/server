@@ -346,3 +346,22 @@ jq -n --arg revision "$revision" --arg native "$native_tree" \
     takeover_allowed:false,backup_verified:false,php_quiescence_verified:false,
     stored_representation_compatibility_verified:false}' > "$evidence/comparison.json"
 cat "$evidence/comparison.json"
+
+# The bounded artifact retains comparison receipts. Keep the live resumption
+# evidence alongside the inventory so reviewers can verify the cutover itself.
+jq -n --arg revision "$revision" --arg native "$native_tree" \
+  --arg image "$image" --arg binary "$binary_sha256" \
+  --slurpfile takeover "$evidence/takeover.json" --slurpfile resume "$evidence/resume.json" \
+  '{outcome:"pass",runner_revision:$revision,native_tree:$native,
+    native_binary_sha256:$binary,php_image:$image,
+    backend:$takeover[0].backend,source_layout:$takeover[0].source_layout,
+    source_fingerprint:$takeover[0].fingerprint,source_unchanged:true,
+    backup_fingerprint_matched:$takeover[0].backup_fingerprint_matched,
+    php_refused_after_takeover:true,
+    resumed: {
+      timer:$resume[0].timer.events[-1],signal:$resume[0].signal.events[-1],
+      activity:$resume[0].activity.events[-1],expired_lease:$resume[0].lease.events[-1]
+    },
+    stale_activity_status:$resume[0].activity.stale_attempt_status,
+    stale_lease_status:$resume[0].lease.stale_attempt_status,
+    lease_redelivery_attempt:$resume[0].lease.attempt}' > "$evidence/takeover-comparison.json"

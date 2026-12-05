@@ -242,7 +242,17 @@ image_version="$(docker image inspect "$PUBLISHED_SERVER_IMAGE" \
   --format '{{ index .Config.Labels "org.opencontainers.image.version" }}')"
 export APP_VERSION="${APP_VERSION:-${image_version:-2.0.0-perf}}"
 published_image_id="$(docker image inspect "$PUBLISHED_SERVER_IMAGE" --format '{{.Id}}')"
-server_php_version="$(docker run --rm --entrypoint php "$PUBLISHED_SERVER_IMAGE" -r 'echo PHP_VERSION;')"
+image_metadata="$(docker run --rm --init --name "$PROJECT-php-metadata" --network none --read-only \
+  --cpus 0.5 --memory 128m --pids-limit 64 --entrypoint php "$PUBLISHED_SERVER_IMAGE" -r '
+    $policy = "/app/config/dw-bounded-growth.php";
+    echo json_encode([
+        "php_version" => PHP_VERSION,
+        "bounded_growth_policy_sha256" => is_readable($policy) ? hash_file("sha256", $policy) : null,
+    ], JSON_THROW_ON_ERROR);
+  ')"
+server_php_version="$(jq -er '.php_version' <<<"$image_metadata")"
+DW_PERF_BOUNDED_GROWTH_POLICY_SHA256="$(jq -r '.bounded_growth_policy_sha256 // ""' <<<"$image_metadata")"
+export DW_PERF_BOUNDED_GROWTH_POLICY_SHA256
 export DW_PERF_SERVER_SOURCE_SHA="$server_source_sha"
 export DW_PERF_SERVER_IMAGE="$PUBLISHED_SERVER_IMAGE"
 

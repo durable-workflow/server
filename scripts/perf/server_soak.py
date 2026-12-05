@@ -1262,8 +1262,6 @@ def run_provenance() -> dict[str, Any]:
 
 
 def evidence_provenance(base_url: str, compose_project: str) -> dict[str, Any]:
-    repo_root = Path(__file__).resolve().parents[2]
-    policy_path = repo_root / "config" / "dw-bounded-growth.php"
     provenance = run_provenance()
 
     return {
@@ -1274,7 +1272,7 @@ def evidence_provenance(base_url: str, compose_project: str) -> dict[str, Any]:
         "fixed_envelope": os.environ.get("DW_PERF_FIXED_ENVELOPE", "0") == "1",
         "compose_project": compose_project,
         "base_url": base_url,
-        "bounded_growth_policy_sha256": file_sha256(policy_path),
+        "bounded_growth_policy_sha256": os.environ.get("DW_PERF_BOUNDED_GROWTH_POLICY_SHA256", ""),
     }
 
 

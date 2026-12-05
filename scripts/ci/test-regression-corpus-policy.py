@@ -1375,6 +1375,59 @@ final class InstrumentedCodecBoundaryRuntimeTest extends TestCase
                     f"{guard['glob']}: {dependency}",
                 )
 
+    def add_native_wire_change(self, *, rust_binding: bool = True) -> tuple[str, str, str]:
+        boundary = "rust/src/runtime/store.rs"
+        source = self.root / boundary
+        source.parent.mkdir(parents=True)
+        source.write_text('fn input_envelope() { let payload = "unverified"; }\n')
+        self.git("add", boundary)
+        self.git("commit", "-m", "Native codec boundary baseline")
+        self.base_ref = self.git("rev-parse", "HEAD").stdout.strip()
+        source.write_text('fn input_envelope() { let payload = "verified"; }\n')
+
+        fixture = "tests/Fixtures/CodecRegression/native-wire.json"
+        evidence = self.codec_fixture("native-wire", "19", "Ew==")
+        if rust_binding:
+            evidence["bindings"].append("rust")
+        self.write_json(fixture, evidence)
+
+        proof = "tests/Fixtures/NativeCodecRegressionProofs/native-wire.json"
+        (self.root / proof).parent.mkdir()
+        self.write_json(proof, {
+            "$schema": "https://example.invalid/native-server-codec-counterfactual-schema.json",
+            "proof_schema": "durable-workflow.native-server-codec-counterfactual/v1",
+            "fixture": fixture,
+            "boundaries": [boundary],
+        })
+        return fixture, proof, boundary
+
+    def test_native_wire_growth_requires_a_distinct_runtime_proof(self) -> None:
+        _, proof, _ = self.add_native_wire_change()
+        accepted = self.validate()
+        self.assertEqual(0, accepted.returncode, accepted.stderr)
+        self.assertEqual(1, json.loads(accepted.stdout)["counts"]["codec"]["counterfactual_proofs"])
+
+        (self.root / proof).unlink()
+        missing = self.validate()
+        self.assertNotEqual(0, missing.returncode)
+        self.assertIn("missing_proofs=", missing.stderr)
+
+    def test_native_proof_requires_rust_binding_and_changed_boundary(self) -> None:
+        fixture, proof, _ = self.add_native_wire_change(rust_binding=False)
+        missing_binding = self.validate()
+        self.assertNotEqual(0, missing_binding.returncode)
+        self.assertIn("must name the rust binding", missing_binding.stderr)
+
+        evidence = json.loads((self.root / fixture).read_text())
+        evidence["bindings"].append("rust")
+        self.write_json(fixture, evidence)
+        claim = json.loads((self.root / proof).read_text())
+        claim["boundaries"] = ["rust/src/codec.rs"]
+        self.write_json(proof, claim)
+        unrelated = self.validate()
+        self.assertNotEqual(0, unrelated.returncode)
+        self.assertIn("names unchanged or unguarded paths", unrelated.stderr)
+
     def test_unrelated_passing_fixture_cannot_prove_a_guarded_change(self) -> None:
         boundary = CORE_CODEC_BOUNDARIES[0]
         (self.root / boundary).write_text(

@@ -1,8 +1,15 @@
-use super::{RuntimeError, envelope};
+use super::{Runtime, RuntimeError, bundle_verifier::hex, envelope, router};
 use crate::codec::{OrderedValue, ValueCodec, ingress_diagnosis};
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Method, Request, StatusCode},
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fs, path::Path};
+use tower::ServiceExt;
 
 fn tagged(value: &Value) -> OrderedValue {
     match value["type"].as_str().expect("tagged Value type") {
@@ -47,8 +54,28 @@ fn tagged(value: &Value) -> OrderedValue {
     }
 }
 
-#[test]
-fn native_executes_the_versioned_server_codec_corpus() {
+async fn workflow_request(
+    app: &Router,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", "Bearer test-token")
+        .header("content-type", "application/json")
+        .header("x-durable-workflow-control-plane-version", "2")
+        .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+#[tokio::test]
+async fn native_executes_the_versioned_server_codec_corpus() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let policy: Value = serde_json::from_str(
         &fs::read_to_string(root.join("regression-corpus-policy.json")).unwrap(),
@@ -81,10 +108,32 @@ fn native_executes_the_versioned_server_codec_corpus() {
             assert!(fixtures.insert(root.join(glob)), "duplicate fixture {glob}");
         }
     }
+    let proof_fixture = std::env::var_os("DW_NATIVE_CODEC_PROOF_FIXTURE");
+    if let Some(fixture) = &proof_fixture {
+        let fixture = root.join(fixture);
+        fixtures.retain(|path| *path == fixture);
+        assert_eq!(
+            fixtures.len(),
+            1,
+            "proof fixture is missing from the corpus"
+        );
+    }
     assert!(!fixtures.is_empty());
 
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = Runtime::open(
+        directory
+            .path()
+            .join("codec-corpus.sqlite")
+            .to_str()
+            .unwrap(),
+        "test-token".into(),
+    )
+    .await
+    .unwrap();
+    let app = router(runtime.clone());
     let codec = ValueCodec::new().unwrap();
-    for path in fixtures {
+    for (number, path) in fixtures.into_iter().enumerate() {
         let fixture: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap())
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         assert_eq!(
@@ -95,7 +144,57 @@ fn native_executes_the_versioned_server_codec_corpus() {
         let blob = fixture["framing"]["wire_base64"].as_str().unwrap();
         let protocol = &fixture["protocol"];
         let failure = &fixture["failure_policy"];
-        let payload = json!({"payload": {"codec": protocol["codec"], "blob": blob}});
+        let wire = json!({"codec": protocol["codec"], "blob": blob});
+
+        let workflow_id = format!("codec-regression-{number}");
+        let (status, response) = workflow_request(
+            &app,
+            Method::POST,
+            "/api/workflows",
+            Some(
+                json!({"workflow_id":workflow_id,"workflow_type":"codec-regression",
+                "task_queue":"codec-regression","input":wire}),
+            ),
+        )
+        .await;
+        let (describe_status, description) = workflow_request(
+            &app,
+            Method::GET,
+            &format!("/api/workflows/{workflow_id}"),
+            None,
+        )
+        .await;
+        if proof_fixture.is_some() {
+            let digest = hex(&Sha256::digest(STANDARD.decode(blob).unwrap()));
+            println!("durable-workflow-native-codec-proof/v1:{id}:{digest}");
+        }
+        if failure["operation"] == "round_trip" {
+            assert_eq!(status, StatusCode::CREATED, "{id}: {response}");
+            assert_eq!(describe_status, StatusCode::OK, "{id}: {description}");
+            assert_eq!(description["input_envelope"], wire, "{id}");
+        } else {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id}: {response}");
+            assert_eq!(response["reason"], "validation_failed", "{id}: {response}");
+            let field = if fixture["framing"]["encoding"] == "utf8-json" {
+                "input.codec"
+            } else {
+                "input.blob"
+            };
+            let reason = format!("{}:", failure["error"].as_str().unwrap());
+            assert!(
+                response["errors"][field][0]
+                    .as_str()
+                    .is_some_and(|error| error.contains(&reason)),
+                "{id}: {response}"
+            );
+            assert_eq!(
+                describe_status,
+                StatusCode::NOT_FOUND,
+                "{id}: {description}"
+            );
+        }
+
+        let payload = json!({"payload": wire});
 
         match (
             failure["operation"].as_str(),
@@ -128,4 +227,5 @@ fn native_executes_the_versioned_server_codec_corpus() {
             }
         }
     }
+    runtime.close().await;
 }

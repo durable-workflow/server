@@ -188,7 +188,8 @@ test('the fixture jobs run only through the classifier and the result waits for 
     // wait for this run's verified debug server.
     const expected = id === 'codec-deadline-health' ? '[published-sdk-adapters, codec-native-build]'
       : id === 'postgres-native-execution' ? '[changes, published-sdk-adapters, native-postgres-test-build]'
-        : '[changes, published-sdk-adapters, native-debug-build]';
+        : id === 'mysql-native-execution' ? '[changes, native-postgres-test-build]'
+          : '[changes, published-sdk-adapters, native-debug-build]';
     assert.ok(blocks[id].split('\n').includes(`    needs: ${expected}`), `${id} needs ${expected}`);
     if (id === 'codec-deadline-health') {
       assert.doesNotMatch(blocks[id], /^ {4}if:/m, id);
@@ -196,8 +197,10 @@ test('the fixture jobs run only through the classifier and the result waits for 
       // A failed debug producer cannot suppress independent native tests.
       // SDK success still requires a successful, run=true classifier.
       const full = CACHE_JOBS.includes(id) ? '' : " && needs.changes.outputs.full != 'false'";
+      const dependency = id === 'mysql-native-execution'
+        ? "needs.changes.outputs.run == 'true'" : "needs.published-sdk-adapters.result == 'success'";
       assert.ok(blocks[id].split('\n').includes(
-        `    if: \${{ !cancelled() && needs.published-sdk-adapters.result == 'success'${full} }}`), id);
+        `    if: \${{ !cancelled() && ${dependency}${full} }}`), id);
     }
   }
   // The cache-refresh push keeps native-tests, the part that saves main's
@@ -212,7 +215,7 @@ test('the fixture jobs run only through the classifier and the result waits for 
   assert.equal(workflowText.match(/actions: read/g).length, 1);
   // Every job other than the classifier and the result is a gated fixture job.
   assert.deepEqual(fixtureJobs.sort(), ['codec-deadline-health', 'codec-native-build', 'native-debug-build', 'native-postgres-test-build', 'execution-and-codec',
-    'mysql-execution', 'mysql-logical-backup', 'postgres-storage', 'postgres-native-execution', 'published-sdk-adapters'].sort());
+    'mysql-execution', 'mysql-native-execution', 'mysql-logical-backup', 'postgres-storage', 'postgres-native-execution', 'published-sdk-adapters'].sort());
   const result = blocks.result;
   assert.equal(ids.at(-1), 'result');
   assert.match(result, /^ {4}name: Shared Server fixtures result$/m);
@@ -238,6 +241,7 @@ const fixture = (result, run) => ({
   'native-postgres-test-build': {result, outputs: {}},
   'codec-deadline-health': {result, outputs: {}},
   'mysql-execution': {result, outputs: {}},
+  'mysql-native-execution': {result, outputs: {}},
   'postgres-storage': {result, outputs: {}},
   'postgres-native-execution': {result, outputs: {}},
   'execution-and-codec': {result, outputs: {}},
@@ -541,7 +545,7 @@ for (const [label, change, expected] of [
   ['a transitive parity import runs the fixtures', ({write}) => write('scripts/conformance/proxy-target.mjs', 'export {};\n'), 'run=true'],
   ['shared contract test changes run the fixtures', ({write}) => write('tests/Unit/ServerParityAggregateTest.mjs', 'export {};\n'), 'run=true'],
   ['shared observation helper changes run the fixtures', ({write}) => write('tests/Support/ServerParityNewObservation.mjs', 'export {};\n'), 'run=true'],
-  ['the native configuration audit input runs the fixtures', ({write}) => write('config/dw-contract.php', '<?php\n'), 'run=true'],
+  ['the shared environment contract runs the fixtures', ({write}) => write('resources/server-environment-contract.json', '{}\n'), 'run=true'],
   ['codec fixtures run the fixtures', ({write}) => write('tests/Fixtures/CodecRegression/value.json', '{}\n'), 'run=true'],
   ['upgrade fixtures run the fixtures', ({write}) => write('tests/Fixtures/ServerUpgrade/run.json', '{}\n'), 'run=true'],
   ['activity metadata fixtures run the fixtures', ({write}) => write('tests/Fixtures/ActivityMetadataProjection/v1.json', '{}\n'), 'run=true'],
