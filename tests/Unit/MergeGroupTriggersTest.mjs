@@ -40,7 +40,8 @@ test('the Native source result requires applicable proofs on the exact queue bas
   const text = workflow('native-source.yml');
   assert.match(text, /BASE_SHA: \$\{\{ github\.event\.pull_request\.base\.sha \|\| github\.event\.merge_group\.base_sha \|\|/);
   assert.match(text, /--verify-native-counterfactual --fetch-native-dependencies/);
-  assert.match(text, /name: Native source result\n    needs: \[contracts, codec-counterfactual\]\n    if: \$\{\{ always\(\) \}\}/);
+  assert.match(text, /name: Native source result\n    needs: \[action-policy, contracts, codec-counterfactual\]\n    if: \$\{\{ always\(\) \}\}/);
+  assert.match(text, /name: Require the central action policy result\n +env:\n +ACTION_POLICY_RESULT: \$\{\{ needs\.action-policy\.result \}\}\n +run: test "\$ACTION_POLICY_RESULT" = success/);
   const script = text.split('      - name: Require every applicable Native source check\n')[1]
     .split('\n').slice(1).map(line => line.slice(10)).join('\n');
   for (const [contracts, required, proofs, expected] of [

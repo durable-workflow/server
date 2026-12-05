@@ -6,13 +6,31 @@
       {
         "path": ".github/workflows/native-source.yml",
         "line": "uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust",
-        "count": 1,
-        "confinement": "The pinned central action installs patched pip and exports the verified CA bundle for the Native source contracts.",
+        "count": 2,
+        "confinement": "The pinned central action installs patched pip and exports the verified CA bundle separately for the action policy preflight and the Native source contracts.",
         "guards": [
           {
             "type": "accepted-action",
             "line": null,
             "distance": null
+          },
+          {
+            "type": "accepted-action",
+            "line": null,
+            "distance": null
+          }
+        ]
+      },
+      {
+        "path": ".github/workflows/native-source.yml",
+        "line": "python -I -m pip --disable-pip-version-check install --require-hashes --no-deps",
+        "count": 1,
+        "confinement": "Isolated pip uses the checked CA bundle and the protected central policy's wheel hashes.",
+        "guards": [
+          {
+            "type": "bootstrap",
+            "line": "uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust",
+            "distance": 5
           }
         ]
       },

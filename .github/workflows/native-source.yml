@@ -19,15 +19,49 @@ concurrency:
   group: native-source-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || inputs.base_sha }}
-
 jobs:
+  action-policy:
+    name: Central action policy preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out candidate source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check out central action policy
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: durable-workflow/.github
+          ref: main
+          path: .central-action-policy
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+      - name: Bootstrap patched pip trust
+        uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
+      - name: Install hash-closed policy tooling
+        env:
+          PIP_USE_DEPRECATED: legacy-certs
+        run: >-
+          python -I -m pip --disable-pip-version-check install --require-hashes --no-deps
+          --only-binary=:all: -r .central-action-policy/qualification/requirements.lock
+      - name: Require centrally approved immutable action commits
+        run: >-
+          python -I .central-action-policy/scripts/qualification_policy.py validate
+          --policy .central-action-policy/qualification/policy.json
+          --target server
+          --workflow-directory .github/workflows
+
   contracts:
     name: Native source qualification
+    needs: action-policy
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || inputs.base_sha }}
       RESOURCE_SCOPE: dw-openapi-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
     outputs:
       needs_codec_proofs: ${{ steps.corpus.outputs.needs_codec_proofs }}
@@ -36,14 +70,6 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
-          persist-credentials: false
-
-      - name: Check out central action policy
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          repository: durable-workflow/.github
-          ref: main
-          path: .central-action-policy
           persist-credentials: false
 
       - name: Set up Python
@@ -61,13 +87,6 @@ jobs:
           python -I -m pip install --only-binary :all: PyYAML==6.0.2
           python -I -m pip install --no-deps --require-hashes --only-binary=:all: \
             --requirement scripts/ci/native-sbom/source-test.requirements.txt
-
-      - name: Require centrally approved immutable action commits
-        run: >-
-          python .central-action-policy/scripts/qualification_policy.py validate
-          --policy .central-action-policy/qualification/policy.json
-          --target server
-          --workflow-directory .github/workflows
 
       - name: Check queue, fixture and tool trust contracts
         env:
@@ -129,6 +148,8 @@ jobs:
     if: ${{ needs.contracts.outputs.needs_codec_proofs == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || inputs.base_sha }}
     steps:
       - name: Check out both source revisions
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -148,7 +169,7 @@ jobs:
 
   result:
     name: Native source result
-    needs: [contracts, codec-counterfactual]
+    needs: [action-policy, contracts, codec-counterfactual]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 3
@@ -157,6 +178,10 @@ jobs:
       NEEDS_CODEC_PROOFS: ${{ needs.contracts.outputs.needs_codec_proofs }}
       PROOFS_RESULT: ${{ needs.codec-counterfactual.result }}
     steps:
+      - name: Require the central action policy result
+        env:
+          ACTION_POLICY_RESULT: ${{ needs.action-policy.result }}
+        run: test "$ACTION_POLICY_RESULT" = success
       - name: Require every applicable Native source check
         run: |
           test "$CONTRACTS_RESULT" = success
