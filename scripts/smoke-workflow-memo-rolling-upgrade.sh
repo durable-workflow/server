@@ -5,11 +5,11 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 compose_file="${DW_MEMO_ROLLING_COMPOSE_FILE:-$repo_root/docker-compose.memo-rolling.yml}"
 databases="${DW_MEMO_ROLLING_DATABASES:-mysql,pgsql}"
-successor_image="${DW_MEMO_SUCCESSOR_IMAGE:-durable-workflow/server-memo-rolling:local}"
+successor_image="${DW_MEMO_SUCCESSOR_IMAGE:-$(bash "$repo_root/scripts/ci/published-php-server-reference.sh")}"
 curl_image="${DW_MEMO_ROLLING_CURL_IMAGE:-curlimages/curl:8.10.1}"
 base_project="${COMPOSE_PROJECT_NAME:-dw-memo-rolling-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-${GITHUB_JOB:-smoke}}"
 token="memo-rolling-token"
-memo_stage="build-successor"
+memo_stage="pull-successor"
 
 report_failure() {
   local memo_failure_status=$?
@@ -31,7 +31,7 @@ print('' if value is None else value)
 PY
 }
 
-docker build -t "$successor_image" "$repo_root"
+bash "$repo_root/scripts/ci/pull-images.sh" "$successor_image"
 
 IFS=',' read -r -a database_list <<<"$databases"
 for database in "${database_list[@]}"; do
@@ -233,7 +233,7 @@ export DW_MEMO_ROLLING_DB=mysql
 export DW_MEMO_ROLLING_DB_HOST=mysql
 export DW_MEMO_ROLLING_DB_PORT=3306
 export DW_MEMO_SUCCESSOR_IMAGE="$successor_image"
-export DW_MEMO_PREDECESSOR_IMAGE="${DW_MEMO_RAW_PREDECESSOR_IMAGE:-durableworkflow/server:2.0.0-rc.46}"
+export DW_MEMO_PREDECESSOR_IMAGE="${DW_MEMO_RAW_PREDECESSOR_IMAGE:-}"
 unset DW_WORKFLOW_MEMO_MIGRATION_RECOVERY
 
 compose() {
@@ -328,7 +328,7 @@ END//
 DELIMITER ;
 SQL
 
-export DW_MEMO_PREDECESSOR_IMAGE="${DW_MEMO_ENVELOPE_PREDECESSOR_IMAGE:-durableworkflow/server:2.0.0-rc.48}"
+export DW_MEMO_PREDECESSOR_IMAGE="${DW_MEMO_ENVELOPE_PREDECESSOR_IMAGE:-durableworkflow/server@sha256:c9f75417522e9fb4de4049bba14c15867eac00fe2f50b81dedea2a700ee0de7b}"
 set +e
 compose run --rm --no-deps predecessor-bootstrap php artisan migrate --force >/dev/null 2>&1
 published_status="$?"
