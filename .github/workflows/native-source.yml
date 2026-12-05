@@ -48,11 +48,13 @@ jobs:
           python-version: "3.13"
 
       - name: Bootstrap patched pip trust
-        uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7 # clean-trust
+        uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
 
       - name: Install source contract tools
+        env:
+          PIP_USE_DEPRECATED: legacy-certs
         run: |
-          python -I -m pip install PyYAML==6.0.2
+          python -I -m pip install --only-binary :all: PyYAML==6.0.2
           python -I -m pip install --no-deps --require-hashes --only-binary=:all: \
             --requirement scripts/ci/native-sbom/source-test.requirements.txt
 
