@@ -29,6 +29,7 @@ use super::execution::Runtime;
 use super::history_export::Revision;
 use super::php_value::{self, Flags, Key, Php, PhpArray};
 use super::store::{id, now};
+use super::sdk_behavior_flags::ACTIVATED as SDK_BEHAVIOR_FLAGS_ACTIVATED;
 use super::workflow_turn_import::Projection;
 use super::{Result, refuse};
 use axum::http::StatusCode;
@@ -65,7 +66,7 @@ pub(super) const HISTORY_EVENT_TYPES: &[&str] = &[
     "ArchiveRequested", "WorkflowArchived", "ActivityScheduled", "ActivityStarted", "ActivityHeartbeatRecorded",
     "ActivityRetryScheduled", "ActivityCompleted", "ActivityFailed", "ActivityCancelled",
     "ActivityCancellationAcknowledged", "ActivityTimedOut", "FailureHandled", "SideEffectRecorded",
-    "VersionMarkerRecorded", "TimerScheduled", "TimerFired", "TimerCancelled", "SelectionResolved",
+    "VersionMarkerRecorded", SDK_BEHAVIOR_FLAGS_ACTIVATED, "TimerScheduled", "TimerFired", "TimerCancelled", "SelectionResolved",
     "SelectionOperationCancelled", "SearchAttributesUpserted", "MemoUpserted", "WorkflowTimedOut",
     "WorkflowTimeoutCleanupStarted", "WorkflowCompleted",
     "WorkflowFailed", "ParentClosePolicyApplied", "ParentClosePolicyFailed", "ParentCloseCancellationRequested",
@@ -385,7 +386,14 @@ fn eligibility(bundle: &PhpArray, integrity: &str, signature_verified: bool, sum
     }) {
         errors.push(finding("turns.revision_required", "Staged workflow decisions require a revision 3 portable history."));
     }
+    if revision == Revision::Legacy && has_sdk_behavior_flags(bundle) {
+        errors.push(finding("turns.revision_required", "SDK behavior flag activations require a revision 3 portable history."));
+    }
     Eligibility { errors, warnings }
+}
+
+fn has_sdk_behavior_flags(bundle: &PhpArray) -> bool {
+    list(bundle.get("history_events")).iter().any(|event| text(event.get("type")) == Some(SDK_BEHAVIOR_FLAGS_ACTIVATED))
 }
 
 fn reject_payload_codec(codec: Option<&Php>, path: &str, errors: &mut Vec<Value>) {
@@ -1235,7 +1243,7 @@ impl Runtime {
             Request::Import(bundle, options) => (bundle, options),
         };
         let namespace = self.namespace_name();
-        let group_wakes_enabled = self.workflow_group_wakes();
+        let group_wakes_enabled = self.workflow_turn_mode().records_group_wakes();
         // Canonical JSON, hashing and Avro decoding stay off the async workers.
         let prepared = tokio::task::spawn_blocking(move || prepare(bundle, options, &namespace, revision, &body, group_wakes_enabled))
             .await
@@ -1251,6 +1259,12 @@ impl Runtime {
         };
         if !prepared.eligibility.errors.is_empty() {
             return Ok(answer("rejected", None, &empty, None));
+        }
+        if revision == Revision::WorkflowTurns && !self.workflow_turn_mode().sdk_behavior_flags_fixture()
+            && has_sdk_behavior_flags(&prepared.bundle)
+        {
+            return Ok(answer("rejected", Some(prepared.eligibility.with_error("turns.sdk_behavior_flags_unavailable",
+                "This target does not support runnable SDK behavior flag histories.")), &empty, None));
         }
         let run_id = prepared.summary.run_id.clone().unwrap_or_default();
         let dedupe_key = text(prepared.bundle.get("dedupe_key")).map(str::to_owned);

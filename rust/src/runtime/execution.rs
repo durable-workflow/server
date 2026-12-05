@@ -336,6 +336,11 @@ impl Runtime {
     pub fn with_workflow_group_inputs(self) -> Self {
         self.with_workflow_turn_mode(super::workflow_turns::Mode::GroupedInputFixture)
     }
+    /// Exercise the producer and portable format before SDK readers qualify.
+    #[cfg(debug_assertions)]
+    pub fn with_sdk_behavior_flags_fixture(self) -> Self {
+        self.with_workflow_turn_mode(super::workflow_turns::Mode::SdkBehaviorFlagsFixture)
+    }
     /// Replay and advance runs that already use the logical turn format.
     /// New runs keep the legacy format until enrollment is enabled.
     pub fn with_workflow_turn_replay(self) -> Self {
@@ -355,17 +360,13 @@ impl Runtime {
         self
     }
     pub(super) fn workflow_turn_negotiation(&self) -> bool {
-        match &*self.storage {
-            Storage::Sqlite(store) => store.workflow_turn_mode.negotiates(),
-            Storage::Postgres(store) => store.workflow_turn_mode.negotiates(),
-            Storage::MySql(store) => store.workflow_turn_mode.negotiates(),
-        }
+        self.workflow_turn_mode().negotiates()
     }
-    pub(super) fn workflow_group_wakes(&self) -> bool {
+    pub(super) fn workflow_turn_mode(&self) -> super::workflow_turns::Mode {
         match &*self.storage {
-            Storage::Sqlite(store) => store.workflow_turn_mode.records_group_wakes(),
-            Storage::Postgres(store) => store.workflow_turn_mode.records_group_wakes(),
-            Storage::MySql(store) => store.workflow_turn_mode.records_group_wakes(),
+            Storage::Sqlite(store) => store.workflow_turn_mode,
+            Storage::Postgres(store) => store.workflow_turn_mode,
+            Storage::MySql(store) => store.workflow_turn_mode,
         }
     }
     /// Allow new ordered waits on workflow tasks claimed by this runtime.

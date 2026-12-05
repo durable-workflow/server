@@ -33,6 +33,8 @@ pub(super) enum Mode {
     Negotiated,
     #[cfg(debug_assertions)]
     GroupedInputFixture,
+    #[cfg(debug_assertions)]
+    SdkBehaviorFlagsFixture,
     Rolling,
 }
 
@@ -56,7 +58,7 @@ impl Mode {
         match self {
             Self::Replay | Self::Rolling => true,
             #[cfg(debug_assertions)]
-            Self::Negotiated | Self::GroupedInputFixture => true,
+            Self::Negotiated | Self::GroupedInputFixture | Self::SdkBehaviorFlagsFixture => true,
             _ => false,
         }
     }
@@ -74,11 +76,19 @@ impl Mode {
         self.enrollment(0).records_group_wakes()
     }
 
+    pub(super) fn sdk_behavior_flags_fixture(self) -> bool {
+        match self {
+            #[cfg(debug_assertions)]
+            Self::SdkBehaviorFlagsFixture => true,
+            _ => false,
+        }
+    }
+
     pub(super) fn enrollment(self, stale_after: i64) -> Enrollment {
         match self {
             Self::Disabled | Self::Replay => Enrollment::Disabled,
             #[cfg(debug_assertions)]
-            Self::Fixture | Self::Negotiated => Enrollment::Always,
+            Self::Fixture | Self::Negotiated | Self::SdkBehaviorFlagsFixture => Enrollment::Always,
             #[cfg(debug_assertions)]
             Self::GroupedInputFixture => Enrollment::GroupedInputFixture,
             Self::Rolling => Enrollment::ReadyCohort { stale_after },
