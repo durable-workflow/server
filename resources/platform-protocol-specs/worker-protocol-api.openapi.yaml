@@ -2024,6 +2024,16 @@ components:
             poll_header: { type: string }
             poll_header_value: { type: string }
             registration_token_required: { type: boolean }
+        lease_registration_token:
+          type: object
+          additionalProperties: true
+          required: [supported, version, field]
+          properties:
+            supported: { const: true }
+            version: { const: 1 }
+            field: { const: registration_token }
+            required_for_every_worker: { type: boolean }
+          description: The server verifies the lease owner's current registration token on lease requests. A worker may then declare the lease_registration_token capability and must send registration_token (LeaseRegistrationToken) on every lease request. required_for_every_worker is true when DW_WORKER_LEASE_CREDENTIAL=required.
         condition_wait_input_order:
           type: string
           const: durable_receipt_order
