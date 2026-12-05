@@ -2858,14 +2858,12 @@ be unavailable. This remains a read probe: `write_capacity_verified=false`.
 Use an actual workflow canary to verify writes and the complete worker path.
 The runtime's lightweight bootstrap guard remains connection-only.
 
-Workflow runtime tuning uses `DW_*` environment variables. Database settings
-such as the `DB_*` TLS inputs above retain Laravel's configuration boundary.
-`resources/server-environment-contract.json` is the authoritative machine-checkable contract;
-CI (`tests/Unit/EnvContractTest.php`) diffs it against `.env.example`,
-`docker-compose.php.yml`, and `k8s/secret.yaml` so the three surfaces cannot
-drift. The Docker entrypoint runs `php artisan env:audit` at boot and
-logs a warning for any unknown `DW_*` variable and any legacy
-`WORKFLOW_*` / `ACTIVITY_*` name that still resolves.
+Workflow runtime tuning uses `DW_*` environment variables. The environment
+compatibility catalog in `resources/server-environment-contract.json` records
+the PHP Server names, defaults, and legacy aliases. Native startup audits
+these settings and identifies any values it cannot honor. Use the Native
+configuration and database settings described in this reference when
+provisioning a new Server.
 
 Rules — every `DW_*` name is stable across minor versions. Additions are
 fine; renames require a major bump with the old name alias-honored for
@@ -2884,8 +2882,8 @@ and restart every role that uses it.
 
 #### Environment variable reference
 
-The full table below is generated from `resources/server-environment-contract.json` and lists
-every operator-facing variable the server honors.
+The table below records the PHP Server environment settings used for
+compatibility checks. The Native startup audit classifies each setting.
 
 | `DW_*` name | Default | Description |
 | --- | --- | --- |

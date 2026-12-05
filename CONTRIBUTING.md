@@ -2,8 +2,14 @@
 
 For native Server changes, run focused Cargo tests from `rust/` with
 `cargo test --locked` and a test filter for the behavior you changed. Use
-`rust-toolchain.toml` in that directory to select the toolchain. Run focused
-PHPUnit tests for changes to the PHP Server reference or its test harnesses.
+`rust-toolchain.toml` in that directory to select the toolchain. Run portable repository contracts with
+`bash scripts/ci/portable-reference-contracts.sh`. It uses the pinned published
+PHP image for schema, protocol, compatibility and release checks.
+
+The retired Laravel application and its PHP implementation suite are available
+from a pinned source revision. Use its own contributing instructions and
+workflow definitions when reproducing historical PHP behavior.
+[Archived PHP Server source](https://github.com/durable-workflow/server/tree/e52fea43a70b490598732e27fabaf275bc823e24)
 
 Payload-codec fixes also follow the organization
 [regression-corpus contract](https://github.com/durable-workflow/.github/tree/main/regression-corpus).
@@ -17,27 +23,22 @@ framing, and stable failure policy. Run:
 python scripts/ci/validate-regression-corpus.py --base-ref <target>
 ```
 
-The server's PHPUnit codec corpus runner derives its fixture globs from
-`regression-corpus-policy.json`. New portable `codec-regression-v1` selectors
-therefore join the PHP execution inventory automatically. Formats without an
-official PHP executor are rejected by corpus validation and cannot contribute
-guarded growth.
+The Native codec suite executes each compatible fixture selected by
+`regression-corpus-policy.json`. It checks encoded bytes, observable workflow
+storage and the stable reasons for refused payloads.
 
-A wire-codec defect also needs an append-only counterfactual proof under
-`tests/Fixtures/CodecRegressionProofs/`. The proof pairs each new codec fixture
-with one changed boundary path and a changed Feature PHPUnit test. The test
-uses `ServerCodecRegressionFixtureExecutor::exercise()` exactly once. That shared
-executor invokes a zero-argument proof callback. For each counterfactual source
-snapshot, validation embeds the selected fixture in the claimed boundary and
-routes its official PHP codec calls through a stateless proxy. The validator
-requires the proxy's per-run boundary attestation, while proof adapters that
-read verifier input, mutate verifier state, branch, or dispatch dynamically are
-rejected. Complete source qualification runs the proof against the candidate,
-the target revision, and a candidate with only that boundary reverted. The
-regression must pass on the candidate and fail on both defective revisions.
-Review the fixture and HTTP reproducer together; substituting an unrelated
-valid fixture cannot prove the causality of a request that deliberately submits
-malformed bytes.
+A wire-codec defect needs a Native counterfactual manifest under
+`tests/Fixtures/NativeCodecRegressionProofs/`. It identifies the exact portable
+fixture and each changed, pre-existing Rust boundary. The official adapter
+submits the fixture through the public API. Qualification runs the exact
+candidate, the target revision, and a candidate with one claimed boundary
+reverted at a time. The candidate must pass. The target revision and each
+single-boundary reversion must reach the fixture assertion and fail it.
+[Native codec proof schema](https://github.com/durable-workflow/.github/blob/main/regression-corpus/native-server-codec-counterfactual-schema.json)
+
+The historical PHP proof manifests retain their original fixture and source
+paths. Their implementations are available from the immutable PHP source
+revision recorded in `resources/release/retired-php-source.json`.
 
 Transport and resource fixes are different: HTTP body limits, streaming storage,
 reference retention and metadata-only reads need their real HTTP, integrity,

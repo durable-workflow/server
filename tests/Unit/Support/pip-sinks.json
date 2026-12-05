@@ -3,45 +3,45 @@
   "advisory": "GHSA-6q48-6c7w-9gw2",
   "rule": "Every place pip can make a request is listed here with how it is confined. A new or changed sink fails tests/Unit/Support/patched_pip_test.py until it is confined and recorded.",
   "sinks": [
-      {
-        "path": ".github/workflows/native-source.yml",
-        "line": "uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust",
-        "count": 1,
-        "confinement": "The pinned central action installs patched pip and exports the verified CA bundle for the Native source contracts.",
-        "guards": [
-          {
-            "type": "accepted-action",
-            "line": null,
-            "distance": null
-          }
-        ]
-      },
-      {
-        "path": ".github/workflows/native-source.yml",
-        "line": "python -I -m pip install --only-binary :all: PyYAML==6.0.2",
-        "count": 1,
-        "confinement": "Isolated pip installs pinned wheels using the verified CA bundle and legacy-certs. SBOM tool dependencies also require recorded hashes.",
-        "guards": [
-          {
-            "type": "bootstrap",
-            "line": "uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust",
-            "distance": 6
-          }
-        ]
-      },
-      {
-        "path": ".github/workflows/native-source.yml",
-        "line": "python -I -m pip install --no-deps --require-hashes --only-binary=:all: \\",
-        "count": 1,
-        "confinement": "Isolated pip installs pinned wheels using the verified CA bundle and legacy-certs. SBOM tool dependencies also require recorded hashes.",
-        "guards": [
-          {
-            "type": "bootstrap",
-            "line": "uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust",
-            "distance": 7
-          }
-        ]
-      },
+    {
+      "path": ".github/workflows/native-source.yml",
+      "line": "uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust",
+      "count": 1,
+      "confinement": "The pinned central action installs patched pip and exports the verified CA bundle for the Native source contracts.",
+      "guards": [
+        {
+          "type": "accepted-action",
+          "line": null,
+          "distance": null
+        }
+      ]
+    },
+    {
+      "path": ".github/workflows/native-source.yml",
+      "line": "python -I -m pip install --only-binary :all: PyYAML==6.0.2",
+      "count": 1,
+      "confinement": "Isolated pip installs pinned wheels using the verified CA bundle and legacy-certs. SBOM tool dependencies also require recorded hashes.",
+      "guards": [
+        {
+          "type": "bootstrap",
+          "line": "uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust",
+          "distance": 6
+        }
+      ]
+    },
+    {
+      "path": ".github/workflows/native-source.yml",
+      "line": "python -I -m pip install --no-deps --require-hashes --only-binary=:all: \\",
+      "count": 1,
+      "confinement": "Isolated pip installs pinned wheels using the verified CA bundle and legacy-certs. SBOM tool dependencies also require recorded hashes.",
+      "guards": [
+        {
+          "type": "bootstrap",
+          "line": "uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust",
+          "distance": 7
+        }
+      ]
+    },
     {
       "path": ".github/workflows/helm-chart-checks.yml",
       "line": "python -I -m pip install --only-binary :all: PyYAML==6.0.2",
@@ -83,37 +83,6 @@
           "type": "bootstrap",
           "line": "uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust",
           "distance": 8
-        }
-      ]
-    },
-    {
-      "path": ".github/workflows/phpunit-feature.yml",
-      "line": "run: python -m pip install PyYAML==6.0.2",
-      "count": 1,
-      "confinement": "The clean-trust action at the preflight's reviewed step exports the checked bundle as PIP_CERT and SSL_CERT_FILE with an empty SSL_CERT_DIR, so pip and its truststore see only that bundle.",
-      "guards": [
-        {
-          "type": "bootstrap",
-          "line": "uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust",
-          "distance": 2
-        }
-      ]
-    },
-    {
-      "path": ".github/workflows/phpunit-feature.yml",
-      "line": "uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust",
-      "count": 2,
-      "confinement": "The accepted central clean-trust action installs hash-pinned pip 26.2.2 and exports its checked bundle with an empty SSL_CERT_DIR as PIP_CERT and SSL_CERT_FILE. Both the policy preflight and bounded SBOM source-test job use this exact action.",
-      "guards": [
-        {
-          "type": "accepted-action",
-          "line": null,
-          "distance": null
-        },
-        {
-          "type": "accepted-action",
-          "line": null,
-          "distance": null
         }
       ]
     },
@@ -573,27 +542,7 @@
           "distance": 1
         }
       ]
-    },
-    {
-      "path": ".github/workflows/phpunit-feature.yml",
-      "line": "python -I -m pip install --no-deps --require-hashes --only-binary=:all:",
-      "count": 1,
-      "confinement": "The earlier central clean-trust action exports the checked CA pair. Isolated pip installs only five exact wheel URLs with required hashes and no dependency solve for synthetic source tests; this is not the confined generator validator or an execution receipt.",
-      "guards": [
-        {
-          "type": "bootstrap",
-          "line": "uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust",
-          "distance": 3
-        }
-      ]
     }
   ],
-  "isolation_exceptions": [
-    {
-      "path": ".github/workflows/phpunit-feature.yml",
-      "line": "run: python -m pip install PyYAML==6.0.2",
-      "owner": "durable-workflow/.github central qualification policy",
-      "reason": "The central policy admits only this exact action-policy preflight install. General is asked (cloud#438 19131108) to admit python -I -m pip; adopt it here when it does."
-    }
-  ]
+  "isolation_exceptions": []
 }

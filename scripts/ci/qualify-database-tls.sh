@@ -1,19 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-: "${TLS_TEST_IMAGE:?Set the source test image or an immutable published image digest.}"
+if [[ "${TLS_TEST_MODE:-published}" != published ]]; then
+    echo 'PHP TLS qualification requires the published reference mode.' >&2
+    exit 2
+fi
+: "${TLS_TEST_IMAGE:?Set the immutable published Server image digest.}"
 : "${TLS_TEST_PROJECT:?Set the unique qualification project.}"
-TLS_TEST_MODE="${TLS_TEST_MODE:-source}"
-case "$TLS_TEST_MODE" in
-    source) ;;
-    published)
-        if [[ ! "$TLS_TEST_IMAGE" =~ @sha256:[0-9a-f]{64}$ ]]; then
-            echo 'Published TLS qualification requires an immutable image digest.' >&2
-            exit 2
-        fi
-        ;;
-    *) echo 'TLS_TEST_MODE must be source or published.' >&2; exit 2 ;;
-esac
+if [[ ! "$TLS_TEST_IMAGE" =~ @sha256:[0-9a-f]{64}$ ]]; then
+    echo 'Published TLS qualification requires an immutable image digest.' >&2
+    exit 2
+fi
 if [[ "${GITHUB_ACTIONS:-false}" = true ]]; then
     tls_ci_scope="${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}-${GITHUB_JOB:?}"
     if [[ "$TLS_TEST_PROJECT" != *"-$tls_ci_scope" ]]; then
@@ -31,7 +28,7 @@ TLS_TEST_ROOT_PASSWORD="$(openssl rand -hex 24)"
 export TLS_TEST_PROJECT TLS_TEST_ROOT TLS_TEST_IMAGE TLS_TEST_UID TLS_TEST_GID TLS_TEST_PASSWORD TLS_TEST_ROOT_PASSWORD
 tls_repository="$(cd -- "$(dirname -- "$0")/../.." && pwd)"
 tls_compose="$tls_repository/scripts/ci/database-tls-compose.yaml"
-mkdir -p "$TLS_TEST_ROOT/app" "$TLS_TEST_ROOT/certs"
+mkdir -p "$TLS_TEST_ROOT/certs"
 cat > "$TLS_TEST_ROOT/no-ports.yaml" <<'YAML'
 services:
   tls-pg: &no-ports
@@ -45,11 +42,8 @@ services:
 YAML
 
 compose() {
-    local -a files=(--file "$tls_compose" --file "$TLS_TEST_ROOT/no-ports.yaml")
-    if [[ "$TLS_TEST_MODE" = published ]]; then
-        files+=(--file "$TLS_TEST_ROOT/published.yaml")
-    fi
-    docker compose --project-name "$TLS_TEST_PROJECT" "${files[@]}" "$@"
+    docker compose --project-name "$TLS_TEST_PROJECT" --file "$tls_compose" \
+        --file "$TLS_TEST_ROOT/no-ports.yaml" "$@"
 }
 cleanup() {
     local result=$?
@@ -60,20 +54,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [[ "$TLS_TEST_MODE" = source ]]; then
-    # No local environment files or shared vendor state enter source tests.
-    git -C "$tls_repository" archive HEAD | tar -xf - -C "$TLS_TEST_ROOT/app"
-else
-    # Use the installed application, vendor tree and probe shipped in the image.
-    # No product-source mount or Composer operation can replace that runtime.
-    cat > "$TLS_TEST_ROOT/published.yaml" <<'YAML'
-services:
-  php:
-    working_dir: /app
-    volumes: !override
-      - "${TLS_TEST_ROOT}/certs:/certs:ro"
-YAML
-fi
 docker run --rm --name "$TLS_TEST_PROJECT-certificates" \
     --label "com.docker.compose.project=$TLS_TEST_PROJECT" \
     --user "$TLS_TEST_UID:$TLS_TEST_GID" --entrypoint sh \
@@ -87,10 +67,6 @@ docker run --rm --name "$TLS_TEST_PROJECT-certificates" \
         printf "subjectAltName=DNS:tls-pg,DNS:tls-mysql,DNS:tls-maria\nbasicConstraints=CA:FALSE\n" > server.ext
         openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile server.ext -out server.pem >/dev/null 2>&1
     '
-if [[ "$TLS_TEST_MODE" = source ]]; then
-    # Refuses before any package request unless the image's CA store is checked (GHSA-6q48-6c7w-9gw2).
-    compose run --rm --no-deps php sh -c 'sh scripts/ci/composer-trust-guard.sh && composer install --no-dev --no-scripts --no-interaction --no-progress --prefer-dist'
-fi
 compose up --wait --wait-timeout 240 tls-pg tls-mysql tls-maria redis
 
 probe() {

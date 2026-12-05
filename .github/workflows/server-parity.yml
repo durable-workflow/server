@@ -25,7 +25,6 @@ on:
       - scripts/ci/patched-pip.sh
       - scripts/ci/sdk-adapter-cache-key.sh
       - tests/Unit/NativeDebugArtifactTest.mjs
-      - config/dw-contract.php
       - resources/server-environment-contract.json
       - resources/platform-protocol-specs/carried-poll-v1-vectors.json
       - resources/platform-protocol-specs/workflow-task-completion-limits-v1-vectors.json
@@ -2540,13 +2539,14 @@ jobs:
           TLS_TEST_PROJECT: dw-native-tls-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
           TLS_TEST_ROOT: ${{ runner.temp }}/dw-server-tls-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
           TLS_TEST_IMAGE: unused-for-cleanup
-          TLS_TEST_PASSWORD: unused-for-cleanup
-          TLS_TEST_ROOT_PASSWORD: unused-for-cleanup
         run: |
           docker rm -f "$TLS_TEST_PROJECT-native" "$TLS_TEST_PROJECT-certificates" "$TLS_TEST_PROJECT-probe" >/dev/null 2>&1 || true
           TLS_TEST_UID="$(id -u)"
           TLS_TEST_GID="$(id -g)"
-          export TLS_TEST_UID TLS_TEST_GID
+          # Compose interpolates these fields even when tearing down the fixture.
+          TLS_TEST_PASSWORD="$(openssl rand -hex 24)"
+          TLS_TEST_ROOT_PASSWORD="$(openssl rand -hex 24)"
+          export TLS_TEST_UID TLS_TEST_GID TLS_TEST_PASSWORD TLS_TEST_ROOT_PASSWORD
           docker compose -p "$TLS_TEST_PROJECT" -f scripts/ci/database-tls-compose.yaml \
             --profile plaintext down --volumes --remove-orphans || true
           bash scripts/ci/cleanup-database-tls.sh
