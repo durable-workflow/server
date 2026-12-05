@@ -41,23 +41,26 @@ function nextPatch(version) {
 async function copyRepositoryFiles(destination) {
   const paths = execFileSync(
     'git',
-    ['ls-files', '--cached', '--others', '--exclude-standard', '-z'],
+    ['ls-files', '--cached', '-z'],
     {cwd: repositoryRoot, encoding: 'utf8'},
   ).split('\0').filter(path => path &&
     !['composer.json', 'composer.lock', 'docker-compose.php-source.yml'].includes(path));
 
+  const copied = [];
   for (const path of paths) {
     const source = join(repositoryRoot, path);
     const target = join(destination, path);
     const stat = await lstat(source);
+    if (!stat.isSymbolicLink() && !stat.isFile()) continue;
     await mkdir(dirname(target), {recursive: true});
     if (stat.isSymbolicLink()) {
       await symlink(await readlink(source), target);
-    } else if (stat.isFile()) {
+    } else {
       await copyFile(source, target);
     }
+    copied.push(path);
   }
-  return paths;
+  return copied;
 }
 
 test('release metadata renders without the historical PHP build inputs', async () => {

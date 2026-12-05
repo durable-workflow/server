@@ -2608,6 +2608,7 @@ jobs:
           TLS_TEST_ROOT: ${{ runner.temp }}/dw-server-tls-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
         run: |
           set -euo pipefail
+          python3 scripts/ci/test_database_tls_cleanup.py
           bash scripts/conformance/native-database-tls.sh rust-target/debug/durable-workflow-server \
             | tee parity-evidence/native-database-tls.jsonl
       - name: Retire Native database TLS fixtures
