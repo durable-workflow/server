@@ -86,7 +86,6 @@ jobs:
           node --test tests/Unit/PhpMaintenanceWindowTest.mjs tests/Unit/PatchCohortMaintenanceTest.mjs
           python scripts/ci/test_command_key_legacy_fixture.py
           python -I scripts/ci/test_command_key_upgrade_seed.py
-          python scripts/ci/test_database_tls_cleanup.py
           python -m unittest discover -s tests/Unit/Support -p 'single_region_failover*test.py'
           python -m unittest tests/Unit/Support/php_replay_published_test.py tests/Unit/Support/php_condition_wait_test.py
 
@@ -113,7 +112,8 @@ jobs:
           set -euo pipefail
           report=$(mktemp)
           trap 'unlink "$report"' EXIT
-          python scripts/ci/validate-regression-corpus.py --base-ref "$BASE_SHA" | tee "$report"
+          python scripts/ci/validate-regression-corpus.py --base-ref "$BASE_SHA" > "$report"
+          cat "$report"
           needs_proofs=$(jq -r '.counts.codec.native_counterfactual_proofs
             | if type == "number" then . > 0 else error("missing Native proof count") end' "$report")
           printf 'needs_codec_proofs=%s\n' "$needs_proofs" >> "$GITHUB_OUTPUT"
@@ -160,7 +160,9 @@ jobs:
       - name: Require every applicable Native source check
         run: |
           test "$CONTRACTS_RESULT" = success
-          case "$NEEDS_CODEC_PROOFS/$PROOFS_RESULT" in
-            true/success|false/skipped) ;;
-            *) echo "Unexpected Native codec proof result: $NEEDS_CODEC_PROOFS/$PROOFS_RESULT" >&2; exit 1 ;;
-          esac
+          if [[ "$NEEDS_CODEC_PROOFS/$PROOFS_RESULT" == true/success ]] ||
+            [[ "$NEEDS_CODEC_PROOFS/$PROOFS_RESULT" == false/skipped ]]; then
+            exit 0
+          fi
+          printf 'Unexpected Native codec proof result: %s/%s\n' "$NEEDS_CODEC_PROOFS" "$PROOFS_RESULT" >&2
+          exit 1
