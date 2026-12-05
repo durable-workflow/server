@@ -41,6 +41,19 @@ impl Principal {
         }
     }
 
+    /// The single tenant this principal may see, or `None` when it is not
+    /// bound to a tenant.
+    pub(crate) fn visible_tenant(&self) -> Option<String> {
+        if self.legacy_full_access {
+            return None;
+        }
+        self.tenant
+            .as_deref()
+            .map(str::trim)
+            .filter(|tenant| !tenant.is_empty())
+            .map(str::to_lowercase)
+    }
+
     pub(crate) fn primary_role(&self) -> Option<&str> {
         self.roles.first().map(String::as_str)
     }

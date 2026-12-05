@@ -101,6 +101,31 @@ async fn runtime_credentials_authenticate_within_their_tenant() {
 }
 
 #[tokio::test]
+async fn a_tenant_credential_lists_only_its_own_namespace() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone().with_auth_options(false, true));
+    for name in ["team-a", "team-b"] {
+        let (status, body) = admin(&app, "POST", "/api/namespaces", json!({"name":name,"retention_days":30})).await;
+        assert!(status.is_success(), "{body}");
+    }
+    assert_eq!(admin(&app, "PUT", "/api/runtime-credentials/operator-a", credential(OPERATOR_TOKEN, json!(["operator"]), "team-a")).await.0, StatusCode::CREATED);
+    let names = |body: &Value| -> Vec<String> {
+        body["namespaces"].as_array().unwrap().iter().map(|n| n["name"].as_str().unwrap().to_owned()).collect()
+    };
+    let (status, _, listed) = admission_http(&app, "GET", "/api/namespaces?name=team-a", false, Some(OPERATOR_TOKEN), Some("2"), Some("team-a"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(names(&listed), vec!["team-a".to_owned()], "{listed}");
+    // An unbound administrator still sees every namespace.
+    let (status, all) = admin(&app, "GET", "/api/namespaces", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    let all = names(&all);
+    assert!(all.contains(&"team-a".to_owned()) && all.contains(&"team-b".to_owned()) && all.contains(&"default".to_owned()), "{all:?}");
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
 async fn the_none_driver_admits_every_request() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();

@@ -1149,8 +1149,20 @@ fn worker_route(rest: &str) -> Option<Allowed> {
     .then_some(Allowed::Any)
 }
 
-async fn list_namespaces(Extension(runtime): Extension<Runtime>) -> Result<Json<Value>> {
-    Ok(Json(runtime.list_namespaces().await?))
+async fn list_namespaces(
+    Extension(runtime): Extension<Runtime>,
+    Extension(AuthenticatedPrincipal { principal }): Extension<AuthenticatedPrincipal>,
+) -> Result<Json<Value>> {
+    let mut listing = runtime.list_namespaces().await?;
+    // A tenant-bound credential sees only its own namespace.
+    if let Some(tenant) = principal.visible_tenant() {
+        if let Some(namespaces) = listing["namespaces"].as_array_mut() {
+            namespaces.retain(|namespace| {
+                namespace["name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(&tenant))
+            });
+        }
+    }
+    Ok(Json(listing))
 }
 async fn describe_namespace(
     Extension(runtime): Extension<Runtime>,
