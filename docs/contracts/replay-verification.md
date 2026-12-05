@@ -215,6 +215,34 @@ such as `latest`, `current`, `head`, `unresolved`, `placeholder`,
 The required runtime axis is `workflow-php` and `sdk-python`; a passing
 run covers both.
 
+### Published Go version-marker fixture
+
+On an x86-64 Linux host with Docker and Python 3, run the focused fixture
+with an empty result directory.
+
+```sh
+bash scripts/conformance/replay-published-artifacts.sh --focus go-version-marker \
+  --result-dir /tmp/go-version-marker-evidence
+```
+
+The fixture installs Go SDK v0.3.1 and v0.4.0 from the public module proxy
+and checks the embedded module checksums. It uses a digest-pinned Native
+Server 3.38.1 image with SQLite and tracked turns. In each direction, the
+writer opens a signal wait after recording the legacy (`-1`) or patched
+(`1`) version. A cold worker on the other SDK release resumes the same
+run. For the legacy case, the worker activates the patch on the queue
+before resuming, so the run must follow its recorded decision. Each
+reader also replays the completed portable export with networking
+disabled.
+
+The Published Go replay workflow runs on pull requests that change the
+fixture and on manual dispatch. It retains the receipt and per-case
+checkpoint and terminal exports. The Go roster entry, cross-runtime
+readers, and the shared golden-history corpus are tracked in
+[Server #1476](https://github.com/durable-workflow/server/issues/1476).
+
+### Aggregate verdict
+
 Runtime-specific evidence shards are merged by the conformance harness
 before applying the full `durable-workflow.v2.replay-conformance.result`
 gate. A standalone runtime shard is evidence but not a full passing run

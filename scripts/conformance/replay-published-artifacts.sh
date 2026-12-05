@@ -11,6 +11,8 @@ using a separate digest-pinned published tooling image (DW_REPLAY_PHP_RUNNER_IMA
 The focused path retains MySQL, pinned by DW_WORKFLOW_LIFECYCLE_MYSQL_IMAGE.
 That focus requires --result-dir and emits php-replay-shard.json plus the
 original PHP runtime evidence, without claiming a three-SDK aggregate result.
+Use --focus go-version-marker with an empty --result-dir for the published Go
+upgrade and rollback fixture. It emits portable histories and a receipt.
 
 The runner writes these files to the result directory:
   pins.json
@@ -99,6 +101,10 @@ case "$focus" in
   php)
     exec bash "$(dirname "${BASH_SOURCE[0]}")/php-sdk-replay-host-published-artifacts.sh" \
       --result-dir "${result_dir:?--result-dir is required for --focus php}"
+    ;;
+  go-version-marker)
+    exec python3 "$(dirname "${BASH_SOURCE[0]}")/replay-go-version-marker/run.py" \
+      --result-dir "${result_dir:?--result-dir is required for --focus go-version-marker}"
     ;;
   *) printf 'unsupported replay focus: %s\n' "$focus" >&2; exit 2 ;;
 esac
