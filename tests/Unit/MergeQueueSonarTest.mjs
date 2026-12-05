@@ -8,8 +8,8 @@ import {prepareSource, queueIdentity} from '../../scripts/ci/merge-queue-sonar.m
 
 const repository = {id: 123, full_name: 'durable-workflow/server'};
 const valid = () => ({repository, workflow_run: {
-  repository, head_repository: repository, name: 'PHPUnit Feature',
-  path: '.github/workflows/phpunit-feature.yml', event: 'merge_group',
+  repository, head_repository: repository, name: 'Native source',
+  path: '.github/workflows/native-source.yml', event: 'merge_group',
   status: 'completed', conclusion: 'success', head_sha: 'a'.repeat(40),
   head_branch: `gh-readonly-queue/main/pr-42-${'b'.repeat(40)}`,
 }});
@@ -21,8 +21,8 @@ test('accepts the successful same-repository synthetic identity', () => {
 
 for (const [key, value] of [
   ['event', 'pull_request'], ['event', 'workflow_dispatch'], ['conclusion', 'failure'],
-  ['conclusion', 'skipped'], ['status', 'in_progress'], ['name', 'Other workflow'],
-  ['path', '.github/workflows/other.yml'], ['head_repository', {id: 456}],
+  ['conclusion', 'skipped'], ['status', 'in_progress'], ['name', 'PHPUnit Feature'],
+  ['path', '.github/workflows/phpunit-feature.yml'], ['head_repository', {id: 456}],
   ['repository', {id: 456}], ['head_sha', '0'.repeat(40)], ['head_sha', 'main'],
   ['head_sha', `${'a'.repeat(40)}\n`], ['head_sha', `${'a'.repeat(40)}\r`], ['head_branch', 'main'],
   ['head_branch', `gh-readonly-queue/main/pr-42-${'b'.repeat(40)}\n`],
@@ -82,7 +82,7 @@ test('refuses submodule entries even though checkout does not populate them', t 
 test('queue scanning uses trusted controls and a separate candidate without running its commands', () => {
   const text = readFileSync('.github/workflows/queue-sonar.yml', 'utf8');
   const queue = text.split('  queue-analysis:\n')[1];
-  assert.ok(text.includes('workflows: [PHPUnit Feature]'));
+  assert.ok(text.includes('workflows: [Native source]'));
   assert.ok(!text.includes('  pull_request:'));
   assert.ok(!text.includes('  push:'));
   assert.ok(queue.includes("github.event.workflow_run.event == 'merge_group'"));
