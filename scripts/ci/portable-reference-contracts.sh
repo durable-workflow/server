@@ -42,6 +42,7 @@ tests=(
   ServerParitySdkUpdateTransportTest.php ServerParityLockPressureRetryTest.php ServerParityManyUpdatesRetryTest.php
   ServerParityReadyAgeRestartDiagnosticsTest.php ServerParityLargeCommandBatchesProbeTest.php
   ReleaseImageContinuationTest.php ReleaseImageImmutabilityGuardTest.php
+  ServerPerfHarnessContractTest.php
 )
 
 docker run --rm --init --name "$resource" --network none --read-only --cap-drop ALL \
