@@ -187,7 +187,8 @@ test('the fixture jobs run only through the classifier and the result waits for 
     // that. Deadline health uses the optimized artifact; matrix jobs also
     // wait for this run's verified debug server.
     const expected = id === 'codec-deadline-health' ? '[published-sdk-adapters, codec-native-build]'
-      : `[changes, published-sdk-adapters, native-debug-build${id === 'postgres-storage' ? ', native-postgres-test-build' : ''}]`;
+      : id === 'postgres-native-execution' ? '[changes, published-sdk-adapters, native-postgres-test-build]'
+        : '[changes, published-sdk-adapters, native-debug-build]';
     assert.ok(blocks[id].split('\n').includes(`    needs: ${expected}`), `${id} needs ${expected}`);
     if (id === 'codec-deadline-health') {
       assert.doesNotMatch(blocks[id], /^ {4}if:/m, id);
@@ -211,7 +212,7 @@ test('the fixture jobs run only through the classifier and the result waits for 
   assert.equal(workflowText.match(/actions: read/g).length, 1);
   // Every job other than the classifier and the result is a gated fixture job.
   assert.deepEqual(fixtureJobs.sort(), ['codec-deadline-health', 'codec-native-build', 'native-debug-build', 'native-postgres-test-build', 'execution-and-codec',
-    'mysql-execution', 'mysql-logical-backup', 'postgres-storage', 'published-sdk-adapters'].sort());
+    'mysql-execution', 'mysql-logical-backup', 'postgres-storage', 'postgres-native-execution', 'published-sdk-adapters'].sort());
   const result = blocks.result;
   assert.equal(ids.at(-1), 'result');
   assert.match(result, /^ {4}name: Shared Server fixtures result$/m);
@@ -238,6 +239,7 @@ const fixture = (result, run) => ({
   'codec-deadline-health': {result, outputs: {}},
   'mysql-execution': {result, outputs: {}},
   'postgres-storage': {result, outputs: {}},
+  'postgres-native-execution': {result, outputs: {}},
   'execution-and-codec': {result, outputs: {}},
 });
 
