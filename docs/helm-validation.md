@@ -15,34 +15,22 @@ The chart itself lives at
 
 ## Published image database TLS
 
-The protected release workflow runs the database TLS probes against the exact
-published image digest before the release can proceed. Published mode uses
-the installed application, dependencies and probe inside the image, without
-mounting product source or running Composer. The same eighteen PostgreSQL,
-MySQL and MariaDB controls exercise verified connections, required encryption,
-certificate/configuration refusals and explicit plaintext behavior. This is
-direct PHP-to-database coverage; it does not qualify HTTPS ingress or proxies.
+The Shared Server fixtures run verifies Native database TLS against PostgreSQL,
+MySQL and MariaDB using the candidate binary. It covers CA and hostname
+verification, required encryption, certificate and configuration refusals, and
+explicit plaintext behavior.
 
-Existing releases use `published-release-recovery.yml` with the exact release
-tag and source commit. It verifies the registry identities, then runs the same
-TLS probes on the verified digest. It does not rebuild or replace an image.
-Both release paths require the TLS gate to pass before publishing the matching
-chart.
+For verification of an existing PHP Server release, dispatch
+`published-release-recovery.yml` from `main` with the exact `release_tag` and
+full `release_commit`. This verification-only workflow checks the published
+registry identities and runs the probes packaged in the verified image digest.
+Follow the [retired PHP Server notice](security/retired-php-server-2026-11-13.md)
+for migration guidance.
 
-If exact images were uploaded but verification failed before the GitHub Release
-was created, dispatch the protected `Release` workflow from `main` with `tag`,
-the full `release_commit`, and `existing_image_digest` from the original upload.
-This explicit continuation skips image build and push. It verifies both
-registries and architectures against that index and source, then runs all normal
-trust-store, first-run, Compose, database TLS and protocol checks before the
-existing alias, GitHub Release and chart steps. The images retain their original
-publisher provenance. Do not rerun the image producer or replace immutable tags.
-
-For a local repeat, set `TLS_TEST_MODE=published`, `TLS_TEST_IMAGE` to an
-immutable `repository@sha256:...` reference, and unique `TLS_TEST_PROJECT` and
-`TLS_TEST_ROOT` values, then run `scripts/ci/qualify-database-tls.sh`. The
-default source mode remains the ordinary source-CI path. Both modes retain
-bounded fixture resources, port isolation and cleanup on failure.
+For a local repeat of the historical PHP probes, set `TLS_TEST_MODE=published`,
+`TLS_TEST_IMAGE` to an immutable `repository@sha256:...` reference, and unique
+`TLS_TEST_PROJECT` and `TLS_TEST_ROOT` values. Then run
+`scripts/ci/qualify-database-tls.sh`.
 
 ## Decision
 
@@ -146,7 +134,7 @@ touches `k8s/helm/**` or the chart smoke script. The harness has two jobs:
 2. **`ct-lint-install`** — runs `chart-testing`'s `ct lint`, then
    provisions a kind cluster and runs `scripts/helm-chart-kind-smoke.sh`,
    which:
-   - builds the server image and loads it into kind;
+   - selects the published PHP Server reference by digest;
    - provisions disposable in-cluster MySQL + Redis fixtures;
    - `helm install`s the chart with inline secrets;
    - waits for the bootstrap Job, the server Deployment, and the worker

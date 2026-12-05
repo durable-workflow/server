@@ -90,6 +90,8 @@ jobs:
     name: Repository contracts
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      RESOURCE_SCOPE: dw-phpunit-openapi-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
 
     steps:
       - name: Checkout server
@@ -121,22 +123,14 @@ jobs:
       - name: Validate embedded Workflow package authority
         run: php scripts/ci/test-workflow-package-authority.php
 
-      - name: Install worker OpenAPI validation dependencies
-        # Retry transient archive downloads with the pinned Composer and checked CA pair.
-        run: >-
-          bash scripts/ci/run-composer.sh --rm -v "$PWD:/app" -w /app --
-          install
-          --no-dev
-          --no-scripts
-          --no-interaction
-          --no-progress
-          --prefer-dist
-          --ignore-platform-reqs
-
       - name: Require versioned worker OpenAPI evolution
         env:
           OPENAPI_BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event_name == 'push' && github.event.before || inputs.corpus_base_ref }}
-        run: php scripts/ci/check-worker-openapi-evolution.php "$OPENAPI_BASE_REF"
+        run: bash scripts/ci/check-worker-openapi-reference.sh "$OPENAPI_BASE_REF"
+
+      - name: Remove the OpenAPI parser container
+        if: always()
+        run: docker rm -f "$RESOURCE_SCOPE-parser" >/dev/null 2>&1 || true
 
       - name: Audit locked PHP dependencies
         # In the pinned Composer image, whose CA store is checked (GHSA-6q48-6c7w-9gw2).
