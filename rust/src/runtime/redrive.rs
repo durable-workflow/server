@@ -443,7 +443,7 @@ where
         let open = PortableOpenTurn { turn_sequence: resume.turn_sequence, workflow_task_id: task_id.clone(),
             staged_patch_states: tracked.staged_patch_states };
         Self::restore_workflow_turns(tx, run_id, &Projection {
-            turns: tracked.turns, inputs: tracked.inputs, open: Some(open), markers,
+            turns: tracked.turns, inputs: tracked.inputs, open: Some(open), markers, group_wakes: BTreeMap::new(),
         }).await?;
         Ok(task_id)
     }

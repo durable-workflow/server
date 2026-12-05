@@ -781,14 +781,14 @@ fn configured_signing_key() -> Option<String> {
 }
 
 /// Summary, verification, eligibility and the report's base fields.
-fn prepare(bundle: PhpArray, options: Options, namespace: &str, revision: Revision, body: &[u8]) -> Prepared {
+fn prepare(bundle: PhpArray, options: Options, namespace: &str, revision: Revision, body: &[u8], group_wakes_enabled: bool) -> Prepared {
     let summary = Summary::of(&bundle, namespace);
     let configured = configured_signing_key();
     let verification = bundle_verifier::verify(&bundle, options.signing_key.as_deref(), configured.as_deref(), revision);
     let verified = verification.report["integrity"]["signature_verified"] == json!(true);
     let mut eligibility = eligibility(&bundle, verification.status, verified, &summary, &options, revision);
     let projection = if revision == Revision::WorkflowTurns && eligibility.errors.is_empty() {
-        match Projection::parse(body) {
+        match Projection::parse(body, group_wakes_enabled) {
             Ok(projection) => Some(projection),
             Err(error) => {
                 eligibility.errors.push(finding(error.rule, error.message));
@@ -1235,8 +1235,9 @@ impl Runtime {
             Request::Import(bundle, options) => (bundle, options),
         };
         let namespace = self.namespace_name();
+        let group_wakes_enabled = self.workflow_group_wakes();
         // Canonical JSON, hashing and Avro decoding stay off the async workers.
-        let prepared = tokio::task::spawn_blocking(move || prepare(bundle, options, &namespace, revision, &body))
+        let prepared = tokio::task::spawn_blocking(move || prepare(bundle, options, &namespace, revision, &body, group_wakes_enabled))
             .await
             .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "history_import_unavailable"))?;
         let empty = [0; 15];
@@ -1895,7 +1896,7 @@ store_methods! {
             let created = available.unwrap_or_else(stamp_now);
             let updated = dispatched.or(available).unwrap_or_else(stamp_now);
             let mut payload = document_or_empty(task.get("payload"));
-            if plan.projection.is_some() {
+            if let Some(projection) = &plan.projection {
                 super::workflow_turns::remove_local_claim_fields(&mut payload);
                 if kind == "workflow" {
                     if payload.as_array().is_some_and(Vec::is_empty) {
@@ -1903,6 +1904,9 @@ store_methods! {
                     }
                     if let Some(fields) = payload.as_object_mut() {
                         fields.insert(super::workflow_turns::ENROLLMENT.into(), json!(true));
+                    }
+                    if let Some(wakes) = text(task.get("id")).and_then(|id| projection.group_wakes.get(id)) {
+                        super::workflow_turns::restore_group_wake_inputs(&mut payload, wakes);
                     }
                 }
             }

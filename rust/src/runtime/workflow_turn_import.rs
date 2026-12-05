@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Result, json_body, transaction::Transaction, workflow_turns::PortableOpenTurn};
+use super::{Result, json_body, transaction::Transaction, workflow_turns::{GroupWakeInput, PortableGroupWakes, PortableOpenTurn}};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +27,7 @@ pub(super) struct Projection {
     pub(super) inputs: Vec<Application>,
     pub(super) open: Option<PortableOpenTurn>,
     pub(super) markers: Vec<StagedMarker>,
+    pub(super) group_wakes: BTreeMap<String, Vec<GroupWakeInput>>,
 }
 
 pub(super) struct StagedMarker {
@@ -45,7 +46,7 @@ fn invalid(rule: &'static str, message: &'static str) -> Invalid {
 }
 
 impl Projection {
-    pub(super) fn parse(body: &[u8]) -> std::result::Result<Self, Invalid> {
+    pub(super) fn parse(body: &[u8], group_wakes_enabled: bool) -> std::result::Result<Self, Invalid> {
         let raw: Value = json_body::from_slice(body)
             .map_err(|_| invalid("turns.invalid_bundle", "The portable bundle must be a JSON object."))?;
         let bundle = raw.get("bundle").filter(|bundle| bundle.is_object()).unwrap_or(&raw);
@@ -111,9 +112,31 @@ impl Projection {
             return Err(bad_open());
         }
 
+        let bad_input = || invalid("turns.invalid_input_reference", "Each committed input must identify one outcome in its applying turn's history.");
+        let bad_wake = || invalid("turns.invalid_group_wake", "Each pending group wake must identify a closing outcome on its ready workflow task.");
+        let pending_wakes: Option<Vec<PortableGroupWakes>> = bundle.get("workflow_task_group_wakes").cloned()
+            .map(serde_json::from_value).transpose().map_err(|_| bad_wake())?;
+        if pending_wakes.as_ref().is_some_and(|wakes| !group_wakes_enabled || wakes.is_empty() || bundle["history_complete"] == true) {
+            return Err(bad_wake());
+        }
+        let grouped = |event: &Value| event["payload"].get("parallel_group_id").is_some()
+            || event["payload"]["parallel_group_path"].as_array().is_some_and(|path| !path.is_empty());
+        let mut anchors = BTreeSet::new();
+        if group_wakes_enabled && (pending_wakes.is_some() || inputs.iter().any(|input| {
+            input.history_sequence > 0 && input.history_sequence <= head
+                && grouped(&history[input.history_sequence as usize - 1])
+        })) {
+            let mut all = super::all_groups::AllHistory::default();
+            for (index, event) in history.iter().enumerate() {
+                let kind = event["type"].as_str().expect("checked event type");
+                if all.activity_wake(kind, &event["payload"]).map_err(|_| bad_input())? {
+                    anchors.insert(index as i64 + 1);
+                }
+            }
+        }
+
         let mut previous_input = 0;
         for input in &inputs {
-            let bad_input = || invalid("turns.invalid_input_reference", "Each committed input must identify one outcome in its applying turn's history.");
             let turn = input.turn_sequence.checked_sub(1).and_then(|index| usize::try_from(index).ok())
                 .and_then(|index| turns.get(index)).ok_or_else(bad_input)?;
             if input.history_sequence <= previous_input || input.history_sequence > turn.history_end_sequence.unwrap_or(head) {
@@ -128,11 +151,35 @@ impl Projection {
             if (input.history_sequence <= turn.history_start_sequence) != earlier
                 || kind == "TimerFired" && super::wait_timeouts::uses_condition_input_order(&event["payload"])
                 || matches!(kind, "ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut")
-                    && event["payload"].get("parallel_group_id").is_some()
+                    && grouped(event) && !anchors.remove(&input.history_sequence)
             {
                 return Err(bad_input());
             }
             previous_input = input.history_sequence;
+        }
+
+        let mut group_wakes = BTreeMap::new();
+        for wake in pending_wakes.into_iter().flatten() {
+            let task_id = wake.workflow_task_id;
+            let owns_turn = open.as_ref().is_some_and(|open| open.workflow_task_id == task_id);
+            let cutoff = if owns_turn { tail.expect("checked open turn").history_start_sequence } else { head };
+            if task_id.is_empty() || wake.history_sequences.is_empty()
+                || tasks.iter().filter(|task| task["id"] == task_id).count() != 1
+                || !tasks.iter().any(|task| task["id"] == task_id && task["type"] == "workflow" && task["status"] == "ready"
+                    && (task["payload"].is_object() || task["payload"].as_array().is_some_and(Vec::is_empty)))
+                || wake.history_sequences.windows(2).any(|pair| pair[0] >= pair[1])
+                || group_wakes.contains_key(&task_id)
+            {
+                return Err(bad_wake());
+            }
+            let wakes = wake.history_sequences.into_iter().map(|history_sequence| {
+                if history_sequence > cutoff || !anchors.remove(&history_sequence) {
+                    return Err(bad_wake());
+                }
+                let event = &history[history_sequence as usize - 1];
+                Ok(GroupWakeInput { event_id: event["id"].as_str().expect("checked event id").to_owned(), history_sequence })
+            }).collect::<std::result::Result<_, _>>()?;
+            group_wakes.insert(task_id, wakes);
         }
 
         let mut markers = Vec::new();
@@ -163,7 +210,7 @@ impl Projection {
         if bundle["redaction"]["applied"] == true || bundle["redaction"]["paths"].as_array().is_some_and(|paths| !paths.is_empty()) {
             return Err(invalid("bundle.redacted_payloads", "A runnable history import requires its original payloads."));
         }
-        Ok(Self { turns, inputs, open, markers })
+        Ok(Self { turns, inputs, open, markers, group_wakes })
     }
 }
 

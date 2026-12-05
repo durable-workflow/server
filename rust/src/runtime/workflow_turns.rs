@@ -65,9 +65,13 @@ impl Mode {
         match self {
             Self::Rolling => true,
             #[cfg(debug_assertions)]
-            Self::Negotiated => true,
+            Self::Negotiated | Self::GroupedInputFixture => true,
             _ => false,
         }
+    }
+
+    pub(super) fn records_group_wakes(self) -> bool {
+        self.enrollment(0).records_group_wakes()
     }
 
     pub(super) fn enrollment(self, stale_after: i64) -> Enrollment {
@@ -182,9 +186,9 @@ pub(super) struct InputApplication {
 }
 
 #[derive(Deserialize, Serialize)]
-struct GroupWakeInput {
-    event_id: String,
-    history_sequence: i64,
+pub(super) struct GroupWakeInput {
+    pub(super) event_id: String,
+    pub(super) history_sequence: i64,
 }
 
 fn group_wake_inputs(payload: &Value) -> Result<Vec<GroupWakeInput>> {
@@ -218,10 +222,36 @@ pub(super) struct PortableOpenTurn {
     pub(super) staged_patch_states: std::collections::BTreeMap<String, String>,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PortableGroupWakes {
+    pub(super) workflow_task_id: String,
+    pub(super) history_sequences: Vec<i64>,
+}
+
 pub(super) struct ExportProjection {
     pub(super) turns: Vec<OpenTurn>,
     pub(super) inputs: Vec<InputApplication>,
     pub(super) open: Option<PortableOpenTurn>,
+    pub(super) group_wakes: Vec<PortableGroupWakes>,
+}
+
+impl ExportProjection {
+    pub(super) fn capture_group_wakes(&mut self, tasks: &[Value]) -> Result<()> {
+        for task in tasks.iter().filter(|task| task["task_type"] == "workflow" && task["status"] == "ready") {
+            let history_sequences: Vec<_> = group_wake_inputs(&task["payload"])?.into_iter()
+                .map(|wake| wake.history_sequence)
+                .filter(|sequence| self.inputs.binary_search_by_key(sequence, |input| input.history_sequence).is_err())
+                .collect();
+            if !history_sequences.is_empty() {
+                let task_id = task["id"].as_str()
+                    .ok_or_else(|| refuse(StatusCode::CONFLICT, "workflow_turn_group_wake_mismatch"))?;
+                self.group_wakes.push(PortableGroupWakes { workflow_task_id: task_id.to_owned(), history_sequences });
+            }
+        }
+        self.group_wakes.sort_by(|left, right| left.workflow_task_id.cmp(&right.workflow_task_id));
+        Ok(())
+    }
 }
 
 /// A portable task preserves durable enrollment and resume data. The target
@@ -230,6 +260,10 @@ pub(super) fn remove_local_claim_fields(payload: &mut Value) {
     if let Some(fields) = payload.as_object_mut() {
         fields.retain(|key, _| key == ENROLLMENT || !key.starts_with("_server_"));
     }
+}
+
+pub(super) fn restore_group_wake_inputs(payload: &mut Value, inputs: &[GroupWakeInput]) {
+    payload[GROUP_WAKE_INPUTS] = json!(inputs);
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -702,7 +736,7 @@ where
             .bind(run_id).bind(cutoff).bind(turns.last().map_or(0, |turn| turn.turn_sequence))
             .fetch_all(connection).await?;
         let inputs = input_rows.iter().map(InputApplication::from_row::<DB>).collect::<Result<_>>()?;
-        Ok(ExportProjection { turns, inputs, open: None })
+        Ok(ExportProjection { turns, inputs, open: None, group_wakes: Vec::new() })
     }
 
     pub(super) async fn write_workflow_turn_history_page(

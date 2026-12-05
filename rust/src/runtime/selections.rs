@@ -641,10 +641,7 @@ where
             return Ok(None);
         }
         let grouped_activity = if tx.workflow_turn_enrollment.records_group_wakes()
-            && successful && !is_selection(metadata)
-            && metadata["parallel_group_path"].as_array().is_some_and(|groups| {
-                !groups.is_empty() && groups.iter().all(|group| group["parallel_group_kind"] == "activity")
-            })
+            && successful && super::all_groups::records_activity_wake(metadata)
         {
             payload["activity_execution_id"].as_str().map(str::to_owned)
         } else {

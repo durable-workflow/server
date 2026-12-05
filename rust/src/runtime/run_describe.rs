@@ -235,6 +235,9 @@ where
             workflow_turns,
             ..Default::default()
         };
+        if let Some(turns) = &mut rows.workflow_turns {
+            turns.capture_group_wakes(&rows.tasks)?;
+        }
         rows.summary = next().into_iter().next();
         rows.search_attributes = Self::typed_search_attributes(&mut *self.pool.acquire().await?, run_id).await?;
         if let Some(summary) = &rows.summary {

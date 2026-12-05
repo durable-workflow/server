@@ -361,6 +361,13 @@ impl Runtime {
             Storage::MySql(store) => store.workflow_turn_mode.negotiates(),
         }
     }
+    pub(super) fn workflow_group_wakes(&self) -> bool {
+        match &*self.storage {
+            Storage::Sqlite(store) => store.workflow_turn_mode.records_group_wakes(),
+            Storage::Postgres(store) => store.workflow_turn_mode.records_group_wakes(),
+            Storage::MySql(store) => store.workflow_turn_mode.records_group_wakes(),
+        }
+    }
     /// Allow new ordered waits on workflow tasks claimed by this runtime.
     /// Existing marked waits remain replayable with the setting disabled.
     pub fn with_ordered_condition_wait_authoring(mut self, enabled: bool) -> Self {

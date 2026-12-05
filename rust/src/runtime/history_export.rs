@@ -764,6 +764,9 @@ pub(super) fn bundle(rows: &Rows, exported_at: &str, signing: Option<&Signing>) 
         if let Some(open) = &turns.open {
             bundle["workflow_task_open_turn"] = json!(open);
         }
+        if !turns.group_wakes.is_empty() {
+            bundle["workflow_task_group_wakes"] = json!(turns.group_wakes);
+        }
         for task in bundle["tasks"].as_array_mut().into_iter().flatten() {
             super::workflow_turns::remove_local_claim_fields(&mut task["payload"]);
         }
@@ -779,6 +782,9 @@ pub(super) fn turn_projection_digest(bundle: &Value) -> String {
     let mut projection = vec![bundle["workflow_task_turns"].clone(), bundle["workflow_task_turn_inputs"].clone()];
     if let Some(open) = bundle.get("workflow_task_open_turn") {
         projection.push(open.clone());
+    }
+    if let Some(wakes) = bundle.get("workflow_task_group_wakes") {
+        projection.push(wakes.clone());
     }
     let projection = Value::Array(projection);
     hex(&Sha256::digest(canonical_json(&projection).as_bytes()))
