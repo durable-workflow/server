@@ -5,7 +5,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 
 use super::{Result, backend::Backend, refuse, store::Store, transaction::Transaction};
@@ -16,6 +16,9 @@ pub(super) const CLAIM_SNAPSHOT: &str = "_server_workflow_turn_history_snapshot"
 pub(super) const CLAIM_CURSOR_KEY: &str = "_server_workflow_turn_history_cursor_key";
 pub(super) const CAPABILITY: &str = "workflow_task_turns";
 pub(super) const PATCH_CAPABILITY: &str = "staged_workflow_patches";
+pub(super) const UNSUPPORTED_PATCH: &str = "unsupported_workflow_patch";
+const PATCH_CLAIM_INCARNATION: &str = "_server_staged_patch_claim_incarnation";
+const PATCH_REFUSALS: &str = "_server_staged_patch_refusals";
 pub(super) const PROTOCOL_MINOR: u8 = 24;
 pub(super) const PROTOCOL_VERSION: &str = "1.24";
 
@@ -81,6 +84,10 @@ fn patch_support(manifest: &Value) -> Option<&[Value]> {
         .then(|| manifest[PATCH_CAPABILITY]["supported_patch_ids"].as_array())
         .flatten()
         .map(Vec::as_slice)
+}
+
+fn incarnation_digest(token: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()))
 }
 
 pub(super) enum Claim {
@@ -347,6 +354,117 @@ where
     async fn staged_patch_markers(connection: &mut DB::Connection, run_id: &str) -> Result<Vec<DB::Row>> {
         Ok(Self::query("SELECT change_id FROM dw_staged_workflow_patch_markers WHERE workflow_run_id=$1")
             .bind(run_id).fetch_all(connection).await?)
+    }
+
+    async fn staged_patch_incarnation(
+        &self, connection: &mut DB::Connection, worker: &str,
+    ) -> Result<Option<String>> {
+        let namespace = self.namespace.as_ref();
+        let row = Self::query("SELECT token,namespace,worker_id FROM dw_worker_registration_incarnations
+            WHERE namespace=$1 AND worker_id=$2 AND status='active' ORDER BY created_at DESC LIMIT 1")
+            .bind(namespace).bind(worker).fetch_optional(connection).await?;
+        let Some(row) = row else { return Ok(None); };
+        if DB::string(&row, "namespace")? != namespace || DB::string(&row, "worker_id")? != worker {
+            return Ok(None);
+        }
+        Ok(Some(DB::string(&row, "token")?))
+    }
+
+    pub(super) async fn staged_patch_claim_allowed(
+        &self, connection: &mut DB::Connection, payload: &Value, worker: &str,
+    ) -> Result<bool> {
+        let Some(rejected) = payload[PATCH_REFUSALS][worker]["incarnation"].as_str() else {
+            return Ok(true);
+        };
+        let token = self.staged_patch_incarnation(connection, worker).await?;
+        Ok(token.is_some_and(|token| incarnation_digest(&token) != rejected))
+    }
+
+    pub(super) async fn bind_staged_patch_claim(
+        &self, connection: &mut DB::Connection, payload: &mut Value, manifest: &Value, worker: &str,
+    ) -> Result<()> {
+        if !self.workflow_turn_mode.negotiates() {
+            return Ok(());
+        }
+        payload.as_object_mut().expect("normalized workflow task payload").shift_remove(PATCH_CLAIM_INCARNATION);
+        if patch_support(manifest).is_some()
+            && let Some(token) = self.staged_patch_incarnation(connection, worker).await?
+        {
+            payload[PATCH_CLAIM_INCARNATION] = json!(incarnation_digest(&token));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn release_unsupported_workflow_patch(&self, task_id: &str, body: Value) -> Result<Value> {
+        use subtle::ConstantTimeEq;
+
+        if !self.workflow_turn_mode.negotiates() {
+            return Err(refuse(StatusCode::CONFLICT, "staged_workflow_patches_not_negotiated"));
+        }
+        let failure = super::store::workflow_task_failure_shape(&body)?;
+        let worker = super::text(&body, "lease_owner")?;
+        let invalid = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_staged_workflow_patch_release");
+        let change_id = failure.get("change_id").and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && trim_change_id(id) == *id).ok_or_else(invalid)?;
+        let version = failure.get("recorded_version").and_then(Value::as_i64)
+            .filter(|version| matches!(version, -1 | 1)).ok_or_else(invalid)?;
+        let supplied = body["registration_token"].as_str()
+            .filter(|token| token.len() == 32 && token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            .ok_or_else(invalid)?;
+        let lost = || refuse(StatusCode::CONFLICT, "worker_registration_lost_authority");
+        let mut tx = self.begin().await?;
+        let task = self.task_row(&mut tx, task_id).await?;
+        if DB::string(&task, "task_type")? != "workflow" {
+            return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
+        }
+        let token = self.staged_patch_incarnation(&mut tx, worker).await?.ok_or_else(lost)?;
+        if !bool::from(token.as_bytes().ct_eq(supplied.as_bytes())) {
+            return Err(lost());
+        }
+        let run_id = DB::string(&task, "workflow_run_id")?;
+        let attempt = &body["workflow_task_attempt"];
+        let receipt = json!({"task_id":task_id,"run_id":run_id,"workflow_task_attempt":attempt,
+            "outcome":"released","recorded":true,"reason":UNSUPPORTED_PATCH});
+        let mut payload = DB::document_row(&task, "payload")?;
+        let incarnation = incarnation_digest(&token);
+        let released = json!({"incarnation":incarnation,"attempt":attempt,"change_id":change_id,"recorded_version":version});
+        if DB::string(&task, "status")? == "ready" && *attempt == DB::number(&task, "attempt_count")?
+            && payload[PATCH_REFUSALS][worker] == released
+        {
+            return Ok(receipt);
+        }
+        Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds).await?;
+        if payload[PATCH_CLAIM_INCARNATION] != incarnation {
+            return Err(lost());
+        }
+        Self::active_run(&mut tx, &run_id).await?;
+        let snapshot: HistorySnapshot = serde_json::from_value(payload[CLAIM_SNAPSHOT].clone())?;
+        let rows = Self::query("SELECT change_id,version FROM dw_staged_workflow_patch_markers
+            WHERE workflow_run_id=$1 AND history_sequence<=$2")
+            .bind(&run_id).bind(snapshot.history_sequence).fetch_all(&mut *tx).await?;
+        let mut recorded = false;
+        for row in rows {
+            if DB::string(&row, "change_id")? == change_id && DB::number(&row, "version")? == version {
+                recorded = true;
+                break;
+            }
+        }
+        if !recorded {
+            return Err(refuse(StatusCode::CONFLICT, "staged_workflow_patch_release_marker_mismatch"));
+        }
+        let refusals = payload.as_object_mut().ok_or_else(invalid)?
+            .entry(PATCH_REFUSALS).or_insert_with(|| json!({}));
+        refusals.as_object_mut().ok_or_else(invalid)?.insert(worker.to_owned(), released);
+        let now = super::store::now();
+        Self::query("UPDATE workflow_tasks SET status='ready',lease_owner=NULL,leased_at=NULL,lease_expires_at=NULL,
+            sticky_worker_id=NULL,sticky_until=NULL,sticky_replay_mode=NULL,sticky_claimed_at=NULL,
+            last_error=$1,payload=$2,ready_origin_at=$3,updated_at=$4 WHERE id=$5")
+            .bind(UNSUPPORTED_PATCH).bind(DB::document(&payload)).bind(DB::bind_time(now)).bind(DB::bind_time(now))
+            .bind(task_id).execute(&mut *tx).await?;
+        tx.summary_changed(&run_id);
+        tx.commit().await?;
+        self.wake.notify_waiters();
+        Ok(receipt)
     }
 
     pub(super) async fn staged_patches_replayable(

@@ -631,7 +631,71 @@ async fn a_committed_staged_marker_routes_workflow_claims_to_a_compatible_worker
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert_eq!(refused["reason"], "staged_workflow_patch_already_recorded");
     assert_eq!(run_history(&app, &marked["workflow_id"], &marked["run_id"]).await, cut);
-    let (status, finished) = request_protocol(&app, "POST", &path, completion(resume, json!([finish])), "1.24").await;
+
+    let release_path = format!("{}/fail", prefix(resume));
+    let release = json!({"lease_owner":resume["lease_owner"], "workflow_task_attempt":resume["workflow_task_attempt"],
+        "registration_token":capable["registration_token"],"failure":{
+            "type":"worker_incompatibility","message":"Worker lacks support for this patch.",
+            "reason":"unsupported_workflow_patch","change_id":"rate","recorded_version":1,
+        }});
+    let mut wrong_marker = release.clone();
+    wrong_marker["failure"]["recorded_version"] = json!(-1);
+    let (status, refusal) = request_protocol(&app, "POST", &release_path, wrong_marker, "1.24").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(refusal["reason"], "staged_workflow_patch_release_marker_mismatch");
+    let (status, released) = request_protocol(&app, "POST", &release_path, release.clone(), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{released}");
+    assert_eq!(released["outcome"], "released");
+    assert_eq!(released["task_id"], resume["task_id"]);
+    assert_eq!(released["run_id"], marked["run_id"]);
+    assert_eq!(released["recorded"], true);
+    let (status, duplicate) = request_protocol(&app, "POST", &release_path, release.clone(), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{duplicate}");
+    assert_eq!(duplicate, released);
+    assert_eq!(run_history(&app, &marked["workflow_id"], &marked["run_id"]).await, cut);
+    const PENDING_RELEASE: &str = "SELECT status,last_error FROM workflow_tasks WHERE last_error='unsupported_workflow_patch'";
+    assert_eq!(text_rows(&database, PENDING_RELEASE, PENDING_RELEASE, PENDING_RELEASE).await,
+        [("ready".into(), "unsupported_workflow_patch".into())]);
+    let (status, expired) = request_protocol(&app, "POST", poll_path, scoped_poll("capable", "with-rate"), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{expired}");
+    assert_eq!(expired["task"], Value::Null);
+    let (status, excluded) = request_protocol(&app, "POST", poll_path, scoped_poll("capable", "after-release"), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{excluded}");
+    assert_eq!(excluded["task"], Value::Null);
+
+    let (status, standby) = request_protocol(&app, "POST", register_path, registration("standby", json!(["rate"])), "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "compatible standby registration");
+    let (status, offered) = request_protocol(&app, "POST", poll_path, scoped_poll("standby", "released-work"), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{offered}");
+    let offered = &offered["task"];
+    assert_eq!(offered["task_id"], resume["task_id"]);
+    assert_eq!(offered["workflow_task_turn"], resume["workflow_task_turn"]);
+    assert_eq!(offered["workflow_task_pending_input"], resume["workflow_task_pending_input"]);
+    assert_eq!(offered["workflow_task_attempt"], 2);
+    let mut second_release = release.clone();
+    second_release["lease_owner"] = json!("standby");
+    second_release["registration_token"] = standby["registration_token"].clone();
+    second_release["workflow_task_attempt"] = offered["workflow_task_attempt"].clone();
+    let (status, released) = request_protocol(&app, "POST", &release_path, second_release, "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{released}");
+    assert_eq!(released["outcome"], "released");
+    let (status, excluded) = request_protocol(&app, "POST", poll_path, scoped_poll("capable", "after-other-release"), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{excluded}");
+    assert_eq!(excluded["task"], Value::Null);
+    let (status, replacement) = request_protocol(&app, "POST", register_path, registration("capable", json!(["rate"])), "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "replacement registration");
+    assert_ne!(replacement["registration_token"], capable["registration_token"]);
+    let (status, reassigned) = request_protocol(&app, "POST", poll_path, scoped_poll("capable", "reassigned"), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{reassigned}");
+    let reassigned = &reassigned["task"];
+    assert_eq!(reassigned["task_id"], resume["task_id"]);
+    assert_eq!(reassigned["workflow_task_attempt"], 3);
+    let (status, stale) = request_protocol(&app, "POST", &release_path, release, "1.24").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(stale["reason"], "worker_registration_lost_authority");
+    assert_eq!(run_history(&app, &marked["workflow_id"], &marked["run_id"]).await, cut);
+
+    let (status, finished) = request_protocol(&app, "POST", &path, completion(reassigned, json!([finish])), "1.24").await;
     assert_eq!(status, StatusCode::OK, "{finished}");
     assert_eq!(finished["run_status"], "completed");
     runtime.close().await;

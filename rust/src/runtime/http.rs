@@ -3001,6 +3001,13 @@ async fn fail_workflow_task(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
+    if body["failure"]["reason"] == super::workflow_turns::UNSUPPORTED_PATCH {
+        if request_protocol(&headers)? != super::workflow_turns::PROTOCOL_VERSION {
+            return Err(worker_refusal(refuse(StatusCode::CONFLICT, "staged_workflow_patches_not_negotiated")));
+        }
+        return runtime.release_unsupported_workflow_patch(&task_id, body).await
+            .map(|body| Json(worker_response(body))).map_err(worker_refusal);
+    }
     if body["failure"]["reason"] == super::continuations::PROMOTED_BUILD_UNAVAILABLE
         && !super::continuations::target_build_protocol(Some(request_protocol(&headers)?))
     {

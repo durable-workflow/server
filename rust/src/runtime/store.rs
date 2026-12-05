@@ -3498,7 +3498,9 @@ where
                 return Ok(None);
             }
             let replay_manifest = if can_read_turns { &manifest } else { &Value::Null };
-            if !Self::staged_patches_replayable(connection, &run_id, replay_manifest).await? {
+            if !Self::staged_patches_replayable(connection, &run_id, replay_manifest).await?
+                || !self.staged_patch_claim_allowed(connection, task_payload, &DB::string(worker, "worker_id")?).await?
+            {
                 return Ok(None);
             }
         }
@@ -3872,6 +3874,8 @@ where
                         let cursor_key = super::worker_incarnations::token().await?;
                         task_payload[CLAIM_SNAPSHOT] = json!(snapshot);
                         task_payload[CLAIM_CURSOR_KEY] = json!(cursor_key);
+                        let manifest = DB::optional_document_row(&worker, "capability_manifest")?.unwrap_or(Value::Null);
+                        self.bind_staged_patch_claim(tx, &mut task_payload, &manifest, worker_id).await?;
                         Some((turn, snapshot, cursor_key))
                     }
                     Claim::OtherWriter => continue,
