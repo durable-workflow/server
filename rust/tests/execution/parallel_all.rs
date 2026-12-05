@@ -165,6 +165,7 @@ async fn coalesced_activity_groups_keep_both_applications_in_one_turn() {
     let (status, response) = request_protocol(&app, "POST", "/api/worker/register", json!({
         "worker_id": worker, "task_queue": "test", "runtime": "rust",
         "supported_workflow_types": ["echo"], "supported_activity_types": ["echo_activity"],
+        "capabilities": ["cooperative_cancellation"],
         "capability_manifest": {
             "local_activities": {"supported": false, "minimum_protocol_version": "1.18"},
             "worker_sessions": {"supported": false, "minimum_protocol_version": "1.18"},
@@ -176,9 +177,9 @@ async fn coalesced_activity_groups_keep_both_applications_in_one_turn() {
     assert_eq!(response["protocol_version"], "1.24");
     let run = start(&app, "tracked-groups").await;
 
-    let claim = async |request_id: &str| {
+    let claim = async |request_id: &str, timeout_seconds| {
         let (status, response) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll", json!({
-            "worker_id": worker, "task_queue": "test", "timeout_seconds": 0,
+            "worker_id": worker, "task_queue": "test", "timeout_seconds": timeout_seconds,
             "poll_request_id": request_id,
         }), "1.24").await;
         assert_eq!(status, StatusCode::OK, "{response}");
@@ -192,7 +193,7 @@ async fn coalesced_activity_groups_keep_both_applications_in_one_turn() {
         ).await;
         assert_eq!(status, StatusCode::OK, "{response}");
     };
-    let initial = claim("initial").await;
+    let initial = claim("initial", 0).await;
     let commands: Vec<_> = [1, 3].into_iter().flat_map(|base| {
         (0..2).map(move |index| with_path(activity(base + index as i64), vec![
             entry(base, 2, index, "activity"),
@@ -216,9 +217,9 @@ async fn coalesced_activity_groups_keep_both_applications_in_one_turn() {
         assert_eq!(complete_activity(&app, task, *sequence).await.0, StatusCode::OK);
     }
 
-    let successor = claim("coalesced").await;
+    let successor = claim("coalesced", 0).await;
     assert_eq!(successor["workflow_task_turn"]["turn_sequence"], 2);
-    assert_eq!(successor, claim("coalesced").await);
+    assert_eq!(successor, claim("coalesced", 0).await);
     let outcomes: Vec<_> = activity_ids.iter().skip(1).step_by(2).map(|(_, id)| {
         let event = successor["history_events"].as_array().unwrap().iter()
             .find(|event| event["event_type"] == "ActivityCompleted"
@@ -228,10 +229,48 @@ async fn coalesced_activity_groups_keep_both_applications_in_one_turn() {
     assert_eq!(successor["workflow_task_pending_group_inputs"], json!(outcomes));
     assert_eq!(successor["workflow_task_turn_inputs"], json!([]));
 
-    complete(&successor, json!([
+    let id = successor["task_id"].as_str().unwrap();
+    let checkpoint_path = format!("/api/worker/workflow-tasks/{id}/cancellation-scopes/checkpoint");
+    let mut checkpoint = completion(&successor, json!([
+        {"type":"record_version_marker","change_id":"after-groups","version":1,
+            "min_supported":1,"max_supported":1},
+    ]));
+    checkpoint["checkpoint_id"] = json!("after-groups");
+    checkpoint["start_sequence"] = json!(5);
+    let (status, retained) = request_protocol(&app, "POST", &checkpoint_path, checkpoint.clone(), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{}", retained["reason"]);
+    assert_eq!(retained["checkpointed"], true);
+    let (status, retry) = request_protocol(&app, "POST", &checkpoint_path, checkpoint, "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{}", retry["reason"]);
+    assert_eq!(retry["duplicate"], true);
+    assert_eq!(retry["history_refresh_page_token"], retained["history_refresh_page_token"]);
+    let (status, refreshed) = request_protocol(
+        &app, "POST", &format!("/api/worker/workflow-tasks/{id}/history"),
+        json!({"lease_owner":worker, "workflow_task_attempt":successor["workflow_task_attempt"],
+            "next_history_page_token":retained["history_refresh_page_token"]}),
+        "1.24",
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{}", refreshed["reason"]);
+    assert_eq!(refreshed["workflow_task_turn_inputs"], json!(outcomes));
+    assert_eq!(refreshed["workflow_task_turns"].as_array().unwrap().last(), Some(&successor["workflow_task_turn"]));
+
+    let (status, failed) = request_protocol(
+        &app, "POST", &format!("/api/worker/workflow-tasks/{id}/fail"),
+        json!({"lease_owner":worker,"workflow_task_attempt":successor["workflow_task_attempt"],
+            "failure":{"type":"RuntimeException","message":"replace the checkpointing worker"}}),
+        "1.24",
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{}", failed["reason"]);
+    let replacement = claim("replacement", 2).await;
+    assert_eq!(replacement["task_id"], failed["next_task_id"]);
+    assert_ne!(replacement["task_id"], successor["task_id"]);
+    assert_eq!(replacement["workflow_task_turn"], successor["workflow_task_turn"]);
+    assert_eq!(replacement["workflow_task_turn_inputs"], json!(outcomes));
+    assert!(replacement.get("workflow_task_pending_group_inputs").is_none());
+    complete(&replacement, json!([
         {"type":"complete_workflow","result":envelope(Payload::Boolean(true))},
     ])).await;
-    assert!(claim("after-completion").await.is_null());
+    assert!(claim("after-completion", 0).await.is_null());
     let (status, export) = request(&app, "GET", &format!(
         "/api/workflows/tracked-groups/runs/{}/history/export?schema_version=3",
         run["run_id"].as_str().unwrap(),
