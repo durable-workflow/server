@@ -104,6 +104,13 @@ pub(super) struct InputApplication {
     turn_sequence: i64,
 }
 
+struct ResumeOutcome {
+    event_id: String,
+    event_type: &'static str,
+    history_sequence: i64,
+    applied_turn: Option<i64>,
+}
+
 impl InputApplication {
     fn from_row<DB: Backend>(row: &DB::Row) -> Result<Self> {
         Ok(Self {
@@ -424,8 +431,63 @@ where
         Ok(())
     }
 
-    /// The continuation names the timer whose durable outcome it applies.
-    /// Receipt-ordered waits resolve later with their own application event.
+    /// The claim can read the input it will apply when its transition commits.
+    /// A retained checkpoint can have made that application durable already.
+    pub(super) async fn pending_workflow_turn_input(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        turn: &OpenTurn,
+        task: &Value,
+    ) -> Result<Option<InputApplication>> {
+        let outcome = if let Some(activity) = task["activity_execution_id"].as_str() {
+            Self::workflow_turn_activity_outcome(tx, run_id, activity).await?
+        } else if task["resume_source_kind"] == "timer" {
+            let timer = super::text(task, "resume_source_id")?;
+            Self::workflow_turn_timer_outcome(tx, run_id, timer).await?
+        } else if task["resume_source_kind"] == "workflow_signal" {
+            let signal = super::text(task, "workflow_signal_id")?;
+            if let Some(history_sequence) = Self::pending_signal_receipt(tx, run_id, signal).await?
+                && history_sequence <= turn.history_start_sequence
+            {
+                return Ok(Some(InputApplication { history_sequence, turn_sequence: turn.turn_sequence }));
+            }
+            None
+        } else {
+            None
+        };
+        Ok(outcome.filter(|outcome| outcome.applied_turn.is_none()
+            && outcome.history_sequence <= turn.history_start_sequence).map(|outcome| InputApplication {
+            history_sequence: outcome.history_sequence,
+            turn_sequence: turn.turn_sequence,
+        }))
+    }
+
+    async fn pending_signal_receipt(
+        tx: &mut Transaction<'_, DB>, run_id: &str, signal: &str,
+    ) -> Result<Option<i64>> {
+        let received = Self::query("SELECT id FROM workflow_signal_records WHERE workflow_run_id=$1 AND id=$2 AND status='received'")
+            .bind(run_id).bind(signal).fetch_optional(&mut **tx).await?;
+        let Some(received) = received else { return Ok(None); };
+        if DB::string(&received, "id")? != signal {
+            return Ok(None);
+        }
+        let receipt = Self::query(DB::SIGNAL_RECEIVED_SEQUENCE_SQL)
+            .bind(run_id).bind(signal).fetch_optional(&mut **tx).await?;
+        let Some(receipt) = receipt else { return Ok(None); };
+        let sequence = DB::number(&receipt, "sequence")?;
+        if Self::workflow_turn_input_application(tx, run_id, sequence).await?.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(sequence))
+    }
+
+    async fn workflow_turn_input_application(
+        tx: &mut Transaction<'_, DB>, run_id: &str, sequence: i64,
+    ) -> Result<Option<i64>> {
+        Ok(Self::scalar("SELECT turn_sequence FROM dw_workflow_turn_inputs WHERE workflow_run_id=$1 AND history_sequence=$2")
+            .bind(run_id).bind(sequence).fetch_optional(&mut **tx).await?)
+    }
+
     pub(super) async fn record_workflow_turn_timer(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
@@ -433,6 +495,14 @@ where
         task_id: &str,
         timer_id: &str,
     ) -> Result<()> {
+        let outcome = Self::workflow_turn_timer_outcome(tx, run_id, timer_id).await?;
+        Self::record_resume_outcome(tx, run_id, ordinal, task_id, outcome, "workflow_turn_timer_outcome_mismatch").await
+    }
+
+    /// Receipt-ordered waits resolve later with their own application event.
+    async fn workflow_turn_timer_outcome(
+        tx: &mut Transaction<'_, DB>, run_id: &str, timer_id: &str,
+    ) -> Result<Option<ResumeOutcome>> {
         let events = Self::query(DB::WORKFLOW_TURN_TIMER_SQL)
             .bind(run_id)
             .bind(timer_id)
@@ -445,20 +515,14 @@ where
             ));
         };
         if super::wait_timeouts::uses_condition_input_order(&DB::document_row(event, "payload")?) {
-            return Ok(());
+            return Ok(None);
         }
-        if let Some(applied) = DB::optional_number(event, "turn_sequence")? {
-            return if applied <= ordinal {
-                Ok(())
-            } else {
-                Err(refuse(
-                    StatusCode::CONFLICT,
-                    "workflow_turn_timer_outcome_mismatch",
-                ))
-            };
-        }
-        let event_id = DB::string(event, "id")?;
-        Self::insert_workflow_turn_input(tx, run_id, ordinal, task_id, &event_id, Some("TimerFired")).await
+        Ok(Some(ResumeOutcome {
+            event_id: DB::string(event, "id")?,
+            event_type: "TimerFired",
+            history_sequence: DB::number(event, "sequence")?,
+            applied_turn: DB::optional_number(event, "turn_sequence")?,
+        }))
     }
 
     pub(super) async fn record_workflow_turn_activity(
@@ -468,6 +532,13 @@ where
         task_id: &str,
         activity_id: &str,
     ) -> Result<()> {
+        let outcome = Self::workflow_turn_activity_outcome(tx, run_id, activity_id).await?;
+        Self::record_resume_outcome(tx, run_id, ordinal, task_id, outcome, "workflow_turn_activity_outcome_mismatch").await
+    }
+
+    async fn workflow_turn_activity_outcome(
+        tx: &mut Transaction<'_, DB>, run_id: &str, activity_id: &str,
+    ) -> Result<Option<ResumeOutcome>> {
         let mismatch = || refuse(StatusCode::CONFLICT, "workflow_turn_activity_outcome_mismatch");
         let event = Self::query(DB::ACTIVITY_RESULT_EVENT_SQL)
             .bind(run_id).bind(activity_id).bind(activity_id)
@@ -475,20 +546,32 @@ where
         let payload = DB::document_row(&event, "payload")?;
         if payload.get("parallel_group_id").is_some() {
             // A group wakeup can be coalesced and can represent several member outcomes.
-            return Ok(());
+            return Ok(None);
         }
-        let event_type = DB::string(&event, "event_type")?;
-        if !matches!(event_type.as_str(), "ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut") {
-            return Err(mismatch());
+        let event_type = match DB::string(&event, "event_type")?.as_str() {
+            "ActivityCompleted" => "ActivityCompleted",
+            "ActivityFailed" => "ActivityFailed",
+            "ActivityTimedOut" => "ActivityTimedOut",
+            _ => return Err(mismatch()),
+        };
+        let history_sequence = DB::number(&event, "sequence")?;
+        Ok(Some(ResumeOutcome {
+            event_id: DB::string(&event, "id")?,
+            event_type,
+            history_sequence,
+            applied_turn: Self::workflow_turn_input_application(tx, run_id, history_sequence).await?,
+        }))
+    }
+
+    async fn record_resume_outcome(
+        tx: &mut Transaction<'_, DB>, run_id: &str, ordinal: i64, task_id: &str,
+        outcome: Option<ResumeOutcome>, mismatch: &'static str,
+    ) -> Result<()> {
+        let Some(outcome) = outcome else { return Ok(()); };
+        if let Some(applied) = outcome.applied_turn {
+            return if applied <= ordinal { Ok(()) } else { Err(refuse(StatusCode::CONFLICT, mismatch)) };
         }
-        let applied = Self::query("SELECT turn_sequence FROM dw_workflow_turn_inputs WHERE workflow_run_id=$1 AND history_sequence=$2")
-            .bind(run_id).bind(DB::number(&event, "sequence")?)
-            .fetch_optional(&mut **tx).await?;
-        if let Some(row) = applied {
-            return if DB::number(&row, "turn_sequence")? <= ordinal { Ok(()) } else { Err(mismatch()) };
-        }
-        let event_id = DB::string(&event, "id")?;
-        Self::insert_workflow_turn_input(tx, run_id, ordinal, task_id, &event_id, Some(&event_type)).await
+        Self::insert_workflow_turn_input(tx, run_id, ordinal, task_id, &outcome.event_id, Some(outcome.event_type)).await
     }
 
     async fn insert_workflow_turn_input(

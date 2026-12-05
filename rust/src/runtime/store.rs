@@ -4037,6 +4037,11 @@ where
                     if let Some(state) = turn.patch_state(&manifest) {
                         claim["staged_workflow_patch_state"] = state;
                     }
+                    if self.workflow_turn_mode.negotiates() && !tx.claim_without_history
+                        && let Some(input) = Self::pending_workflow_turn_input(tx, &run_id, turn, &task_payload).await?
+                    {
+                        claim["workflow_task_pending_input"] = json!(input);
+                    }
                 }
                 if allow_ordered_condition_open {
                     claim[super::wait_timeouts::CONDITION_INPUT_AUTHORING] = json!(true);

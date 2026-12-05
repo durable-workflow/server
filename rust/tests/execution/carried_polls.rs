@@ -546,6 +546,108 @@ async fn activity_completion_carriers_negotiate_tracked_workflow_claims() {
 
 #[cfg(debug_assertions)]
 #[tokio::test]
+async fn negotiated_claims_present_only_the_pending_resume_input() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_turn_negotiation();
+    let app = router(runtime.clone());
+    let worker = "negotiated-resume";
+    let mut registration = registration(worker, "test");
+    registration["capabilities"] = json!(["cooperative_cancellation"]);
+    registration["capability_manifest"] = json!({
+        "local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
+        "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},
+        "sticky_execution":{"supported":false,"minimum_protocol_version":"1.18"},
+        "workflow_task_turns":{"supported":true,"minimum_protocol_version":"1.24"}
+    });
+    let (status, registered) = request_protocol(&app, "POST", "/api/worker/register", registration, "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "{registered}");
+    assert_eq!(registered["protocol_version"], "1.24");
+    let run = start(&app, "tracked-resume").await;
+    let pending = "workflow_task_pending_input";
+    let inputs = "workflow_task_turn_inputs";
+    let assert_pending = |task: &Value, event_type: &str, turn: i64| {
+        assert_eq!(task["run_id"], run["run_id"]);
+        let event = task["history_events"].as_array().unwrap().iter().find(|event| event["event_type"] == event_type).unwrap();
+        let expected = json!({"history_sequence":event["sequence"],"turn_sequence":turn});
+        assert_eq!(task[pending], expected);
+        assert_eq!(task["workflow_task_turn"]["turn_sequence"], turn);
+        assert!(!task[inputs].as_array().unwrap().contains(&expected));
+        expected
+    };
+    let poll_path = "/api/worker/workflow-tasks/poll";
+    let poll_body = |id: &str, timeout| json!({"worker_id":worker,"task_queue":"test",
+        "timeout_seconds":timeout,"poll_request_id":id});
+    let claim = async |id: &str, timeout| {
+        let (status, answer) = request_protocol(&app, "POST", poll_path, poll_body(id, timeout), "1.24").await;
+        assert_eq!(status, StatusCode::OK, "poll {id}: {}", answer["reason"]);
+        answer["task"].clone()
+    };
+    let finish = |task: Value, commands| {
+        let path = format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap());
+        let body = completion(&task, commands);
+        let app = &app;
+        async move {
+            let (status, answer) = request_protocol(app, "POST", &path, body, "1.24").await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(answer["recorded"], true, "{answer}");
+        }
+    };
+
+    let initial = claim("initial", 0).await;
+    assert!(initial.get(pending).is_none());
+    finish(initial, json!([{"type":"start_timer","delay_seconds":0}])).await;
+    let timed = claim("timer", 2).await;
+    let timer_reference = assert_pending(&timed, "TimerFired", 2);
+    assert_eq!(claim("timer", 2).await, timed);
+    finish(timed, json!([{"type":"open_signal_wait","signal_name":"finish"}])).await;
+
+    let (status, signal) = request(&app, "POST", "/api/workflows/tracked-resume/signal/finish",
+        json!({"input":envelope(Payload::Array(vec![Payload::Long(1)]))})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{signal}");
+    let signalled = claim("signal", 2).await;
+    assert_pending(&signalled, "SignalReceived", 3);
+    assert_eq!(signalled[inputs], json!([timer_reference]));
+    finish(signalled, json!([{
+        "type":"schedule_activity","activity_type":"activity","arguments":envelope(Payload::Array(vec![])),
+    }])).await;
+
+    let activity = poll(&app, worker, "activity").await;
+    let path = format!("/api/worker/activity-tasks/{}/complete", activity["task_id"].as_str().unwrap());
+    let (status, complete) = request_protocol(&app, "POST", &path, json!({
+        "lease_owner":worker,"activity_attempt_id":activity["activity_attempt_id"],
+        "result":envelope(Payload::Long(7)),"workflow_poll":poll_body("activity", 0),
+    }), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{complete}");
+    let activity_resume = complete["workflow_poll"]["answer"]["task"].clone();
+    let activity_reference = assert_pending(&activity_resume, "ActivityCompleted", 4);
+    assert_eq!(claim("activity", 0).await, activity_resume);
+
+    let prefix = format!("/api/worker/workflow-tasks/{}", activity_resume["task_id"].as_str().unwrap());
+    let mut checkpoint = completion(&activity_resume, json!([{
+        "type":"record_version_marker","change_id":"after-activity","version":1,"min_supported":1,"max_supported":1,
+    }]));
+    checkpoint["checkpoint_id"] = json!("apply-activity");
+    checkpoint["start_sequence"] = json!(4);
+    let (status, recorded) = request_protocol(&app, "POST", &format!("{prefix}/cancellation-scopes/checkpoint"), checkpoint, "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{recorded}");
+    assert_eq!(recorded["checkpointed"], true);
+    let (status, failed) = request_protocol(&app, "POST", &format!("{prefix}/fail"), json!({
+        "lease_owner":activity_resume["lease_owner"],"workflow_task_attempt":activity_resume["workflow_task_attempt"],
+        "failure":{"type":"RuntimeException","message":"retry after checkpoint"},
+    }), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{failed}");
+    let replacement = claim("activity-replacement", 2).await;
+    assert_eq!(replacement["task_id"], failed["next_task_id"]);
+    assert_eq!(replacement["workflow_task_turn"], activity_resume["workflow_task_turn"]);
+    assert!(replacement.get(pending).is_none());
+    assert!(replacement[inputs].as_array().unwrap().contains(&activity_reference));
+    finish(replacement, json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}])).await;
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
 async fn carried_claims_take_the_next_turn_and_continue_as_new_restarts_numbering() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap().with_workflow_turn_recording();
