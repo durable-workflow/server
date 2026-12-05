@@ -2283,6 +2283,9 @@ where
         if let (Some(ordinal), Some(activity_id)) = (turn, payload["activity_execution_id"].as_str()) {
             Self::record_workflow_turn_activity(tx, run_id, ordinal, task_id, activity_id).await?;
         }
+        if let Some(ordinal) = turn.filter(|_| tx.workflow_turn_enrollment.records_group_wakes()) {
+            Self::record_group_wake_inputs(tx, run_id, ordinal, task_id, &payload).await?;
+        }
         if confirmation.is_some() && !clock::authorized(&payload) {
             return Err(clock::authoring_required());
         }
@@ -4069,6 +4072,12 @@ where
                         && let Some(input) = Self::pending_workflow_turn_input(tx, &run_id, turn, &task_payload).await?
                     {
                         claim["workflow_task_pending_input"] = json!(input);
+                    }
+                    if tx.workflow_turn_enrollment.records_group_wakes() && !tx.claim_without_history {
+                        let pending = Self::pending_group_wake_inputs(tx, &run_id, turn, &task_payload).await?;
+                        if !pending.is_empty() {
+                            claim["workflow_task_pending_group_inputs"] = json!(pending);
+                        }
                     }
                 }
                 if allow_ordered_condition_open {
@@ -6694,7 +6703,7 @@ where
         let enrolled = match tx.workflow_turn_enrollment {
             Enrollment::Disabled => false,
             #[cfg(debug_assertions)]
-            Enrollment::Always => true,
+            Enrollment::Always | Enrollment::GroupedInputFixture => true,
             Enrollment::ReadyCohort { stale_after } => {
                 let namespace = Self::run_tags(tx, run_id).await?.namespace;
                 let cohort = Self::live_workflow_poller_manifests(tx, &namespace, queue, stale_after).await?;

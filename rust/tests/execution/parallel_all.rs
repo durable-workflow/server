@@ -155,6 +155,90 @@ async fn complete_activity(app: &Router, task: &Value, value: i64) -> (StatusCod
     .await
 }
 
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn coalesced_activity_groups_keep_both_applications_in_one_turn() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_group_inputs();
+    let app = router(runtime.clone());
+    let worker = "tracked-groups";
+    let (status, response) = request_protocol(&app, "POST", "/api/worker/register", json!({
+        "worker_id": worker, "task_queue": "test", "runtime": "rust",
+        "supported_workflow_types": ["echo"], "supported_activity_types": ["echo_activity"],
+        "capability_manifest": {
+            "workflow_task_turns": {"supported": true, "minimum_protocol_version": "1.24"},
+        },
+    }), "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+    assert_eq!(response["protocol_version"], "1.24");
+    let run = start(&app, "tracked-groups").await;
+
+    let claim = async |request_id: &str| {
+        let (status, response) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll", json!({
+            "worker_id": worker, "task_queue": "test", "timeout_seconds": 0,
+            "poll_request_id": request_id,
+        }), "1.24").await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        response["task"].clone()
+    };
+    let complete = async |task: &Value, commands: Value| {
+        let id = task["task_id"].as_str().unwrap();
+        let (status, response) = request_protocol(
+            &app, "POST", &format!("/api/worker/workflow-tasks/{id}/complete"),
+            completion(task, commands), "1.24",
+        ).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+    };
+    let initial = claim("initial").await;
+    let commands: Vec<_> = [1, 3].into_iter().flat_map(|base| {
+        (0..2).map(move |index| with_path(activity(base + index as i64), vec![
+            entry(base, 2, index, "activity"),
+        ]))
+    }).collect();
+    complete(&initial, json!(commands)).await;
+
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let mut activity_ids: Vec<_> = history.as_array().unwrap().iter()
+        .filter(|event| event["event_type"] == "ActivityScheduled")
+        .map(|event| (event["payload"]["sequence"].as_i64().unwrap(), &event["payload"]["activity_execution_id"]))
+        .collect();
+    activity_ids.sort_by_key(|(sequence, _)| *sequence);
+    assert_eq!(activity_ids.len(), 4);
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        tasks.push(poll(&app, worker, "activity").await);
+    }
+    for (sequence, id) in &activity_ids {
+        let task = tasks.iter().find(|task| task["activity_execution_id"] == **id).unwrap();
+        assert_eq!(complete_activity(&app, task, *sequence).await.0, StatusCode::OK);
+    }
+
+    let successor = claim("coalesced").await;
+    assert_eq!(successor["workflow_task_turn"]["turn_sequence"], 2);
+    assert_eq!(successor, claim("coalesced").await);
+    let outcomes: Vec<_> = activity_ids.iter().skip(1).step_by(2).map(|(_, id)| {
+        let event = successor["history_events"].as_array().unwrap().iter()
+            .find(|event| event["event_type"] == "ActivityCompleted"
+                && event["payload"]["activity_execution_id"] == **id).unwrap();
+        json!({"history_sequence":event["sequence"], "turn_sequence":2})
+    }).collect();
+    assert_eq!(successor["workflow_task_pending_group_inputs"], json!(outcomes));
+    assert_eq!(successor["workflow_task_turn_inputs"], json!([]));
+
+    complete(&successor, json!([
+        {"type":"complete_workflow","result":envelope(Payload::Boolean(true))},
+    ])).await;
+    assert!(claim("after-completion").await.is_null());
+    let (status, export) = request(&app, "GET", &format!(
+        "/api/workflows/tracked-groups/runs/{}/history/export?schema_version=3",
+        run["run_id"].as_str().unwrap(),
+    ), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{export}");
+    assert_eq!(export["workflow_task_turn_inputs"], json!(outcomes));
+    runtime.close().await;
+    database.remove().await;
+}
+
 /// A positive wait for a timer: it returns as soon as TimerFired is recorded.
 /// The bound only limits how long a real failure takes to report, and allows
 /// for the timer loop under a loaded CI database (Server #325).

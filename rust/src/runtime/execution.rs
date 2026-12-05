@@ -331,6 +331,11 @@ impl Runtime {
     pub fn with_workflow_turn_negotiation(self) -> Self {
         self.with_workflow_turn_mode(super::workflow_turns::Mode::Negotiated)
     }
+    /// Qualify grouped outcome applications without advertising them to workers.
+    #[cfg(debug_assertions)]
+    pub fn with_workflow_group_inputs(self) -> Self {
+        self.with_workflow_turn_mode(super::workflow_turns::Mode::GroupedInputFixture)
+    }
     /// Replay and advance runs that already use the logical turn format.
     /// New runs keep the legacy format until enrollment is enabled.
     pub fn with_workflow_turn_replay(self) -> Self {
