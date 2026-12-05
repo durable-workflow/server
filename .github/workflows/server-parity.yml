@@ -1681,19 +1681,34 @@ jobs:
             -e DB_USERNAME=parity -e DB_PASSWORD=parity-disposable-password \
             -e CACHE_STORE=file -e QUEUE_CONNECTION=database -e DW_AUTH_TOKEN=parity-test-token \
             "$layout" artisan server:bootstrap --force > parity-evidence/published-bootstrap.txt
-          docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" --cpus=2 --memory=8g --memory-swap=8g \
-            -e DW_PARITY_PART -e DW_EXECUTION_SHARDS \
-            -e DW_TEST_POSTGRES_URL=postgres://parity:parity-disposable-password@parity-pg:5432/php_ref \
-            -e DW_EXECUTION_POSTGRES_URL=postgres://parity:parity-disposable-password@parity-pg:5432/php_ref \
-            -v "$PWD:/source:ro" -v "$PWD/rust-target:/target:ro" \
-            -v "$PWD/parity-evidence:/evidence" -w /source/rust --entrypoint bash \
-            "${NATIVE_RUST_IMAGE}" -c \
-            '
+          case "$DW_PARITY_PART" in
+          native-tests|native-tests-b)
+            runtime_network="$RESOURCE_SCOPE-runtime"
+            rust_runner="$RESOURCE_SCOPE-rust-tests"
+            # Both routes reach the same PostgreSQL listener. A connection log
+            # identifies the route even when authentication never completes.
+            docker network create "$runtime_network"
+            docker network connect --alias parity-pg-runtime "$runtime_network" "$RESOURCE_SCOPE-db"
+            docker run -d --init --name "$rust_runner" --user="$(id -u):$(id -g)" \
+              --network "$RESOURCE_SCOPE" --cpus=2 --memory=8g --memory-swap=8g \
+              -e DW_PARITY_PART -e DW_EXECUTION_SHARDS \
+              -e DW_TEST_POSTGRES_URL=postgres://parity:parity-disposable-password@parity-pg:5432/php_ref \
+              -e DW_EXECUTION_POSTGRES_URL=postgres://parity:parity-disposable-password@parity-pg:5432/php_ref \
+              -e DW_EXECUTION_POSTGRES_RUNTIME_HOST=parity-pg-runtime \
+              -v "$PWD:/source:ro" -v "$PWD/rust-target:/target:ro" \
+              -v "$PWD/parity-evidence:/evidence" -w /source/rust --entrypoint sleep \
+              "${NATIVE_RUST_IMAGE}" infinity
+            docker network connect "$runtime_network" "$rust_runner"
+            direct_address=$(docker inspect --format "{{(index .NetworkSettings.Networks \"$RESOURCE_SCOPE\").IPAddress}}" "$rust_runner")
+            runtime_address=$(docker inspect --format "{{(index .NetworkSettings.Networks \"$runtime_network\").IPAddress}}" "$rust_runner")
+            test -n "$direct_address"
+            test -n "$runtime_address"
+            test "$direct_address" != "$runtime_address"
+            docker exec -e "DIRECT_ADDRESS=$direct_address" -e "RUNTIME_ADDRESS=$runtime_address" -i "$rust_runner" bash -s <<'RUST_TESTS'
             set -o pipefail
             case "$DW_PARITY_PART" in
               native-tests) shard=1 suffix= ;;
               native-tests-b) shard=2 suffix=-b ;;
-              *) test -x /target/debug/durable-workflow-server; exit $? ;;
             esac
 
             evidence=/evidence
@@ -1701,13 +1716,8 @@ jobs:
             record_runner_exit() {
               printf "finished\t%s\n" "$(date -u "+%Y-%m-%d %H:%M:%S")" >> "$runner" || true
             }
-            addresses=()
-            while read -r address host _; do
-              if [[ "$host" == "$HOSTNAME" ]]; then
-                addresses+=("$address")
-              fi
-            done < /etc/hosts
-            printf "started\t%s\naddresses\t%s\n" "$(date -u "+%Y-%m-%d %H:%M:%S")" "${addresses[*]}" > "$runner" || true
+            printf "started\t%s\ndirect_address\t%s\nruntime_address\t%s\n" \
+              "$(date -u "+%Y-%m-%d %H:%M:%S")" "$DIRECT_ADDRESS" "$RUNTIME_ADDRESS" > "$runner" || true
             trap record_runner_exit EXIT
             timings="$evidence/postgres-native-timings.tsv"
             printf "stage\telapsed_seconds\texit_code\n" > "$timings" || exit 1
@@ -1721,22 +1731,25 @@ jobs:
 
             if [ "$DW_PARITY_PART" = native-tests ]; then
               measure qualification /target/debug/postgres-qualification runtime::postgres::tests::qualification_ \
-                --ignored --nocapture > "$evidence/postgres-tests.txt" || exit 1
+                --ignored --nocapture < /dev/null > "$evidence/postgres-tests.txt" || exit 1
             fi
 
             selection="$evidence/execution-shard$suffix.txt"
-            measure list_execution /target/debug/execution --list --format terse |
+            < /dev/null measure list_execution /target/debug/execution --list --format terse |
               sed -n "s/: test\$//p" | LC_ALL=C sort | tee "$evidence/execution-listed-tests.txt" |
               awk -v count="$DW_EXECUTION_SHARDS" -v shard="$shard" "(NR - 1) % count == shard - 1" > "$selection" || exit 1
             test -s "$selection" || exit 1
             mapfile -t selected < "$selection" || exit 1
             phases="$evidence/postgres-execution-phases.tsv"
             printf "time_utc\toperation_id\toperation\tboundary\n" > "$phases" || exit 1
+            printf "execution_started\t%s\n" "$(date -u "+%Y-%m-%d %H:%M:%S")" >> "$runner" || true
             DW_EXECUTION_POSTGRES_PHASE_LOG="$phases" measure execution \
               /target/debug/execution --exact --nocapture --test-threads=2 \
-              "${selected[@]}" > "$evidence/postgres-execution-tests$suffix.txt" || exit 1
-            test -x /target/debug/durable-workflow-server
-            '
+              "${selected[@]}" < /dev/null > "$evidence/postgres-execution-tests$suffix.txt" || exit 1
+          RUST_TESTS
+            ;;
+          esac
+          test -x rust-target/debug/durable-workflow-server
           docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" \
             -e DW_RUST_EXPERIMENTAL=1 -e DB_CONNECTION=pgsql -e DB_HOST=parity-pg -e DB_DATABASE=native_ref \
             -e DB_USERNAME=parity -e DB_PASSWORD=parity-disposable-password \
@@ -2279,6 +2292,12 @@ jobs:
             docker rm -f "$RESOURCE_SCOPE-role-$target" || true
           done
           docker rm -f "$RESOURCE_SCOPE-php" "$RESOURCE_SCOPE-php-maintenance" "$RESOURCE_SCOPE-native-a" "$RESOURCE_SCOPE-native-b" "$RESOURCE_SCOPE-recovered" "$RESOURCE_SCOPE-db" || true
+          case "$DW_PARITY_PART" in
+            native-tests|native-tests-b)
+              docker rm -f "$RESOURCE_SCOPE-rust-tests" || true
+              docker network rm "$RESOURCE_SCOPE-runtime" || true
+              ;;
+          esac
           docker network rm "$RESOURCE_SCOPE" || true
       - name: Summarize PostgreSQL storage evidence
         if: always()
