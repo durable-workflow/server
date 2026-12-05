@@ -231,16 +231,10 @@ exercised_boundary(2)
         self.phpunit.chmod(0o755)
         self.write_policy("app/Support/*Payload*.php")
         self.git("init", "--quiet")
+        self.git("config", "--local", "user.name", "Regression Corpus Test")
+        self.git("config", "--local", "user.email", "regression-corpus@example.invalid")
         self.git("add", "--all")
-        self.git(
-            "-c",
-            "user.name=Regression Corpus Test",
-            "-c",
-            "user.email=regression-corpus@example.invalid",
-            "commit",
-            "--quiet",
-            "--message=baseline",
-        )
+        self.git("commit", "--quiet", "--message=baseline")
         self.base_ref = self.git("rev-parse", "HEAD").stdout.strip()
 
     def tearDown(self) -> None:
