@@ -8137,6 +8137,7 @@ fn capabilities_template() -> Value {
         .expect("commands")
         .push(json!(super::wait_timeouts::RESOLVE_CONDITION_WAIT));
     value[super::continuation::CAPABILITY] = super::continuation::capability();
+    value[super::lease_credentials::LEASE_TOKEN_CAPABILITY] = super::lease_credentials::capability();
     value[super::worker_admission::PARALLEL_GROUP_POLICIES] = json!({
         "supported": true, "version": 1, "policies": super::all_groups::ADMITTED_POLICIES,
     });

@@ -8,6 +8,9 @@ async fn register_with(app: &Router, worker: &str, capabilities: Value) -> Strin
         json!({"worker_id":worker,"task_queue":"test","runtime":"php","supported_workflow_types":["echo"],
             "supported_activity_types":[],"capabilities":capabilities})).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
+    // Workers send the token only to a server that advertises it.
+    assert_eq!(body["server_capabilities"]["lease_registration_token"]["supported"], true, "{body}");
+    assert_eq!(body["server_capabilities"]["lease_registration_token"]["field"], "registration_token", "{body}");
     body["registration_token"].as_str().expect("registration token").to_owned()
 }
 

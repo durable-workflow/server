@@ -28,6 +28,14 @@ use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 /// registration token with every lease request.
 pub(crate) const LEASE_TOKEN_CAPABILITY: &str = "lease_registration_token";
 
+/// The server capability that tells a worker it may declare
+/// [`LEASE_TOKEN_CAPABILITY`] and send its registration token with lease
+/// requests. A worker sends the token only to a server that advertises it.
+pub(crate) fn capability() -> serde_json::Value {
+    serde_json::json!({"supported": true, "version": 1, "field": "registration_token",
+        "required_for_every_worker": LeaseCredentialPolicy::configured() == LeaseCredentialPolicy::Required})
+}
+
 /// The setting that requires the token from every worker.
 pub(crate) const LEASE_CREDENTIAL_SETTING: &str = "DW_WORKER_LEASE_CREDENTIAL";
 
