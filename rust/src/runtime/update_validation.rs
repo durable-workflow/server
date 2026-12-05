@@ -766,12 +766,14 @@ where
         if tx.claim_only.as_ref().is_some_and(|target| target.kind != "update_validation") {
             return Ok(None);
         }
-        let Some(row) = Self::query(super::worker_poll_fence::FENCE_REGISTRATION)
-            .bind(self.namespace.as_ref())
-            .bind(worker_id)
-            .fetch_optional(&mut **tx)
-            .await?
-        else {
+        let registration = if self.workflow_turn_mode.negotiates() {
+            Self::query(super::worker_poll_fence::FENCE_REGISTRATION)
+                .bind(self.namespace.as_ref()).bind(worker_id).fetch_optional(&mut **tx).await?
+        } else {
+            Self::query("SELECT * FROM workflow_worker_registrations WHERE worker_id=$1 AND namespace=$2")
+                .bind(worker_id).bind(self.namespace.as_ref()).fetch_optional(&mut **tx).await?
+        };
+        let Some(row) = registration else {
             return Ok(None);
         };
         let worker = self.registration(&row)?;
