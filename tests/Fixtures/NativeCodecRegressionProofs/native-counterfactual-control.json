@@ -1,0 +1,8 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/native-server-codec-counterfactual-schema.json",
+  "proof_schema": "durable-workflow.native-server-codec-counterfactual/v1",
+  "fixture": "tests/Fixtures/CodecRegression/native-counterfactual-control.json",
+  "boundaries": [
+    "rust/src/runtime/store.rs"
+  ]
+}
