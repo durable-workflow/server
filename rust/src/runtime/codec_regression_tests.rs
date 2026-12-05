@@ -7,6 +7,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fs, path::Path};
 use tower::ServiceExt;
 
@@ -107,6 +108,16 @@ async fn native_executes_the_versioned_server_codec_corpus() {
             assert!(fixtures.insert(root.join(glob)), "duplicate fixture {glob}");
         }
     }
+    let proof_fixture = std::env::var_os("DW_NATIVE_CODEC_PROOF_FIXTURE");
+    if let Some(fixture) = &proof_fixture {
+        let fixture = root.join(fixture);
+        fixtures.retain(|path| *path == fixture);
+        assert_eq!(
+            fixtures.len(),
+            1,
+            "proof fixture is missing from the corpus"
+        );
+    }
     assert!(!fixtures.is_empty());
 
     let directory = tempfile::tempdir().unwrap();
@@ -134,6 +145,55 @@ async fn native_executes_the_versioned_server_codec_corpus() {
         let protocol = &fixture["protocol"];
         let failure = &fixture["failure_policy"];
         let wire = json!({"codec": protocol["codec"], "blob": blob});
+
+        let workflow_id = format!("codec-regression-{number}");
+        let (status, response) = workflow_request(
+            &app,
+            Method::POST,
+            "/api/workflows",
+            Some(
+                json!({"workflow_id":workflow_id,"workflow_type":"codec-regression",
+                "task_queue":"codec-regression","input":wire}),
+            ),
+        )
+        .await;
+        let (describe_status, description) = workflow_request(
+            &app,
+            Method::GET,
+            &format!("/api/workflows/{workflow_id}"),
+            None,
+        )
+        .await;
+        if proof_fixture.is_some() {
+            let digest = Sha256::digest(STANDARD.decode(blob).unwrap());
+            println!("durable-workflow-native-codec-proof/v1:{id}:{digest:x}");
+        }
+        if failure["operation"] == "round_trip" {
+            assert_eq!(status, StatusCode::CREATED, "{id}: {response}");
+            assert_eq!(describe_status, StatusCode::OK, "{id}: {description}");
+            assert_eq!(description["input_envelope"], wire, "{id}");
+        } else {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id}: {response}");
+            assert_eq!(response["reason"], "validation_failed", "{id}: {response}");
+            let field = if fixture["framing"]["encoding"] == "utf8-json" {
+                "input.codec"
+            } else {
+                "input.blob"
+            };
+            let reason = format!("{}:", failure["error"].as_str().unwrap());
+            assert!(
+                response["errors"][field][0]
+                    .as_str()
+                    .is_some_and(|error| error.contains(&reason)),
+                "{id}: {response}"
+            );
+            assert_eq!(
+                describe_status,
+                StatusCode::NOT_FOUND,
+                "{id}: {description}"
+            );
+        }
+
         let payload = json!({"payload": wire});
 
         match (
@@ -165,50 +225,6 @@ async fn native_executes_the_versioned_server_codec_corpus() {
             unsupported => {
                 panic!("{id}: unsupported fixture operation and framing {unsupported:?}")
             }
-        }
-
-        let workflow_id = format!("codec-regression-{number}");
-        let (status, response) = workflow_request(
-            &app,
-            Method::POST,
-            "/api/workflows",
-            Some(
-                json!({"workflow_id":workflow_id,"workflow_type":"codec-regression",
-                "task_queue":"codec-regression","input":wire}),
-            ),
-        )
-        .await;
-        let (describe_status, description) = workflow_request(
-            &app,
-            Method::GET,
-            &format!("/api/workflows/{workflow_id}"),
-            None,
-        )
-        .await;
-        if failure["operation"] == "round_trip" {
-            assert_eq!(status, StatusCode::CREATED, "{id}: {response}");
-            assert_eq!(describe_status, StatusCode::OK, "{id}: {description}");
-            assert_eq!(description["input_envelope"], wire, "{id}");
-        } else {
-            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id}: {response}");
-            assert_eq!(response["reason"], "validation_failed", "{id}: {response}");
-            let field = if fixture["framing"]["encoding"] == "utf8-json" {
-                "input.codec"
-            } else {
-                "input.blob"
-            };
-            let reason = format!("{}:", failure["error"].as_str().unwrap());
-            assert!(
-                response["errors"][field][0]
-                    .as_str()
-                    .is_some_and(|error| error.contains(&reason)),
-                "{id}: {response}"
-            );
-            assert_eq!(
-                describe_status,
-                StatusCode::NOT_FOUND,
-                "{id}: {description}"
-            );
         }
     }
     runtime.close().await;
