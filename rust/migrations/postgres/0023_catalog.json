@@ -1353,6 +1353,45 @@
   ],
   [
     "column",
+    "dw_staged_workflow_patches.1",
+    {
+      "name": "namespace",
+      "type": "character varying(255)",
+      "default": null,
+      "identity": "",
+      "not_null": true,
+      "collation": "default",
+      "generated": ""
+    }
+  ],
+  [
+    "column",
+    "dw_staged_workflow_patches.2",
+    {
+      "name": "task_queue",
+      "type": "character varying(255)",
+      "default": null,
+      "identity": "",
+      "not_null": true,
+      "collation": "default",
+      "generated": ""
+    }
+  ],
+  [
+    "column",
+    "dw_staged_workflow_patches.3",
+    {
+      "name": "patches",
+      "type": "json",
+      "default": null,
+      "identity": "",
+      "not_null": true,
+      "collation": null,
+      "generated": ""
+    }
+  ],
+  [
+    "column",
     "dw_stream_reclaims.1",
     {
       "name": "stream_id",
@@ -1799,6 +1838,19 @@
     {
       "name": "open_guard",
       "type": "smallint",
+      "default": null,
+      "identity": "",
+      "not_null": false,
+      "collation": null,
+      "generated": ""
+    }
+  ],
+  [
+    "column",
+    "dw_workflow_turns.7",
+    {
+      "name": "staged_patch_states",
+      "type": "json",
       "default": null,
       "identity": "",
       "not_null": false,
@@ -13025,6 +13077,16 @@
   ],
   [
     "constraint",
+    "dw_staged_workflow_patches.dw_staged_workflow_patches_pkey",
+    {
+      "deferred": false,
+      "validated": true,
+      "deferrable": false,
+      "definition": "PRIMARY KEY (namespace, task_queue)"
+    }
+  ],
+  [
+    "constraint",
     "dw_stream_reclaims.dw_stream_reclaims_pkey",
     {
       "deferred": false,
@@ -14498,6 +14560,17 @@
       "unique": true,
       "primary": true,
       "definition": "CREATE UNIQUE INDEX dw_service_call_deadlines_pkey ON public.dw_service_call_deadlines USING btree (service_call_id)"
+    }
+  ],
+  [
+    "index",
+    "dw_staged_workflow_patches_pkey",
+    {
+      "ready": true,
+      "valid": true,
+      "unique": true,
+      "primary": true,
+      "definition": "CREATE UNIQUE INDEX dw_staged_workflow_patches_pkey ON public.dw_staged_workflow_patches USING btree (namespace, task_queue)"
     }
   ],
   [
@@ -18966,6 +19039,21 @@
   [
     "relation",
     "dw_service_call_deadlines",
+    {
+      "kind": "r",
+      "view": null,
+      "options": null,
+      "partition": false,
+      "persistence": "p",
+      "row_security": false,
+      "access_method": "heap",
+      "partition_key": null,
+      "force_row_security": false
+    }
+  ],
+  [
+    "relation",
+    "dw_staged_workflow_patches",
     {
       "kind": "r",
       "view": null,

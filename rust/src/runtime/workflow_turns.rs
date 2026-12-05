@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
@@ -13,6 +15,7 @@ pub(super) const CLAIM_ORDINAL: &str = "_server_workflow_turn_ordinal";
 pub(super) const CLAIM_SNAPSHOT: &str = "_server_workflow_turn_history_snapshot";
 pub(super) const CLAIM_CURSOR_KEY: &str = "_server_workflow_turn_history_cursor_key";
 pub(super) const CAPABILITY: &str = "workflow_task_turns";
+pub(super) const PATCH_CAPABILITY: &str = "staged_workflow_patches";
 pub(super) const PROTOCOL_MINOR: u8 = 24;
 pub(super) const PROTOCOL_VERSION: &str = "1.24";
 
@@ -39,12 +42,45 @@ impl Mode {
 }
 
 pub(super) fn supported(manifest: &Value) -> bool {
-    manifest[CAPABILITY]["supported"] == true
-        && manifest[CAPABILITY]["minimum_protocol_version"] == PROTOCOL_VERSION
+    supports(manifest, CAPABILITY)
+}
+
+fn supports(manifest: &Value, capability: &str) -> bool {
+    manifest[capability]["supported"] == true
+        && manifest[capability]["minimum_protocol_version"] == PROTOCOL_VERSION
 }
 
 pub(super) fn descriptor() -> Value {
     json!({"supported":true,"minimum_protocol_version":PROTOCOL_VERSION})
+}
+
+pub(super) fn patch_registration(raw: &Value) -> Result<Option<Value>> {
+    if !supports(&raw["capability_manifest"], PATCH_CAPABILITY) {
+        return Ok(None);
+    }
+    let invalid = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_supported_patch_ids");
+    let ids = raw["supported_patch_ids"].as_array().ok_or_else(invalid)?;
+    let mut distinct = BTreeSet::new();
+    for id in ids {
+        let id = id.as_str().ok_or_else(invalid)?;
+        if id.is_empty() || trim_change_id(id) != id || !distinct.insert(id) {
+            return Err(invalid());
+        }
+    }
+    let mut registration = descriptor();
+    registration["supported_patch_ids"] = json!(ids);
+    Ok(Some(registration))
+}
+
+pub(super) fn trim_change_id(id: &str) -> &str {
+    id.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\0' | '\x0b'))
+}
+
+fn patch_support(manifest: &Value) -> Option<&[Value]> {
+    supports(manifest, PATCH_CAPABILITY)
+        .then(|| manifest[PATCH_CAPABILITY]["supported_patch_ids"].as_array())
+        .flatten()
+        .map(Vec::as_slice)
 }
 
 pub(super) enum Claim {
@@ -58,6 +94,8 @@ pub(super) struct OpenTurn {
     pub(super) turn_sequence: i64,
     history_start_sequence: i64,
     history_end_sequence: Option<i64>,
+    #[serde(skip)]
+    patch_states: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -144,7 +182,14 @@ impl OpenTurn {
             turn_sequence,
             history_start_sequence,
             history_end_sequence: None,
+            patch_states: None,
         }
+    }
+
+    pub(super) fn patch_state(&self, manifest: &Value) -> Option<Value> {
+        patch_support(manifest)?;
+        let states = self.patch_states.as_ref()?;
+        Some(json!({"turn_sequence": self.turn_sequence, "states": states}))
     }
 }
 
@@ -170,13 +215,15 @@ where
     /// Use the same transition as the lease. The start cut belongs to the
     /// first attempt, and later claims of the same open turn keep it.
     pub(super) async fn record_workflow_turn_claim(
+        &self,
         tx: &mut Transaction<'_, DB>,
         run: &DB::Row,
         task_id: &str,
+        queue: &str,
         enrolled_at_start: bool,
     ) -> Result<Claim> {
         let run_id = DB::string(run, "id")?;
-        let latest = Self::query("SELECT turn_sequence,history_start_sequence,writing_task_id FROM dw_workflow_turns WHERE workflow_run_id=$1 ORDER BY turn_sequence DESC LIMIT 1")
+        let latest = Self::query("SELECT turn_sequence,history_start_sequence,writing_task_id,staged_patch_states FROM dw_workflow_turns WHERE workflow_run_id=$1 ORDER BY turn_sequence DESC LIMIT 1")
             .bind(&run_id).fetch_optional(&mut **tx).await?;
         let ordinal = match latest {
             None if !enrolled_at_start => return Ok(Claim::Legacy),
@@ -185,10 +232,12 @@ where
                 let ordinal = DB::number(&row, "turn_sequence")?;
                 if let Some(writer) = DB::optional_string(&row, "writing_task_id")? {
                     return Ok(if writer == task_id {
-                        Claim::Open(OpenTurn::new(
+                        let mut turn = OpenTurn::new(
                             ordinal,
                             DB::number(&row, "history_start_sequence")?,
-                        ))
+                        );
+                        turn.patch_states = DB::optional_document_row(&row, "staged_patch_states")?;
+                        Claim::Open(turn)
                     } else {
                         Claim::OtherWriter
                     });
@@ -199,9 +248,88 @@ where
             }
         };
         let cut = DB::number(run, "last_history_sequence")?;
-        Self::query("INSERT INTO dw_workflow_turns(workflow_run_id,turn_sequence,history_start_sequence,writing_task_id,open_guard) VALUES ($1,$2,$3,$4,1)")
-            .bind(&run_id).bind(ordinal).bind(cut).bind(task_id).execute(&mut **tx).await?;
-        Ok(Claim::Open(OpenTurn::new(ordinal, cut)))
+        let mut turn = OpenTurn::new(ordinal, cut);
+        if self.workflow_turn_mode.negotiates() {
+            turn.patch_states = Some(self.staged_patch_states(tx, queue).await?);
+        }
+        let patch_states = turn.patch_states.as_ref().map(DB::document);
+        Self::query("INSERT INTO dw_workflow_turns(workflow_run_id,turn_sequence,history_start_sequence,writing_task_id,open_guard,staged_patch_states) VALUES ($1,$2,$3,$4,1,$5)")
+            .bind(&run_id).bind(ordinal).bind(cut).bind(task_id).bind(patch_states)
+            .execute(&mut **tx).await?;
+        Ok(Claim::Open(turn))
+    }
+
+    async fn staged_patch_states(&self, tx: &mut Transaction<'_, DB>, queue: &str) -> Result<Value> {
+        let namespace = self.namespace.as_ref();
+        let Some(config) = Self::query("SELECT namespace,task_queue,patches FROM dw_staged_workflow_patches WHERE namespace=$1 AND task_queue=$2")
+            .bind(namespace).bind(queue).fetch_optional(&mut **tx).await?
+        else {
+            return Ok(json!({}));
+        };
+        if DB::string(&config, "namespace")? != namespace || DB::string(&config, "task_queue")? != queue {
+            return Ok(json!({}));
+        }
+        let patches: std::collections::BTreeMap<String, bool> =
+            serde_json::from_value(DB::document_row(&config, "patches")?)?;
+        if patches.is_empty() {
+            return Ok(json!({}));
+        }
+        let cutoff = super::store::now() - chrono::Duration::seconds(self.worker_stale_after_seconds);
+        let workers = Self::query("SELECT namespace,task_queue,capability_manifest FROM workflow_worker_registrations
+            WHERE namespace=$1 AND task_queue=$2 AND status='active'
+            AND last_heartbeat_at >= $3 AND max_concurrent_workflow_tasks > 0")
+            .bind(namespace).bind(queue).bind(DB::bind_time(cutoff)).fetch_all(&mut **tx).await?;
+        let mut cohort = Vec::with_capacity(workers.len());
+        for worker in &workers {
+            if DB::string(worker, "namespace")? == namespace && DB::string(worker, "task_queue")? == queue {
+                cohort.push(DB::optional_document_row(worker, "capability_manifest")?.unwrap_or(Value::Null));
+            }
+        }
+        let states = patches.into_iter().map(|(id, activated)| {
+            let ready = !cohort.is_empty() && cohort.iter().all(|manifest| {
+                patch_support(manifest).is_some_and(|ids| ids.iter().any(|listed| listed.as_str() == Some(&id)))
+            });
+            let state = match (ready, activated) {
+                (false, _) => "unready",
+                (true, false) => "inactive",
+                (true, true) => "active",
+            };
+            (id, json!(state))
+        }).collect::<serde_json::Map<_, _>>();
+        Ok(Value::Object(states))
+    }
+
+    pub(super) async fn validate_staged_patch_marker(
+        &self, tx: &mut Transaction<'_, DB>, run_id: &str, task_id: &str, task: &DB::Row, marker: &Value,
+    ) -> Result<()> {
+        if !self.workflow_turn_mode.negotiates() {
+            return Ok(());
+        }
+        let queue = DB::string(task, "queue")?;
+        let states = self.staged_patch_states(tx, &queue).await?;
+        let id = marker["change_id"].as_str().expect("normalized version marker");
+        let Some(current) = states.get(id) else {
+            return Ok(());
+        };
+        let unready = || refuse(StatusCode::CONFLICT, "staged_workflow_patch_unready");
+        if current == "unready" {
+            return Err(unready());
+        }
+        let payload = DB::document_row(task, "payload")?;
+        let ordinal = payload[CLAIM_ORDINAL].as_i64().ok_or_else(unready)?;
+        let row = Self::query("SELECT staged_patch_states FROM dw_workflow_turns
+            WHERE workflow_run_id=$1 AND turn_sequence=$2 AND writing_task_id=$3")
+            .bind(run_id).bind(ordinal).bind(task_id).fetch_optional(&mut **tx).await?.ok_or_else(unready)?;
+        let states = DB::optional_document_row(&row, "staged_patch_states")?.ok_or_else(unready)?;
+        let version = match states[id].as_str() {
+            Some("inactive") => -1,
+            Some("active") => 1,
+            _ => return Err(unready()),
+        };
+        if marker["version"] != version || marker["min_supported"] != -1 || marker["max_supported"] != 1 {
+            return Err(refuse(StatusCode::CONFLICT, "staged_workflow_patch_marker_mismatch"));
+        }
+        Ok(())
     }
 
     pub(super) async fn record_workflow_turn_input(
@@ -240,6 +368,7 @@ where
             turn_sequence: DB::number(row, "turn_sequence")?,
             history_start_sequence: DB::number(row, "history_start_sequence")?,
             history_end_sequence: DB::optional_number(row, "history_end_sequence")?,
+            patch_states: None,
         })).collect::<Result<_>>()?;
         let input_rows = Self::query("SELECT history_sequence,turn_sequence FROM dw_workflow_turn_inputs
             WHERE workflow_run_id=$1 ORDER BY history_sequence")

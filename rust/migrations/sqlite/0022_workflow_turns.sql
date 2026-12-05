@@ -5,6 +5,7 @@ CREATE TABLE dw_workflow_turns (
     history_end_sequence INTEGER CHECK (history_end_sequence >= history_start_sequence),
     writing_task_id VARCHAR(26),
     open_guard SMALLINT,
+    staged_patch_states TEXT,
     PRIMARY KEY (workflow_run_id, turn_sequence),
     UNIQUE (workflow_run_id, open_guard),
     CHECK (
@@ -24,5 +25,12 @@ CREATE TABLE dw_workflow_turn_inputs (
     FOREIGN KEY (workflow_run_id, history_sequence) REFERENCES workflow_history_events(workflow_run_id, sequence) ON DELETE CASCADE
 );
 CREATE INDEX dw_workflow_turn_inputs_turn ON dw_workflow_turn_inputs(workflow_run_id, turn_sequence, history_sequence);
+
+CREATE TABLE dw_staged_workflow_patches (
+    namespace VARCHAR(255) NOT NULL,
+    task_queue VARCHAR(255) NOT NULL,
+    patches TEXT NOT NULL,
+    PRIMARY KEY (namespace, task_queue)
+);
 
 UPDATE dw_server_schema SET version=22 WHERE engine='rust-development';

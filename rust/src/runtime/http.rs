@@ -667,7 +667,9 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
         .and_then(|path| path.split_once('/'))
         .is_some_and(|(task, operation)| !task.is_empty() && operation == "complete");
     let turn_request = request.method() == Method::POST && runtime.workflow_turn_negotiation()
-        && (continuation_request || activity_completion || task_operation == Some("history") || path == "/api/worker/workflow-tasks/poll");
+        && (continuation_request || activity_completion
+            || matches!(task_operation, Some("history" | "cancellation-scopes/checkpoint"))
+            || path == "/api/worker/workflow-tasks/poll");
     let maximum_worker_minor = if continuation_request {
         super::continuations::TARGET_BUILD_PROTOCOL_MINOR
     } else {
@@ -1375,6 +1377,7 @@ async fn cluster(
     let mut worker_capabilities = capabilities();
     if runtime.workflow_turn_negotiation() {
         worker_capabilities[super::workflow_turns::CAPABILITY] = super::workflow_turns::descriptor();
+        worker_capabilities[super::workflow_turns::PATCH_CAPABILITY] = super::workflow_turns::descriptor();
     }
     Ok(Json(
         json!({"version": super::cluster_info::version(), "implementation": "rust", "development": super::cluster_info::build_identity().0,
@@ -2123,8 +2126,13 @@ async fn register(
         .map_err(worker_refusal)?;
     let turns = runtime.workflow_turn_negotiation() && protocol.trim() == super::WORKER_PROTOCOL_VERSION
         && super::workflow_turns::supported(&raw["capability_manifest"]);
+    let mut patches = false;
     if turns {
         body["capability_manifest"][super::workflow_turns::CAPABILITY] = super::workflow_turns::descriptor();
+        if let Some(registration) = super::workflow_turns::patch_registration(&raw).map_err(worker_refusal)? {
+            body["capability_manifest"][super::workflow_turns::PATCH_CAPABILITY] = registration;
+            patches = true;
+        }
     }
     // PHP names an unnamed worker with a fresh ULID.
     if body["worker_id"].is_null() {
@@ -2166,6 +2174,9 @@ async fn register(
     }
     let selected = if turns {
         response["server_capabilities"][super::workflow_turns::CAPABILITY] = super::workflow_turns::descriptor();
+        if patches {
+            response["server_capabilities"][super::workflow_turns::PATCH_CAPABILITY] = super::workflow_turns::descriptor();
+        }
         Some(super::workflow_turns::PROTOCOL_VERSION)
     } else {
         target_build.then_some(super::continuations::TARGET_BUILD_PROTOCOL_VERSION)

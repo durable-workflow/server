@@ -3858,7 +3858,7 @@ where
             let tracked = if kind == "workflow" && self.workflow_turn_mode.records() {
                 use super::workflow_turns::{CLAIM_CURSOR_KEY, CLAIM_ORDINAL, CLAIM_SNAPSHOT, Claim, ENROLLMENT};
                 let enrolled_at_start = task_payload[ENROLLMENT] == true;
-                match Self::record_workflow_turn_claim(tx, &run, &task_id, enrolled_at_start).await? {
+                match self.record_workflow_turn_claim(tx, &run, &task_id, queue, enrolled_at_start).await? {
                     Claim::Legacy => None,
                     Claim::Open(turn) => {
                         task_payload[CLAIM_ORDINAL] = json!(turn.turn_sequence);
@@ -4033,6 +4033,10 @@ where
                 claim["workflow_task_attempt"] = json!(attempt);
                 if let Some((turn, _, _)) = &tracked {
                     claim["workflow_task_turn"] = json!(turn);
+                    let manifest = DB::optional_document_row(&worker, "capability_manifest")?.unwrap_or(Value::Null);
+                    if let Some(state) = turn.patch_state(&manifest) {
+                        claim["staged_workflow_patch_state"] = state;
+                    }
                 }
                 if allow_ordered_condition_open {
                     claim[super::wait_timeouts::CONDITION_INPUT_AUTHORING] = json!(true);
@@ -5497,6 +5501,7 @@ where
         } else if command["type"] == "record_version_marker" {
             sequence += 1;
             let mut payload = version_marker_payload(command)?;
+            self.validate_staged_patch_marker(tx, run_id, task_id, task, &payload).await?;
             payload["sequence"] = json!(sequence);
             payload["task"] = Self::task_snapshot(&task)?;
             Self::append(
@@ -7717,8 +7722,8 @@ fn version_marker_payload(command: &Value) -> Result<Value> {
     }
     let change_id = command["change_id"]
         .as_str()
-        .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_version_marker"))?
-        .trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\0' | '\x0b'));
+        .map(super::workflow_turns::trim_change_id)
+        .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_version_marker"))?;
     let integer = |field: &str| {
         command[field]
             .as_i64()

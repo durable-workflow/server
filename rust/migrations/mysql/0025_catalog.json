@@ -56,6 +56,10 @@
     "CREATE TABLE `dw_service_call_deadlines` (\n  `service_call_id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,\n  `namespace` varchar(128) COLLATE utf8mb4_unicode_ci NOT NULL,\n  `call_deadline_at` datetime(6) NOT NULL,\n  PRIMARY KEY (`service_call_id`),\n  KEY `dw_service_call_deadlines_due` (`call_deadline_at`,`service_call_id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
   ],
   [
+    "dw_staged_workflow_patches",
+    "CREATE TABLE `dw_staged_workflow_patches` (\n  `namespace` varchar(255) COLLATE utf8mb4_bin NOT NULL,\n  `task_queue` varchar(255) COLLATE utf8mb4_bin NOT NULL,\n  `patches` json NOT NULL,\n  PRIMARY KEY (`namespace`,`task_queue`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+  ],
+  [
     "dw_stream_reclaims",
     "CREATE TABLE `dw_stream_reclaims` (\n  `stream_id` bigint unsigned NOT NULL,\n  `namespace` varchar(128) COLLATE utf8mb4_unicode_ci NOT NULL,\n  `workflow_run_id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,\n  `reclaim_at` datetime(6) NOT NULL,\n  PRIMARY KEY (`stream_id`),\n  KEY `dw_stream_reclaims_due` (`namespace`,`reclaim_at`,`stream_id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
   ],
@@ -81,7 +85,7 @@
   ],
   [
     "dw_workflow_turns",
-    "CREATE TABLE `dw_workflow_turns` (\n  `workflow_run_id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,\n  `turn_sequence` bigint NOT NULL,\n  `history_start_sequence` bigint NOT NULL,\n  `history_end_sequence` bigint DEFAULT NULL,\n  `writing_task_id` varchar(26) COLLATE utf8mb4_unicode_ci DEFAULT NULL,\n  `open_guard` smallint DEFAULT NULL,\n  PRIMARY KEY (`workflow_run_id`,`turn_sequence`),\n  UNIQUE KEY `dw_workflow_turns_one_open` (`workflow_run_id`,`open_guard`),\n  CONSTRAINT `dw_workflow_turns_run` FOREIGN KEY (`workflow_run_id`) REFERENCES `workflow_runs` (`id`) ON DELETE CASCADE,\n  CONSTRAINT `dw_workflow_turns_chk_1` CHECK ((`turn_sequence` > 0)),\n  CONSTRAINT `dw_workflow_turns_chk_2` CHECK ((`history_start_sequence` >= 0)),\n  CONSTRAINT `dw_workflow_turns_end` CHECK ((`history_end_sequence` >= `history_start_sequence`)),\n  CONSTRAINT `dw_workflow_turns_writer` CHECK ((((`history_end_sequence` is null) and (`writing_task_id` is not null) and (`open_guard` is not null) and (`open_guard` = 1)) or ((`history_end_sequence` is not null) and (`writing_task_id` is null) and (`open_guard` is null))))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+    "CREATE TABLE `dw_workflow_turns` (\n  `workflow_run_id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,\n  `turn_sequence` bigint NOT NULL,\n  `history_start_sequence` bigint NOT NULL,\n  `history_end_sequence` bigint DEFAULT NULL,\n  `writing_task_id` varchar(26) COLLATE utf8mb4_unicode_ci DEFAULT NULL,\n  `open_guard` smallint DEFAULT NULL,\n  `staged_patch_states` json DEFAULT NULL,\n  PRIMARY KEY (`workflow_run_id`,`turn_sequence`),\n  UNIQUE KEY `dw_workflow_turns_one_open` (`workflow_run_id`,`open_guard`),\n  CONSTRAINT `dw_workflow_turns_run` FOREIGN KEY (`workflow_run_id`) REFERENCES `workflow_runs` (`id`) ON DELETE CASCADE,\n  CONSTRAINT `dw_workflow_turns_chk_1` CHECK ((`turn_sequence` > 0)),\n  CONSTRAINT `dw_workflow_turns_chk_2` CHECK ((`history_start_sequence` >= 0)),\n  CONSTRAINT `dw_workflow_turns_end` CHECK ((`history_end_sequence` >= `history_start_sequence`)),\n  CONSTRAINT `dw_workflow_turns_writer` CHECK ((((`history_end_sequence` is null) and (`writing_task_id` is not null) and (`open_guard` is not null) and (`open_guard` = 1)) or ((`history_end_sequence` is not null) and (`writing_task_id` is null) and (`open_guard` is null))))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
   ],
   [
     "failed_jobs",

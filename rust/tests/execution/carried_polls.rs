@@ -379,6 +379,119 @@ async fn negotiated_turn_claims_require_registration_and_worker_version() {
 
 #[cfg(debug_assertions)]
 #[tokio::test]
+async fn staged_patch_claims_freeze_readiness_and_recheck_it_before_writing() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_turn_negotiation();
+    let app = router(runtime.clone());
+    let patch_field = "staged_workflow_patch_state";
+    let capability = "staged_workflow_patches";
+    let descriptor = json!({"supported":true,"minimum_protocol_version":"1.24"});
+    let (_, info) = request(&app, "GET", "/api/cluster/info", Value::Null).await;
+    assert_eq!(info["worker_protocol"]["server_capabilities"][capability], descriptor);
+    let mut ready = registration("staged", "test");
+    ready["runtime"] = json!("go");
+    ready["capabilities"] = json!(["cooperative_cancellation"]);
+    ready["capability_manifest"] = json!({
+        "local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
+        "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},
+        "sticky_execution":{"supported":false,"minimum_protocol_version":"1.18"},
+        "workflow_task_turns":descriptor,
+        "staged_workflow_patches":descriptor,
+    });
+    for ids in [Value::Null, json!(["rate", "rate"]), json!([" rate"])] {
+        ready["supported_patch_ids"] = ids;
+        let (status, response) = request_protocol(&app, "POST", "/api/worker/register", ready.clone(), "1.20").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+        assert_eq!(response["reason"], "invalid_supported_patch_ids", "{response}");
+    }
+    ready["supported_patch_ids"] = json!(["rate"]);
+    let (status, response) = request_protocol(&app, "POST", "/api/worker/register", ready, "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+    assert_eq!(response["server_capabilities"][capability], descriptor);
+
+    let mut activity = registration("activity-only", "test");
+    activity["max_concurrent_workflow_tasks"] = json!(0);
+    let (status, response) = request(&app, "POST", "/api/worker/register", activity).await;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+    assert!(response["server_capabilities"].get(capability).is_none());
+
+    database.execute(r#"INSERT INTO dw_staged_workflow_patches(namespace,task_queue,patches) VALUES('default','test','{"rate":false}')"#).await;
+    let run = start(&app, "before-staged-activation").await;
+    let poll_path = "/api/worker/workflow-tasks/poll";
+    let mut poll = json!({"worker_id":"staged","task_queue":"test","timeout_seconds":0,"poll_request_id":"before-activation"});
+    let (status, first) = request_protocol(&app, "POST", poll_path, poll.clone(), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let task = &first["task"];
+    assert_eq!(task["run_id"], run["run_id"]);
+    assert_eq!(task[patch_field], json!({"turn_sequence":1,"states":{"rate":"inactive"}}));
+    assert!(task["workflow_task_turn"].get(patch_field).is_none());
+
+    database.execute(r#"UPDATE dw_staged_workflow_patches SET patches='{"rate":true}' WHERE namespace='default' AND task_queue='test'"#).await;
+    let (status, exact) = request_protocol(&app, "POST", poll_path, poll.clone(), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{exact}");
+    assert_eq!(&exact["task"], task);
+    let path = format!("/api/worker/workflow-tasks/{}/fail", task["task_id"].as_str().unwrap());
+    let failed = json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
+        "failure":{"type":"RuntimeException","message":"retry this fixture"}});
+    let (status, response) = request_protocol(&app, "POST", &path, failed, "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    poll["poll_request_id"] = json!("after-activation");
+    poll["timeout_seconds"] = json!(2);
+    let (status, replacement) = request_protocol(&app, "POST", poll_path, poll.clone(), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{replacement}");
+    let replacement = &replacement["task"];
+    assert_ne!(replacement["task_id"], task["task_id"]);
+    assert_eq!(replacement["task_id"], response["next_task_id"]);
+    assert_eq!(replacement[patch_field], task[patch_field]);
+
+    register(&app, "late-worker", json!(["echo"]), json!([])).await;
+    let prefix = format!("/api/worker/workflow-tasks/{}", replacement["task_id"].as_str().unwrap());
+    let marker = json!({"type":"record_version_marker","change_id":"rate","version":-1,"min_supported":-1,"max_supported":1});
+    let side_effect = json!({"type":"record_side_effect","result":envelope(Payload::Long(7))});
+    let commands = json!([side_effect, marker]);
+    let mut checkpoint = completion(replacement, commands.clone());
+    checkpoint["checkpoint_id"] = json!("first-decision");
+    checkpoint["start_sequence"] = json!(1);
+    let mut finish = completion(replacement, commands);
+    finish["commands"].as_array_mut().unwrap().push(json!({"type":"complete_workflow","result":envelope(Payload::Long(7))}));
+    let history_before = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    for (operation, body) in [("cancellation-scopes/checkpoint", &checkpoint), ("complete", &finish)] {
+        let (status, response) = request_protocol(&app, "POST", &format!("{prefix}/{operation}"), body.clone(), "1.24").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{response}");
+        assert_eq!(response["reason"], "staged_workflow_patch_unready");
+        assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, history_before);
+    }
+    let blocked_run = start(&app, "after-activation-with-legacy-poller").await;
+    poll["poll_request_id"] = json!("unready-claim");
+    let (status, blocked) = request_protocol(&app, "POST", poll_path, poll.clone(), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{blocked}");
+    assert_eq!(blocked["task"]["run_id"], blocked_run["run_id"]);
+    assert_eq!(blocked["task"][patch_field], json!({"turn_sequence":1,"states":{"rate":"unready"}}));
+
+    database.execute("UPDATE workflow_worker_registrations SET last_heartbeat_at='2000-01-01 00:00:00' WHERE worker_id='late-worker'").await;
+    let mut changed = checkpoint.clone();
+    changed["commands"][1]["version"] = json!(1);
+    let path = format!("{prefix}/cancellation-scopes/checkpoint");
+    let (status, refused) = request_protocol(&app, "POST", &path, changed, "1.24").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["reason"], "staged_workflow_patch_marker_mismatch");
+    assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, history_before);
+    let (status, accepted) = request_protocol(&app, "POST", &path, checkpoint, "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    assert_eq!(accepted["next_sequence"], 3);
+
+    let new = start(&app, "after-activation").await;
+    poll["poll_request_id"] = json!("active-claim");
+    let (status, active) = request_protocol(&app, "POST", poll_path, poll, "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{active}");
+    assert_eq!(active["task"]["run_id"], new["run_id"]);
+    assert_eq!(active["task"][patch_field], json!({"turn_sequence":1,"states":{"rate":"active"}}));
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
 async fn activity_completion_carriers_negotiate_tracked_workflow_claims() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap().with_workflow_turn_negotiation();

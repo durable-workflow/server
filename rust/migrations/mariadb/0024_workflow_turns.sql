@@ -5,6 +5,7 @@ CREATE TABLE dw_workflow_turns (
     history_end_sequence BIGINT,
     writing_task_id VARCHAR(26),
     open_guard SMALLINT,
+    staged_patch_states JSON,
     PRIMARY KEY (workflow_run_id, turn_sequence),
     UNIQUE KEY dw_workflow_turns_one_open (workflow_run_id, open_guard),
     CONSTRAINT dw_workflow_turns_run FOREIGN KEY (workflow_run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE,
@@ -26,3 +27,10 @@ CREATE TABLE dw_workflow_turn_inputs (
     CONSTRAINT dw_workflow_turn_inputs_turn_fk FOREIGN KEY (workflow_run_id, turn_sequence) REFERENCES dw_workflow_turns(workflow_run_id, turn_sequence) ON DELETE CASCADE,
     CONSTRAINT dw_workflow_turn_inputs_event FOREIGN KEY (workflow_run_id, history_sequence) REFERENCES workflow_history_events(workflow_run_id, sequence) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE dw_staged_workflow_patches (
+    namespace VARCHAR(255) NOT NULL,
+    task_queue VARCHAR(255) NOT NULL,
+    patches JSON NOT NULL,
+    PRIMARY KEY (namespace, task_queue)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
