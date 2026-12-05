@@ -367,6 +367,8 @@ pub fn router(runtime: Runtime) -> Router {
             post(fail_workflow_task),
         )
         .route("/api/worker/activity-tasks/poll", post(poll_activity))
+        .route("/api/worker/activity-tasks/{task_id}/admit", post(admit_activity_delivery))
+        .route("/api/worker/activity-tasks/{task_id}/release", post(release_activity_delivery))
         .route("/api/worker/activity-tasks/offers", post(offer_activity))
         .route(
             "/api/worker/activity-tasks/{task_id}/status",
@@ -2919,6 +2921,26 @@ fn request_protocol(headers: &HeaderMap) -> Result<&str> {
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "missing_protocol_version"))
 }
+async fn admit_activity_delivery(
+    Extension(runtime): Extension<Runtime>,
+    Path(task_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    runtime.admit_activity_delivery(&task_id, body).await
+        .map(|body| Json(worker_response(body)))
+        .map_err(worker_refusal)
+}
+
+async fn release_activity_delivery(
+    Extension(runtime): Extension<Runtime>,
+    Path(task_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    runtime.release_activity_delivery(&task_id, body).await
+        .map(|body| Json(worker_response(body)))
+        .map_err(worker_refusal)
+}
+
 async fn heartbeat_task(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,

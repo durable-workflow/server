@@ -1240,6 +1240,61 @@ paths:
                   - $ref: "#/components/schemas/DrainingPoll"
         "429": { $ref: "#/components/responses/WorkerPollBackpressure" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+  /worker/activity-tasks/{taskId}/admit:
+    post:
+      operationId: admitActivityDelivery
+      tags: [activity-tasks]
+      description: >-
+        Commit a provisional remote activity attempt before entering its callback.
+        Admission records ActivityStarted and starts the start-to-close and heartbeat
+        clocks. The same live admission fence returns the existing grant without
+        starting a second attempt or moving its deadlines.
+      parameters:
+        - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
+        - $ref: "#/components/parameters/TaskIdPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ActivityDeliveryFence" }
+      responses:
+        "200":
+          description: The activity attempt is admitted under the returned live fence.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ActivityDeliveryAdmitted" }
+        "404": { $ref: "#/components/responses/WorkerError" }
+        "409": { $ref: "#/components/responses/WorkerError" }
+        "422": { $ref: "#/components/responses/WorkerError" }
+        "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+  /worker/activity-tasks/{taskId}/release:
+    post:
+      operationId: releaseActivityDelivery
+      tags: [activity-tasks]
+      description: >-
+        Return a live provisional delivery to its original queue without spending an
+        attempt or writing a workflow history event. The next delivery keeps the
+        logical activity, idempotency key and schedule deadlines under a fresh
+        attempt ID. The original fence can retrieve a successful release receipt
+        during retention. Admission, expiry and cancellation fence a first release.
+      parameters:
+        - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
+        - $ref: "#/components/parameters/TaskIdPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ActivityDeliveryFence" }
+      responses:
+        "200":
+          description: The provisional delivery was returned to its queue.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ActivityDeliveryReleased" }
+        "404": { $ref: "#/components/responses/WorkerError" }
+        "409": { $ref: "#/components/responses/WorkerError" }
+        "422": { $ref: "#/components/responses/WorkerError" }
+        "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
   /worker/activity-tasks/{taskId}/status:
     post:
       operationId: observeActivityTask
@@ -1981,6 +2036,19 @@ components:
         claimed_task_ready_age:
           type: boolean
           description: Literal true supports optional authoritative ready_age_ms on actual workflow/activity claims. Unknown legacy origins and old stored poll answers may omit the measurement. No query or update-validation measurement is supplied.
+        activity_delivery_release_v1:
+          type: object
+          description: >-
+            Native can reserve an ordinary remote activity before committing its
+            application attempt. To receive a provisional delivery, the worker
+            explicitly registers this capability and uses its registration fence
+            on the poll. Local activities, worker sessions and carried activity
+            polls retain their existing contracts.
+          required: [supported, version, receipt_retention_seconds]
+          properties:
+            supported: { type: boolean, const: true }
+            version: { type: integer, const: 1 }
+            receipt_retention_seconds: { type: integer, const: 600 }
         query_task_authority:
           type: boolean
           description: Original query timing and atomic outcome fences with non-renewing protocol-1.20 query status. A 1.19 status request is explicitly unavailable.
@@ -3642,6 +3710,10 @@ components:
                 activity_execution_id: { type: string, minLength: 1 }
                 activity_attempt_id: { type: string, minLength: 1 }
                 attempt_number: { type: integer, minimum: 1 }
+                admission_required:
+                  type: boolean
+                  const: true
+                  description: This is a provisional delivery. Admit using the original registration and delivery fence before invoking the activity callback.
                 idempotency_key: { type: string, minLength: 1 }
                 lease_owner: { type: string, minLength: 1 }
                 lease_expires_at: { type: string, format: date-time }
@@ -3668,6 +3740,36 @@ components:
       properties:
         activity_attempt_id: { type: string, minLength: 1 }
         lease_owner: { type: string, minLength: 1 }
+    ActivityDeliveryFence:
+      type: object
+      required: [activity_attempt_id, lease_owner, registration_token]
+      properties:
+        activity_attempt_id: { type: string, minLength: 26, maxLength: 26 }
+        lease_owner: { type: string, minLength: 1 }
+        registration_token: { type: string, pattern: "^[0-9a-f]{32}$" }
+    ActivityDeliveryAdmitted:
+      allOf:
+        - $ref: "#/components/schemas/WorkerEnvelope"
+        - type: object
+          required: [task_id, activity_attempt_id, lease_owner, attempt_number, outcome, lease_expires_at, deadlines]
+          properties:
+            task_id: { type: string, minLength: 1 }
+            activity_attempt_id: { type: string, minLength: 1 }
+            lease_owner: { type: string, minLength: 1 }
+            attempt_number: { type: integer, minimum: 1 }
+            outcome: { type: string, const: admitted }
+            lease_expires_at: { type: string, format: date-time }
+            deadlines: { type: object, additionalProperties: true }
+    ActivityDeliveryReleased:
+      allOf:
+        - $ref: "#/components/schemas/WorkerEnvelope"
+        - type: object
+          required: [task_id, activity_attempt_id, lease_owner, outcome]
+          properties:
+            task_id: { type: string, minLength: 1 }
+            activity_attempt_id: { type: string, minLength: 1 }
+            lease_owner: { type: string, minLength: 1 }
+            outcome: { type: string, const: released }
     ActivityTaskLeaseRenewalResponse:
       allOf:
         - $ref: "#/components/schemas/WorkerEnvelope"

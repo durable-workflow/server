@@ -2735,7 +2735,7 @@ where
             return Err(refuse(StatusCode::NOT_FOUND, "worker_not_found"));
         }
         self.retire_incarnation(&mut tx, worker_id).await?;
-        Self::revoke_worker_activity_leases(&mut tx, self.namespace.as_ref(), worker_id).await?;
+        Self::revoke_worker_activity_leases(&mut tx, self.namespace.as_ref(), worker_id, None).await?;
         // Revocation expires the existing fence; later polling creates a new
         // attempt before work can be accepted from another worker.
         let recovered = DB::affected(Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE lease_owner=$2 AND namespace=$3 AND status='leased' AND task_type='workflow'")
@@ -2805,7 +2805,7 @@ where
         };
         if kind == "activity" && body["poll_request_id"].is_string()
             && let Some(fence) = fence.as_ref()
-            && let Some(task) = self.replay_activity_poll_read_only_on(admission.get(), &body, fence).await?
+            && let Some(task) = self.replay_activity_poll_read_only_on(admission.get(), &body, fence, true).await?
         {
             return Ok(activity_server_time(kind, json!({"task":task,"poll_status":"leased","server_capabilities":capabilities()})));
         }
@@ -3196,6 +3196,7 @@ where
                 .ok_or_else(super::worker_poll_fence::stale_claim)?),
             None => None,
         };
+        tx.activity_delivery_admission = kind == "activity" && registration.is_some();
         let claimed = self.claim_with_registration(&mut tx, body, kind, protocol_version, page, poll_request, registration).await?;
         tx.commit().await?;
         Ok(claimed)
@@ -3672,7 +3673,7 @@ where
             body.get("poll_request_id").map(|_| text(body, "poll_request_id")).transpose()?
         };
         if let Some(request_id) = request_id
-            && let Some(receipt) = Self::query("SELECT p.*,t.status,t.attempt_count,t.lease_owner,t.lease_expires_at FROM dw_poll_receipts p JOIN workflow_tasks t ON t.id=p.task_id WHERE p.worker_id=$1 AND p.kind=$2 AND p.request_id=$3 AND p.namespace=$4")
+            && let Some(receipt) = Self::query("SELECT p.*,t.status,t.attempt_count,t.lease_owner,t.lease_expires_at,t.payload AS delivery_task_payload FROM dw_poll_receipts p JOIN workflow_tasks t ON t.id=p.task_id WHERE p.worker_id=$1 AND p.kind=$2 AND p.request_id=$3 AND p.namespace=$4")
                 .bind(worker_id).bind(kind).bind(request_id).bind(self.namespace.as_ref()).fetch_optional(&mut **tx).await? {
                 let at = now();
                 let expired = DB::instant(&receipt, "expires_at")? <= at
@@ -3683,11 +3684,13 @@ where
                         .bind(worker_id).bind(kind).bind(request_id).bind(self.namespace.as_ref())
                         .execute(&mut **tx).await?;
                 } else if DB::string(&receipt, "status")? == "leased"
-                    && DB::number(&receipt, "attempt")? == DB::number(&receipt, "attempt_count")?
                     && DB::optional_string(&receipt, "lease_owner")?.as_deref() == Some(worker_id)
                     && DB::optional_instant(&receipt, "lease_expires_at")?.is_some_and(|expires| expires > at)
                 {
                     let task = DB::document_row(&receipt, "response")?;
+                    if !super::activity_deliveries::poll_receipt_matches::<DB>(&receipt, &task, tx.activity_delivery_admission)? {
+                        return Err(refuse(StatusCode::CONFLICT, "poll_cached_task_expired"));
+                    }
                     Self::check_targeted_replay(tx.claim_only.as_ref(), kind, &task)?;
                     return Ok(Some(task));
                 } else {
@@ -3910,6 +3913,21 @@ where
                     "updated_at":DB::instant(&worker,"updated_at")?,"last_heartbeat_at":DB::instant(&worker,"last_heartbeat_at")?,
                     "task_id":task_id,"run_id":run_id,"lease_owner":worker_id,"attempt":attempt});
             }
+            let delivery = if tx.activity_delivery_admission
+                && session.is_none()
+                && cancellation.is_none()
+                && matches!(DB::string(&run, "status")?.as_str(), "pending" | "running" | "waiting")
+                && let Some(activity) = activity.as_ref()
+                && DB::string(activity, "status")? == "pending"
+            {
+                super::activity_deliveries::Delivery::for_registration::<DB>(&worker)?
+            } else {
+                None
+            };
+            if let Some(delivery) = &delivery {
+                task_payload[super::activity_deliveries::DELIVERY_KEY] = serde_json::to_value(delivery)?;
+            }
+            let count = if delivery.is_some() { attempt - 1 } else { attempt };
             let allow_ordered_condition_open = kind == "workflow"
                 && self.ordered_condition_wait_authoring
                 && super::wait_timeouts::supports_condition_input_order(
@@ -3947,7 +3965,7 @@ where
                 Self::record_workflow_lease_loss(tx, &task_id, leased_at).await?;
             }
             Self::query("UPDATE workflow_tasks SET ready_origin_at=CASE WHEN status='leased' AND task_type='workflow' THEN $1 ELSE ready_origin_at END,status='leased',lease_owner=$2,lease_expires_at=$3,attempt_count=$4,leased_at=$5,payload=$6,sticky_worker_id=$7,sticky_until=$8,sticky_replay_mode=$9,sticky_claimed_at=$10 WHERE id=$11")
-                .bind(DB::optional_time(ready_origin)).bind(worker_id).bind(DB::bind_time(expires)).bind(attempt).bind(DB::bind_time(leased_at))
+                .bind(DB::optional_time(ready_origin)).bind(worker_id).bind(DB::bind_time(expires)).bind(count).bind(DB::bind_time(leased_at))
                 .bind(DB::document(&task_payload)).bind(sticky_worker.as_deref()).bind(DB::optional_time(sticky_until)).bind(sticky_mode)
                 .bind(DB::optional_time(sticky_mode.map(|_| leased_at))).bind(&task_id).execute(&mut **tx).await?;
             // A lease is worker authority, not an authored lifecycle commit.
@@ -3968,45 +3986,15 @@ where
                 let policy =
                     DB::optional_document_row(&activity, "retry_policy")?.unwrap_or(Value::Null);
                 super::activity_deadlines::validate_policy(&policy)?;
-                let attempt_id = id();
-                let started_at = now();
-                Self::query("UPDATE activity_attempts SET status='expired',lease_expires_at=NULL,closed_at=$1 WHERE activity_execution_id=$2 AND status='running'")
-                    .bind(DB::bind_time(started_at)).bind(&activity_id).execute(&mut **tx).await?;
-                Self::query("INSERT INTO activity_attempts(id,activity_execution_id,workflow_run_id,workflow_task_id,attempt_number,status,lease_owner,lease_expires_at,started_at) VALUES ($1,$2,$3,$4,$5,'running',$6,$7,$8)")
-                    .bind(&attempt_id).bind(&activity_id).bind(&run_id).bind(&task_id).bind(attempt)
-                    .bind(worker_id).bind(DB::bind_time(expires)).bind(DB::bind_time(started_at)).execute(&mut **tx).await?;
-                let deadlines = super::activity_deadlines::AttemptDeadlines {
-                    start_to_close: Self::activity_start_to_close_deadline(&activity, &policy, started_at)?,
-                    heartbeat: super::activity_deadlines::deadline(&policy, "heartbeat_timeout", started_at)?,
+                let attempt_id = delivery.as_ref().map(|delivery| delivery.attempt_id.clone()).unwrap_or_else(id);
+                let deadlines = if delivery.is_some() {
+                    claim["admission_required"] = json!(true);
+                    super::activity_deadlines::AttemptDeadlines { start_to_close: None, heartbeat: None }
+                } else {
+                    Self::start_activity_attempt(tx, &task, &activity, super::activity_deliveries::Start {
+                        attempt_id: &attempt_id, attempt, worker_id, leased_at, expires, started_at: now(),
+                    }).await?
                 };
-                Self::query("UPDATE activity_executions SET status='running',attempt_count=$1,current_attempt_id=$2,started_at=$3,last_heartbeat_at=NULL,close_deadline_at=$4,heartbeat_deadline_at=$5 WHERE id=$6")
-                    .bind(attempt).bind(&attempt_id).bind(DB::bind_time(started_at))
-                    .bind(DB::optional_time(deadlines.start_to_close))
-                    .bind(DB::optional_time(deadlines.heartbeat)).bind(&activity_id)
-                    .execute(&mut **tx)
-                    .await?;
-                // The locked row and these exact writes determine the started
-                // snapshot, including the heartbeat reset and new deadlines.
-                let mut payload = Self::activity_payload_after(&activity, ActivityPayloadState::Started {
-                    attempt_id: &attempt_id, attempt, started_at,
-                })?;
-                payload["activity_attempt_id"] = json!(attempt_id);
-                payload["attempt_number"] = json!(attempt);
-                payload["task"] = json!({"id":task_id,"type":"activity","status":"leased",
-                    "repair_count":DB::number(&task,"repair_count")?,
-                    "available_at":DB::optional_instant(&task,"available_at")?,"leased_at":leased_at,
-                    "lease_owner":worker_id,"lease_expires_at":expires,"attempt_count":attempt,"queue":queue,
-                    "connection":DB::PHP_CONNECTION});
-                Self::append_at(
-                    tx,
-                    &run_id,
-                    "ActivityStarted",
-                    payload,
-                    Some(&task_id),
-                    None,
-                    Some(started_at),
-                )
-                .await?;
                 claim["activity_execution_id"] = json!(activity_id);
                 claim["activity_attempt_id"] = json!(attempt_id);
                 claim["attempt_number"] = json!(attempt);
@@ -4197,6 +4185,44 @@ where
             return Ok(Some(claim));
         }
         Ok(None)
+    }
+
+    /// Commit an application attempt. Legacy polls do this while claiming.
+    /// Workers with provisional deliveries do it during explicit admission.
+    pub(super) async fn start_activity_attempt(
+        tx: &mut super::transaction::Transaction<'_, DB>,
+        task: &DB::Row,
+        activity: &DB::Row,
+        start: super::activity_deliveries::Start<'_>,
+    ) -> Result<super::activity_deadlines::AttemptDeadlines> {
+        let super::activity_deliveries::Start { attempt_id, attempt, worker_id, leased_at, expires, started_at } = start;
+        let task_id = DB::string(task, "id")?;
+        let run_id = DB::string(task, "workflow_run_id")?;
+        let activity_id = DB::string(activity, "id")?;
+        let policy = DB::optional_document_row(activity, "retry_policy")?.unwrap_or(Value::Null);
+        Self::query("UPDATE activity_attempts SET status='expired',lease_expires_at=NULL,closed_at=$1 WHERE activity_execution_id=$2 AND status='running'")
+            .bind(DB::bind_time(started_at)).bind(&activity_id).execute(&mut **tx).await?;
+        Self::query("INSERT INTO activity_attempts(id,activity_execution_id,workflow_run_id,workflow_task_id,attempt_number,status,lease_owner,lease_expires_at,started_at) VALUES ($1,$2,$3,$4,$5,'running',$6,$7,$8)")
+            .bind(attempt_id).bind(&activity_id).bind(&run_id).bind(&task_id).bind(attempt)
+            .bind(worker_id).bind(DB::bind_time(expires)).bind(DB::bind_time(started_at)).execute(&mut **tx).await?;
+        let deadlines = super::activity_deadlines::AttemptDeadlines {
+            start_to_close: Self::activity_start_to_close_deadline(activity, &policy, started_at)?,
+            heartbeat: super::activity_deadlines::deadline(&policy, "heartbeat_timeout", started_at)?,
+        };
+        Self::query("UPDATE activity_executions SET status='running',attempt_count=$1,current_attempt_id=$2,started_at=$3,last_heartbeat_at=NULL,close_deadline_at=$4,heartbeat_deadline_at=$5 WHERE id=$6")
+            .bind(attempt).bind(attempt_id).bind(DB::bind_time(started_at))
+            .bind(DB::optional_time(deadlines.start_to_close)).bind(DB::optional_time(deadlines.heartbeat))
+            .bind(&activity_id).execute(&mut **tx).await?;
+        let mut payload = Self::activity_payload_after(activity, ActivityPayloadState::Started { attempt_id, attempt, started_at })?;
+        payload["activity_attempt_id"] = json!(attempt_id);
+        payload["attempt_number"] = json!(attempt);
+        payload["task"] = json!({"id":task_id,"type":"activity","status":"leased",
+            "repair_count":DB::number(task,"repair_count")?,
+            "available_at":DB::optional_instant(task,"available_at")?,"leased_at":leased_at,
+            "lease_owner":worker_id,"lease_expires_at":expires,"attempt_count":attempt,"queue":DB::string(task,"queue")?,
+            "connection":DB::PHP_CONNECTION});
+        Self::append_at(tx, &run_id, "ActivityStarted", payload, Some(&task_id), None, Some(started_at)).await?;
+        Ok(deadlines)
     }
 
     /// A task clock can be used only for the open wait the claim exposes.
@@ -7851,6 +7877,7 @@ fn capabilities_template() -> Value {
         "condition_wait_occurrence_deadline": true,
         "workflow_task_completion_activity_poll": true, "activity_completion_workflow_poll": true, "workflow_task_completion_workflow_poll": true});
     value[super::children::CAPABILITY_EXPLICIT_ID] = json!(true);
+    value[super::activity_deliveries::CAPABILITY] = super::activity_deliveries::capability();
     value[super::wait_timeouts::CONDITION_INPUT_ORDER_FIELD] = json!(super::wait_timeouts::DURABLE_RECEIPT_ORDER);
     value["supported_workflow_task_commands"]
         .as_array_mut()
