@@ -74,6 +74,22 @@ async fn workflow_request(
     (status, serde_json::from_slice(&body).unwrap())
 }
 
+fn assert_public_boundary(
+    id: &str,
+    digest: Option<&str>,
+    assertion: &str,
+    matches: bool,
+    observed: impl std::fmt::Debug,
+) {
+    if let Some(digest) = digest {
+        let outcome = if matches { "pass" } else { "fail" };
+        println!(
+            "\ndurable-workflow-native-codec-assertion/v1:{id}:{digest}:{assertion}:{outcome}"
+        );
+    }
+    assert!(matches, "{id}: {assertion} failed: {observed:?}");
+}
+
 #[tokio::test]
 async fn native_executes_the_versioned_server_codec_corpus() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -164,33 +180,40 @@ async fn native_executes_the_versioned_server_codec_corpus() {
             None,
         )
         .await;
-        if proof_fixture.is_some() {
-            let digest = hex(&Sha256::digest(STANDARD.decode(blob).unwrap()));
-            println!("durable-workflow-native-codec-proof/v1:{id}:{digest}");
-        }
+        let digest = proof_fixture
+            .as_ref()
+            .map(|_| hex(&Sha256::digest(STANDARD.decode(blob).unwrap())));
+        let observed = (status, &response, describe_status, &description);
         if failure["operation"] == "round_trip" {
-            assert_eq!(status, StatusCode::CREATED, "{id}: {response}");
-            assert_eq!(describe_status, StatusCode::OK, "{id}: {description}");
-            assert_eq!(description["input_envelope"], wire, "{id}");
+            let accepted = status == StatusCode::CREATED
+                && describe_status == StatusCode::OK
+                && description["input_envelope"] == wire;
+            assert_public_boundary(
+                id,
+                digest.as_deref(),
+                "workflow_input_envelope",
+                accepted,
+                observed,
+            );
         } else {
-            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id}: {response}");
-            assert_eq!(response["reason"], "validation_failed", "{id}: {response}");
             let field = if fixture["framing"]["encoding"] == "utf8-json" {
                 "input.codec"
             } else {
                 "input.blob"
             };
             let reason = format!("{}:", failure["error"].as_str().unwrap());
-            assert!(
-                response["errors"][field][0]
+            let refused = status == StatusCode::UNPROCESSABLE_ENTITY
+                && response["reason"] == "validation_failed"
+                && describe_status == StatusCode::NOT_FOUND
+                && response["errors"][field][0]
                     .as_str()
-                    .is_some_and(|error| error.contains(&reason)),
-                "{id}: {response}"
-            );
-            assert_eq!(
-                describe_status,
-                StatusCode::NOT_FOUND,
-                "{id}: {description}"
+                    .is_some_and(|error| error.contains(&reason));
+            assert_public_boundary(
+                id,
+                digest.as_deref(),
+                "workflow_input_refusal",
+                refused,
+                observed,
             );
         }
 
