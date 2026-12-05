@@ -1996,6 +1996,7 @@ where
         {
             return Err(authority::reject_reason(reason));
         }
+        Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), owner, body).await?;
         if !commit {
             tx.rollback().await?;
             return Ok(None);
