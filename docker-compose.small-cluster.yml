@@ -1,13 +1,6 @@
 name: durable-workflow-server-small-cluster
 
-x-server-image: &server-image ${DW_SMALL_CLUSTER_IMAGE:-durable-workflow/server-small-cluster:local}
-
-x-server-build: &server-build
-  context: .
-  args:
-    WORKFLOW_PACKAGE_SOURCE: ${WORKFLOW_PACKAGE_SOURCE:-}
-    WORKFLOW_PACKAGE_REF: ${WORKFLOW_PACKAGE_REF:-}
-    WORKFLOW_PACKAGE_COMMIT: ${WORKFLOW_PACKAGE_COMMIT:-}
+x-server-image: &server-image ${DW_SMALL_CLUSTER_IMAGE:?Set the PHP Server image used by the small-cluster smoke}
 
 x-server-environment: &server-environment
   APP_NAME: "Durable Workflow Server"
@@ -43,7 +36,6 @@ x-server-environment: &server-environment
 services:
   bootstrap:
     image: *server-image
-    build: *server-build
     command: ["server-bootstrap"]
     healthcheck:
       disable: true
@@ -56,7 +48,6 @@ services:
 
   server-a:
     image: *server-image
-    build: *server-build
     ports:
       - "${DW_SMALL_CLUSTER_SERVER_A_PORT:-18084}:8080"
     environment:
@@ -77,7 +68,6 @@ services:
 
   server-b:
     image: *server-image
-    build: *server-build
     ports:
       - "${DW_SMALL_CLUSTER_SERVER_B_PORT:-18085}:8080"
     environment:
@@ -98,7 +88,6 @@ services:
 
   queue-worker:
     image: *server-image
-    build: *server-build
     command: ["php", "artisan", "queue:work", "redis", "--sleep=1", "--tries=3", "--max-time=3600"]
     healthcheck:
       test: ["CMD", "server-process-healthcheck", "worker"]
@@ -120,7 +109,6 @@ services:
 
   scheduler:
     image: *server-image
-    build: *server-build
     init: true
     # Include an unscoped repair pass for remote SDK task queues.
     command: >-

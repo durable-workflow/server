@@ -167,7 +167,7 @@ fi
 
 server_image="$(compose images -q server)"
 if [ -z "$server_image" ]; then
-  printf 'Unable to resolve the built standalone server image.\n' >&2
+  printf 'Unable to resolve the running standalone server image.\n' >&2
   exit 1
 fi
 docker run --detach \

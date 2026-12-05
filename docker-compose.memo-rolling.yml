@@ -23,14 +23,14 @@ x-runtime-environment: &runtime-environment
 
 services:
   predecessor-bootstrap:
-    image: ${DW_MEMO_PREDECESSOR_IMAGE:-durableworkflow/server:2.0.0-rc.46}
+    image: &predecessor-image ${DW_MEMO_PREDECESSOR_IMAGE:-durableworkflow/server@sha256:cf48aa008adba6c17eaba348aeb3cf02f4bf5ed9f3d7319fe1fb43a09da69035}
     command: ["server-bootstrap"]
     environment:
       <<: *runtime-environment
       APP_VERSION: 2.0.0-rc.46
 
   predecessor:
-    image: ${DW_MEMO_PREDECESSOR_IMAGE:-durableworkflow/server:2.0.0-rc.46}
+    image: *predecessor-image
     ports: !override []
     environment:
       <<: *runtime-environment
@@ -45,14 +45,14 @@ services:
       retries: 30
 
   successor-bootstrap:
-    image: ${DW_MEMO_SUCCESSOR_IMAGE:-durable-workflow/server-memo-rolling:local}
+    image: &successor-image ${DW_MEMO_SUCCESSOR_IMAGE:?Set the PHP Server successor image}
     command: ["server-bootstrap"]
     environment:
       <<: *runtime-environment
       APP_VERSION: ${APP_VERSION:-2.11.8}
 
   successor:
-    image: ${DW_MEMO_SUCCESSOR_IMAGE:-durable-workflow/server-memo-rolling:local}
+    image: *successor-image
     ports: !override []
     environment:
       <<: *runtime-environment

@@ -32,7 +32,7 @@ class ServerPerfHarnessContractTest extends TestCase
 
     public function test_time_bounded_queue_worker_is_supervised_between_recycles(): void
     {
-        $compose = Yaml::parseFile(dirname(__DIR__, 2).'/docker-compose.php-source.yml');
+        $compose = Yaml::parseFile(dirname(__DIR__, 2).'/docker-compose.php.yml');
         $this->assertStringContainsString('--max-time=3600', $compose['services']['worker']['command']);
         $this->assertSame('unless-stopped', $compose['services']['worker']['restart']);
     }
@@ -264,7 +264,6 @@ class ServerPerfHarnessContractTest extends TestCase
             'DW_PERF_MAX_HEALTH_LATENCY_SECONDS: "3"',
             'DW_PERF_CONTROL_PLANE_INTERVAL_SECONDS: "5"',
             'DW_PERF_MAX_CONTROL_PLANE_LATENCY_SECONDS: "5"',
-            'DW_PERF_WORKFLOW_VERSION: ${{ steps.workflow.outputs.ref }}',
         ] as $needle) {
             $this->assertStringContainsString(
                 $needle,
