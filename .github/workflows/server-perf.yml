@@ -9,6 +9,8 @@ on:
       - "Dockerfile"
       - "bootstrap/app.php"
       - "docker-compose.php-source.yml"
+      - "docker-compose.php.yml"
+      - "tests/Fixtures/ServerParityBaselines/php-2.11.8.json"
       - "app/Support/ActivityRuntimeResultGate.php"
       - "app/Support/HistoryRetentionEnforcer.php"
       - "app/Support/BoundedMetricPolicy.php"
@@ -54,6 +56,7 @@ on:
       - "rust/src/runtime/http_request_metrics.rs"
       - "scripts/perf/**"
       - "scripts/ci/checkout-workflow-package-source.sh"
+      - "scripts/ci/pull-images.sh"
       - "scripts/benchmark/**"
       - "tests/Unit/BoundedGrowthPolicyTest.php"
       - "tests/Unit/BoundedMetricPolicyTest.php"
@@ -75,6 +78,8 @@ on:
       - "Dockerfile"
       - "bootstrap/app.php"
       - "docker-compose.php-source.yml"
+      - "docker-compose.php.yml"
+      - "tests/Fixtures/ServerParityBaselines/php-2.11.8.json"
       - "app/Support/ActivityRuntimeResultGate.php"
       - "app/Support/HistoryRetentionEnforcer.php"
       - "app/Support/BoundedMetricPolicy.php"
@@ -120,6 +125,7 @@ on:
       - "rust/src/runtime/http_request_metrics.rs"
       - "scripts/perf/**"
       - "scripts/ci/checkout-workflow-package-source.sh"
+      - "scripts/ci/pull-images.sh"
       - "scripts/benchmark/**"
       - "tests/Unit/BoundedGrowthPolicyTest.php"
       - "tests/Unit/BoundedMetricPolicyTest.php"
@@ -275,10 +281,6 @@ jobs:
       - name: Checkout server
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
 
-      - name: Resolve locked workflow package authority
-        id: workflow
-        run: php scripts/ci/resolve-workflow-package-authority.php
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c  # v4
 
@@ -300,7 +302,6 @@ jobs:
           DW_PERF_CONTROL_PLANE_INTERVAL_SECONDS: "5"
           DW_PERF_MYSQL_LOCK_DIAGNOSTICS: "1"
           DW_PERF_MAX_CONTROL_PLANE_LATENCY_SECONDS: "5"
-          DW_PERF_WORKFLOW_VERSION: ${{ steps.workflow.outputs.ref }}
           DW_PERF_MAX_SERVER_MEMORY_MB: "768"
           # 1,000 leased starts retain 2,000 binding/result keys. Leave 1,072
           # keys for empty/in-flight polls and the independent SDK canary.
@@ -325,7 +326,7 @@ jobs:
           DW_PERF_COMPOSE_PROJECT: server-perf-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
         run: |
           docker rm -f "${DW_PERF_COMPOSE_PROJECT}-prometheus" >/dev/null 2>&1 || true
-          docker compose -p "$DW_PERF_COMPOSE_PROJECT" -f docker-compose.php-source.yml \
+          docker compose -p "$DW_PERF_COMPOSE_PROJECT" -f docker-compose.php.yml \
             down -v --remove-orphans >/dev/null 2>&1 || true
 
       - name: Upload perf artifacts
