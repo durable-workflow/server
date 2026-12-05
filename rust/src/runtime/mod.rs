@@ -106,6 +106,7 @@ mod history_presentation;
 mod http;
 mod http_request_metrics;
 mod laravel_validation;
+mod lease_credentials;
 mod local_activities;
 mod prepared_local;
 mod memo_json;

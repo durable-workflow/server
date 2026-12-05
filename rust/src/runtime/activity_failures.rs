@@ -432,7 +432,7 @@ where
             });
         }
         Self::closed_run_outcome(&mut tx, &task, &body, reported).await?;
-        Self::fence(&task, &body)?;
+        Self::fence_credentialed(&mut tx, &task, &body).await?;
         let run_id = DB::string(&task, "workflow_run_id")?;
         let activity_id = DB::string(&attempt, "activity_execution_id")?;
         let activity =

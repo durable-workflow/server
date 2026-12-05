@@ -83,6 +83,7 @@ store_methods! {
             error["lease_owner"] = observed["lease_owner"].clone();
             return Err(worker(StatusCode::CONFLICT, error));
         }
+        Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), owner, &body).await?;
         if observed["can_continue"] != true {
             let mut response = observed;
             response["lease_renewed"] = json!(false);

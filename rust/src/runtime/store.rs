@@ -2774,6 +2774,18 @@ where
 
     pub(crate) async fn deregister(&self, worker_id: &str) -> Result<Value> {
         let mut tx = self.begin().await?;
+        // A worker whose requests carry its registration token is released
+        // only through the fenced route that checks it.
+        if Self::lease_credential_required(
+            &mut tx,
+            self.namespace.as_ref(),
+            worker_id,
+            super::lease_credentials::LeaseCredentialPolicy::configured(),
+        )
+        .await?
+        {
+            return Err(refuse(StatusCode::CONFLICT, "worker_deregistration_requires_registration_token"));
+        }
         let deleted = Self::query(
             "DELETE FROM workflow_worker_registrations WHERE worker_id=$1 AND namespace=$2",
         )
@@ -6248,7 +6260,7 @@ where
             });
         }
         Self::closed_run_outcome(tx, task, &body, "completed").await?;
-        Self::fence(task, &body)?;
+        Self::fence_credentialed(tx, task, &body).await?;
         let run_id = DB::string(task, "workflow_run_id")?;
         let activity_id = DB::string(&attempt, "activity_execution_id")?;
         let activity =
@@ -6701,6 +6713,7 @@ where
                 json!({"current_attempt":current}),
             ));
         }
+        Self::verify_lease_credential(tx, &DB::string(task, "namespace")?, lease_owner, body).await?;
         // Server #1181: a v2 continuation's carried claim fenced this owner's
         // registration moments ago under the same transition lock.
         if tx.fresh_lease_owner.as_deref() != Some(lease_owner)
@@ -6801,6 +6814,13 @@ where
             recovered = true;
         }
         Ok(recovered)
+    }
+
+    /// [`Self::fence`], then the lease owner's registration token
+    /// (`lease_credentials`).
+    pub(super) async fn fence_credentialed(tx: &mut Transaction<'_, DB>, task: &DB::Row, body: &Value) -> Result<()> {
+        Self::fence(task, body)?;
+        Self::verify_lease_credential(tx, &DB::string(task, "namespace")?, text(body, "lease_owner")?, body).await
     }
 
     pub(super) fn fence(task: &DB::Row, body: &Value) -> Result<()> {
