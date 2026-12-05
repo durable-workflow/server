@@ -43,7 +43,7 @@ class DisposableRunnerCleanupTest(unittest.TestCase):
             text=True, capture_output=True, timeout=5,
         )
         self.assertEqual(2, result.returncode)
-        self.assertIn("must be an exact durableworkflow/server sha256 digest", result.stderr)
+        self.assertIn("must be an exact published Server sha256 digest", result.stderr)
         self.assertNotIn("Creating disposable Vultr instance", result.stdout)
 
     def test_experimental_runtime_requires_fixed_published_tuple_before_provider_request(self):
