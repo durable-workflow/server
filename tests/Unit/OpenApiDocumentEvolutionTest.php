@@ -10,6 +10,7 @@ use Symfony\Component\Yaml\Yaml;
 use Tests\Support\OpenApiSchema;
 
 require_once dirname(__DIR__, 2).'/scripts/ci/OpenApiDocumentEvolution.php';
+require_once dirname(__DIR__).'/Support/OpenApiSchema.php';
 
 class OpenApiDocumentEvolutionTest extends TestCase
 {

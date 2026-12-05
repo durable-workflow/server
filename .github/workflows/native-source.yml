@@ -83,11 +83,14 @@ jobs:
       - name: Require versioned worker OpenAPI evolution
         run: bash scripts/ci/check-worker-openapi-reference.sh "$BASE_SHA"
 
+      - name: Run portable repository contracts without Laravel source
+        run: bash scripts/ci/portable-reference-contracts.sh
+
       - name: Check regression corpus policy against the exact base
         run: |
           python scripts/ci/validate-regression-corpus.py --base-ref "$BASE_SHA"
           python scripts/ci/test-regression-corpus-policy.py
 
-      - name: Remove the parser container
+      - name: Remove the reference containers
         if: always()
-        run: docker rm -f "$RESOURCE_SCOPE-parser" >/dev/null 2>&1 || true
+        run: docker rm -f "$RESOURCE_SCOPE-parser" "$RESOURCE_SCOPE-contracts" >/dev/null 2>&1 || true
