@@ -140,6 +140,9 @@ mod signal_rejection;
 mod cooperative_waits;
 #[path = "execution/scope_checkpoints.rs"]
 mod scope_checkpoints;
+#[cfg(debug_assertions)]
+#[path = "execution/sdk_behavior_flags.rs"]
+mod sdk_behavior_flags;
 #[path = "execution/child_policies.rs"]
 mod child_policies;
 #[path = "execution/definition_routing.rs"]

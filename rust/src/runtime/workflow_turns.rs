@@ -30,6 +30,8 @@ pub(super) enum Mode {
     Fixture,
     #[cfg(debug_assertions)]
     Negotiated,
+    #[cfg(debug_assertions)]
+    SdkBehaviorFlagsFixture,
     Rolling,
 }
 
@@ -51,7 +53,7 @@ impl Mode {
         match self {
             Self::Replay | Self::Rolling => true,
             #[cfg(debug_assertions)]
-            Self::Negotiated => true,
+            Self::Negotiated | Self::SdkBehaviorFlagsFixture => true,
             _ => false,
         }
     }
@@ -65,11 +67,19 @@ impl Mode {
         }
     }
 
+    pub(super) fn sdk_behavior_flags_fixture(self) -> bool {
+        match self {
+            #[cfg(debug_assertions)]
+            Self::SdkBehaviorFlagsFixture => true,
+            _ => false,
+        }
+    }
+
     pub(super) fn enrollment(self, stale_after: i64) -> Enrollment {
         match self {
             Self::Disabled | Self::Replay => Enrollment::Disabled,
             #[cfg(debug_assertions)]
-            Self::Fixture | Self::Negotiated => Enrollment::Always,
+            Self::Fixture | Self::Negotiated | Self::SdkBehaviorFlagsFixture => Enrollment::Always,
             Self::Rolling => Enrollment::ReadyCohort { stale_after },
         }
     }

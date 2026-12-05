@@ -46,6 +46,7 @@ mod capabilities_digest;
 mod cancellation_scopes;
 mod json_order;
 mod scope_checkpoint;
+mod sdk_behavior_flags;
 mod child_retries;
 mod child_summary;
 mod child_cancellation;

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Result, json_body, transaction::Transaction, workflow_turns::PortableOpenTurn};
+use super::{Result, json_body, sdk_behavior_flags, transaction::Transaction, workflow_turns::PortableOpenTurn};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +42,45 @@ pub(super) struct Invalid {
 
 fn invalid(rule: &'static str, message: &'static str) -> Invalid {
     Invalid { rule, message }
+}
+
+fn validate_sdk_behavior_flag_activations(history: &[Value], turns: &[Turn]) -> std::result::Result<(), Invalid> {
+    let bad_flags = || invalid(
+        "turns.invalid_sdk_behavior_flags",
+        "SDK behavior flag additions must be unique and committed within their recorded logical turn.",
+    );
+    let mut activated = BTreeSet::new();
+    let mut activation_turns = BTreeSet::new();
+    let mut terminal = false;
+    for event in history {
+        terminal |= matches!(event["type"].as_str(), Some("WorkflowCompleted" | "WorkflowFailed" | "WorkflowTimedOut"
+            | "WorkflowCancelled" | "WorkflowTerminated" | "WorkflowContinuedAsNew"));
+        if event["type"] != sdk_behavior_flags::ACTIVATED {
+            continue;
+        }
+        let position = event["sequence"].as_i64().ok_or_else(bad_flags)?;
+        let payload = &event["payload"];
+        let ordinal = payload["turn_sequence"].as_i64().ok_or_else(bad_flags)?;
+        let turn = ordinal.checked_sub(1).and_then(|index| usize::try_from(index).ok())
+            .and_then(|index| turns.get(index)).ok_or_else(bad_flags)?;
+        if terminal || payload["schema_version"] != 1
+            || payload["effective_history_sequence"] != position
+            || position <= turn.history_start_sequence
+            || !turn.history_end_sequence.is_some_and(|end| position <= end)
+            || !activation_turns.insert(ordinal)
+        {
+            return Err(bad_flags());
+        }
+
+        let flags = sdk_behavior_flags::ids(&payload["added_sdk_behavior_flags"])
+            .filter(|flags| !flags.is_empty()).ok_or_else(bad_flags)?;
+        for id in flags {
+            if !activated.insert(id) {
+                return Err(bad_flags());
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Projection {
@@ -156,6 +195,7 @@ impl Projection {
                 version,
             });
         }
+        validate_sdk_behavior_flag_activations(history, &turns)?;
         let digest = super::history_export::turn_projection_digest(bundle);
         if !bundle["dedupe_key"].as_str().is_some_and(|key| key.ends_with(&format!(":turns:{digest}"))) {
             return Err(invalid("turns.dedupe_mismatch", "The deduplication key must bind the logical turns and their input references."));
@@ -192,5 +232,85 @@ store_methods! {
             Self::bind_staged_patch_marker(tx, run_id, &marker.event_id, &marker.change_id, marker.version).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn turn(ordinal: i64, start: i64, end: Option<i64>) -> Turn {
+        Turn {
+            turn_sequence: ordinal,
+            history_start_sequence: start,
+            history_end_sequence: end,
+        }
+    }
+
+    fn activation(position: i64, ordinal: i64, flags: Value) -> Value {
+        json!({
+            "type": sdk_behavior_flags::ACTIVATED,
+            "sequence": position,
+            "payload": {
+                "schema_version": 1,
+                "turn_sequence": ordinal,
+                "effective_history_sequence": position,
+                "added_sdk_behavior_flags": flags,
+            }
+        })
+    }
+
+    #[test]
+    fn accepts_additions_at_their_recorded_positions_in_closed_turns() {
+        let turns = [turn(1, 2, Some(5)), turn(2, 7, Some(10)), turn(3, 12, None)];
+        let history = [
+            activation(4, 1, json!(["go.selector-order"])),
+            activation(10, 2, json!(["go.child-cancellation-order"])),
+        ];
+
+        assert!(validate_sdk_behavior_flag_activations(&history, &turns).is_ok());
+    }
+
+    #[test]
+    fn refuses_uncommitted_misplaced_and_invalid_activations() {
+        let turns = [turn(1, 2, Some(5)), turn(2, 7, Some(10)), turn(3, 12, None)];
+        let mut incorrect_position = activation(4, 1, json!(["go.selector-order"]));
+        incorrect_position["payload"]["effective_history_sequence"] = json!(5);
+        let mut unsupported_schema = activation(4, 1, json!(["go.selector-order"]));
+        unsupported_schema["payload"]["schema_version"] = json!(2);
+        for event in [
+            activation(13, 3, json!(["go.selector-order"])),
+            activation(2, 1, json!(["go.selector-order"])),
+            activation(6, 1, json!(["go.selector-order"])),
+            activation(4, 4, json!(["go.selector-order"])),
+            activation(4, 1, json!([])),
+            activation(4, 1, json!([" "])),
+            activation(4, 1, json!([5])),
+            incorrect_position,
+            unsupported_schema,
+        ] {
+            assert!(validate_sdk_behavior_flag_activations(&[event], &turns).is_err());
+        }
+    }
+
+    #[test]
+    fn refuses_a_duplicate_flag_or_a_second_activation_in_the_same_turn() {
+        let turns = [turn(1, 2, Some(6)), turn(2, 7, Some(10))];
+        let first = activation(4, 1, json!(["go.selector-order"]));
+        let duplicate = activation(9, 2, json!(["go.selector-order"]));
+        let same_turn = activation(5, 1, json!(["go.child-cancellation-order"]));
+
+        assert!(validate_sdk_behavior_flag_activations(&[first.clone(), duplicate], &turns).is_err());
+        assert!(validate_sdk_behavior_flag_activations(&[first, same_turn], &turns).is_err());
+    }
+
+    #[test]
+    fn refuses_an_activation_after_the_terminal_event() {
+        let turns = [turn(1, 2, Some(5))];
+        let terminal = json!({"type":"WorkflowCompleted","sequence":4});
+        let added = activation(5, 1, json!(["go.selector-order"]));
+        assert!(validate_sdk_behavior_flag_activations(&[terminal, added], &turns).is_err());
     }
 }

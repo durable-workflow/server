@@ -3885,6 +3885,10 @@ where
                         task_payload[CLAIM_CURSOR_KEY] = json!(cursor_key);
                         let manifest = DB::optional_document_row(&worker, "capability_manifest")?.unwrap_or(Value::Null);
                         self.bind_staged_patch_claim(tx, &mut task_payload, &manifest, worker_id).await?;
+                        if self.workflow_turn_mode.sdk_behavior_flags_fixture() {
+                            let effective = Self::effective_sdk_behavior_flags(tx, &run_id, &turn).await?;
+                            task_payload[super::sdk_behavior_flags::CLAIM_EFFECTIVE] = json!(effective);
+                        }
                         Some((turn, snapshot, cursor_key))
                     }
                     Claim::OtherWriter => continue,
@@ -4061,6 +4065,9 @@ where
                 claim["workflow_task_attempt"] = json!(attempt);
                 if let Some((turn, _, _)) = &tracked {
                     claim["workflow_task_turn"] = json!(turn);
+                    if self.workflow_turn_mode.sdk_behavior_flags_fixture() {
+                        claim[super::sdk_behavior_flags::EFFECTIVE] = task_payload[super::sdk_behavior_flags::CLAIM_EFFECTIVE].clone();
+                    }
                     let manifest = DB::optional_document_row(&worker, "capability_manifest")?.unwrap_or(Value::Null);
                     if let Some(state) = turn.patch_state(&manifest) {
                         claim["staged_workflow_patch_state"] = state;
@@ -4430,6 +4437,13 @@ where
             };
             let snapshot = cursor.snapshot;
             Self::write_workflow_turn_history_page(&mut tx, &run_id, &namespace, cursor, size, key, &mut response).await?;
+            // A refresh can move the history cutoff, but the effective
+            // flags are frozen at this claim's logical turn start.
+            if self.workflow_turn_mode.sdk_behavior_flags_fixture()
+                && let Some(effective) = payload.get(super::sdk_behavior_flags::CLAIM_EFFECTIVE)
+            {
+                response[super::sdk_behavior_flags::EFFECTIVE] = effective.clone();
+            }
             snapshot.write_budget(tx.history_budget, &mut response);
         } else {
             let after = super::http::decode_cursor(token.as_str());
@@ -4740,6 +4754,8 @@ where
         transaction: Option<Transaction<'static, DB>>,
         continuation_after: Option<i64>,
     ) -> Result<(Option<Transaction<'static, DB>>, Value)> {
+        use super::sdk_behavior_flags as flags;
+
         let protocol = polling.protocol;
         let transition_codec_for_streams = transition_codec.clone();
         let mut body = body;
@@ -4757,12 +4773,14 @@ where
             let member = body.as_object_mut().and_then(|fields| fields.remove("continuation_tail"));
             super::continuation_tail::parse(member.as_ref(), &body)?
         } else { None };
-        // A confirmation can be the only work of an ordinary completion.
+        let sdk_flags = flags::proposal(&body, self.workflow_turn_mode.sdk_behavior_flags_fixture()
+            && protocol == Some(super::workflow_turns::PROTOCOL_VERSION) && checkpoint.is_none() && transaction.is_none())?;
+        // A confirmation or a flag activation can advance a turn on its own.
         // Checkpoints still require commands of their own.
         let confirmation = super::condition_resolution_clock::confirmation(Some(&body))?;
         let commands = body["commands"]
             .as_array()
-            .filter(|commands| !commands.is_empty() || (checkpoint.is_none() && confirmation.is_some()))
+            .filter(|commands| !commands.is_empty() || (checkpoint.is_none() && (confirmation.is_some() || !sdk_flags.is_empty())))
             .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_commands"))?;
         let selection_handle = body.get("selection_handle");
         let selection_waiting = if let Some(handle) = selection_handle {
@@ -4976,8 +4994,10 @@ where
             };
             let mut response = json!({"task_id": task_id, "run_id": run_id, "run_status": run_status, "workflow_task_attempt": body["workflow_task_attempt"],
                 "outcome": "completed", "recorded": false, "reason": "already_completed", "created_task_ids": created});
-            if let Some(successor) = completion.get("carried_workflow_task_turn") {
-                response["carried_workflow_task_turn"] = successor.clone();
+            for field in ["carried_workflow_task_turn", flags::RECEIPT_ACTIVATION] {
+                if let Some(value) = completion.get(field) {
+                    response[field] = value.clone();
+                }
             }
             // The original tail is not kept, so the worker does not speculate
             // on the activity that completion leased.
@@ -5115,7 +5135,7 @@ where
         // the worker's first write, its local activities' exact events and
         // rows (other commands at one event) must fit the limits; then the
         // rest of the completion runs under the history meter.
-        let (mut events, mut rows) = (0usize, 0usize);
+        let (mut events, mut rows) = if sdk_flags.is_empty() { (0usize, 0usize) } else { (1, 2) };
         for index in 0..commands.len() {
             let (command_events, command_rows) = match local.get(&index) {
                 Some(record) => record.budget(),
@@ -5165,6 +5185,17 @@ where
             }
         }
         let task_payload = DB::document_row(&task, "payload")?;
+        let turn = task_payload[super::workflow_turns::CLAIM_ORDINAL].as_i64();
+        let flag_writer = if sdk_flags.is_empty() {
+            None
+        } else {
+            let unavailable = || refuse(StatusCode::CONFLICT, "sdk_behavior_flags_unavailable");
+            let effective = flags::ids(&task_payload[flags::CLAIM_EFFECTIVE]).ok_or_else(unavailable)?;
+            if !sdk_flags.is_disjoint(&effective) {
+                return Err(refuse(StatusCode::CONFLICT, "sdk_behavior_flag_already_active"));
+            }
+            Some(turn.ok_or_else(unavailable)?)
+        };
         if Self::cancellation_request(&run)?.is_some()
             && commands.iter().any(|command| {
                 !matches!(
@@ -5219,6 +5250,18 @@ where
         if let Some(handle) = selection_handle.filter(|_| !selection_waiting) {
             Self::record_child_selection_await(&mut tx, &run_id, task_id, handle).await?;
         }
+        // Record inside the emitting turn, before any terminal command and
+        // before a successor can claim the committed history. Later errors
+        // roll this back along with the rest of the completion.
+        let activation = if let Some(ordinal) = flag_writer {
+            let position = Self::allocate_history_sequence(&mut tx, &run_id).await?;
+            let payload = json!({"schema_version":1,"turn_sequence":ordinal,
+                "effective_history_sequence":position,"added_sdk_behavior_flags":sdk_flags});
+            Self::record_allocated(&mut tx, &run_id, position, flags::ACTIVATED, payload.clone(), Some(task_id), None, None, false).await?;
+            Some(payload)
+        } else {
+            None
+        };
         // Published parseCommands applies every other command first, whatever
         // the terminal command's position in the batch.
         let start_turn = std::sync::Mutex::new(None);
@@ -5386,7 +5429,6 @@ where
             self.record_stream_completion(&mut tx, &stream_instance, &run_id, task_id, &streams, transition_codec_for_streams, limits)
                 .await?;
         }
-        let turn = task_payload[super::workflow_turns::CLAIM_ORDINAL].as_i64();
         if let Some(ordinal) = turn {
             Self::advance_workflow_turn(&mut tx, &run_id, ordinal, task_id).await?;
         }
@@ -5425,7 +5467,11 @@ where
         // answer. Completion replay cannot grant or revive a carried lease.
         let successor = match &carried_workflow {
             super::carried_polls::Outcome::Leased(task) => task.get("workflow_task_turn").map(|turn| {
-                json!({"run_id":task["run_id"], "workflow_task_turn":turn})
+                let mut snapshot = json!({"run_id":task["run_id"], "workflow_task_turn":turn});
+                if let Some(effective) = task.get(flags::EFFECTIVE) {
+                    snapshot[flags::EFFECTIVE] = effective.clone();
+                }
+                snapshot
             }),
             _ => None,
         };
@@ -5435,6 +5481,9 @@ where
         if let Some(snapshot) = &successor {
             receipt["carried_workflow_task_turn"] = snapshot.clone();
         }
+        if let Some(payload) = &activation {
+            receipt[flags::RECEIPT_ACTIVATION] = payload.clone();
+        }
         Self::record_completion(&mut tx, task_id, &json!({COMPLETION_RECEIPT: receipt})).await?;
         let transaction = if deferred { Some(tx) } else {
             tx.commit().await?;
@@ -5443,6 +5492,7 @@ where
         };
         let mut response = json!({"task_id": task_id, "run_id": run_id, "run_status": run_status, "workflow_task_attempt": body["workflow_task_attempt"], "outcome": "completed", "recorded": true, "reason": null, "created_task_ids": created});
         if let Some(snapshot) = successor { response["carried_workflow_task_turn"] = snapshot; }
+        if let Some(payload) = activation { response[flags::RECEIPT_ACTIVATION] = payload; }
         if let Some(tail) = tail { response["continuation_tail"] = tail.answer(); }
         if let Some(poll) = carried.activity_response()? { response["activity_poll"] = poll; }
         if let Some(poll) = carried_workflow.workflow_response(workflow_poll.as_ref())? { response["workflow_poll"] = poll; }
@@ -6942,6 +6992,21 @@ where
         command_snapshot: bool,
     ) -> Result<String> {
         let sequence = Self::allocate_history_sequence(tx, run_id).await?;
+        Self::record_allocated(tx, run_id, sequence, event_type, payload, task_id, command_id, recorded_at, command_snapshot).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_allocated(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        sequence: i64,
+        event_type: &str,
+        payload: Value,
+        task_id: Option<&str>,
+        command_id: Option<&str>,
+        recorded_at: Option<DateTime<Utc>>,
+        command_snapshot: bool,
+    ) -> Result<String> {
         let recorded_at = recorded_at.unwrap_or_else(now);
         let mut payload = payload;
         // `WorkflowHistoryEvent::record`: an event PHP records with its task
