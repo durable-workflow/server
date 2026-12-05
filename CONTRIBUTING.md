@@ -32,8 +32,9 @@ A wire-codec defect needs a Native counterfactual manifest under
 fixture and each changed, pre-existing Rust boundary. The official adapter
 submits the fixture through the public API. Qualification runs the exact
 candidate, the target revision, and a candidate with one claimed boundary
-reverted at a time. The candidate must pass. The target revision and each
-single-boundary reversion must reach the fixture assertion and fail it.
+reverted at a time. Each run records the fixture's wire digest and the outcome
+of its named public HTTP assertion. The assertion must pass on the candidate
+and fail on the target revision and each single-boundary reversion.
 [Native codec proof schema](https://github.com/durable-workflow/.github/blob/main/regression-corpus/native-server-codec-counterfactual-schema.json)
 
 The historical PHP proof manifests retain their original fixture and source

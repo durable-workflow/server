@@ -19,6 +19,11 @@ FIXTURE_INVENTORY = "regression-corpus-policy.json"
 FIXTURE_PATH = re.compile(r"tests/Fixtures/CodecRegression/[a-z0-9][a-z0-9_-]*\.json")
 BOUNDARY_PATH = re.compile(r"rust/src/(?:[a-z_][a-z0-9_]*/)*[a-z_][a-z0-9_]*\.rs")
 SHA = re.compile(r"[a-f0-9]{40}")
+ASSERTION_RECEIPT = "durable-workflow-native-codec-assertion/v1:"
+PUBLIC_ASSERTIONS = {
+    "round_trip": "workflow_input_envelope",
+    "decode_reject": "workflow_input_refusal",
+}
 
 
 def git(root, *args):
@@ -33,7 +38,26 @@ def archive(root, revision, destination):
             source.extractall(destination, filter="data")
 
 
-def run_case(tree, target, fixture, token, should_pass):
+def verify_assertion_result(result, label, receipt, should_pass):
+    outcome = "pass" if should_pass else "fail"
+    report = "test result: ok. 1 passed; 0 failed;" if should_pass else "test result: FAILED. 0 passed; 1 failed;"
+    lines = result.stdout.splitlines()
+    receipts = [line for line in lines if line.startswith(ASSERTION_RECEIPT)]
+    reports = [line for line in lines if line.startswith("test result: ")]
+    if (
+        result.returncode != (0 if should_pass else 101)
+        or receipts != [f"{receipt}:{outcome}"]
+        or len(reports) != 1
+        or not reports[0].startswith(report)
+    ):
+        raise ValueError(
+            f"unexpected proof result for {label}; expected {receipt}:{outcome}\n"
+            + "\n".join(lines[-24:])
+        )
+    return outcome
+
+
+def run_case(tree, target, fixture, receipt, should_pass):
     environment = {**os.environ, "DW_NATIVE_CODEC_PROOF_FIXTURE": fixture, "CARGO_INCREMENTAL": "0"}
     # Cargo can reuse a workspace binary across archived snapshots. Refresh
     # the Server package for each revision while keeping built dependencies.
@@ -48,10 +72,7 @@ def run_case(tree, target, fixture, token, should_pass):
         cwd=tree / "rust", env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, timeout=1200,
     )
-    report = f"test result: {'ok. 1 passed; 0 failed' if should_pass else 'FAILED. 0 passed; 1 failed'};"
-    if result.returncode != (0 if should_pass else 101) or report not in result.stdout or token not in result.stdout:
-        raise ValueError(f"unexpected proof result for {tree.name}\n" + "\n".join(result.stdout.splitlines()[-24:]))
-    return "pass" if should_pass else "fail"
+    return verify_assertion_result(result, tree.name, receipt, should_pass)
 
 
 def verify(root, base, candidate, fixture, boundaries, target, fetch=False):
@@ -67,7 +88,10 @@ def verify(root, base, candidate, fixture, boundaries, target, fetch=False):
     fixture_data = git(root, "show", f"{candidate}:{fixture}")
     case = json.loads(fixture_data)
     wire_digest = hashlib.sha256(base64.b64decode(case["framing"]["wire_base64"], validate=True)).hexdigest()
-    token = f"durable-workflow-native-codec-proof/v1:{case['id']}:{wire_digest}"
+    assertion = PUBLIC_ASSERTIONS.get(case["failure_policy"]["operation"])
+    if assertion is None:
+        raise ValueError("the fixture must select a supported public codec assertion")
+    receipt = f"{ASSERTION_RECEIPT}{case['id']}:{wire_digest}:{assertion}"
     inventory = git(root, "show", f"{candidate}:{FIXTURE_INVENTORY}")
     adapter = git(root, "show", f"{base}:{ADAPTER}")
     if adapter != git(root, "show", f"{candidate}:{ADAPTER}"):
@@ -100,8 +124,9 @@ def verify(root, base, candidate, fixture, boundaries, target, fetch=False):
             if boundary is not None:
                 (tree / boundary).write_bytes(previous[boundary])
             receipts[label] = {"revision": revision, "reverted_boundary": boundary,
-                               "result": run_case(tree, target, fixture, token, label == "candidate")}
-    return {"base": base, "candidate": candidate, "fixture": fixture, "wire_sha256": wire_digest, "runs": receipts}
+                               "result": run_case(tree, target, fixture, receipt, label == "candidate")}
+    return {"base": base, "candidate": candidate, "fixture": fixture,
+            "wire_sha256": wire_digest, "assertion": assertion, "runs": receipts}
 
 
 def main():
