@@ -1,9 +1,7 @@
-#!/usr/bin/env python3
-"""Run the installed Go staged-patch fixture against a disposable Native Server."""
+"""Shared published-artifact setup for Go replay fixtures."""
 
 import argparse
 from datetime import datetime, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -24,9 +22,7 @@ SERVER = (
 SERVER_VERSION = "3.38.1"
 SERVER_REVISION = "23b3deedae07e21cbc6097211bc5e88421f9e9db"
 SDK = "go.durable-workflow.com/sdk"
-VERSIONS = ("v0.3.1", "v0.4.0")
-CHANGE_ID = "fixture.version-marker"
-OWNER_LABEL = "org.durable-workflow.go-version-marker"
+OWNER_LABEL = "org.durable-workflow.go-replay"
 HERE = Path(__file__).resolve().parent
 
 
@@ -65,14 +61,14 @@ def mount(path, target, readonly=False):
     return f"type=bind,src={path},dst={target}" + (",readonly" if readonly else "")
 
 
-def build(root, name):
+def build(root, name, versions):
     sums = (HERE / "go.sum").read_text().splitlines()
     installed = {}
-    for version in VERSIONS:
+    for version in versions:
         project = root / version
         project.mkdir()
-        for file in ("go.mod", "go.sum", "main.go"):
-            shutil.copyfile(HERE / file, project / file)
+        for source in (HERE / "go.mod", HERE / "go.sum", *HERE.glob("*.go")):
+            shutil.copyfile(source, project / source.name)
         module = project / "go.mod"
         module.write_text(module.read_text().replace(f"{SDK} v0.4.0", f"{SDK} {version}"))
         executable = f"/build/{version}/fixture"
@@ -95,9 +91,10 @@ def build(root, name):
     return installed
 
 
-def api(env, path):
-    req = Request(env["DW_ENDPOINT"] + path, headers={
+def api(env, path, data=None):
+    req = Request(env["DW_ENDPOINT"] + path, data=data, headers={
         "Authorization": "Bearer " + env["DW_AUTH_TOKEN"],
+        "Content-Type": "application/json",
         "X-Namespace": "default",
         "X-Durable-Workflow-Control-Plane-Version": "2",
     })
@@ -117,76 +114,28 @@ def wait_for_server(env):
     raise RuntimeError("Native Server failed to start")
 
 
-def record_export(result, env, queue, run, file):
-    raw = api(env, f"/api/workflows/{queue}/runs/{run}/history/export?schema_version=3")
-    (result / file).write_bytes(raw)
-    doc = json.loads(raw)
-    check(doc["schema"] == "durable-workflow.v2.history-export" and doc["schema_version"] == 3,
-          f"{queue}: expected portable schema 3 export")
-    check(doc["workflow"]["run_id"] == run and doc["workflow"]["instance_id"] == queue
-          and doc["workflow"]["workflow_type"] == CHANGE_ID, f"{queue}: unexpected exported workflow")
-    return doc, hashlib.sha256(raw).hexdigest()
-
-
-def run_lane(name, root, result, env, direction, writer, reader, branch):
-    queue = f"version-marker-{direction}-{branch}"
-    print(f"Running {queue} with {writer} → {reader}", flush=True)
-    cell = result / queue
-    cell.mkdir()
-    run = command(str(root / writer / "fixture"), "write", queue, branch, env=env)
-    checkpoint, checkpoint_sha = record_export(cell, env, queue, run, "checkpoint.json")
-    events = checkpoint["history_events"]
-    markers = [event for event in events if event["type"] == "VersionMarkerRecorded"]
-    waits = [event for event in events if event["type"] == "SignalWaitOpened"]
-    check(not checkpoint["history_complete"] and len(markers) == len(waits) == 1
-          and markers[0]["sequence"] < waits[0]["sequence"]
-          and checkpoint["workflow"]["status"] == "waiting", f"{queue}: invalid writer checkpoint")
-    payload = markers[0]["payload"]
-    expected = {"change_id": CHANGE_ID, "version": -1 if branch == "legacy" else 1,
-                "min_supported": -1, "max_supported": 1, "sequence": 1, "staged_workflow_patch": True}
-    check(all(payload.get(key) == val for key, val in expected.items()), f"{queue}: wrong version marker")
-
-    live = command(str(root / reader / "fixture"), "resume", queue, branch, run, env=env)
-    check(live == branch, f"{queue}: unexpected resumed branch")
-    history, history_sha = record_export(cell, env, queue, run, "history.json")
-    final = history["history_events"]
-    tail = [event["type"] for event in final[len(events):]]
-    check(final[:len(events)] == events and tail.count("SignalApplied") == 1
-          and "VersionMarkerRecorded" not in tail and tail[-1:] == ["WorkflowCompleted"]
-          and history["history_complete"] and history["workflow"]["status"] == "completed",
-          f"{queue}: cold reader changed the replay history")
-
-    docker_run(
-        name, "--network", "none", "--read-only", "--memory", "256m",
-        "--mount", mount(root / reader / "fixture", "/fixture", readonly=True),
-        "--mount", mount(cell / "history.json", "/history.json", readonly=True),
-        GO, "/fixture", "offline", "/history.json", role="offline",
-    )
-    return {
-        "direction": direction, "writer": writer, "reader": reader, "marker": expected,
-        "run_id": run, "checkpoint_sha256": checkpoint_sha, "history_sha256": history_sha,
-        "terminal_sequence": final[-1]["sequence"], "live_result": live, "offline_replay": "pass",
-    }
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def result_directory(description):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--result-dir", type=Path, required=True)
     result = parser.parse_args().result_dir.resolve()
     check(platform.system() == "Linux" and platform.machine() == "x86_64",
           "this fixture uses the linux/amd64 release image and requires an x86-64 Linux host")
     result.mkdir(parents=True, exist_ok=True)
     check(not any(result.iterdir()), "result directory must be empty")
+    return result
+
+
+def run_published_fixture(result, fixture, versions, qualify):
     scope = os.environ.get("DW_JOB_RESOURCE_PREFIX", "")
     check(not scope or re.fullmatch(r"[A-Za-z0-9_.-]{1,54}", scope), "invalid Docker resource scope")
-    name = f"server-go-version-marker-{scope + '-' if scope else ''}{secrets.token_hex(4)}"
+    name = f"server-go-{fixture}-{scope + '-' if scope else ''}{secrets.token_hex(4)}"
     env = dict(os.environ, DW_AUTH_TOKEN=secrets.token_urlsafe(32))
     started = datetime.now(timezone.utc).isoformat()
 
     with tempfile.TemporaryDirectory(prefix=name + "-") as work:
         root = Path(work)
         try:
-            installed = build(root, name)
+            installed = build(root, name, versions)
             server = docker_run(
                 name, "--read-only", "--memory", "768m", "-p", "127.0.0.1::8080",
                 "--tmpfs", "/app/database:uid=1000,gid=1000,mode=0750,size=64m",
@@ -203,23 +152,14 @@ def main():
                 '{{index .Config.Labels "org.opencontainers.image.revision"}}',
             )
             check(revision == SERVER_REVISION, "unexpected Native Server source revision")
-            cases = [
-                run_lane(name, root, result, env, direction, writer, reader, branch)
-                for direction, (writer, reader) in (("upgrade", VERSIONS), ("rollback", VERSIONS[::-1]))
-                for branch in ("legacy", "patched")
-            ]
+            outcomes = qualify(name, root, result, env)
         finally:
             cleanup(name)
 
     receipt = {
-        "fixture": "go-version-marker", "verdict": "pass", "started_at": started,
+        "fixture": f"go-{fixture}", "started_at": started,
         "finished_at": datetime.now(timezone.utc).isoformat(), "platform": "linux/amd64",
         "server": {"image": SERVER, "version": SERVER_VERSION, "revision": SERVER_REVISION},
-        "builder_image": GO, "installed": installed, "cases": cases, "cleanup": "pass",
+        "builder_image": GO, "installed": installed, "cleanup": "pass", **outcomes,
     }
     (result / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
-    print(f"Passed all four Go version-marker cases. Evidence in {result}")
-
-
-if __name__ == "__main__":
-    main()
