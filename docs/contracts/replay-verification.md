@@ -235,9 +235,11 @@ before resuming, so the run must follow its recorded decision. Each
 reader also replays the completed portable export with networking
 disabled.
 
-The receipt and per-case checkpoint and terminal exports document this
-family. The Go roster entry, cross-runtime readers, and the shared
-golden-history corpus are tracked in [Server #1476](https://github.com/durable-workflow/server/issues/1476).
+The Published Go replay workflow runs on pull requests that change the
+fixture and on manual dispatch. It retains the receipt and per-case
+checkpoint and terminal exports. The Go roster entry, cross-runtime
+readers, and the shared golden-history corpus are tracked in
+[Server #1476](https://github.com/durable-workflow/server/issues/1476).
 
 ### Aggregate verdict
 
