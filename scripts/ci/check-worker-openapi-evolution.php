@@ -6,17 +6,17 @@ declare(strict_types=1);
 use DurableWorkflow\Server\Ci\OpenApiDocumentEvolution;
 use Symfony\Component\Yaml\Yaml;
 
-require __DIR__.'/OpenApiDocumentEvolution.php';
+require_once __DIR__.'/OpenApiDocumentEvolution.php';
 
 if (($argv[1] ?? null) === '--files') {
     if ($argc !== 4) {
-        throw new RuntimeException('Usage: check-worker-openapi-evolution.php --files PREVIOUS CANDIDATE');
+        throw new InvalidArgumentException('Usage: check-worker-openapi-evolution.php --files PREVIOUS CANDIDATE');
     }
-    require '/app/vendor/autoload.php';
+    require_once '/app/vendor/autoload.php';
     $previousSource = file_get_contents($argv[2]);
     $candidateSource = file_get_contents($argv[3]);
 } else {
-    require dirname(__DIR__, 2).'/vendor/autoload.php';
+    require_once dirname(__DIR__, 2).'/vendor/autoload.php';
     $specPath = 'resources/platform-protocol-specs/worker-protocol-api.openapi.yaml';
     $baseRef = $argv[1] ?? 'HEAD^';
     if (preg_match('/^[A-Za-z0-9][A-Za-z0-9._\/-]*(?:\^)?$/', $baseRef) !== 1) {
@@ -28,7 +28,7 @@ if (($argv[1] ?? null) === '--files') {
 }
 
 if ($previousSource === false || $candidateSource === false) {
-    throw new RuntimeException('Could not read both worker OpenAPI documents.');
+    throw new UnexpectedValueException('Could not read both worker OpenAPI documents.');
 }
 
 $previous = Yaml::parse($previousSource);
