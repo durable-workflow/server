@@ -26,6 +26,7 @@ on:
       - scripts/ci/sdk-adapter-cache-key.sh
       - tests/Unit/NativeDebugArtifactTest.mjs
       - config/dw-contract.php
+      - resources/server-environment-contract.json
       - resources/platform-protocol-specs/carried-poll-v1-vectors.json
       - resources/platform-protocol-specs/workflow-task-completion-limits-v1-vectors.json
       - resources/platform-protocol-specs/command-key-legacy-v1-vectors.json
@@ -2608,6 +2609,7 @@ jobs:
           TLS_TEST_ROOT: ${{ runner.temp }}/dw-server-tls-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
         run: |
           set -euo pipefail
+          python3 scripts/ci/test_database_tls_cleanup.py
           bash scripts/conformance/native-database-tls.sh rust-target/debug/durable-workflow-server \
             | tee parity-evidence/native-database-tls.jsonl
       - name: Retire Native database TLS fixtures

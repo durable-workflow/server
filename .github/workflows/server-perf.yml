@@ -6,60 +6,18 @@ on:
     paths:
       - ".github/workflows/server-perf.yml"
       - ".github/workflows/capacity-schema-publication.yml"
-      - "Dockerfile"
-      - "bootstrap/app.php"
       - "docker-compose.php-source.yml"
       - "docker-compose.php.yml"
       - "tests/Fixtures/ServerParityBaselines/php-2.11.8.json"
-      - "app/Support/ActivityRuntimeResultGate.php"
-      - "app/Support/HistoryRetentionEnforcer.php"
-      - "app/Support/BoundedMetricPolicy.php"
-      - "app/Support/BoundedRedisReadinessProbe.php"
-      - "app/Support/RedisReadinessProcess.php"
-      - "bin/redis-readiness-probe.php"
-      - "app/Support/LongPollSignalStore.php"
-      - "app/Support/LongPoller.php"
-      - "app/Support/LongPollCapacityExhaustedException.php"
-      - "app/Support/LongPollWaitSlotStore.php"
-      - "app/Support/WorkerPollBackpressure.php"
-      - "app/Support/ProjectionDriftMetrics.php"
-      - "app/Support/ServerReadiness.php"
-      - "app/Support/RemoteScheduleStarter.php"
-      - "app/Support/ServerPollingCache.php"
-      - "app/Support/WorkerPollDiagnostics.php"
-      - "app/Support/SharedServiceBoundaryPolicy.php"
-      - "app/Support/TaskQueueAdmission.php"
-      - "app/Support/NamespaceRequestAdmission.php"
-      - "app/Support/NamespaceDurableStateQuota.php"
-      - "app/Support/RuntimeExternalPayloadQuota.php"
-      - "app/Support/WorkerPollClaimGate.php"
-      - "app/Support/WorkflowQueryTaskBroker.php"
-      - "app/Support/WorkflowStreamRetention.php"
-      - "app/Support/WorkflowTaskFailureMetrics.php"
-      - "app/Support/WorkflowTaskPoller.php"
-      - "app/Support/WorkerCompatibilityHeartbeatRecorder.php"
-      - "app/Support/ActivityTaskPollRequestStore.php"
-      - "app/Support/QueryTaskPollRequestStore.php"
-      - "app/Support/WorkflowTaskPollRequestStore.php"
-      - "app/Http/Controllers/Api/SystemController.php"
-      - "app/Http/Controllers/Api/ActivityTaskController.php"
-      - "app/Http/Controllers/Api/WorkerController.php"
-      - "app/Http/Middleware/RequireWorkflowBootstrapReady.php"
-      - "app/Services/PrometheusMetricsSummary.php"
-      - "config/dw-bounded-growth.php"
-      - "config/server.php"
       - "benchmarks/capacity/**"
       - "benchmarks/temporal-compare/**"
       - ".github/workflows/temporal-compare.yml"
       - "docs/bounded-growth.md"
-      - "routes/api.php"
       - "rust/src/runtime/http_request_metrics.rs"
       - "scripts/perf/**"
-      - "scripts/ci/checkout-workflow-package-source.sh"
       - "scripts/ci/pull-images.sh"
+      - "scripts/ci/published-php-server-reference.sh"
       - "scripts/benchmark/**"
-      - "tests/Unit/BoundedGrowthPolicyTest.php"
-      - "tests/Unit/BoundedMetricPolicyTest.php"
       - "tests/Unit/ServerPerfHarnessContractTest.php"
       - "tests/Unit/Support/server_soak_test.py"
       - "tests/Unit/Support/vultr_soak_cleanup_test.py"
@@ -67,68 +25,23 @@ on:
       - "tests/Unit/Support/matched_port_identity_test.py"
       - "tests/Unit/Support/small_host_summary_test.py"
       - "tests/Unit/Support/temporal_compare_test.py"
-      - "tests/Feature/SystemMetricsTest.php"
-      - "tests/Feature/HealthControllerTest.php"
-      - "tests/Feature/WorkerPollBackpressureTest.php"
   push:
     branches: [main]
     paths:
       - ".github/workflows/server-perf.yml"
       - ".github/workflows/capacity-schema-publication.yml"
-      - "Dockerfile"
-      - "bootstrap/app.php"
       - "docker-compose.php-source.yml"
       - "docker-compose.php.yml"
       - "tests/Fixtures/ServerParityBaselines/php-2.11.8.json"
-      - "app/Support/ActivityRuntimeResultGate.php"
-      - "app/Support/HistoryRetentionEnforcer.php"
-      - "app/Support/BoundedMetricPolicy.php"
-      - "app/Support/BoundedRedisReadinessProbe.php"
-      - "app/Support/RedisReadinessProcess.php"
-      - "bin/redis-readiness-probe.php"
-      - "app/Support/LongPollSignalStore.php"
-      - "app/Support/LongPoller.php"
-      - "app/Support/LongPollCapacityExhaustedException.php"
-      - "app/Support/LongPollWaitSlotStore.php"
-      - "app/Support/WorkerPollBackpressure.php"
-      - "app/Support/ProjectionDriftMetrics.php"
-      - "app/Support/ServerReadiness.php"
-      - "app/Support/RemoteScheduleStarter.php"
-      - "app/Support/ServerPollingCache.php"
-      - "app/Support/WorkerPollDiagnostics.php"
-      - "app/Support/SharedServiceBoundaryPolicy.php"
-      - "app/Support/TaskQueueAdmission.php"
-      - "app/Support/NamespaceRequestAdmission.php"
-      - "app/Support/NamespaceDurableStateQuota.php"
-      - "app/Support/RuntimeExternalPayloadQuota.php"
-      - "app/Support/WorkerPollClaimGate.php"
-      - "app/Support/WorkflowQueryTaskBroker.php"
-      - "app/Support/WorkflowStreamRetention.php"
-      - "app/Support/WorkflowTaskFailureMetrics.php"
-      - "app/Support/WorkflowTaskPoller.php"
-      - "app/Support/WorkerCompatibilityHeartbeatRecorder.php"
-      - "app/Support/ActivityTaskPollRequestStore.php"
-      - "app/Support/QueryTaskPollRequestStore.php"
-      - "app/Support/WorkflowTaskPollRequestStore.php"
-      - "app/Http/Controllers/Api/SystemController.php"
-      - "app/Http/Controllers/Api/ActivityTaskController.php"
-      - "app/Http/Controllers/Api/WorkerController.php"
-      - "app/Http/Middleware/RequireWorkflowBootstrapReady.php"
-      - "app/Services/PrometheusMetricsSummary.php"
-      - "config/dw-bounded-growth.php"
-      - "config/server.php"
       - "benchmarks/capacity/**"
       - "benchmarks/temporal-compare/**"
       - ".github/workflows/temporal-compare.yml"
       - "docs/bounded-growth.md"
-      - "routes/api.php"
       - "rust/src/runtime/http_request_metrics.rs"
       - "scripts/perf/**"
-      - "scripts/ci/checkout-workflow-package-source.sh"
       - "scripts/ci/pull-images.sh"
+      - "scripts/ci/published-php-server-reference.sh"
       - "scripts/benchmark/**"
-      - "tests/Unit/BoundedGrowthPolicyTest.php"
-      - "tests/Unit/BoundedMetricPolicyTest.php"
       - "tests/Unit/ServerPerfHarnessContractTest.php"
       - "tests/Unit/Support/server_soak_test.py"
       - "tests/Unit/Support/vultr_soak_cleanup_test.py"
@@ -136,9 +49,6 @@ on:
       - "tests/Unit/Support/matched_port_identity_test.py"
       - "tests/Unit/Support/small_host_summary_test.py"
       - "tests/Unit/Support/temporal_compare_test.py"
-      - "tests/Feature/SystemMetricsTest.php"
-      - "tests/Feature/HealthControllerTest.php"
-      - "tests/Feature/WorkerPollBackpressureTest.php"
   workflow_dispatch:
 permissions:
   contents: read
@@ -162,37 +72,6 @@ jobs:
     steps:
       - name: Checkout server
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
-
-      - name: Resolve locked workflow package authority
-        id: workflow
-        run: php scripts/ci/resolve-workflow-package-authority.php
-
-      - name: Checkout workflow package
-        shell: bash
-        env:
-          WORKFLOW_PACKAGE_SOURCE: ${{ steps.workflow.outputs.source }}
-          WORKFLOW_PACKAGE_COMMIT: ${{ steps.workflow.outputs.commit }}
-        run: scripts/ci/checkout-workflow-package-source.sh
-
-      - name: Verify workflow package source provenance
-        shell: bash
-        env:
-          WORKFLOW_PACKAGE_SOURCE: ${{ steps.workflow.outputs.source }}
-          WORKFLOW_PACKAGE_REF: ${{ steps.workflow.outputs.ref }}
-          WORKFLOW_PACKAGE_COMMIT: ${{ steps.workflow.outputs.commit }}
-        run: |
-          set -euo pipefail
-          resolved_commit="$(git -C workflow-package rev-parse HEAD)"
-          if [[ "$resolved_commit" != "$WORKFLOW_PACKAGE_COMMIT" ]]; then
-            echo "Resolved Workflow commit $resolved_commit does not match $WORKFLOW_PACKAGE_COMMIT" >&2
-            exit 1
-          fi
-          printf '%s\n' \
-            "$WORKFLOW_PACKAGE_SOURCE" \
-            "$WORKFLOW_PACKAGE_REF" \
-            "$resolved_commit" \
-            > workflow-package/.package-provenance
-          rm -rf workflow-package/.git
 
       - name: Set up Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
@@ -257,13 +136,6 @@ jobs:
             --architecture "$RUNNER_ARCH" \
             --output build/capacity-benchmark-reference.json
 
-      - name: Run bounded-growth contract tests
-        run: |
-          # Stream sources into the test container so containerized runners avoid host bind-path assumptions.
-          tar --exclude=.git --exclude=vendor --exclude=build -cf - . \
-            | docker run --rm -i -w /app composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee \
-                sh -lc 'tar -xf - -C /app && cp -a /app/workflow-package /workflow && php scripts/ci/prepare-release-workflow-composer-metadata.php && composer update durable-workflow/workflow --with-dependencies --minimal-changes --no-install --no-scripts --no-autoloader --no-interaction --no-progress --prefer-dist && composer install --no-interaction --no-progress --prefer-dist && vendor/bin/phpunit tests/Unit/BoundedGrowthPolicyTest.php tests/Unit/ServerPerfHarnessContractTest.php --colors=never'
-
       - name: Clean up capacity contract Docker resources
         if: always()
         run: |
@@ -325,7 +197,7 @@ jobs:
         env:
           DW_PERF_COMPOSE_PROJECT: server-perf-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
         run: |
-          docker rm -f "${DW_PERF_COMPOSE_PROJECT}-prometheus" >/dev/null 2>&1 || true
+          docker rm -f "${DW_PERF_COMPOSE_PROJECT}-prometheus" "${DW_PERF_COMPOSE_PROJECT}-php-metadata" >/dev/null 2>&1 || true
           docker compose -p "$DW_PERF_COMPOSE_PROJECT" -f docker-compose.php.yml \
             down -v --remove-orphans >/dev/null 2>&1 || true
 

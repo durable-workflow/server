@@ -39,6 +39,13 @@ Review the fixture and HTTP reproducer together; substituting an unrelated
 valid fixture cannot prove the causality of a request that deliberately submits
 malformed bytes.
 
+For a guarded Native codec change, add a proof under
+`tests/Fixtures/NativeCodecRegressionProofs/`. Native qualification records the
+fixture's wire digest and the outcome of its public HTTP assertion. The same
+assertion must pass on the candidate and fail on the exact target and on each
+single-boundary reversion.
+[Native codec proof schema](https://github.com/durable-workflow/.github/blob/main/regression-corpus/native-server-codec-counterfactual-schema.json)
+
 Transport and resource fixes are different: HTTP body limits, streaming storage,
 reference retention and metadata-only reads need their real HTTP, integrity,
 memory and recovery regressions. When no new wire fixture is appropriate, the
