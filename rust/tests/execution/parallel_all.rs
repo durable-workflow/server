@@ -166,10 +166,13 @@ async fn coalesced_activity_groups_keep_both_applications_in_one_turn() {
         "worker_id": worker, "task_queue": "test", "runtime": "rust",
         "supported_workflow_types": ["echo"], "supported_activity_types": ["echo_activity"],
         "capability_manifest": {
+            "local_activities": {"supported": false, "minimum_protocol_version": "1.18"},
+            "worker_sessions": {"supported": false, "minimum_protocol_version": "1.18"},
+            "sticky_execution": {"supported": false, "minimum_protocol_version": "1.18"},
             "workflow_task_turns": {"supported": true, "minimum_protocol_version": "1.24"},
         },
     }), "1.20").await;
-    assert_eq!(status, StatusCode::CREATED, "{response}");
+    assert_eq!(status, StatusCode::CREATED, "{} {}", response["reason"], response["errors"]);
     assert_eq!(response["protocol_version"], "1.24");
     let run = start(&app, "tracked-groups").await;
 
