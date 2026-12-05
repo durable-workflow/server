@@ -1613,6 +1613,32 @@
   ],
   [
     "column",
+    "dw_update_validation_replay.1",
+    {
+      "name": "validation_task_id",
+      "type": "character varying(26)",
+      "default": null,
+      "identity": "",
+      "not_null": true,
+      "collation": "default",
+      "generated": ""
+    }
+  ],
+  [
+    "column",
+    "dw_update_validation_replay.2",
+    {
+      "name": "replay_state",
+      "type": "json",
+      "default": null,
+      "identity": "",
+      "not_null": true,
+      "collation": null,
+      "generated": ""
+    }
+  ],
+  [
+    "column",
     "dw_worker_registration_incarnations.1",
     {
       "name": "token",
@@ -13219,6 +13245,26 @@
   ],
   [
     "constraint",
+    "dw_update_validation_replay.dw_update_validation_replay_pkey",
+    {
+      "deferred": false,
+      "validated": true,
+      "deferrable": false,
+      "definition": "PRIMARY KEY (validation_task_id)"
+    }
+  ],
+  [
+    "constraint",
+    "dw_update_validation_replay.dw_update_validation_replay_validation_task_id_fkey",
+    {
+      "deferred": false,
+      "validated": true,
+      "deferrable": false,
+      "definition": "FOREIGN KEY (validation_task_id) REFERENCES workflow_update_validation_tasks(id) ON DELETE CASCADE"
+    }
+  ],
+  [
+    "constraint",
     "dw_worker_registration_incarnations.dw_worker_incarnation_state",
     {
       "deferred": false,
@@ -14718,6 +14764,17 @@
       "unique": true,
       "primary": true,
       "definition": "CREATE UNIQUE INDEX dw_task_queue_pauses_pkey ON public.dw_task_queue_pauses USING btree (namespace, task_queue)"
+    }
+  ],
+  [
+    "index",
+    "dw_update_validation_replay_pkey",
+    {
+      "ready": true,
+      "valid": true,
+      "unique": true,
+      "primary": true,
+      "definition": "CREATE UNIQUE INDEX dw_update_validation_replay_pkey ON public.dw_update_validation_replay USING btree (validation_task_id)"
     }
   ],
   [
@@ -19217,6 +19274,21 @@
   [
     "relation",
     "dw_task_queue_pauses",
+    {
+      "kind": "r",
+      "view": null,
+      "options": null,
+      "partition": false,
+      "persistence": "p",
+      "row_security": false,
+      "access_method": "heap",
+      "partition_key": null,
+      "force_row_security": false
+    }
+  ],
+  [
+    "relation",
+    "dw_update_validation_replay",
     {
       "kind": "r",
       "view": null,

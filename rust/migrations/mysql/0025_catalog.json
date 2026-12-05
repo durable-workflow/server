@@ -76,6 +76,10 @@
     "CREATE TABLE `dw_task_queue_pauses` (\n  `namespace` varchar(191) COLLATE utf8mb4_bin NOT NULL,\n  `task_queue` varchar(255) COLLATE utf8mb4_bin NOT NULL,\n  `reason` text COLLATE utf8mb4_unicode_ci,\n  `paused_by` text COLLATE utf8mb4_unicode_ci,\n  `paused_at` datetime(6) NOT NULL,\n  `resumed_by` text COLLATE utf8mb4_unicode_ci,\n  `resumed_at` datetime(6) DEFAULT NULL,\n  PRIMARY KEY (`namespace`,`task_queue`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
   ],
   [
+    "dw_update_validation_replay",
+    "CREATE TABLE `dw_update_validation_replay` (\n  `validation_task_id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,\n  `replay_state` json NOT NULL,\n  PRIMARY KEY (`validation_task_id`),\n  CONSTRAINT `dw_update_validation_replay_task` FOREIGN KEY (`validation_task_id`) REFERENCES `workflow_update_validation_tasks` (`id`) ON DELETE CASCADE\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+  ],
+  [
     "dw_worker_registration_incarnations",
     "CREATE TABLE `dw_worker_registration_incarnations` (\n  `token` char(32) COLLATE ascii_bin NOT NULL,\n  `namespace` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL,\n  `worker_id` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL,\n  `status` varchar(32) COLLATE utf8mb4_unicode_ci NOT NULL,\n  `recovered_workflow_task_count` bigint DEFAULT NULL,\n  `finished_at` datetime(6) DEFAULT NULL,\n  `created_at` datetime(6) NOT NULL,\n  `updated_at` datetime(6) NOT NULL,\n  PRIMARY KEY (`token`),\n  KEY `dw_worker_incarnation_authority` (`namespace`,`worker_id`,`status`),\n  KEY `dw_worker_incarnation_retention` (`status`,`finished_at`),\n  CONSTRAINT `dw_worker_incarnation_state` CHECK ((((`status` = _utf8mb4'active') and (`finished_at` is null) and (`recovered_workflow_task_count` is null)) or ((`status` = _utf8mb4'superseded') and (`finished_at` is not null) and (`recovered_workflow_task_count` is null)) or ((`status` = _utf8mb4'deregistered') and (`finished_at` is not null) and (`recovered_workflow_task_count` is not null) and (`recovered_workflow_task_count` >= 0))))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
   ],

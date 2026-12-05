@@ -43,3 +43,9 @@ CREATE TABLE dw_staged_workflow_patch_markers (
     PRIMARY KEY (workflow_run_id, history_sequence),
     CONSTRAINT dw_staged_patch_markers_run FOREIGN KEY (workflow_run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE dw_update_validation_replay (
+    validation_task_id VARCHAR(26) NOT NULL PRIMARY KEY,
+    replay_state JSON NOT NULL,
+    CONSTRAINT dw_update_validation_replay_task FOREIGN KEY (validation_task_id) REFERENCES workflow_update_validation_tasks(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

@@ -10,12 +10,14 @@
 //! and arguments gets the same answer.
 use super::transaction::{ClaimTarget, Transaction};
 use super::workflow_poll_requests::WorkflowPollRequest;
+use super::workflow_turns::{self, UNSUPPORTED_PATCH};
 use super::{Result, backend::Backend, refuse, store::{Store, id, now}, text, wire};
 use axum::http::StatusCode;
 use serde_json::{Map, Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::sync::OnceLock;
 use std::time::Duration;
+use subtle::ConstantTimeEq;
 
 pub(super) const CAPABILITY: &str = "update_validation_tasks";
 pub(super) const PROTECTED_SIGNAL_CAPABILITY: &str = "protected_signal_validation_v1";
@@ -358,6 +360,7 @@ where
         // A validator replays the run and needs its recorded policies.
         let mut connection = self.pool.acquire().await?;
         let mut missing_condition_clock = false;
+        let mut missing_replay_support = false;
         for row in &rows {
             let worker = self.registration(row)?;
             if worker.fresh && worker.capable
@@ -365,10 +368,17 @@ where
                 && Self::group_policies_supported(&mut *connection, row, request.run_id).await?
             {
                 if Self::condition_resolution_clock_supported(&mut *connection, row, request.run_id).await? {
-                    return Ok(None);
+                    if self.validation_replay_mode(&mut *connection, row, request.run_id).await?.is_some() {
+                        return Ok(None);
+                    }
+                    missing_replay_support = true;
                 }
                 missing_condition_clock = true;
             }
+        }
+        if missing_replay_support {
+            return Ok(Some(("update_validator_workflow_replay_unsupported",
+                "Active validator workers do not support the workflow turns and staged patches recorded by this run.", true)));
         }
         if missing_condition_clock {
             return Ok(Some(("update_validator_condition_wait_resolution_clock_unsupported",
@@ -562,6 +572,9 @@ where
             .bind(reason).bind(message).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(task_id)
             .execute(&mut *tx)
             .await?;
+        if self.workflow_turn_mode.negotiates() {
+            Self::delete_validation_replay_state(&mut tx, task_id).await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -582,11 +595,11 @@ where
 
     /// `claim`: the oldest claimable task this worker can validate, leased
     /// to it for the lease timeout.
-    pub(super) async fn claim_update_validation(&self, worker_id: &str, task_queue: &str) -> Result<Option<String>> {
+    async fn claim_update_validation(&self, worker_id: &str, task_queue: &str) -> Result<Option<ValidationClaim>> {
         let mut tx = self.begin().await?;
         let claimed = self.claim_update_validation_in(&mut tx, worker_id, task_queue).await?;
         tx.commit().await?;
-        Ok(claimed.map(|claim| claim.task_id))
+        Ok(claimed)
     }
 
     async fn validation_claim_candidates(
@@ -619,6 +632,91 @@ where
             super::updates::protected_update_arguments(&DB::string(task, "arguments")?)))
     }
 
+    /// A validator for a tracked run needs the turn projection and every staged
+    /// decision in the history it will replay. Protected signal validation
+    /// checks its argument contract without replaying a workflow.
+    async fn validation_replay_mode(
+        &self, connection: &mut DB::Connection, registration: &DB::Row, run_id: &str,
+    ) -> Result<Option<bool>> {
+        if !self.workflow_turn_mode.negotiates() || Self::query(DB::WORKFLOW_TURN_TRACKING_SQL)
+            .bind(run_id).bind(run_id).fetch_optional(&mut *connection).await?.is_none()
+        {
+            return Ok(Some(false));
+        }
+        let manifest = DB::optional_document_row(registration, "capability_manifest")?.unwrap_or(Value::Null);
+        Ok((workflow_turns::supported(&manifest)
+            && Self::staged_patches_replayable(connection, run_id, &manifest).await?).then_some(true))
+    }
+
+    async fn validation_replay_state(connection: &mut DB::Connection, task_id: &str) -> Result<Option<Value>> {
+        let row = Self::query("SELECT replay_state FROM dw_update_validation_replay WHERE validation_task_id=$1")
+            .bind(task_id).fetch_optional(connection).await?;
+        row.as_ref().map(|row| DB::document_row(row, "replay_state")).transpose()
+    }
+
+    async fn delete_validation_replay_state(connection: &mut DB::Connection, task_id: &str) -> Result<()> {
+        Self::query("DELETE FROM dw_update_validation_replay WHERE validation_task_id=$1")
+            .bind(task_id).execute(connection).await?;
+        Ok(())
+    }
+
+    async fn store_validation_replay_state(
+        connection: &mut DB::Connection, task_id: &str, state: &Value, existing: bool,
+    ) -> Result<()> {
+        let sql = if existing {
+            "UPDATE dw_update_validation_replay SET replay_state=$1 WHERE validation_task_id=$2"
+        } else {
+            "INSERT INTO dw_update_validation_replay(replay_state,validation_task_id) VALUES ($1,$2)"
+        };
+        Self::query(sql).bind(DB::document(state)).bind(task_id).execute(connection).await?;
+        Ok(())
+    }
+
+    async fn validation_candidate_replay(
+        &self, connection: &mut DB::Connection, worker: &Registration, row: &DB::Row, task: &DB::Row,
+    ) -> Result<Option<ValidationReplay>> {
+        if !Self::validator_matches_task(worker, task)? {
+            return Ok(None);
+        }
+        if DB::string(task, "update_name")?.is_empty() {
+            return Ok(Some(ValidationReplay::Legacy));
+        }
+        let run_id = DB::string(task, "workflow_run_id")?;
+        if !Self::group_policies_supported(&mut *connection, row, &run_id).await?
+            || !Self::condition_resolution_clock_supported(&mut *connection, row, &run_id).await?
+        {
+            return Ok(None);
+        }
+        match self.validation_replay_mode(&mut *connection, row, &run_id).await? {
+            None => Ok(None),
+            Some(false) => Ok(Some(ValidationReplay::Legacy)),
+            Some(true) => {
+                let Some(token) = DB::optional_string(row, "incarnation_token")? else { return Ok(None); };
+                let digest = super::worker_sessions::incarnation_digest(&token);
+                let task_id = DB::string(task, "id")?;
+                let state = Self::validation_replay_state(connection, &task_id).await?;
+                if state.as_ref().is_some_and(|state| state["refusals"][&worker.worker_id]["incarnation"] == digest) {
+                    return Ok(None);
+                }
+                Ok(Some(ValidationReplay::Projected { digest, state }))
+            }
+        }
+    }
+
+    async fn freeze_validation_replay(
+        connection: &mut DB::Connection, task_id: &str, run_id: &str, digest: String, state: Option<Value>,
+    ) -> Result<()> {
+        let run = Self::query("SELECT status,last_history_sequence FROM workflow_runs WHERE id=$1")
+            .bind(run_id).fetch_one(&mut *connection).await?;
+        let cutoff = DB::number(&run, "last_history_sequence")?;
+        let projection = Self::workflow_turn_projection_through(&mut *connection, run_id, cutoff).await?;
+        let existing = state.is_some();
+        let mut state = state.unwrap_or_else(|| json!({}));
+        state["snapshot"] = json!({"incarnation":digest,"last_history_sequence":cutoff,"run_status":DB::string(&run, "status")?,
+            "workflow_task_turns":projection.turns,"workflow_task_turn_inputs":projection.inputs});
+        Self::store_validation_replay_state(connection, task_id, &state, existing).await
+    }
+
     fn validation_offer_digest(task: &DB::Row) -> Result<[u8; 32]> {
         super::task_offer_seal::authority_digest("validation_eligibility", &(
             DB::string(task, "id")?, DB::string(task, "workflow_run_id")?, DB::string(task, "status")?,
@@ -641,11 +739,7 @@ where
         let worker = self.registration(&row)?;
         if worker.fresh && worker.capable {
             for task in self.validation_claim_candidates(&mut read, queue, now(), worker.protected_signals, None).await? {
-                let run_id = DB::string(&task, "workflow_run_id")?;
-                if !Self::validator_matches_task(&worker, &task)?
-                    || !DB::string(&task, "update_name")?.is_empty()
-                        && (!Self::group_policies_supported(&mut *read, &row, &run_id).await?
-                            || !Self::condition_resolution_clock_supported(&mut *read, &row, &run_id).await?)
+                if self.validation_candidate_replay(&mut read, &worker, &row, &task).await?.is_none()
                 {
                     continue;
                 }
@@ -672,9 +766,9 @@ where
         if tx.claim_only.as_ref().is_some_and(|target| target.kind != "update_validation") {
             return Ok(None);
         }
-        let Some(row) = Self::query("SELECT * FROM workflow_worker_registrations WHERE worker_id=$1 AND namespace=$2")
-            .bind(worker_id)
+        let Some(row) = Self::query(super::worker_poll_fence::FENCE_REGISTRATION)
             .bind(self.namespace.as_ref())
+            .bind(worker_id)
             .fetch_optional(&mut **tx)
             .await?
         else {
@@ -689,15 +783,9 @@ where
         let tasks = self.validation_claim_candidates(tx, task_queue, at, worker.protected_signals,
             target.as_ref().map(|scope| scope.task_id.as_str())).await?;
         for task in tasks {
-            // A validator replays the run (.github#232 policy eligibility).
-            let run_id = DB::string(&task, "workflow_run_id")?;
-            if !Self::validator_matches_task(&worker, &task)?
-                || !DB::string(&task, "update_name")?.is_empty()
-                    && (!Self::group_policies_supported(&mut **tx, &row, &run_id).await?
-                        || !Self::condition_resolution_clock_supported(&mut **tx, &row, &run_id).await?)
-            {
+            let Some(replay) = self.validation_candidate_replay(tx, &worker, &row, &task).await? else {
                 continue;
-            }
+            };
             let attempt = DB::number(&task, "attempt_count")?;
             if let Some(observed) = target.as_ref().and_then(|target| target.observed_attempt)
                 && observed != attempt
@@ -710,6 +798,10 @@ where
                 return Ok(None);
             }
             let task_id = DB::string(&task, "id")?;
+            if let ValidationReplay::Projected { digest, state } = replay {
+                let run_id = DB::string(&task, "workflow_run_id")?;
+                Self::freeze_validation_replay(tx, &task_id, &run_id, digest, state).await?;
+            }
             let attempt = attempt.saturating_add(1);
             let lease_expires = at + chrono::Duration::seconds(timeouts().1);
             let expires = if DB::string(&task, "update_name")?.is_empty() {
@@ -736,7 +828,7 @@ where
         let Some(claim) = self.claim_update_validation_in(tx, worker_id, task_queue).await? else {
             return Ok(None);
         };
-        Self::update_validation_payload_in(tx, &claim.task_id).await.map(Some)
+        Self::update_validation_payload_in(tx, &claim.task_id, claim.attempt, self.workflow_turn_mode.negotiates()).await.map(Some)
     }
 
     #[cfg(test)]
@@ -829,17 +921,28 @@ where
         assert_eq!(task["update_validation_attempt"], 1);
     }
 
-    /// `taskPayload` without its history export, which the runtime adds.
-    pub(super) async fn update_validation_payload(&self, task_id: &str) -> Result<Value> {
-        let mut connection = self.pool.acquire().await?;
-        Self::update_validation_payload_in(&mut connection, task_id).await
+    /// `taskPayload` without the separate export used by the legacy route.
+    pub(super) async fn update_validation_payload(&self, task_id: &str, attempt: i64) -> Result<Value> {
+        let projected = self.workflow_turn_mode.negotiates();
+        if projected {
+            let mut tx = self.begin_repeatable_read().await?;
+            let task = Self::update_validation_payload_in(&mut tx, task_id, attempt, projected).await?;
+            tx.commit().await?;
+            return Ok(task);
+        }
+        Self::update_validation_payload_in(&mut *self.pool.acquire().await?, task_id, attempt, projected).await
     }
 
-    async fn update_validation_payload_in(connection: &mut DB::Connection, task_id: &str) -> Result<Value> {
+    async fn update_validation_payload_in(
+        connection: &mut DB::Connection, task_id: &str, attempt: i64, projected: bool,
+    ) -> Result<Value> {
         let task = Self::query("SELECT * FROM workflow_update_validation_tasks WHERE id=$1")
             .bind(task_id)
             .fetch_one(&mut *connection)
             .await?;
+        if projected && (DB::number(&task, "attempt_count")? != attempt || DB::string(&task, "status")? != "leased") {
+            return Err(refuse(StatusCode::CONFLICT, "stale_update_validation_completion"));
+        }
         let run_id = DB::string(&task, "workflow_run_id")?;
         if DB::string(&task, "update_name")?.is_empty() {
             let contract = DB::document_row(&task, "command_context")?;
@@ -853,6 +956,9 @@ where
                 "lease_owner":DB::optional_string(&task, "lease_owner")?,
                 "lease_expires_at":super::task_queues::json_time(DB::optional_instant(&task, "lease_expires_at")?)}));
         }
+        let state = if projected { Self::validation_replay_state(&mut *connection, task_id).await? } else { None };
+        let snapshot = state.as_ref().map(|state| &state["snapshot"]).filter(|snapshot| snapshot.is_object());
+        let history_cut = snapshot.and_then(|snapshot| snapshot["last_history_sequence"].as_i64());
         // .github#215: the key is always present; null means no proved start.
         let mut payload = json!({"replay_clock":null});
         if let Some(run) = Self::query("SELECT id,workflow_instance_id,started_at,workflow_class,arguments,status,last_history_sequence FROM workflow_runs WHERE id=$1")
@@ -864,18 +970,29 @@ where
             let mut history = Vec::new();
             let mut after = 0;
             loop {
-                let (page, next) = Self::history_page_connection(connection, &run_id, after, 1000).await?;
+                let (page, next) = if let Some(cut) = history_cut {
+                    let (page, next) = Self::history_page_through(connection, &run_id, after, 1000, cut).await?;
+                    (page, next.is_some())
+                } else {
+                    let (page, next) = Self::history_page_connection(connection, &run_id, after, 1000).await?;
+                    (page, next.is_some())
+                };
                 after = page.last().and_then(|event| event["sequence"].as_i64()).unwrap_or(after);
                 history.extend(page);
-                if next.is_none() {
+                if !next {
                     break;
                 }
             }
             payload = json!({"workflow_class":DB::optional_string(&run, "workflow_class")?,
                 "workflow_arguments":DB::optional_string(&run, "arguments")?.as_deref().map(wire),
                 "run_status":DB::string(&run, "status")?,
-                "last_history_sequence":DB::optional_number(&run, "last_history_sequence")?.unwrap_or(0),
+                "last_history_sequence":history_cut.unwrap_or(DB::optional_number(&run, "last_history_sequence")?.unwrap_or(0)),
                 "history_events":history});
+            if let Some(snapshot) = snapshot {
+                for field in ["run_status", "workflow_task_turns", "workflow_task_turn_inputs"] {
+                    payload[field] = snapshot[field].clone();
+                }
+            }
             // .github#215: the run's entry instant, as its workflow tasks carry it.
             payload["replay_clock"] = Self::replay_clock(&mut *connection, &run).await?.unwrap_or(Value::Null);
         }
@@ -909,6 +1026,12 @@ where
         let owner = text(body, "lease_owner")?;
         let attempt = super::laravel_validation::integer(&body["update_validation_attempt"])
             .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed"))?;
+        let patch_release = failure.is_some_and(|failure| failure["reason"] == UNSUPPORTED_PATCH);
+        let negotiated = self.workflow_turn_mode.negotiates();
+        if patch_release && !negotiated {
+            return Err(refuse(StatusCode::CONFLICT, "staged_workflow_patches_not_negotiated"));
+        }
+        let report = patch_release.then(|| workflow_turns::unsupported_patch_report(body)).transpose()?;
         let mut tx = self.begin().await?;
         let task = Self::query("SELECT * FROM workflow_update_validation_tasks WHERE id=$1")
             .bind(task_id)
@@ -934,6 +1057,30 @@ where
         let current = DB::number(&task, "attempt_count")?;
         let lease_owner = DB::optional_string(&task, "lease_owner")?;
         let signal = DB::string(&task, "update_name")?.is_empty();
+        let replay = if negotiated { Self::validation_replay_state(&mut tx, task_id).await? } else { None };
+        let snapshot = replay.as_ref().map(|state| &state["snapshot"]).filter(|snapshot| snapshot.is_object());
+        let released = || json!({"update_validation_task_id":task_id,"update_id":task_id,
+            "update_validation_attempt":attempt,"outcome":"released","recorded":true,"reason":UNSUPPORTED_PATCH,"status":200});
+        let lost = || refuse(StatusCode::CONFLICT, "worker_registration_lost_authority");
+        let registration = if report.is_some() || snapshot.is_some() {
+            let row = Self::query(super::worker_poll_fence::FENCE_REGISTRATION)
+                .bind(self.namespace.as_ref()).bind(owner).fetch_optional(&mut *tx).await?.ok_or_else(lost)?;
+            let token = DB::optional_string(&row, "incarnation_token")?.ok_or_else(lost)?;
+            if !self.registration(&row)?.fresh || !body["registration_token"].as_str()
+                .is_some_and(|supplied| bool::from(token.as_bytes().ct_eq(supplied.as_bytes())))
+            {
+                return Err(lost());
+            }
+            Some(super::worker_sessions::incarnation_digest(&token))
+        } else { None };
+        let release = report.map(|(change_id, version, _)| {
+            json!({"incarnation":registration,"attempt":attempt,"change_id":change_id,"recorded_version":version})
+        });
+        if status == "pending" && current == attempt && release.as_ref().is_some_and(|receipt| {
+            replay.as_ref().is_some_and(|state| &state["refusals"][owner] == receipt)
+        }) {
+            return Ok((StatusCode::OK, released()));
+        }
         let guard = if TERMINAL.contains(&status.as_str()) {
             Some(if current != attempt || lease_owner.as_deref() != Some(owner) {
                 ("stale_update_validation_completion", "Update validation completion belongs to a stale delivery attempt.")
@@ -971,7 +1118,32 @@ where
             tx.commit().await?;
             return refusal(reason, message, StatusCode::CONFLICT, Some(current));
         }
+        if let Some(snapshot) = snapshot
+            && snapshot["incarnation"].as_str() != registration.as_deref()
+        {
+            return Err(lost());
+        }
         let at = now();
+        if let Some((change_id, version, _)) = report {
+            let invalid = || refuse(StatusCode::CONFLICT, "staged_workflow_patch_release_marker_mismatch");
+            let cutoff = snapshot.and_then(|snapshot| snapshot["last_history_sequence"].as_i64()).ok_or_else(invalid)?;
+            let run_id = DB::string(&task, "workflow_run_id")?;
+            if !Self::has_staged_patch_marker(&mut tx, &run_id, cutoff, change_id, version).await? {
+                return Err(invalid());
+            }
+            let mut state = replay.expect("the replay projection was present");
+            state["snapshot"] = Value::Null;
+            if state["refusals"].is_null() {
+                state["refusals"] = json!({});
+            }
+            state["refusals"][owner] = release.expect("a patch report provides a release receipt");
+            Self::store_validation_replay_state(&mut tx, task_id, &state, true).await?;
+            Self::query("UPDATE workflow_update_validation_tasks SET status='pending',lease_owner=NULL,lease_expires_at=NULL,updated_at=$1 WHERE id=$2")
+                .bind(DB::bind_time(at)).bind(task_id).execute(&mut *tx).await?;
+            tx.commit().await?;
+            self.wake.notify_waiters();
+            return Ok((StatusCode::OK, released()));
+        }
         let mut answer = json!({"update_validation_task_id":task_id,"update_id":task_id,"update_validation_attempt":attempt});
         match failure {
             None => {
@@ -1018,6 +1190,9 @@ where
                 answer["outcome"] = json!(if rejected { "rejected" } else { "failed" });
                 answer["reason"] = json!(reason);
             }
+        }
+        if replay.is_some() {
+            Self::delete_validation_replay_state(&mut tx, task_id).await?;
         }
         answer["status"] = json!(200);
         tx.commit().await?;
@@ -1136,10 +1311,15 @@ enum Probe {
 }
 
 /// A validation lease: the task, its attempt and when the lease ends.
-struct ValidationClaim {
-    task_id: String,
-    attempt: i64,
+pub(super) struct ValidationClaim {
+    pub(super) task_id: String,
+    pub(super) attempt: i64,
     expires: chrono::DateTime<chrono::Utc>,
+}
+
+enum ValidationReplay {
+    Legacy,
+    Projected { digest: String, state: Option<Value> },
 }
 
 /// What a multiplexed poll leased.
@@ -1147,7 +1327,7 @@ pub(super) enum Leased {
     /// A workflow poll's answer, leased or not.
     Workflow(Value),
     /// A validation task's id, leased to the polling worker.
-    Validation(String),
+    Validation(String, i64),
 }
 
 impl<DB: Backend> Store<DB>
@@ -1192,7 +1372,7 @@ where
 
     /// A dedicated validation poll: the registration, its capability, then
     /// the wait for a claim.
-    pub(super) async fn update_validation_poll(&self, worker_id: &str, task_queue: &str, timeout: u64) -> Result<Option<String>> {
+    pub(super) async fn update_validation_poll(&self, worker_id: &str, task_queue: &str, timeout: u64) -> Result<Option<ValidationClaim>> {
         self.validation_poller(worker_id, task_queue).await?;
         if !self.worker_validates(worker_id).await? {
             return Err(not_advertised());
@@ -1234,7 +1414,7 @@ where
     }
 
     /// `poll`: claim a validation task, waiting up to `timeout` seconds.
-    pub(super) async fn poll_update_validation(&self, worker_id: &str, task_queue: &str, timeout: u64) -> Result<Option<String>> {
+    async fn poll_update_validation(&self, worker_id: &str, task_queue: &str, timeout: u64) -> Result<Option<ValidationClaim>> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout);
         let mut pace = super::poll_readiness::ReadPace::new();
         let mut first = true;
@@ -1303,7 +1483,9 @@ where
     /// rebuilt from its task, any other answer is returned as cached.
     fn replayed(answer: Value, encoding: Option<&'static str>) -> Result<Leased> {
         if answer["task"]["task_kind"] == "update_validation" {
-            return Ok(Leased::Validation(text(&answer["task"], "update_validation_task_id")?.to_owned()));
+            let attempt = answer["task"]["update_validation_attempt"].as_i64()
+                .ok_or_else(|| refuse(StatusCode::CONFLICT, "stale_update_validation_completion"))?;
+            return Ok(Leased::Validation(text(&answer["task"], "update_validation_task_id")?.to_owned(), attempt));
         }
         super::store::replayed_poll(answer, encoding).map(Leased::Workflow)
     }
@@ -1520,7 +1702,7 @@ where
                         "update_validation_attempt":claim.attempt,"lease_expires_at":super::cooperative::timestamp(claim.expires)});
                     Self::remember_workflow_poll(tx, request, &json!({"task":delivered,"poll_status":"leased"})).await?;
                 }
-                Some(Leased::Validation(claim.task_id))
+                Some(Leased::Validation(claim.task_id, claim.attempt))
             } else {
                 None
             };

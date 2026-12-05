@@ -43,3 +43,8 @@ CREATE TABLE public.dw_staged_workflow_patch_markers (
 );
 
 UPDATE public.dw_server_schema SET version=23 WHERE engine='rust-development';
+
+CREATE TABLE dw_update_validation_replay (
+    validation_task_id VARCHAR(26) NOT NULL PRIMARY KEY REFERENCES workflow_update_validation_tasks(id) ON DELETE CASCADE,
+    replay_state JSON NOT NULL
+);

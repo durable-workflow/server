@@ -42,4 +42,9 @@ CREATE TABLE dw_staged_workflow_patch_markers (
     CONSTRAINT dw_staged_patch_markers_run FOREIGN KEY (workflow_run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE
 );
 
+CREATE TABLE dw_update_validation_replay (
+    validation_task_id VARCHAR(26) NOT NULL PRIMARY KEY REFERENCES workflow_update_validation_tasks(id) ON DELETE CASCADE,
+    replay_state TEXT NOT NULL
+);
+
 UPDATE dw_server_schema SET version=22 WHERE engine='rust-development';

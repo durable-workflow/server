@@ -1665,7 +1665,7 @@ impl Runtime {
             Storage::MySql(store) => store.update_validation_poll(worker_id, task_queue, timeout).await?,
         };
         let task = match leased {
-            Some(task_id) => Some(self.update_validation_task(&task_id).await?),
+            Some(claim) => Some(self.update_validation_task(&claim.task_id, claim.attempt).await?),
             None => None,
         };
         let status = if task.is_some() { "leased" } else { "empty" };
@@ -1683,17 +1683,17 @@ impl Runtime {
     }
     /// A leased validation task as a worker receives it, with the run's
     /// replay bundle.
-    async fn update_validation_task(&self, task_id: &str) -> Result<Value> {
+    async fn update_validation_task(&self, task_id: &str, attempt: i64) -> Result<Value> {
         let task = match &*self.storage {
-            Storage::Sqlite(store) => store.update_validation_payload(task_id).await?,
-            Storage::Postgres(store) => store.update_validation_payload(task_id).await?,
-            Storage::MySql(store) => store.update_validation_payload(task_id).await?,
+            Storage::Sqlite(store) => store.update_validation_payload(task_id, attempt).await?,
+            Storage::Postgres(store) => store.update_validation_payload(task_id, attempt).await?,
+            Storage::MySql(store) => store.update_validation_payload(task_id, attempt).await?,
         };
         self.with_validation_history(task).await
     }
 
     async fn with_validation_history(&self, mut task: Value) -> Result<Value> {
-        if task.get("history_events").is_some()
+        if task.get("history_events").is_some() && task.get("workflow_task_turns").is_none()
             && let (Some(workflow_id), Some(run_id)) = (task["workflow_id"].as_str(), task["run_id"].as_str())
         {
             let export = self.history_bundle(workflow_id, run_id, false, super::history_export::Revision::Legacy).await?;
@@ -1732,8 +1732,8 @@ impl Runtime {
         };
         match leased {
             super::update_validation::Leased::Workflow(answer) => mark(answer),
-            super::update_validation::Leased::Validation(task_id) => {
-                let mut task = self.update_validation_task(&task_id).await?;
+            super::update_validation::Leased::Validation(task_id, attempt) => {
+                let mut task = self.update_validation_task(&task_id, attempt).await?;
                 // The multiplexed poll's history paging field.
                 task["next_history_page_token"] = Value::Null;
                 Ok(json!({"task":task,"poll_status":"leased","server_capabilities":super::store::capabilities()}))
