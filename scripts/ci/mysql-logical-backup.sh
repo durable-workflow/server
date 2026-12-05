@@ -6,9 +6,10 @@
 #   fresh   SERVER_BIN bootstraps an empty database.
 #   repair  PREIMAGE_IMAGE, a published release whose bootstrap stored
 #           checkpoint trigger bodies with a trailing semicolon, bootstraps
-#           the database. SERVER_BIN then starts on it, which must change
-#           nothing and warn, and runs schema-upgrade once, which must
-#           replace the stored trigger bodies on its first attempt.
+#           the database. SERVER_BIN either opens it with a warning or
+#           requires a schema upgrade. When the version changes, first prove
+#           that the documented pre-upgrade dump restores under PREIMAGE_IMAGE.
+#           SERVER_BIN then runs schema-upgrade and repairs the triggers.
 #
 # Native is then stopped and the database dumped with mysqldump using the
 # client flags from the issue plus --routines. The dump is restored into an
@@ -16,8 +17,8 @@
 # documented import flags. SERVER_BIN must then pass schema-check (the
 # read-only catalog, trigger, function, view and definer check) and open the
 # restored database. Every checkpoint trigger must then fire exactly once. In
-# repair mode, PREIMAGE_IMAGE must also pass schema-check on the restored
-# copy, which keeps rolling back to the earlier image possible.
+# repair mode, PREIMAGE_IMAGE checks the restored backup that still carries
+# its schema version. It must refuse the upgraded backup if the version changed.
 #
 # Required environment: RESOURCE_SCOPE, the prefix of this job's container and
 # network names, built from GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, GITHUB_JOB and
@@ -154,6 +155,12 @@ stored_code() {
     ORDER BY 1, 2"
 }
 
+dump_source() {
+  docker exec -e MYSQL_PWD="$root_password" "$RESOURCE_SCOPE-source" \
+    mysqldump -uroot -h127.0.0.1 "${dump_flags[@]}" "$database"
+}
+
+version_changed=0
 if [[ "$mode" == repair ]]; then
   logged "$out/preimage-bootstrap.txt" preimage_run "$RESOURCE_SCOPE-source" schema-bootstrap
   before=$(terminated_triggers "$RESOURCE_SCOPE-source")
@@ -163,23 +170,32 @@ if [[ "$mode" == repair ]]; then
     echo "PREIMAGE_IMAGE stored no terminated trigger bodies; nothing to repair" >&2
     exit 1
   fi
-fi
-# A fresh bootstrap, or the first start of SERVER_BIN on the preimage.
-logged "$out/native-bootstrap.txt" native "$RESOURCE_SCOPE-source" schema-bootstrap
-if [[ "$mode" == repair ]]; then
-  # Startup only reports the terminated bodies; the stopped-writer
-  # maintenance step replaces them.
+  if native "$RESOURCE_SCOPE-source" schema-bootstrap > "$out/native-bootstrap.txt" 2>&1; then
+    grep -q '"event":"native_checkpoint_triggers_need_repair"' "$out/native-bootstrap.txt"
+  else
+    grep -Fxq native_schema_upgrade_required "$out/native-bootstrap.txt" || { cat "$out/native-bootstrap.txt" >&2; exit 1; }
+    version_changed=1
+    # Restore the stopped preimage using the supported 3.35.1 procedure.
+    # Keep the source unchanged for the candidate's direct upgrade below.
+    dump_source | sed -E '/^\/\*!50003 CREATE\*\/ .*\*\/ \/\*!50003 TRIGGER `dw_child_summary_/s/;[[:space:]]*\*\/;;$/ *\/;;/' \
+      > "$out/pre-upgrade-dump.sql"
+    logged "$out/pre-upgrade-import.txt" sql "$RESOURCE_SCOPE-target" "${import_flags[@]}" "$database" < "$out/pre-upgrade-dump.sql"
+    logged "$out/restored-preimage-schema-check.txt" preimage_run "$RESOURCE_SCOPE-target" schema-check
+    sql "$RESOURCE_SCOPE-target" -e 'DROP DATABASE `dw_native`; CREATE DATABASE `dw_native`'
+  fi
+  # Startup must leave the original trigger bodies for the upgrade to replace.
   [[ $(terminated_triggers "$RESOURCE_SCOPE-source") == "$before" ]]
-  grep -q '"event":"native_checkpoint_triggers_need_repair"' "$out/native-bootstrap.txt"
   logged "$out/native-schema-upgrade.txt" native "$RESOURCE_SCOPE-source" schema-upgrade
-  grep -q "\"replaced_triggers\":$before" "$out/native-schema-upgrade.txt"
+  grep -Eq "\"replaced_triggers\":${before}[,}]" "$out/native-schema-upgrade.txt"
+  [[ $(terminated_triggers "$RESOURCE_SCOPE-source") == 0 ]]
+else
+  logged "$out/native-bootstrap.txt" native "$RESOURCE_SCOPE-source" schema-bootstrap
 fi
 terminated_triggers "$RESOURCE_SCOPE-source" > "$out/terminated-triggers-before-dump.txt"
 stored_code "$RESOURCE_SCOPE-source" > "$out/source-stored-code.tsv"
 
 # Native has exited; dump the stopped database.
-docker exec -e MYSQL_PWD="$root_password" "$RESOURCE_SCOPE-source" \
-  mysqldump -uroot -h127.0.0.1 "${dump_flags[@]}" "$database" > "$out/dump.sql"
+dump_source > "$out/dump.sql"
 grep -c 'TRIGGER `dw_child_summary_' "$out/dump.sql" > "$out/dumped-triggers.txt" || true
 
 if ! sql "$RESOURCE_SCOPE-target" "${import_flags[@]}" "$database" < "$out/dump.sql" > "$out/import.txt" 2>&1; then
@@ -200,7 +216,15 @@ fi
 logged "$out/restored-schema-check.txt" native "$RESOURCE_SCOPE-target" schema-check
 logged "$out/restored-open.txt" native "$RESOURCE_SCOPE-target" schema-bootstrap
 if [[ "$mode" == repair ]]; then
-  logged "$out/restored-preimage-schema-check.txt" preimage_run "$RESOURCE_SCOPE-target" schema-check
+  if (( version_changed )); then
+    if preimage_run "$RESOURCE_SCOPE-target" schema-check > "$out/upgraded-preimage-refusal.txt" 2>&1; then
+      echo "PREIMAGE_IMAGE unexpectedly accepted the upgraded restored schema" >&2
+      exit 1
+    fi
+    grep -Fxq native_schema_newer_than_binary "$out/upgraded-preimage-refusal.txt"
+  else
+    logged "$out/restored-preimage-schema-check.txt" preimage_run "$RESOURCE_SCOPE-target" schema-check
+  fi
 fi
 
 generation=$(sql "$RESOURCE_SCOPE-target" -N -B "$database" < "$root/scripts/ci/mysql-checkpoint-trigger-probe.sql" | tail -n 1)
