@@ -16,6 +16,8 @@ jobs:
     name: Go version-marker replay
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    env:
+      DW_JOB_RESOURCE_PREFIX: ${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -23,7 +25,7 @@ jobs:
 
       - name: Check installed upgrade and rollback
         run: |
-          bash scripts/conformance/replay-published-artifacts.sh --focus go-version-marker \
+          python3 scripts/conformance/replay-go-version-marker/run.py \
             --result-dir "$RUNNER_TEMP/go-version-marker"
 
       - name: Retain portable histories and receipt

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import secrets
 import shutil
 import subprocess
@@ -25,6 +26,7 @@ SERVER_REVISION = "23b3deedae07e21cbc6097211bc5e88421f9e9db"
 SDK = "go.durable-workflow.com/sdk"
 VERSIONS = ("v0.3.1", "v0.4.0")
 CHANGE_ID = "fixture.version-marker"
+OWNER_LABEL = "org.durable-workflow.go-version-marker"
 HERE = Path(__file__).resolve().parent
 
 
@@ -37,12 +39,26 @@ def command(*args, env=None, timeout=60):
     return subprocess.check_output(args, env=env, text=True, timeout=timeout).strip()
 
 
-def docker_run(name, *options, detached=False, env=None, timeout=60):
+def docker_run(scope, *options, role=None, detached=False, env=None, timeout=60):
+    name = f"{scope}-{role}" if role else scope
     return command(
         "docker", "run", "--rm", "--name", name, "--platform", "linux/amd64",
+        "--label", f"{OWNER_LABEL}={scope}",
         "--cpus", "2", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         *(("-d",) if detached else ()), *options, env=env, timeout=timeout,
     )
+
+
+def cleanup(scope):
+    exact_names = f"name=^/{re.escape(scope)}(-build|-offline)?$"
+    containers = ("docker", "container", "ls", "-aq", "--filter", exact_names)
+    owned = command(*containers, "--filter", f"label={OWNER_LABEL}={scope}").splitlines()
+    if owned:
+        # A timed-out Docker client can leave its daemon-side container alive.
+        # An auto-removal can race this cleanup, so check the final Docker state.
+        subprocess.run(["docker", "container", "rm", "--force", *owned], capture_output=True,
+                       check=False, timeout=15)
+    check(not command(*containers), f"fixture containers remain for {scope}")
 
 
 def mount(path, target, readonly=False):
@@ -61,14 +77,14 @@ def build(root, name):
         module.write_text(module.read_text().replace(f"{SDK} v0.4.0", f"{SDK} {version}"))
         executable = f"/build/{version}/fixture"
         build_info = docker_run(
-            f"{name}-build", "--user", f"{os.getuid()}:{os.getgid()}",
+            name, "--user", f"{os.getuid()}:{os.getgid()}",
             "--mount", mount(root, "/build"), "-w", f"/build/{version}",
             "-e", "GOCACHE=/build/cache", "-e", "GOMODCACHE=/build/modules",
             "-e", "GOTOOLCHAIN=local", "-e", "GOENV=off", "-e", "CGO_ENABLED=0",
             "-e", "GOPROXY=https://proxy.golang.org", "-e", "GOSUMDB=sum.golang.org",
             GO, "sh", "-ec",
             'go build -mod=readonly -p=2 -trimpath -o "$1" .; go version -m "$1"',
-            "build", executable, timeout=240,
+            "build", executable, role="build", timeout=240,
         )
         toolchain = build_info.splitlines()[0].split()[-1]
         expected = next(line.split()[-1] for line in sums if line.startswith(f"{SDK} {version} "))
@@ -141,10 +157,10 @@ def run_lane(name, root, result, env, direction, writer, reader, branch):
           f"{queue}: cold reader changed the replay history")
 
     docker_run(
-        f"{name}-offline", "--network", "none", "--read-only", "--memory", "256m",
+        name, "--network", "none", "--read-only", "--memory", "256m",
         "--mount", mount(root / reader / "fixture", "/fixture", readonly=True),
         "--mount", mount(cell / "history.json", "/history.json", readonly=True),
-        GO, "/fixture", "offline", "/history.json",
+        GO, "/fixture", "offline", "/history.json", role="offline",
     )
     return {
         "direction": direction, "writer": writer, "reader": reader, "marker": expected,
@@ -161,15 +177,17 @@ def main():
           "this fixture uses the linux/amd64 release image and requires an x86-64 Linux host")
     result.mkdir(parents=True, exist_ok=True)
     check(not any(result.iterdir()), "result directory must be empty")
-    name = f"server-go-version-marker-{secrets.token_hex(4)}"
+    scope = os.environ.get("DW_JOB_RESOURCE_PREFIX", "")
+    check(not scope or re.fullmatch(r"[A-Za-z0-9_.-]{1,54}", scope), "invalid Docker resource scope")
+    name = f"server-go-version-marker-{scope + '-' if scope else ''}{secrets.token_hex(4)}"
     env = dict(os.environ, DW_AUTH_TOKEN=secrets.token_urlsafe(32))
     started = datetime.now(timezone.utc).isoformat()
 
     with tempfile.TemporaryDirectory(prefix=name + "-") as work:
         root = Path(work)
-        installed = build(root, name)
         try:
-            docker_run(
+            installed = build(root, name)
+            server = docker_run(
                 name, "--read-only", "--memory", "768m", "-p", "127.0.0.1::8080",
                 "--tmpfs", "/app/database:uid=1000,gid=1000,mode=0750,size=64m",
                 "--tmpfs", "/app/storage:uid=1000,gid=1000,mode=0750,size=64m",
@@ -178,7 +196,7 @@ def main():
                 "-e", "DW_AUTH_DRIVER=token", "-e", "DW_AUTH_TOKEN",
                 "-e", "DW_WORKFLOW_TURN_ENROLLMENT=1", SERVER, detached=True, env=env,
             )
-            env["DW_ENDPOINT"] = "http://" + command("docker", "port", name, "8080/tcp")
+            env["DW_ENDPOINT"] = "http://" + command("docker", "port", server, "8080/tcp")
             wait_for_server(env)
             revision = command(
                 "docker", "image", "inspect", SERVER, "--format",
@@ -191,14 +209,13 @@ def main():
                 for branch in ("legacy", "patched")
             ]
         finally:
-            subprocess.run(["docker", "stop", "-t", "2", name], stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, check=False, timeout=10)
+            cleanup(name)
 
     receipt = {
         "fixture": "go-version-marker", "verdict": "pass", "started_at": started,
         "finished_at": datetime.now(timezone.utc).isoformat(), "platform": "linux/amd64",
         "server": {"image": SERVER, "version": SERVER_VERSION, "revision": SERVER_REVISION},
-        "builder_image": GO, "installed": installed, "cases": cases,
+        "builder_image": GO, "installed": installed, "cases": cases, "cleanup": "pass",
     }
     (result / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print(f"Passed all four Go version-marker cases. Evidence in {result}")
