@@ -325,7 +325,7 @@ jobs:
         env:
           DW_PERF_COMPOSE_PROJECT: server-perf-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
         run: |
-          docker rm -f "${DW_PERF_COMPOSE_PROJECT}-prometheus" >/dev/null 2>&1 || true
+          docker rm -f "${DW_PERF_COMPOSE_PROJECT}-prometheus" "${DW_PERF_COMPOSE_PROJECT}-php-metadata" >/dev/null 2>&1 || true
           docker compose -p "$DW_PERF_COMPOSE_PROJECT" -f docker-compose.php.yml \
             down -v --remove-orphans >/dev/null 2>&1 || true
 
