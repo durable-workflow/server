@@ -156,7 +156,6 @@ try {
 
     $consumers = [
         'Dockerfile',
-        'docker-compose.php-source.yml',
         '.github/workflows/phpunit-feature.yml',
         'scripts/ci/prepare-release-workflow-composer-metadata.php',
         'scripts/ci/verify-release-exact-images.sh',
@@ -168,14 +167,6 @@ try {
         check(is_string($contents), "Cannot read authority consumer {$path}.");
         check(! str_contains($contents, $staleVersion), "{$path} retains the stale Workflow package version.");
         check(! str_contains($contents, $staleCommit), "{$path} retains the stale Workflow package commit.");
-    }
-
-    $sourceCompose = (string) file_get_contents($root.'/docker-compose.php-source.yml');
-    foreach (['SOURCE', 'REF', 'COMMIT'] as $field) {
-        check(
-            str_contains($sourceCompose, "WORKFLOW_PACKAGE_{$field}: \${WORKFLOW_PACKAGE_{$field}:-}"),
-            "The PHP source Compose file must pass only an optional Workflow package {$field} override to the Dockerfile.",
-        );
     }
 
     foreach ([

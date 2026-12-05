@@ -109,7 +109,6 @@ class ReleaseImagePublishWorkflowContractTest extends TestCase
         ] as $needle) {
             $this->assertStringContainsString($needle, $dockerfile);
         }
-
     }
 
     public function test_dockerfile_cannot_replace_workflow_checkout_with_forged_provenance(): void
@@ -355,7 +354,7 @@ class ReleaseImagePublishWorkflowContractTest extends TestCase
         $this->assertLessThan($productionOffset, $pythonOffset);
     }
 
-    public function test_docker_build_compose_and_ci_derive_the_locked_workflow_package_authority(): void
+    public function test_php_source_build_and_ci_derive_the_locked_workflow_package_authority(): void
     {
         foreach ([
             'Dockerfile',
@@ -368,19 +367,6 @@ class ReleaseImagePublishWorkflowContractTest extends TestCase
                 $source,
                 "{$path} must resolve the locked Workflow package authority.",
             );
-        }
-
-        foreach ([
-            'docker-compose.php-source.yml',
-        ] as $path) {
-            $source = $this->read($path);
-            foreach (['SOURCE', 'REF', 'COMMIT'] as $field) {
-                $this->assertStringContainsString(
-                    "WORKFLOW_PACKAGE_{$field}: \${WORKFLOW_PACKAGE_{$field}:-}",
-                    $source,
-                    "{$path} must pass only an optional Workflow package {$field} override.",
-                );
-            }
         }
     }
 
@@ -875,11 +861,11 @@ SH);
             $this->read('app/Http/Controllers/Api/HealthController.php'),
         );
 
-        $compose = Yaml::parse($this->read('docker-compose.php-source.yml'));
+        $compose = Yaml::parse($this->read('docker-compose.php.yml'));
         $this->assertIsArray($compose);
         foreach (['bootstrap', 'server', 'worker', 'scheduler'] as $service) {
             $this->assertSame(
-                "\${APP_VERSION:-{$expectedVersion}}",
+                "\${APP_VERSION:-\${DW_SERVER_TAG:-{$expectedVersion}}}",
                 $compose['services'][$service]['environment']['APP_VERSION'] ?? null,
             );
         }
