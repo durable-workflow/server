@@ -9,30 +9,30 @@ use super::{Result, json_body, transaction::Transaction, workflow_turns::Portabl
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Turn {
-    turn_sequence: i64,
-    history_start_sequence: i64,
-    history_end_sequence: Option<i64>,
+pub(super) struct Turn {
+    pub(super) turn_sequence: i64,
+    pub(super) history_start_sequence: i64,
+    pub(super) history_end_sequence: Option<i64>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Application {
-    history_sequence: i64,
-    turn_sequence: i64,
+pub(super) struct Application {
+    pub(super) history_sequence: i64,
+    pub(super) turn_sequence: i64,
 }
 
 pub(super) struct Projection {
-    turns: Vec<Turn>,
-    inputs: Vec<Application>,
-    open: Option<PortableOpenTurn>,
-    markers: Vec<StagedMarker>,
+    pub(super) turns: Vec<Turn>,
+    pub(super) inputs: Vec<Application>,
+    pub(super) open: Option<PortableOpenTurn>,
+    pub(super) markers: Vec<StagedMarker>,
 }
 
-struct StagedMarker {
-    event_id: String,
-    change_id: String,
-    version: i64,
+pub(super) struct StagedMarker {
+    pub(super) event_id: String,
+    pub(super) change_id: String,
+    pub(super) version: i64,
 }
 
 pub(super) struct Invalid {

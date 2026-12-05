@@ -143,16 +143,16 @@ pub(super) enum Claim {
 #[derive(Serialize)]
 pub(super) struct OpenTurn {
     pub(super) turn_sequence: i64,
-    history_start_sequence: i64,
-    history_end_sequence: Option<i64>,
+    pub(super) history_start_sequence: i64,
+    pub(super) history_end_sequence: Option<i64>,
     #[serde(skip)]
     patch_states: Option<Value>,
 }
 
 #[derive(Serialize)]
 pub(super) struct InputApplication {
-    history_sequence: i64,
-    turn_sequence: i64,
+    pub(super) history_sequence: i64,
+    pub(super) turn_sequence: i64,
 }
 
 struct ResumeOutcome {

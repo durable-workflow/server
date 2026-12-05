@@ -236,12 +236,20 @@ pub(super) enum Request {
 /// Unlike PHP, native reads `signing_key` only from the body and refuses a
 /// request that puts one in the query string (Server #765). Access logs,
 /// tracing and client history keep URLs, and the key verifies the HMAC.
-pub(super) fn request(body: &[u8], query: &[(String, String)]) -> Request {
+pub(super) fn request(body: &[u8], query: &[(String, String)], revision: Revision) -> Request {
     // Any spelling PHP would read as the option (`signing_key[]` too).
     if query.iter().any(|(key, _)| key.starts_with("signing_key")) {
         return Request::KeyInQuery;
     }
-    let body = php_value::request_body(body);
+    let body = match revision {
+        Revision::Legacy => php_value::request_body(body),
+        // Revision 3 is a portable document. Empty strings and surrounding
+        // whitespace are part of its signed history and must survive intake.
+        Revision::WorkflowTurns => match php_value::decode(body) {
+            Some(Php::Array(document)) => document,
+            _ => return Request::Invalid,
+        },
+    };
     // Only the options are read, so only they are kept; a repeated
     // parameter's last value wins.
     let mut query_input = PhpArray::default();
@@ -1212,7 +1220,7 @@ impl Runtime {
             Revision::Legacy => Operation::ImportEmbeddedV2,
             Revision::WorkflowTurns => Operation::ImportHistoryV3,
         };
-        let (bundle, options) = match request(&body, query) {
+        let (bundle, options) = match request(&body, query, revision) {
             Request::Invalid => {
                 return Ok((StatusCode::UNPROCESSABLE_ENTITY, operation().response(json!({
                     "message": "Import request body must be a history-export bundle or {\"bundle\": ...}.",
@@ -2106,29 +2114,40 @@ mod tests {
 
     #[test]
     fn the_controller_unwraps_bundles_and_reads_options_like_laravel() {
-        assert!(matches!(request(b"{}", &[]), Request::Invalid));
-        assert!(matches!(request(br#"{"bundle":{}}"#, &[]), Request::Invalid));
-        assert!(matches!(request(b"null", &[]), Request::Invalid));
-        let Request::Import(bundle, options) = request(br#"{"bundle":{"a":1},"dry_run":"yes","import_id":"  i-1  ","require_signature":"no","signing_key":" "}"#, &[]) else {
+        assert!(matches!(request(b"{}", &[], Revision::Legacy), Request::Invalid));
+        assert!(matches!(request(br#"{"bundle":{}}"#, &[], Revision::Legacy), Request::Invalid));
+        assert!(matches!(request(b"null", &[], Revision::Legacy), Request::Invalid));
+        let Request::Import(bundle, options) = request(br#"{"bundle":{"a":1},"dry_run":"yes","import_id":"  i-1  ","require_signature":"no","signing_key":" "}"#, &[], Revision::Legacy) else {
             panic!("an import");
         };
         assert!(bundle.contains("a") && options.dry_run && !options.require_signature);
         assert_eq!(options.import_id.as_deref(), Some("i-1"));
         assert_eq!(options.signing_key, None);
         // A string bundle leaves the whole body as the bundle.
-        let Request::Import(bundle, options) = request(br#"{"bundle":"x","import_id":12345}"#, &[("dry_run".into(), "1".into())]) else {
+        let Request::Import(bundle, options) = request(br#"{"bundle":"x","import_id":12345}"#, &[("dry_run".into(), "1".into())], Revision::Legacy) else {
             panic!("an import");
         };
         assert!(bundle.contains("import_id") && options.dry_run && options.import_id.is_none());
         // The signing key is read only from the body; in the URL it refuses
         // the request, in any spelling PHP would read.
-        let Request::Import(_, options) = request(br#"{"bundle":{"a":1},"signing_key":" k1 "}"#, &[("dry_run".into(), "1".into())]) else {
+        let Request::Import(_, options) = request(br#"{"bundle":{"a":1},"signing_key":" k1 "}"#, &[("dry_run".into(), "1".into())], Revision::Legacy) else {
             panic!("an import");
         };
         assert_eq!(options.signing_key.as_deref(), Some("k1"));
         for key in ["signing_key", "signing_key[]", "signing_key[0]"] {
-            assert!(matches!(request(br#"{"bundle":{"a":1}}"#, &[(key.into(), "k1".into())]), Request::KeyInQuery));
+            assert!(matches!(request(br#"{"bundle":{"a":1}}"#, &[(key.into(), "k1".into())], Revision::Legacy), Request::KeyInQuery));
         }
+    }
+
+    #[test]
+    fn portable_import_keeps_strings_covered_by_bundle_integrity() {
+        let document = br#"{"bundle":{"history_events":[{"payload":{"file":"","message":"  failed  "}}]},"signing_key":" key "}"#;
+        let Request::Import(bundle, options) = request(document, &[], Revision::WorkflowTurns) else {
+            panic!("a portable import");
+        };
+        assert_eq!(options.signing_key.as_deref(), Some("key"));
+        assert_eq!(bundle_verifier::canonical_json(&bundle),
+            r#"{"history_events":[{"payload":{"file":"","message":"  failed  "}}]}"#);
     }
 
     #[test]
