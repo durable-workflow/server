@@ -34,7 +34,26 @@ def require_commit(root, revision):
 
 
 def read_blob(root, revision, path):
-    return subprocess.check_output(["git", "cat-file", "blob", "--", f"{revision}:{path}"], cwd=root)
+    # Keep the object request off the command line and out of Git's option parser.
+    response = subprocess.check_output(
+        ["git", "cat-file", "--batch=%(objecttype) %(objectsize)", "-Z"],
+        input=f"{revision}:{path}\0".encode("ascii"), cwd=root,
+    )
+    header, _, body = response.partition(b"\0")
+    if header != f"blob {len(body) - 1}".encode("ascii") or not body.endswith(b"\0"):
+        raise ValueError(f"expected one Git blob for {path} at {revision}")
+    return body[:-1]
+
+
+def require_ancestor(root, base, candidate):
+    # A base is an ancestor exactly when the candidate excludes all revisions
+    # reachable from the base. Only already validated commit IDs reach stdin.
+    difference = subprocess.check_output(
+        ["git", "rev-list", "--count", "--stdin"],
+        input=f"{base}\n^{candidate}\n".encode("ascii"), cwd=root,
+    )
+    if difference.strip() != b"0":
+        raise ValueError("the proof base must be an ancestor of the candidate")
 
 
 def archive(root, revision, destination):
@@ -117,7 +136,7 @@ def load_previous_boundaries(root, base, candidate, boundaries):
 def verify(root, base, candidate, fixture, boundaries, target, fetch=False):
     require_commit(root, base)
     require_commit(root, candidate)
-    subprocess.run(["git", "merge-base", "--is-ancestor", "--", base, candidate], cwd=root, check=True)
+    require_ancestor(root, base, candidate)
     fixture_data, inventory, wire_digest, assertion, receipt = load_fixture(root, base, candidate, fixture)
     previous = load_previous_boundaries(root, base, candidate, boundaries)
 
