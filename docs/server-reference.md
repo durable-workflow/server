@@ -561,7 +561,7 @@ curl -X POST $SERVER/api/worker/workflow-tasks/task-xyz/complete \
         "type": "schedule_activity",
         "activity_type": "orders.send-confirmation",
         "task_queue": "order-workers",
-        "input": ["order-42"]
+        "arguments": {"codec": "avro", "blob": "wwHioz3/VYAiNwwCChBvcmRlci00MgA="}
       }
     ]
   }'
@@ -581,11 +581,16 @@ curl -X POST $SERVER/api/worker/workflow-tasks/task-xyz/complete \
     "commands": [
       {
         "type": "complete_workflow",
-        "result": {"status": "shipped", "tracking": "TRK-123"}
+        "result": {"codec": "avro", "blob": "wwHioz3/VYAiNw4EDHN0YXR1cwoOc2hpcHBlZBB0cmFja2luZwoOVFJLLTEyMwA="}
       }
     ]
   }'
 ```
+
+Command payloads are Avro payload envelopes (see step 7). The `arguments` blob
+above encodes `["order-42"]`, and the `result` blob encodes
+`{"status": "shipped", "tracking": "TRK-123"}`. A bare JSON `result` is refused
+with HTTP 422.
 
 ### 7. Poll and Complete Activity Tasks
 
