@@ -30,6 +30,12 @@ pub(super) fn protected_update_arguments(arguments: &str) -> bool {
         || crate::codec::protected_prefix(arguments.as_bytes())
 }
 
+const PROTECTED_UPDATE_FAILURE_TYPES: [&str; 1] = ["update_argument_decode_failed"];
+
+fn protected_update_failure_type(exception_type: Option<&str>) -> Option<&str> {
+    exception_type.filter(|kind| PROTECTED_UPDATE_FAILURE_TYPES.contains(kind))
+}
+
 impl PreparedUpdate {
     fn frame(&self) -> &str {
         match self {
@@ -373,6 +379,17 @@ mod tests {
         }
         for command in fixture["rejected"].as_array().unwrap() {
             assert!(update_failure(command).is_err());
+        }
+    }
+
+    #[test]
+    fn protected_update_failure_type_allowlist_is_closed() {
+        assert_eq!(
+            protected_update_failure_type(Some("update_argument_decode_failed")),
+            Some("update_argument_decode_failed")
+        );
+        for kind in [None, Some(""), Some("RuntimeException"), Some("payload_type_mismatch")] {
+            assert_eq!(protected_update_failure_type(kind), None, "{kind:?}");
         }
     }
 }
@@ -933,6 +950,12 @@ where
                 && !failed
                 && tokio::time::Instant::now() >= deadline;
             if completed || failed || wait_for == "accepted" || timed_out {
+                let mut response = Self::update_result(&update, wait_for, timed_out, reported)?;
+                if failed
+                    && let Some(kind) = self.retained_protected_update_failure_type(&update).await?
+                {
+                    response["failure_type"] = json!(kind);
+                }
                 return Ok((
                     if failed {
                         StatusCode::UNPROCESSABLE_ENTITY
@@ -941,7 +964,7 @@ where
                     } else {
                         StatusCode::ACCEPTED
                     },
-                    Self::update_result(&update, wait_for, timed_out, reported)?,
+                    response,
                 ));
             }
             tokio::select! { _ = wake => {}, _ = tokio::time::sleep(Duration::from_millis(50)) => {} }
@@ -1236,6 +1259,34 @@ where
         Ok(super::control_plane::Operation::Update(&name).response(response))
     }
 
+    async fn retained_protected_update_failure_type(
+        &self,
+        update: &DB::Row,
+    ) -> Result<Option<String>> {
+        if !protected_update_arguments(&DB::string(update, "arguments")?) {
+            return Ok(None);
+        }
+        let Some(sequence) = DB::optional_number(update, "workflow_sequence")? else {
+            return Ok(None);
+        };
+        let Some(event) = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence=$2 AND event_type='UpdateCompleted'")
+            .bind(DB::string(update, "workflow_run_id")?)
+            .bind(sequence)
+            .fetch_optional(&self.pool)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let payload = DB::document_row(&event, "payload")?;
+        if payload["update_id"].as_str() != Some(DB::string(update, "id")?.as_str())
+            || payload["failure_id"].as_str()
+                != DB::optional_string(update, "failure_id")?.as_deref()
+        {
+            return Ok(None);
+        }
+        Ok(protected_update_failure_type(payload["exception_type"].as_str()).map(str::to_owned))
+    }
+
     pub(super) fn update_worker_supported(
         worker: &DB::Row,
         workflow_type: &str,
@@ -1346,7 +1397,7 @@ where
         if let Some(failure) = failure {
             let failure = if protected {
                 UpdateFailure { message: "Protected update execution failed.", exception_class: "ProtectedUpdateFailed",
-                    exception_type: None, ..failure }
+                    exception_type: protected_update_failure_type(failure.exception_type), ..failure }
             } else {
                 failure
             };

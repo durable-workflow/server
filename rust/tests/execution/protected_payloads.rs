@@ -330,6 +330,120 @@ async fn protected_update_result_survives_the_retained_response_and_history() {
     assert_eq!(event["payload"]["result"], fixture["update_result"]);
 }
 
+async fn approve_protected_update(
+    app: &Router,
+    workflow: &str,
+    worker: &str,
+    input: Value,
+    request_id: &str,
+) -> (Value, tokio::task::JoinHandle<(StatusCode, Value)>) {
+    let asked = super::update_validation::send_update(
+        app,
+        workflow,
+        "set",
+        json!({"input":input,"request_id":request_id,"wait_for":"completed"}),
+    );
+    let validation = super::update_validation::poll_validation(app, worker, "test").await;
+    let (status, approval) = super::update_validation::complete(
+        app,
+        validation["update_id"].as_str().unwrap(),
+        "approve",
+        json!({
+            "lease_owner":worker,
+            "update_validation_attempt":validation["update_validation_attempt"],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{approval}");
+    (validation["update_id"].clone(), asked)
+}
+
+#[tokio::test]
+async fn protected_update_failures_expose_only_the_allowlisted_fixed_type() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../fixtures/protected-workflow-payloads-v1.json"
+    ))
+    .unwrap();
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    let worker = "protected-failure-worker";
+    let (status, registration) = request(&app, "POST", "/api/worker/register", json!({
+        "worker_id":worker,"task_queue":"test","runtime":"rust","supported_workflow_types":["echo"],
+        "supported_activity_types":[],"capabilities":["workflow_updates","update_validation_tasks","protected_update_tasks_v1"],
+        "workflow_command_contracts":{"echo":{"updates":["set"],"update_validators":[],
+            "update_contracts":[{"name":"set","parameters":[{"name":"value","type":"int","required":true,"allows_null":false}]}]}},
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{registration}");
+
+    for (workflow, request_id, exception_type, expected_type) in [
+        ("protected-decode-failure", "decode-failure", "update_argument_decode_failed", Some("update_argument_decode_failed")),
+        ("protected-application-failure", "application-failure", "PrivateApplicationFailure", None),
+    ] {
+        let started = super::update_validation::waiting_run(&app, workflow, "test", worker).await;
+        let (update_id, asked) = approve_protected_update(
+            &app,
+            workflow,
+            worker,
+            fixture["update_input"].clone(),
+            request_id,
+        )
+        .await;
+        let task = poll(&app, worker, "workflow").await;
+        let (status, completed) = finish_task(&app, &task, json!([{
+            "type":"fail_update","update_id":update_id,
+            "message":"private update failure sentinel","exception_class":"PrivateApplicationClass",
+            "exception_type":exception_type,"non_retryable":true,
+        }])).await;
+        assert_eq!(status, StatusCode::OK, "{completed}");
+
+        let (status, receipt) = asked.await.unwrap();
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{receipt}");
+        assert_eq!(receipt["failure_message"], "Protected update execution failed.");
+        match expected_type {
+            Some(kind) => assert_eq!(receipt["failure_type"], kind, "{receipt}"),
+            None => assert!(receipt.get("failure_type").is_none(), "{receipt}"),
+        }
+
+        let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+        let event = history.as_array().unwrap().iter()
+            .find(|event| event["event_type"] == "UpdateCompleted")
+            .unwrap();
+        assert_eq!(event["payload"]["message"], "Protected update execution failed.");
+        assert_eq!(event["payload"]["exception_class"], "ProtectedUpdateFailed");
+        assert_eq!(event["payload"]["exception_type"], expected_type.map_or(Value::Null, |kind| json!(kind)));
+        assert_eq!(event["payload"]["exception"]["type"], event["payload"]["exception_type"]);
+        let retained = json!({"receipt":receipt,"event":event}).to_string();
+        assert!(!retained.contains("private update failure sentinel"), "{retained}");
+        assert!(!retained.contains("PrivateApplicationClass"), "{retained}");
+        assert!(!retained.contains("PrivateApplicationFailure"), "{retained}");
+    }
+
+    let workflow = "plain-application-failure";
+    let started = super::update_validation::waiting_run(&app, workflow, "test", worker).await;
+    let (status, accepted) = request(&app, "POST", &format!("/api/workflows/{workflow}/update/set"), json!({
+        "input":envelope(Payload::Array(vec![Payload::Long(7)])),"wait_for":"accepted",
+    })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let task = poll(&app, worker, "workflow").await;
+    let (status, completed) = finish_task(&app, &task, json!([{
+        "type":"fail_update","update_id":accepted["update_id"],"message":"ordinary application failure",
+        "exception_class":"OrdinaryApplicationClass","exception_type":"OrdinaryApplicationFailure",
+    }])).await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    let path = format!("/api/workflows/{workflow}/updates/{}", accepted["update_id"].as_str().unwrap());
+    let (status, receipt) = request(&app, "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{receipt}");
+    assert_eq!(receipt["failure_message"], "ordinary application failure");
+    assert!(receipt.get("failure_type").is_none(), "{receipt}");
+    let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+    let event = history.as_array().unwrap().iter()
+        .find(|event| event["event_type"] == "UpdateCompleted")
+        .unwrap();
+    assert_eq!(event["payload"]["message"], "ordinary application failure");
+    assert_eq!(event["payload"]["exception_class"], "OrdinaryApplicationClass");
+    assert_eq!(event["payload"]["exception_type"], "OrdinaryApplicationFailure");
+}
+
 #[tokio::test]
 async fn protected_update_requires_pre_accept_validation_and_reconciles_after_close() {
     let fixture: Value = serde_json::from_str(include_str!("../fixtures/protected-workflow-payloads-v1.json")).unwrap();
