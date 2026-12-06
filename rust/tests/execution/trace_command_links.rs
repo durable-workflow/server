@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 
 const WORKER: &str = "command-link-worker";
 const WORKFLOW: &str = "linked-commands";
+const QUEUE: &str = "test";
+const OTHER_QUEUE: &str = "unrelated-commands";
 const FIRST_PARENT: &str = "00-11111111111111111111111111111111-1111111111111111-01";
 const SECOND_PARENT: &str = "00-22222222222222222222222222222222-2222222222222222-01";
 const UPDATE_PARENT: &str = "00-33333333333333333333333333333333-3333333333333333-01";
@@ -39,6 +41,8 @@ const UPDATE_COMMAND: &str = "SELECT c.id FROM workflow_updates u JOIN workflow_
 /// Resolve one command from the retained applying task under a single read
 /// snapshot. In particular, history visibility does not grant a link to an
 /// unrelated command on the same run.
+/// The fixture relies on registration replacement atomically releasing the old
+/// lease. Production projection must bind to the actual fenced grant.
 async fn command_link(
     connection: &mut SqliteConnection,
     answer: &Value,
@@ -83,11 +87,11 @@ async fn command_link(
             "context":{"schema":"durable-workflow.trace-context","version":1,"carrier":{"traceparent":parent}}}]}))
 }
 
-async fn register(app: &Router) -> String {
+async fn register(app: &Router, queue: &str) -> String {
     let parameters = json!([{"name":"value","type":"int","required":true,"variadic":false,
         "default_available":false,"allows_null":false}]);
     let (status, answer) = request(app, "POST", "/api/worker/register", json!({
-        "worker_id":WORKER,"task_queue":"test","runtime":"php","supported_workflow_types":["echo"],
+        "worker_id":WORKER,"task_queue":queue,"runtime":"php","supported_workflow_types":["echo"],
         "capabilities":["workflow_updates"],"workflow_command_contracts":{"echo":{
             "signals":["finish"],"signal_contracts":[{"name":"finish","parameters":parameters}],
             "updates":["set"],"update_validators":[],"update_contracts":[{"name":"set","parameters":parameters}]
@@ -97,11 +101,15 @@ async fn register(app: &Router) -> String {
     answer["registration_token"].as_str().unwrap().to_owned()
 }
 
-async fn claim(app: &Router, poll_id: &str, token: &str) -> Value {
-    let (status, answer) = request(app, "POST", "/api/worker/workflow-tasks/poll", json!({
-        "worker_id":WORKER,"task_queue":"test","timeout_seconds":0,"poll_request_id":poll_id,
+async fn poll_queue(app: &Router, queue: &str, poll_id: &str, token: &str) -> (StatusCode, Value) {
+    request(app, "POST", "/api/worker/workflow-tasks/poll", json!({
+        "worker_id":WORKER,"task_queue":queue,"timeout_seconds":0,"poll_request_id":poll_id,
         "registration_token":token
-    })).await;
+    })).await
+}
+
+async fn claim(app: &Router, poll_id: &str, token: &str) -> Value {
+    let (status, answer) = poll_queue(app, QUEUE, poll_id, token).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["poll_status"], "leased", "{answer}");
     assert!(answer["task"].get("observability_links").is_none());
@@ -135,10 +143,10 @@ async fn command_links_follow_only_the_retained_applying_claim() {
     let runtime = Runtime::open(path.to_str().unwrap(), "test-token".into()).await.unwrap();
     let app = router(runtime.clone());
     let mut connection = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(path).read_only(true)).await.unwrap();
-    let original_token = register(&app).await;
+    let original_token = register(&app, QUEUE).await;
 
     let (status, run) = request(&app, "POST", "/api/workflows", json!({
-        "workflow_id":WORKFLOW,"workflow_type":"echo","task_queue":"test","input":envelope(Payload::Array(vec![]))
+        "workflow_id":WORKFLOW,"workflow_type":"echo","task_queue":QUEUE,"input":envelope(Payload::Array(vec![]))
     })).await;
     assert_eq!(status, StatusCode::CREATED, "{run}");
     let opening = claim(&app, "opening", &original_token).await;
@@ -171,12 +179,20 @@ async fn command_links_follow_only_the_retained_applying_claim() {
     mismatched["task"]["workflow_command_id"] = second["command_id"].clone();
     assert!(command_link(&mut connection, &mismatched, &original_token, &parents).await.is_none());
 
-    let replacement_token = register(&app).await;
+    let moved_token = register(&app, OTHER_QUEUE).await;
+    assert!(command_link(&mut connection, &original, &original_token, &parents).await.is_none());
+    assert!(command_link(&mut connection, &original, &moved_token, &parents).await.is_none());
+    let (status, other) = poll_queue(&app, OTHER_QUEUE, "different-queue", &moved_token).await;
+    assert_eq!(status, StatusCode::OK, "{other}");
+    assert_eq!(other["poll_status"], "empty", "{other}");
+
+    let replacement_token = register(&app, QUEUE).await;
+    assert!(command_link(&mut connection, &original, &replacement_token, &parents).await.is_none());
     let replacement = claim(&app, "first-signal-replacement", &replacement_token).await;
     assert_eq!(replacement["task"]["task_id"], original["task"]["task_id"]);
     assert_eq!(replacement["task"]["workflow_task_attempt"], 2);
-    assert!(command_link(&mut connection, &original, &replacement_token, &parents).await.is_none());
     assert!(command_link(&mut connection, &replacement, &original_token, &parents).await.is_none());
+    assert!(command_link(&mut connection, &replacement, &moved_token, &parents).await.is_none());
     let link = command_link(&mut connection, &replacement, &replacement_token, &parents).await.unwrap();
     check_link(&link, &replacement, &first, FIRST_PARENT);
     finish(&app, &replacement, json!([{"type":"start_timer","delay_seconds":600}])).await;
