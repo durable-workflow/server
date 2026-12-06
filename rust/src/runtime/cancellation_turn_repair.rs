@@ -8,7 +8,7 @@ use super::{
     backend::Backend,
     store::Store,
     transaction::Transaction,
-    workflow_turns::{CLAIM_ORDINAL, CLAIM_SNAPSHOT},
+    workflow_turns::{CLAIM_ORDINAL, CLAIM_SNAPSHOT, plain_child_resume_matches},
 };
 
 impl<DB: Backend> Store<DB>
@@ -176,21 +176,10 @@ fn child_release_matches(
     prerequisite: &Value,
     request_id: &str,
 ) -> bool {
-    let (Some(child), Some(call), Some(sequence)) = (
-        resume["child_workflow_run_id"].as_str(),
-        resume["child_call_id"].as_str(),
-        resume["workflow_sequence"].as_i64(),
-    ) else {
-        return false;
-    };
-    resume["resume_source_id"] == child
-        && resume["workflow_event_type"] == "ChildRunCancelled"
+    plain_child_resume_matches(resume, "ChildRunCancelled", prerequisite)
         && release["parent_request_id"] == request_id
         && release["policy"] == "wait_cancellation_completed"
         && release["request_outcome"] == "accepted"
-        && release["child_workflow_run_id"] == child
-        && release["sequence"] == sequence
-        && prerequisite["child_workflow_run_id"] == child
-        && prerequisite["child_call_id"] == call
-        && prerequisite["sequence"] == sequence
+        && release["child_workflow_run_id"] == resume["child_workflow_run_id"]
+        && release["sequence"] == resume["workflow_sequence"]
 }
