@@ -24,7 +24,8 @@ use std::{collections::BTreeMap, sync::OnceLock, time::Duration};
 /// the same-run fence index (server#1327) MySQL 22 / MariaDB 21, and the
 /// checkpoint catalog function's this-database trigger lookup (server#1339)
 /// MySQL 23 / MariaDB 22. Namespace activity defaults use MySQL 24 /
-/// MariaDB 23. Workflow turns use MySQL 25 / MariaDB 24.
+/// MariaDB 23. Workflow turns use MySQL 25 / MariaDB 24, and private run
+/// trace origins use MySQL 26 / MariaDB 25.
 pub const MYSQL_VERSION: i64 = 26;
 pub const MARIADB_VERSION: i64 = 25;
 type Catalog = Vec<(String, String)>;
@@ -4922,7 +4923,6 @@ mod tests {
             let with_fence: Catalog = serde_json::from_str(&canonical(with_fence)).unwrap();
             assert_eq!(before_run_fence(flavor, with_fence).unwrap(), catalog);
         }
-        assert_eq!((Flavor::MySql.version(), Flavor::MariaDb.version()), (25, 24));
     }
 
     #[tokio::test]
@@ -4957,7 +4957,6 @@ mod tests {
 
     #[test]
     fn current_bootstraps_create_the_lease_loss_columns_once() {
-        assert_eq!((Flavor::MySql.version(), Flavor::MariaDb.version()), (25, 24));
         for flavor in [Flavor::MySql, Flavor::MariaDb] {
             let predecessor = task_lease_loss_step(flavor);
             let (retained, _) = flavor.earlier(predecessor).unwrap();
@@ -4968,6 +4967,41 @@ mod tests {
                 assert_eq!(current.matches(column).count(), 1);
             }
             assert!(!current.contains(flavor.step(predecessor).unwrap().trim()));
+        }
+    }
+
+    #[test]
+    fn trace_origins_predecessors_keep_their_released_checksums() {
+        for (flavor, version, checksum) in [
+            (Flavor::MySql, 25, include_str!("../../migrations/mysql/0025_checksum.txt")),
+            (Flavor::MariaDb, 24, include_str!("../../migrations/mariadb/0024_checksum.txt")),
+        ] {
+            let (migration, catalog) = flavor.earlier(version).unwrap();
+            assert_eq!(migration.version, version);
+            assert_eq!(checksum_hex(migration), checksum.trim());
+            assert!(!catalog.contains("dw_run_trace_origins"));
+        }
+    }
+
+    #[test]
+    fn trace_origins_upgrade_adds_only_the_private_table() {
+        for (flavor, predecessor) in [(Flavor::MySql, 25), (Flavor::MariaDb, 24)] {
+            let (released, released_catalog) = flavor.earlier(predecessor).unwrap();
+            let step = flavor.step(predecessor).unwrap();
+            let bootstrap_step = step.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ");
+            let current = flavor.migration();
+            let current_sql: &str = current.sql.as_ref();
+            let released_sql: &str = released.sql.as_ref();
+            assert_eq!(current.version, predecessor + 1);
+            assert_eq!(current_sql.matches(&bootstrap_step).count(), 1);
+            assert_eq!(current_sql.replace(&format!("\n{bootstrap_step}\n"), ""), released_sql);
+
+            let catalog = flavor.expected().unwrap();
+            let (private, shared): (Catalog, Catalog) = catalog.into_iter()
+                .partition(|(table, _)| table == "dw_run_trace_origins");
+            assert_eq!(private.len(), 1);
+            let released: Catalog = serde_json::from_str(&canonical(released_catalog)).unwrap();
+            assert_eq!(shared, released);
         }
     }
 
