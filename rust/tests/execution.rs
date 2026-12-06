@@ -383,6 +383,9 @@ mod external_payloads;
 #[path = "execution/trace_carriers.rs"]
 mod trace_carriers;
 
+#[path = "execution/trace_command_links.rs"]
+mod trace_command_links;
+
 #[path = "execution/workflow_poll_requests.rs"]
 mod workflow_poll_requests;
 
