@@ -138,6 +138,9 @@ mod payload_discovery;
 mod signal_rejection;
 #[path = "execution/cooperative_waits.rs"]
 mod cooperative_waits;
+#[cfg(debug_assertions)]
+#[path = "execution/cancellation_turn_repair.rs"]
+mod cancellation_turn_repair;
 #[path = "execution/scope_checkpoints.rs"]
 mod scope_checkpoints;
 #[cfg(debug_assertions)]

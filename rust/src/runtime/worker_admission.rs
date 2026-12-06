@@ -155,6 +155,7 @@ pub(super) fn normalize_registration(raw: &Value, version: &str) -> Result<Value
             body["capability_manifest"] = Value::Null;
         }
     }
+    default_unsupported_affinity_floors(&mut body);
     admit(&body, Some(version))?;
     let mut manifest = manifest(&body);
     if version == super::WORKER_PROTOCOL_VERSION
@@ -168,6 +169,27 @@ pub(super) fn normalize_registration(raw: &Value, version: &str) -> Result<Value
     }
     body["capability_manifest"] = manifest;
     Ok(body)
+}
+
+/// Keep the stored manifest shape when a worker omits an unused floor.
+fn default_unsupported_affinity_floors(body: &mut Value) {
+    let Some(entries) = body.get_mut("capability_manifest").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for capability in AFFINITY {
+        let Some(entry) = entries.get_mut(*capability).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let unsupported = match entry.get("supported") {
+            Some(Value::Bool(false)) => true,
+            Some(Value::Number(number)) => number.as_i64() == Some(0),
+            Some(Value::String(text)) => text == "0",
+            _ => false,
+        };
+        if unsupported {
+            entry.entry("minimum_protocol_version").or_insert_with(|| json!(AFFINITY_FLOOR));
+        }
+    }
 }
 
 /// `portableWorkerCapabilityManifest`: the three affinity entries that are
@@ -264,7 +286,13 @@ fn admit(body: &Value, version: Option<&str>) -> Result<()> {
                 "remediation": "Keep the structured supported flag and the flat routing capability in exact agreement."})));
         }
         let floor = entry.and_then(|entry| entry["minimum_protocol_version"].as_str()).unwrap_or_default();
-        if floor.is_empty() || !at_least(Some(floor), AFFINITY_FLOOR) || (advertised && !at_least(version, floor)) {
+        // An opted-out worker can name an older protocol as its unused floor.
+        let unsupported_with_worker_version = !advertised && floor.split_once('.').is_some_and(|(major, minor)| {
+            major == "1" && minor.bytes().all(|byte| byte.is_ascii_digit()) && minor.parse::<u64>().is_ok()
+        });
+        if !unsupported_with_worker_version
+            && (!at_least(Some(floor), AFFINITY_FLOOR) || (advertised && !at_least(version, floor)))
+        {
             return Err(refused(json!({"reason": "worker_capability_protocol_floor_mismatch", "capability": capability,
                 "requested_version": requested, "minimum_protocol_version": AFFINITY_FLOOR,
                 "remediation": format!("Advertise {capability} only from a worker targeting protocol {AFFINITY_FLOOR} or newer.")})));

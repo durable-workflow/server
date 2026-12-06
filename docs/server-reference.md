@@ -452,11 +452,14 @@ curl -X POST $SERVER/api/worker/register \
   }'
 ```
 
-`capability_manifest` is required. It must declare `local_activities`,
-`worker_sessions` and `sticky_execution`, each with the server's
-`minimum_protocol_version` for that capability. A worker that implements none
-of them declares each one unsupported, as above. The response includes
-`registration_token` and `heartbeat_interval_seconds`.
+`capability_manifest` is required starting at worker protocol 1.18. When
+included, it must declare `local_activities`, `worker_sessions` and
+`sticky_execution`. An entry with `supported: true` must set
+`minimum_protocol_version` to at least the server's capability floor, and the
+worker's request protocol must meet that declared version. An entry with
+`supported: false` can omit the version. The server fills in the capability's
+floor in the stored manifest. The response includes `registration_token` and
+`heartbeat_interval_seconds`.
 
 Keep the registration live with a heartbeat every `heartbeat_interval_seconds`
 (10 by default):
@@ -943,6 +946,16 @@ the original command receipt with `retained: true`. A request ID reused for a
 different retry or target returns `409 request_id_conflict`. Use a new request
 ID to advance a subsequent retry. Lease recovery and generic repair keep their
 existing endpoints and behavior.
+
+#### Recovering a released cancellation turn
+
+For an active run from Native 3.41.0 stuck after a cooperative cancellation
+release, send `POST /api/workflows/{id}/runs/{runId}/repair` with an empty JSON
+object. This recovery applies when retained history ties the completed turn
+writer to one activity stop or child close and the run already has its ready
+successor. The repair closes the old turn at the recorded release and
+redispatches that same task so it can claim a new turn. The active cancellation
+deadline still applies.
 
 #### Signal-with-start
 

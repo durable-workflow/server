@@ -25,7 +25,9 @@ same status codes:
 - `200` with `update_status: "completed"`: the handler returned.
   `result_envelope` holds the result, including an encoded null.
 - `422` with `update_status: "failed"`: the handler failed, with
-  `failure_id` and `failure_message`.
+  `failure_id` and `failure_message`. The receipt can also carry the closed,
+  server-owned `failure_type` `update_argument_decode_failed`; protected
+  application-authored failure types remain absent.
 - A rejected update answers with its original rejection status and fields.
 
 A read takes the same roles as submitting an update (operator or admin) in the

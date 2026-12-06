@@ -177,6 +177,13 @@ where
             self.wake.notify_waiters();
             return Ok((StatusCode::OK, response));
         }
+        // A scoped operator repair can recover a released tracked writer
+        // before ordinary liveness projection, which only sees its ready task.
+        let recovered_turn = if requested_run_id.is_some() {
+            Self::recover_released_cancellation_turn(&mut tx, &run).await?
+        } else {
+            None
+        };
         // PHP projects the run, then repairs only what its summary says needs it.
         Self::project_run_summary(&mut tx, &run_id).await?;
         let summary = Self::query("SELECT liveness_state,wait_kind,open_wait_id,resume_source_kind,resume_source_id FROM workflow_run_summaries WHERE id=$1")
@@ -187,9 +194,10 @@ where
             summary.as_ref().map(|row| DB::optional_string(row, name)).transpose().map(Option::flatten)
         };
         let (liveness, wait_kind) = (field("liveness_state")?, field("wait_kind")?);
-        let task = match &summary {
-            Some(summary) if liveness.as_deref() == Some("repair_needed") => Self::recover_task(&mut tx, &run, summary).await?,
-            _ => None,
+        let task = match (recovered_turn, &summary) {
+            (Some(task), _) => Some(task),
+            (None, Some(summary)) if liveness.as_deref() == Some("repair_needed") => Self::recover_task(&mut tx, &run, summary).await?,
+            (None, _) => None,
         };
         let task_type = task.as_ref().map(|task| DB::string(task, "task_type")).transpose()?;
         let identity = task.as_ref().map(|task| DB::string(task, "id")).transpose()?.zip(task_type);
