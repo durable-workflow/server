@@ -947,6 +947,16 @@ different retry or target returns `409 request_id_conflict`. Use a new request
 ID to advance a subsequent retry. Lease recovery and generic repair keep their
 existing endpoints and behavior.
 
+#### Recovering a released cancellation turn
+
+For an active run from Native 3.41.0 stuck after a cooperative cancellation
+release, send `POST /api/workflows/{id}/runs/{runId}/repair` with an empty JSON
+object. This recovery applies when retained history ties the completed turn
+writer to one activity stop or child close and the run already has its ready
+successor. The repair closes the old turn at the recorded release and
+redispatches that same task so it can claim a new turn. The active cancellation
+deadline still applies.
+
 #### Signal-with-start
 
 `POST /api/workflows/{id}/signal-with-start/{name}` starts the workflow or

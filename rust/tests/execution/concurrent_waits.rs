@@ -745,7 +745,7 @@ async fn a_closed_received_signal_does_not_buffer_the_next_one() {
 }
 
 /// One text column of one stored row, read straight from the database.
-async fn stored_text(database: &TestDatabase, query: &str) -> Option<String> {
+pub(super) async fn stored_text(database: &TestDatabase, query: &str) -> Option<String> {
     let query = sqlx::AssertSqlSafe(query.to_owned());
     match database {
         TestDatabase::Sqlite(dir) => {
