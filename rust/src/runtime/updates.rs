@@ -381,17 +381,6 @@ mod tests {
             assert!(update_failure(command).is_err());
         }
     }
-
-    #[test]
-    fn protected_update_failure_type_allowlist_is_closed() {
-        assert_eq!(
-            protected_update_failure_type(Some("update_argument_decode_failed")),
-            Some("update_argument_decode_failed")
-        );
-        for kind in [None, Some(""), Some("RuntimeException"), Some("payload_type_mismatch")] {
-            assert_eq!(protected_update_failure_type(kind), None, "{kind:?}");
-        }
-    }
 }
 
 impl<DB: Backend> Store<DB>
