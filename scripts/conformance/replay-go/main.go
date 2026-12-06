@@ -15,6 +15,8 @@ import (
 	"go.durable-workflow.com/sdk/client"
 	"go.durable-workflow.com/sdk/worker"
 	"go.durable-workflow.com/sdk/workflow"
+
+	"go.durable-workflow.com/conformance/replay-go/internal/fixture"
 )
 
 const changeID = "fixture.version-marker"
@@ -31,22 +33,6 @@ func replayWorkflow(ctx workflow.Context, _ dw.Unit) (string, error) {
 		return "patched", nil
 	}
 	return "legacy", nil
-}
-
-func advanceTask(ctx context.Context, step func(context.Context) (bool, error)) error {
-	tick := time.NewTicker(30 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		worked, err := step(ctx)
-		if worked || err != nil {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-tick.C:
-		}
-	}
 }
 
 func setPatch(ctx context.Context, endpoint, token, queue, step, expected string) error {
@@ -115,7 +101,7 @@ func live(ctx context.Context, registry *worker.Registry, mode, queue, branch, r
 		if err != nil {
 			return err
 		}
-		if err := advanceTask(ctx, registration.RunOneWorkflow); err != nil {
+		if err := fixture.AdvanceTask(ctx, registration.RunOneWorkflow); err != nil {
 			return err
 		}
 		fmt.Println(handle.RunID)
@@ -136,7 +122,7 @@ func live(ctx context.Context, registry *worker.Registry, mode, queue, branch, r
 	if err := client.Signal(ctx, handle, resume, dw.Unit{}); err != nil {
 		return err
 	}
-	if err := advanceTask(ctx, registration.RunOneWorkflow); err != nil {
+	if err := fixture.AdvanceTask(ctx, registration.RunOneWorkflow); err != nil {
 		return err
 	}
 	result, err := handle.Result(ctx)
@@ -151,12 +137,6 @@ func live(ctx context.Context, registry *worker.Registry, mode, queue, branch, r
 }
 
 func run(ctx context.Context, args []string) error {
-	switch {
-	case len(args) == 3 && args[0] == "activity-replay":
-		return replayActivity(ctx, args[1], args[2])
-	case len(args) == 1 && args[0] == "activity-control":
-		return startActivityControl(ctx)
-	}
 	registry := &worker.Registry{}
 	if err := worker.RegisterWorkflow(registry, ref, replayWorkflow); err != nil {
 		return err
