@@ -161,6 +161,61 @@ async fn capability_guards_refuse_like_php() {
 }
 
 #[tokio::test]
+async fn unadvertised_affinity_accepts_older_workers_and_replaces_prior_support() {
+    let (_database, app) = app().await;
+    let mut unsupported = affinity(false, false, false);
+    unsupported["local_activities"]["minimum_protocol_version"] = json!("1.13");
+    unsupported["worker_sessions"] = json!({"supported": 0});
+    unsupported["sticky_execution"] = json!({"supported": false});
+    let (status, body) = register_at(&app, "1.13", json!({"capability_manifest": unsupported})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["capability_manifest"]["local_activities"], unsupported["local_activities"]);
+    assert_eq!(body["capability_manifest"]["worker_sessions"], affinity(false, false, false)["worker_sessions"]);
+    assert_eq!(body["capability_manifest"]["sticky_execution"], affinity(false, false, false)["sticky_execution"]);
+
+    let (status, body) = register_at(&app, "1.18", json!({
+        "capabilities": ["local_activities"], "capability_manifest": unsupported,
+    })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["reason"], "worker_capability_manifest_mismatch");
+
+    let mut malformed = unsupported.clone();
+    malformed["local_activities"]["minimum_protocol_version"] = json!("invalid");
+    let (status, body) = register_at(&app, "1.18", json!({"capability_manifest": malformed})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["reason"], "worker_capability_protocol_floor_mismatch");
+
+    let mut positive = affinity(true, false, false);
+    let (status, body) = register_at(&app, "1.17", json!({
+        "capabilities": ["local_activities"], "capability_manifest": positive,
+    })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["reason"], "worker_capability_protocol_floor_mismatch");
+
+    let (status, body) = register_at(&app, "1.18", json!({
+        "capabilities": ["local_activities"], "capability_manifest": positive,
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["capabilities"], json!(["local_activities"]));
+
+    positive["local_activities"] = json!({"supported": true});
+    let (status, body) = register_at(&app, "1.18", json!({
+        "capabilities": ["local_activities"], "capability_manifest": positive,
+    })).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body["errors"]["capability_manifest.local_activities.minimum_protocol_version"].is_array(), "{body}");
+
+    let (status, body) = register_at(&app, "1.18", json!({
+        "capabilities": [], "capability_manifest": unsupported,
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, worker) = request(&app, "GET", "/api/workers/admitted", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{worker}");
+    assert_eq!(worker["capabilities"], json!([]), "{worker}");
+    assert_eq!(worker["capability_manifest"]["local_activities"], unsupported["local_activities"], "{worker}");
+}
+
+#[tokio::test]
 async fn parallel_group_policy_registration_preserves_the_canonical_descriptor() {
     let (_database, app) = app().await;
     let name = "parallel_group_policies";
