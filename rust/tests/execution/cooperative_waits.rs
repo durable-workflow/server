@@ -158,7 +158,12 @@ async fn tracked_cancellation_worker(app: &Router, worker: &str, queue: &str, wo
         "worker_id":worker, "task_queue":queue, "runtime":"php",
         "supported_workflow_types":[workflow_type], "supported_activity_types":["stop-activity"],
         "capabilities":["cooperative_cancellation"],
-        "capability_manifest":{"workflow_task_turns":{"supported":true,"minimum_protocol_version":"1.24"}},
+        "capability_manifest":{
+            "local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
+            "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},
+            "sticky_execution":{"supported":false,"minimum_protocol_version":"1.18"},
+            "workflow_task_turns":{"supported":true,"minimum_protocol_version":"1.24"},
+        },
     }), "1.20").await;
     assert_eq!(status, StatusCode::CREATED, "{response}");
 }
@@ -185,7 +190,7 @@ async fn released_tracked_cancellation_turns_allow_activity_and_child_successors
 
     for kind in ["activity", "child"] {
         let database = TestDatabase::new().await;
-        let runtime = database.open().await.unwrap().with_workflow_turn_recording();
+        let runtime = database.open().await.unwrap().with_workflow_turn_rollout();
         let app = router(runtime.clone());
         tracked_cancellation_worker(&app, "release-parent", "test", "echo").await;
         if kind == "child" {
@@ -202,6 +207,7 @@ async fn released_tracked_cancellation_turns_allow_activity_and_child_successors
         } else {
             let mut command = child_command(1);
             command["queue"] = json!("child-queue");
+            command["parent_close_policy"] = json!("request_cancellation");
             command["cancellation_policy"] = json!("wait_cancellation_completed");
             command
         };
