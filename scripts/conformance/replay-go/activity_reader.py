@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the installed Go activity reader against retained cross-SDK histories."""
+"""Check the installed Go reader against retained cross-SDK histories."""
 
 import hashlib
 import json
@@ -9,25 +9,47 @@ from urllib.request import urlopen
 from support import GO, api, check, command, docker_run, mount, result_directory, run_published_fixture
 
 READER = "v0.8.0"
-CORPUS = "7f22eaf215c236385c7f1de254f793dc93781d5c"
+CORPUS = "0bab6b9e35e0af2fc9b24abdd34ff824091b3f32"
 CORPUS_URL = (
     f"https://raw.githubusercontent.com/durable-workflow/.github/{CORPUS}"
     "/conformance/cross-release-replay/sets"
 )
 CONTROL_QUEUE = "go-retained-activity-control"
-CASES = (
-    ("php", "durable-workflow-sdk", "3.47.0", "5cbe5f8ffa8f8a21d397548d5f8cc1061f60a494aaee7bd54d368d8044b3e3a9"),
-    ("python", "durable-workflow", "2.39.0", "afb63493a3918b47b56265a3eef98d9f8c4c40f9dc93d91bbc2f20094d0c2be5"),
-    ("rust", "durable-workflow", "5.6.0", "9482031f519077a5e4a9acd387b659368d9f07cd6a42e147bbe4e6751c9e4887"),
-)
+PRODUCERS = {
+    "php": ("durable-workflow-sdk", "3.47.0"),
+    "python": ("durable-workflow", "2.39.0"),
+    "rust": ("durable-workflow", "5.6.0"),
+}
+FAMILIES = {
+    "single-activity": ("activity-replay", {
+        "php": "5cbe5f8ffa8f8a21d397548d5f8cc1061f60a494aaee7bd54d368d8044b3e3a9",
+        "python": "afb63493a3918b47b56265a3eef98d9f8c4c40f9dc93d91bbc2f20094d0c2be5",
+        "rust": "9482031f519077a5e4a9acd387b659368d9f07cd6a42e147bbe4e6751c9e4887",
+    }),
+    "signal-wait": ("signal-replay", {
+        "php": "c1a4e2007c835e8f7346c7c43aa6d4f879877b77bbf3fda5dcb5c7553811bdb6",
+        "python": "d07e75f3e5d86992f5815e8a7b1c50a094f6cf5bdd96c7e83dd717409f3a2316",
+        "rust": "5667a72ce305bfe3a5b2a64cc9211dc60c9cf6af2d668c17616c34b33a3e9ece",
+    }),
+    "condition-timeout": ("timeout-replay", {
+        "php": "4d68c48d33a46e1f70888fe3308dfe0126a9157f5d0338670a3f4d3b87a512fd",
+        "python": "5efff0a315dbf7bf5de74ea1288f5fd0e6d419a8a043b0c2feea87497d19db4c",
+        "rust": "4e7a064d92978f19a3d875dfc36421f874e6dc713be3a5c54529dd2aec5acb35",
+    }),
+    "update-wait": ("update-replay", {
+        "php": "ac79c04fa8d59fdebdbcfe055f548b5ef36d9e825bac3d6c5ff631c544ad9eef",
+        "python": "f4ecb4257098ae955a785b7d8847574db5deece0535cb1f9dff1dd72e5d22a56",
+        "rust": "23fd37f3675bdfafa58dfa6eed7e7a70d2ba3cec404d3f9522ac87644aa3e1e7",
+    }),
+}
 
 
-def replay(name, binary, language, history):
+def replay(name, binary, language, history, mode="activity-replay"):
     return json.loads(docker_run(
         name, "--network", "none", "--read-only", "--memory", "256m",
         "--mount", mount(binary, "/fixture", readonly=True),
         "--mount", mount(history, "/history.json", readonly=True),
-        GO, "/fixture", "activity-replay", language, "/history.json", role="offline",
+        GO, "/fixture", mode, language, "/history.json", role="offline",
     ))
 
 
@@ -49,18 +71,19 @@ def verify_v2_checksum(env, export):
     return report["integrity"]["integrity"]["recomputed_checksum"]
 
 
-def retained_case(name, binary, result, env, language, package, version, digest):
-    url = f"{CORPUS_URL}/{language}/{package}/{version}/sqlite/single-activity.json"
+def retained_case(name, binary, result, env, family, language):
+    package, version = PRODUCERS[language]
+    mode, digests = FAMILIES[family]
+    url = f"{CORPUS_URL}/{language}/{package}/{version}/sqlite/{family}.json"
     with urlopen(url, timeout=15) as response:
         raw = response.read(2 << 20)
-    check(hashlib.sha256(raw).hexdigest() == digest, f"{language}: retained export digest mismatch")
+    digest = digests[language]
+    check(hashlib.sha256(raw).hexdigest() == digest, f"{language} {family}: retained export digest mismatch")
     checksum = verify_v2_checksum(env, raw)
-    history = result / f"{language}-single-activity.json"
+    history = result / f"{language}-{family}.json"
     history.write_bytes(raw)
-    observed = replay(name, binary, language, history)
-    if language == "rust":
-        check(observed == {"status": "pass"}, "retained Rust activity replay failed")
-    else:
+    observed = replay(name, binary, language, history, mode)
+    if family == "single-activity" and language in {"php", "python"}:
         opening = json.loads(raw)["history_events"][5]
         check(opening["type"] == "ConditionWaitOpened" and opening["sequence"] == 6
               and opening["payload"]["condition_wait_resolution_clock_policy"] == "task_start_v1",
@@ -68,14 +91,17 @@ def retained_case(name, binary, result, env, language, package, version, digest)
         check(observed == {"status": "pass",
                            "unbound_condition_control": "condition_wait_occurrence_history_mismatch"},
               f"{language}: bound replay or unbound identity control failed: {observed}")
-    print(f"{language} {version}: {observed['status']}", flush=True)
-    return {"producer": language, "producer_version": version, "history_url": url,
+    else:
+        check(observed == {"status": "pass"}, f"{language} {family}: retained replay failed: {observed}")
+    print(f"{language} {version} {family}: {observed['status']}", flush=True)
+    return {"producer": language, "producer_version": version, "family": family, "history_url": url,
             "export_sha256": digest, "verified_native_v2_checksum": checksum, **observed}
 
 
 def qualify(name, root, result, env):
     binary = root / READER / "fixture"
-    cases = [retained_case(name, binary, result, env, *row) for row in CASES]
+    cases = [retained_case(name, binary, result, env, family, language)
+             for family in FAMILIES for language in PRODUCERS]
 
     run = command(str(binary), "activity-control", env=env)
     raw = api(env, f"/api/workflows/{CONTROL_QUEUE}/runs/{run}/history/export?schema_version=3")
@@ -100,4 +126,4 @@ def qualify(name, root, result, env):
 if __name__ == "__main__":
     result = result_directory(__doc__)
     run_published_fixture(result, "activity-reader", (READER,), qualify, package="./activity")
-    print(f"Retained activity histories replayed. Evidence in {result}")
+    print(f"Retained histories replayed. Evidence in {result}")

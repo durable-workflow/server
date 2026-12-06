@@ -213,6 +213,24 @@ func startActivityControl(ctx context.Context) error {
 
 func run(ctx context.Context, args []string) error {
 	switch {
+	case len(args) == 3 && args[0] == "timeout-replay":
+		bundle, err := os.ReadFile(args[2])
+		if err != nil {
+			return err
+		}
+		return timeoutReader(ctx, args[1], bundle)
+	case len(args) == 3 && args[0] == "update-replay":
+		bundle, err := os.ReadFile(args[2])
+		if err != nil {
+			return err
+		}
+		return updateReader(ctx, args[1], bundle)
+	case len(args) == 3 && args[0] == "signal-replay":
+		bundle, err := os.ReadFile(args[2])
+		if err != nil {
+			return err
+		}
+		return signalReader(ctx, args[1], bundle)
 	case len(args) == 3 && args[0] == "activity-replay":
 		return replayActivity(ctx, args[1], args[2])
 	case len(args) == 1 && args[0] == "activity-control":
