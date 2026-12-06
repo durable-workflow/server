@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "78"
+  version: "79"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -600,7 +600,12 @@ paths:
     post:
       operationId: pollWorkflowTask
       tags: [workflow-tasks]
-      parameters: [{ $ref: "#/components/parameters/WorkerProtocolVersionHeader" }]
+      parameters:
+        - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
+        - name: X-Durable-Workflow-Observability-Context
+          in: header
+          description: Native trace origin opt-in. Send once with value 1 and the current registration token in the poll body when discovery advertises this profile.
+          schema: { type: string, const: "1" }
       requestBody:
         required: true
         content:
@@ -1948,6 +1953,22 @@ components:
       additionalProperties: true
       required: [supported_workflow_task_commands, workflow_task_poll_request_idempotency, workflow_memo_updates, message_streams, typed_search_attributes, condition_wait_occurrence_identity, update_validation_tasks, synchronous_update_validation, local_activities, sticky_execution]
       properties:
+        observability_context:
+          type: object
+          required: [supported, schema, version]
+          additionalProperties: true
+          description: Native advertises its implemented operations and claim types and the header that requests a trace origin on a live workflow claim.
+          properties:
+            supported: { type: boolean, const: true }
+            schema: { type: string, const: durable-workflow.trace-context }
+            version: { type: integer, const: 1 }
+            max_context_bytes: { type: integer, minimum: 1 }
+            carrier_fields: { type: array, items: { type: string } }
+            operations: { type: array, items: { type: string } }
+            claim_types: { type: array, items: { type: string } }
+            poll_header: { type: string }
+            poll_header_value: { type: string }
+            registration_token_required: { type: boolean }
         condition_wait_input_order:
           type: string
           const: durable_receipt_order
@@ -2559,6 +2580,10 @@ components:
       properties:
         worker_id: { type: string, minLength: 1 }
         task_queue: { type: string, minLength: 1 }
+        registration_token:
+          type: string
+          pattern: "^[a-f0-9]{32}$"
+          description: The current worker registration token, used for the optional Native trace origin. The underlying poll keeps its established fencing.
         build_id: { type: [string, "null"] }
         poll_request_id:
           type: [string, "null"]
@@ -2665,11 +2690,27 @@ components:
         mapping:
           workflow: "#/components/schemas/WorkflowTask"
           update_validation: "#/components/schemas/UpdateValidationTask"
+    CallerTraceContext:
+      type: object
+      required: [schema, version, carrier]
+      properties:
+        schema: { type: string, const: durable-workflow.trace-context }
+        version: { type: integer, const: 1 }
+        carrier:
+          type: object
+          required: [traceparent]
+          properties:
+            traceparent: { type: string, maxLength: 256 }
+            tracestate: { type: string, maxLength: 512 }
+            baggage: { type: string, maxLength: 2048 }
     WorkflowTask:
       type: object
       additionalProperties: true
       required: [task_kind, task_id, workflow_id, run_id, workflow_task_attempt, history_events, lease_owner, lease_expires_at]
       properties:
+        observability_context:
+          description: Optional run start trace origin. Native projects it on an opted-in ordinary poll for the verified live claim.
+          $ref: "#/components/schemas/CallerTraceContext"
         ready_age_ms:
           $ref: "#/components/schemas/ClaimedTaskReadyAgeMs"
         task_kind: { type: string, const: workflow }

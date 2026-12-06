@@ -13,7 +13,7 @@ use sqlx::{
 
 use super::{Result, refuse};
 
-pub const VERSION: i64 = 23;
+pub const VERSION: i64 = 24;
 pub const CATALOG_QUERY: &str = include_str!("postgres-catalog.sql");
 type Catalog = Vec<(String, String, Json<Value>)>;
 
@@ -54,12 +54,27 @@ pub(super) const FIRST_TASK_CANDIDATES_SQL: &str = postgres_task_candidates_sql!
 fn migrator() -> &'static Migrator {
     static MIGRATOR: OnceLock<Migrator> = OnceLock::new();
     MIGRATOR.get_or_init(|| {
+        let previous = retained_v23_migrator().iter().next().expect("released PostgreSQL migration");
+        let step = step(previous.version).expect("run trace origins step");
+        let sql = format!("{}\n{step}", previous.sql.as_ref());
+        let description = format!("{} and private run trace origins", previous.description);
+        let mut migrations = Migrator::with_migrations(vec![Migration::new(
+            VERSION, description.into(), MigrationType::Simple, sqlx::AssertSqlSafe(sql).into_sql_str(), false,
+        )]);
+        migrations.set_locking(false);
+        migrations
+    })
+}
+
+fn retained_v23_migrator() -> &'static Migrator {
+    static MIGRATOR: OnceLock<Migrator> = OnceLock::new();
+    MIGRATOR.get_or_init(|| {
         let previous = retained_v22_migrator().iter().next().expect("released PostgreSQL migration");
         let step = step(previous.version).expect("workflow turns step");
         let sql = format!("{}\n{step}", previous.sql.as_ref());
         let description = format!("{} and workflow turns", previous.description);
         let mut migrations = Migrator::with_migrations(vec![Migration::new(
-            VERSION, description.into(), MigrationType::Simple, sqlx::AssertSqlSafe(sql).into_sql_str(), false,
+            23, description.into(), MigrationType::Simple, sqlx::AssertSqlSafe(sql).into_sql_str(), false,
         )]);
         migrations.set_locking(false);
         migrations
@@ -402,6 +417,7 @@ fn earlier_migration(version: i64) -> Option<(&'static Migration, &'static str)>
     static V13: OnceLock<Migration> = OnceLock::new();
     static V14: OnceLock<Migration> = OnceLock::new();
     match version {
+        23 => retained_v23_migrator().iter().next().map(|migration| (migration, include_str!("../../migrations/postgres/0023_catalog.json"))),
         22 => retained_v22_migrator().iter().next().map(|migration| (migration, include_str!("../../migrations/postgres/0022_catalog.json"))),
         21 => retained_v21_migrator().iter().next().map(|migration| (migration, include_str!("../../migrations/postgres/0021_catalog.json"))),
         20 => retained_v20_migrator().iter().next().map(|migration| (migration, include_str!("../../migrations/postgres/0020_catalog.json"))),
@@ -609,6 +625,7 @@ fn earlier_migration(version: i64) -> Option<(&'static Migration, &'static str)>
 /// The step file that moves a native database from `version` to the next.
 fn step(version: i64) -> Option<&'static str> {
     match version {
+        23 => Some(include_str!("../../migrations/postgres/0024_run_trace_origins.sql")),
         22 => Some(include_str!("../../migrations/postgres/0023_workflow_turns.sql")),
         21 => Some(include_str!("../../migrations/postgres/0022_namespace_activity_defaults.sql")),
         20 => Some(include_str!("../../migrations/postgres/0021_same_run_fence_index.sql")),
@@ -657,7 +674,8 @@ pub(super) fn native_relations_sql() -> Result<String> {
                 "\n",
                 include_str!("../../migrations/postgres/0013_task_queue_pauses.sql"),
                 "\n",
-                include_str!("../../migrations/postgres/0014_command_intents.sql"), "\n", include_str!("../../migrations/postgres/0015_schedule_dispatch_summary.sql"), "\n", include_str!("../../migrations/postgres/0016_external_storage_bindings.sql"), "\n", include_str!("../../migrations/postgres/0017_child_supervisions.sql"), "\n", include_str!("../../migrations/postgres/0018_maintenance_scan_indexes.sql"), "\n", include_str!("../../migrations/postgres/0019_workflow_task_lease_loss.sql"), "\n", include_str!("../../migrations/postgres/0020_child_summary_checkpoints.sql"), "\n", include_str!("../../migrations/postgres/0021_same_run_fence_index.sql"), "\n", include_str!("../../migrations/postgres/0022_namespace_activity_defaults.sql"), "\n", include_str!("../../migrations/postgres/0023_workflow_turns.sql")
+                include_str!("../../migrations/postgres/0014_command_intents.sql"), "\n", include_str!("../../migrations/postgres/0015_schedule_dispatch_summary.sql"), "\n", include_str!("../../migrations/postgres/0016_external_storage_bindings.sql"), "\n", include_str!("../../migrations/postgres/0017_child_supervisions.sql"), "\n", include_str!("../../migrations/postgres/0018_maintenance_scan_indexes.sql"), "\n", include_str!("../../migrations/postgres/0019_workflow_task_lease_loss.sql"), "\n", include_str!("../../migrations/postgres/0020_child_summary_checkpoints.sql"), "\n", include_str!("../../migrations/postgres/0021_same_run_fence_index.sql"), "\n", include_str!("../../migrations/postgres/0022_namespace_activity_defaults.sql"), "\n", include_str!("../../migrations/postgres/0023_workflow_turns.sql"),
+                "\n", include_str!("../../migrations/postgres/0024_run_trace_origins.sql")
         ),
     )
 }
@@ -821,7 +839,7 @@ pub(super) async fn verify(connection: &mut PgConnection) -> Result<()> {
     // from SQL text. It retains types, precision, defaults, indexes, foreign
     // keys and sequence ownership while excluding live rows/sequence values.
     let expected: Catalog =
-        serde_json::from_str(include_str!("../../migrations/postgres/0023_catalog.json"))?;
+        serde_json::from_str(include_str!("../../migrations/postgres/0024_catalog.json"))?;
     let actual = catalog(connection).await?;
     if actual != expected {
         return Err(refuse(

@@ -25,8 +25,8 @@ use std::{collections::BTreeMap, sync::OnceLock, time::Duration};
 /// checkpoint catalog function's this-database trigger lookup (server#1339)
 /// MySQL 23 / MariaDB 22. Namespace activity defaults use MySQL 24 /
 /// MariaDB 23. Workflow turns use MySQL 25 / MariaDB 24.
-pub const MYSQL_VERSION: i64 = 25;
-pub const MARIADB_VERSION: i64 = 24;
+pub const MYSQL_VERSION: i64 = 26;
+pub const MARIADB_VERSION: i64 = 25;
 type Catalog = Vec<(String, String)>;
 const CHILD_SUMMARY_CHECKPOINT_SCHEMA: &str = include_str!("../../migrations/mysql/0021_child_summary_checkpoints.sql");
 const CHILD_SUMMARY_CALL_INDEX: &str = "CREATE INDEX dw_child_calls_run_status_sequence ON workflow_child_calls(parent_workflow_run_id,status,sequence);";
@@ -75,6 +75,27 @@ impl Flavor {
         static MARIA: OnceLock<Migrator> = OnceLock::new();
         let slot = match self { Self::MySql => &MYSQL, Self::MariaDb => &MARIA };
         slot.get_or_init(|| {
+            let previous = self.trace_origins_predecessor();
+            let step = self.step(previous.version).expect("run trace origins step");
+            let checkpoint_code = checkpoint_catalog::bootstrap_sql();
+            let relations = previous.sql.as_ref().strip_suffix(checkpoint_code)
+                .expect("compiled checkpoint code at the end of the bootstrap");
+            let sql = format!("{relations}\n{}\n{checkpoint_code}", step.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "));
+            let description = format!("{} and private run trace origins", previous.description);
+            let mut migrations = Migrator::with_migrations(vec![Migration::new(
+                self.version(), description.into(), MigrationType::Simple,
+                AssertSqlSafe(sql).into_sql_str(), false,
+            )]);
+            migrations.set_locking(false);
+            migrations
+        })
+    }
+
+    fn retained_trace_origins_predecessor(self) -> &'static Migrator {
+        static MYSQL: OnceLock<Migrator> = OnceLock::new();
+        static MARIA: OnceLock<Migrator> = OnceLock::new();
+        let slot = match self { Self::MySql => &MYSQL, Self::MariaDb => &MARIA };
+        slot.get_or_init(|| {
             let previous = self.workflow_turns_predecessor();
             let step = self.step(previous.version).expect("workflow turns step");
             let checkpoint_code = checkpoint_catalog::bootstrap_sql();
@@ -83,12 +104,16 @@ impl Flavor {
             let sql = format!("{relations}\n{}\n{checkpoint_code}", step.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "));
             let description = format!("{} and workflow turns", previous.description);
             let mut migrations = Migrator::with_migrations(vec![Migration::new(
-                self.version(), description.into(), MigrationType::Simple,
+                match self { Self::MySql => 25, Self::MariaDb => 24 }, description.into(), MigrationType::Simple,
                 AssertSqlSafe(sql).into_sql_str(), false,
             )]);
             migrations.set_locking(false);
             migrations
         })
+    }
+
+    fn trace_origins_predecessor(self) -> &'static Migration {
+        self.retained_trace_origins_predecessor().iter().next().expect("released MySQL migration")
     }
 
     fn retained_workflow_turns_predecessor(self) -> &'static Migrator {
@@ -731,8 +756,8 @@ impl Flavor {
     }
     fn expected(self) -> Result<Catalog> {
         Ok(serde_json::from_str(&canonical(match self {
-            Self::MySql => include_str!("../../migrations/mysql/0025_catalog.json"),
-            Self::MariaDb => include_str!("../../migrations/mariadb/0024_catalog.json"),
+            Self::MySql => include_str!("../../migrations/mysql/0026_catalog.json"),
+            Self::MariaDb => include_str!("../../migrations/mariadb/0025_catalog.json"),
         }))?)
     }
     /// The single native migration, which a takeover records as applied.
@@ -838,6 +863,8 @@ impl Flavor {
     static DISPATCH_MYSQL: OnceLock<Migration> = OnceLock::new();
     static DISPATCH_MARIADB: OnceLock<Migration> = OnceLock::new();
         match (self, version) {
+            (Self::MySql, 25) => Some((self.trace_origins_predecessor(), include_str!("../../migrations/mysql/0025_catalog.json"))),
+            (Self::MariaDb, 24) => Some((self.trace_origins_predecessor(), include_str!("../../migrations/mariadb/0024_catalog.json"))),
             (Self::MySql, 24) => Some((self.workflow_turns_predecessor(), include_str!("../../migrations/mysql/0024_catalog.json"))),
             (Self::MariaDb, 23) => Some((self.workflow_turns_predecessor(), include_str!("../../migrations/mariadb/0023_catalog.json"))),
             (Self::MySql, 23) => Some((self.activity_defaults_predecessor(), include_str!("../../migrations/mysql/0022_catalog.json"))),
@@ -1264,6 +1291,7 @@ impl Flavor {
     /// The step file that moves a native database from `version` to the next.
     fn step(self, version: i64) -> Option<&'static str> {
         match (self, version) {
+            (Self::MySql, 25) | (Self::MariaDb, 24) => Some(include_str!("../../migrations/mysql/0026_run_trace_origins.sql")),
             (Self::MySql, 24) => Some(include_str!("../../migrations/mysql/0025_workflow_turns.sql")),
             (Self::MariaDb, 23) => Some(include_str!("../../migrations/mariadb/0024_workflow_turns.sql")),
             (Self::MySql, 23) => Some(include_str!("../../migrations/mysql/0024_namespace_activity_defaults.sql")),
@@ -1562,6 +1590,10 @@ async fn ensure_native_table(connection: &mut MySqlConnection, flavor: Flavor, s
 pub(super) async fn ensure_namespace_activity_defaults(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {
     let previous = flavor.activity_defaults_predecessor().version;
     ensure_native_table(connection, flavor, previous, "dw_namespace_activity_defaults").await
+}
+
+pub(super) async fn ensure_run_trace_origins(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {
+    ensure_native_table(connection, flavor, flavor.trace_origins_predecessor().version, "dw_run_trace_origins").await
 }
 
 pub(super) async fn ensure_workflow_turns(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {
@@ -2223,7 +2255,7 @@ pub(super) async fn child_summary_checkpoint_ddl(connect_options: MySqlConnectOp
             // later namespace-default table has been created.
             if *version <= child_summary_catalog_lookup_step(flavor) {
                 expected.retain(|(table, _)| !matches!(table.as_str(),
-                    "dw_namespace_activity_defaults" | "dw_workflow_turns" | "dw_workflow_turn_inputs" | "dw_staged_workflow_patches" | "dw_staged_workflow_patch_markers" | "dw_update_validation_replay"));
+                    "dw_namespace_activity_defaults" | "dw_workflow_turns" | "dw_workflow_turn_inputs" | "dw_staged_workflow_patches" | "dw_staged_workflow_patch_markers" | "dw_update_validation_replay" | "dw_run_trace_origins"));
             }
         }
         engine if engine.starts_with(TAKEOVER_ENGINE)

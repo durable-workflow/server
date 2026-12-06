@@ -62,6 +62,7 @@ pub struct Runtime {
     offer_window: Arc<super::task_offer_key_usage::OfferWindow>,
     /// The package's signal, update and payload ceilings (DW_V2_LIMIT_*).
     pub(super) structural: super::StructuralLimits,
+    observability_context: bool,
 }
 
 struct TimerScheduler {
@@ -312,6 +313,15 @@ impl Runtime {
     pub fn with_external_payload_config(mut self, config: super::ExternalPayloadConfig) -> Self {
         self.external = Arc::new(config);
         self
+    }
+
+    pub fn with_observability_context(mut self, enabled: bool) -> Self {
+        self.observability_context = enabled;
+        self
+    }
+
+    pub(super) fn observability_context_enabled(&self) -> bool {
+        self.observability_context && !self.auth.anonymous
     }
     pub fn with_query_task_config(mut self, config: super::QueryTaskConfig) -> Self {
         self.queries = Arc::new(config);
@@ -577,6 +587,7 @@ impl Runtime {
             offer_keys,
             offer_window: Default::default(),
             structural,
+            observability_context: false,
         };
         runtime.verify_ready().await?;
         let ring = runtime.offer_keys.as_deref();
@@ -686,6 +697,7 @@ impl Runtime {
             offer_keys: self.offer_keys.clone(),
             offer_window: self.offer_window.clone(),
             structural: self.structural,
+            observability_context: self.observability_context,
         }
     }
     pub(super) fn namespace(&self) -> &str {
@@ -927,20 +939,30 @@ impl Runtime {
         .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "signal_codec_unavailable"))?
     }
 
+    #[cfg(test)]
     pub(crate) async fn start(&self, body: Value, context: Option<Value>) -> Result<Value> {
-        self.start_command(body, context, false).await
+        self.start_with_observability_context(body, context, None).await
+    }
+
+    pub(super) async fn start_with_observability_context(
+        &self, body: Value, context: Option<Value>, observability_context: Option<Value>,
+    ) -> Result<Value> {
+        let origin = if self.observability_context_enabled() { observability_context } else { None };
+        self.start_command(body, context, false, origin).await
     }
     /// A bridge adapter's start: the store decides the draining queue and the
     /// instance reservation under the transition lock (`Store::bridge_start`).
     pub(crate) async fn bridge_start(&self, body: Value, context: Value) -> Result<Value> {
-        self.start_command(body, Some(context), true).await
+        self.start_command(body, Some(context), true, None).await
     }
-    async fn start_command(&self, body: Value, context: Option<Value>, bridge: bool) -> Result<Value> {
+    async fn start_command(
+        &self, body: Value, context: Option<Value>, bridge: bool, observability_context: Option<Value>,
+    ) -> Result<Value> {
         let (body, memo, external) = self.prepare_start(body, bridge).await?;
         match (&*self.storage, bridge) {
-            (Storage::Sqlite(store), false) => store.start(body, memo, external, context).await,
-            (Storage::Postgres(store), false) => store.start(body, memo, external, context).await,
-            (Storage::MySql(store), false) => store.start(body, memo, external, context).await,
+            (Storage::Sqlite(store), false) => store.start_with_observability_context(body, memo, external, context, observability_context).await,
+            (Storage::Postgres(store), false) => store.start_with_observability_context(body, memo, external, context, observability_context).await,
+            (Storage::MySql(store), false) => store.start_with_observability_context(body, memo, external, context, observability_context).await,
             (Storage::Sqlite(store), true) => store.bridge_start(body, memo, external, context).await,
             (Storage::Postgres(store), true) => store.bridge_start(body, memo, external, context).await,
             (Storage::MySql(store), true) => store.bridge_start(body, memo, external, context).await,
@@ -1731,6 +1753,23 @@ impl Runtime {
     }
     /// `pollWorkflowTasks`: workflow tasks, validation tasks or both, as
     /// `task_kinds` asks. Every task names its kind.
+    pub(super) async fn project_trace_origin(&self, answer: &mut Value, registration: &str) {
+        use super::observability_context::{self, WorkflowLease};
+
+        let Some(lease) = WorkflowLease::from_answer(answer) else { return; };
+        let lookup = async {
+            match &*self.storage {
+                Storage::Sqlite(store) => store.trace_parent_for_lease(&lease, registration).await,
+                Storage::Postgres(store) => store.trace_parent_for_lease(&lease, registration).await,
+                Storage::MySql(store) => store.trace_parent_for_lease(&lease, registration).await,
+            }
+        };
+        // An optional observation cannot wait behind the poll or change its result.
+        if let Ok(Ok(Some(parent))) = tokio::time::timeout(Duration::from_millis(100), lookup).await {
+            answer["task"][observability_context::FIELD] = observability_context::envelope(&parent);
+        }
+    }
+
     pub(crate) async fn poll_workflow_tasks(&self, body: Value, protocol_version: &str) -> Result<Value> {
         let kinds = super::update_validation::task_kinds(&body)?;
         let pages = self.history_pages();

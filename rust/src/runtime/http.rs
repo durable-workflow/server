@@ -1392,6 +1392,9 @@ async fn cluster(
         worker_capabilities[super::workflow_turns::CHILD_INPUT_CAPABILITY] = super::workflow_turns::descriptor();
         worker_capabilities[super::workflow_turns::PATCH_CAPABILITY] = super::workflow_turns::descriptor();
     }
+    if runtime.observability_context_enabled() {
+        worker_capabilities[super::observability_context::FIELD] = super::observability_context::capability();
+    }
     Ok(Json(
         json!({"version": super::cluster_info::version(), "implementation": "rust", "development": super::cluster_info::build_identity().0,
         "capabilities": super::cluster_info::capabilities(), "structural_limits": structural_limits,
@@ -1420,18 +1423,6 @@ async fn activity_result(
             .activity_result(&workflow_id, &run_id, &activity_id)
             .await?,
     ))
-}
-
-/// PHP Server admits an optional top-level caller trace context on start,
-/// signal, update and cancellation requests when its tracing is enabled.
-/// Native has no carrier and never advertises one, so it drops that one field
-/// unread, as PHP does with tracing disabled. The same name anywhere else
-/// stays ordinary request data, and other unknown fields are still refused.
-fn without_trace_carrier(mut body: Value) -> Value {
-    if let Some(fields) = body.as_object_mut() {
-        fields.remove("observability_context");
-    }
-    body
 }
 
 /// The operation fields PHP records in a command context, without nulls;
@@ -1499,19 +1490,19 @@ fn update_context(request: &CommandRequest, body: &Value, workflow_id: &str, nam
 async fn start(
     Extension(runtime): Extension<Runtime>,
     command: CommandRequest,
-    Json(body): Json<super::memo_json::StartBody>,
+    Json(super::memo_json::StartBody(mut body)): Json<super::memo_json::StartBody>,
 ) -> Result<(StatusCode, Json<Value>)> {
+    let observability_context = super::observability_context::take(&mut body);
     // PHP names the target `pending` until the start assigns an id.
-    let target = body.0["workflow_id"].as_str().filter(|id| !id.is_empty()).unwrap_or("pending");
-    let queue = body.0.get("task_queue").filter(|queue| !queue.is_null()).cloned().unwrap_or(json!("default"));
-    let context = command.context(&body.0, target, "start", metadata(&[
-        ("workflow_type", body.0.get("workflow_type").cloned()),
+    let target = body["workflow_id"].as_str().filter(|id| !id.is_empty()).unwrap_or("pending");
+    let queue = body.get("task_queue").filter(|queue| !queue.is_null()).cloned().unwrap_or(json!("default"));
+    let context = command.context(&body, target, "start", metadata(&[
+        ("workflow_type", body.get("workflow_type").cloned()),
         ("task_queue", Some(queue)),
-        ("duplicate_policy", body.0.get("duplicate_policy").cloned()),
+        ("duplicate_policy", body.get("duplicate_policy").cloned()),
     ]));
-    let body = without_trace_carrier(body.0);
     let workflow_id = body["workflow_id"].as_str().unwrap_or("").to_owned();
-    let result = runtime.start(body, Some(context)).await.map_err(|error| {
+    let result = runtime.start_with_observability_context(body, Some(context), observability_context).await.map_err(|error| {
         super::control_plane::Operation::Start.refusal(error, &workflow_id, None)
     })?;
     // Clients such as the CLI require the control-plane contract on every
@@ -1696,26 +1687,23 @@ async fn close(
     command: TerminalCommand,
     workflow_id: &str,
     run_id: Option<&str>,
-    body: Value,
+    mut body: Value,
 ) -> Result<(StatusCode, Json<Value>)> {
     let operation = || match command {
         TerminalCommand::Cancel => super::control_plane::Operation::Cancel,
         TerminalCommand::Terminate => super::control_plane::Operation::Terminate,
     };
     let name = match command {
-        TerminalCommand::Cancel => "cancel",
+        TerminalCommand::Cancel => {
+            super::observability_context::take(&mut body);
+            "cancel"
+        }
         TerminalCommand::Terminate => "terminate",
     };
     let context = request.context(&body, workflow_id, name, metadata(&[
         ("request_id", present(&body, "request_id")),
         ("reason", present(&body, "reason")),
     ]));
-    // Cancellation ignores a top-level trace carrier; termination keeps its
-    // existing request handling.
-    let body = match command {
-        TerminalCommand::Cancel => without_trace_carrier(body),
-        TerminalCommand::Terminate => body,
-    };
     let (status, response) = runtime
         .close_workflow(command, workflow_id, run_id, body, Some(context))
         .await
@@ -1913,11 +1901,12 @@ async fn request_cancellation_current(
     Extension(runtime): Extension<Runtime>,
     request: CommandRequest,
     Path(workflow_id): Path<String>,
-    Json(body): Json<Value>,
+    Json(mut body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
+    super::observability_context::take(&mut body);
     let context = request.context(&body, &workflow_id, "request_cancellation", json!([]));
     let (status, response) = runtime
-        .request_cancellation(&workflow_id, None, without_trace_carrier(body), Some(context))
+        .request_cancellation(&workflow_id, None, body, Some(context))
         .await?;
     Ok((status, Json(response)))
 }
@@ -1926,11 +1915,12 @@ async fn request_cancellation_run(
     Extension(runtime): Extension<Runtime>,
     request: CommandRequest,
     Path((workflow_id, run_id)): Path<(String, String)>,
-    Json(body): Json<Value>,
+    Json(mut body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
+    super::observability_context::take(&mut body);
     let context = request.context(&body, &workflow_id, "request_cancellation", json!([]));
     let (status, response) = runtime
-        .request_cancellation(&workflow_id, Some(&run_id), without_trace_carrier(body), Some(context))
+        .request_cancellation(&workflow_id, Some(&run_id), body, Some(context))
         .await?;
     Ok((status, Json(response)))
 }
@@ -1939,11 +1929,12 @@ async fn signal_current(
     Extension(runtime): Extension<Runtime>,
     request: CommandRequest,
     Path((workflow_id, name)): Path<(String, String)>,
-    Json(super::memo_json::StartBody(body)): Json<super::memo_json::StartBody>,
+    Json(super::memo_json::StartBody(mut body)): Json<super::memo_json::StartBody>,
 ) -> Result<(StatusCode, Json<Value>)> {
+    super::observability_context::take(&mut body);
     let context = signal_context(&request, &body, &workflow_id, &name);
     let response = runtime
-        .signal(&workflow_id, None, &name, without_trace_carrier(body), Some(context))
+        .signal(&workflow_id, None, &name, body, Some(context))
         .await
         .map_err(|error| {
             super::control_plane::Operation::Signal(&name).refusal(error, &workflow_id, None)
@@ -1961,8 +1952,9 @@ async fn signal_with_start(
     Extension(runtime): Extension<Runtime>,
     request: CommandRequest,
     Path((workflow_id, name)): Path<(String, String)>,
-    Json(super::memo_json::StartBody(body)): Json<super::memo_json::StartBody>,
+    Json(super::memo_json::StartBody(mut body)): Json<super::memo_json::StartBody>,
 ) -> Result<(StatusCode, Json<Value>)> {
+    super::observability_context::take(&mut body);
     let queue = body.get("task_queue").filter(|queue| !queue.is_null()).cloned().unwrap_or(json!("default"));
     let context = request.context(&body, &workflow_id, "signal_with_start", metadata(&[
         ("workflow_type", body.get("workflow_type").cloned()),
@@ -1974,7 +1966,7 @@ async fn signal_with_start(
     ]));
     let operation = || super::control_plane::Operation::SignalWithStart(&name);
     let (status, response) = runtime
-        .signal_with_start(&workflow_id, &name, without_trace_carrier(body), context)
+        .signal_with_start(&workflow_id, &name, body, context)
         .await
         .map_err(|error| operation().refusal(error, &workflow_id, None))?;
     Ok((status, Json(operation().response(response))))
@@ -1984,11 +1976,12 @@ async fn update_current(
     Extension(runtime): Extension<Runtime>,
     request: CommandRequest,
     Path((workflow_id, name)): Path<(String, String)>,
-    Json(super::memo_json::StartBody(body)): Json<super::memo_json::StartBody>,
+    Json(super::memo_json::StartBody(mut body)): Json<super::memo_json::StartBody>,
 ) -> Result<(StatusCode, Json<Value>)> {
+    super::observability_context::take(&mut body);
     let context = update_context(&request, &body, &workflow_id, &name);
     let (status, result) = runtime
-        .update_workflow(&workflow_id, None, &name, without_trace_carrier(body), Some(context))
+        .update_workflow(&workflow_id, None, &name, body, Some(context))
         .await
         .map_err(|error| super::control_plane::Operation::Update(&name).refusal(error, &workflow_id, None))?;
     Ok((status, Json(result)))
@@ -2008,11 +2001,12 @@ async fn update_run(
     Extension(runtime): Extension<Runtime>,
     request: CommandRequest,
     Path((workflow_id, run_id, name)): Path<(String, String, String)>,
-    Json(super::memo_json::StartBody(body)): Json<super::memo_json::StartBody>,
+    Json(super::memo_json::StartBody(mut body)): Json<super::memo_json::StartBody>,
 ) -> Result<(StatusCode, Json<Value>)> {
+    super::observability_context::take(&mut body);
     let context = update_context(&request, &body, &workflow_id, &name);
     let (status, result) = runtime
-        .update_workflow(&workflow_id, Some(&run_id), &name, without_trace_carrier(body), Some(context))
+        .update_workflow(&workflow_id, Some(&run_id), &name, body, Some(context))
         .await
         .map_err(|error| {
             super::control_plane::Operation::Update(&name).refusal(error, &workflow_id, Some(&run_id))
@@ -2024,11 +2018,12 @@ async fn signal_run(
     Extension(runtime): Extension<Runtime>,
     request: CommandRequest,
     Path((workflow_id, run_id, name)): Path<(String, String, String)>,
-    Json(super::memo_json::StartBody(body)): Json<super::memo_json::StartBody>,
+    Json(super::memo_json::StartBody(mut body)): Json<super::memo_json::StartBody>,
 ) -> Result<(StatusCode, Json<Value>)> {
+    super::observability_context::take(&mut body);
     let context = signal_context(&request, &body, &workflow_id, &name);
     let response = runtime
-        .signal(&workflow_id, Some(&run_id), &name, without_trace_carrier(body), Some(context))
+        .signal(&workflow_id, Some(&run_id), &name, body, Some(context))
         .await
         .map_err(|error| {
             super::control_plane::Operation::Signal(&name).refusal(
@@ -2866,11 +2861,16 @@ async fn poll_workflow(
     require_legacy_poll(&headers, &body)?;
     let protocol = request_protocol(&headers)?;
     poll_rules(&body, WORKFLOW_POLL_RULES)?;
-    runtime
-        .poll_workflow_tasks(body, protocol)
-        .await
-        .map(Json)
-        .map_err(worker_refusal)
+    let registration = if runtime.observability_context_enabled() {
+        super::observability_context::poll_registration(&headers, &body)
+    } else {
+        None
+    };
+    let mut answer = runtime.poll_workflow_tasks(body, protocol).await.map_err(worker_refusal)?;
+    if let Some(registration) = registration {
+        runtime.project_trace_origin(&mut answer, &registration).await;
+    }
+    Ok(Json(answer))
 }
 
 async fn poll_update_validation(
