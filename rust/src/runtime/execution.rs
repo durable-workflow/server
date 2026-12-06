@@ -331,6 +331,11 @@ impl Runtime {
     pub fn with_workflow_turn_negotiation(self) -> Self {
         self.with_workflow_turn_mode(super::workflow_turns::Mode::Negotiated)
     }
+    /// Qualify plain child outcome applications in a fixture runtime.
+    #[cfg(debug_assertions)]
+    pub fn with_workflow_child_inputs(self) -> Self {
+        self.with_workflow_turn_mode(super::workflow_turns::Mode::ChildInputFixture)
+    }
     /// Exercise the producer and portable format before SDK readers qualify.
     #[cfg(debug_assertions)]
     pub fn with_sdk_behavior_flags_fixture(self) -> Self {
