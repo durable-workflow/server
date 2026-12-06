@@ -20,8 +20,8 @@ struct Key;
 
 /// Version-1 inline Value structure limits: the deepest Value at depth 64 with
 /// the root at depth 0, and 16,384 logical Values including the root.
-const INLINE_V1_MAX_DEPTH: usize = 64;
-const INLINE_V1_MAX_VALUES: usize = 16384;
+pub(super) const INLINE_V1_MAX_DEPTH: usize = 64;
+pub(super) const INLINE_V1_MAX_VALUES: usize = 16384;
 
 // Operator inspection has a smaller input/CPU envelope than runtime payload
 // transport. Apache still owns framing and schema traversal; this seed only
