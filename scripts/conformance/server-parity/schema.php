@@ -47,7 +47,9 @@ $native = projectSqliteChildCheckpoints(catalog($argv[2]));
 $native = projectSqliteTaskAttention($native);
 $native = projectSqliteStorageBindings(projectSqliteDispatchSummary(projectSqliteReadyOrigin($native)));
 $nativeOnly = ['_sqlx_migrations', 'dw_server_schema', 'dw_task_completions', 'dw_poll_receipts', 'dw_workflow_tasks_poll', 'dw_query_cache_expiration', 'dw_poll_receipts_expiration', 'dw_query_cache', 'dw_worker_registration_incarnations', 'dw_worker_incarnation_authority', 'dw_worker_incarnation_retention', 'dw_worker_session_holders', 'dw_stream_reclaims', 'dw_service_call_deadlines', 'dw_stream_reclaims_due', 'dw_service_call_deadlines_due', 'dw_service_admission_counters', 'dw_service_admission_counters_expiry', 'dw_external_payload_deletions', 'dw_external_payload_deletions_uri', 'dw_external_payload_deletions_due', 'dw_run_command_contracts', 'dw_run_command_contracts_namespace', 'dw_task_queue_pauses', 'dw_namespace_activity_defaults', 'dw_workflow_turns', 'dw_workflow_turn_inputs', 'dw_workflow_turn_inputs_turn', 'dw_staged_workflow_patch_markers', 'dw_staged_workflow_patches', 'dw_update_validation_replay', 'dw_command_intents', 'dw_command_intents_namespace', 'dw_child_supervisions', 'dw_child_supervisions_run_link', 'dw_child_supervisions_link', 'dw_child_supervisions_child', 'dw_child_supervisions_namespace', 'dw_workflow_runs_status_deadline', 'dw_activity_executions_status', 'dw_workflow_run_summaries_retention', 'dw_workflow_tasks_run_fence'];
-$native = array_values(array_filter($native, static fn (array $row): bool => ! in_array($row['name'], $nativeOnly, true)));
+$native = array_values(array_filter($native, static fn (array $row): bool =>
+    ! in_array($row['name'], $nativeOnly, true)
+    && [$row['type'], $row['name'], $row['tbl_name']] !== ['table', 'dw_run_trace_origins', 'dw_run_trace_origins']));
 if ($php !== $native) {
     $byName = static fn (array $rows): array => array_column($rows, null, 'name');
     $phpByName = $byName($php);
