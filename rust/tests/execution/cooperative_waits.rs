@@ -1,5 +1,32 @@
 use super::*;
 
+#[tokio::test]
+async fn discovery_and_registration_advertise_cooperative_turn_release() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_turn_rollout();
+    let app = router(runtime.clone());
+    let (status, discovery) = request(&app, "GET", "/api/cluster/info", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{discovery}");
+    let advertised = &discovery["worker_protocol"]["server_capabilities"];
+    assert_eq!(advertised["cooperative_cancellation"], true);
+    assert_eq!(advertised["workflow_cancellation_turn_release"], true);
+    assert_eq!(advertised["activity_cancellation_acknowledgement"], true);
+
+    let (status, registration) = request_protocol(&app, "POST", "/api/worker/register", json!({
+        "worker_id":"cooperative-reader", "task_queue":"test", "runtime":"go",
+        "supported_workflow_types":["echo"], "supported_activity_types":["stop-activity"],
+        "capabilities":["cooperative_cancellation"],
+    }), "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "{registration}");
+    assert!(registration["capabilities"].as_array().is_some_and(|items| items.iter().any(|item| item == "cooperative_cancellation")));
+    for key in ["cooperative_cancellation", "workflow_cancellation_turn_release", "activity_cancellation_acknowledgement"] {
+        assert_eq!(registration["server_capabilities"][key], advertised[key], "{key}");
+    }
+    drop(app);
+    runtime.close().await;
+    database.remove().await;
+}
+
 async fn claim(app: &Router) -> Value {
     let response = request_protocol(app, "POST", "/api/worker/workflow-tasks/poll",
         json!({"worker_id":"wait-worker","task_queue":"test","timeout_seconds":2}), "1.20").await;
