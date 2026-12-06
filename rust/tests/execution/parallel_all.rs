@@ -615,7 +615,7 @@ async fn coalesced_child_cancellation_survives_carried_claim_retry_and_import() 
     ];
     let mut child_exports = Vec::new();
     for (id, child_run) in child_bundles {
-        let path = format!("/api/workflows/{id}/runs/{}/history/export?schema_version=2", child_run.as_str().unwrap());
+        let path = format!("/api/workflows/{id}/runs/{}/history/export?schema_version=3", child_run.as_str().unwrap());
         let (status, bundle) = request(&app, "GET", &path, Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{bundle}");
         child_exports.push(bundle);
