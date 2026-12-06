@@ -264,7 +264,7 @@ async fn malformed_or_unsupported_continuation_refuses_without_a_successor() {
 #[tokio::test]
 async fn explicit_continue_as_new_target_refuses_without_consuming_the_lease() {
     let database = TestDatabase::new().await;
-    let runtime = database.open().await.unwrap();
+    let runtime = database.open().await.unwrap().with_workflow_turn_replay();
     let app = router(runtime.clone());
     register(&app, "continuation-worker", json!(["echo"]), json!([])).await;
     let original = start(&app, "continuation-target-build").await;
@@ -289,6 +289,7 @@ async fn explicit_continue_as_new_target_refuses_without_consuming_the_lease() {
         ),
         (vec![json!("inherited"), json!("promoted")], "unsupported_target_build", "1.20"),
         (vec![json!("inherited"), json!("promoted")], "unsupported_target_build", CONTINUATION_PROTOCOL),
+        (vec![json!("inherited"), json!("promoted")], "unsupported_target_build", "1.24"),
     ] {
         for target in targets {
             let commands = json!([{"type":"continue_as_new","target_build":target}]);
@@ -319,11 +320,13 @@ async fn explicit_continue_as_new_target_refuses_without_consuming_the_lease() {
     assert_eq!(runs["runs"][0]["run_id"], original["run_id"]);
     assert_eq!(runs["runs"][0]["is_current_run"], true);
 
-    let (status, response) = request(
+    // A worker using the newer turn protocol can still author a plain continuation.
+    let (status, response) = request_protocol(
         &app,
         "POST",
         &completion_path,
         completion(&task, json!([{"type":"continue_as_new"}])),
+        "1.24",
     ).await;
     assert_eq!(status, StatusCode::OK, "{response}");
     let (_, runs) = request(&app, "GET", runs_path, Value::Null).await;

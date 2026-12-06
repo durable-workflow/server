@@ -91,7 +91,8 @@ async fn signal(app: &Router, workflow: &str, name: &str) {
 #[tokio::test]
 async fn a_run_holds_several_open_waits_each_resolved_by_its_own_signal() {
     let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
     register(&app, "waits-worker", json!(["echo"]), json!([])).await;
     let run = start(&app, "several-waits").await;
     let task = poll(&app, "waits-worker", "workflow").await;
@@ -137,6 +138,8 @@ async fn a_run_holds_several_open_waits_each_resolved_by_its_own_signal() {
     let applied = events(&history, "SignalApplied");
     assert_eq!(applied.iter().map(|event| event["payload"]["sequence"].as_i64().unwrap()).collect::<Vec<_>>(), [2, 1]);
     assert_eq!(kinds(&history).last().unwrap(), "WorkflowCompleted");
+    // Let the runtime drain its pool before the fixture drops its database.
+    runtime.close().await;
 }
 
 #[tokio::test]

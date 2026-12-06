@@ -120,6 +120,26 @@ test('PostgreSQL barrier receipts attribute only connections in the witnessed ru
   assert.equal(readFileSync(sources, 'utf8'),
     candidates.map(([time, pid]) => `${day} ${time} UTC\t${pid}\tunattributed\n`).join(''));
   assert.equal(readFileSync(phases, 'utf8'), phaseHeader);
+
+  const splitWitness = executionStart => [
+    `started\t${day} 14:10:00`,
+    'direct_address\t192.0.2.10',
+    'runtime_address\t192.0.2.20',
+    `execution_started\t${day} ${executionStart}`,
+    `finished\t${day} 14:10:30`,
+  ].join('\n') + '\n';
+  for (const [executionStart, directLabel] of [
+    ['14:10:08', 'rust-test-runner'],
+    ['14:10:07', 'direct-test-route'],
+  ]) {
+    writeFileSync(path('postgres-native-runner.tsv'), splitWitness(executionStart));
+    execFileSync('awk', args);
+    const expected = [directLabel, 'runtime-route', 'unattributed', 'unattributed', 'unattributed'];
+    assert.equal(readFileSync(sources, 'utf8'), candidates.map(([time, pid], index) =>
+      `${day} ${time} UTC\t${pid}\t${expected[index]}\n`).join(''));
+    assert.equal(readFileSync(phases, 'utf8'), phaseHeader +
+      `${day} 14:10:08.234\t110\tno\t\t0\t0\n${day} 14:10:09.741\t111\tno\t\t0\t0\n`);
+  }
 });
 
 test('fixture inventories retain all three targets without retaining raw records', t => {

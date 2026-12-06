@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "76"
+  version: "78"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -23,6 +23,23 @@ x-durable-workflow-catalog-entry: worker_protocol_api
 x-durable-workflow-catalog-schema: durable-workflow.v2.platform-protocol-specs.catalog
 x-durable-workflow-catalog-version: 16
 x-durable-workflow-evolution-rule: additive_minor_breaking_major
+x-durable-workflow-workflow-task-turns:
+  server_capabilities: [workflow_task_turns, staged_workflow_patches, plain_child_turn_inputs]
+  registration_capability_manifest: [workflow_task_turns, staged_workflow_patches, plain_child_turn_inputs]
+  registration_patch_ids_member: supported_patch_ids
+  request_version: "1.24"
+  versioned_posts:
+    - /worker/workflow-tasks/poll
+    - /worker/workflow-tasks/{taskId}/history
+    - /worker/workflow-tasks/{taskId}/complete
+    - /worker/workflow-tasks/{taskId}/fail
+    - /worker/workflow-tasks/{taskId}/cancellation-scopes/checkpoint
+    - /worker/activity-tasks/{taskId}/complete
+  turn_member: workflow_task_turn
+  history_members: [workflow_task_turns, workflow_task_turn_inputs]
+  pending_input_member: workflow_task_pending_input
+  staged_state_member: staged_workflow_patch_state
+  incompatible_marker_reason: unsupported_workflow_patch
 x-durable-workflow-carried-activity-poll:
   server_capability: workflow_task_completion_activity_poll
   endpoint: /worker/workflow-tasks/{taskId}/complete
@@ -2097,6 +2114,11 @@ components:
         local_activities: { $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration" }
         worker_sessions: { $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration" }
         sticky_execution: { $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration" }
+        workflow_task_turns: { $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration" }
+        staged_workflow_patches: { $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration" }
+        plain_child_turn_inputs:
+          $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration"
+          description: Reads pending and committed terminal inputs from plain child workflows in logical workflow turns.
     PortableWorkerCapabilityDeclaration:
       type: object
       additionalProperties: false
@@ -2236,6 +2258,13 @@ components:
         runtime: { type: string, enum: [php, python, rust, typescript, go, java, external] }
         supported_workflow_types: { type: array, items: { type: string } }
         supported_activity_types: { type: array, items: { type: string } }
+        supported_patch_ids:
+          type: array
+          uniqueItems: true
+          items: { type: string, minLength: 1 }
+          description: >
+            The exact change IDs this worker can replay. A registration
+            advertising staged_workflow_patches must send this array.
         workflow_definition_fingerprints: { type: object, additionalProperties: { type: string } }
         workflow_command_contracts:
           description: >
@@ -2683,6 +2712,11 @@ components:
             History, pagination, affinity routing and lease identity are unchanged.
           x-durable-workflow-minimum-protocol-version: "1.18"
         history_events: { type: array, items: { $ref: "#/components/schemas/WorkerHistoryEvent" } }
+        workflow_task_turn: { $ref: "#/components/schemas/WorkflowTaskTurn" }
+        workflow_task_turns: { type: array, items: { $ref: "#/components/schemas/WorkflowTaskTurn" } }
+        workflow_task_turn_inputs: { type: array, items: { $ref: "#/components/schemas/WorkflowTaskTurnInput" } }
+        workflow_task_pending_input: { $ref: "#/components/schemas/WorkflowTaskTurnInput" }
+        staged_workflow_patch_state: { $ref: "#/components/schemas/StagedWorkflowPatchState" }
         cancellation_request:
           $ref: "#/components/schemas/CooperativeCancellationRequest"
           x-durable-workflow-minimum-protocol-version: "1.20"
@@ -2699,6 +2733,27 @@ components:
           minLength: 1
           maxLength: 191
           description: The physical wait authorized to consume this task's clock. Present with the candidate.
+    WorkflowTaskTurn:
+      type: object
+      required: [turn_sequence, history_start_sequence, history_end_sequence]
+      properties:
+        turn_sequence: { type: integer, minimum: 1 }
+        history_start_sequence: { type: integer, minimum: 0 }
+        history_end_sequence: { type: [integer, "null"], minimum: 0 }
+    WorkflowTaskTurnInput:
+      type: object
+      required: [turn_sequence, history_sequence]
+      properties:
+        turn_sequence: { type: integer, minimum: 1 }
+        history_sequence: { type: integer, minimum: 1 }
+    StagedWorkflowPatchState:
+      type: object
+      required: [turn_sequence, states]
+      properties:
+        turn_sequence: { type: integer, minimum: 1 }
+        states:
+          type: object
+          additionalProperties: { enum: [unready, inactive, active] }
     ConditionWaitResolutionClockConfirmation:
       type: string
       minLength: 1

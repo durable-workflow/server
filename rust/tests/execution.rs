@@ -140,6 +140,9 @@ mod signal_rejection;
 mod cooperative_waits;
 #[path = "execution/scope_checkpoints.rs"]
 mod scope_checkpoints;
+#[cfg(debug_assertions)]
+#[path = "execution/sdk_behavior_flags.rs"]
+mod sdk_behavior_flags;
 #[path = "execution/child_policies.rs"]
 mod child_policies;
 #[path = "execution/definition_routing.rs"]
@@ -509,13 +512,12 @@ impl Drop for TestDatabase {
     fn drop(&mut self) {
         let (url, postgres) = match self {
             Self::Sqlite(_) => return,
-            Self::Postgres { url, .. } => (url.clone(), true),
+            Self::Postgres { url, .. } if url.is_empty() => return,
+            Self::Postgres { url, .. } => (std::mem::take(url), true),
             Self::MySql { url, .. } => (url.clone(), false),
         };
-        let _phase = if postgres { PostgresPhase::begin("teardown") } else { None };
-        // The test's runtime may be single-threaded or unwinding, so the drop
-        // runs on a thread and runtime of its own.
-        let dropped = std::thread::spawn(move || -> Result<(), String> {
+        let cleanup = move || -> Result<(), String> {
+            let _phase = if postgres { PostgresPhase::begin("teardown") } else { None };
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|error| error.to_string())?;
             runtime.block_on(async {
                 if postgres {
@@ -523,11 +525,29 @@ impl Drop for TestDatabase {
                 }
                 force_drop_mysql_database(&url).await
             })
-        })
-        .join()
-        .unwrap_or_else(|_| Err("drop thread panicked".into()));
-        if let Err(error) = dropped {
-            eprintln!("test_database_drop_failed: {error}");
+        };
+        if postgres && let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            // PostgreSQL DROP DATABASE waits for all backends to acknowledge a
+            // barrier. Joining here can freeze a current-thread test runtime
+            // before it finishes or cancels another connection's authentication.
+            // Confirm the blocking task started so Tokio waits for it at shutdown.
+            let (started, wait) = std::sync::mpsc::channel();
+            runtime.spawn_blocking(move || {
+                let _ = started.send(());
+                if let Err(error) = cleanup() {
+                    eprintln!("test_database_drop_failed: {error}");
+                }
+            });
+            if wait.recv().is_err() {
+                eprintln!("test_database_drop_failed: cleanup task did not start");
+            }
+        } else {
+            let dropped = std::thread::spawn(cleanup)
+                .join()
+                .unwrap_or_else(|_| Err("drop thread panicked".into()));
+            if let Err(error) = dropped {
+                eprintln!("test_database_drop_failed: {error}");
+            }
         }
     }
 }
@@ -598,6 +618,13 @@ async fn text_rows(database: &TestDatabase, sqlite: &str, postgres: &str, mysql:
             rows
         }
     }
+}
+
+async fn turn_inputs(database: &TestDatabase) -> Vec<(String, String)> {
+    text_rows(database,
+        "SELECT CAST(history_sequence AS TEXT),CAST(turn_sequence AS TEXT) FROM dw_workflow_turn_inputs ORDER BY history_sequence",
+        "SELECT history_sequence::text,turn_sequence::text FROM dw_workflow_turn_inputs ORDER BY history_sequence",
+        "SELECT CAST(history_sequence AS CHAR),CAST(turn_sequence AS CHAR) FROM dw_workflow_turn_inputs ORDER BY history_sequence").await
 }
 
 /// Every table of the test database, by name, with its row count.
@@ -676,7 +703,13 @@ impl TestDatabase {
             }
             Self::Postgres { options, .. } => {
                 let _phase = PostgresPhase::begin("open-runtime");
-                Runtime::open_postgres(options.as_ref().clone(), "test-token".into()).await
+                let mut options = options.as_ref().clone();
+                // The hosted execution cells reach the same fixture database over a
+                // separate route so PostgreSQL can identify runtime connections before login.
+                if let Ok(host) = std::env::var("DW_EXECUTION_POSTGRES_RUNTIME_HOST") {
+                    options = options.host(&host);
+                }
+                Runtime::open_postgres(options, "test-token".into()).await
             }
             Self::MySql { options, .. } => {
                 Runtime::open_mysql(options.as_ref().clone(), "test-token".into()).await
@@ -1005,13 +1038,13 @@ impl TestDatabase {
         }
     }
 
-    /// Drops the database now and fails the test if it cannot. The drop on
-    /// `Drop` then finds nothing (`IF EXISTS`).
-    async fn remove(self) {
-        match &self {
+    /// Drops the database now and fails the test if it cannot.
+    async fn remove(mut self) {
+        match &mut self {
             Self::Postgres { url, .. } => {
                 let _phase = PostgresPhase::begin("explicit-drop");
                 Postgres::drop_database(url).await.unwrap();
+                url.clear();
             }
             Self::MySql { url, .. } => MySql::drop_database(url).await.unwrap(),
             Self::Sqlite(_) => {}
@@ -1385,10 +1418,11 @@ fn worker_envelope_sweep(method: &str, path: &str, status: StatusCode, header: O
         let mut out = std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap();
         out.write_all(format!("{record}\n").as_bytes()).unwrap();
     }
-    let negotiated = path == "/api/worker/register"
-        && status == StatusCode::CREATED
-        && body["server_capabilities"]["continue_as_new_target_build"] == true;
-    let version = if negotiated { "1.21" } else { "1.20" };
+    let version = if path == "/api/worker/register" && status == StatusCode::CREATED {
+        if body["server_capabilities"]["workflow_task_turns"]["supported"] == true { "1.24" }
+        else if body["server_capabilities"]["continue_as_new_target_build"] == true { "1.21" }
+        else { "1.20" }
+    } else { "1.20" };
     assert_eq!(header, Some(version), "{method} {path}: worker protocol header");
     assert_eq!(members.get("protocol_version").and_then(Value::as_str), header,
         "{method} {path} {status}: body protocol_version must echo the header: {body}");

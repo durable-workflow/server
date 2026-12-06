@@ -3,8 +3,8 @@
 # and MariaDB fixtures as scripts/ci/qualify-database-tls.sh, with PHP's cases:
 # a verified connection, an encrypted one, a wrong CA, a wrong hostname, a
 # missing CA, plaintext with disable, and require against a plaintext server.
-# Native refuses an invalid or failed TLS connection at startup with PHP's
-# reason; an accepted one reports PHP's readiness snapshot. The database side
+# Native's schema check reports a refused TLS connection with PHP's reason.
+# An accepted runtime reports PHP's readiness snapshot. The database side
 # confirms the transport: PostgreSQL's pg_stat_ssl, and MySQL/MariaDB accounts
 # that require TLS.
 # Usage: native-database-tls.sh NATIVE_BINARY
@@ -12,12 +12,12 @@ set -euo pipefail
 
 binary="$(realpath "${1:?Pass the native server binary.}")"
 repository="$(cd -- "$(dirname -- "$0")/../.." && pwd)"
-TLS_TEST_IMAGE="${TLS_TEST_IMAGE:-ghcr.io/durable-workflow/server@sha256:28fa0f3968ea253c727aad7fe583bb61c788553f1e4b96ece6ea4570d20faf42}"
+TLS_TEST_IMAGE="${TLS_TEST_IMAGE:-$(bash "$repository/scripts/ci/published-php-server-reference.sh")}"
 TLS_TEST_POSTGRES_IMAGE="${TLS_TEST_POSTGRES_IMAGE:-mirror.gcr.io/library/postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826}"
 TLS_TEST_MYSQL_IMAGE="${TLS_TEST_MYSQL_IMAGE:-mirror.gcr.io/library/mysql@sha256:62fb722c78b24245ddff1796a0fcee4a49cc5b87e0aaaf20c92d1da9e0a2497b}"
 TLS_TEST_MARIADB_IMAGE="${TLS_TEST_MARIADB_IMAGE:-mirror.gcr.io/library/mariadb@sha256:7db29378d4fdab73f8123bbc2b48905c90d1a4b00cf848b028f1e81e623257f2}"
 RUST_RUNTIME_IMAGE="${RUST_RUNTIME_IMAGE:-mirror.gcr.io/library/rust@sha256:ba81bc3eaa4422af576c0262515d96b0111a628a6ccc2c86557cf55c9a4bbee0}"
-TLS_TEST_PROJECT="${TLS_TEST_PROJECT:-dw-native-tls-$(date +%s)}"
+TLS_TEST_PROJECT="${TLS_TEST_PROJECT:-server-native-tls-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-${GITHUB_JOB:-$$}}"
 tls_parent="${TLS_TEST_ROOT:-${TMPDIR:-/tmp}}"
 mkdir -p "$tls_parent"
 TLS_TEST_ROOT="$(mktemp -d "$tls_parent/dw-native-tls.XXXXXX")"
@@ -29,12 +29,15 @@ export TLS_TEST_PROJECT TLS_TEST_ROOT TLS_TEST_IMAGE TLS_TEST_UID TLS_TEST_GID T
     TLS_TEST_ROOT_PASSWORD TLS_TEST_POSTGRES_IMAGE TLS_TEST_MYSQL_IMAGE TLS_TEST_MARIADB_IMAGE
 network="${TLS_TEST_PROJECT}_default"
 native="$TLS_TEST_PROJECT-native"
+native_log="$TLS_TEST_ROOT/native.log"
 failures=0
 
 cat > "$TLS_TEST_ROOT/no-ports.yaml" <<'YAML'
 services:
   tls-pg: &no-ports
     ports: !override []
+    init: true
+    pids_limit: 128
   tls-mysql: *no-ports
   tls-maria: *no-ports
   plain-pg: *no-ports
@@ -49,7 +52,7 @@ compose() {
 cleanup() {
     local result=$?
     trap - EXIT
-    docker rm -f "$native" >/dev/null 2>&1 || true
+    docker stop --time 5 "$native" "$TLS_TEST_PROJECT-certificates" "$TLS_TEST_PROJECT-probe" >/dev/null 2>&1 || true
     compose --profile plaintext down --volumes --remove-orphans >/dev/null 2>&1 || result=1
     rm -rf -- "$TLS_TEST_ROOT" || result=1
     exit "$result"
@@ -58,7 +61,8 @@ trap cleanup EXIT
 
 mkdir -p "$TLS_TEST_ROOT/certs" "$TLS_TEST_ROOT/bin"
 cp "$binary" "$TLS_TEST_ROOT/bin/server"
-docker run --rm --user "$TLS_TEST_UID:$TLS_TEST_GID" --entrypoint sh --cpus 1 --memory 512m \
+docker run --rm --init --name "$TLS_TEST_PROJECT-certificates" --network none \
+    --user "$TLS_TEST_UID:$TLS_TEST_GID" --entrypoint sh --cpus 1 --memory 512m --pids-limit 64 \
     -v "$TLS_TEST_ROOT/certs:/certs" -w /certs "$TLS_TEST_IMAGE" -c '
         set -eu
         umask 077
@@ -77,23 +81,30 @@ compose exec -T -e "MYSQL_PWD=$TLS_TEST_ROOT_PASSWORD" tls-mysql \
 compose exec -T -e "MYSQL_PWD=$TLS_TEST_ROOT_PASSWORD" tls-maria \
     mariadb --protocol=tcp -h127.0.0.1 -uroot -e "ALTER USER 'dw_tls'@'%' REQUIRE SSL"
 
-start_native() {
-    docker rm -f "$native" >/dev/null 2>&1 || true
-    docker run -d --name "$native" --network "$network" --user "$TLS_TEST_UID:$TLS_TEST_GID" \
-        --cpus 1 --memory 512m -v "$TLS_TEST_ROOT/bin:/native:ro" -v "$TLS_TEST_ROOT/certs:/certs:ro" \
+run_native() {
+    local mode="$1"
+    shift
+    local -a command=()
+    if [[ "$mode" == schema-check ]]; then
+        command=(schema-check)
+    fi
+    timeout --kill-after=5s 80s docker run --rm --init --name "$native" --network "$network" --user "$TLS_TEST_UID:$TLS_TEST_GID" \
+        --cpus 1 --memory 512m --pids-limit 128 \
+        -v "$TLS_TEST_ROOT/bin:/native:ro" -v "$TLS_TEST_ROOT/certs:/certs:ro" \
         -e DW_RUST_EXPERIMENTAL=1 -e DW_AUTH_TOKEN=native-tls-fixture-token -e DW_BIND_ADDRESS=0.0.0.0:8080 \
         -e DB_DATABASE=dw_tls -e DB_USERNAME=dw_tls -e "DB_PASSWORD=$TLS_TEST_PASSWORD" "$@" \
-        --entrypoint /native/server "$RUST_RUNTIME_IMAGE" >/dev/null
+        --entrypoint /native/server "$RUST_RUNTIME_IMAGE" "${command[@]}"
 }
 
 # Prints the readiness body once native answers, or nothing if it exits.
 readiness() {
-    local attempt
-    for attempt in $(seq 1 60); do
-        if [[ "$(docker inspect -f '{{.State.Running}}' "$native" 2>/dev/null)" != true ]]; then
+    local _
+    for _ in $(seq 1 60); do
+        if ! kill -0 "$native_pid" 2>/dev/null; then
             return 0
         fi
-        if docker run --rm --network "$network" --entrypoint curl "$TLS_TEST_IMAGE" -fsS \
+        if docker run --rm --init --name "$TLS_TEST_PROJECT-probe" --network "$network" \
+            --cpus 0.5 --memory 128m --pids-limit 64 --entrypoint curl "$TLS_TEST_IMAGE" -fsS \
             "http://$native:8080/api/ready" 2>/dev/null; then
             return 0
         fi
@@ -118,7 +129,8 @@ postgres_transport() {
 accepted() {
     local label="$1" expected="$2" transport="$3"
     shift 3
-    start_native "$@"
+    run_native serve "$@" >"$native_log" 2>&1 &
+    native_pid=$!
     local body tls observed=""
     body="$(readiness)"
     tls="$(jq -cS '.checks.database.tls // null' <<<"${body:-null}" 2>/dev/null || echo null)"
@@ -130,27 +142,26 @@ accepted() {
         pass=true
     fi
     if [[ "$pass" != true ]]; then
-        docker logs --tail 5 "$native" 2>&1 | sed 's/^/  native: /' >&2
+        tail -5 "$native_log" | sed 's/^/  native: /' >&2
     fi
     record "$label" "$pass" "\"tls\":$tls,\"postgres_transport\":\"$observed\""
-    docker rm -f "$native" >/dev/null
+    docker stop --time 5 "$native" >/dev/null 2>&1 || true
+    wait "$native_pid" || true
 }
 
 # refused LABEL REASON ENV...
 refused() {
     local label="$1" reason="$2"
     shift 2
-    start_native "$@"
-    local status
-    status="$(timeout 90 docker wait "$native" 2>/dev/null || echo running)"
+    local status=0
+    run_native schema-check "$@" >"$native_log" 2>&1 || status=$?
     local logs
-    logs="$(docker logs "$native" 2>&1 | tail -3)"
+    logs="$(tail -3 "$native_log")"
     local pass=false
-    if [[ "$status" != running && "$status" != 0 && "$logs" == *"$reason"* ]]; then
+    if [[ "$status" != 0 && "$status" != 124 && "$status" != 137 && "$logs" == *"$reason"* ]]; then
         pass=true
     fi
     record "$label" "$pass" "\"exit\":\"$status\",\"expected_reason\":\"$reason\""
-    docker rm -f "$native" >/dev/null
 }
 
 verified='{"mode":"verify-full","encrypted":true,"ca_verified":true,"hostname_verified":true,"evidence":"successful_driver_enforced_connection","scope":"rust_to_configured_database_endpoint"}'
@@ -161,9 +172,9 @@ failed=database_tls_connection_failed
 
 for driver in pgsql mysql mariadb; do
     case "$driver" in
-        pgsql) host=tls-pg; wrong=wrong-pg; port=5432; transport=pg ;;
-        mysql) host=tls-mysql; wrong=wrong-mysql; port=3306; transport=account ;;
-        mariadb) host=tls-maria; wrong=wrong-maria; port=3306; transport=account ;;
+        pgsql) host="tls-pg"; wrong="wrong-pg"; port=5432; transport=pg ;;
+        mysql) host="tls-mysql"; wrong="wrong-mysql"; port=3306; transport=account ;;
+        mariadb) host="tls-maria"; wrong="wrong-maria"; port=3306; transport=account ;;
         *) echo 'Unsupported TLS fixture driver.' >&2; exit 1 ;;
     esac
     common=(-e "DB_CONNECTION=$driver" -e "DB_PORT=$port")

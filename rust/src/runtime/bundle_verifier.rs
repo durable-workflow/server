@@ -3,7 +3,7 @@
 //! the document PHP decoded and Laravel normalized. Findings keep PHP's check
 //! order, rules, messages, paths and contexts; the checksum and signature are
 //! computed over PHP's canonical JSON.
-use super::history_export::{SCHEMA, VALUE_FINGERPRINT};
+use super::history_export::{Revision, SCHEMA, VALUE_FINGERPRINT};
 use super::php_value::{CANONICAL, Flags, Key, Php, PhpArray};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hmac::{Hmac, KeyInit, Mac};
@@ -11,7 +11,6 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-const SCHEMA_VERSION: i64 = 2;
 const ERROR: &str = "error";
 const WARNING: &str = "warning";
 const INFO: &str = "info";
@@ -58,10 +57,10 @@ pub(super) struct Verification {
 }
 
 /// `BundleIntegrityVerifier::verify`.
-pub(super) fn verify(bundle: &PhpArray, signing_key: Option<&str>, configured_key: Option<&str>) -> Verification {
+pub(super) fn verify(bundle: &PhpArray, signing_key: Option<&str>, configured_key: Option<&str>, revision: Revision) -> Verification {
     let mut findings = Findings(Vec::new());
     let root = Php::Array(bundle.clone());
-    check_schema(bundle, &mut findings);
+    check_schema(bundle, &mut findings, revision);
     check_required_sections(bundle, &mut findings);
     let memo_entries = check_run_references(&root, &mut findings);
     check_retained_details(&root, &mut findings);
@@ -115,7 +114,7 @@ pub(super) fn verify(bundle: &PhpArray, signing_key: Option<&str>, configured_ke
     }
 }
 
-fn check_schema(bundle: &PhpArray, findings: &mut Findings) {
+fn check_schema(bundle: &PhpArray, findings: &mut Findings, revision: Revision) {
     match string_value(bundle.get("schema")) {
         None => findings.error("bundle.schema_missing", "Bundle is missing the schema field.", "schema"),
         Some(schema) if schema != SCHEMA => findings.add("bundle.schema_unexpected", ERROR,
@@ -123,11 +122,14 @@ fn check_schema(bundle: &PhpArray, findings: &mut Findings) {
             json!({"expected":SCHEMA,"actual":schema})),
         Some(_) => {}
     }
+    let schema_version = revision as i64;
     match int_value(bundle.get("schema_version")) {
         None => findings.error("bundle.schema_version_missing", "Bundle is missing schema_version.", "schema_version"),
-        Some(version) if version != SCHEMA_VERSION => findings.add("bundle.schema_version_unsupported", ERROR,
-            format!("Bundle schema_version {version} is not the v2 history-export structural marker ({SCHEMA_VERSION}); the v2 bundle shape is frozen and a different value indicates a parallel primitive that this verifier does not recognize."),
-            Some("schema_version".into()), json!({"expected":SCHEMA_VERSION,"actual":version})),
+        Some(version) if version != schema_version => findings.add("bundle.schema_version_unsupported", ERROR,
+            if revision == Revision::Legacy {
+                format!("Bundle schema_version {version} is not the v2 history-export structural marker ({schema_version}); the v2 bundle shape is frozen and a different value indicates a parallel primitive that this verifier does not recognize.")
+            } else { format!("Portable logical-turn import requires history-export revision {schema_version}.") },
+            Some("schema_version".into()), json!({"expected":schema_version,"actual":version})),
         Some(_) => {}
     }
     if string_value(bundle.get("exported_at")).is_none() {
@@ -753,7 +755,7 @@ mod tests {
 
     #[test]
     fn an_empty_body_reports_php_s_twenty_two_findings() {
-        let verification = verify(&bundle(r#"{"dry_run":true}"#), None, None);
+        let verification = verify(&bundle(r#"{"dry_run":true}"#), None, None, Revision::Legacy);
         let rules: Vec<&str> = verification.report["findings"].as_array().unwrap().iter().map(|f| f["rule"].as_str().unwrap()).collect();
         assert_eq!(rules.len(), 22);
         assert_eq!(&rules[..3], ["bundle.schema_missing", "bundle.schema_version_missing", "bundle.exported_at_missing"]);

@@ -277,6 +277,14 @@ fn runtime_credentials_enabled() -> Result<bool, Box<dyn Error>> {
     .unwrap_or(false))
 }
 
+fn workflow_turn_enrollment(value: Option<&str>) -> Result<bool, &'static str> {
+    match value.map(str::trim) {
+        None | Some("false" | "0") => Ok(false),
+        Some("true" | "1") => Ok(true),
+        _ => Err("DW_WORKFLOW_TURN_ENROLLMENT must be true, false, 1 or 0"),
+    }
+}
+
 /// The contract audit refuses unqualified auth providers, principal tokens,
 /// forwarded attribution and disabled backward compatibility. Only the token
 /// and none drivers are qualified.
@@ -725,6 +733,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
         return Err(refusal.into());
     }
     validate_auth_configuration()?;
+    let turn_enrollment = match env::var("DW_WORKFLOW_TURN_ENROLLMENT") {
+        Ok(value) => workflow_turn_enrollment(Some(&value))?,
+        Err(env::VarError::NotPresent) => false,
+        Err(env::VarError::NotUnicode(_)) => return Err("DW_WORKFLOW_TURN_ENROLLMENT must be text".into()),
+    };
     // Every authentication setting is read before storage is selected, so an
     // unreadable value is refused as authentication configuration.
     let (anonymous, runtime_credentials) = (anonymous_driver()?, runtime_credentials_enabled()?);
@@ -789,6 +802,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .with_role_tokens(worker_token, operator_token, admin_token)
         .with_metrics_token(metrics_token)
         .with_auth_options(anonymous, runtime_credentials);
+    let runtime = if turn_enrollment {
+        runtime.with_workflow_turn_rollout()
+    } else {
+        runtime.with_workflow_turn_replay()
+    };
     let listener = tokio::net::TcpListener::bind(address).await?;
     // A release build names its version; a source build stays a development runtime.
     match option_env!("DW_SERVER_VERSION").filter(|version| !version.is_empty()) {
@@ -814,6 +832,15 @@ async fn run() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+
+    #[test]
+    fn workflow_turn_enrollment_defaults_off_and_rejects_invalid_settings() {
+        assert!(!workflow_turn_enrollment(None).unwrap());
+        for (value, enabled) in [("true", true), ("1", true), ("false", false), ("0", false)] {
+            assert_eq!(workflow_turn_enrollment(Some(value)).unwrap(), enabled);
+        }
+        assert!(workflow_turn_enrollment(Some("unknown")).is_err());
+    }
 
     #[test]
     fn tokens_with_stray_whitespace_are_refused_without_their_value() {

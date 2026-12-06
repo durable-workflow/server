@@ -170,9 +170,10 @@ where
         &self,
         workflow_id: &str,
         run_id: &str,
+        revision: super::history_export::Revision,
     ) -> Result<(super::history_export::Rows, Vec<(String, Value, Option<Value>)>)> {
         use super::history_export as export;
-        let mut tx = self.begin_read().await?;
+        let mut tx = self.begin_repeatable_read().await?;
         let run = Self::query(export::RUN_SQL)
             .bind(workflow_id)
             .bind(run_id)
@@ -180,6 +181,15 @@ where
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| super::refuse(axum::http::StatusCode::NOT_FOUND, "run_not_found"))?;
+        // Check enrollment in the same snapshot as the events and turn rows.
+        let tracked = Self::query(DB::WORKFLOW_TURN_TRACKING_SQL)
+            .bind(run_id).bind(run_id).fetch_optional(&mut *tx).await?.is_some();
+        let workflow_turns = match (tracked, revision) {
+            (true, export::Revision::WorkflowTurns) => Some(Self::workflow_turn_export(&mut *tx, run_id).await?),
+            (false, export::Revision::Legacy) => None,
+            (true, export::Revision::Legacy) => return Err(super::refuse(axum::http::StatusCode::CONFLICT, "history_export_workflow_turns_required")),
+            (false, export::Revision::WorkflowTurns) => return Err(super::refuse(axum::http::StatusCode::CONFLICT, "history_export_workflow_turns_unavailable")),
+        };
         let mut sections = Vec::with_capacity(12);
         for (sql, columns) in [
             (export::EVENTS_SQL, export::EVENTS),
@@ -222,8 +232,12 @@ where
             parents: next(),
             children: next(),
             waits: next(),
+            workflow_turns,
             ..Default::default()
         };
+        if let Some(turns) = &mut rows.workflow_turns {
+            turns.capture_group_wakes(&rows.tasks)?;
+        }
         rows.summary = next().into_iter().next();
         rows.search_attributes = Self::typed_search_attributes(&mut *self.pool.acquire().await?, run_id).await?;
         if let Some(summary) = &rows.summary {

@@ -6,32 +6,20 @@ on:
       - main
     paths:
       - '.github/workflows/replay-query-concurrent-http.yml'
-      - 'app/Http/Controllers/Api/WorkerController.php'
-      - 'app/Http/Controllers/Api/WorkflowController.php'
-      - 'app/Support/WorkerCompatibilityHeartbeatRecorder.php'
-      - 'app/Support/WorkflowQueryTaskBroker.php'
-      - 'composer.json'
-      - 'composer.lock'
-      - 'config/dw-bounded-growth.php'
-      - 'docker/**'
       - 'docker-compose.php.yml'
-      - 'Dockerfile'
+      - 'tests/Fixtures/ServerParityBaselines/php-2.11.8.json'
+      - 'scripts/ci/pull-images.sh'
+      - 'scripts/ci/published-php-server-reference.sh'
       - 'scripts/regression/apache-module-preflight.sh'
       - 'scripts/regression/replay-query-concurrent-http.sh'
       - 'tests/Unit/Support/apache_module_preflight_test.sh'
   pull_request:
     paths:
       - '.github/workflows/replay-query-concurrent-http.yml'
-      - 'app/Http/Controllers/Api/WorkerController.php'
-      - 'app/Http/Controllers/Api/WorkflowController.php'
-      - 'app/Support/WorkerCompatibilityHeartbeatRecorder.php'
-      - 'app/Support/WorkflowQueryTaskBroker.php'
-      - 'composer.json'
-      - 'composer.lock'
-      - 'config/dw-bounded-growth.php'
-      - 'docker/**'
       - 'docker-compose.php.yml'
-      - 'Dockerfile'
+      - 'tests/Fixtures/ServerParityBaselines/php-2.11.8.json'
+      - 'scripts/ci/pull-images.sh'
+      - 'scripts/ci/published-php-server-reference.sh'
       - 'scripts/regression/apache-module-preflight.sh'
       - 'scripts/regression/replay-query-concurrent-http.sh'
       - 'tests/Unit/Support/apache_module_preflight_test.sh'
@@ -55,33 +43,17 @@ jobs:
       - name: Validate Apache module preflight behavior
         run: tests/Unit/Support/apache_module_preflight_test.sh
 
-      - name: Resolve locked workflow package authority
-        id: workflow
-        run: php scripts/ci/resolve-workflow-package-authority.php
-
-      - name: Build current server image
-        shell: bash
-        env:
-          ACTIONS_SERVER_URL: ${{ github.server_url }}
-          WORKFLOW_PACKAGE_SOURCE: ${{ steps.workflow.outputs.source }}
-          WORKFLOW_PACKAGE_REF: ${{ steps.workflow.outputs.ref }}
-          WORKFLOW_PACKAGE_COMMIT: ${{ steps.workflow.outputs.commit }}
+      - name: Pull the published PHP reference
+        id: reference
         run: |
-          set -euo pipefail
-          build_args=(
-            --build-arg "WORKFLOW_PACKAGE_SOURCE=$WORKFLOW_PACKAGE_SOURCE"
-            --build-arg "WORKFLOW_PACKAGE_REF=$WORKFLOW_PACKAGE_REF"
-            --build-arg "WORKFLOW_PACKAGE_COMMIT=$WORKFLOW_PACKAGE_COMMIT"
-          )
-          if [[ "$ACTIONS_SERVER_URL" != "https://github.com" ]]; then
-            build_args+=(--build-arg "WORKFLOW_PACKAGE_QUALIFICATION_REF=$WORKFLOW_PACKAGE_COMMIT")
-          fi
-          docker build "${build_args[@]}" -t durable-workflow-server-replay-query .
+          image=$(bash scripts/ci/published-php-server-reference.sh linux/amd64)
+          bash scripts/ci/pull-images.sh "$image"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
 
       - name: Run concurrent replay/query regression
         if: ${{ always() && success() }}
         env:
-          DW_SERVER_IMAGE: durable-workflow-server-replay-query
+          DW_SERVER_IMAGE: ${{ steps.reference.outputs.image }}
           DW_REPLAY_QUERY_COMPOSE_PROJECT: replay-query-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
           SERVER_PORT: "0"
         run: scripts/regression/replay-query-concurrent-http.sh

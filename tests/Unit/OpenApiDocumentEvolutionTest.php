@@ -10,6 +10,7 @@ use Symfony\Component\Yaml\Yaml;
 use Tests\Support\OpenApiSchema;
 
 require_once dirname(__DIR__, 2).'/scripts/ci/OpenApiDocumentEvolution.php';
+require_once dirname(__DIR__).'/Support/OpenApiSchema.php';
 
 class OpenApiDocumentEvolutionTest extends TestCase
 {
@@ -37,50 +38,28 @@ class OpenApiDocumentEvolutionTest extends TestCase
             ->assertReferenceMatches('#/components/schemas/EmptyPoll/allOf/1', (object) ['task' => null, 'poll_status' => 'unknown']);
     }
 
-    public function test_candidate_structure_and_feature_ci_compare_to_the_base_revision(): void
+    public function test_native_source_checks_compare_the_candidate_to_the_exact_base_revision(): void
     {
-        $workflow = file_get_contents(dirname(__DIR__, 2).'/.github/workflows/phpunit-feature.yml');
+        $root = dirname(__DIR__, 2);
+        $workflow = Yaml::parseFile($root.'/.github/workflows/native-source.yml');
+        $contracts = $workflow['jobs']['contracts'] ?? [];
+        $steps = array_column($contracts['steps'] ?? [], 'run', 'name');
 
-        $this->assertIsString($workflow);
-        $parsed = Yaml::parse($workflow);
-        $this->assertIsArray($parsed);
-
-        $preflightSteps = $parsed['jobs']['preflight']['steps'] ?? null;
-        $this->assertIsArray($preflightSteps);
-        $preflightStep = array_values(array_filter(
-            $preflightSteps,
-            static fn (mixed $step): bool => is_array($step)
-                && ($step['name'] ?? null) === 'Require versioned worker OpenAPI evolution',
-        ));
-
-        $this->assertCount(1, $preflightStep);
         $this->assertSame(
-            '${{ github.event_name == \'pull_request\' && github.event.pull_request.base.sha || github.event_name == \'merge_group\' && github.event.merge_group.base_sha || github.event_name == \'push\' && github.event.before || inputs.corpus_base_ref }}',
-            $preflightStep[0]['env']['OPENAPI_BASE_REF'] ?? null,
+            '${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || inputs.base_sha }}',
+            $contracts['env']['BASE_SHA'] ?? null,
         );
         $this->assertSame(
-            'php scripts/ci/check-worker-openapi-evolution.php "$OPENAPI_BASE_REF"',
-            $preflightStep[0]['run'] ?? null,
+            'bash scripts/ci/check-worker-openapi-reference.sh "$BASE_SHA"',
+            $steps['Require versioned worker OpenAPI evolution'] ?? null,
         );
-
-        $featureSteps = $parsed['jobs']['feature']['steps'] ?? null;
-        $this->assertIsArray($featureSteps);
-        $featureStep = array_values(array_filter(
-            $featureSteps,
-            static fn (mixed $step): bool => is_array($step)
-                && ($step['name'] ?? null) === 'Run feature, Nexus, and regression corpus suites',
-        ));
-
-        $this->assertCount(1, $featureStep);
-        $featureRun = $featureStep[0]['run'] ?? null;
-        $this->assertIsString($featureRun);
-        $this->assertStringContainsString(
-            'php scripts/ci/check-worker-openapi-evolution.php "$CORPUS_BASE_REF"',
-            $featureRun,
+        $this->assertSame(
+            'bash scripts/ci/portable-reference-contracts.sh',
+            $steps['Run portable repository contracts without Laravel source'] ?? null,
         );
         $this->assertStringContainsString(
-            'tests/Unit/OpenApiDocumentEvolutionTest.php',
-            $featureRun,
+            'OpenApiDocumentEvolutionTest.php',
+            file_get_contents($root.'/scripts/ci/portable-reference-contracts.sh'),
         );
     }
 

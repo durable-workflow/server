@@ -2,12 +2,13 @@
 
 namespace Tests\Unit;
 
-use App\Support\WorkerProtocol;
 use PHPUnit\Framework\AssertionFailedError;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Yaml\Yaml;
 use Tests\Support\OpenApiSchema;
+
+require_once dirname(__DIR__).'/Support/OpenApiSchema.php';
 
 class WorkerProtocolOpenApiContractTest extends TestCase
 {
@@ -305,16 +306,17 @@ class WorkerProtocolOpenApiContractTest extends TestCase
     public function test_http_spec_publishes_the_runtime_negotiation_contract(): void
     {
         $negotiation = $this->spec['x-durable-workflow-worker-protocol-negotiation'];
-        $acceptedVersions = self::acceptedVersions(WorkerProtocol::VERSION);
+        $version = $this->nativeAdvertisedVersion();
+        $acceptedVersions = self::acceptedVersions($version);
 
-        $this->assertSame(WorkerProtocol::VERSION, $negotiation['default_advertised_version']);
+        $this->assertSame($version, $negotiation['default_advertised_version']);
         $this->assertSame($acceptedVersions, $negotiation['accepted_request_versions_by_default']);
         $this->assertSame(
             $acceptedVersions,
             $this->spec['components']['schemas']['AcceptedWorkerProtocolRequestVersion']['enum'],
         );
         $this->assertSame(
-            WorkerProtocol::VERSION,
+            $version,
             $this->spec['components']['schemas']['AdvertisedWorkerProtocolVersion']['const'],
         );
     }
@@ -371,10 +373,11 @@ class WorkerProtocolOpenApiContractTest extends TestCase
 
         $httpNegotiation = $this->spec['x-durable-workflow-worker-protocol-negotiation'];
         $streamNegotiation = $streamSpec['x-durable-workflow-worker-protocol-negotiation'];
-        $this->assertSame(WorkerProtocol::VERSION, $httpNegotiation['default_advertised_version']);
+        $version = $this->nativeAdvertisedVersion();
+        $this->assertSame($version, $httpNegotiation['default_advertised_version']);
         $this->assertSame($httpNegotiation, $streamNegotiation);
         $this->assertSame(
-            WorkerProtocol::VERSION,
+            $version,
             $streamSpec['components']['schemas']['ProtocolEnvelope']['properties']['protocol_version']['const'],
         );
     }
@@ -525,9 +528,16 @@ class WorkerProtocolOpenApiContractTest extends TestCase
         $this->assertContains($portableFailure, $completionFailures);
     }
 
-    /**
-     * @return list<string>
-     */
+    private function nativeAdvertisedVersion(): string
+    {
+        $runtime = file_get_contents(dirname(__DIR__, 2).'/rust/src/runtime/mod.rs');
+        $this->assertIsString($runtime);
+        $this->assertSame(1, preg_match('/^pub const WORKER_PROTOCOL_VERSION: &str = "([0-9]+\.[0-9]+)";$/m', $runtime, $match));
+
+        return $match[1];
+    }
+
+    /** @return list<string> */
     private static function acceptedVersions(string $version): array
     {
         [$major, $minor] = array_map('intval', explode('.', $version, 2));

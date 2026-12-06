@@ -19,6 +19,125 @@ pub(super) async fn failed_at_second_activity(app: &Router, workflow: &str) -> V
     failed_with(app, workflow, json!({"input":envelope(Payload::Array(vec![Payload::Long(9007199254740993)]))}), vec![]).await
 }
 
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn redrive_preserves_tracked_history_and_its_staged_worker_routing() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_turn_rollout();
+    let app = router(runtime.clone());
+    let mut registration = json!({"worker_id":"worker","task_queue":"test","runtime":"go",
+        "supported_workflow_types":["echo"],"supported_activity_types":["a","b"],
+        "workflow_definition_fingerprints":{"echo":FINGERPRINT},
+        "capability_manifest":{
+            "local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
+            "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},
+            "sticky_execution":{"supported":false,"minimum_protocol_version":"1.18"},
+            "workflow_task_turns":{"supported":true,"minimum_protocol_version":"1.24"},
+            "staged_workflow_patches":{"supported":true,"minimum_protocol_version":"1.24"},
+        },"supported_patch_ids":["rate"]});
+    let register = async |body: Value| {
+        let (status, receipt) = request_protocol(&app, "POST", "/api/worker/register", body, "1.20").await;
+        assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    };
+    register(registration.clone()).await;
+    database.execute(r#"INSERT INTO dw_staged_workflow_patches(namespace,task_queue,patches) VALUES('default','test','{"rate":true}')"#).await;
+
+    let claim = async |worker: &str, version: &str, seconds: u16| {
+        let (status, receipt) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll",
+            json!({"worker_id":worker,"task_queue":"test","timeout_seconds":seconds}), version).await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        receipt["task"].clone()
+    };
+    let finish = async |task: &Value, commands: Value| {
+        let path = format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap());
+        let (status, receipt) = request_protocol(&app, "POST", &path, completion(task, commands), "1.24").await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["recorded"], true, "{receipt}");
+        receipt
+    };
+    let schedule = |name: &str| json!([{"type":"schedule_activity","activity_type":name,"arguments":envelope(Payload::Array(vec![]))}]);
+    let fail_activity = async || {
+        let task = poll(&app, "worker", "activity").await;
+        assert_eq!(task["activity_type"], "b");
+        let path = format!("/api/worker/activity-tasks/{}/fail", task["task_id"].as_str().unwrap());
+        let (status, receipt) = request(&app, "POST", &path, json!({"lease_owner":task["lease_owner"],
+            "activity_attempt_id":task["activity_attempt_id"],"failure":{"class":"App\\Boom","message":"boom"}})).await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        let next = claim("worker", "1.24", 0).await;
+        let closed = finish(&next, json!([{"type":"fail_workflow","message":"gave up","failed_step_sequence":4,
+            "failed_activity_execution_id":task["activity_execution_id"]}])).await;
+        assert_eq!(closed["run_status"], "failed");
+    };
+
+    let workflow = "tracked-redrive";
+    let source = start(&app, workflow).await;
+    let first = claim("worker", "1.24", 0).await;
+    let initial_clock = first["replay_clock"]["started_at"].clone();
+    let mut commands = schedule("a");
+    commands.as_array_mut().unwrap().insert(0, json!({"type":"record_version_marker","change_id":"rate",
+        "version":1,"min_supported":-1,"max_supported":1}));
+    finish(&first, commands).await;
+    complete_activity(&app, &poll(&app, "worker", "activity").await).await;
+    let next = claim("worker", "1.24", 0).await;
+    finish(&next, json!([{"type":"start_timer","delay_seconds":1}])).await;
+    let after_timer = claim("worker", "1.24", 3).await;
+    assert_eq!(after_timer["workflow_task_turn"]["turn_sequence"], 3);
+    finish(&after_timer, schedule("b")).await;
+    fail_activity().await;
+
+    registration["worker_id"] = json!("without-rate");
+    registration["supported_patch_ids"] = json!([]);
+    register(registration.clone()).await;
+    registration["worker_id"] = json!("legacy");
+    registration.as_object_mut().unwrap().remove("capability_manifest");
+    registration.as_object_mut().unwrap().remove("supported_patch_ids");
+    register(registration).await;
+
+    let mut predecessor = source["run_id"].clone();
+    let source_history = run_history(&app, &source["workflow_id"], &predecessor).await;
+    let mut previous_timer = source_history.as_array().unwrap().iter()
+        .find(|event| event["event_type"] == "TimerFired").unwrap()["payload"]["timer_id"].clone();
+    for again in [true, false] {
+        let path = format!("/api/workflows/{workflow}/runs/{}/redrive", predecessor.as_str().unwrap());
+        let (status, successor) = request(&app, "POST", &path, json!({})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{successor}");
+        assert_eq!(successor["resume_step_sequence"], 4);
+        assert!(claim("legacy", "1.20", 0).await.is_null());
+        assert!(claim("without-rate", "1.24", 0).await.is_null());
+        let task = claim("worker", "1.24", 0).await;
+        assert_eq!(task["run_id"], successor["run_id"]);
+        assert_eq!(task["workflow_task_turn"], json!({"turn_sequence":3,"history_start_sequence":8,"history_end_sequence":null}));
+        assert_eq!(task["workflow_task_turn_inputs"], json!([
+            {"history_sequence":6,"turn_sequence":2}, {"history_sequence":8,"turn_sequence":3}
+        ]));
+        assert_eq!(task["replay_clock"]["started_at"], initial_clock);
+        let history = run_history(&app, &source["workflow_id"], &successor["run_id"]).await;
+        assert_eq!(kinds(&history), ["StartAccepted", "WorkflowStarted", "VersionMarkerRecorded", "ActivityScheduled",
+            "ActivityStarted", "ActivityCompleted", "TimerScheduled", "TimerFired"]);
+        assert_eq!(history[2]["payload"]["staged_workflow_patch"], true);
+        assert_eq!(history[2]["payload"]["reused_from_run_id"], predecessor);
+        let timer = &history[7]["payload"]["timer_id"];
+        assert_eq!(timer, &history[6]["payload"]["timer_id"]);
+        assert_ne!(timer, &previous_timer);
+        previous_timer = timer.clone();
+        finish(&task, schedule("b")).await;
+        if again {
+            fail_activity().await;
+        } else {
+            let retried = poll(&app, "worker", "activity").await;
+            assert_eq!(retried["activity_type"], "b");
+            complete_activity(&app, &retried).await;
+            let final_task = claim("worker", "1.24", 0).await;
+            assert_eq!(final_task["workflow_task_turn"]["turn_sequence"], 4);
+            let done = finish(&final_task, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
+            assert_eq!(done["run_status"], "completed");
+        }
+        predecessor = successor["run_id"].clone();
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
 // Core workflow#992: a fired plain timer is replayed as a completed prefix
 // step. The successor must neither wait again nor borrow the redrive's clock.
 #[tokio::test]

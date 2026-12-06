@@ -4,7 +4,7 @@ namespace Tests\Unit;
 
 use JsonException;
 use PHPUnit\Framework\Attributes\DataProvider;
-use Tests\TestCase;
+use PHPUnit\Framework\TestCase;
 use Workflow\V2\Support\PlatformConformanceSuite;
 
 final class PlatformConformanceRuntimeScenarioManifestTest extends TestCase

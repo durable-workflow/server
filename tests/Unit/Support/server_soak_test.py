@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -16,6 +17,54 @@ spec = importlib.util.spec_from_file_location("server_soak", MODULE_PATH)
 assert spec is not None and spec.loader is not None
 server_soak = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(server_soak)
+
+
+class PublishedReferenceTest(unittest.TestCase):
+    def run_until_image_pull(self, platform: str) -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            docker = root / "docker"
+            docker.write_text(
+                '#!/bin/bash\n'
+                'if [[ "$1" == version ]]; then printf "%s\\n" "$FIXTURE_PLATFORM"; exit 0; fi\n'
+                'printf "Docker invocation: %s\\n" "$*" >&2\n'
+                'exit 1\n'
+            )
+            docker.chmod(0o755)
+            return subprocess.run(
+                ["bash", str(ROOT / "scripts/perf/run-server-soak.sh")],
+                env={
+                    "PATH": f"{root}:{os.environ['PATH']}",
+                    "FIXTURE_PLATFORM": platform,
+                    "DW_PULL_ATTEMPTS": "1",
+                    "DW_PERF_ARTIFACT_DIR": str(root / "out"),
+                },
+                text=True, capture_output=True, timeout=5,
+            )
+
+    def test_default_uses_the_docker_engine_platform_reference(self):
+        manifest = ROOT / "tests/Fixtures/ServerParityBaselines/php-2.11.8.json"
+        for platform, image in json.loads(manifest.read_text())["server"]["images"].items():
+            with self.subTest(platform=platform):
+                result = self.run_until_image_pull(platform)
+                expected = image.replace("durableworkflow/server@", "ghcr.io/durable-workflow/server@")
+                self.assertEqual(1, result.returncode)
+                self.assertIn(f"Docker invocation: pull --quiet {expected}\n", result.stderr)
+
+    def test_unsupported_platform_fails_before_pulling_or_starting_services(self):
+        result = self.run_until_image_pull("linux/s390x")
+        self.assertEqual(2, result.returncode)
+        self.assertIn("No published PHP Server reference for Docker platform linux/s390x.", result.stderr)
+        self.assertNotIn("Docker invocation:", result.stderr)
+
+    def test_report_uses_the_policy_hash_from_the_tested_image(self):
+        with patch.object(server_soak, "run_provenance", return_value={"checked_out_sha": "a" * 40}):
+            with patch.dict(os.environ, {"DW_PERF_BOUNDED_GROWTH_POLICY_SHA256": "b" * 64}, clear=True):
+                report = server_soak.evidence_provenance("http://fixture", "fixture")
+                self.assertEqual("b" * 64, report["bounded_growth_policy_sha256"])
+            with patch.dict(os.environ, {}, clear=True):
+                report = server_soak.evidence_provenance("http://fixture", "fixture")
+                self.assertEqual("", report["bounded_growth_policy_sha256"])
 
 
 class WorkflowGrowthResultGateTest(unittest.TestCase):

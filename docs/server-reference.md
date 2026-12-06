@@ -16,7 +16,7 @@ restarts.
 Pin an immutable version tag or digest for production change control.
 
 ```bash
-export DW_SERVER_IMAGE="durableworkflow/server:3.28.0"
+export DW_SERVER_IMAGE="${DW_SERVER_IMAGE:-durableworkflow/server:3.28.0}"
 export DW_AUTH_TOKEN=dev-token
 docker volume create durable-workflow-sqlite
 
@@ -314,18 +314,13 @@ its own volumes. Native starts after the MySQL schema preparation services
 finish. To migrate an existing PHP database, follow the
 [Native takeover runbook](rust-server-upgrade-takeover.md).
 
-The historical source harness uses `docker-compose.php-source.yml` explicitly.
-It runs the PHP `bootstrap` service before the API and worker containers start.
+The historical PHP stack uses the published image through
+`docker-compose.php.yml`. It runs the PHP `bootstrap` service before the API and
+worker containers start.
 The long-running PHP `server`, `worker`, and `scheduler` services each pin
 `DW_SERVER_TOPOLOGY_SHAPE` and `DW_SERVER_PROCESS_CLASS` so
 `GET /api/cluster/info` reports the role class you actually launched during
-local split-role testing.
-The local compose files leave the Workflow build arguments empty, so the
-Dockerfile derives the exact package source, version, and commit from
-`composer.json` and `composer.lock`. Supplying `WORKFLOW_PACKAGE_SOURCE`,
-`WORKFLOW_PACKAGE_REF`, or `WORKFLOW_PACKAGE_COMMIT` turns that value into a
-consistency guard; a value that disagrees with Composer metadata fails the
-build.
+split-role testing.
 
 ### Using the CLI
 
@@ -398,6 +393,11 @@ curl -X POST $SERVER/api/namespaces \
 ```
 
 ### 3. Start a Workflow
+
+Caller-supplied workflow IDs can use periods within an ID. Native refuses `.`
+and `..` as complete workflow IDs because HTTP treats them as path segments
+with special meaning. This applies to starts, explicit child IDs, standalone
+activity IDs that identify a host workflow, and new embedded history imports.
 
 ```bash
 curl -X POST $SERVER/api/workflows \
@@ -1678,6 +1678,13 @@ only a task poll may be sent again without the header. Requests without the
 header are unchanged. The full contract is in
 `docs/contracts/server-capabilities-digest.md`.
 
+When the server advertises logical workflow turns, workers can also negotiate
+`plain_child_turn_inputs` at protocol 1.24 in their registration manifest. A
+pending child input on a workflow task or an applied child input in replay
+history requires a worker that acknowledged this capability. Read-only replay
+uses the capability for the selected history cutoff. The replay-only server
+mode can apply pending inputs already recorded by the qualification fixture.
+
 Workflow task polling returns a leased task plus `workflow_task_attempt`. Clients
 must echo both `workflow_task_attempt` and `lease_owner` on workflow-task
 `heartbeat`, `complete`, and `fail` calls. Workflow-task completion supports
@@ -2377,48 +2384,22 @@ built-in token or signature credentials are not required for readiness.
 
 ### Docker
 
-The PHP image uses a source allowlist for BuildKit. It excludes local environment
-files, credentials, Git metadata, cached configuration, databases and storage data.
-The root `.env.example` template and directory scaffolding remain available;
-the build creates a fresh empty SQLite file. Supply deployment credentials
-through runtime environment variables or secrets.
+Use the [published Native image](#official-image--sqlite) or build Native
+from a checkout with `Dockerfile.native`. Supply deployment credentials through
+runtime environment variables or secrets. The SQLite quickstart above also
+works with the image built below.
 
 ```bash
-DOCKER_BUILDKIT=1 docker build -t durable-workflow-server .
-export DW_AUTH_TOKEN=dev-token
-docker volume create durable-workflow-sqlite
-
-# Bootstrap schema + default namespace once
-docker run --rm \
-  -v durable-workflow-sqlite:/app/database \
-  -e DW_AUTH_DRIVER=token \
-  -e DW_AUTH_TOKEN="$DW_AUTH_TOKEN" \
-  durable-workflow-server server-bootstrap
-
-# Start the API server
-docker run --rm -p 8080:8080 \
-  -v durable-workflow-sqlite:/app/database \
-  -e DW_AUTH_DRIVER=token \
-  -e DW_AUTH_TOKEN="$DW_AUTH_TOKEN" \
-  durable-workflow-server
-
-# In a separate terminal, run the database queue worker that fires timers
-docker run --rm \
-  -v durable-workflow-sqlite:/app/database \
-  -e DW_AUTH_DRIVER=token \
-  -e DW_AUTH_TOKEN="$DW_AUTH_TOKEN" \
-  durable-workflow-server php artisan queue:work database --sleep=1 --tries=3
+docker build -f Dockerfile.native -t durable-workflow-server:native-local .
+export DW_SERVER_IMAGE=durable-workflow-server:native-local
 ```
 
-The Dockerfile clones the exact `durable-workflow/workflow` commit locked by
-Composer and refreshes the package metadata from that verified source before
-installing production dependencies. Optional `WORKFLOW_PACKAGE_SOURCE`,
-`WORKFLOW_PACKAGE_REF`, and `WORKFLOW_PACKAGE_COMMIT` build arguments must match
-the Composer authority. Source-admission jobs may additionally set
-`WORKFLOW_PACKAGE_QUALIFICATION_REF` to the same landed commit when its release
-tag is not available yet; any mismatch fails before the image is assembled.
+#### Retired PHP Server behavior
 
-The production image defaults to `DB_CONNECTION=sqlite`,
+Use the [retirement and recovery notice](security/retired-php-server-2026-11-13.md)
+to recover an existing PHP Server deployment and prepare its Native takeover.
+
+The published PHP image defaults to `DB_CONNECTION=sqlite`,
 `DB_DATABASE=/app/database/database.sqlite`, `QUEUE_CONNECTION=database`, and
 `CACHE_STORE=file` so the plain Docker quickstart works without external
 services. The entrypoint creates the SQLite file when a fresh volume is mounted.
@@ -2657,48 +2638,25 @@ or `dedicated`), the configured `task_dispatch_mode`, the frozen
 cluster-topology manifest reuses the same matching-role contract and adds
 `wake_owner` so operators can see which process class owns the broad-poll wake.
 
-### Publishing Container Images
+### Published Server images
 
-The `Release` workflow publishes multi-arch images to
-Docker Hub (`durableworkflow/server`) and GitHub Container Registry
-(`ghcr.io/durable-workflow/server`) when a server semver tag is pushed. The
-workflow builds the server image with the exact public
-`durable-workflow/workflow` package declared by the release source's
-Composer manifest and lock, and verifies its retained source commit before the
-image can be published.
+Native is the supported Server runtime. Its release workflow publishes exact
+multi-architecture images to Docker Hub (`durableworkflow/server`) and
+GitHub Container Registry (`ghcr.io/durable-workflow/server`). Use the
+published release and verify its image digest before upgrading a deployment.
+See the [Native release promotion runbook](native-release-promotion.md).
 
-The Server image embeds an already-published Workflow package. When a later
-Server image needs a newer Workflow fix, publish that package first and update
-both machine-owned Workflow package pins before tagging Server.
-Declare the Server release in
-`resources/release/source-release.json`. The Helm chart version in the same
-record is selected independently and is never derived from the Server version.
-Advance it explicitly in the same edit when the new `appVersion` should produce
-a chart package. Render and check the bounded release metadata before tagging:
+PHP Server 2.11.8 is the final PHP Server release. Existing images and tags
+remain available for migration and verification. Review the
+[PHP retirement and security notice](security/retired-php-server-2026-11-13.md)
+and rehearse the migration on a restored database copy.
+See the [Native takeover runbook](rust-server-upgrade-takeover.md).
 
-```bash
-# In the server repo, render all exact current-version consumers.
-node scripts/ci/sync-source-release.mjs --write
-node scripts/ci/sync-source-release.mjs --check
-SERVER_VERSION="$(node scripts/ci/sync-source-release.mjs --print server-version)"
-git tag "$SERVER_VERSION" origin/main
-git push origin "refs/tags/$SERVER_VERSION"
-```
-
-The server tag push publishes the exact version plus the semver aliases
-generated by the release workflow, including `latest`, to both registries. After
-the workflow finishes, verify the image provenance and runtime config before
-announcing the release:
-
-```bash
-docker pull "durableworkflow/server:$SERVER_VERSION"
-docker run --rm --entrypoint sh "durableworkflow/server:$SERVER_VERSION" -lc \
-  'cat /app/.package-provenance && grep -n "serializer" /app/vendor/durable-workflow/workflow/src/config/workflows.php'
-
-docker pull "ghcr.io/durable-workflow/server:$SERVER_VERSION"
-docker run --rm --entrypoint sh "ghcr.io/durable-workflow/server:$SERVER_VERSION" -lc \
-  'cat /app/.package-provenance && grep -n "serializer" /app/vendor/durable-workflow/workflow/src/config/workflows.php'
-```
+The checked-in Helm chart selects its Native image and chart version separately
+in `resources/release/source-release.json`. The same record retains the PHP
+version used by the historical Compose and Kubernetes examples. Run
+`node scripts/ci/sync-source-release.mjs --check` to verify the generated
+version references.
 
 ### Native image SBOMs
 
@@ -2892,14 +2850,12 @@ be unavailable. This remains a read probe: `write_capacity_verified=false`.
 Use an actual workflow canary to verify writes and the complete worker path.
 The runtime's lightweight bootstrap guard remains connection-only.
 
-Workflow runtime tuning uses `DW_*` environment variables. Database settings
-such as the `DB_*` TLS inputs above retain Laravel's configuration boundary.
-`config/dw-contract.php` is the authoritative machine-checkable contract;
-CI (`tests/Unit/EnvContractTest.php`) diffs it against `.env.example`,
-`docker-compose.php-source.yml`, and `k8s/secret.yaml` so the three surfaces cannot
-drift. The Docker entrypoint runs `php artisan env:audit` at boot and
-logs a warning for any unknown `DW_*` variable and any legacy
-`WORKFLOW_*` / `ACTIVITY_*` name that still resolves.
+Workflow runtime tuning uses `DW_*` environment variables. The environment
+compatibility catalog in `resources/server-environment-contract.json` records
+the PHP Server names, defaults, and legacy aliases. Native startup audits
+these settings and identifies any values it cannot honor. Use the Native
+configuration and database settings described in this reference when
+provisioning a new Server.
 
 Rules — every `DW_*` name is stable across minor versions. Additions are
 fine; renames require a major bump with the old name alias-honored for
@@ -2918,8 +2874,8 @@ and restart every role that uses it.
 
 #### Environment variable reference
 
-The full table below is generated from `config/dw-contract.php` and lists
-every operator-facing variable the server honors.
+The table below records the PHP Server environment settings used for
+compatibility checks. The Native startup audit classifies each setting.
 
 | `DW_*` name | Default | Description |
 | --- | --- | --- |

@@ -368,7 +368,7 @@ fn whole(value: &mut Value) {
 
 /// Validates the completion as PHP's transport rules do, then normalizes its
 /// integer fields.
-pub(super) fn checked(body: Value, protocol: Option<&str>) -> Result<Value> {
+pub(super) fn checked(mut body: Value, protocol: Option<&str>) -> Result<Value> {
     // This enum is exact on the wire. Check it before TrimStrings can make
     // an authored value like "promoted " look valid.
     if let Some(commands) = body["commands"].as_array() {
@@ -378,12 +378,17 @@ pub(super) fn checked(body: Value, protocol: Option<&str>) -> Result<Value> {
             super::continuations::validate_target_build(command, protocol)?;
         }
     }
-    // Laravel's TrimStrings and ConvertEmptyStringsToNull run first.
+    // Preserve opaque flag IDs while normalizing the existing fields.
+    let flag_proposal = body.as_object_mut().and_then(|fields| fields.remove(super::sdk_behavior_flags::PROPOSAL));
     let mut body = super::start_request::normalized(body);
+    if let Some(proposal) = flag_proposal {
+        body[super::sdk_behavior_flags::PROPOSAL] = proposal;
+    }
     let mut found = Vec::new();
-    let confirmation_only = body["commands"].as_array().is_some_and(Vec::is_empty)
-        && super::condition_resolution_clock::confirmation(Some(&body))?.is_some();
-    for field in TOP.iter().filter(|rule| !confirmation_only || rule.0 != "commands") {
+    let advancing_without_commands = body["commands"].as_array().is_some_and(Vec::is_empty)
+        && (super::sdk_behavior_flags::has_additions(&body)
+            || super::condition_resolution_clock::confirmation(Some(&body))?.is_some());
+    for field in TOP.iter().filter(|rule| !advancing_without_commands || rule.0 != "commands") {
         errors(std::slice::from_ref(field), Some(&body), "", &mut found);
     }
     if let Some(commands) = body["commands"].as_array() {

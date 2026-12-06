@@ -80,6 +80,22 @@ const WRITES: &[Write] = &[
         keeps_invariant: "Deletes a run's whole history only after checking, in the same transaction, that the \
             run is closed. A closed run takes no continuation.",
     },
+    Write {
+        file: "runtime/workflow_turns.rs",
+        statement: "INSERT INTO dw_staged_workflow_patch_markers(workflow_run_id,history_sequence,change_id,version) \
+            SELECT workflow_run_id,sequence,$1,$2 FROM workflow_history_events \
+            WHERE workflow_run_id=$3 AND id=$4 AND event_type='VersionMarkerRecorded'",
+        keeps_invariant: "Reads the already allocated marker sequence and writes only its patch binding.",
+    },
+    Write {
+        file: "runtime/workflow_turns.rs",
+        statement: "INSERT INTO dw_workflow_turn_inputs(workflow_run_id,history_sequence,turn_sequence,application_ordinal) \
+            SELECT t.workflow_run_id,e.sequence,t.turn_sequence,$1 FROM dw_workflow_turns t \
+            JOIN workflow_history_events e ON e.workflow_run_id=t.workflow_run_id \
+            WHERE t.workflow_run_id=$2 AND t.turn_sequence=$3 AND t.writing_task_id=$4 AND t.open_guard=1 AND e.id=$5 \
+            AND (e.workflow_task_id=t.writing_task_id OR (e.event_type=$6 AND e.sequence<=t.history_start_sequence))",
+        keeps_invariant: "Associates an existing history sequence with a turn without rewriting history.",
+    },
 ];
 
 const NAMES: &[Name] = &[

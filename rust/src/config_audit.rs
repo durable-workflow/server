@@ -1,5 +1,5 @@
 //! Startup audit of PHP Server's `DW_*` environment contract
-//! (`config/dw-contract.php`).
+//! (`resources/server-environment-contract.json`).
 //!
 //! Every contract setting has a disposition here. Native honors it, ignores
 //! it because it cannot change what clients or operators observe, or refuses
@@ -602,7 +602,7 @@ pub const NATIVE_HONORED: &[Setting] = &[
     Setting { name: "DW_V2_LIMIT_HISTORY_TRANSACTION_ROWS", legacy: Some("WORKFLOW_V2_LIMIT_HISTORY_TRANSACTION_ROWS"), disposition: Honored },
 ];
 
-/// Every `vars` entry of `config/dw-contract.php`, with its contract legacy name.
+/// Every `vars` entry of `resources/server-environment-contract.json`, with its contract legacy name.
 pub const SETTINGS: &[Setting] = &[
     Setting { name: "DW_ACTIVITY_TASK_MAX_ACTIVE_LEASES_PER_NAMESPACE", legacy: Some("WORKFLOW_SERVER_ACTIVITY_TASK_MAX_ACTIVE_LEASES_PER_NAMESPACE"), disposition: Refused(NoPositiveInt, TASK_ADMISSION) },
     Setting { name: "DW_ACTIVITY_TASK_MAX_ACTIVE_LEASES_PER_QUEUE", legacy: Some("WORKFLOW_SERVER_ACTIVITY_TASK_MAX_ACTIVE_LEASES_PER_QUEUE"), disposition: Refused(NoPositiveInt, TASK_ADMISSION) },
@@ -825,27 +825,22 @@ mod tests {
         }
     }
 
-    /// `(name, legacy, default)` for every `vars` entry, in contract order.
-    fn contract() -> Vec<(String, Option<String>, Option<String>)> {
-        let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../config/dw-contract.php"))
-            .expect("config/dw-contract.php");
-        let quoted = |line: &str| line.split('\'').nth(1).map(str::to_owned);
-        let mut entries: Vec<(String, Option<String>, Option<String>)> = Vec::new();
-        let mut in_vars = false;
-        for line in source.lines() {
-            if line.starts_with("    'vars' => [") {
-                in_vars = true;
-            } else if in_vars && line.starts_with("    ],") {
-                break;
-            } else if in_vars && line.starts_with("        '") && line.ends_with("=> [") {
-                entries.push((quoted(line).unwrap(), None, None));
-            } else if in_vars && line.starts_with("            'legacy' =>") {
-                entries.last_mut().unwrap().1 = line.split("=>").nth(1).and_then(quoted);
-            } else if in_vars && line.starts_with("            'default' =>") {
-                entries.last_mut().unwrap().2 = line.split("=>").nth(1).and_then(quoted);
-            }
+    #[derive(serde::Deserialize)]
+    struct ContractSetting {
+        legacy: Option<String>,
+        default: Option<String>,
+    }
+
+    fn contract() -> BTreeMap<String, ContractSetting> {
+        #[derive(serde::Deserialize)]
+        struct EnvironmentContract {
+            vars: BTreeMap<String, ContractSetting>,
         }
-        entries
+
+        let source = include_str!("../../resources/server-environment-contract.json");
+        serde_json::from_str::<EnvironmentContract>(source)
+            .expect("Server environment contract")
+            .vars
     }
 
     #[test]
@@ -856,26 +851,26 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), SETTINGS.len(), "a setting is listed twice");
-        for (name, legacy, _) in &contract {
+        for (name, entry) in &contract {
             let setting = SETTINGS
                 .iter()
                 .find(|setting| setting.name == name)
                 .unwrap_or_else(|| panic!("{name} is in the contract but has no disposition"));
-            assert_eq!(setting.legacy, legacy.as_deref(), "{name}'s legacy name differs from the contract");
+            assert_eq!(setting.legacy, entry.legacy.as_deref(), "{name}'s legacy name differs from the contract");
         }
         for setting in SETTINGS {
-            assert!(contract.iter().any(|(name, ..)| name == setting.name), "{} is not in the contract", setting.name);
+            assert!(contract.contains_key(setting.name), "{} is not in the contract", setting.name);
         }
         for setting in UNLISTED {
-            assert!(!contract.iter().any(|(name, ..)| name == setting.name), "{} is now in the contract", setting.name);
+            assert!(!contract.contains_key(setting.name), "{} is now in the contract", setting.name);
         }
     }
 
     #[test]
     fn every_refusal_accepts_the_contract_default() {
-        for (name, _, default) in contract() {
+        for (name, entry) in contract() {
             // Skip placeholders and PHP constant names.
-            let Some(default) = default.filter(|default| default != "(unset)" && !default.contains("::")) else {
+            let Some(default) = entry.default.filter(|default| default != "(unset)" && !default.contains("::")) else {
                 continue;
             };
             let setting = SETTINGS.iter().find(|setting| setting.name == name).unwrap();

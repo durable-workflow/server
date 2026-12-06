@@ -323,6 +323,26 @@ and later) and always needs the explicit, backed-up `schema-upgrade` step
 above; startup never upgrades. Each minor release's notes say whether its
 schema changed.
 
+### Staged workflow patches
+
+The Native binary can replay and advance existing logical workflow turns.
+Set `DW_WORKFLOW_TURN_ENROLLMENT=true` to admit new runs using logical turns
+and permit operators to stage and activate patches. The setting defaults to
+`false`. A queue enrolls new runs only when at least one live workflow
+worker serves it and all of its live workflow workers support logical turns.
+
+Follow the backed-up schema upgrade procedure above and bring every serving
+Native node to a version that supports logical turns before connecting
+turn-aware workers. Enable enrollment on the serving nodes when ready to
+stage patches. Staging and activation remain separate authenticated operator
+actions scoped to one namespace, task queue, and change ID.
+
+Set `DW_WORKFLOW_TURN_ENROLLMENT=false` on the serving nodes to stop new
+enrollment and changes to staged patches. Existing tracked runs keep their
+turns and recorded patch decisions. Their workflow tasks still require
+compatible workers. Authenticated operators can still list staged patches,
+and administrators can still restore portable tracked histories.
+
 ### Child summary checkpoints on MySQL and MariaDB
 
 The checkpoint migration installs triggers that invalidate a cached child-group

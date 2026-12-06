@@ -10,7 +10,7 @@ fn int_contract(name: &str) -> Value {
         "default_available":false,"allows_null":false}]})
 }
 
-pub(super) async fn validating_worker(app: &Router, worker: &str, queue: &str, validators: Option<Value>, capable: bool) {
+fn validating_registration(worker: &str, queue: &str, validators: Option<Value>, capable: bool) -> Value {
     let updates = ["approve_me", "plain", "reject_me"];
     let mut contract = json!({"signals":["finish"],"signal_contracts":[int_contract("finish")],"queries":[],
         "updates":updates,"update_contracts":updates.iter().map(|name| int_contract(name)).collect::<Vec<_>>()});
@@ -21,9 +21,14 @@ pub(super) async fn validating_worker(app: &Router, worker: &str, queue: &str, v
     if capable {
         capabilities.push("update_validation_tasks");
     }
-    let (status, body) = request(app, "POST", "/api/worker/register", json!({"worker_id":worker,"task_queue":queue,
+    json!({"worker_id":worker,"task_queue":queue,
         "runtime":"python","supported_workflow_types":["echo"],"supported_activity_types":[],
-        "capabilities":capabilities,"workflow_command_contracts":{"echo":contract}})).await;
+        "capabilities":capabilities,"workflow_command_contracts":{"echo":contract}})
+}
+
+pub(super) async fn validating_worker(app: &Router, worker: &str, queue: &str, validators: Option<Value>, capable: bool) {
+    let (status, body) = request(app, "POST", "/api/worker/register",
+        validating_registration(worker, queue, validators, capable)).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
 }
 
@@ -70,6 +75,113 @@ pub(super) async fn complete(app: &Router, task: &str, verdict: &str, body: Valu
 
 fn events<'a>(history: &'a Value, kind: &str) -> Vec<&'a Value> {
     history.as_array().unwrap().iter().filter(|event| event["event_type"] == kind).collect()
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn staged_validators_replay_their_claim_cut_and_release_for_a_compatible_worker() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_turn_negotiation();
+    let app = router(runtime.clone());
+    let queue = "validated-patches";
+    let workflow = "marked-validation";
+    let register = async |worker, patch_ids| {
+        let mut body = validating_registration(worker, queue, Some(json!(["approve_me"])), true);
+        body["capability_manifest"] = json!({
+            "local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
+            "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},
+            "sticky_execution":{"supported":false,"minimum_protocol_version":"1.18"},
+            "workflow_task_turns":{"supported":true,"minimum_protocol_version":"1.24"},
+            "staged_workflow_patches":{"supported":true,"minimum_protocol_version":"1.24"},
+        });
+        body["supported_patch_ids"] = patch_ids;
+        let (status, registration) = request_protocol(&app, "POST", "/api/worker/register", body, "1.20").await;
+        assert_eq!(status, StatusCode::CREATED, "validator registration");
+        registration
+    };
+    let writer = register("writer", json!(["rate"])).await;
+    database.execute("INSERT INTO dw_staged_workflow_patches(namespace,task_queue,patches) VALUES('default','validated-patches','{\"rate\":true}')").await;
+    let (status, started) = request(&app, "POST", "/api/workflows", json!({"workflow_id":workflow,"workflow_type":"echo",
+        "task_queue":queue,"input":envelope(Payload::Array(vec![]))})).await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let poll_path = "/api/worker/workflow-tasks/poll";
+    let (status, poll) = request_protocol(&app, "POST", poll_path,
+        json!({"worker_id":"writer","task_queue":queue,"timeout_seconds":0}), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{poll}");
+    let task = &poll["task"];
+    let (status, closed) = request_protocol(&app, "POST",
+        &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
+        completion(task, json!([
+            {"type":"record_version_marker","change_id":"rate","version":1,"min_supported":-1,"max_supported":1},
+            {"type":"open_signal_wait","signal_name":"finish"},
+        ])), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    database.execute("DELETE FROM dw_staged_workflow_patches WHERE namespace='default' AND task_queue='validated-patches'").await;
+    validating_worker(&app, "legacy-validator", queue, Some(json!(["approve_me"])), true).await;
+    register("missing-rate", json!([])).await;
+    let standby = register("standby", json!(["rate"])).await;
+
+    let pending = send_update(&app, workflow, "approve_me", update_body(7, Some("staged-validator")));
+    let mixed = json!({"worker_id":"writer","task_queue":queue,"timeout_seconds":5,
+        "task_kinds":["update_validation"],"poll_request_id":"validator-claim"});
+    let (status, poll) = request_protocol(&app, "POST", poll_path, mixed.clone(), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{poll}");
+    let first = &poll["task"];
+    assert_eq!(first["task_kind"], "update_validation", "{poll}");
+    assert_eq!(first["update_validation_attempt"], 1);
+    assert_eq!(first["workflow_task_turns"].as_array().unwrap().len(), 1);
+    assert_eq!(first["workflow_task_turn_inputs"], json!([]));
+    assert_eq!(events(&first["history_events"], "VersionMarkerRecorded").len(), 1);
+    assert_eq!(first["workflow_task_turns"][0]["history_end_sequence"], first["last_history_sequence"]);
+
+    let (status, signal) = request(&app, "POST", "/api/workflows/marked-validation/signal/finish",
+        update_body(11, Some("arrived-during-validation"))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{signal}");
+    let (status, retried) = request_protocol(&app, "POST", poll_path, mixed, "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{retried}");
+    assert_eq!(retried["task"], *first);
+    assert!(events(&first["history_events"], "SignalReceived").is_empty());
+    let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+    assert_eq!(events(&history, "SignalReceived").len(), 1);
+    let id = first["update_validation_task_id"].as_str().unwrap();
+    let release = json!({"lease_owner":"writer","update_validation_attempt":1,
+        "registration_token":writer["registration_token"],"failure":{
+            "type":"worker_incompatibility","message":"Worker lacks support for this patch.",
+            "reason":"unsupported_workflow_patch","change_id":"rate","recorded_version":1,
+        }});
+    let (status, released) = complete(&app, id, "reject", release.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{released}");
+    assert_eq!(released["outcome"], "released");
+    assert_eq!(complete(&app, id, "reject", release).await, (StatusCode::OK, released));
+    assert!(!pending.is_finished());
+    assert_eq!(run_history(&app, &started["workflow_id"], &started["run_id"]).await, history);
+
+    for worker in ["legacy-validator", "missing-rate", "writer"] {
+        let (status, poll) = request(&app, "POST", "/api/worker/update-validation-tasks/poll",
+            json!({"worker_id":worker,"task_queue":queue,"timeout_seconds":0})).await;
+        assert_eq!(status, StatusCode::OK, "{poll}");
+        assert!(poll["task"].is_null(), "{poll}");
+    }
+    let next = poll_validation(&app, "standby", queue).await;
+    assert_eq!(next["update_validation_task_id"], id);
+    assert_eq!(next["update_validation_attempt"], 2);
+    assert_eq!(events(&next["history_events"], "SignalReceived").len(), 1);
+    assert!(next["last_history_sequence"].as_i64() > first["last_history_sequence"].as_i64());
+    let (status, approved) = complete(&app, id, "approve", json!({"lease_owner":"standby",
+        "update_validation_attempt":2,"registration_token":standby["registration_token"]})).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["outcome"], "approved");
+    let (status, admitted) = pending.await.unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED, "{admitted}");
+    assert_eq!(admitted["update_status"], "accepted");
+    assert_eq!(admitted["update_id"], id);
+    let final_history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+    let accepted = events(&final_history, "UpdateAccepted");
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0]["payload"]["update_id"], id);
+    drop(app);
+    runtime.close().await;
+    database.remove().await;
 }
 
 #[tokio::test]

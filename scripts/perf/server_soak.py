@@ -610,7 +610,7 @@ def compose_command(project: str, *args: str) -> list[str]:
     root = Path(__file__).resolve().parents[2]
     configured = os.environ.get("DW_PERF_COMPOSE_FILES", "")
     files = configured.split(":") if configured else [
-        str(root / "docker-compose.php-source.yml"),
+        str(root / "docker-compose.php.yml"),
         str(root / "scripts/perf/standard-workflow.compose.yml"),
     ]
     return ["docker", "compose", "-p", project, *(part for path in files for part in ("-f", path)), *args]
@@ -1166,21 +1166,6 @@ def cluster_info_probe_loop(
         time.sleep(max(0.05, interval_seconds))
 
 
-def composer_package_version(package_name: str) -> str | None:
-    lock_path = Path(__file__).resolve().parents[2] / "composer.lock"
-    try:
-        lock = json.loads(lock_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-
-    for package in lock.get("packages", []):
-        if isinstance(package, dict) and package.get("name") == package_name:
-            version = package.get("version")
-            return version if isinstance(version, str) and version else None
-
-    return None
-
-
 def artifact_versions(base_url: str, token: str, namespace: str) -> dict[str, str | None]:
     server_version = os.environ.get("DW_PERF_SERVER_VERSION")
     try:
@@ -1198,8 +1183,7 @@ def artifact_versions(base_url: str, token: str, namespace: str) -> dict[str, st
         "cli": os.environ.get("DW_PERF_CLI_VERSION"),
         "sdk-python": os.environ.get("DW_PERF_SDK_PYTHON_VERSION"),
         "server": server_version,
-        "workflow": os.environ.get("DW_PERF_WORKFLOW_VERSION")
-        or composer_package_version("durable-workflow/workflow"),
+        "workflow": os.environ.get("DW_PERF_WORKFLOW_VERSION"),
         "waterline": os.environ.get("DW_PERF_WATERLINE_VERSION"),
     }
 
@@ -1278,8 +1262,6 @@ def run_provenance() -> dict[str, Any]:
 
 
 def evidence_provenance(base_url: str, compose_project: str) -> dict[str, Any]:
-    repo_root = Path(__file__).resolve().parents[2]
-    policy_path = repo_root / "config" / "dw-bounded-growth.php"
     provenance = run_provenance()
 
     return {
@@ -1290,7 +1272,7 @@ def evidence_provenance(base_url: str, compose_project: str) -> dict[str, Any]:
         "fixed_envelope": os.environ.get("DW_PERF_FIXED_ENVELOPE", "0") == "1",
         "compose_project": compose_project,
         "base_url": base_url,
-        "bounded_growth_policy_sha256": file_sha256(policy_path),
+        "bounded_growth_policy_sha256": os.environ.get("DW_PERF_BOUNDED_GROWTH_POLICY_SHA256", ""),
     }
 
 

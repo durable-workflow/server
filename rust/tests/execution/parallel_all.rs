@@ -155,6 +155,201 @@ async fn complete_activity(app: &Router, task: &Value, value: i64) -> (StatusCod
     .await
 }
 
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn coalesced_activity_groups_keep_both_applications_in_one_turn() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_group_inputs();
+    let app = router(runtime.clone());
+    let worker = "tracked-groups";
+    let register = async |app: &Router| {
+        let (status, response) = request_protocol(app, "POST", "/api/worker/register", json!({
+            "worker_id": worker, "task_queue": "test", "runtime": "rust",
+            "supported_workflow_types": ["echo"], "supported_activity_types": ["echo_activity"],
+            "capabilities": ["cooperative_cancellation"],
+            "capability_manifest": {
+                "local_activities": {"supported": false, "minimum_protocol_version": "1.18"},
+                "worker_sessions": {"supported": false, "minimum_protocol_version": "1.18"},
+                "sticky_execution": {"supported": false, "minimum_protocol_version": "1.18"},
+                "workflow_task_turns": {"supported": true, "minimum_protocol_version": "1.24"},
+            },
+        }), "1.20").await;
+        assert_eq!(status, StatusCode::CREATED, "{} {}", response["reason"], response["errors"]);
+        assert_eq!(response["protocol_version"], "1.24");
+    };
+    register(&app).await;
+    let run = start(&app, "tracked-groups").await;
+
+    let claim = async |app: &Router, request_id: &str, timeout_seconds| {
+        let (status, response) = request_protocol(app, "POST", "/api/worker/workflow-tasks/poll", json!({
+            "worker_id": worker, "task_queue": "test", "timeout_seconds": timeout_seconds,
+            "poll_request_id": request_id,
+        }), "1.24").await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        response["task"].clone()
+    };
+    let complete = async |app: &Router, task: &Value, commands: Value| {
+        let id = task["task_id"].as_str().unwrap();
+        let (status, response) = request_protocol(
+            app, "POST", &format!("/api/worker/workflow-tasks/{id}/complete"),
+            completion(task, commands), "1.24",
+        ).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+    };
+    let initial = claim(&app, "initial", 0).await;
+    let commands: Vec<_> = [1, 3].into_iter().flat_map(|base| {
+        (0..2).map(move |index| with_path(activity(base + index as i64), vec![
+            entry(base, 2, index, "activity"),
+        ]))
+    }).collect();
+    complete(&app, &initial, json!(commands)).await;
+
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let mut activity_ids: Vec<_> = history.as_array().unwrap().iter()
+        .filter(|event| event["event_type"] == "ActivityScheduled")
+        .map(|event| (event["payload"]["sequence"].as_i64().unwrap(), &event["payload"]["activity_execution_id"]))
+        .collect();
+    activity_ids.sort_by_key(|(sequence, _)| *sequence);
+    assert_eq!(activity_ids.len(), 4);
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        tasks.push(poll(&app, worker, "activity").await);
+    }
+    for (sequence, id) in &activity_ids {
+        let task = tasks.iter().find(|task| task["activity_execution_id"] == **id).unwrap();
+        assert_eq!(complete_activity(&app, task, *sequence).await.0, StatusCode::OK);
+    }
+
+    let export_path = format!("/api/workflows/tracked-groups/runs/{}/history/export?schema_version=3", run["run_id"].as_str().unwrap());
+    let export = async |app: &Router| {
+        let (status, bundle) = request(app, "GET", &export_path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{bundle}");
+        bundle
+    };
+    let import = async |app: &Router, bundle: &Value, dry_run: bool| {
+        request(app, "POST", "/api/workflows/import/history", json!({"bundle":bundle,"dry_run":dry_run})).await
+    };
+    let ready = export(&app).await;
+    let successor = claim(&app, "coalesced", 0).await;
+    assert_eq!(successor["workflow_task_turn"]["turn_sequence"], 2);
+    assert_eq!(successor, claim(&app, "coalesced", 0).await);
+    let outcomes: Vec<_> = activity_ids.iter().skip(1).step_by(2).map(|(_, id)| {
+        let event = successor["history_events"].as_array().unwrap().iter()
+            .find(|event| event["event_type"] == "ActivityCompleted"
+                && event["payload"]["activity_execution_id"] == **id).unwrap();
+        json!({"history_sequence":event["sequence"], "turn_sequence":2})
+    }).collect();
+    assert_eq!(successor["workflow_task_pending_group_inputs"], json!(outcomes));
+    assert_eq!(successor["workflow_task_turn_inputs"], json!([]));
+    assert_eq!(ready["workflow_task_group_wakes"], json!([{
+        "workflow_task_id": successor["task_id"],
+        "history_sequences": outcomes.iter().map(|outcome| &outcome["history_sequence"]).collect::<Vec<_>>(),
+    }]));
+    assert!(ready["tasks"].as_array().unwrap().iter().all(|task| {
+        task["payload"].get("_server_workflow_group_wake_inputs").is_none()
+    }));
+
+    let closed_database = TestDatabase::new().await;
+    let closed_runtime = closed_database.open().await.unwrap();
+    let stable = router(closed_runtime.clone().with_workflow_turn_replay());
+    let child_only = router(closed_runtime.clone().with_workflow_child_inputs());
+    for ineligible in [&stable, &child_only] {
+        let (status, report) = import(ineligible, &ready, true).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        workflow_import_fences::refused(&report, "turns.invalid_group_wake", "pending group wake");
+    }
+
+    let target_database = TestDatabase::new().await;
+    let target_runtime = target_database.open().await.unwrap().with_workflow_group_inputs();
+    let target = router(target_runtime.clone());
+    let earlier_member = &ready["history_events"].as_array().unwrap().iter().find(|event| {
+        event["type"] == "ActivityCompleted" && event["payload"]["activity_execution_id"] == *activity_ids[0].1
+    }).unwrap()["sequence"];
+    let mut invalid_ready = ready.clone();
+    invalid_ready["workflow_task_group_wakes"][0]["history_sequences"][0] = earlier_member.clone();
+    workflow_import_fences::with_integrity(&mut invalid_ready);
+    let (status, report) = import(&target, &invalid_ready, true).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    workflow_import_fences::refused(&report, "turns.invalid_group_wake", "closing outcome");
+    let (status, report) = import(&target, &ready, false).await;
+    assert_eq!(status, StatusCode::CREATED, "{report}");
+    register(&target).await;
+    let imported = claim(&target, "imported-wake", 0).await;
+    assert_eq!(imported["task_id"], successor["task_id"]);
+    assert_eq!(imported["workflow_task_pending_group_inputs"], json!(outcomes));
+    let finish = || json!([{"type":"complete_workflow","result":envelope(Payload::Boolean(true))}]);
+    complete(&target, &imported, finish()).await;
+    let imported_export = export(&target).await;
+    assert_eq!(imported_export["workflow_task_turn_inputs"], json!(outcomes));
+    assert!(imported_export.get("workflow_task_group_wakes").is_none());
+
+    let id = successor["task_id"].as_str().unwrap();
+    let checkpoint_path = format!("/api/worker/workflow-tasks/{id}/cancellation-scopes/checkpoint");
+    let mut checkpoint = completion(&successor, json!([
+        {"type":"record_version_marker","change_id":"after-groups","version":1,
+            "min_supported":1,"max_supported":1},
+    ]));
+    checkpoint["checkpoint_id"] = json!("after-groups");
+    checkpoint["start_sequence"] = json!(5);
+    let (status, retained) = request_protocol(&app, "POST", &checkpoint_path, checkpoint.clone(), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{}", retained["reason"]);
+    assert_eq!(retained["checkpointed"], true);
+    let (status, retry) = request_protocol(&app, "POST", &checkpoint_path, checkpoint, "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{}", retry["reason"]);
+    assert_eq!(retry["duplicate"], true);
+    assert_eq!(retry["history_refresh_page_token"], retained["history_refresh_page_token"]);
+    let (status, refreshed) = request_protocol(
+        &app, "POST", &format!("/api/worker/workflow-tasks/{id}/history"),
+        json!({"lease_owner":worker, "workflow_task_attempt":successor["workflow_task_attempt"],
+            "next_history_page_token":retained["history_refresh_page_token"]}),
+        "1.24",
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{}", refreshed["reason"]);
+    assert_eq!(refreshed["workflow_task_turn_inputs"], json!(outcomes));
+    assert_eq!(refreshed["workflow_task_turns"].as_array().unwrap().last(), Some(&successor["workflow_task_turn"]));
+
+    let (status, failed) = request_protocol(
+        &app, "POST", &format!("/api/worker/workflow-tasks/{id}/fail"),
+        json!({"lease_owner":worker,"workflow_task_attempt":successor["workflow_task_attempt"],
+            "failure":{"type":"RuntimeException","message":"replace the checkpointing worker"}}),
+        "1.24",
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{}", failed["reason"]);
+    let replacement = claim(&app, "replacement", 2).await;
+    assert_eq!(replacement["task_id"], failed["next_task_id"]);
+    assert_ne!(replacement["task_id"], successor["task_id"]);
+    assert_eq!(replacement["workflow_task_turn"], successor["workflow_task_turn"]);
+    assert_eq!(replacement["workflow_task_turn_inputs"], json!(outcomes));
+    assert!(replacement.get("workflow_task_pending_group_inputs").is_none());
+    complete(&app, &replacement, finish()).await;
+    assert!(claim(&app, "after-completion", 0).await.is_null());
+    let finished = export(&app).await;
+    assert_eq!(finished["workflow_task_turn_inputs"], json!(outcomes));
+    for ineligible in [&stable, &child_only] {
+        let (status, report) = import(ineligible, &finished, true).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        workflow_import_fences::refused(&report, "turns.invalid_input_reference", "committed input");
+    }
+    let closed = router(closed_runtime.clone().with_workflow_group_inputs());
+    let mut invalid_finished = finished.clone();
+    invalid_finished["workflow_task_turn_inputs"][0]["history_sequence"] = earlier_member.clone();
+    workflow_import_fences::with_integrity(&mut invalid_finished);
+    let (status, report) = import(&closed, &invalid_finished, true).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    workflow_import_fences::refused(&report, "turns.invalid_input_reference", "committed input");
+    let (status, report) = import(&closed, &finished, false).await;
+    assert_eq!(status, StatusCode::CREATED, "{report}");
+    let reopened_export = export(&closed).await;
+    assert_eq!(reopened_export["workflow_task_turns"], finished["workflow_task_turns"]);
+    assert_eq!(reopened_export["workflow_task_turn_inputs"], finished["workflow_task_turn_inputs"]);
+    target_runtime.close().await;
+    target_database.remove().await;
+    closed_runtime.close().await;
+    closed_database.remove().await;
+    runtime.close().await;
+    database.remove().await;
+}
+
 /// A positive wait for a timer: it returns as soon as TimerFired is recorded.
 /// The bound only limits how long a real failure takes to report, and allows
 /// for the timer loop under a loaded CI database (Server #325).

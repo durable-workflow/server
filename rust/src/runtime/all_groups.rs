@@ -31,6 +31,13 @@ pub(super) fn settles(metadata: &Value) -> bool {
         .is_some_and(|path| path.iter().any(|group| group[POLICY] == "settle"))
 }
 
+pub(super) fn records_activity_wake(metadata: &Value) -> bool {
+    !super::selections::is_selection(metadata) && !settles(metadata)
+        && metadata["parallel_group_path"].as_array().is_some_and(|groups| {
+            !groups.is_empty() && groups.iter().all(|group| group["parallel_group_kind"] == "activity")
+        })
+}
+
 pub(super) fn invalid() -> super::RuntimeError {
     refuse(
         StatusCode::UNPROCESSABLE_ENTITY,
@@ -364,6 +371,7 @@ struct Group {
     indices: BTreeSet<usize>,
     members: BTreeMap<String, Member>,
     terminal_count: usize,
+    completed_activities: usize,
     failed: bool,
 }
 
@@ -378,6 +386,29 @@ struct Member {
 }
 
 impl AllHistory {
+    /// A portable group wake names the successful completion that closed
+    /// every enclosing barrier, with the same membership as its schedule.
+    pub(super) fn activity_wake(&mut self, event: &str, payload: &Value) -> Result<bool> {
+        if !matches!(event, "ActivityScheduled" | "ActivityCompleted" | "ActivityFailed" | "ActivityCancelled" | "ActivityTimedOut")
+            || payload.get("parallel_group_id").is_none()
+        {
+            return Ok(false);
+        }
+        let metadata = super::selections::metadata(payload, "activity")?;
+        if !records_activity_wake(&metadata) {
+            return Ok(false);
+        }
+        let closes = event == "ActivityCompleted" && metadata["parallel_group_path"].as_array().unwrap().iter().all(|frame| {
+            self.groups.get(frame["parallel_group_id"].as_str().unwrap()).is_some_and(|group| {
+                group.completed_activities + 1 == group.size
+            })
+        });
+        if !self.apply(event, payload) {
+            return Err(invalid());
+        }
+        Ok(closes)
+    }
+
     pub(super) fn complete(&self) -> bool {
         self.groups
             .values()
@@ -524,6 +555,7 @@ impl AllHistory {
                 indices: BTreeSet::new(),
                 members: BTreeMap::new(),
                 terminal_count: 0,
+                completed_activities: 0,
                 failed: false,
             });
             if group.size != size
@@ -586,6 +618,7 @@ impl AllHistory {
             }
             member.reopenable = event == "ConditionWaitSatisfied" && member.occurrence.is_some();
             group.terminal_count += 1;
+            group.completed_activities += usize::from(event == "ActivityCompleted");
             if group.terminal_count == size && !group.members.values().any(|member| member.reopenable) {
                 self.groups.remove(&group_id);
             }
