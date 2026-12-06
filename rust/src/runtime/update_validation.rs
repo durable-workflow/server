@@ -638,13 +638,18 @@ where
     async fn validation_replay_mode(
         &self, connection: &mut DB::Connection, registration: &DB::Row, run_id: &str,
     ) -> Result<Option<bool>> {
-        if !self.workflow_turn_mode.negotiates() || Self::query(DB::WORKFLOW_TURN_TRACKING_SQL)
+        let child_input = Self::has_child_turn_input_through(&mut *connection, run_id, DB::HISTORY_SEQUENCE_MAX).await?;
+        if !self.workflow_turn_mode.negotiates() {
+            return Ok((!child_input).then_some(false));
+        }
+        if Self::query(DB::WORKFLOW_TURN_TRACKING_SQL)
             .bind(run_id).bind(run_id).fetch_optional(&mut *connection).await?.is_none()
         {
             return Ok(Some(false));
         }
         let manifest = DB::optional_document_row(registration, "capability_manifest")?.unwrap_or(Value::Null);
         Ok((workflow_turns::supported(&manifest)
+            && (!child_input || workflow_turns::child_inputs_supported(&manifest))
             && Self::staged_patches_replayable(connection, run_id, &manifest).await?).then_some(true))
     }
 
