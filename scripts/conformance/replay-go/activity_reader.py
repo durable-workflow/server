@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the installed Go activity reader against the retained cross-SDK baseline."""
+"""Check the installed Go activity reader against retained cross-SDK histories."""
 
 import hashlib
 import json
@@ -8,7 +8,7 @@ from urllib.request import urlopen
 
 from support import GO, api, check, command, docker_run, mount, result_directory, run_published_fixture
 
-READER = "v0.4.0"
+READER = "v0.8.0"
 CORPUS = "7f22eaf215c236385c7f1de254f793dc93781d5c"
 CORPUS_URL = (
     f"https://raw.githubusercontent.com/durable-workflow/.github/{CORPUS}"
@@ -65,9 +65,9 @@ def retained_case(name, binary, result, env, language, package, version, digest)
         check(opening["type"] == "ConditionWaitOpened" and opening["sequence"] == 6
               and opening["payload"]["condition_wait_resolution_clock_policy"] == "task_start_v1",
               f"{language}: retained condition policy differs from the baseline")
-        check(observed == {"status": "product-fail", "reason": "condition_wait_resolution_clock_unsupported",
-                           "history_sequence": opening["sequence"]},
-              f"{language}: expected the published reader's typed clock refusal, got {observed}")
+        check(observed == {"status": "pass",
+                           "unbound_condition_control": "condition_wait_occurrence_history_mismatch"},
+              f"{language}: bound replay or unbound identity control failed: {observed}")
     print(f"{language} {version}: {observed['status']}", flush=True)
     return {"producer": language, "producer_version": version, "history_url": url,
             "export_sha256": digest, "verified_native_v2_checksum": checksum, **observed}
@@ -90,7 +90,7 @@ def qualify(name, root, result, env):
           "offline replay failed for the fresh Native control")
 
     return {
-        "verdict": "non_passing", "baseline_matches": True, "corpus_revision": CORPUS,
+        "verdict": "pass", "corpus_revision": CORPUS,
         "cases": cases, "native_control": {"run_id": run, "schema_version": 3,
                                           "export_sha256": hashlib.sha256(raw).hexdigest(),
                                           "offline_replay": "pass"},
@@ -99,5 +99,5 @@ def qualify(name, root, result, env):
 
 if __name__ == "__main__":
     result = result_directory(__doc__)
-    run_published_fixture(result, "activity-reader", (READER,), qualify)
-    print(f"Activity reader baseline reproduced. Evidence in {result}")
+    run_published_fixture(result, "activity-reader", (READER,), qualify, package="./activity")
+    print(f"Retained activity histories replayed. Evidence in {result}")

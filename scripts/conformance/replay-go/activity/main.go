@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"time"
 
@@ -13,6 +14,8 @@ import (
 	"go.durable-workflow.com/sdk/client"
 	"go.durable-workflow.com/sdk/worker"
 	"go.durable-workflow.com/sdk/workflow"
+
+	"go.durable-workflow.com/conformance/replay-go/internal/fixture"
 )
 
 type activitySignalState struct{}
@@ -28,6 +31,23 @@ var activityGreeting = dw.Activity[avro.Value, avro.Value]("golden.greet")
 var activityAfter = dw.Activity[avro.Value, avro.Value]("release-replay.after-checkpoint")
 var activityResume = dw.Signal[avro.Value]("resume")
 var activityResumeUnit = dw.Signal[dw.Unit]("resume")
+
+// These identities come from the exact retained exports pinned by the runner.
+// The Go predicates implement the same waits at their first condition call.
+var conditionBindings = map[string]worker.ReplayConditionBinding{
+	"php": {
+		WorkflowType: "single-activity",
+		Key:          "cross-release-resume", GoRevision: "fixture-v1", GoOccurrence: 0,
+		RecordedOccurrence:  "php:condition-wait:0",
+		RecordedFingerprint: "dwphp2:sha256:98f078f0cc30097874caeac4fecea70eccc6f9ff8046cc7d01a034297d5973a2",
+	},
+	"python": {
+		WorkflowType: "release-replay.single-activity",
+		Key:          "resume", GoRevision: "fixture-v1", GoOccurrence: 0,
+		RecordedOccurrence:  "python:condition-wait:0",
+		RecordedFingerprint: "dwpy2:sha256:35f61786c118ad2ad52ef794b0da20287621ccfb066413002264f364311c27ea",
+	},
+}
 
 func awaitActivityCondition(ctx workflow.Context, key string) error {
 	ready := new(bool)
@@ -134,7 +154,7 @@ func nativeActivityControl(ctx context.Context, registry *worker.Registry) (err 
 		return err
 	}
 	for _, runTask := range []func(context.Context) (bool, error){reg.RunOneWorkflow, reg.RunOneActivity, reg.RunOneWorkflow} {
-		if err := advanceTask(ctx, runTask); err != nil {
+		if err := fixture.AdvanceTask(ctx, runTask); err != nil {
 			return err
 		}
 	}
@@ -142,7 +162,7 @@ func nativeActivityControl(ctx context.Context, registry *worker.Registry) (err 
 		return err
 	}
 	for _, runTask := range []func(context.Context) (bool, error){reg.RunOneWorkflow, reg.RunOneActivity, reg.RunOneWorkflow} {
-		if err := advanceTask(ctx, runTask); err != nil {
+		if err := fixture.AdvanceTask(ctx, runTask); err != nil {
 			return err
 		}
 	}
@@ -166,20 +186,21 @@ func replayActivity(ctx context.Context, language, path string) error {
 	if err != nil {
 		return err
 	}
-	err = worker.ReplayExport(ctx, registry, bundle)
-	var unsupported *worker.UnsupportedConditionClockError
-	switch {
-	case err == nil:
-		return json.NewEncoder(os.Stdout).Encode(map[string]string{"status": "pass"})
-	case errors.As(err, &unsupported):
-		return json.NewEncoder(os.Stdout).Encode(struct {
-			Status          string `json:"status"`
-			Reason          string `json:"reason"`
-			HistorySequence int    `json:"history_sequence"`
-		}{"product-fail", "condition_wait_resolution_clock_unsupported", unsupported.Sequence})
-	default:
+	outcome := map[string]string{"status": "pass"}
+	var options worker.ReplayOptions
+	if binding, ok := conditionBindings[language]; ok {
+		unbound := worker.ReplayExport(ctx, registry, bundle)
+		var mismatch *worker.ShapeMismatch
+		if !errors.As(unbound, &mismatch) || mismatch.Reason != "condition_wait_occurrence_history_mismatch" {
+			return fmt.Errorf("%s: unbound condition identity control returned %v", language, unbound)
+		}
+		outcome["unbound_condition_control"] = mismatch.Reason
+		options.ConditionBindings = []worker.ReplayConditionBinding{binding}
+	}
+	if err := worker.ReplayExport(ctx, registry, bundle, options); err != nil {
 		return err
 	}
+	return json.NewEncoder(os.Stdout).Encode(outcome)
 }
 
 func startActivityControl(ctx context.Context) error {
@@ -188,4 +209,23 @@ func startActivityControl(ctx context.Context) error {
 		return err
 	}
 	return nativeActivityControl(ctx, registry)
+}
+
+func run(ctx context.Context, args []string) error {
+	switch {
+	case len(args) == 3 && args[0] == "activity-replay":
+		return replayActivity(ctx, args[1], args[2])
+	case len(args) == 1 && args[0] == "activity-control":
+		return startActivityControl(ctx)
+	default:
+		return errors.New("usage: fixture activity-replay LANGUAGE EXPORT | activity-control")
+	}
+}
+
+func main() {
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+	if err := run(ctx, os.Args[1:]); err != nil {
+		log.Fatal(err)
+	}
 }

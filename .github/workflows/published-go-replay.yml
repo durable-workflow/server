@@ -37,7 +37,7 @@ jobs:
           retention-days: 30
 
   activity-reader:
-    name: Go retained activity reader baseline
+    name: Go retained activity reader
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -47,7 +47,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Reproduce installed reader outcomes
+      - name: Replay retained histories and check condition identity
         run: |
           python3 scripts/conformance/replay-go/activity_reader.py \
             --result-dir "$RUNNER_TEMP/go-activity-reader"

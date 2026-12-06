@@ -241,9 +241,9 @@ checkpoint and terminal exports. The Go roster entry, cross-runtime
 readers, and the shared golden-history corpus are tracked in
 [Server #1476](https://github.com/durable-workflow/server/issues/1476).
 
-### Published Go activity reader baseline
+### Published Go activity reader
 
-Run the installed Go v0.4.0 reader against the retained PHP SDK 3.47.0,
+Run the installed Go v0.8.0 reader against the retained PHP SDK 3.47.0,
 Python SDK 2.39.0, and Rust SDK 5.6.0 activity histories.
 
 ```sh
@@ -254,9 +254,14 @@ bash scripts/conformance/replay-published-artifacts.sh --focus go-activity-reade
 The runner verifies the original revision 2 export checksums with Native
 Server 3.38.1 and runs the reader offline on those exact bytes. It also
 authors and replays a fresh revision 3 activity and signal history on
-that Server release. The retained Rust history passes. The retained PHP
-and Python histories stop at sequence 6 on the recorded `task_start_v1`
-condition clock.
+that Server release. All three histories replay to their recorded outcomes.
+The PHP and Python cases bind the Go predicates to the original
+`task_start_v1` condition occurrences and fingerprints. Each case verifies
+that replay without the binding rejects the foreign condition identity.
+The retained Rust history requires no condition binding.
+
+The earlier [Go v0.4.0 baseline](https://github.com/durable-workflow/server/pull/1573)
+recorded the typed clock refusals for those same PHP and Python exports.
 
 The fixture command succeeds when it reproduces that baseline. Its
 receipt records the PHP and Python cells as `product-fail` and the

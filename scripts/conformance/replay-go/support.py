@@ -61,16 +61,18 @@ def mount(path, target, readonly=False):
     return f"type=bind,src={path},dst={target}" + (",readonly" if readonly else "")
 
 
-def build(root, name, versions):
+def build(root, name, versions, package):
     sums = (HERE / "go.sum").read_text().splitlines()
     installed = {}
     for version in versions:
         project = root / version
         project.mkdir()
-        for source in (HERE / "go.mod", HERE / "go.sum", *HERE.glob("*.go")):
-            shutil.copyfile(source, project / source.name)
+        for source in (HERE / "go.mod", HERE / "go.sum", *HERE.rglob("*.go")):
+            target = project / source.relative_to(HERE)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
         module = project / "go.mod"
-        module.write_text(module.read_text().replace(f"{SDK} v0.4.0", f"{SDK} {version}"))
+        module.write_text(module.read_text().replace(f"{SDK} v0.8.0", f"{SDK} {version}"))
         executable = f"/build/{version}/fixture"
         build_info = docker_run(
             name, "--user", f"{os.getuid()}:{os.getgid()}",
@@ -79,8 +81,8 @@ def build(root, name, versions):
             "-e", "GOTOOLCHAIN=local", "-e", "GOENV=off", "-e", "CGO_ENABLED=0",
             "-e", "GOPROXY=https://proxy.golang.org", "-e", "GOSUMDB=sum.golang.org",
             GO, "sh", "-ec",
-            'go build -mod=readonly -p=2 -trimpath -o "$1" .; go version -m "$1"',
-            "build", executable, role="build", timeout=240,
+            'go build -mod=readonly -p=2 -trimpath -o "$1" "$2"; go version -m "$1"',
+            "build", executable, package, role="build", timeout=240,
         )
         toolchain = build_info.splitlines()[0].split()[-1]
         expected = next(line.split()[-1] for line in sums if line.startswith(f"{SDK} {version} "))
@@ -125,7 +127,7 @@ def result_directory(description):
     return result
 
 
-def run_published_fixture(result, fixture, versions, qualify):
+def run_published_fixture(result, fixture, versions, qualify, package="."):
     scope = os.environ.get("DW_JOB_RESOURCE_PREFIX", "")
     check(not scope or re.fullmatch(r"[A-Za-z0-9_.-]{1,54}", scope), "invalid Docker resource scope")
     name = f"server-go-{fixture}-{scope + '-' if scope else ''}{secrets.token_hex(4)}"
@@ -135,7 +137,7 @@ def run_published_fixture(result, fixture, versions, qualify):
     with tempfile.TemporaryDirectory(prefix=name + "-") as work:
         root = Path(work)
         try:
-            installed = build(root, name, versions)
+            installed = build(root, name, versions, package)
             server = docker_run(
                 name, "--read-only", "--memory", "768m", "-p", "127.0.0.1::8080",
                 "--tmpfs", "/app/database:uid=1000,gid=1000,mode=0750,size=64m",
