@@ -4,15 +4,20 @@ use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
+use super::worker_sessions::incarnation_digest;
+
 pub(super) const FIELD: &str = "observability_context";
+pub(super) const LINKS_FIELD: &str = "observability_links";
 pub(super) const POLL_HEADER: &str = "x-durable-workflow-observability-context";
 const SCHEMA: &str = "durable-workflow.trace-context";
+const LINKS_SCHEMA: &str = "durable-workflow.trace-links";
 const MAX_CONTEXT_BYTES: usize = 4096;
 
 pub(super) fn capability() -> Value {
     json!({"supported": true, "schema": SCHEMA, "version": 1,
         "max_context_bytes": MAX_CONTEXT_BYTES, "carrier_fields": ["traceparent"],
-        "operations": ["start"], "claim_types": ["workflow"], "poll_header": POLL_HEADER,
+        "operations": ["start", "signal", "update"], "claim_types": ["workflow"], "poll_header": POLL_HEADER,
+        "links_schema": LINKS_SCHEMA, "link_kinds": ["command"], "max_links": 1, "max_links_bytes": MAX_CONTEXT_BYTES,
         "poll_header_value": "1", "registration_token_required": true})
 }
 
@@ -95,11 +100,82 @@ pub(super) fn envelope(parent: &str) -> Value {
     json!({"schema": SCHEMA, "version": 1, "carrier": {"traceparent": parent}})
 }
 
+pub(super) fn granting_incarnation_digest(
+    fence: Option<&super::worker_poll_fence::WorkerPollFence>, registration: Option<&str>,
+) -> Option<String> {
+    let registration = registration?;
+    fence?.owns_incarnation(registration).then(|| incarnation_digest(registration))
+}
+
+pub(super) fn command_link(lease: &WorkflowLease<'_>, namespace: &str, command: &str, parent: &str) -> Value {
+    json!({"schema": LINKS_SCHEMA, "version": 1, "task_id": lease.task_id, "run_id": lease.run_id,
+        "namespace": namespace, "links": [{"kind": "command", "command_id": command, "context": envelope(parent)}]})
+}
+
+macro_rules! grant_command_sql {
+    ($table:literal, $kind:literal, $status:literal) => {
+        concat!("UPDATE dw_command_trace_parents SET grant_task_id=$1,grant_attempt=$2,grant_incarnation_digest=$3 ",
+            "WHERE command_id=$4 AND EXISTS (SELECT 1 FROM ", $table, " i JOIN workflow_commands c ",
+            "ON c.id=i.workflow_command_id AND c.workflow_run_id=i.workflow_run_id ",
+            "AND c.workflow_instance_id=i.workflow_instance_id WHERE i.id=$5 AND i.workflow_run_id=$6 ",
+            "AND i.workflow_instance_id=$7 AND c.id=dw_command_trace_parents.command_id ",
+            "AND c.resolved_workflow_run_id=i.workflow_run_id ",
+            "AND i.resolved_workflow_run_id=i.workflow_run_id AND c.command_type='", $kind, "' ",
+            "AND c.status='accepted' AND c.accepted_at IS NOT NULL AND c.rejected_at IS NULL ",
+            "AND i.status='", $status, "' AND i.closed_at IS NULL)")
+    };
+}
+
 store_methods! {
+    pub(super) async fn retain_command_trace(tx: &mut super::transaction::Transaction<'_, DB>, command_id: &str, parent: &str) -> super::Result<()> {
+        Self::query("INSERT INTO dw_command_trace_parents(command_id,trace_parent) VALUES ($1,$2)")
+            .bind(command_id).bind(parent).execute(&mut **tx).await?;
+        Ok(())
+    }
+
+    /// Save a grant only for the retained input of this newly leased task.
+    pub(super) async fn grant_command_trace(
+        tx: &mut super::transaction::Transaction<'_, DB>, task_id: &str, attempt: i64,
+        run_id: &str, workflow_id: &str, payload: &Value,
+    ) -> super::Result<()> {
+        let Some(digest) = tx.command_trace_grant.clone() else { return Ok(()); };
+        let (identity, grant) = match payload["resume_source_kind"].as_str() {
+            Some("workflow_signal") => ("workflow_signal_id", grant_command_sql!("workflow_signal_records", "signal", "received")),
+            Some("workflow_update") => ("workflow_update_id", grant_command_sql!("workflow_updates", "update", "accepted")),
+            _ => return Ok(()),
+        };
+        if let (Some(input), Some(command)) = (payload[identity].as_str(), payload["workflow_command_id"].as_str()) {
+            Self::query(grant).bind(task_id).bind(attempt).bind(digest).bind(command)
+                .bind(input).bind(run_id).bind(workflow_id).execute(&mut **tx).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn trace_parent_for_command_lease(
+        &self, lease: &WorkflowLease<'_>, registration: &str, command: &str,
+    ) -> super::Result<Option<String>> {
+        let row = Self::query("SELECT p.trace_parent,t.lease_expires_at FROM dw_command_trace_parents p
+            JOIN workflow_tasks t ON t.id=p.grant_task_id AND t.attempt_count=p.grant_attempt
+            JOIN workflow_commands c ON c.id=p.command_id AND c.workflow_run_id=t.workflow_run_id
+            JOIN workflow_runs r ON r.id=t.workflow_run_id AND r.namespace=t.namespace
+            WHERE p.command_id=$1 AND p.grant_incarnation_digest=$2 AND t.namespace=$3 AND t.id=$4
+              AND r.id=$5 AND t.lease_owner=$6 AND t.attempt_count=$7 AND t.status='leased' AND t.task_type='workflow'
+              AND EXISTS (SELECT 1 FROM dw_worker_registration_incarnations w
+                WHERE w.namespace=t.namespace AND w.worker_id=t.lease_owner AND w.token=$8 AND w.status='active')")
+            .bind(command).bind(incarnation_digest(registration)).bind(self.namespace.as_ref())
+            .bind(lease.task_id).bind(lease.run_id).bind(lease.owner).bind(lease.attempt).bind(registration)
+            .fetch_optional(&self.pool).await?;
+        Self::live_trace_parent(row, lease)
+    }
+
     pub(super) async fn trace_parent_for_lease(&self, lease: &WorkflowLease<'_>, registration: &str) -> super::Result<Option<String>> {
         let row = Self::query("SELECT o.trace_parent,t.lease_expires_at FROM workflow_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id AND r.namespace=t.namespace JOIN dw_run_trace_origins o ON o.workflow_run_id=r.id WHERE t.namespace=$1 AND t.id=$2 AND r.id=$3 AND t.lease_owner=$4 AND t.attempt_count=$5 AND t.status='leased' AND t.task_type='workflow' AND EXISTS (SELECT 1 FROM dw_worker_registration_incarnations w WHERE w.namespace=t.namespace AND w.worker_id=t.lease_owner AND w.token=$6 AND w.status='active')")
             .bind(self.namespace.as_ref()).bind(lease.task_id).bind(lease.run_id).bind(lease.owner)
             .bind(lease.attempt).bind(registration).fetch_optional(&self.pool).await?;
+        Self::live_trace_parent(row, lease)
+    }
+
+    fn live_trace_parent(row: Option<DB::Row>, lease: &WorkflowLease<'_>) -> super::Result<Option<String>> {
         let Some(row) = row else { return Ok(None); };
         let expires = DB::optional_instant(&row, "lease_expires_at")?;
         if expires != Some(lease.expires_at) || lease.expires_at <= super::store::now() {

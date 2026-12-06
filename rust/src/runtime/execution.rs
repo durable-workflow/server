@@ -323,6 +323,11 @@ impl Runtime {
     pub(super) fn observability_context_enabled(&self) -> bool {
         self.observability_context && !self.auth.anonymous
     }
+
+    pub(super) fn take_command_trace_parent(&self, body: &mut Value) -> Option<String> {
+        let context = super::observability_context::take(body).filter(|_| self.observability_context_enabled())?;
+        super::observability_context::parent(&context).map(str::to_owned)
+    }
     pub fn with_query_task_config(mut self, config: super::QueryTaskConfig) -> Self {
         self.queries = Arc::new(config);
         self
@@ -1286,6 +1291,7 @@ impl Runtime {
     }
     delegate!(list_schedules(raw: Option<&str>, secret: &str) -> Result<Value>);
     delegate!(backfill_schedule(schedule: &str, range: super::schedule_backfill::Range, context: Value) -> Result<Value>);
+    #[cfg(test)]
     pub(crate) async fn signal(
         &self,
         workflow_id: &str,
@@ -1294,14 +1300,21 @@ impl Runtime {
         body: Value,
         context: Option<Value>,
     ) -> Result<Value> {
-        self.signal_command(workflow_id, run_id, name, body, context, None).await
+        self.signal_with_trace(workflow_id, run_id, name, body, context, None).await
+    }
+
+    pub(super) async fn signal_with_trace(
+        &self, workflow_id: &str, run_id: Option<&str>, name: &str, body: Value,
+        context: Option<Value>, trace_parent: Option<&str>,
+    ) -> Result<Value> {
+        self.signal_command(workflow_id, run_id, name, body, context, None, trace_parent).await
     }
     /// A bridge adapter's signal, recorded under its bridge identity. A
     /// command already recorded under it is answered as
     /// `deduped_existing_command`.
     pub(crate) async fn bridge_signal(&self, workflow_id: &str, name: &str, body: Value, context: Value,
         key: &super::bridge_adapters::BridgeKey<'_>) -> Result<Value> {
-        self.signal_command(workflow_id, None, name, body, Some(context), Some(key)).await
+        self.signal_command(workflow_id, None, name, body, Some(context), Some(key), None).await
     }
     async fn signal_command(
         &self,
@@ -1311,6 +1324,7 @@ impl Runtime {
         body: Value,
         context: Option<Value>,
         bridge: Option<&super::bridge_adapters::BridgeKey<'_>>,
+        trace_parent: Option<&str>,
     ) -> Result<Value> {
         let (body, prepared, mut external) = self.prepare_signal(name, body, bridge.is_none()).await?;
         if let Some(payload) = &mut external {
@@ -1330,6 +1344,7 @@ impl Runtime {
                         self.structural,
                         external.as_ref(),
                         bridge,
+                        trace_parent,
                     )
                     .await
             }
@@ -1346,6 +1361,7 @@ impl Runtime {
                         self.structural,
                         external.as_ref(),
                         bridge,
+                        trace_parent,
                     )
                     .await
             }
@@ -1362,6 +1378,7 @@ impl Runtime {
                         self.structural,
                         external.as_ref(),
                         bridge,
+                        trace_parent,
                     )
                     .await
             }
@@ -1544,8 +1561,9 @@ impl Runtime {
         name: &str,
         body: Value,
         context: Option<Value>,
+        trace_parent: Option<&str>,
     ) -> Result<(StatusCode, Value)> {
-        self.update_command(workflow_id, run_id, name, body, context, None).await
+        self.update_command(workflow_id, run_id, name, body, context, None, trace_parent).await
     }
     /// A retained update's receipt by id; it never admits an update (#1131).
     pub(crate) async fn read_update(&self, workflow_id: &str, update_id: &str, query: &Value) -> Result<(StatusCode, Value)> {
@@ -1561,7 +1579,7 @@ impl Runtime {
     /// `deduped_existing_command`.
     pub(crate) async fn bridge_update(&self, workflow_id: &str, name: &str, body: Value, context: Value,
         key: &super::bridge_adapters::BridgeKey<'_>) -> Result<(StatusCode, Value)> {
-        self.update_command(workflow_id, None, name, body, Some(context), Some(key)).await
+        self.update_command(workflow_id, None, name, body, Some(context), Some(key), None).await
     }
     async fn update_command(
         &self,
@@ -1571,6 +1589,7 @@ impl Runtime {
         body: Value,
         context: Option<Value>,
         bridge: Option<&super::bridge_adapters::BridgeKey<'_>>,
+        trace_parent: Option<&str>,
     ) -> Result<(StatusCode, Value)> {
         let body = super::start_request::normalized(body);
         super::input_envelope::transport(&body)?;
@@ -1602,17 +1621,17 @@ impl Runtime {
         match &*self.storage {
             Storage::Sqlite(store) => {
                 store
-                    .update_workflow(workflow_id, run_id, name, body, prepared, context, self.signal_codec.clone(), self.structural, external.as_ref(), bridge)
+                    .update_workflow(workflow_id, run_id, name, body, prepared, context, self.signal_codec.clone(), self.structural, external.as_ref(), bridge, trace_parent)
                     .await
             }
             Storage::Postgres(store) => {
                 store
-                    .update_workflow(workflow_id, run_id, name, body, prepared, context, self.signal_codec.clone(), self.structural, external.as_ref(), bridge)
+                    .update_workflow(workflow_id, run_id, name, body, prepared, context, self.signal_codec.clone(), self.structural, external.as_ref(), bridge, trace_parent)
                     .await
             }
             Storage::MySql(store) => {
                 store
-                    .update_workflow(workflow_id, run_id, name, body, prepared, context, self.signal_codec.clone(), self.structural, external.as_ref(), bridge)
+                    .update_workflow(workflow_id, run_id, name, body, prepared, context, self.signal_codec.clone(), self.structural, external.as_ref(), bridge, trace_parent)
                     .await
             }
         }
@@ -1751,8 +1770,6 @@ impl Runtime {
         }
         Ok(task)
     }
-    /// `pollWorkflowTasks`: workflow tasks, validation tasks or both, as
-    /// `task_kinds` asks. Every task names its kind.
     pub(super) async fn project_trace_origin(&self, answer: &mut Value, registration: &str) {
         use super::observability_context::{self, WorkflowLease};
 
@@ -1770,7 +1787,28 @@ impl Runtime {
         }
     }
 
-    pub(crate) async fn poll_workflow_tasks(&self, body: Value, protocol_version: &str) -> Result<Value> {
+    async fn project_command_trace(&self, answer: &mut Value, registration: &str) {
+        use super::observability_context::{self, WorkflowLease};
+        let Some(lease) = WorkflowLease::from_answer(answer) else { return; };
+        let Some(command) = answer["task"]["workflow_command_id"].as_str() else { return; };
+        let lookup = async {
+            match &*self.storage {
+                Storage::Sqlite(store) => store.trace_parent_for_command_lease(&lease, registration, command).await,
+                Storage::Postgres(store) => store.trace_parent_for_command_lease(&lease, registration, command).await,
+                Storage::MySql(store) => store.trace_parent_for_command_lease(&lease, registration, command).await,
+            }
+        };
+        if let Ok(Ok(Some(parent))) = tokio::time::timeout(Duration::from_millis(100), lookup).await {
+            let links = observability_context::command_link(&lease, self.namespace(), command, &parent);
+            answer["task"][observability_context::LINKS_FIELD] = links;
+        }
+    }
+
+    /// `pollWorkflowTasks`: workflow tasks, validation tasks or both, as
+    /// `task_kinds` asks. Every task names its kind.
+    pub(crate) async fn poll_workflow_tasks(
+        &self, body: Value, protocol_version: &str, trace_registration: Option<&str>,
+    ) -> Result<Value> {
         let kinds = super::update_validation::task_kinds(&body)?;
         let pages = self.history_pages();
         let wait = self.worker_poll_wait();
@@ -1783,7 +1821,13 @@ impl Runtime {
             Ok(super::carried_polls::workflow_answer(answer))
         };
         if kinds == ["workflow"] {
-            return self.poll_with_pages(body, "workflow", protocol_version, pages, wait).await.and_then(mark);
+            let mut answer = self.poll_with_trace_registration(
+                body, "workflow", protocol_version, pages, wait, trace_registration,
+            ).await.and_then(mark)?;
+            if let Some(registration) = trace_registration {
+                self.project_command_trace(&mut answer, registration).await;
+            }
+            return Ok(answer);
         }
         let timeout = match body.get("timeout_seconds") {
             None | Some(Value::Null) => wait,
@@ -2255,6 +2299,7 @@ impl Runtime {
     #[cfg(test)]
     delegate!(poll(body: Value, kind: &'static str, protocol_version: &str) -> Result<Value>);
     delegate!(poll_with_pages(body: Value, kind: &'static str, protocol_version: &str, pages: super::history_pages::HistoryPages, default_wait: u64) -> Result<Value>);
+    delegate!(poll_with_trace_registration(body: Value, kind: &'static str, protocol_version: &str, pages: super::history_pages::HistoryPages, default_wait: u64, trace_registration: Option<&str>) -> Result<Value>);
     delegate!(create_worker_session(body: Value, protocol: &str) -> Result<super::worker_sessions::Answer>);
     delegate!(heartbeat_worker_session(session_id: &str, body: Value, protocol: &str) -> Result<super::worker_sessions::Answer>);
     delegate!(close_worker_session(session_id: &str, body: Value, protocol: &str) -> Result<super::worker_sessions::Answer>);

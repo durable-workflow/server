@@ -402,8 +402,9 @@ where
         limits: super::memo_limits::StructuralLimits,
         external: Option<&UpdateExternalClaim>,
         bridge: Option<&super::bridge_adapters::BridgeKey<'_>>,
+        trace_parent: Option<&str>,
     ) -> Result<(StatusCode, Value)> {
-        self.admit_update(workflow_id, selected_run, name, body, prepared, context, codec, limits, external, None, bridge)
+        self.admit_update(workflow_id, selected_run, name, body, prepared, context, codec, limits, external, None, bridge, trace_parent)
             .await
     }
 
@@ -423,6 +424,7 @@ where
         external: Option<&UpdateExternalClaim>,
         approval: Option<Approval>,
         bridge: Option<&super::bridge_adapters::BridgeKey<'_>>,
+        trace_parent: Option<&str>,
     ) -> Result<(StatusCode, Value)> {
         // PHP's update_name column holds 255 bytes, one fewer than its
         // validation allows; native refuses what it cannot store.
@@ -670,7 +672,7 @@ where
                             }
                             let approval = Approval { task_id, run_id: run_id.clone(), input_hash };
                             Box::pin(self.admit_update(workflow_id, selected_run, name, body, prepared, context, codec,
-                                limits, external, Some(approval), bridge))
+                                limits, external, Some(approval), bridge, trace_parent))
                                 .await
                         }
                         super::update_validation::Validation::Rejected { failure, validation_errors } => {
@@ -808,6 +810,9 @@ where
                 .bind(key.map(|key| super::command_intent::key_token("update", key)).as_deref().or(request_id)).execute(&mut *tx).await?;
             if let Some(digest) = digest.as_deref() {
                 Self::record_command_intent(&mut tx, &command_id, self.namespace.as_ref(), digest).await?;
+            }
+            if let Some(parent) = trace_parent {
+                Self::retain_command_trace(&mut tx, &command_id, parent).await?;
             }
             Self::query("INSERT INTO workflow_updates(id,workflow_command_id,workflow_instance_id,workflow_run_id,resolved_workflow_run_id,update_name,status,command_sequence,payload_codec,arguments,accepted_at) VALUES ($1,$2,$3,$4,$5,$6,'accepted',$7,'avro',$8,$9)")
                 .bind(&update_id).bind(&command_id).bind(workflow_id).bind(&run_id).bind(&run_id).bind(name).bind(command_sequence)
