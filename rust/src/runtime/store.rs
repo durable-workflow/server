@@ -2318,7 +2318,7 @@ where
         if let (Some(ordinal), Some(activity_id)) = (turn, payload["activity_execution_id"].as_str()) {
             Self::record_workflow_turn_activity(tx, run_id, ordinal, task_id, activity_id).await?;
         }
-        if let Some(ordinal) = turn.filter(|_| tx.workflow_turn_enrollment.records_group_wakes()) {
+        if let Some(ordinal) = turn.filter(|_| super::workflow_turns::has_group_wake_inputs(&payload)) {
             Self::record_group_wake_inputs(tx, run_id, ordinal, task_id, &payload).await?;
         }
         if let Some(ordinal) = turn
@@ -3557,35 +3557,44 @@ where
         if !open && kind != "activity" {
             return Ok(None);
         }
-        if kind == "workflow" && self.workflow_turn_mode.negotiates() {
-            if DB::number(worker, "max_concurrent_workflow_tasks")? == 0 {
+        if kind == "workflow" {
+            use super::workflow_turns;
+
+            let negotiates = self.workflow_turn_mode.negotiates();
+            if negotiates && DB::number(worker, "max_concurrent_workflow_tasks")? == 0 {
                 return Ok(None);
             }
-            let manifest = DB::optional_document_row(worker, "capability_manifest")?.unwrap_or(Value::Null);
-            let can_read_turns = protocol_version.trim() == super::workflow_turns::PROTOCOL_VERSION
-                && super::workflow_turns::supported(&manifest);
-            if !can_read_turns && Self::query(DB::WORKFLOW_TURN_TRACKING_SQL)
-                .bind(&run_id).bind(&run_id).fetch_optional(&mut *connection).await?.is_some()
+            let manifest = if negotiates && protocol_version.trim() == workflow_turns::PROTOCOL_VERSION {
+                DB::optional_document_row(worker, "capability_manifest")?.unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            };
+            if negotiates
+                && !workflow_turns::supported(&manifest)
+                && Self::query(DB::WORKFLOW_TURN_TRACKING_SQL)
+                    .bind(&run_id).bind(&run_id).fetch_optional(&mut *connection).await?.is_some()
             {
                 return Ok(None);
             }
-            let replay_manifest = if can_read_turns { &manifest } else { &Value::Null };
-            if !super::workflow_turns::child_inputs_supported(replay_manifest)
-                && (task_payload.get(super::workflow_turns::CHILD_RESUME_EVENT).is_some()
+            if !workflow_turns::child_inputs_supported(&manifest)
+                && (task_payload.get(workflow_turns::CHILD_RESUME_EVENT).is_some()
                     || Self::has_child_turn_input_through(connection, &run_id, DB::HISTORY_SEQUENCE_MAX).await?)
             {
                 return Ok(None);
             }
-            if !Self::staged_patches_replayable(connection, &run_id, replay_manifest).await?
-                || !Self::staged_open_turn_replayable(connection, &run_id, replay_manifest).await?
-                || !self.staged_patch_claim_allowed(connection, task_payload, &DB::string(worker, "worker_id")?).await?
+            if !workflow_turns::group_inputs_supported(&manifest)
+                && (workflow_turns::has_group_wake_inputs(task_payload)
+                    || Self::has_group_turn_input_through(connection, &run_id, DB::HISTORY_SEQUENCE_MAX).await?)
             {
                 return Ok(None);
             }
-        } else if kind == "workflow" && (task_payload.get(super::workflow_turns::CHILD_RESUME_EVENT).is_some()
-            || Self::has_child_turn_input_through(connection, &run_id, DB::HISTORY_SEQUENCE_MAX).await?)
-        {
-            return Ok(None);
+            if negotiates
+                && (!Self::staged_patches_replayable(connection, &run_id, &manifest).await?
+                    || !Self::staged_open_turn_replayable(connection, &run_id, &manifest).await?
+                    || !self.staged_patch_claim_allowed(connection, task_payload, &DB::string(worker, "worker_id")?).await?)
+            {
+                return Ok(None);
+            }
         }
         let cancellation = if open { Self::cancellation_request(run)? } else { None };
         if cancellation.is_some()
@@ -4146,7 +4155,7 @@ where
                     {
                         claim["workflow_task_pending_input"] = json!(input);
                     }
-                    if tx.workflow_turn_enrollment.records_group_wakes() && !tx.claim_without_history {
+                    if super::workflow_turns::has_group_wake_inputs(&task_payload) && !tx.claim_without_history {
                         let pending = Self::pending_group_wake_inputs(tx, &run_id, turn, &task_payload).await?;
                         if !pending.is_empty() {
                             claim["workflow_task_pending_group_inputs"] = json!(pending);

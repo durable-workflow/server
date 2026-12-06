@@ -239,6 +239,31 @@ macro_rules! history_payload_reference_queries {
     };
 }
 
+macro_rules! turn_input_through_sql {
+    ($types:literal, $not:literal, $group_metadata:literal) => {
+        concat!("SELECT i.history_sequence FROM dw_workflow_turn_inputs i ",
+            "JOIN workflow_history_events e ON e.workflow_run_id=i.workflow_run_id AND e.sequence=i.history_sequence ",
+            "JOIN dw_workflow_turns t ON t.workflow_run_id=i.workflow_run_id AND t.turn_sequence=i.turn_sequence ",
+            "WHERE i.workflow_run_id=$1 AND i.history_sequence<=$2 AND t.history_start_sequence<=$3 ",
+            "AND e.event_type IN ", $types, " AND ", $not, "(", $group_metadata, ") LIMIT 1")
+    };
+}
+
+macro_rules! replay_turn_input_sql {
+    ($group_metadata:literal) => {
+        // Match portable import's distinction between plain child outcomes and
+        // group applications. Timer inputs use the scalar turn contract.
+        const PLAIN_CHILD_TURN_INPUT_SQL: &str = turn_input_through_sql!(
+            "('ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated')",
+            "NOT ", $group_metadata
+        );
+        const GROUP_TURN_INPUT_SQL: &str = turn_input_through_sql!(
+            "('ActivityCompleted','ActivityFailed','ActivityTimedOut','ChildRunCancelled')",
+            "", $group_metadata
+        );
+    };
+}
+
 pub(super) trait Backend: Database {
     const PHP_CONNECTION: &str;
     type EncodedTime: for<'q> Encode<'q, Self> + Type<Self> + Send + Sync + 'static;
@@ -298,6 +323,7 @@ pub(super) trait Backend: Database {
     const TIMER_SCHEDULE_SQL: &str = "SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='TimerScheduled' AND payload->>'timer_id'=$2 ORDER BY sequence DESC LIMIT 1";
     const WORKFLOW_TURN_TIMER_SQL: &str = "SELECT e.id,e.sequence,e.payload,i.turn_sequence FROM workflow_history_events e LEFT JOIN dw_workflow_turn_inputs i ON i.workflow_run_id=e.workflow_run_id AND i.history_sequence=e.sequence WHERE e.workflow_run_id=$1 AND e.event_type='TimerFired' AND e.payload->>'timer_id'=$2 ORDER BY e.sequence LIMIT 2";
     const WORKFLOW_TURN_TRACKING_SQL: &str = "SELECT 1 FROM dw_workflow_turns WHERE workflow_run_id=$1 UNION ALL SELECT 1 FROM workflow_tasks WHERE workflow_run_id=$2 AND task_type='workflow' AND json_typeof(payload->'_server_workflow_turn_enrollment')='boolean' AND payload->>'_server_workflow_turn_enrollment'='true' LIMIT 1";
+    replay_turn_input_sql!("e.payload->'parallel_group_id' IS NOT NULL OR e.payload->'parallel_group_path'->0 IS NOT NULL");
     const CANCEL_TIMER_TASK_SQL: &str = "UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL WHERE workflow_run_id=$1 AND task_type='timer' AND status IN ('ready','leased') AND payload->>'timer_id'=$2";
     /// The history sequence of a signal's `SignalReceived` event.
     const SIGNAL_RECEIVED_SEQUENCE_SQL: &str = "SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='SignalReceived' AND payload->>'signal_id'=$2 ORDER BY sequence LIMIT 1";
@@ -576,6 +602,7 @@ ORDER BY t.available_order,t.id LIMIT 100
     const TIMER_SCHEDULE_SQL: &str = "SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='TimerScheduled' AND json_extract(payload,'$.timer_id')=$2 ORDER BY sequence DESC LIMIT 1";
     const WORKFLOW_TURN_TIMER_SQL: &str = "SELECT e.id,e.sequence,e.payload,i.turn_sequence FROM workflow_history_events e LEFT JOIN dw_workflow_turn_inputs i ON i.workflow_run_id=e.workflow_run_id AND i.history_sequence=e.sequence WHERE e.workflow_run_id=$1 AND e.event_type='TimerFired' AND json_extract(e.payload,'$.timer_id')=$2 ORDER BY e.sequence LIMIT 2";
     const WORKFLOW_TURN_TRACKING_SQL: &str = "SELECT 1 FROM dw_workflow_turns WHERE workflow_run_id=$1 UNION ALL SELECT 1 FROM workflow_tasks WHERE workflow_run_id=$2 AND task_type='workflow' AND json_type(payload,'$._server_workflow_turn_enrollment')='true' LIMIT 1";
+    replay_turn_input_sql!("json_type(e.payload,'$.parallel_group_id') IS NOT NULL OR json_type(e.payload,'$.parallel_group_path[0]') IS NOT NULL");
     const CANCEL_TIMER_TASK_SQL: &str = "UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL WHERE workflow_run_id=$1 AND task_type='timer' AND status IN ('ready','leased') AND json_extract(payload,'$.timer_id')=$2";
     const SIGNAL_RECEIVED_SEQUENCE_SQL: &str = "SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='SignalReceived' AND json_extract(payload,'$.signal_id')=$2 ORDER BY sequence LIMIT 1";
     const ORDERED_CONDITION_HISTORY: &str = "SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ConditionWaitOpened' AND json_extract(payload,'$.condition_wait_input_order')='durable_receipt_order' LIMIT 1";
@@ -966,6 +993,7 @@ impl Backend for MySql {
     const TIMER_SCHEDULE_SQL: &str = "SELECT payload FROM workflow_history_events WHERE workflow_run_id=? AND event_type='TimerScheduled' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.timer_id'))=? ORDER BY sequence DESC LIMIT 1";
     const WORKFLOW_TURN_TIMER_SQL: &str = "SELECT e.id,e.sequence,e.payload,i.turn_sequence FROM workflow_history_events e LEFT JOIN dw_workflow_turn_inputs i ON i.workflow_run_id=e.workflow_run_id AND i.history_sequence=e.sequence WHERE e.workflow_run_id=? AND e.event_type='TimerFired' AND BINARY JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.timer_id'))=BINARY ? ORDER BY e.sequence LIMIT 2";
     const WORKFLOW_TURN_TRACKING_SQL: &str = "SELECT 1 FROM dw_workflow_turns WHERE workflow_run_id=? UNION ALL SELECT 1 FROM workflow_tasks WHERE workflow_run_id=? AND task_type='workflow' AND JSON_TYPE(JSON_EXTRACT(payload,'$._server_workflow_turn_enrollment'))='BOOLEAN' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$._server_workflow_turn_enrollment'))='true' LIMIT 1";
+    replay_turn_input_sql!("JSON_EXTRACT(e.payload,'$.parallel_group_id') IS NOT NULL OR JSON_EXTRACT(e.payload,'$.parallel_group_path[0]') IS NOT NULL");
     const CANCEL_TIMER_TASK_SQL: &str = "UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL WHERE workflow_run_id=? AND task_type='timer' AND status IN ('ready','leased') AND BINARY JSON_UNQUOTE(JSON_EXTRACT(payload,'$.timer_id'))=BINARY ?";
     const SIGNAL_RECEIVED_SEQUENCE_SQL: &str = "SELECT sequence FROM workflow_history_events WHERE workflow_run_id=? AND event_type='SignalReceived' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.signal_id'))=? ORDER BY sequence LIMIT 1";
     const ORDERED_CONDITION_HISTORY: &str = "SELECT 1 FROM workflow_history_events WHERE workflow_run_id=? AND event_type='ConditionWaitOpened' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.condition_wait_input_order'))='durable_receipt_order' LIMIT 1";

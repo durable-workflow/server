@@ -1685,6 +1685,14 @@ history requires a worker that acknowledged this capability. Read-only replay
 uses the capability for the selected history cutoff. The replay-only server
 mode can apply pending inputs already recorded by the qualification fixture.
 
+Workers negotiate `grouped_workflow_turn_inputs` at protocol 1.24 to
+receive workflow tasks with pending group outcomes or replay committed group
+applications. This check also applies to carried workflow polls, queries, and
+update-validation work. A plain child input and a grouped child cancellation
+require their respective capabilities. Ordinary tracked work remains available
+to workers that only negotiate workflow turns. Group outcome authoring is
+available in the isolated qualification runtime.
+
 Workflow task polling returns a leased task plus `workflow_task_attempt`. Clients
 must echo both `workflow_task_attempt` and `lease_owner` on workflow-task
 `heartbeat`, `complete`, and `fail` calls. Workflow-task completion supports

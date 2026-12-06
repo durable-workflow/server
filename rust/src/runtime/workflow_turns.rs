@@ -18,6 +18,7 @@ const GROUP_WAKE_INPUTS: &str = "_server_workflow_group_wake_inputs";
 pub(super) const CHILD_RESUME_EVENT: &str = "child_resume_event_id";
 pub(super) const CAPABILITY: &str = "workflow_task_turns";
 pub(super) const CHILD_INPUT_CAPABILITY: &str = "plain_child_turn_inputs";
+pub(super) const GROUP_INPUT_CAPABILITY: &str = "grouped_workflow_turn_inputs";
 pub(super) const PATCH_CAPABILITY: &str = "staged_workflow_patches";
 pub(super) const UNSUPPORTED_PATCH: &str = "unsupported_workflow_patch";
 const PATCH_CLAIM_INCARNATION: &str = "_server_staged_patch_claim_incarnation";
@@ -163,6 +164,10 @@ pub(super) fn child_inputs_supported(manifest: &Value) -> bool {
     supported(manifest) && supports(manifest, CHILD_INPUT_CAPABILITY)
 }
 
+pub(super) fn group_inputs_supported(manifest: &Value) -> bool {
+    supported(manifest) && supports(manifest, GROUP_INPUT_CAPABILITY)
+}
+
 fn supports(manifest: &Value, capability: &str) -> bool {
     manifest[capability]["supported"] == true
         && manifest[capability]["minimum_protocol_version"] == PROTOCOL_VERSION
@@ -291,6 +296,10 @@ fn group_wake_inputs(payload: &Value) -> Result<Vec<GroupWakeInput>> {
         Some(value) => Ok(Vec::deserialize(value)?),
         None => Ok(Vec::new()),
     }
+}
+
+pub(super) fn has_group_wake_inputs(payload: &Value) -> bool {
+    payload.get(GROUP_WAKE_INPUTS).is_some()
 }
 
 struct ResumeOutcome {
@@ -874,11 +883,14 @@ where
     pub(super) async fn has_child_turn_input_through(
         connection: &mut DB::Connection, run_id: &str, cutoff: i64,
     ) -> Result<bool> {
-        Ok(Self::query("SELECT i.history_sequence FROM dw_workflow_turn_inputs i
-            JOIN workflow_history_events e ON e.workflow_run_id=i.workflow_run_id AND e.sequence=i.history_sequence
-            JOIN dw_workflow_turns t ON t.workflow_run_id=i.workflow_run_id AND t.turn_sequence=i.turn_sequence
-            WHERE i.workflow_run_id=$1 AND i.history_sequence<=$2 AND t.history_start_sequence<=$3
-            AND e.event_type IN ('ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated') LIMIT 1")
+        Ok(Self::query(DB::PLAIN_CHILD_TURN_INPUT_SQL)
+            .bind(run_id).bind(cutoff).bind(cutoff).fetch_optional(connection).await?.is_some())
+    }
+
+    pub(super) async fn has_group_turn_input_through(
+        connection: &mut DB::Connection, run_id: &str, cutoff: i64,
+    ) -> Result<bool> {
+        Ok(Self::query(DB::GROUP_TURN_INPUT_SQL)
             .bind(run_id).bind(cutoff).bind(cutoff).fetch_optional(connection).await?.is_some())
     }
 
