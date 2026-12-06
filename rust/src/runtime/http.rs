@@ -1903,10 +1903,10 @@ async fn request_cancellation_current(
     Path(workflow_id): Path<String>,
     Json(mut body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    super::observability_context::take(&mut body);
+    let trace_parent = runtime.take_command_trace_parent(&mut body);
     let context = request.context(&body, &workflow_id, "request_cancellation", json!([]));
     let (status, response) = runtime
-        .request_cancellation(&workflow_id, None, body, Some(context))
+        .request_cancellation(&workflow_id, None, body, Some(context), trace_parent.as_deref())
         .await?;
     Ok((status, Json(response)))
 }
@@ -1917,10 +1917,10 @@ async fn request_cancellation_run(
     Path((workflow_id, run_id)): Path<(String, String)>,
     Json(mut body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    super::observability_context::take(&mut body);
+    let trace_parent = runtime.take_command_trace_parent(&mut body);
     let context = request.context(&body, &workflow_id, "request_cancellation", json!([]));
     let (status, response) = runtime
-        .request_cancellation(&workflow_id, Some(&run_id), body, Some(context))
+        .request_cancellation(&workflow_id, Some(&run_id), body, Some(context), trace_parent.as_deref())
         .await?;
     Ok((status, Json(response)))
 }

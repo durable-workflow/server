@@ -189,14 +189,14 @@ async fn caller_trace_context_is_ignored_where_php_admits_it_and_nowhere_else() 
 
 async fn origin_poll(app: &Router, id: &str, registration: &Value, opt_in: bool, timeout: i64) -> (StatusCode, Value) {
     trace_poll(app, json!({"worker_id":"origin-worker","task_queue":"test","poll_request_id":id,
-        "timeout_seconds":timeout,"registration_token":registration["registration_token"]}), opt_in).await
+        "timeout_seconds":timeout,"registration_token":registration["registration_token"]}), opt_in, "1.19").await
 }
 
-async fn trace_poll(app: &Router, body: Value, opt_in: bool) -> (StatusCode, Value) {
+async fn trace_poll(app: &Router, body: Value, opt_in: bool, protocol: &str) -> (StatusCode, Value) {
     let mut poll = Request::builder().method("POST").uri("/api/worker/workflow-tasks/poll")
         .header("authorization", "Bearer test-token")
         .header("content-type", "application/json")
-        .header("x-durable-workflow-protocol-version", "1.19");
+        .header("x-durable-workflow-protocol-version", protocol);
     if opt_in {
         poll = poll.header("x-durable-workflow-observability-context", "1");
     }
@@ -215,7 +215,7 @@ async fn only_an_opted_in_live_workflow_claim_projects_the_persisted_start_paren
     let info = request(&app, "GET", "/api/cluster/info", Value::Null).await.1;
     let profile = &info["worker_protocol"]["server_capabilities"]["observability_context"];
     assert_eq!(profile["schema"], "durable-workflow.trace-context");
-    assert_eq!(profile["operations"], json!(["start", "signal", "update"]));
+    assert_eq!(profile["operations"], json!(["start", "signal", "update", "cancel"]));
     assert_eq!(profile["claim_types"], json!(["workflow"]));
     assert_eq!(profile["links_schema"], "durable-workflow.trace-links");
     let info = request(&disabled, "GET", "/api/cluster/info", Value::Null).await.1;
@@ -305,16 +305,20 @@ async fn only_an_opted_in_live_workflow_claim_projects_the_persisted_start_paren
 
 const COMMAND_WORKER: &str = "command-trace-worker";
 
-async fn command_registration(app: &Router, queue: &str) -> Value {
+async fn command_registration(app: &Router, queue: &str, protocol: &str) -> Value {
     let parameters = json!([{"name":"value","type":"int","required":true,"variadic":false,
         "default_available":false,"allows_null":false}]);
-    let (status, worker) = request(app, "POST", "/api/worker/register", json!({
+    let mut capabilities = vec!["workflow_updates"];
+    if protocol == "1.20" {
+        capabilities.push("cooperative_cancellation");
+    }
+    let (status, worker) = request_protocol(app, "POST", "/api/worker/register", json!({
         "worker_id":COMMAND_WORKER,"task_queue":queue,"runtime":"php","supported_workflow_types":["echo"],
-        "capabilities":["workflow_updates"],"workflow_command_contracts":{"echo":{
+        "capabilities":capabilities,"workflow_command_contracts":{"echo":{
             "signals":["finish"],"signal_contracts":[{"name":"finish","parameters":parameters}],
             "updates":["set"],"update_validators":[],"update_contracts":[{"name":"set","parameters":parameters}]
         }}
-    })).await;
+    }), protocol).await;
     assert_eq!(status, StatusCode::CREATED);
     assert!(worker["registration_token"].is_string());
     worker
@@ -322,7 +326,7 @@ async fn command_registration(app: &Router, queue: &str) -> Value {
 
 async fn command_poll(app: &Router, queue: &str, id: &str, worker: &Value, opt_in: bool) -> Value {
     let (status, answer) = trace_poll(app, json!({"worker_id":COMMAND_WORKER,"task_queue":queue,
-        "poll_request_id":id,"timeout_seconds":0,"registration_token":worker["registration_token"]}), opt_in).await;
+        "poll_request_id":id,"timeout_seconds":0,"registration_token":worker["registration_token"]}), opt_in, "1.19").await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     answer
 }
@@ -353,7 +357,7 @@ async fn an_opted_in_command_link_follows_its_grant_and_stays_out_of_portable_hi
     let runtime = database.open().await.unwrap().with_observability_context(true);
     let app = router(runtime.clone());
     let disabled = router(runtime.clone().with_observability_context(false));
-    let worker = command_registration(&app, "test").await;
+    let worker = command_registration(&app, "test", "1.19").await;
     let (status, started) = request(&app, "POST", "/api/workflows", json!({
         "workflow_id":"traced-commands","workflow_type":"echo","task_queue":"test",
         "input":envelope(Payload::Array(vec![])),
@@ -396,10 +400,10 @@ async fn an_opted_in_command_link_follows_its_grant_and_stays_out_of_portable_hi
         assert!(ordinary["task"].get("observability_links").is_none());
     }
 
-    let moved = command_registration(&app, "other").await;
+    let moved = command_registration(&app, "other", "1.19").await;
     let other = command_poll(&app, "other", "other-queue", &moved, true).await;
     assert_eq!(other["poll_status"], "empty");
-    let successor = command_registration(&app, "test").await;
+    let successor = command_registration(&app, "test", "1.19").await;
     let replacement = command_poll(&app, "test", "replacement", &successor, true).await;
     assert_eq!(replacement["task"]["task_id"], first["task"]["task_id"]);
     assert_eq!(replacement["task"]["workflow_task_attempt"], 2);
@@ -429,6 +433,86 @@ async fn an_opted_in_command_link_follows_its_grant_and_stays_out_of_portable_hi
         assert_eq!(status, StatusCode::OK, "{suffix}");
         let text = document.to_string();
         for excluded in [SIGNAL_PARENT, UPDATE_PARENT, OTHER_PARENT, "observability_links", "grant_incarnation_digest"] {
+            assert!(!text.contains(excluded), "leaked into {suffix}");
+        }
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn a_pending_cancellation_gets_its_own_link_on_a_new_lease() {
+    const WORKFLOW: &str = "traced-cancellation";
+    const SIGNAL_PARENT: &str = "00-11111111111111111111111111111111-1111111111111111-01";
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_observability_context(true);
+    let app = router(runtime.clone());
+    let disabled = router(runtime.clone().with_observability_context(false));
+    let worker = command_registration(&app, "test", "1.20").await;
+    let poll_body = |id: &str, registration: &Value| json!({"worker_id":COMMAND_WORKER,"task_queue":"test",
+        "poll_request_id":id,"timeout_seconds":0,"registration_token":registration["registration_token"]});
+    let started = start(&app, WORKFLOW).await;
+    let run = started["run_id"].as_str().unwrap();
+    let (status, opening) = trace_poll(&app, poll_body("opening", &worker), true, "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{opening}");
+    let complete = finish_task(&app, &opening["task"], json!([
+        {"type":"open_signal_wait","signal_name":"finish"},
+    ])).await;
+    assert_eq!(complete.0, StatusCode::OK, "{}", complete.1);
+    let (status, signal) = request(&app, "POST", &format!("/api/workflows/{WORKFLOW}/signal/finish"),
+        command_carrier(number(1), "signal-before-cancellation", SIGNAL_PARENT)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{signal}");
+    let (status, prior) = trace_poll(&app, poll_body("prior", &worker), true, "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{prior}");
+    assert_command_link(&prior, &signal, SIGNAL_PARENT);
+
+    let (status, cancellation) = request(&app, "POST", &format!("/api/workflows/{WORKFLOW}/request-cancellation"),
+        traced(json!({"reason":"caller requested cleanup","cleanup_timeout_seconds":120}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{cancellation}");
+    let (status, duplicate) = request(&app, "POST", &format!("/api/workflows/{WORKFLOW}/runs/{run}/request-cancellation"),
+        command_carrier(json!({"cleanup_timeout_seconds":60}), "unused", OTHER_PARENT)).await;
+    assert_eq!(status, StatusCode::OK, "{duplicate}");
+    assert_eq!(duplicate["duplicate"], true);
+    let pending = &cancellation["cancellation_request"];
+    assert_eq!(&duplicate["cancellation_request"], pending);
+    let (status, prior_retry) = trace_poll(&app, poll_body("prior", &worker), true, "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{prior_retry}");
+    assert_eq!(prior_retry["task"]["task_id"], prior["task"]["task_id"]);
+    assert_command_link(&prior_retry, &signal, SIGNAL_PARENT);
+
+    let successor = command_registration(&app, "test", "1.20").await;
+    let (status, fresh) = trace_poll(&app, poll_body("replacement", &successor), true, "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{fresh}");
+    let task = &fresh["task"];
+    assert_eq!(task["task_id"], prior["task"]["task_id"]);
+    assert_eq!(task["workflow_task_attempt"], 2);
+    assert_eq!(task["workflow_command_id"], signal["command_id"]);
+    assert_eq!(&task["cancellation_request"], pending);
+    let parent = format!("00-{TRACE_ID}-00f067aa0ba902b7-01");
+    assert_eq!(task["observability_links"], json!({"schema":"durable-workflow.trace-links","version":1,
+        "namespace":"default","run_id":run,"task_id":task["task_id"],"links":[
+            {"kind":"command","command_id":pending["request_id"],"context":{
+                "schema":"durable-workflow.trace-context","version":1,"carrier":{"traceparent":parent}
+            }}
+        ]}));
+    let (status, retry) = trace_poll(&app, poll_body("replacement", &successor), true, "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{retry}");
+    assert_eq!(retry["task"]["observability_links"], task["observability_links"]);
+    for (router, worker, opt_in) in [(&app, &worker, true), (&app, &successor, false), (&disabled, &successor, true)] {
+        let (status, ordinary) = trace_poll(router, poll_body("replacement", worker), opt_in, "1.20").await;
+        assert_eq!(status, StatusCode::OK, "{ordinary}");
+        assert_eq!(ordinary["task"]["task_id"], task["task_id"]);
+        assert!(ordinary["task"].get("observability_links").is_none());
+    }
+    for document in [cancellation, duplicate] {
+        assert!(!document.to_string().contains("traceparent"));
+    }
+    for suffix in ["history", "history/export"] {
+        let (status, document) = request(&app, "GET", &format!("/api/workflows/{WORKFLOW}/runs/{run}/{suffix}"), Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{document}");
+        let text = document.to_string();
+        assert!(text.contains(task["cancellation_request"]["request_id"].as_str().unwrap()));
+        for excluded in ["traceparent", "observability_links", "grant_incarnation_digest"] {
             assert!(!text.contains(excluded), "leaked into {suffix}");
         }
     }

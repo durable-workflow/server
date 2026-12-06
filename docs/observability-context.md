@@ -69,10 +69,11 @@ qualification before attempting that migration.
 ## Native trace origins and command links
 
 An authenticated Native runtime with `DW_OBSERVABILITY_CONTEXT_ENABLED=true`
-advertises the `start`, `signal`, and `update` operations and the `workflow` claim type in
+advertises the `start`, `signal`, `update`, and `cancel` operations and the `workflow` claim type in
 `worker_protocol.server_capabilities.observability_context`. The flag defaults
 to off. A client sends the same version 1 `observability_context` envelope
-on workflow start, signal, and update requests. The Native profile accepts a W3C version `00`
+on workflow start, signal, update, and cooperative `request-cancellation` requests.
+The Native profile accepts a W3C version `00`
 `traceparent` with nonzero trace and parent identifiers. It discards
 `tracestate` and baggage, and ignores malformed or oversized carriers. The
 maximum envelope size is 4,096 bytes.
@@ -90,11 +91,14 @@ It retains the original origin when a start returns an existing run. The
 origin stays outside command fingerprints, public history, portable exports,
 business payloads, and poll receipts.
 
-Native advertises `links_schema: durable-workflow.trace-links` for signal
-and update command links. An ordinary workflow poll that opts in when
+Native advertises `links_schema: durable-workflow.trace-links` for signal,
+update, and cooperative cancellation command links. An ordinary workflow poll that opts in when
 acquiring the task can return one link in `task.observability_links`.
-The link names the exact retained signal or update command that the task
-applies. Native stores its trace parent with the newly accepted command
+Match the link's `command_id` to `task.workflow_command_id` for signal and
+update links or to `task.cancellation_request.request_id` for a pending
+cancellation. If the same task carries a traced pending cancellation and a
+signal or update, the cancellation takes precedence for the one link.
+Native stores the trace parent with the newly accepted command
 and keeps it when a retried request returns the original command. A retry
 of the poll projects the same link while its granting lease and registration
 remain current. A claim acquired without this opt-in requires a new attempt
