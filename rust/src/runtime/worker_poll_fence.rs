@@ -59,6 +59,7 @@ pub(super) struct WorkerPollFence {
     /// The registration's active incarnation token, when native issued one.
     incarnation: Option<String>,
     routing: Value,
+    pub(super) workflow_turns: bool,
     process: BTreeMap<&'static str, Value>,
     updated_at: Option<i64>,
     last_heartbeat_at: Option<i64>,
@@ -139,6 +140,7 @@ impl WorkerPollFence {
         Ok(Self {
             incarnation: DB::optional_string(row, "incarnation_token")?,
             routing,
+            workflow_turns: manifest.as_ref().is_some_and(super::workflow_turns::supported),
             process: process_identity(DB::optional_document_row(row, "process_metrics")?),
             updated_at: DB::optional_instant(row, "updated_at")?.map(|at| at.timestamp()),
             last_heartbeat_at: DB::optional_instant(row, "last_heartbeat_at")?.map(|at| at.timestamp()),
@@ -179,7 +181,7 @@ impl WorkerPollFence {
             return Ok(false);
         }
         let current = Self::snapshot::<DB>(row)?;
-        if current.routing != self.routing {
+        if current.routing != self.routing || current.workflow_turns != self.workflow_turns {
             return Ok(false);
         }
         // A re-registration native accepted rotates the incarnation, which

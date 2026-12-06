@@ -69,7 +69,7 @@ const inRepository = (root, fn) => {
 test('marker names carry the workflow, the first parent and the tree, and nothing else', () => {
   const a = 'a'.repeat(40);
   const b = 'b'.repeat(40);
-  assert.equal(markerName('phpunit-feature', a, b), `tested-merge-phpunit-feature-${a}-${b}`);
+  assert.equal(markerName('server-parity', a, b), `tested-merge-server-parity-${a}-${b}`);
   for (const [key, base, tree] of [['', a, b], ['Bad Key', a, b], ['../x', a, b], ['k', 'a'.repeat(39), b],
     ['k', a, `${b}\n`], ['k', undefined, b], ['k', a, 'B'.repeat(40)]]) {
     assert.throws(() => markerName(key, base, tree), /Invalid/);
@@ -134,8 +134,8 @@ const head = 'c'.repeat(40);
 const tree = 'd'.repeat(40);
 const commit = 'e'.repeat(40);
 const merge = {commit, base, head, tree};
-const path = '.github/workflows/phpunit-feature.yml';
-const name = markerName('phpunit-feature', base, tree);
+const path = '.github/workflows/server-parity.yml';
+const name = markerName('server-parity', base, tree);
 const artifact = (overrides = {}) => ({name, expired: false, workflow_run: {id: 7, head_sha: head}, ...overrides});
 const run = (overrides = {}) => ({id: 7, event: 'pull_request', status: 'completed', conclusion: 'success', path,
   head_sha: head, repository: {id: ID}, head_repository: {id: ID}, ...overrides});
@@ -152,7 +152,7 @@ function api({artifacts = [artifact()], runs = {7: run()}, ok = true, throws = f
   return {requests, fetchImpl};
 }
 
-const ask = (fetchImpl, overrides = {}) => testedRun({key: 'phpunit-feature', workflowPath: path, merge,
+const ask = (fetchImpl, overrides = {}) => testedRun({key: 'server-parity', workflowPath: path, merge,
   mergeGroupHeadSha: commit, repository: 'durable-workflow/server', repositoryId: String(ID), token: 't', fetchImpl,
   ...overrides});
 
@@ -174,7 +174,7 @@ for (const [label, overrides] of [
   ['a failed run', {conclusion: 'failure'}],
   ['a cancelled run', {conclusion: 'cancelled'}],
   ['a run still in progress', {status: 'in_progress', conclusion: null}],
-  ['another workflow', {path: '.github/workflows/server-parity.yml'}],
+  ['another workflow', {path: '.github/workflows/public-boundary.yml'}],
   ['another pull request head', {head_sha: 'f'.repeat(40)}],
   ['a fork', {head_repository: {id: ID + 1}}],
   ['another repository', {repository: {id: ID + 1}}],
@@ -269,7 +269,7 @@ test('the check command runs the suite whenever it cannot prove the merge was te
         GITHUB_API_URL: 'https://127.0.0.1:9'},
       {MERGE_GROUP_HEAD_SHA: repo.head, GITHUB_REPOSITORY: 'o/r', GITHUB_REPOSITORY_ID: '1', RUNS_TOKEN: 't'},
     ]) {
-      const outcome = cli(repo.root, ['check', 'phpunit-feature', path], env);
+      const outcome = cli(repo.root, ['check', 'server-parity', path], env);
       assert.equal(outcome.status, 0, outcome.stderr);
       assert.equal(outcome.stdout, 'tested=false\n', JSON.stringify(env));
     }
@@ -278,57 +278,7 @@ test('the check command runs the suite whenever it cannot prove the merge was te
   }
 });
 
-test('PHPUnit Feature skips only the feature suite, only for a tested merge group', () => {
-  const text = workflow('phpunit-feature.yml');
-  const blocks = jobs(text);
-  const tested = blocks['tested-merge'];
-  assert.match(tested, /^ {4}permissions:\n {6}contents: read\n {6}actions: read$/m);
-  assert.match(tested, /fetch-depth: 2\n {10}persist-credentials: false/);
-  assert.match(tested, /sparse-checkout: \|\n {12}scripts\/ci\/tested-merge\.sh\n {12}scripts\/ci\/tested-merge\.mjs\n/);
-  assert.match(tested, /if: \$\{\{ github\.event_name == 'pull_request' \}\}\n {8}env:\n {10}PR_HEAD_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \}\}\n {8}run: bash scripts\/ci\/tested-merge\.sh record phpunit-feature \.github\/workflows\/phpunit-feature\.yml >> "\$GITHUB_OUTPUT"/);
-  assert.match(tested, /if: \$\{\{ github\.event_name == 'merge_group' \}\}\n {8}env:\n {10}MERGE_GROUP_HEAD_SHA: \$\{\{ github\.event\.merge_group\.head_sha \}\}\n {10}RUNS_TOKEN: \$\{\{ github\.token \}\}\n {8}run: bash scripts\/ci\/tested-merge\.sh check phpunit-feature \.github\/workflows\/phpunit-feature\.yml >> "\$GITHUB_OUTPUT"/);
-  // Only the tested-merge job may read Actions data.
-  assert.equal(text.match(/actions: read/g).length, 1);
-  assert.match(blocks.feature, /^ {4}needs: \[action-policy, tested-merge\]$/m);
-  assert.match(blocks.feature, /^ {4}if: \$\{\{ always\(\) && !cancelled\(\) && needs\.tested-merge\.outputs\.tested != 'true' \}\}$/m);
-  assert.match(blocks.qualification, /^ {4}needs: \[preflight, tested-merge, feature\]$/m);
-  // Repository contracts, the action policy and every other job always run
-  // on a group: no other job reads the decision.
-  const code = block => block.split('\n').filter(line => !/^\s*#/.test(line)).join('\n');
-  for (const id of Object.keys(blocks).filter(id => !['tested-merge', 'feature', 'qualification'].includes(id))) {
-    assert.doesNotMatch(code(blocks[id]), /needs\.tested-merge|tested-merge\.mjs/, id);
-  }
-});
-
-// The qualification gate, run as the workflow runs it.
-function qualify(env) {
-  const block = jobs(workflow('phpunit-feature.yml')).qualification;
-  const body = /run: \|\n((?: {10}.*\n)+)/.exec(block)[1].replace(/^ {10}/gm, '');
-  return spawnSync('bash', ['-c', body], {env: {PATH: process.env.PATH, ...env}, encoding: 'utf8'}).status;
-}
-
-test('the qualification gate accepts a skipped suite only for a tested merge group', () => {
-  const pass = {EVENT_NAME: 'merge_group', PREFLIGHT_RESULT: 'success', FEATURE_RESULT: 'skipped', TESTED_MERGE: 'true'};
-  assert.equal(qualify(pass), 0);
-  assert.equal(qualify({...pass, FEATURE_RESULT: 'success', TESTED_MERGE: ''}), 0);
-  assert.equal(qualify({...pass, EVENT_NAME: 'pull_request', FEATURE_RESULT: 'success', TESTED_MERGE: ''}), 0);
-  for (const overrides of [
-    {PREFLIGHT_RESULT: 'failure'},
-    {PREFLIGHT_RESULT: 'skipped'},
-    {TESTED_MERGE: ''},
-    {TESTED_MERGE: 'false'},
-    {EVENT_NAME: 'pull_request'},
-    {EVENT_NAME: 'push'},
-    {FEATURE_RESULT: 'failure'},
-    {FEATURE_RESULT: 'cancelled'},
-    {FEATURE_RESULT: 'failure', TESTED_MERGE: 'false'},
-  ]) {
-    assert.notEqual(qualify({...pass, ...overrides}), 0, JSON.stringify(overrides));
-  }
-});
-
 for (const [file, gateJob, markerSource] of [
-  ['phpunit-feature.yml', 'qualification', 'needs.tested-merge.outputs.marker'],
   ['server-parity.yml', 'result', 'needs.changes.outputs.marker'],
 ]) {
   test(`${file} records a marker only from a passing pull request run`, () => {

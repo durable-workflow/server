@@ -508,7 +508,11 @@ where
         // `PendingUpdateCloser::closeForTerminalRun`: updates already applied
         // but not completed stay with the predecessor and close there.
         Self::close_pending_updates(tx, &old, Some(task)).await?;
-        Self::create_task(tx, &next, &queue, "workflow", json!({})).await
+        let mut payload = json!({});
+        if DB::document_row(task, "payload")?[super::workflow_turns::CLAIM_ORDINAL].is_i64() {
+            payload[super::workflow_turns::ENROLLMENT] = json!(true);
+        }
+        Self::create_task(tx, &next, &queue, "workflow", payload).await
     }
 
     /// `applyContinueAsNew` for a child run: the continued run stays its

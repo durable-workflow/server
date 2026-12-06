@@ -1,0 +1,61 @@
+name: Published Go replay
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/published-go-replay.yml
+      - scripts/conformance/replay-go/**
+      - scripts/conformance/replay-published-artifacts.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version-marker:
+    name: Go version-marker replay
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      DW_JOB_RESOURCE_PREFIX: ${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Check installed upgrade and rollback
+        run: |
+          python3 scripts/conformance/replay-go/run.py \
+            --result-dir "$RUNNER_TEMP/go-version-marker"
+
+      - name: Retain portable histories and receipt
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: go-version-marker-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/go-version-marker/**/*.json
+          if-no-files-found: error
+          retention-days: 30
+
+  activity-reader:
+    name: Go retained activity reader
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      DW_JOB_RESOURCE_PREFIX: ${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Replay retained histories and check condition identity
+        run: |
+          python3 scripts/conformance/replay-go/activity_reader.py \
+            --result-dir "$RUNNER_TEMP/go-activity-reader"
+
+      - name: Retain original histories, Native control, and receipt
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: go-activity-reader-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/go-activity-reader/*.json
+          if-no-files-found: error
+          retention-days: 30

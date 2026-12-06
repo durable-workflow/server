@@ -1,0 +1,193 @@
+name: Native source
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      base_sha:
+        description: Full Git commit SHA to compare protocol and corpus changes against
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-source-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  action-policy:
+    name: Central action policy preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out candidate source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check out central action policy
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: durable-workflow/.github
+          ref: main
+          path: .central-action-policy
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+      - name: Bootstrap patched pip trust
+        uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
+      - name: Install hash-closed policy tooling
+        env:
+          PIP_USE_DEPRECATED: legacy-certs
+        run: >-
+          python -I -m pip --disable-pip-version-check install --require-hashes --no-deps
+          --only-binary=:all: -r .central-action-policy/qualification/requirements.lock
+      - name: Require centrally approved immutable action commits
+        run: >-
+          python -I .central-action-policy/scripts/qualification_policy.py validate
+          --policy .central-action-policy/qualification/policy.json
+          --target server
+          --workflow-directory .github/workflows
+
+  contracts:
+    name: Native source qualification
+    needs: action-policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || inputs.base_sha }}
+      RESOURCE_SCOPE: dw-openapi-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+    outputs:
+      needs_codec_proofs: ${{ steps.corpus.outputs.needs_codec_proofs }}
+    steps:
+      - name: Check out the candidate and comparison history
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+
+      - name: Bootstrap patched pip trust
+        uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
+
+      - name: Install source contract tools
+        env:
+          PIP_USE_DEPRECATED: legacy-certs
+        run: |
+          python -I -m pip install --only-binary :all: PyYAML==6.0.2
+          python -I -m pip install --no-deps --require-hashes --only-binary=:all: \
+            --requirement scripts/ci/native-sbom/source-test.requirements.txt
+
+      - name: Check queue, fixture and tool trust contracts
+        env:
+          DW_REQUIRE_CARGO_TRUST_TEST: "1"
+          DW_REQUIRE_COMPOSER_TRUST_TEST: "1"
+        run: |
+          node --test tests/Unit/MergeGroupTriggersTest.mjs tests/Unit/MergeQueueSonarTest.mjs \
+            tests/Unit/TestedMergeTest.mjs tests/Unit/ServerParityAggregateTest.mjs tests/Unit/ServerParityPartsTest.mjs
+          python -m unittest tests/Unit/Support/patched_pip_test.py \
+            tests/Unit/Support/cargo_trust_test.py tests/Unit/Support/cargo_lock_trust_test.py
+          python -m unittest tests/Unit/Support/composer_trust_test.py \
+            tests/Unit/Support/release_composer_audit_test.py tests/Unit/Support/sdk_composer_cache_test.py
+
+      - name: Check published PHP compatibility and recovery fixtures
+        run: |
+          node --test tests/Unit/PhpMaintenanceWindowTest.mjs tests/Unit/PatchCohortMaintenanceTest.mjs
+          python scripts/ci/test_command_key_legacy_fixture.py
+          python -I scripts/ci/test_command_key_upgrade_seed.py
+          python -m unittest discover -s tests/Unit/Support -p 'single_region_failover*test.py'
+          python -m unittest tests/Unit/Support/php_replay_published_test.py tests/Unit/Support/php_condition_wait_test.py
+
+      - name: Check bounded Native SBOM components
+        run: |
+          python -I -B tests/Unit/Support/native_sbom_archive_test.py
+          python -I -B tests/Unit/Support/native_sbom_policy_test.py
+          python -I -B tests/Unit/Support/native_sbom_scan_test.py
+
+      - name: Check the generated Helm and published image references
+        run: |
+          node scripts/ci/sync-source-release.mjs --check
+          node --test scripts/ci/test-source-release.mjs
+
+      - name: Require versioned worker OpenAPI evolution
+        run: bash scripts/ci/check-worker-openapi-reference.sh "$BASE_SHA"
+
+      - name: Run portable repository contracts without Laravel source
+        run: bash scripts/ci/portable-reference-contracts.sh
+
+      - name: Check regression corpus policy against the exact base
+        id: corpus
+        run: |
+          set -euo pipefail
+          report=$(mktemp)
+          trap 'unlink "$report"' EXIT
+          python scripts/ci/validate-regression-corpus.py --base-ref "$BASE_SHA" > "$report"
+          cat "$report"
+          needs_proofs=$(jq -r '.counts.codec.native_counterfactual_proofs
+            | if type == "number" then . > 0 else error("missing Native proof count") end' "$report")
+          printf 'needs_codec_proofs=%s\n' "$needs_proofs" >> "$GITHUB_OUTPUT"
+          python scripts/ci/test-regression-corpus-policy.py
+
+      - name: Remove the reference containers
+        if: always()
+        run: docker rm -f "$RESOURCE_SCOPE-parser" "$RESOURCE_SCOPE-contracts" >/dev/null 2>&1 || true
+
+  codec-counterfactual:
+    name: Native codec counterfactuals
+    needs: contracts
+    if: ${{ needs.contracts.outputs.needs_codec_proofs == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || inputs.base_sha }}
+    steps:
+      - name: Check out both source revisions
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+
+      - name: Replay the counterfactuals on exact source snapshots
+        run: >-
+          python scripts/ci/validate-regression-corpus.py --base-ref "$BASE_SHA"
+          --verify-native-counterfactual --fetch-native-dependencies
+
+  result:
+    name: Native source result
+    needs: [action-policy, contracts, codec-counterfactual]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      CONTRACTS_RESULT: ${{ needs.contracts.result }}
+      NEEDS_CODEC_PROOFS: ${{ needs.contracts.outputs.needs_codec_proofs }}
+      PROOFS_RESULT: ${{ needs.codec-counterfactual.result }}
+    steps:
+      - name: Require the central action policy result
+        env:
+          ACTION_POLICY_RESULT: ${{ needs.action-policy.result }}
+        run: test "$ACTION_POLICY_RESULT" = success
+      - name: Require every applicable Native source check
+        run: |
+          test "$CONTRACTS_RESULT" = success
+          if [[ "$NEEDS_CODEC_PROOFS/$PROOFS_RESULT" == true/success ]] ||
+            [[ "$NEEDS_CODEC_PROOFS/$PROOFS_RESULT" == false/skipped ]]; then
+            exit 0
+          fi
+          printf 'Unexpected Native codec proof result: %s/%s\n' "$NEEDS_CODEC_PROOFS" "$PROOFS_RESULT" >&2
+          exit 1

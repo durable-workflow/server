@@ -72,11 +72,15 @@ pub(super) fn bundle(template: &str, instance: &str, fixed: &[(&str, &str)], mut
     });
     let mut document: Value = serde_json::from_str(&text).unwrap();
     mutate(&mut document);
+    with_integrity(&mut document);
+    document
+}
+
+pub(super) fn with_integrity(document: &mut Value) {
     document.as_object_mut().unwrap().remove("integrity");
-    let checksum: String = Sha256::digest(canonical(&document).as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+    let checksum: String = Sha256::digest(canonical(document).as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
     document["integrity"] = json!({"canonicalization":"json-recursive-ksort-v1","checksum_algorithm":"sha256",
         "checksum":checksum,"signature_algorithm":null,"signature":null,"key_id":null});
-    document
 }
 
 pub(super) fn fresh_id() -> String {
@@ -167,6 +171,21 @@ impl TestDatabase {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn import_refuses_reserved_workflow_ids_before_writing() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    for instance in [".", ".."] {
+        let document = bundle("terminated", instance, &[], |_| {});
+        let (status, report) = import(&app, "default", &document).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{report}");
+        refused(&report, "workflow.instance_id_reserved", "single or double period");
+    }
+    runtime.close().await;
+    database.remove().await;
 }
 
 #[tokio::test]

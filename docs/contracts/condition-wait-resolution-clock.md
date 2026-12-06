@@ -81,6 +81,14 @@ its previous value. A timeout continues to use the existing condition-timeout
 clock rule. A wait without the policy, or a task created without a candidate,
 keeps the previous value when satisfied.
 
+When a signal task commits, Native can record `SignalApplied` using the
+handler declaration of the worker that leased it. This covers a run started
+before the worker registered and a signal that leaves the predicate false.
+The event uses the existing signal and command IDs. Older histories can have
+an application linked by `ConditionWaitSatisfied.workflow_signal_id`.
+`MessageCursorAdvanced` alone records cursor movement and cannot establish
+that a signal handler ran.
+
 On replay of history, an absent `condition_wait_resolution_clock` on
 `ConditionWaitSatisfied` preserves the prior portable value, as legacy history
 does. Present but invalid evidence makes portable time unavailable from that

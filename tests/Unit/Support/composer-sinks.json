@@ -18,61 +18,6 @@
       ]
     },
     {
-      "path": ".github/workflows/phpunit-feature.yml",
-      "line": "-lc 'set -eu; tar --no-same-owner -xf - -C /app; cp -a /app/workflow-package /workflow; php scripts/ci/prepare-release-workflow-composer-metadata.php; composer update durable-workflow/workflow --with-dependencies --minimal-changes --no-install --no-scripts --no-autoloader --no-interaction --no-progress --prefer-dist; composer install --no-interaction --no-progress --prefer-dist; git --version; vendor/bin/phpunit --version; git rev-parse --verify \"$CORPUS_BASE_REF^{commit}\"; php scripts/ci/check-worker-openapi-evolution.php \"$CORPUS_BASE_REF\"; php -d opcache.enable_cli=1 vendor/bin/phpunit tests/Feature tests/Unit/NativeReadyOriginSchemaTest.php tests/Unit/NativeStorageBindingSchemaTest.php tests/Unit/NativeScopedDispatchSchemaTest.php tests/Unit/NativePostgresScopedDispatchSchemaTest.php tests/Unit/WorkerProtocolOpenApiContractTest.php tests/Unit/NexusContractTest.php tests/Unit/NativePublishedComposeContractTest.php tests/Unit/PublishedServerAutoSelectionTest.php tests/Unit/CodecRegressionCorpusTest.php tests/Unit/PhpunitFeatureWorkflowContractTest.php tests/Unit/OpenApiDocumentEvolutionTest.php tests/Unit/NamespaceConformanceRunnerContractTest.php tests/Unit/NamespaceRuntimeContractTest.php tests/Unit/SchedulesConformanceRunnerContractTest.php tests/Unit/SchedulesRuntimeContractTest.php tests/Unit/ServerParitySdkDirectionResponseSummaryTest.php tests/Unit/ServerParitySdkQueryTransportTest.php tests/Unit/ServerParitySdkUpdateTransportTest.php tests/Unit/ServerParityLockPressureRetryTest.php tests/Unit/ServerParityManyUpdatesRetryTest.php tests/Unit/ServerParityReadyAgeRestartDiagnosticsTest.php tests/Unit/ServerParityLargeCommandBatchesProbeTest.php --no-progress --colors=never; vendor/bin/phpunit tests/Unit/ReleaseImageContinuationTest.php tests/Unit/ReleaseImageImmutabilityGuardTest.php --no-progress --colors=never; vendor/bin/phpunit tests/Unit/ReleaseImagePublishWorkflowContractTest.php --filter test_current_php_dependencies_are_audited_in_ci --no-progress --colors=never; python3 scripts/ci/validate-regression-corpus.py --base-ref \"$CORPUS_BASE_REF\" --verify-counterfactual'",
-      "count": 2,
-      "confinement": "Runs in the source-free corpus tool image. The feature step checks its system bundle, hashed directory and Composer selection before fresh source and dependency installation, on cold builds and cache hits.",
-      "guards": [
-        {
-          "type": "server-verify",
-          "line": "docker run --rm --network none --entrypoint server-verify-trust durable-workflow-server-corpus-validator final",
-          "distance": 87
-        },
-        {
-          "type": "server-verify",
-          "line": "docker run --rm --network none --entrypoint server-verify-trust durable-workflow-server-corpus-validator final",
-          "distance": 87
-        }
-      ]
-    },
-    {
-      "path": ".github/workflows/phpunit-feature.yml",
-      "line": "bash scripts/ci/run-composer.sh --rm -v \"$PWD:/app\" -w /app --",
-      "count": 1,
-      "confinement": "The Composer wrapper uses the pinned image with the fixed Brotli decoder and checked CA pair and retries transient archive downloads.",
-      "guards": [
-        {
-          "type": "composer-wrapper"
-        }
-      ]
-    },
-    {
-      "path": ".github/workflows/phpunit-feature.yml",
-      "line": "composer install --no-interaction --no-progress --prefer-dist",
-      "count": 1,
-      "confinement": "Runs in this repository's Server base image; `server-verify-trust final` checks its system bundle, hashed directory and Composer selection at build. (dw-server-prepared-local-base is `docker build --target base`.)",
-      "guards": [
-        {
-          "type": "server-base-build",
-          "line": "docker build --target base -t dw-server-prepared-local-base .",
-          "distance": 22
-        }
-      ]
-    },
-    {
-      "path": ".github/workflows/phpunit-feature.yml",
-      "line": "docker run --rm --user \"$(id -u):$(id -g)\" -e COMPOSER_HOME=/tmp/composer -v \"$PWD:/app:ro\" -w /app composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee audit --locked --no-interaction",
-      "count": 1,
-      "confinement": "Pinned Composer 2.10.3 image; PinnedComposerImageTest checks its CA store.",
-      "guards": [
-        {
-          "type": "pinned-reference",
-          "line": null,
-          "distance": null
-        }
-      ]
-    },
-    {
       "path": ".github/workflows/server-parity.yml",
       "line": "bash scripts/ci/run-composer.sh --rm -v \"$PWD:/source\" -w /source -- \\",
       "count": 12,
@@ -142,63 +87,6 @@
     {
       "path": ".github/workflows/server-perf.yml",
       "line": "-v \"$PWD:/app\" -w /app/benchmarks/capacity/v1/bindings/php composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee \\",
-      "count": 1,
-      "confinement": "Pinned Composer 2.10.3 image; PinnedComposerImageTest checks its CA store.",
-      "guards": [
-        {
-          "type": "pinned-reference",
-          "line": null,
-          "distance": null
-        }
-      ]
-    },
-    {
-      "path": ".github/workflows/server-perf.yml",
-      "line": "sh -lc 'tar -xf - -C /app && cp -a /app/workflow-package /workflow && php scripts/ci/prepare-release-workflow-composer-metadata.php && composer update durable-workflow/workflow --with-dependencies --minimal-changes --no-install --no-scripts --no-autoloader --no-interaction --no-progress --prefer-dist && composer install --no-interaction --no-progress --prefer-dist && vendor/bin/phpunit tests/Unit/BoundedGrowthPolicyTest.php tests/Unit/ServerPerfHarnessContractTest.php --colors=never'",
-      "count": 2,
-      "confinement": "Runs in the pinned Composer image of the preceding `docker run`; Pinned Composer 2.10.3 image; PinnedComposerImageTest checks its CA store.",
-      "guards": [
-        {
-          "type": "pinned-image",
-          "line": "| docker run --rm -i -w /app composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee \\",
-          "distance": 1
-        },
-        {
-          "type": "pinned-image",
-          "line": "| docker run --rm -i -w /app composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee \\",
-          "distance": 1
-        }
-      ]
-    },
-    {
-      "path": ".github/workflows/server-perf.yml",
-      "line": "| docker run --rm -i -w /app composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee \\",
-      "count": 1,
-      "confinement": "Pinned Composer 2.10.3 image; PinnedComposerImageTest checks its CA store.",
-      "guards": [
-        {
-          "type": "pinned-reference",
-          "line": null,
-          "distance": null
-        }
-      ]
-    },
-    {
-      "path": "Dockerfile",
-      "line": "&& composer update durable-workflow/workflow --no-dev --no-scripts --no-autoloader --prefer-dist --no-interaction --no-progress \\",
-      "count": 1,
-      "confinement": "Runs in the pinned Composer 2.10.3 build stage; PinnedComposerImageTest checks its CA store. With DW_CI_CA_SHA256 set, the same RUN first runs the central verifier against the authenticated bundle (.github#237).",
-      "guards": [
-        {
-          "type": "server-verify",
-          "line": "RUN server-verify-trust final \\",
-          "distance": 78
-        }
-      ]
-    },
-    {
-      "path": "Dockerfile",
-      "line": "FROM composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee AS composer",
       "count": 1,
       "confinement": "Pinned Composer 2.10.3 image; PinnedComposerImageTest checks its CA store.",
       "guards": [
@@ -395,19 +283,6 @@
           "type": "pinned-reference",
           "line": null,
           "distance": null
-        }
-      ]
-    },
-    {
-      "path": "scripts/ci/qualify-database-tls.sh",
-      "line": "compose run --rm --no-deps php sh -c 'sh scripts/ci/composer-trust-guard.sh && composer install --no-dev --no-scripts --no-interaction --no-progress --prefer-dist'",
-      "count": 1,
-      "confinement": "composer-trust-guard.sh runs first and refuses a withdrawn root in COMPOSER_CAFILE, or in the system bundle and hashed directory when no CA file is set.",
-      "guards": [
-        {
-          "type": "trust-guard",
-          "line": "compose run --rm --no-deps php sh -c 'sh scripts/ci/composer-trust-guard.sh && composer install --no-dev --no-scripts --no-interaction --no-progress --prefer-dist'",
-          "distance": 0
         }
       ]
     },

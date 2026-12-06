@@ -26,8 +26,11 @@
 //! only from the body, never from the URL.
 use super::bundle_verifier::{self, Decoded};
 use super::execution::Runtime;
+use super::history_export::Revision;
 use super::php_value::{self, Flags, Key, Php, PhpArray};
 use super::store::{id, now};
+use super::sdk_behavior_flags::ACTIVATED as SDK_BEHAVIOR_FLAGS_ACTIVATED;
+use super::workflow_turn_import::Projection;
 use super::{Result, refuse};
 use axum::http::StatusCode;
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -36,9 +39,17 @@ use std::collections::{HashMap, HashSet};
 
 pub(super) const IMPORT_SOURCE: &str = "embedded_v2";
 pub(super) const ENGINE_SOURCE: &str = "embedded_v2_import";
+pub(super) const PORTABLE_IMPORT_SOURCE: &str = "history_v3";
+pub(super) const PORTABLE_ENGINE_SOURCE: &str = "history_v3_import";
 const REPORT_SCHEMA: &str = "durable-workflow.v2.embedded-v2-import.report";
-const CONTRACT_VERSION: i64 = 2;
 const SOURCE_RUNTIME: &str = "embedded";
+
+fn import_source(revision: Revision) -> &'static str {
+    match revision {
+        Revision::Legacy => IMPORT_SOURCE,
+        Revision::WorkflowTurns => PORTABLE_IMPORT_SOURCE,
+    }
+}
 
 const RUN_STATUSES: &[&str] = &["pending", "running", "waiting", "cancelled", "terminated", "completed", "failed"];
 const TERMINAL_STATUSES: &[&str] = &["cancelled", "terminated", "completed", "failed"];
@@ -55,7 +66,7 @@ pub(super) const HISTORY_EVENT_TYPES: &[&str] = &[
     "ArchiveRequested", "WorkflowArchived", "ActivityScheduled", "ActivityStarted", "ActivityHeartbeatRecorded",
     "ActivityRetryScheduled", "ActivityCompleted", "ActivityFailed", "ActivityCancelled",
     "ActivityCancellationAcknowledged", "ActivityTimedOut", "FailureHandled", "SideEffectRecorded",
-    "VersionMarkerRecorded", "TimerScheduled", "TimerFired", "TimerCancelled", "SelectionResolved",
+    "VersionMarkerRecorded", SDK_BEHAVIOR_FLAGS_ACTIVATED, "TimerScheduled", "TimerFired", "TimerCancelled", "SelectionResolved",
     "SelectionOperationCancelled", "SearchAttributesUpserted", "MemoUpserted", "WorkflowTimedOut",
     "WorkflowTimeoutCleanupStarted", "WorkflowCompleted",
     "WorkflowFailed", "ParentClosePolicyApplied", "ParentClosePolicyFailed", "ParentCloseCancellationRequested",
@@ -226,12 +237,20 @@ pub(super) enum Request {
 /// Unlike PHP, native reads `signing_key` only from the body and refuses a
 /// request that puts one in the query string (Server #765). Access logs,
 /// tracing and client history keep URLs, and the key verifies the HMAC.
-pub(super) fn request(body: &[u8], query: &[(String, String)]) -> Request {
+pub(super) fn request(body: &[u8], query: &[(String, String)], revision: Revision) -> Request {
     // Any spelling PHP would read as the option (`signing_key[]` too).
     if query.iter().any(|(key, _)| key.starts_with("signing_key")) {
         return Request::KeyInQuery;
     }
-    let body = php_value::request_body(body);
+    let body = match revision {
+        Revision::Legacy => php_value::request_body(body),
+        // Revision 3 is a portable document. Empty strings and surrounding
+        // whitespace are part of its signed history and must survive intake.
+        Revision::WorkflowTurns => match php_value::decode(body) {
+            Some(Php::Array(document)) => document,
+            _ => return Request::Invalid,
+        },
+    };
     // Only the options are read, so only they are kept; a repeated
     // parameter's last value wins.
     let mut query_input = PhpArray::default();
@@ -322,7 +341,7 @@ fn finding(rule: &str, message: &str) -> Value {
 }
 
 /// `eligibility`, in PHP's order.
-fn eligibility(bundle: &PhpArray, integrity: &str, signature_verified: bool, summary: &Summary, options: &Options) -> Eligibility {
+fn eligibility(bundle: &PhpArray, integrity: &str, signature_verified: bool, summary: &Summary, options: &Options, revision: Revision) -> Eligibility {
     let root = Php::Array(bundle.clone());
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
@@ -349,8 +368,12 @@ fn eligibility(bundle: &PhpArray, integrity: &str, signature_verified: bool, sum
     } else if !truthy(summary.get("is_current_run")) {
         errors.push(finding("workflow.non_terminal_not_current", "Non-terminal embedded v2 imports must be the current run."));
     }
-    if text(summary.get("source_runtime")) != Some(SOURCE_RUNTIME) {
+    if revision == Revision::Legacy && text(summary.get("source_runtime")) != Some(SOURCE_RUNTIME) {
         errors.push(finding("workflow.source_runtime_unsupported", "Bundle workflow.source_runtime must be embedded."));
+    } else if revision == Revision::WorkflowTurns
+        && !matches!(text(summary.get("source_runtime")), Some(SOURCE_RUNTIME | "standalone_server"))
+    {
+        errors.push(finding("workflow.source_runtime_unsupported", "A portable bundle must come from an embedded or standalone workflow runtime."));
     }
     // Only non-scalar path elements count, so exported string paths pass.
     if !list(root.at(&["redaction", "paths"])).is_empty() {
@@ -358,7 +381,19 @@ fn eligibility(bundle: &PhpArray, integrity: &str, signature_verified: bool, sum
     }
     reject_unsupported_payload_codecs(&root, &mut errors);
     reject_open_leases(&root, &mut errors);
+    if revision == Revision::Legacy && list(bundle.get("history_events")).iter().any(|event| {
+        matches!(event.at(&["payload", "staged_workflow_patch"]), Some(Php::Bool(true)))
+    }) {
+        errors.push(finding("turns.revision_required", "Staged workflow decisions require a revision 3 portable history."));
+    }
+    if revision == Revision::Legacy && has_sdk_behavior_flags(bundle) {
+        errors.push(finding("turns.revision_required", "SDK behavior flag activations require a revision 3 portable history."));
+    }
     Eligibility { errors, warnings }
+}
+
+fn has_sdk_behavior_flags(bundle: &PhpArray) -> bool {
+    list(bundle.get("history_events")).iter().any(|event| text(event.get("type")) == Some(SDK_BEHAVIOR_FLAGS_ACTIVATED))
 }
 
 fn reject_payload_codec(codec: Option<&Php>, path: &str, errors: &mut Vec<Value>) {
@@ -741,6 +776,7 @@ pub(super) struct Prepared {
     eligibility: Eligibility,
     base: Map<String, Value>,
     memo_entries: Option<Vec<(String, Decoded)>>,
+    projection: Option<Projection>,
 }
 
 /// The configured `workflows.v2.history_export.signing_key`, trimmed.
@@ -753,12 +789,21 @@ fn configured_signing_key() -> Option<String> {
 }
 
 /// Summary, verification, eligibility and the report's base fields.
-pub(super) fn prepare(bundle: PhpArray, options: Options, namespace: &str) -> Prepared {
+fn prepare(bundle: PhpArray, options: Options, namespace: &str, revision: Revision, body: &[u8], mode: super::workflow_turns::Mode) -> Prepared {
     let summary = Summary::of(&bundle, namespace);
     let configured = configured_signing_key();
-    let verification = bundle_verifier::verify(&bundle, options.signing_key.as_deref(), configured.as_deref());
+    let verification = bundle_verifier::verify(&bundle, options.signing_key.as_deref(), configured.as_deref(), revision);
     let verified = verification.report["integrity"]["signature_verified"] == json!(true);
-    let eligibility = eligibility(&bundle, verification.status, verified, &summary, &options);
+    let mut eligibility = eligibility(&bundle, verification.status, verified, &summary, &options, revision);
+    let projection = if revision == Revision::WorkflowTurns && eligibility.errors.is_empty() {
+        match Projection::parse(body, mode) {
+            Ok(projection) => Some(projection),
+            Err(error) => {
+                eligibility.errors.push(finding(error.rule, error.message));
+                None
+            }
+        }
+    } else { None };
     let workflow = json!({
         "instance_id": summary.instance_id,
         "run_id": summary.run_id,
@@ -771,16 +816,19 @@ pub(super) fn prepare(bundle: PhpArray, options: Options, namespace: &str) -> Pr
         "dedupe_key": text(bundle.get("dedupe_key")),
     });
     let mut base = Map::new();
-    base.insert("schema".into(), json!(REPORT_SCHEMA));
+    base.insert("schema".into(), json!(match revision {
+        Revision::Legacy => REPORT_SCHEMA,
+        Revision::WorkflowTurns => "durable-workflow.v2.history-v3-import.report",
+    }));
     base.insert("schema_version".into(), json!(1));
-    base.insert("contract_version".into(), json!(CONTRACT_VERSION));
-    base.insert("source".into(), json!(IMPORT_SOURCE));
+    base.insert("contract_version".into(), json!(revision as i64));
+    base.insert("source".into(), json!(import_source(revision)));
     base.insert("dry_run".into(), json!(options.dry_run));
     base.insert("workflow".into(), workflow);
     base.insert("eligibility".into(), eligibility.json());
     base.insert("integrity".into(), verification.report);
     base.insert("rollback".into(), json!({"mode":"database_transaction","partial_import_behavior":"no_rows_committed_on_failure"}));
-    Prepared { bundle, options, summary, eligibility, base, memo_entries: verification.memo_entries }
+    Prepared { bundle, options, summary, eligibility, base, memo_entries: verification.memo_entries, projection }
 }
 
 fn report(base: &Map<String, Value>, status: &str, eligibility: Option<Value>, rows: &Rows, imported: Option<(&str, &str)>) -> Value {
@@ -830,6 +878,7 @@ pub(crate) struct TargetRefusal {
 pub(crate) enum ImportFailure {
     Refused(TargetRefusal),
     Failed(String),
+    AlreadyImported,
 }
 
 impl From<String> for ImportFailure {
@@ -989,6 +1038,8 @@ pub(crate) struct Plan {
     pub(super) memos: std::result::Result<Vec<MemoRow>, String>,
     /// The search attribute rows, or the importer's exception message.
     pub(super) attributes: std::result::Result<Vec<AttributeRow>, String>,
+    revision: Revision,
+    projection: Option<Projection>,
 }
 
 /// `writeMemos`' rows from the decoded entries: every non-empty key, its
@@ -1171,9 +1222,13 @@ fn encode_stored_envelope(envelope: &PhpArray) -> std::result::Result<String, St
 
 impl Runtime {
     /// `EmbeddedV2ImportController::store` once the gates have passed.
-    pub(crate) async fn import_embedded_v2(&self, body: &[u8], query: &[(String, String)]) -> Result<(StatusCode, Value)> {
-        let operation = || super::control_plane::Operation::ImportEmbeddedV2;
-        let (bundle, options) = match request(body, query) {
+    pub(super) async fn import_history(&self, body: axum::body::Bytes, query: &[(String, String)], revision: Revision) -> Result<(StatusCode, Value)> {
+        use super::control_plane::Operation;
+        let operation = || match revision {
+            Revision::Legacy => Operation::ImportEmbeddedV2,
+            Revision::WorkflowTurns => Operation::ImportHistoryV3,
+        };
+        let (bundle, options) = match request(&body, query, revision) {
             Request::Invalid => {
                 return Ok((StatusCode::UNPROCESSABLE_ENTITY, operation().response(json!({
                     "message": "Import request body must be a history-export bundle or {\"bundle\": ...}.",
@@ -1188,8 +1243,9 @@ impl Runtime {
             Request::Import(bundle, options) => (bundle, options),
         };
         let namespace = self.namespace_name();
+        let mode = self.workflow_turn_mode();
         // Canonical JSON, hashing and Avro decoding stay off the async workers.
-        let prepared = tokio::task::spawn_blocking(move || prepare(bundle, options, &namespace))
+        let prepared = tokio::task::spawn_blocking(move || prepare(bundle, options, &namespace, revision, &body, mode))
             .await
             .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "history_import_unavailable"))?;
         let empty = [0; 15];
@@ -1204,10 +1260,16 @@ impl Runtime {
         if !prepared.eligibility.errors.is_empty() {
             return Ok(answer("rejected", None, &empty, None));
         }
+        if revision == Revision::WorkflowTurns && !self.workflow_turn_mode().sdk_behavior_flags_fixture()
+            && has_sdk_behavior_flags(&prepared.bundle)
+        {
+            return Ok(answer("rejected", Some(prepared.eligibility.with_error("turns.sdk_behavior_flags_unavailable",
+                "This target does not support runnable SDK behavior flag histories.")), &empty, None));
+        }
         let run_id = prepared.summary.run_id.clone().unwrap_or_default();
         let dedupe_key = text(prepared.bundle.get("dedupe_key")).map(str::to_owned);
         if let Some(existing) = self.import_existing_run(&run_id).await? {
-            let same_bundle = existing.import_source.as_deref() == Some(IMPORT_SOURCE)
+            let same_bundle = existing.import_source.as_deref() == Some(import_source(revision))
                 && existing.dedupe_key.is_some()
                 && existing.dedupe_key == dedupe_key;
             // A run counts as already imported only in this namespace.
@@ -1217,9 +1279,13 @@ impl Runtime {
             return Ok(answer("rejected", Some(prepared.eligibility.with_error("target.run_id_conflict",
                 "A workflow run with this run_id already exists and was not imported from the same bundle.")), &empty, None));
         }
+        let instance_id = prepared.summary.instance_id.clone().unwrap_or_default();
+        if super::start_request::reserved_workflow_id(&instance_id) {
+            return Ok(answer("rejected", Some(prepared.eligibility.with_error("workflow.instance_id_reserved",
+                "Bundle workflow.instance_id cannot be a single or double period.")), &empty, None));
+        }
         // Core 2.15.12 (Server 2.11.8): an instance of another namespace is
         // refused before a dry run or a write, not left to the write's failure.
-        let instance_id = prepared.summary.instance_id.clone().unwrap_or_default();
         if let Some(namespace) = self.import_instance_namespace(&instance_id).await?
             && namespace != prepared.summary.namespace
         {
@@ -1253,11 +1319,15 @@ impl Runtime {
         let imported_at = now();
         let memos = memo_rows(&prepared.summary, prepared.memo_entries.clone());
         let attributes = attribute_rows(&prepared.summary);
-        let Prepared { summary, eligibility, base, .. } = prepared;
-        let plan = Plan { bundle: root, summary, import_id: import_id.clone(), imported_at, memos, attributes };
+        let Prepared { summary, eligibility, base, projection, .. } = prepared;
+        let plan = Plan { bundle: root, summary, import_id: import_id.clone(), imported_at, memos, attributes, revision, projection };
         let written = self.import_write(&plan).await;
         let answer = |status: &str, eligibility: Option<Value>, rows: &Rows, imported: Option<(&str, &str)>| {
-            let code = if status == "imported" { StatusCode::CREATED } else { StatusCode::UNPROCESSABLE_ENTITY };
+            let code = match status {
+                "imported" => StatusCode::CREATED,
+                "already_imported" => StatusCode::OK,
+                _ => StatusCode::UNPROCESSABLE_ENTITY,
+            };
             (code, operation().response(report(&base, status, eligibility, rows, imported)))
         };
         Ok(match written {
@@ -1267,6 +1337,7 @@ impl Runtime {
             }
             Err(ImportFailure::Refused(refusal)) => answer("rejected", Some(eligibility.with_error(refusal.rule, &refusal.message)), &empty, None),
             Err(ImportFailure::Failed(message)) => answer("rejected", Some(eligibility.with_error("target.write_failed", &message)), &empty, None),
+            Err(ImportFailure::AlreadyImported) => answer("already_imported", None, &empty, None),
         })
     }
 }
@@ -1340,11 +1411,39 @@ store_methods! {
         // Write transitions are serialized, so this judgement holds for the
         // rest of the transaction; a refusal drops it with nothing written.
         let target = Target::of(&plan.bundle, &plan.summary);
+        if plan.revision == Revision::WorkflowTurns
+            && Self::query("SELECT name FROM workflow_namespaces WHERE name=$1")
+                .bind(self.namespace.as_ref()).fetch_optional(&mut *tx).await.map_err(|error| error.to_string())?.is_none()
+        {
+            return Err(ImportFailure::Refused(TargetRefusal {
+                rule: "target.namespace_missing",
+                message: "The target namespace no longer exists.".into(),
+            }));
+        }
+        if plan.revision == Revision::WorkflowTurns
+            && let Some(existing) = Self::query("SELECT import_source,import_dedupe_key,namespace FROM workflow_runs WHERE id=$1")
+                .bind(&target.run_id).fetch_optional(&mut *tx).await.map_err(|error| error.to_string())?
+        {
+            let field = |name| DB::optional_string(&existing, name).map_err(|error| error.to_string());
+            if field("import_source")?.as_deref() == Some(PORTABLE_IMPORT_SOURCE)
+                && field("namespace")?.as_deref() == Some(self.namespace.as_ref())
+                && field("import_dedupe_key")?.as_deref() == text(plan.bundle.get("dedupe_key"))
+            {
+                return Err(ImportFailure::AlreadyImported);
+            }
+            return Err(ImportFailure::Refused(TargetRefusal {
+                rule: "target.run_id_conflict",
+                message: "A workflow run with this run_id already exists and was not imported from the same bundle.".into(),
+            }));
+        }
         let (refusal, live) = Self::import_target_refusal(&mut tx, &target, self.namespace.as_ref()).await?;
         if let Some(refusal) = refusal {
             return Err(ImportFailure::Refused(refusal));
         }
         let rows = Self::import_rows(&mut tx, plan, self.namespace.as_ref()).await?;
+        if let Some(projection) = &plan.projection {
+            Self::restore_workflow_turns(&mut tx, &target.run_id, projection).await.map_err(|error| error.to_string())?;
+        }
         // Workflow re-resolves after the write (durable-workflow/workflow#1356,
         // and #1361 for an imported live run):
         // run order plus lineage over the stored rows must still select the
@@ -1687,8 +1786,8 @@ store_methods! {
             .bind(history_sequence).bind(last_command_sequence).bind(message_cursor)
             .bind(DB::optional_time(wall(started))).bind(DB::optional_time(wall(closed)))
             .bind(DB::optional_time(archived.map(|stamp| stamp.utc))).bind(field("archive_command_id")).bind(field("archive_reason"))
-            .bind(DB::bind_time(progress.unwrap_or(imported).wall)).bind(IMPORT_SOURCE).bind(plan.import_id.as_str())
-            .bind(text(bundle.get("dedupe_key"))).bind(CONTRACT_VERSION).bind(DB::bind_time(imported.wall))
+            .bind(DB::bind_time(progress.unwrap_or(imported).wall)).bind(import_source(plan.revision)).bind(plan.import_id.as_str())
+            .bind(text(bundle.get("dedupe_key"))).bind(plan.revision as i64).bind(DB::bind_time(imported.wall))
             .bind(DB::bind_time(started.unwrap_or(imported).wall)).bind(DB::bind_time(progress.unwrap_or(imported).wall))
             .execute(&mut **tx).await.map_err(db)?;
         rows[row("workflow_runs")] += 1;
@@ -1810,9 +1909,24 @@ store_methods! {
             let repair_available = time(task.get("repair_available_at"))?;
             let created = available.unwrap_or_else(stamp_now);
             let updated = dispatched.or(available).unwrap_or_else(stamp_now);
+            let mut payload = document_or_empty(task.get("payload"));
+            if let Some(projection) = &plan.projection {
+                super::workflow_turns::remove_local_claim_fields(&mut payload);
+                if kind == "workflow" {
+                    if payload.as_array().is_some_and(Vec::is_empty) {
+                        payload = json!({});
+                    }
+                    if let Some(fields) = payload.as_object_mut() {
+                        fields.insert(super::workflow_turns::ENROLLMENT.into(), json!(true));
+                    }
+                    if let Some(wakes) = text(task.get("id")).and_then(|id| projection.group_wakes.get(id)) {
+                        super::workflow_turns::restore_group_wake_inputs(&mut payload, wakes);
+                    }
+                }
+            }
             Self::query("INSERT INTO workflow_tasks(id,workflow_run_id,namespace,task_type,status,payload,connection,queue,compatibility,available_at,leased_at,lease_owner,lease_expires_at,attempt_count,repair_count,last_dispatch_attempt_at,last_dispatched_at,last_dispatch_error,last_claim_failed_at,last_claim_error,repair_available_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)")
                 .bind(text(task.get("id")).map_or_else(id, str::to_owned)).bind(run_id).bind(namespace).bind(kind).bind(status)
-                .bind(DB::document(&document_or_empty(task.get("payload")))).bind(text(task.get("connection"))).bind(text(task.get("queue")))
+                .bind(DB::document(&payload)).bind(text(task.get("connection"))).bind(text(task.get("queue")))
                 .bind(text(task.get("compatibility"))).bind(DB::optional_time(wall(available))).bind(DB::optional_time(wall(leased)))
                 .bind(text(task.get("lease_owner"))).bind(DB::optional_time(wall(lease_expires)))
                 .bind(int(task.get("attempt_count")).unwrap_or(0)).bind(int(task.get("repair_count")).unwrap_or(0))
@@ -2022,29 +2136,40 @@ mod tests {
 
     #[test]
     fn the_controller_unwraps_bundles_and_reads_options_like_laravel() {
-        assert!(matches!(request(b"{}", &[]), Request::Invalid));
-        assert!(matches!(request(br#"{"bundle":{}}"#, &[]), Request::Invalid));
-        assert!(matches!(request(b"null", &[]), Request::Invalid));
-        let Request::Import(bundle, options) = request(br#"{"bundle":{"a":1},"dry_run":"yes","import_id":"  i-1  ","require_signature":"no","signing_key":" "}"#, &[]) else {
+        assert!(matches!(request(b"{}", &[], Revision::Legacy), Request::Invalid));
+        assert!(matches!(request(br#"{"bundle":{}}"#, &[], Revision::Legacy), Request::Invalid));
+        assert!(matches!(request(b"null", &[], Revision::Legacy), Request::Invalid));
+        let Request::Import(bundle, options) = request(br#"{"bundle":{"a":1},"dry_run":"yes","import_id":"  i-1  ","require_signature":"no","signing_key":" "}"#, &[], Revision::Legacy) else {
             panic!("an import");
         };
         assert!(bundle.contains("a") && options.dry_run && !options.require_signature);
         assert_eq!(options.import_id.as_deref(), Some("i-1"));
         assert_eq!(options.signing_key, None);
         // A string bundle leaves the whole body as the bundle.
-        let Request::Import(bundle, options) = request(br#"{"bundle":"x","import_id":12345}"#, &[("dry_run".into(), "1".into())]) else {
+        let Request::Import(bundle, options) = request(br#"{"bundle":"x","import_id":12345}"#, &[("dry_run".into(), "1".into())], Revision::Legacy) else {
             panic!("an import");
         };
         assert!(bundle.contains("import_id") && options.dry_run && options.import_id.is_none());
         // The signing key is read only from the body; in the URL it refuses
         // the request, in any spelling PHP would read.
-        let Request::Import(_, options) = request(br#"{"bundle":{"a":1},"signing_key":" k1 "}"#, &[("dry_run".into(), "1".into())]) else {
+        let Request::Import(_, options) = request(br#"{"bundle":{"a":1},"signing_key":" k1 "}"#, &[("dry_run".into(), "1".into())], Revision::Legacy) else {
             panic!("an import");
         };
         assert_eq!(options.signing_key.as_deref(), Some("k1"));
         for key in ["signing_key", "signing_key[]", "signing_key[0]"] {
-            assert!(matches!(request(br#"{"bundle":{"a":1}}"#, &[(key.into(), "k1".into())]), Request::KeyInQuery));
+            assert!(matches!(request(br#"{"bundle":{"a":1}}"#, &[(key.into(), "k1".into())], Revision::Legacy), Request::KeyInQuery));
         }
+    }
+
+    #[test]
+    fn portable_import_keeps_strings_covered_by_bundle_integrity() {
+        let document = br#"{"bundle":{"history_events":[{"payload":{"file":"","message":"  failed  "}}]},"signing_key":" key "}"#;
+        let Request::Import(bundle, options) = request(document, &[], Revision::WorkflowTurns) else {
+            panic!("a portable import");
+        };
+        assert_eq!(options.signing_key.as_deref(), Some("key"));
+        assert_eq!(bundle_verifier::canonical_json(&bundle),
+            r#"{"history_events":[{"payload":{"file":"","message":"  failed  "}}]}"#);
     }
 
     #[test]
@@ -2053,12 +2178,12 @@ mod tests {
             "payloads":{"codec":"json","output":{"codec":5}},"tasks":[{"status":"leased"}],"activities":[{"attempts":[{"status":"running"}]}]}"#);
         let summary = Summary::of(&body, "ns");
         let options = Options { dry_run: false, import_id: None, require_signature: true, signing_key: None };
-        let rules: Vec<String> = eligibility(&body, "warning", false, &summary, &options).errors.iter()
+        let rules: Vec<String> = eligibility(&body, "warning", false, &summary, &options, Revision::Legacy).errors.iter()
             .map(|error| error["rule"].as_str().unwrap().to_owned()).collect();
         assert_eq!(rules, ["bundle.signature_required", "workflow.instance_id_missing", "workflow.run_id_missing",
             "workflow.terminal_history_incomplete", "workflow.source_runtime_unsupported", "payload_codec.unsupported",
             "payload_codec.unsupported", "tasks.leased_task_present"]);
-        let messages = eligibility(&body, "ok", true, &summary, &options).errors;
+        let messages = eligibility(&body, "ok", true, &summary, &options, Revision::Legacy).errors;
         assert!(messages[5]["message"].as_str().unwrap().contains("at [payloads.output.codec] must be \"avro\"; found int."));
         assert_eq!(estimated_rows(&Php::Array(body))[row("workflow_tasks")], 1);
     }

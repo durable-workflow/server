@@ -640,7 +640,18 @@ where
         {
             return Ok(None);
         }
-        Self::coalesce_group_resume(tx, run_id, queue, payload, metadata).await
+        let grouped_activity = if tx.workflow_turn_enrollment.records_group_wakes()
+            && super::all_groups::records_activity_wake(metadata)
+        {
+            payload["activity_execution_id"].as_str().map(str::to_owned)
+        } else {
+            None
+        };
+        let task = Self::coalesce_group_resume(tx, run_id, queue, payload, metadata).await?;
+        if let (Some(id), Some(activity)) = (task.as_deref(), grouped_activity) {
+            Self::stamp_grouped_activity_wake(tx, run_id, id, &activity, metadata).await?;
+        }
+        Ok(task)
     }
 
     /// Wakes a parallel group immediately so the worker can evaluate an

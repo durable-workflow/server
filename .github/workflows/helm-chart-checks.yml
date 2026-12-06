@@ -207,26 +207,13 @@ jobs:
       - name: Exercise memo-transition image guard
         run: scripts/ci/helm-memo-transition-upgrade.sh
 
-      - name: Resolve locked workflow package authority
-        id: workflow
-        run: php scripts/ci/resolve-workflow-package-authority.php
-
       - name: Run kind smoke script
         env:
-          ACTIONS_SERVER_URL: ${{ github.server_url }}
-          WORKFLOW_PACKAGE_SOURCE: ${{ steps.workflow.outputs.source }}
-          WORKFLOW_PACKAGE_REF: ${{ steps.workflow.outputs.ref }}
-          WORKFLOW_PACKAGE_COMMIT: ${{ steps.workflow.outputs.commit }}
           K8S_HELM_SMOKE_KIND_NODE_IMAGE: ${{ env.KIND_NODE_IMAGE }}
           K8S_HELM_SMOKE_CLUSTER: ${{ env.HELM_CT_CLUSTER_NAME }}
           K8S_HELM_SMOKE_REUSE_CLUSTER: "1"
-          K8S_HELM_SMOKE_IMAGE: durableworkflow/server:helm-smoke-${{ github.run_id }}-${{ github.run_attempt }}
           K8S_HELM_SMOKE_ARTIFACT_DIR: ${{ runner.temp }}/helm-smoke
-        run: |
-          if [[ "$ACTIONS_SERVER_URL" != "https://github.com" ]]; then
-            export WORKFLOW_PACKAGE_QUALIFICATION_REF="$WORKFLOW_PACKAGE_COMMIT"
-          fi
-          scripts/helm-chart-kind-smoke.sh
+        run: scripts/helm-chart-kind-smoke.sh
 
       - name: Run native kind smoke script
         env:

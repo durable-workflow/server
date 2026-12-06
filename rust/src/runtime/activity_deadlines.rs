@@ -299,6 +299,10 @@ where
             }
             Err(error) => return Err(error),
         };
+        #[cfg(debug_assertions)]
+        if self.grouped_timeout_fixture.load(std::sync::atomic::Ordering::Relaxed) {
+            tx.workflow_turn_enrollment = super::workflow_turns::Enrollment::GroupedInputFixture;
+        }
         let retried = Self::time_out_activity(&mut tx, &run, &activity, kind, None).await?;
         tx.commit().await?;
         self.wake.notify_waiters();

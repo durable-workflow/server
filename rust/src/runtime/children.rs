@@ -479,7 +479,7 @@ where
         }
         Self::attach_workflow_contract(tx, &queue, workflow_type, None, &mut child_started).await?;
         Self::append(tx, &child_run, "WorkflowStarted", child_started, None, None).await?;
-        let child_task = Self::create_task(tx, &child_run, &queue, "workflow", json!({})).await?;
+        let child_task = Self::create_initial_workflow_task(tx, &child_run, &queue).await?;
         Self::query("UPDATE workflow_runs SET status='waiting' WHERE id=$1")
             .bind(&parent_run)
             .execute(&mut **tx)
@@ -744,7 +744,20 @@ where
             ChildParentResume::UpdateOnly => return Ok(()),
             ChildParentResume::Existing { id, status } => (id, status),
             ChildParentResume::New => {
-                let task = Self::create_task(tx, &parent_run, &DB::string(&parent,"queue")?, "workflow", json!({"workflow_wait_kind":"child","child_call_id":call_id,"child_workflow_run_id":child_run,"resume_source_kind":"child_workflow_run","resume_source_id":child_run,"workflow_sequence":sequence,"workflow_event_type":event_type,"open_wait_id":format!("child:{call_id}")})).await?;
+                let mut resume = json!({"workflow_wait_kind":"child","child_call_id":call_id,"child_workflow_run_id":child_run,
+                    "resume_source_kind":"child_workflow_run","resume_source_id":child_run,"workflow_sequence":sequence,
+                    "workflow_event_type":event_type,"open_wait_id":format!("child:{call_id}")});
+                if tx.workflow_turn_enrollment.records_child_inputs()
+                    && parallel.get("parallel_group_id").is_none()
+                    && DB::string(&parent, "status")? == "waiting"
+                {
+                    let last_end = Self::scalar("SELECT COALESCE(history_end_sequence,-1) FROM dw_workflow_turns WHERE workflow_run_id=$1 ORDER BY turn_sequence DESC LIMIT 1")
+                        .bind(&parent_run).fetch_optional(&mut **tx).await?;
+                    if last_end.is_some_and(|end| end >= 0) {
+                        resume[super::workflow_turns::CHILD_RESUME_EVENT] = json!(event_id);
+                    }
+                }
+                let task = Self::create_task(tx, &parent_run, &DB::string(&parent,"queue")?, "workflow", resume).await?;
                 (task, "ready".into())
             }
         };
@@ -902,7 +915,7 @@ where
         let queue = DB::string(failed, "queue")?;
         Self::attach_workflow_contract(tx, &queue, &workflow_type, None, &mut child_started).await?;
         Self::append(tx, &retry_run, "WorkflowStarted", child_started, None, None).await?;
-        let task = Self::create_task(tx, &retry_run, &queue, "workflow", json!({})).await?;
+        let task = Self::create_initial_workflow_task(tx, &retry_run, &queue).await?;
         if backoff > 0 {
             Self::query("UPDATE workflow_tasks SET available_at=$1,ready_origin_at=$2 WHERE id=$3")
                 .bind(DB::bind_time(available_at)).bind(DB::bind_time(available_at)).bind(&task).execute(&mut **tx).await?;

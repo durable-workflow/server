@@ -3,7 +3,7 @@ name: Merge queue Sonar
 # workflow_run uses the default-branch controller, never candidate workflow source.
 on:
   workflow_run:
-    workflows: [PHPUnit Feature]
+    workflows: [Native source]
     types: [completed]
 
 permissions:

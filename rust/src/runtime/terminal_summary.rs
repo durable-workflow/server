@@ -72,8 +72,12 @@ where
         // An embedded v2 import is a complete v2 history, projected as PHP's
         // `RunSummaryProjector` projects it, from the imported rows.
         let import_source = DB::optional_string(&run, "import_source")?;
-        let embedded_import = import_source.as_deref() == Some(super::workflow_import::IMPORT_SOURCE);
-        if DB::optional_instant(&run, "details_pruned_at")?.is_some() || (import_source.is_some() && !embedded_import) {
+        let import_engine = match import_source.as_deref() {
+            Some(super::workflow_import::IMPORT_SOURCE) => Some(super::workflow_import::ENGINE_SOURCE),
+            Some(super::workflow_import::PORTABLE_IMPORT_SOURCE) => Some(super::workflow_import::PORTABLE_ENGINE_SOURCE),
+            _ => None,
+        };
+        if DB::optional_instant(&run, "details_pruned_at")?.is_some() || (import_source.is_some() && import_engine.is_none()) {
             return Ok(());
         }
         // Test-only predecessors retain their original delete-before-read.
@@ -212,9 +216,9 @@ where
                 }
             }
         }
-        if embedded_import {
+        if let Some(engine) = import_engine {
             Self::query("UPDATE workflow_run_summaries SET engine_source=$1 WHERE id=$2")
-                .bind(super::workflow_import::ENGINE_SOURCE)
+                .bind(engine)
                 .bind(run_id)
                 .execute(&mut **tx)
                 .await?;

@@ -20,7 +20,9 @@ for image in "$@"; do
     [[ -n "$image" ]] || continue
     wait="$backoff"
     for ((attempt = 1; ; attempt++)); do
-        if docker pull --quiet "$image" >/dev/null; then
+        # Registry errors can include signed download URLs. Keep their paths and error details.
+        if docker pull --quiet "$image" 2>&1 >/dev/null \
+            | sed -E 's#(https?://[^[:space:]"?<>]+)\?[^[:space:]"<>]*#\1?[redacted]#g' >&2; then
             echo "pulled $image (attempt $attempt)"
             break
         fi

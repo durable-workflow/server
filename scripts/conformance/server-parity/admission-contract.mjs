@@ -54,6 +54,19 @@ export function checkAdmission(fixture, observation, workflowId) {
     const cluster = state.cluster?.worker_protocol;
     assert.equal(cluster?.version, '1.20', 'original advertised worker protocol');
     assert.ok(cluster.server_capabilities && typeof cluster.server_capabilities === 'object', 'original advertised capabilities');
+    const {
+      workflow_task_turns: turns, staged_workflow_patches: patches, plain_child_turn_inputs: childInputs,
+      ...baselineCapabilities
+    } = cluster.server_capabilities;
+    assert.deepStrictEqual(patches, turns, 'cluster advertises both workflow turn capabilities together');
+    const turnDescriptor = {supported: true, minimum_protocol_version: '1.24'};
+    if (turns !== undefined) {
+      assert.deepStrictEqual(turns, turnDescriptor, 'workflow turn capability descriptor');
+    }
+    if (childInputs !== undefined) {
+      assert.deepStrictEqual(childInputs, turnDescriptor, 'plain child input capability descriptor');
+      assert.deepStrictEqual(turns, turnDescriptor, 'plain child inputs require workflow turns');
+    }
     for (const [index, expected] of definition.requests.entries()) {
       const receipt = state.requests[index];
       for (const field of ['authorization', 'token', 'auth_token', 'request_headers']) assert.equal(receipt[field], undefined, 'admission receipts exclude credentials');
@@ -72,7 +85,7 @@ export function checkAdmission(fixture, observation, workflowId) {
       assert.deepStrictEqual(receipt.headers, worker ? {control: '', worker: '1.20'} : {control: '2', worker: ''}, 'correct admission response plane');
       if (worker) {
         assert.equal(body.protocol_version, '1.20', 'worker admission response version');
-        assert.deepStrictEqual(body.server_capabilities, cluster.server_capabilities, 'worker admission retains advertised capabilities');
+        assert.deepStrictEqual(body.server_capabilities, baselineCapabilities, 'worker admission retains capabilities for protocol 1.20');
         assert.equal(body.control_plane, undefined, 'worker response keeps its plane');
       } else {
         assert.equal(body.protocol_version, undefined, 'control response keeps its plane');

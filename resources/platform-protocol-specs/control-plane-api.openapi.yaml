@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.control-plane-api
-  version: "16"
+  version: "17"
   summary: Durable Workflow control-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the standalone Durable Workflow
@@ -311,6 +311,23 @@ paths:
       requestBody: { $ref: "#/components/requestBodies/JsonObject" }
       responses:
         "201": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        "409": { $ref: "#/components/responses/ControlPlaneError" }
+        "422": { $ref: "#/components/responses/ControlPlaneError" }
+  /workflows/import/history:
+    post:
+      tags: [workflows]
+      operationId: importTrackedWorkflowHistory
+      description: >
+        Native administrators can restore a complete revision 3 history
+        export after releasing live source leases. The bundle preserves
+        logical turns, applied inputs, and staged decisions. A ready
+        continuation receives a new lease.
+      parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }]
+      requestBody: { $ref: "#/components/requestBodies/JsonObject" }
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        "201": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        "403": { $ref: "#/components/responses/ControlPlaneError" }
         "409": { $ref: "#/components/responses/ControlPlaneError" }
         "422": { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}:
@@ -670,13 +687,28 @@ paths:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/WorkflowIdPath"
         - $ref: "#/components/parameters/RunIdPath"
+        - name: schema_version
+          in: query
+          required: false
+          schema: { type: integer, enum: [2, 3], default: 2 }
+          description: Native revision 3 preserves logical turns and applied inputs.
       responses:
         "200":
           description: History export bundle.
           content:
             application/json:
               schema:
-                $ref: "./history-export-bundle.schema.json"
+                oneOf:
+                  - $ref: "./history-export-bundle.schema.json"
+                  - type: object
+                    required: [schema, schema_version, workflow_task_turns, workflow_task_turn_inputs]
+                    additionalProperties: true
+                    properties:
+                      schema: { const: durable-workflow.v2.history-export }
+                      schema_version: { const: 3 }
+                      workflow_task_turns: { type: array, items: { type: object } }
+                      workflow_task_turn_inputs: { type: array, items: { type: object } }
+        "409": { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/runs/{runId}/{command}/{name}:
     post:
       tags: [workflows]
@@ -809,6 +841,46 @@ paths:
         - $ref: "#/components/parameters/TaskQueuePath"
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+  /task-queues/{taskQueue}/staged-workflow-patches:
+    parameters:
+      - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+      - $ref: "#/components/parameters/TaskQueuePath"
+    get:
+      tags: [task-queues]
+      operationId: listStagedWorkflowPatches
+      description: Native operators can read staged patches, readiness, and recorded actors while enrollment is paused.
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        "403": { $ref: "#/components/responses/ControlPlaneError" }
+    post:
+      tags: [task-queues]
+      operationId: stageWorkflowPatch
+      description: The authenticated Native operator stages the change ID on this queue in the resolved namespace.
+      requestBody: { $ref: "#/components/requestBodies/StagedWorkflowPatchChange" }
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        "403": { $ref: "#/components/responses/ControlPlaneError" }
+        "409":
+          $ref: "#/components/responses/ControlPlaneError"
+          description: workflow_turn_enrollment_disabled
+        "422": { $ref: "#/components/responses/ControlPlaneError" }
+  /task-queues/{taskQueue}/staged-workflow-patches/activate:
+    post:
+      tags: [task-queues]
+      operationId: activateStagedWorkflowPatch
+      description: A Native operator permanently activates a staged change after every live workflow poller declares it.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+        - $ref: "#/components/parameters/TaskQueuePath"
+      requestBody: { $ref: "#/components/requestBodies/StagedWorkflowPatchChange" }
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        "403": { $ref: "#/components/responses/ControlPlaneError" }
+        "404": { $ref: "#/components/responses/ControlPlaneError" }
+        "409":
+          $ref: "#/components/responses/ControlPlaneError"
+          description: workflow_turn_enrollment_disabled or staged_workflow_patch_unready
+        "422": { $ref: "#/components/responses/ControlPlaneError" }
   /task-queues/{taskQueue}/build-ids:
     get:
       tags: [task-queues]
@@ -1293,6 +1365,15 @@ components:
         value changed. Mutations to other schedules do not make the token stale.
       schema: { type: string, minLength: 1, maxLength: 8192 }
   requestBodies:
+    StagedWorkflowPatchChange:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [change_id]
+            properties:
+              change_id: { type: string, minLength: 1 }
     JsonObject:
       required: false
       content:

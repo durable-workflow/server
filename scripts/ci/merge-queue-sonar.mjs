@@ -10,9 +10,9 @@ export function queueIdentity(event, repositoryId, repositoryName) {
   if (!/^[1-9]\d*$/.test(String(repositoryId)) || repositoryName !== 'durable-workflow/server' ||
       event.repository?.id !== Number(repositoryId) || event.repository?.full_name !== repositoryName ||
       run?.repository?.id !== Number(repositoryId) || run?.head_repository?.id !== Number(repositoryId) ||
-      run?.name !== 'PHPUnit Feature' || run?.path !== '.github/workflows/phpunit-feature.yml' ||
+      run?.name !== 'Native source' || run?.path !== '.github/workflows/native-source.yml' ||
       run?.event !== 'merge_group' || run?.status !== 'completed' || run?.conclusion !== 'success') {
-    throw new Error('Expected a successful merge_group PHPUnit Feature run from this repository');
+    throw new Error('Expected a successful merge_group Native source run from this repository');
   }
   if (typeof run.head_sha !== 'string' || !/^[0-9a-f]{40}$/.test(run.head_sha) || /^0+$/.test(run.head_sha) ||
       typeof run.head_branch !== 'string' || !/^gh-readonly-queue\/main\/pr-[1-9]\d*-[0-9a-f]{40}$/.test(run.head_branch)) {

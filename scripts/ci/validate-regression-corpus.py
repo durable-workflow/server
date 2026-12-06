@@ -17,6 +17,7 @@ import sys
 import tempfile
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -42,6 +43,10 @@ PORTABLE_PHP_FIXTURE_GLOB = re.compile(
 )
 SERVER_CODEC_PROOF_SCHEMA = "durable-workflow.server-codec-counterfactual/v1"
 SERVER_CODEC_PROOF_GLOB = "tests/Fixtures/CodecRegressionProofs/*.json"
+NATIVE_CODEC_PROOF_SCHEMA = "durable-workflow.native-server-codec-counterfactual/v1"
+NATIVE_CODEC_PROOF_GLOB = "tests/Fixtures/NativeCodecRegressionProofs/*.json"
+NATIVE_CODEC_FIXTURE_PATH = re.compile(r"tests/Fixtures/CodecRegression/[a-z0-9][a-z0-9_-]*\.json")
+NATIVE_CODEC_BOUNDARY_PATH = re.compile(r"rust/src/(?:[a-z_][a-z0-9_]*/)*[a-z_][a-z0-9_]*\.rs")
 SERVER_CODEC_EXECUTOR_FILES = (
     "tests/Support/ServerCodecRegressionBoundary.php",
     "tests/Support/ServerCodecRegressionBoundaryV2.php",
@@ -51,6 +56,7 @@ SERVER_CODEC_EXECUTOR_FILES = (
     "tests/Support/ServerCodecRegressionFixtureExecutorV3.php",
     "tests/Support/ServerCodecRegressionLegacyRegistry.php",
 )
+PHP_SOURCE_ARCHIVE = "resources/release/retired-php-source.json"
 SERVER_CODEC_EXECUTOR_CLASS = "ServerCodecRegressionFixtureExecutor"
 SERVER_CODEC_EXECUTOR_METHOD = "exercise"
 SERVER_CODEC_BOUNDARY_PROXIES = {
@@ -298,7 +304,7 @@ class Evidence:
 class CounterfactualProof:
     path: str
     fixture: str
-    test: str
+    test: str | None
     boundaries: tuple[str, ...]
 
 
@@ -1822,7 +1828,10 @@ def _guarded_paths(
 
 
 def _proof_paths(files: Mapping[str, bytes]) -> set[str]:
-    return {path for path in files if _matches(path, SERVER_CODEC_PROOF_GLOB)}
+    return {
+        path for path in files
+        if _matches(path, SERVER_CODEC_PROOF_GLOB) or _matches(path, NATIVE_CODEC_PROOF_GLOB)
+    }
 
 
 def _php_code_tokens(
@@ -2016,10 +2025,39 @@ def _require_official_proof_adapter(content: bytes, path: str) -> None:
 def _require_server_codec_executor(
     policy: Mapping[str, Any],
     *,
+    root: Path,
+    base_ref: str | None,
     current_files: Mapping[str, bytes],
     base_files: Mapping[str, bytes],
 ) -> None:
     if policy.get("repository") != "server":
+        return
+    archive = current_files.get(PHP_SOURCE_ARCHIVE)
+    if PHP_SOURCE_ARCHIVE in base_files and archive != base_files[PHP_SOURCE_ARCHIVE]:
+        raise CorpusError("the historical PHP source reference is immutable")
+    if archive is not None:
+        if any(path.startswith("app/") or path in {"artisan", "composer.json", "composer.lock",
+                                                   ".github/workflows/phpunit-feature.yml"}
+               for path in current_files):
+            raise CorpusError("the retired PHP application and source workflow belong in the archive")
+        record = _json(archive, PHP_SOURCE_ARCHIVE)
+        revision = _string(record.get("revision"), f"{PHP_SOURCE_ARCHIVE}.revision")
+        if (set(record) != {"schema", "revision"}
+                or record["schema"] != "durable-workflow.server.retired-php-source/v1"
+                or re.fullmatch(r"[a-f0-9]{40}", revision) is None):
+            raise CorpusError("the PHP source archive requires one exact historical commit")
+        _run(["git", "merge-base", "--is-ancestor", revision, base_ref or "HEAD"], root)
+        paths = set(SERVER_CODEC_EXECUTOR_FILES)
+        for manifest in _proof_paths(current_files):
+            if not _matches(manifest, SERVER_CODEC_PROOF_GLOB):
+                continue
+            proof = _counterfactual_proof(_json(current_files[manifest], manifest), manifest)
+            if proof.test is not None:
+                paths.add(proof.test)
+        for path in sorted(paths):
+            retained = _run_bytes(["git", "show", f"{revision}:{path}"], root)
+            if path in base_files and base_files[path] != retained:
+                raise CorpusError(f"{path} must be preserved exactly at the PHP source archive revision")
         return
     for path in SERVER_CODEC_EXECUTOR_FILES:
         if path not in current_files:
@@ -2036,30 +2074,51 @@ def _require_server_codec_executor(
 def _counterfactual_proof(
     document: Mapping[str, Any], path: str
 ) -> CounterfactualProof:
-    required = {"$schema", "proof_schema", "fixture", "test", "boundaries"}
+    native = _matches(path, NATIVE_CODEC_PROOF_GLOB)
+    required = {"$schema", "proof_schema", "fixture", "boundaries"}
+    if not native:
+        required.add("test")
     if set(document) != required:
         raise CorpusError(f"{path} must contain exactly {sorted(required)}")
     _string(document["$schema"], f"{path}.$schema")
-    if document["proof_schema"] != SERVER_CODEC_PROOF_SCHEMA:
-        raise CorpusError(
-            f"{path} must declare proof_schema={SERVER_CODEC_PROOF_SCHEMA}"
-        )
+    proof_schema = NATIVE_CODEC_PROOF_SCHEMA if native else SERVER_CODEC_PROOF_SCHEMA
+    if document["proof_schema"] != proof_schema:
+        raise CorpusError(f"{path} must declare proof_schema={proof_schema}")
     fixture = _repository_path(document["fixture"], f"{path}.fixture")
-    test = _repository_path(document["test"], f"{path}.test")
-    if not test.startswith("tests/Feature/") or not test.endswith("Test.php"):
-        raise CorpusError(f"{path}.test must name a Feature PHPUnit test")
+    if native and not NATIVE_CODEC_FIXTURE_PATH.fullmatch(fixture):
+        raise CorpusError(f"{path}.fixture must name a portable CodecRegression fixture")
+    test = None
+    if not native:
+        test = _repository_path(document["test"], f"{path}.test")
+        if not test.startswith("tests/Feature/") or not test.endswith("Test.php"):
+            raise CorpusError(f"{path}.test must name a Feature PHPUnit test")
     boundaries = tuple(
         _repository_path(item, f"{path}.boundaries[]")
         for item in _list(document["boundaries"], f"{path}.boundaries", nonempty=True)
     )
     if len(boundaries) != len(set(boundaries)):
         raise CorpusError(f"{path}.boundaries contains duplicates")
+    if native and any(not NATIVE_CODEC_BOUNDARY_PATH.fullmatch(boundary)
+                      or boundary.endswith("_tests.rs") for boundary in boundaries):
+        raise CorpusError(f"{path}.boundaries must name production Rust source")
     return CounterfactualProof(
         path=path,
         fixture=fixture,
         test=test,
         boundaries=boundaries,
     )
+
+
+def _verify_proof_adapter(
+    proof: CounterfactualProof, current_files: Mapping[str, bytes], changed_paths: set[str]
+) -> None:
+    if proof.test is None:
+        if "rust" not in _json(current_files[proof.fixture], proof.fixture).get("bindings", []):
+            raise CorpusError(f"{proof.fixture} must name the rust binding for a Native proof")
+        return
+    if proof.test not in changed_paths or proof.test not in current_files:
+        raise CorpusError(f"{proof.path}.test must be added or changed with its guarded codec defect")
+    _require_official_proof_adapter(current_files[proof.test], proof.test)
 
 
 def _counterfactual_proofs(
@@ -2069,9 +2128,9 @@ def _counterfactual_proofs(
     changed_paths: set[str],
     new_fixture_paths: set[str],
     guarded_paths: set[str],
+    proof_glob: str = SERVER_CODEC_PROOF_GLOB,
 ) -> list[CounterfactualProof]:
-    proof_paths = _proof_paths(current_files)
-    added_proof_paths = proof_paths & added_paths
+    added_proof_paths = {path for path in added_paths if _matches(path, proof_glob)}
     proofs = [
         _counterfactual_proof(_json(current_files[path], path), path)
         for path in sorted(added_proof_paths)
@@ -2092,11 +2151,7 @@ def _counterfactual_proofs(
     claimed_boundaries: list[str] = []
     revertible_guarded_paths = guarded_paths - added_paths
     for proof in proofs:
-        if proof.test not in changed_paths or proof.test not in current_files:
-            raise CorpusError(
-                f"{proof.path}.test must be added or changed with its guarded codec defect"
-            )
-        _require_official_proof_adapter(current_files[proof.test], proof.test)
+        _verify_proof_adapter(proof, current_files, changed_paths)
         added_boundary_claims = set(proof.boundaries) & guarded_paths & added_paths
         if added_boundary_claims:
             raise CorpusError(
@@ -2123,6 +2178,70 @@ def _counterfactual_proofs(
             f"(missing={missing_boundaries}, duplicate={duplicate_boundaries})"
         )
     return proofs
+
+
+def _server_proofs(
+    *,
+    current_files: Mapping[str, bytes],
+    added_paths: set[str],
+    changed: set[str],
+    new_fixtures: set[str],
+    related_paths: set[str],
+) -> tuple[list[CounterfactualProof], list[CounterfactualProof]]:
+    native_paths = {path for path in related_paths if path.startswith("rust/src/")}
+    php_paths = related_paths - native_paths
+    runtime_boundaries = {SERVER_CODEC_PROOF_GLOB: php_paths, NATIVE_CODEC_PROOF_GLOB: native_paths}
+    fixture_sets = {}
+    for proof_glob, boundaries in runtime_boundaries.items():
+        if boundaries:
+            fixture_sets[proof_glob] = {
+                _counterfactual_proof(_json(current_files[path], path), path).fixture
+                for path in added_paths if _matches(path, proof_glob)
+            }
+        elif any(_matches(path, proof_glob) for path in added_paths):
+            raise CorpusError("a counterfactual proof must reproduce a guarded defect in its runtime")
+    if len(fixture_sets) == 1:
+        fixture_sets = {next(iter(fixture_sets)): new_fixtures}
+    elif set().union(*fixture_sets.values()) != new_fixtures:
+        raise CorpusError("new codec fixtures and counterfactual proofs must have the same inventory")
+    proofs = {}
+    for proof_glob, boundaries in runtime_boundaries.items():
+        if boundaries:
+            proofs[proof_glob] = _counterfactual_proofs(
+                current_files=current_files, added_paths=added_paths, changed_paths=changed,
+                new_fixture_paths=fixture_sets[proof_glob], guarded_paths=boundaries,
+                proof_glob=proof_glob,
+            )
+    return proofs.get(SERVER_CODEC_PROOF_GLOB, []), proofs.get(NATIVE_CODEC_PROOF_GLOB, [])
+
+
+def _verify_native_proofs(
+    root: Path, base: str, proofs: Sequence[CounterfactualProof], *, fetch_dependencies: bool
+) -> int:
+    if not proofs:
+        return 0
+    candidate = _run(["git", "rev-parse", "HEAD"], root).strip()
+    if _run(["git", "status", "--porcelain"], root).strip():
+        raise CorpusError("Native counterfactual checks require the exact committed candidate")
+    runner = "scripts/ci/replay-native-codec-counterfactual.py"
+    if _run_bytes(["git", "show", f"{base}:{runner}"], root) != (root / runner).read_bytes():
+        raise CorpusError("qualify changes to the Native proof runner before using it as evidence")
+    cargo_target = os.environ.get("CARGO_TARGET_DIR")
+    target_directory = (nullcontext(str(Path(cargo_target).resolve())) if cargo_target
+                        else tempfile.TemporaryDirectory(prefix="native-codec-proof-target-"))
+    with target_directory as target:
+        for proof in proofs:
+            arguments = [sys.executable, runner, "--base", base, "--candidate", candidate,
+                         "--fixture", proof.fixture, "--target-dir", target]
+            if fetch_dependencies:
+                arguments.append("--fetch")
+            for boundary in proof.boundaries:
+                arguments.extend(["--boundary", boundary])
+            result = subprocess.run(arguments, cwd=root, capture_output=True, text=True)
+            if result.returncode != 0:
+                raise CorpusError(f"Native counterfactual failed for {proof.path}: {_process_detail(result)}")
+            print(result.stdout.strip(), file=sys.stderr)
+    return sum(len(proof.boundaries) for proof in proofs)
 
 
 def _process_detail(result: subprocess.CompletedProcess[str]) -> str:
@@ -2519,6 +2638,8 @@ def validate(
     base_ref: str | None,
     *,
     verify_counterfactual: bool = False,
+    verify_native_counterfactual: bool = False,
+    fetch_native_dependencies: bool = False,
     phpunit_path: Path = Path("vendor/bin/phpunit"),
 ) -> dict[str, Any]:
     policy_file = (policy_path if policy_path.is_absolute() else root / policy_path).resolve()
@@ -2577,6 +2698,8 @@ def validate(
         base_evidence = _inventory(base_policy, base_files)
     _require_server_codec_executor(
         policy,
+        root=root,
+        base_ref=base_ref,
         current_files=current_files,
         base_files=base_files,
     )
@@ -2614,6 +2737,7 @@ def validate(
         base_count = sum(item.category == category_name for item in base_evidence)
         related = False
         proof_count = 0
+        native_proof_count = 0
         revision_verified = 0
         if base_ref and not ZERO_COMMIT.fullmatch(base_ref):
             category = _object(raw_category, f"categories.{category_name}")
@@ -2665,28 +2789,36 @@ def validate(
                     "provides corpus evidence"
                 )
             if category_name == "codec" and requires_growth:
-                proofs = _counterfactual_proofs(
+                php_proofs, native_proofs = _server_proofs(
                     current_files=current_files,
                     added_paths=added_paths,
-                    changed_paths=changed,
-                    new_fixture_paths=new_fixture_paths,
-                    guarded_paths=related_paths,
+                    changed=changed,
+                    new_fixtures=new_fixture_paths,
+                    related_paths=related_paths,
                 )
-                proof_count = len(proofs)
+                proof_count = len(php_proofs) + len(native_proofs)
+                native_proof_count = len(native_proofs)
                 if verify_counterfactual:
                     revision_verified = _verify_counterfactual_proofs(
                         root=root,
                         base_files=base_files,
                         current_files=current_files,
-                        proofs=proofs,
+                        proofs=php_proofs,
                         phpunit=phpunit,
                         compatibility_paths=category_review_required - related_paths,
                     )
+                if verify_native_counterfactual:
+                    revision_verified += _verify_native_proofs(
+                        root, base_ref, native_proofs, fetch_dependencies=fetch_native_dependencies,
+                    )
+            elif category_name == "codec" and any(_matches(path, NATIVE_CODEC_PROOF_GLOB) for path in added_paths):
+                raise CorpusError("a Native counterfactual proof needs a new fixture and guarded change")
         counts[category_name] = {
             "base": base_count,
             "current": current_count,
             "related_change": related,
             "counterfactual_proofs": proof_count,
+            "native_counterfactual_proofs": native_proof_count,
             "revision_verified": revision_verified,
             "review_required_paths": sorted(category_review_required),
         }
@@ -2707,6 +2839,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--policy", type=Path, default=Path("regression-corpus-policy.json"))
     parser.add_argument("--base-ref")
     parser.add_argument("--verify-counterfactual", action="store_true")
+    parser.add_argument("--verify-native-counterfactual", action="store_true")
+    parser.add_argument("--fetch-native-dependencies", action="store_true")
     parser.add_argument("--phpunit", type=Path, default=Path("vendor/bin/phpunit"))
     args = parser.parse_args(argv)
     try:
@@ -2715,6 +2849,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.policy,
             args.base_ref,
             verify_counterfactual=args.verify_counterfactual,
+            verify_native_counterfactual=args.verify_native_counterfactual,
+            fetch_native_dependencies=args.fetch_native_dependencies,
             phpunit_path=args.phpunit,
         )
     except (CorpusError, OSError) as error:

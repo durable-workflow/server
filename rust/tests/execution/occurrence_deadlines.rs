@@ -101,6 +101,35 @@ async fn setup(namespace: &str) -> (TestDatabase, Runtime, Router) {
     (database, runtime, app)
 }
 
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn tracked_ordered_timeout_uses_the_committed_condition_outcome() {
+    let namespace = "default";
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap()
+        .with_ordered_condition_wait_authoring(true).with_workflow_turn_recording();
+    let app = router(runtime.clone());
+    author(&app, namespace, "deadline-worker").await;
+    let run = namespaces::start_scoped(&app, namespace, "tracked-ordered-timeout").await;
+    let original = claim(&app, namespace).await;
+    let mut open = anchored("gate:0", 0, 0);
+    open["condition_wait_input_order"] = json!("durable_receipt_order");
+    assert_eq!(finish(&app, namespace, &original, json!([open])).await.0, StatusCode::OK);
+    let fired = wait_for_fire(&app, namespace, &run, 1).await;
+    let wake = claim(&app, namespace).await;
+    assert!(turn_inputs(&database).await.is_empty());
+    let commands = json!([{"type":"resolve_condition_wait","condition_wait_id":fired[0]["condition_wait_id"],"satisfied":false}]);
+    let (status, result) = finish(&app, namespace, &wake, commands).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let events = history(&app, namespace, &run).await;
+    let timer = events.iter().find(|event| event["event_type"] == "TimerFired").unwrap();
+    let outcome = events.iter().find(|event| event["event_type"] == "ConditionWaitTimedOut").unwrap();
+    assert_eq!(outcome["payload"]["timer_fired_sequence"], timer["sequence"]);
+    assert_eq!(turn_inputs(&database).await, [(outcome["sequence"].to_string(), "2".into())]);
+    runtime.close().await;
+    database.remove().await;
+}
+
 #[tokio::test]
 async fn authoring_is_bound_to_the_claim_and_can_be_disabled_while_a_wait_replays() {
     let namespace = "default";
@@ -398,13 +427,13 @@ async fn unhandled_signal_receipts_cannot_strand_an_ordered_timeout() {
 #[tokio::test]
 async fn a_successful_update_wakes_an_unordered_wait_without_another_signal() {
     let namespace = "default";
-    for application in ["satisfied", "unchanged", "failed"] {
+    for application in ["satisfied", "continues", "unchanged", "failed"] {
         let database = TestDatabase::new().await;
         let runtime = database.open().await.unwrap();
         let app = router(runtime.clone());
         let (status, body) = request(&app, "POST", "/api/worker/register", json!({
             "worker_id":"deadline-worker","task_queue":"test","runtime":"php",
-            "supported_workflow_types":["echo"],"capabilities":["workflow_updates"],
+            "supported_workflow_types":["echo"],"capabilities":["workflow_updates","condition_wait_update_settlement"],
             "workflow_command_contracts":{"echo":{"updates":["set"],"update_validators":[],
                 "update_contracts":[{"name":"set","parameters":[]}]}}
         })).await;
@@ -440,6 +469,37 @@ async fn a_successful_update_wakes_an_unordered_wait_without_another_signal() {
             let events = history(&app, namespace, &run).await;
             assert_eq!(payloads(&events, "UpdateApplied").len(), 1, "{events:?}");
             assert!(payloads(&events, "SignalReceived").is_empty());
+            if application == "continues" {
+                let accepted = events.iter().find(|event| event["event_type"] == "UpdateAccepted").unwrap();
+                let decision = json!({
+                    "type":"resolve_condition_wait", "condition_wait_id":evaluation["open_wait_id"],
+                    "satisfied":true, "input_receipt_sequence":accepted["sequence"],
+                });
+                let continuation = json!([decision, {"type":"start_timer","delay_seconds":1}]);
+                let (status, result) = finish(&app, namespace, &evaluation, continuation.clone()).await;
+                assert_eq!(status, StatusCode::OK, "{result}");
+                assert_eq!(result["run_status"], "waiting");
+                assert_eq!(finish(&app, namespace, &evaluation, continuation).await.0, StatusCode::OK);
+                let continued = history(&app, namespace, &run).await;
+                let outcome = payloads(&continued, "ConditionWaitSatisfied");
+                assert_eq!(outcome.len(), 1);
+                assert_eq!(outcome[0]["condition_wait_id"], evaluation["open_wait_id"]);
+                assert_eq!(outcome[0]["input_receipt_sequence"], accepted["sequence"]);
+                assert_eq!(&continued[events.len()..].iter().map(|event| event["event_type"].as_str().unwrap())
+                    .take(3).collect::<Vec<_>>(), &["ConditionWaitSatisfied", "TimerCancelled", "TimerScheduled"]);
+                wait_for_fire(&app, namespace, &run, 1).await;
+                let next = claim(&app, namespace).await;
+                assert_eq!(next["resume_source_kind"], "timer");
+                assert_eq!(next["workflow_sequence"], 2);
+                let (status, result) = finish(&app, namespace, &next, json!([
+                    {"type":"complete_workflow","result":envelope(Payload::Long(1))}
+                ])).await;
+                assert_eq!(status, StatusCode::OK, "{result}");
+                assert_eq!(result["run_status"], "completed");
+                runtime.close().await;
+                database.remove().await;
+                continue;
+            }
             let commands = if application == "satisfied" {
                 json!([{"type":"complete_workflow","result":envelope(Payload::Long(1))}])
             } else {

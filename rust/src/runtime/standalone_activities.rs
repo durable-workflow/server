@@ -14,16 +14,10 @@ use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 /// `StandaloneActivityHostType::WORKFLOW_TYPE`.
 pub(super) const HOST_TYPE: &str = "dw.standalone_activity";
 
-fn identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
-}
-
 /// `ActivityController::start`'s rules.
 const START_RULES: &laravel_rules::Rules = &[
-    ("activity_id", &[Rule::Nullable, Rule::String, Rule::Max(128), Rule::Pattern(identifier)]),
+    // The activity ID also identifies its host workflow instance.
+    ("activity_id", &[Rule::Nullable, Rule::String, Rule::Max(128), Rule::Pattern(super::start_request::workflow_id_pattern)]),
     ("activity_type", &[Rule::Required, Rule::String, Rule::Max(255)]),
     ("activity_class", &[Rule::Nullable, Rule::String, Rule::Max(255)]),
     ("task_queue", &[Rule::Nullable, Rule::String, Rule::Max(255)]),

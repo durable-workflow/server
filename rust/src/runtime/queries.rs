@@ -57,7 +57,8 @@ struct CheckedQueryPoll<'a> {
     proof: &'a str,
 }
 
-pub(super) const QUERY_WORKER_PROOF_SQL: &str = "SELECT w.worker_id,w.namespace,w.last_heartbeat_at,w.capabilities,w.build_id,w.workflow_definition_fingerprints,i.token,i.worker_id AS incarnation_worker_id,i.namespace AS incarnation_namespace FROM workflow_worker_registrations w JOIN dw_worker_registration_incarnations i ON i.worker_id=w.worker_id AND i.namespace=w.namespace AND i.status='active' WHERE w.namespace=$1 AND w.worker_id=$2 AND w.status='active' LIMIT 2";
+pub(super) const QUERY_WORKER_PROOF_SQL: &str = "SELECT w.worker_id,w.namespace,w.last_heartbeat_at,w.capabilities,w.capability_manifest,w.build_id,w.workflow_definition_fingerprints,i.token,i.worker_id AS incarnation_worker_id,i.namespace AS incarnation_namespace FROM workflow_worker_registrations w JOIN dw_worker_registration_incarnations i ON i.worker_id=w.worker_id AND i.namespace=w.namespace AND i.status='active' WHERE w.namespace=$1 AND w.worker_id=$2 AND w.status='active' LIMIT 2";
+const STAGED_PATCH_REFUSALS: &str = "_server_staged_patch_refusals";
 
 const LEASED_WORKFLOW_TASKS: &str = "SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='leased' AND (lease_expires_at IS NULL OR lease_expires_at>$2)";
 
@@ -1185,6 +1186,7 @@ where
             "receipt_expires_at",
             "terminal_receipt",
             "registration_incarnation",
+            STAGED_PATCH_REFUSALS,
             "legacy_refusal_at",
             "poll_request_id",
         ] {
@@ -1231,7 +1233,7 @@ where
         let owner = text(body, "worker_id")?;
         // The claim refuses a replaced, removed or stale registration, and
         // ends a poll a newer request from the same worker has replaced.
-        let Some((worker, _)) = Self::query_worker_registration(&mut *connection, self.namespace.as_ref(), owner, config)
+        let Some((worker, registration)) = Self::query_worker_registration(&mut *connection, self.namespace.as_ref(), owner, config)
             .await?.filter(|(_, current)| current == proof)
         else {
             return Ok(true);
@@ -1259,6 +1261,7 @@ where
             };
             let task: Value = serde_json::from_str(&DB::string(&row, "value")?)?;
             if Self::protected_query_worker(&task, &worker)?
+                && self.query_replay_projection(&mut read, &task, &worker, &registration).await?.is_some()
                 && Self::query_hold(&mut read, &task).await? != Some("workflow_task_leased")
             {
                 ready = true;
@@ -1353,9 +1356,9 @@ where
         if DB::string(&worker, "task_queue")? != queue {
             return Err(refuse(StatusCode::CONFLICT, "task_queue_mismatch"));
         }
-        if Self::query_worker_proof(&mut *read, self.namespace.as_ref(), owner, config).await?.is_none() {
+        let Some(proof) = Self::query_worker_proof(&mut *read, self.namespace.as_ref(), owner, config).await? else {
             return Err(super::worker_poll_fence::stale_claim());
-        }
+        };
         let capabilities = DB::optional_document_row(&worker, "capabilities")?.unwrap_or_default();
         let types = DB::document_row(&worker, "supported_workflow_types")?;
         if capabilities.as_array().is_some_and(|values| values.iter().any(|v| v == "query_tasks")) {
@@ -1379,7 +1382,10 @@ where
                 else { continue; };
                 // Rendering the history may change this in-memory candidate.
                 // The acceptance path owns every write and terminal receipt.
-                if !Self::query_delivery_history(&mut *read, &mut task).await? {
+                let Some(project_turns) = self.query_replay_projection(&mut read, &task, &worker, &proof).await? else {
+                    continue;
+                };
+                if !Self::query_delivery_history(&mut *read, &mut task, project_turns).await? {
                     continue;
                 }
                 let eligibility_digest = Some(Self::query_offer_digest(&task)?);
@@ -1501,6 +1507,9 @@ where
             {
                 continue;
             }
+            let Some(project_turns) = self.query_replay_projection(tx, &task, &worker, &proof).await? else {
+                continue;
+            };
             if self.query_has_live_lease(&mut **tx, &task, config).await? {
                 let existing_owner = task["lease_owner"].as_str().unwrap_or("");
                 // A live lease belongs to the poll request that claimed it. As in
@@ -1530,7 +1539,7 @@ where
                 }
                 continue;
             }
-            if !Self::query_delivery_history(tx, &mut task).await? {
+            if !Self::query_delivery_history(tx, &mut task, project_turns).await? {
                 Self::put_query(tx, &key, &task, authority::expiration(&task)?).await?;
                 continue;
             }
@@ -1626,7 +1635,32 @@ where
     /// `queryTaskPayload`: the history a claim delivers, read at claim time
     /// and never past the admitted cutoff or the run's current history. A run
     /// that grew past native's one bounded page fails the query instead.
-    async fn query_delivery_history(conn: &mut DB::Connection, task: &mut Value) -> Result<bool> {
+    async fn query_replay_projection(
+        &self, conn: &mut DB::Connection, task: &Value, worker: &DB::Row, proof: &str,
+    ) -> Result<Option<bool>> {
+        let run_id = text(task, "run_id")?;
+        let cutoff = task["history_cutoff_sequence"].as_i64().unwrap_or(DB::HISTORY_SEQUENCE_MAX);
+        let child_input = Self::has_child_turn_input_through(&mut *conn, run_id, cutoff).await?;
+        if !self.workflow_turn_mode.negotiates() {
+            return Ok((!child_input).then_some(false));
+        }
+        let owner = DB::string(worker, "worker_id")?;
+        if task[STAGED_PATCH_REFUSALS][&owner]["incarnation"] == proof {
+            return Ok(None);
+        }
+        let manifest = DB::optional_document_row(worker, "capability_manifest")?.unwrap_or(Value::Null);
+        if child_input && !super::workflow_turns::child_inputs_supported(&manifest) {
+            return Ok(None);
+        }
+        let project_turns = child_input || super::workflow_turns::staged_patches_supported(&manifest);
+        let replay_manifest = if project_turns { &manifest } else { &Value::Null };
+        if !Self::staged_patches_replayable_through(conn, run_id, replay_manifest, cutoff).await? {
+            return Ok(None);
+        }
+        Ok(Some(project_turns))
+    }
+
+    async fn query_delivery_history(conn: &mut DB::Connection, task: &mut Value, project_turns: bool) -> Result<bool> {
         let run_id = task["run_id"].as_str().unwrap_or_default().to_owned();
         let run = Self::query("SELECT id,workflow_instance_id,started_at,status,last_history_sequence FROM workflow_runs WHERE id=$1")
             .bind(&run_id)
@@ -1652,7 +1686,20 @@ where
                 "message":"The run's history is no longer retained."});
             return Ok(false);
         }
-        if !complete || serde_json::to_vec(&history)?.len() > SNAPSHOT_BYTES {
+        let mut bytes = serde_json::to_vec(&history)?.len();
+        let fields = task.as_object_mut().expect("native query task");
+        fields.shift_remove("workflow_task_turns");
+        fields.shift_remove("workflow_task_turn_inputs");
+        if project_turns {
+            let projection = Self::workflow_turn_projection_through(conn, &run_id, cutoff.unwrap_or(last)).await?;
+            if !projection.turns.is_empty() {
+                bytes = bytes.saturating_add(serde_json::to_vec(&projection.turns)?.len())
+                    .saturating_add(serde_json::to_vec(&projection.inputs)?.len());
+                task["workflow_task_turns"] = json!(projection.turns);
+                task["workflow_task_turn_inputs"] = json!(projection.inputs);
+            }
+        }
+        if !complete || bytes > SNAPSHOT_BYTES {
             task["status"] = json!("failed");
             task["failure"] = json!({"reason":"query_snapshot_exceeds_budget",
                 "message":"The run's history is larger than one query snapshot."});
@@ -1773,6 +1820,64 @@ where
         self.query_outcome(task_id, &body, failed, config, true, protected_result)
             .await?
             .ok_or_else(|| refuse(StatusCode::SERVICE_UNAVAILABLE, "query_outcome_unavailable"))
+    }
+
+    pub(super) async fn release_unsupported_query_patch(
+        &self, task_id: &str, body: &Value, config: &QueryTaskConfig,
+    ) -> Result<Value> {
+        use super::workflow_turns::{UNSUPPORTED_PATCH, unsupported_patch_report};
+        use subtle::ConstantTimeEq;
+
+        if !self.workflow_turn_mode.negotiates() {
+            return Err(refuse(StatusCode::CONFLICT, "staged_workflow_patches_not_negotiated"));
+        }
+        let (change_id, recorded_version, token) = unsupported_patch_report(body)?;
+        let owner = text(body, "lease_owner")?;
+        let invalid = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_query_task_attempt");
+        let attempt = body["query_task_attempt"].as_i64().filter(|attempt| *attempt >= 1).ok_or_else(invalid)?;
+        let cache_key = key(task_id)?;
+        let mut tx = self.begin().await?;
+        let row = Self::query(DB::QUERY_CACHE_GET).bind(&cache_key).fetch_optional(&mut *tx).await?
+            .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "query_task_not_found"))?;
+        let mut task = Self::cached_query(&row, task_id, self.namespace.as_ref())?;
+        let lost = || refuse(StatusCode::CONFLICT, "worker_registration_lost_authority");
+        let (registration, proof) = Self::query_worker_registration(&mut *tx, self.namespace.as_ref(), owner, config)
+            .await?.ok_or_else(lost)?;
+        let active = DB::string(&registration, "token")?;
+        if !bool::from(active.as_bytes().ct_eq(token.as_bytes())) {
+            return Err(lost());
+        }
+        let receipt = json!({"query_task_id":task_id,"query_task_attempt":attempt,
+            "outcome":"released","recorded":true,"reason":UNSUPPORTED_PATCH});
+        let release = json!({"incarnation":proof,"attempt":attempt,"change_id":change_id,"recorded_version":recorded_version});
+        if task["status"] == "pending" && task["query_task_attempt"] == attempt
+            && task[STAGED_PATCH_REFUSALS][owner] == release
+        {
+            return Ok(receipt);
+        }
+        if let Some(reason) = authority::claim_reason(&task, owner, attempt, authority::now()) {
+            return Err(authority::reject_reason(reason));
+        }
+        if task["registration_incarnation"] != proof {
+            return Err(lost());
+        }
+        let cutoff = task["last_history_sequence"].as_i64().ok_or_else(invalid)?;
+        if !task["workflow_task_turns"].is_array()
+            || !Self::has_staged_patch_marker(&mut tx, text(&task, "run_id")?, cutoff, change_id, recorded_version).await?
+        {
+            return Err(refuse(StatusCode::CONFLICT, "staged_workflow_patch_release_marker_mismatch"));
+        }
+        let fields = task.as_object_mut().expect("native query task");
+        fields.entry(STAGED_PATCH_REFUSALS).or_insert_with(|| json!({}))
+            .as_object_mut().ok_or_else(invalid)?.insert(owner.to_owned(), release);
+        fields.insert("status".into(), json!("pending"));
+        for field in ["lease_owner", "lease_expires_at", "registration_incarnation", "poll_request_id"] {
+            fields.shift_remove(field);
+        }
+        Self::put_query(&mut tx, &cache_key, &task, authority::expiration(&task)?).await?;
+        tx.commit().await?;
+        self.wake.notify_waiters();
+        Ok(receipt)
     }
 
     async fn query_outcome(

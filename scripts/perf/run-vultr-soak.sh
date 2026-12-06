@@ -46,8 +46,8 @@ if [[ ! "$CONCURRENCY" =~ ^[0-9]+$ ]] \
 fi
 
 if [[ -n "$PUBLISHED_SERVER_IMAGE" \
-  && ! "$PUBLISHED_SERVER_IMAGE" =~ ^durableworkflow/server@sha256:[0-9a-f]{64}$ ]]; then
-  echo "DW_PERF_PUBLISHED_SERVER_IMAGE must be an exact durableworkflow/server sha256 digest." >&2
+  && ! "$PUBLISHED_SERVER_IMAGE" =~ ^(durableworkflow/server|ghcr.io/durable-workflow/server)@sha256:[0-9a-f]{64}$ ]]; then
+  echo "DW_PERF_PUBLISHED_SERVER_IMAGE must be an exact published Server sha256 digest." >&2
   exit 2
 fi
 # The Octane variants were removed with their Dockerfiles, whose PECL and
