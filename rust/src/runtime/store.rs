@@ -2283,6 +2283,12 @@ where
         if let (Some(ordinal), Some(activity_id)) = (turn, payload["activity_execution_id"].as_str()) {
             Self::record_workflow_turn_activity(tx, run_id, ordinal, task_id, activity_id).await?;
         }
+        if let Some(ordinal) = turn
+            && tx.workflow_turn_enrollment.records_child_inputs()
+            && payload.get(super::workflow_turns::CHILD_RESUME_EVENT).is_some()
+        {
+            Self::record_workflow_turn_child(tx, run_id, ordinal, task_id, &payload).await?;
+        }
         if confirmation.is_some() && !clock::authorized(&payload) {
             return Err(clock::authoring_required());
         }
@@ -6748,7 +6754,7 @@ where
         let enrolled = match tx.workflow_turn_enrollment {
             Enrollment::Disabled => false,
             #[cfg(debug_assertions)]
-            Enrollment::Always => true,
+            Enrollment::Always | Enrollment::ChildInputFixture => true,
             Enrollment::ReadyCohort { stale_after } => {
                 let namespace = Self::run_tags(tx, run_id).await?.namespace;
                 let cohort = Self::live_workflow_poller_manifests(tx, &namespace, queue, stale_after).await?;

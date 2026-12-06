@@ -48,6 +48,91 @@ fn events<'a>(task: &'a Value, kind: &str) -> Vec<&'a Value> {
     task["history_events"].as_array().unwrap().iter().filter(|event| event["event_type"] == kind).collect()
 }
 
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_plain_child_terminal_event_is_applied_to_its_parent_turn_once() {
+    let source_db = TestDatabase::new().await;
+    let target_db = TestDatabase::new().await;
+    let source_runtime = source_db.open().await.unwrap().with_workflow_child_inputs();
+    let target_storage = target_db.open().await.unwrap();
+    let target_runtime = target_storage.clone().with_workflow_child_inputs();
+    let source = router(source_runtime.clone());
+    let target = router(target_runtime.clone());
+    let closed_gate = router(target_storage.with_workflow_turn_negotiation());
+    let register = async |app: &Router, worker: &str| {
+        let (status, body) = request_protocol(app, "POST", "/api/worker/register", json!({
+            "worker_id":worker,"task_queue":"test","runtime":"go","supported_workflow_types":["echo","child"],
+            "supported_activity_types":[],"capability_manifest":{
+                "local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
+                "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},
+                "sticky_execution":{"supported":false,"minimum_protocol_version":"1.18"},
+                "workflow_task_turns":{"supported":true,"minimum_protocol_version":"1.24"}
+            }
+        }), "1.20").await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    };
+    let claim = async |app: &Router, worker: &str, poll_id: &str| {
+        let (status, body) = request_protocol(app, "POST", "/api/worker/workflow-tasks/poll",
+            json!({"worker_id":worker,"task_queue":"test","timeout_seconds":0,"poll_request_id":poll_id}), "1.24").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["task"].is_object(), "{body}");
+        body["task"].clone()
+    };
+    let finish = async |app: &Router, task: &Value, commands: Value| {
+        let path = format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap());
+        let (status, body) = request_protocol(app, "POST", &path, completion(task, commands), "1.24").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    };
+    let workflow = "tracked-plain-child-parent";
+    register(&source, "source").await;
+    let parent = start(&source, workflow).await;
+    let first = claim(&source, "source", "start-parent").await;
+    let child_command = json!({"type":"start_child_workflow","workflow_type":"child",
+        "arguments":envelope(Payload::Array(vec![]))});
+    let child_result = envelope(Payload::Long(7));
+    let terminal = json!([{"type":"complete_workflow","result":child_result}]);
+    finish(&source, &first, json!([child_command])).await;
+    let child = claim(&source, "source", "run-child").await;
+    assert_ne!(child["run_id"], parent["run_id"]);
+    finish(&source, &child, terminal.clone()).await;
+
+    let route = format!("/api/workflows/{workflow}/runs/{}/history/export?schema_version=3", parent["run_id"].as_str().unwrap());
+    let (status, waiting) = request(&source, "GET", &route, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{waiting}");
+    assert_eq!(waiting["workflow_task_turn_inputs"], json!([]));
+    let result = waiting["history_events"].as_array().unwrap().iter()
+        .find(|event| event["type"] == "ChildRunCompleted").expect("the parent retained the child result");
+    let expected = json!({"history_sequence":result["sequence"],"turn_sequence":2});
+    let import_path = "/api/workflows/import/history";
+    let (status, rejected) = request(&closed_gate, "POST", import_path, json!({"bundle":waiting})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejected}");
+    workflow_import_fences::refused(&rejected, "turns.child_inputs_unavailable", "plain child input");
+    let (status, imported) = request(&target, "POST", import_path, json!({"bundle":waiting})).await;
+    assert_eq!(status, StatusCode::CREATED, "{imported}");
+
+    register(&target, "target").await;
+    let resumed = claim(&target, "target", "resumed-parent").await;
+    assert_eq!(resumed["run_id"], parent["run_id"]);
+    assert_eq!(resumed["workflow_task_pending_input"], expected);
+    assert_eq!(resumed["workflow_task_turn_inputs"], json!([]));
+    assert_eq!(claim(&target, "target", "resumed-parent").await, resumed);
+    assert_eq!(finish(&target, &resumed, terminal.clone()).await["recorded"], true);
+    assert_eq!(finish(&target, &resumed, terminal).await["recorded"], false);
+    let (status, completed) = request(&target, "GET", &route, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    assert_eq!(completed["history_complete"], true);
+    assert_eq!(completed["workflow_task_turn_inputs"], json!([expected]));
+
+    drop(closed_gate);
+    drop(target);
+    drop(source);
+    target_runtime.close().await;
+    source_runtime.close().await;
+    target_db.remove().await;
+    source_db.remove().await;
+}
+
 #[tokio::test]
 async fn a_started_child_gives_the_parent_a_fresh_turn_while_it_runs() {
     let database = TestDatabase::new().await;
