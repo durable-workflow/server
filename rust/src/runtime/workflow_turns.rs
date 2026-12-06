@@ -248,10 +248,36 @@ pub(super) struct InputApplication {
     pub(super) turn_sequence: i64,
 }
 
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+pub(super) enum GroupWakeEvent {
+    #[default]
+    Completed,
+    Failed,
+}
+
+impl GroupWakeEvent {
+    pub(super) fn from_history(kind: &str) -> Option<Self> {
+        match kind {
+            "ActivityCompleted" => Some(Self::Completed),
+            "ActivityFailed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
+    fn history_type(self) -> &'static str {
+        match self {
+            Self::Completed => "ActivityCompleted",
+            Self::Failed => "ActivityFailed",
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 pub(super) struct GroupWakeInput {
     pub(super) event_id: String,
     pub(super) history_sequence: i64,
+    #[serde(default)]
+    pub(super) event_type: GroupWakeEvent,
 }
 
 fn group_wake_inputs(payload: &Value) -> Result<Vec<GroupWakeInput>> {
@@ -687,19 +713,32 @@ where
     }
 
     pub(super) async fn stamp_grouped_activity_wake(
-        tx: &mut Transaction<'_, DB>, run_id: &str, task_id: &str, activity_id: &str,
+        tx: &mut Transaction<'_, DB>, run_id: &str, task_id: &str, activity_id: &str, metadata: &Value,
     ) -> Result<()> {
         let event = Self::query(DB::ACTIVITY_RESULT_EVENT_SQL)
             .bind(run_id).bind(activity_id).bind(activity_id)
             .fetch_one(&mut **tx).await?;
         let mismatch = || refuse(StatusCode::CONFLICT, "workflow_turn_group_wake_mismatch");
-        if DB::string(&event, "event_type")? != "ActivityCompleted" {
-            return Err(mismatch());
+        let kind = DB::string(&event, "event_type")?;
+        if kind == "ActivityTimedOut" {
+            return Ok(());
         }
-        let input = GroupWakeInput {
-            event_id: DB::string(&event, "id")?,
-            history_sequence: DB::number(&event, "sequence")?,
-        };
+        let wake = GroupWakeEvent::from_history(&kind).ok_or_else(mismatch)?;
+        let history_sequence = DB::number(&event, "sequence")?;
+        if matches!(wake, GroupWakeEvent::Failed) {
+            let group_id = metadata["parallel_group_path"][0]["parallel_group_id"]
+                .as_str().ok_or_else(mismatch)?;
+            let mut group = super::all_groups::AllHistory::default();
+            let rows = Self::query(DB::PARALLEL_GROUP_HISTORY_SQL)
+                .bind(run_id).bind(history_sequence).bind(group_id).fetch_all(&mut **tx).await?;
+            for row in rows {
+                group.activity_wake(&DB::string(&row, "event_type")?, &DB::document_row(&row, "payload")?)?;
+            }
+            if !group.activity_wake(&kind, &DB::document_row(&event, "payload")?)? {
+                return Ok(());
+            }
+        }
+        let input = GroupWakeInput { event_id: DB::string(&event, "id")?, history_sequence, event_type: wake };
         let task = Self::query("SELECT payload FROM workflow_tasks WHERE id=$1 AND workflow_run_id=$2 AND status='ready'")
             .bind(task_id).bind(run_id).fetch_optional(&mut **tx).await?.ok_or_else(mismatch)?;
         let mut payload = DB::document_row(&task, "payload")?;
@@ -740,7 +779,7 @@ where
             let applied_turn = Self::workflow_turn_input_application(tx, run_id, wake.history_sequence).await?;
             let outcome = ResumeOutcome {
                 event_id: wake.event_id,
-                event_type: "ActivityCompleted",
+                event_type: wake.event_type.history_type(),
                 history_sequence: wake.history_sequence,
                 applied_turn,
             };
