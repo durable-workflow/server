@@ -1388,6 +1388,7 @@ where
         limits: super::memo_limits::StructuralLimits,
         external: Option<&super::external_resolution::PreparedExternal>,
         bridge: Option<&super::bridge_adapters::BridgeKey<'_>>,
+        trace_parent: Option<&str>,
     ) -> Result<Value> {
         // The authenticated request's context; a direct call records only
         // the request id and signal name.
@@ -1409,13 +1410,13 @@ where
             ));
         }
         let attempt = self.signal_attempt(workflow_id, run_id, name, &body, &prepared, transition_codec.clone(),
-            &context, limits, external, bridge, None).await;
+            &context, limits, external, bridge, None, trace_parent).await;
         let Err(super::RuntimeError::ProtectedSignalValidation(target)) = attempt else {
             return attempt;
         };
         self.validate_protected_signal(workflow_id, name, prepared.arguments(), &target).await?;
         self.signal_attempt(workflow_id, run_id, name, &body, &prepared, transition_codec,
-            &context, limits, external, bridge, Some(&target)).await
+            &context, limits, external, bridge, Some(&target), trace_parent).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1425,6 +1426,7 @@ where
         external: Option<&super::external_resolution::PreparedExternal>,
         bridge: Option<&super::bridge_adapters::BridgeKey<'_>>,
         verified: Option<&super::signal_payloads::ProtectedSignalValidation>,
+        trace_parent: Option<&str>,
     ) -> Result<Value> {
         let mut tx = self.begin().await?;
         // The referenced object now belongs to the signal; a refusal rolls
@@ -1481,6 +1483,11 @@ where
             return Err(error);
         }
         let admitted = admitted?;
+        if let (Ok(receipt), Some(parent)) = (&admitted, trace_parent)
+            && let Some(command) = receipt["command_id"].as_str()
+        {
+            Self::retain_command_trace(&mut tx, command, parent).await?;
+        }
         // A refusal commits its durable rejection record.
         tx.commit().await?;
         let mut response = admitted?;
@@ -2813,6 +2820,18 @@ where
         pages: super::history_pages::HistoryPages,
         default_wait: u64,
     ) -> Result<Value> {
+        self.poll_with_trace_registration(body, kind, protocol_version, pages, default_wait, None).await
+    }
+
+    pub(super) async fn poll_with_trace_registration(
+        &self,
+        body: Value,
+        kind: &'static str,
+        protocol_version: &str,
+        pages: super::history_pages::HistoryPages,
+        default_wait: u64,
+        trace_registration: Option<&str>,
+    ) -> Result<Value> {
         // The poll's admission and replay reads share one budgeted probe
         // connection, so a poll admitted during a stall never takes the
         // connection held polls leave free (Server #1355).
@@ -2911,7 +2930,7 @@ where
                 && !self.poll_sweeps.is_due(super::poll_sweeps::Kind::Receipts, self.poll_sweep_config.interval));
             let (current, mut claimed) = match (&poll_request, first_activity_fence) {
                 (Some(request), _) if first_probe => {
-                    match self.replay_or_claim(&body, kind, protocol_version, page, request, fence.as_ref(), claim_until).await? {
+                    match self.replay_or_claim(&body, kind, protocol_version, page, request, fence.as_ref(), claim_until, trace_registration).await? {
                         FirstProbe::Replayed(answer) => return replayed_poll(answer, encoding),
                         FirstProbe::Claimed(claimed) => (true, claimed),
                     }
@@ -2922,7 +2941,7 @@ where
                     let claimed = if !current {
                         Err(super::worker_poll_fence::stale_claim())
                     } else if ready || self.poll_sweeps.is_due(super::poll_sweeps::Kind::Receipts, self.poll_sweep_config.interval) {
-                        self.claim(&body, kind, protocol_version, page, None, Some(fence), claim_until).await
+                        self.claim(&body, kind, protocol_version, page, None, Some(fence), claim_until, None).await
                     } else {
                         Ok(None)
                     };
@@ -2973,7 +2992,7 @@ where
                     let claimed = if !current {
                         Err(super::worker_poll_fence::stale_claim())
                     } else if first_probe || ready {
-                        self.claim(&body, kind, protocol_version, page, poll_request.as_ref(), fence.as_ref(), claim_until).await
+                        self.claim(&body, kind, protocol_version, page, poll_request.as_ref(), fence.as_ref(), claim_until, trace_registration).await
                     } else {
                         Ok(None)
                     };
@@ -2988,7 +3007,7 @@ where
                 && matches!(claimed, Ok(None))
                 && self.recover_abandoned_workflow_leases(text(&body, "task_queue")?).await?
             {
-                claimed = self.claim(&body, kind, protocol_version, page, poll_request.as_ref(), fence.as_ref(), claim_until).await;
+                claimed = self.claim(&body, kind, protocol_version, page, poll_request.as_ref(), fence.as_ref(), claim_until, trace_registration).await;
             }
             let claimed = match claimed {
                 // A fenced poll records stale_worker_registration like any
@@ -3199,6 +3218,7 @@ where
         Ok(ordered)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn claim(
         &self,
         body: &Value,
@@ -3208,11 +3228,12 @@ where
         poll_request: Option<&super::workflow_poll_requests::WorkflowPollRequest>,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
         until: tokio::time::Instant,
+        trace_registration: Option<&str>,
     ) -> Result<Option<Value>> {
         // A held poll's claim is a budgeted background transition (Server
         // #1355): it never holds the connection held polls leave free.
         let (queued, mut connection) = self.queue_budgeted_transition(Some(until)).await?;
-        let claimed = self.claim_on(connection.get(), queued, body, kind, protocol_version, page, poll_request, fence).await;
+        let claimed = self.claim_on(connection.get(), queued, body, kind, protocol_version, page, poll_request, fence, trace_registration).await;
         connection.finish().await;
         claimed
     }
@@ -3228,6 +3249,7 @@ where
         page: Option<i64>,
         poll_request: Option<&super::workflow_poll_requests::WorkflowPollRequest>,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
+        trace_registration: Option<&str>,
     ) -> Result<Option<Value>> {
         let mut tx = self.begin_on(connection, queued).await?;
         #[cfg(debug_assertions)]
@@ -3240,6 +3262,7 @@ where
             None => None,
         };
         tx.activity_delivery_admission = kind == "activity" && registration.is_some();
+        tx.command_trace_grant = super::observability_context::granting_incarnation_digest(fence, trace_registration);
         let claimed = self.claim_with_registration(&mut tx, body, kind, protocol_version, page, poll_request, registration).await?;
         tx.commit().await?;
         Ok(claimed)
@@ -3248,6 +3271,7 @@ where
     /// One first workflow probe: replay and claim while holding the same
     /// transition lock. A refused claim rolls back to the already-validated
     /// binding, retaining the old refusal and committed binding behavior.
+    #[allow(clippy::too_many_arguments)]
     async fn replay_or_claim(
         &self,
         body: &Value,
@@ -3257,10 +3281,11 @@ where
         request: &super::workflow_poll_requests::WorkflowPollRequest,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
         until: tokio::time::Instant,
+        trace_registration: Option<&str>,
     ) -> Result<FirstProbe> {
         // A budgeted background transition, as `claim` is (Server #1355).
         let (queued, mut connection) = self.queue_budgeted_transition(Some(until)).await?;
-        let probed = self.replay_or_claim_on(connection.get(), queued, body, kind, protocol_version, page, request, fence).await;
+        let probed = self.replay_or_claim_on(connection.get(), queued, body, kind, protocol_version, page, request, fence, trace_registration).await;
         connection.finish().await;
         probed
     }
@@ -3276,6 +3301,7 @@ where
         page: Option<i64>,
         request: &super::workflow_poll_requests::WorkflowPollRequest,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
+        trace_registration: Option<&str>,
     ) -> Result<FirstProbe> {
         let worker_id = text(body, "worker_id")?;
         let queue = text(body, "task_queue")?;
@@ -3291,6 +3317,7 @@ where
             };
             Some(row)
         } else { None };
+        tx.command_trace_grant = super::observability_context::granting_incarnation_digest(fence, trace_registration);
         let saved = tx.poll_savepoint().await?;
         let claimed = match self.claim_with_registration(&mut tx, body, kind, protocol_version, page, Some(request), registration).await {
             Ok(claimed) => {
@@ -4045,10 +4072,14 @@ where
                     .bind(DB::bind_time(leased_at)).bind(&run_id).bind(&task_id).execute(&mut **tx).await?;
             }
             tx.summary_changed(&run_id);
+            let workflow_id = DB::string(&run, "workflow_instance_id")?;
+            if kind == "workflow" {
+                Self::grant_command_trace(tx, &task_id, attempt, &run_id, &workflow_id, &task_payload).await?;
+            }
             // Published PHP keeps the admitted run pending until commands
             // change its state; the poll and description must agree.
-            let mut claim = json!({"task_id": task_id, "workflow_id": DB::string(&run,"workflow_instance_id")?,
-                "run_id": run_id, "workflow_instance_id": DB::string(&run,"workflow_instance_id")?, "workflow_run_id": run_id,
+            let mut claim = json!({"task_id": task_id, "workflow_id": workflow_id,
+                "run_id": run_id, "workflow_instance_id": workflow_id, "workflow_run_id": run_id,
                 "workflow_type": DB::string(&run,"workflow_type")?, "namespace": self.namespace.as_ref(), "payload_codec": "avro",
                 "queue": queue, "task_queue": queue, "lease_owner": worker_id, "lease_expires_at": super::cooperative::timestamp(expires)});
             super::ready_age::annotate(&mut claim, kind, ready_origin, leased_at);

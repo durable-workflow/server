@@ -464,6 +464,7 @@ async fn finish(connection: &mut MySqlConnection, run: &Run<'_>) -> Result<()> {
     mysql::ensure_namespace_activity_defaults(connection, run.flavor).await?;
     mysql::ensure_workflow_turns(connection, run.flavor).await?;
     mysql::ensure_run_trace_origins(connection, run.flavor).await?;
+    mysql::ensure_command_trace_parents(connection, run.flavor).await?;
     mysql::ensure_command_intents(connection, run.flavor).await?;
     mysql::ensure_dispatch_summary(connection, run.flavor).await?;
     mysql::ensure_external_storage_bindings(connection, run.flavor).await?;

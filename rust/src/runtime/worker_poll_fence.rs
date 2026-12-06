@@ -147,11 +147,15 @@ impl WorkerPollFence {
         })
     }
 
-    pub(super) fn owns_offer_registration(&self, supplied: &str) -> bool {
+    pub(super) fn owns_incarnation(&self, supplied: &str) -> bool {
         use subtle::ConstantTimeEq;
         supplied.len() == 32
             && supplied.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
             && self.incarnation.as_ref().is_some_and(|token| bool::from(token.as_bytes().ct_eq(supplied.as_bytes())))
+    }
+
+    pub(super) fn owns_offer_registration(&self, supplied: &str) -> bool {
+        self.owns_incarnation(supplied)
             && self.routing["capabilities"].as_array().is_some_and(|values| values.iter().any(|value| value == "task_delivery_offers"))
     }
 

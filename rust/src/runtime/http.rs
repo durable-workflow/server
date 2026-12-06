@@ -1931,10 +1931,10 @@ async fn signal_current(
     Path((workflow_id, name)): Path<(String, String)>,
     Json(super::memo_json::StartBody(mut body)): Json<super::memo_json::StartBody>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    super::observability_context::take(&mut body);
+    let trace_parent = runtime.take_command_trace_parent(&mut body);
     let context = signal_context(&request, &body, &workflow_id, &name);
     let response = runtime
-        .signal(&workflow_id, None, &name, body, Some(context))
+        .signal_with_trace(&workflow_id, None, &name, body, Some(context), trace_parent.as_deref())
         .await
         .map_err(|error| {
             super::control_plane::Operation::Signal(&name).refusal(error, &workflow_id, None)
@@ -1978,10 +1978,10 @@ async fn update_current(
     Path((workflow_id, name)): Path<(String, String)>,
     Json(super::memo_json::StartBody(mut body)): Json<super::memo_json::StartBody>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    super::observability_context::take(&mut body);
+    let trace_parent = runtime.take_command_trace_parent(&mut body);
     let context = update_context(&request, &body, &workflow_id, &name);
     let (status, result) = runtime
-        .update_workflow(&workflow_id, None, &name, body, Some(context))
+        .update_workflow(&workflow_id, None, &name, body, Some(context), trace_parent.as_deref())
         .await
         .map_err(|error| super::control_plane::Operation::Update(&name).refusal(error, &workflow_id, None))?;
     Ok((status, Json(result)))
@@ -2003,10 +2003,10 @@ async fn update_run(
     Path((workflow_id, run_id, name)): Path<(String, String, String)>,
     Json(super::memo_json::StartBody(mut body)): Json<super::memo_json::StartBody>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    super::observability_context::take(&mut body);
+    let trace_parent = runtime.take_command_trace_parent(&mut body);
     let context = update_context(&request, &body, &workflow_id, &name);
     let (status, result) = runtime
-        .update_workflow(&workflow_id, Some(&run_id), &name, body, Some(context))
+        .update_workflow(&workflow_id, Some(&run_id), &name, body, Some(context), trace_parent.as_deref())
         .await
         .map_err(|error| {
             super::control_plane::Operation::Update(&name).refusal(error, &workflow_id, Some(&run_id))
@@ -2020,10 +2020,10 @@ async fn signal_run(
     Path((workflow_id, run_id, name)): Path<(String, String, String)>,
     Json(super::memo_json::StartBody(mut body)): Json<super::memo_json::StartBody>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    super::observability_context::take(&mut body);
+    let trace_parent = runtime.take_command_trace_parent(&mut body);
     let context = signal_context(&request, &body, &workflow_id, &name);
     let response = runtime
-        .signal(&workflow_id, Some(&run_id), &name, body, Some(context))
+        .signal_with_trace(&workflow_id, Some(&run_id), &name, body, Some(context), trace_parent.as_deref())
         .await
         .map_err(|error| {
             super::control_plane::Operation::Signal(&name).refusal(
@@ -2866,7 +2866,7 @@ async fn poll_workflow(
     } else {
         None
     };
-    let mut answer = runtime.poll_workflow_tasks(body, protocol).await.map_err(worker_refusal)?;
+    let mut answer = runtime.poll_workflow_tasks(body, protocol, registration.as_deref()).await.map_err(worker_refusal)?;
     if let Some(registration) = registration {
         runtime.project_trace_origin(&mut answer, &registration).await;
     }
