@@ -57,3 +57,31 @@ covers the published fields and cross-SDK classification.
 1. Extend the existing `application_failure_with_avro_details` fixture with immediate `ledger.storage_busy` and then `ledger.connection_reset`. Put only the first nested type in the Server retry policy. The outer `ledger.limit_exceeded` report remains retryable and produces one retry. The next report sets the top-level stop flag and produces one terminal failure. Assert the ordered pairs, exact Avro bytes, original outer values and those two attempt outcomes.
 2. Compare the retry and terminal events, public history, the applying worker's history and a cold replay using a published receiving SDK distinct from the producer. Export and import using the existing integrity and open-lease gates. Re-export and replay on the qualified target. Assert that cause strings and order, the outer exception, the Avro detail, and all attempt counts match.
 3. Include an absent-list legacy control and an early read with an older worker. A legacy producer and an unaware server exchange the existing v1 shape. An older reader receives no cause-bearing task, and a target that cannot preserve the chain refuses live import or replay. Exercise wrong entry shape, count and byte overflow, an unsupported discovery version, and legacy history replay. Use the PHP, Python, Rust and Go pairwise fixture roster to qualify any reader admitted by the final capability.
+
+## Published history revision controls
+
+The compatibility probe captured complete v2 and v3 histories from published
+Native 3.40.0. Each prospective copy changes only `schema_version` to the test
+value 4 and recomputes the integrity checksum. The payloads and turn data remain
+identical. The v2 baseline has SHA-256
+`ec6ec2eedc6758967ade7eb47c5b6362458f21916c283c620155ad202308badd`.
+The v3 baseline has SHA-256
+`29966b3ea09e750e092b145add556c715774899af745679694221fe2a4f4ba49`.
+The test value is a probe and the revision assignment remains open.
+
+| Installed path | Original control | Prospective revision |
+| --- | --- | --- |
+| PHP Workflow 2.49.0 history reconstruction and integrity verifier | Accept v2 | Reject for the unsupported revision |
+| PHP SDK 3.47.0 export client with an explicit v2 request | Accepts the v2 response | Rejects the response revision mismatch |
+| PHP SDK 3.47.0 export client with its default request | Returns the v2 response | Returns the response body with revision 4. The Workflow reader still rejects that body. |
+| Python 2.40.0 integrity verifier | Accepts v2 and v3 | Rejects both prospective copies with `bundle.schema_version_unsupported` |
+| Python 2.40.0 public `Replayer.replay` | Replays v2. Refuses the v3 bundle as tracked history. | Replays both prospective copies to completion. The v3-derived copy bypasses the exact revision-3 dispatch check. |
+| Rust 5.9.0 `WorkflowHistory::from_export` | Replays v2. Refuses v3 because it contains logical turns. | Replays the v2-derived copy to completion. Refuses the v3-derived copy because it still contains logical turns. |
+| Rust 5.9.0 `WorkflowHistory::from_tracked_export` | Replays v3 | Rejects both prospective copies because tracked replay requires revision 3 |
+| PHP Workflow 2.49.0 embedded importer and Native 3.40.0 embedded-v2 importer | The embedded v2 control passes a dry run | Both refuse before writing with `bundle.schema_version_unsupported` |
+| Native 3.40.0 portable history importer | The v3 control passes a dry run | Refuses before writing with `bundle.schema_version_unsupported` |
+
+An explicit revision is useful at the verified import and replay boundaries.
+Compatibility also needs a guard for the permissive untracked paths. Choose an
+export admission strategy with the SDK owners and qualify installed legacy
+readers before enabling cause authoring. [Cross-SDK decision](https://github.com/durable-workflow/server/issues/1477#issuecomment-7458922937)
