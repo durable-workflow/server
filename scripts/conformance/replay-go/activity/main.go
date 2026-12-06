@@ -70,6 +70,8 @@ func readiedBySignal(ctx workflow.Context) error {
 func activityRegistry(language string) (*worker.Registry, error) {
 	registry := &worker.Registry{}
 	switch language {
+	case "embedded-php":
+		return registry, registerEmbeddedActivity(registry)
 	case "php", "rust":
 		err := worker.RegisterWorkflow(registry, activityWorkflow, func(ctx workflow.Context, _ dw.Unit) (activityOutcome, error) {
 			value, err := workflow.CallActivity(ctx, activityEcho, avro.String("activity-result"))
@@ -213,12 +215,36 @@ func startActivityControl(ctx context.Context) error {
 
 func run(ctx context.Context, args []string) error {
 	switch {
+	case len(args) == 3 && args[0] == "saga-replay":
+		bundle, err := os.ReadFile(args[2])
+		if err != nil {
+			return err
+		}
+		return sagaReader(ctx, args[1], bundle)
+	case len(args) == 3 && args[0] == "timeout-replay":
+		bundle, err := os.ReadFile(args[2])
+		if err != nil {
+			return err
+		}
+		return timeoutReader(ctx, args[1], bundle)
+	case len(args) == 3 && args[0] == "update-replay":
+		bundle, err := os.ReadFile(args[2])
+		if err != nil {
+			return err
+		}
+		return updateReader(ctx, args[1], bundle)
+	case len(args) == 3 && args[0] == "signal-replay":
+		bundle, err := os.ReadFile(args[2])
+		if err != nil {
+			return err
+		}
+		return signalReader(ctx, args[1], bundle)
 	case len(args) == 3 && args[0] == "activity-replay":
 		return replayActivity(ctx, args[1], args[2])
 	case len(args) == 1 && args[0] == "activity-control":
 		return startActivityControl(ctx)
 	default:
-		return errors.New("usage: fixture activity-replay LANGUAGE EXPORT | activity-control")
+		return errors.New("usage: fixture {activity|saga|signal|timeout|update}-replay LANGUAGE EXPORT | activity-control")
 	}
 }
 
