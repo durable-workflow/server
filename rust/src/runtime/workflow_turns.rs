@@ -254,6 +254,7 @@ pub(super) enum GroupWakeEvent {
     Completed,
     Failed,
     TimedOut,
+    ChildCancelled,
 }
 
 impl GroupWakeEvent {
@@ -262,6 +263,7 @@ impl GroupWakeEvent {
             "ActivityCompleted" => Some(Self::Completed),
             "ActivityFailed" => Some(Self::Failed),
             "ActivityTimedOut" => Some(Self::TimedOut),
+            "ChildRunCancelled" => Some(Self::ChildCancelled),
             _ => None,
         }
     }
@@ -271,6 +273,7 @@ impl GroupWakeEvent {
             Self::Completed => "ActivityCompleted",
             Self::Failed => "ActivityFailed",
             Self::TimedOut => "ActivityTimedOut",
+            Self::ChildCancelled => "ChildRunCancelled",
         }
     }
 }
@@ -725,24 +728,47 @@ where
         let event = Self::query(DB::ACTIVITY_RESULT_EVENT_SQL)
             .bind(run_id).bind(activity_id).bind(activity_id)
             .fetch_one(&mut **tx).await?;
+        if let Some(input) = Self::group_wake_input(tx, run_id, &event, metadata).await? {
+            Self::stamp_group_wake(tx, run_id, task_id, input).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn grouped_child_cancellation_wake(
+        tx: &mut Transaction<'_, DB>, run_id: &str, event_id: &str, metadata: &Value,
+    ) -> Result<Option<GroupWakeInput>> {
+        let event = Self::query("SELECT id,sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND id=$2 AND event_type='ChildRunCancelled'")
+            .bind(run_id).bind(event_id).fetch_one(&mut **tx).await?;
+        Self::group_wake_input(tx, run_id, &event, metadata).await
+    }
+
+    async fn group_wake_input(
+        tx: &mut Transaction<'_, DB>, run_id: &str, event: &DB::Row, metadata: &Value,
+    ) -> Result<Option<GroupWakeInput>> {
         let mismatch = || refuse(StatusCode::CONFLICT, "workflow_turn_group_wake_mismatch");
-        let kind = DB::string(&event, "event_type")?;
+        let kind = DB::string(event, "event_type")?;
         let wake = GroupWakeEvent::from_history(&kind).ok_or_else(mismatch)?;
-        let history_sequence = DB::number(&event, "sequence")?;
-        if matches!(wake, GroupWakeEvent::Failed | GroupWakeEvent::TimedOut) {
+        let history_sequence = DB::number(event, "sequence")?;
+        if !matches!(wake, GroupWakeEvent::Completed) {
             let group_id = metadata["parallel_group_path"][0]["parallel_group_id"]
                 .as_str().ok_or_else(mismatch)?;
             let mut group = super::all_groups::AllHistory::default();
             let rows = Self::query(DB::PARALLEL_GROUP_HISTORY_SQL)
                 .bind(run_id).bind(history_sequence).bind(group_id).fetch_all(&mut **tx).await?;
             for row in rows {
-                group.activity_wake(&DB::string(&row, "event_type")?, &DB::document_row(&row, "payload")?)?;
+                group.group_wake(&DB::string(&row, "event_type")?, &DB::document_row(&row, "payload")?)?;
             }
-            if !group.activity_wake(&kind, &DB::document_row(&event, "payload")?)? {
-                return Ok(());
+            if !group.group_wake(&kind, &DB::document_row(event, "payload")?)? {
+                return Ok(None);
             }
         }
-        let input = GroupWakeInput { event_id: DB::string(&event, "id")?, history_sequence, event_type: wake };
+        Ok(Some(GroupWakeInput { event_id: DB::string(event, "id")?, history_sequence, event_type: wake }))
+    }
+
+    pub(super) async fn stamp_group_wake(
+        tx: &mut Transaction<'_, DB>, run_id: &str, task_id: &str, input: GroupWakeInput,
+    ) -> Result<()> {
+        let mismatch = || refuse(StatusCode::CONFLICT, "workflow_turn_group_wake_mismatch");
         let task = Self::query("SELECT payload FROM workflow_tasks WHERE id=$1 AND workflow_run_id=$2 AND status='ready'")
             .bind(task_id).bind(run_id).fetch_optional(&mut **tx).await?.ok_or_else(mismatch)?;
         let mut payload = DB::document_row(&task, "payload")?;
