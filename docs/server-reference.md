@@ -1749,6 +1749,12 @@ activities that exceed their deadlines. Heartbeats accept `message`, `current`,
 `total`, `unit`, and `details` fields; the server normalizes them to the package
 heartbeat-progress contract before recording the heartbeat.
 
+A worker that negotiated Native's activity delivery admission can receive
+`admission_required: true` on an ordinary remote activity poll. Admit the
+delivery before invoking the callback, or release it during shutdown to return
+it to its queue without spending an application attempt.
+See the [activity delivery admission contract](contracts/activity-delivery-admission.md).
+
 The optional `activity_lease_renewal` capability is available only with an
 installed bridge implementing runtime renewal. When discovery explicitly
 returns `true`, a worker can send its original `activity_attempt_id` and

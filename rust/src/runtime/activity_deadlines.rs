@@ -170,7 +170,7 @@ pub(super) enum LeaseLoss<'a> {
     /// The lease expired.
     Expired,
     /// The worker that holds it deregistered (`revokeWorkerLease`).
-    Revoked { namespace: &'a str, owner: &'a str },
+    Revoked { namespace: &'a str, owner: &'a str, registration_token: Option<&'a str> },
 }
 
 /// What enforcing one execution's deadline did.
@@ -378,6 +378,30 @@ where
     ) -> Result<Enforcement> {
         use Enforcement::Skipped;
         let task = Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(task_id).fetch_optional(&mut **tx).await?;
+        if let Some(task) = task.as_ref()
+            && DB::string(task, "task_type")? == "activity"
+            && DB::string(task, "status")? == "leased"
+        {
+            let payload = DB::document_row(task, "payload")?;
+            if let Some(delivery) = super::activity_deliveries::Delivery::read(&payload)?
+                && !delivery.admitted
+            {
+                let at = now();
+                let owned = match loss {
+                    LeaseLoss::Expired => DB::optional_instant(task, "lease_expires_at")?.is_some_and(|expiry| expiry <= at),
+                    LeaseLoss::Revoked { namespace, owner, registration_token } =>
+                        DB::string(task, "namespace")? == namespace
+                        && DB::optional_string(task, "lease_owner")?.as_deref() == Some(owner)
+                        && registration_token.is_some_and(|token| delivery.matches_registration(token)),
+                };
+                if !owned {
+                    return Ok(Skipped("provisional_activity_lease_not_owned"));
+                }
+                let outcome = if matches!(loss, LeaseLoss::Expired) { "expired" } else { "deregistered" };
+                Self::return_activity_delivery(tx, task, payload, &delivery, outcome, at).await?;
+                return Ok(Enforcement::Enforced { retried: false });
+            }
+        }
         let execution_id = match &task {
             Some(task) => DB::optional_document_row(task, "payload")?
                 .and_then(|payload| payload["activity_execution_id"].as_str().map(str::to_owned)),
@@ -440,7 +464,7 @@ where
         // attempt still running.
         let authorized = match loss {
             LeaseLoss::Expired => expires.is_some_and(|expires| at >= expires),
-            LeaseLoss::Revoked { namespace, owner: departing } => {
+            LeaseLoss::Revoked { namespace, owner: departing, .. } => {
                 DB::optional_string(&run, "namespace")?.as_deref() == Some(namespace)
                     && DB::optional_string(&task, "namespace")?.as_deref() == Some(namespace)
                     && owner.as_deref() == Some(departing)
@@ -478,6 +502,7 @@ where
         tx: &mut Transaction<'_, DB>,
         namespace: &str,
         worker_id: &str,
+        registration_token: Option<&str>,
     ) -> Result<()> {
         let tasks = Self::query("SELECT id FROM workflow_tasks WHERE namespace=$1 AND task_type='activity' AND status='leased' AND lease_owner=$2 ORDER BY id")
             .bind(namespace)
@@ -486,7 +511,7 @@ where
             .await?;
         for task in tasks {
             let task_id = DB::string(&task, "id")?;
-            Self::settle_lost_lease(tx, &task_id, LeaseLoss::Revoked { namespace, owner: worker_id }).await?;
+            Self::settle_lost_lease(tx, &task_id, LeaseLoss::Revoked { namespace, owner: worker_id, registration_token }).await?;
         }
         Ok(())
     }

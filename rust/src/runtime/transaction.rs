@@ -86,6 +86,7 @@ pub(super) struct Transaction<'a, DB: Backend> {
     /// Server #1181: the scoped claim is a v2 continuation's resumed task,
     /// completed in this transaction, so its claim presents no history.
     pub(super) claim_without_history: bool,
+    pub(super) activity_delivery_admission: bool,
     /// Server #1181: each run's last history sequence this transaction
     /// allocated. Every history write goes through the allocator.
     pub(super) history_sequences: BTreeMap<String, i64>,
@@ -124,6 +125,7 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
             local_writes: Default::default(),
             claim_only: None,
             claim_without_history: false,
+            activity_delivery_admission: false,
             history_sequences: BTreeMap::new(),
             remembered_events: None,
             fresh_lease_owner: None,

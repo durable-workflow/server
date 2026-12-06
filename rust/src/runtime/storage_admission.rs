@@ -260,6 +260,7 @@ pub(super) fn classify(method: &Method, path: &str) -> Admission {
         | ["", "api", "worker", "update-validation-tasks", _, "approve" | "reject"]
         | ["", "api", "worker", "activity-tasks", _, "complete" | "fail" | "heartbeat" | "renew-lease" | "acknowledge-cancellation"]
         | ["", "api", "worker", "activity-tasks", _, "continuation", "complete"]
+        | ["", "api", "worker", "activity-tasks", _, "release"]
         | ["", "api", "worker", "sessions", _, "heartbeat"] => Admission::Drain,
         _ => Admission::Normal,
     }

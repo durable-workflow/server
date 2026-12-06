@@ -28,6 +28,9 @@ mod active_summary;
 mod activity_cancellation_ack;
 mod activity_completion_uploads;
 mod activity_deadlines;
+mod activity_deliveries;
+#[cfg(test)]
+mod activity_delivery_tests;
 mod activity_failures;
 mod activity_heartbeats;
 mod activity_lease_renewal;

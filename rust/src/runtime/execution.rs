@@ -2572,6 +2572,8 @@ impl Runtime {
     delegate!(heartbeat_activity(task_id: &str, body: Value) -> Result<Value>);
     delegate!(activity_status(task_id: &str, body: Value, protocol: &str) -> Result<Value>);
     delegate!(renew_activity_lease(task_id: &str, body: Value) -> Result<Value>);
+    delegate!(admit_activity_delivery(task_id: &str, body: Value) -> Result<Value>);
+    delegate!(release_activity_delivery(task_id: &str, body: Value) -> Result<Value>);
     delegate!(workflow_in_namespace(workflow_id: &str) -> Result<bool>);
     delegate!(bridge_identity_receipt(workflow_id: &str, kind: &str, identity: &str) -> Result<Option<(String, Value)>>);
     delegate!(nexus_operations(workflow_id: &str, run_id: Option<&str>, limit: i64) -> Result<Vec<Value>>);
