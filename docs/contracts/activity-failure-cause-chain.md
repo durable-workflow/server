@@ -1,0 +1,125 @@
+# Remote activity failure causes
+
+This contract covers the optional v1 cause list for reported remote activity
+failures and the portable history envelope that carries those causes. General
+owns the cross-SDK qualification and the release gate for authoring.
+[Server #1477 decision](https://github.com/durable-workflow/server/issues/1477#issuecomment-7459110352)
+
+## Published behavior
+
+Native 3.40.0 accepted an activity failure reporting `ledger.limit_exceeded`
+with an Avro detail of 7. One retry followed a report with `non_retryable=false`.
+A second report with `non_retryable=true` produced the terminal failure. The
+policy also listed a type supplied only inside the proposed cause list. That
+cause had no effect on retry. The terminal exception was identical on the
+workflow claim, public history, and portable history export.
+
+```json
+{
+  "type": "ledger.limit_exceeded",
+  "message": "The ledger limit was exceeded",
+  "code": 0,
+  "non_retryable": true,
+  "details": {"codec": "avro", "blob": "wwHioz3/VYAiNwQO"},
+  "details_payload_codec": "avro"
+}
+```
+
+Both reports supplied a two-entry `failure.causes` field as a legacy control.
+Native accepted the reports. Its retry and terminal exception projections
+omitted the list, and discovery had no cause capability. The failure endpoint
+returned the ordinary receipt, including `outcome=failed` and `recorded=true`.
+The control used published [Native 3.40.0](https://github.com/durable-workflow/server/releases/tag/3.40.0),
+linux/amd64 manifest `sha256:f940a612d3773888dd183982191cc71a2e9e8944bc7609a70ad6d7b8144403ce`.
+The existing [twelve-direction installed matrix](https://github.com/durable-workflow/.github/blob/5e11b8f1f5256e031ec5ca0880f285298325f5d4/conformance/failures/pairwise/installed-native-3.35.0.json)
+covers the published fields and cross-SDK classification.
+
+## Native path
+
+| Surface | Current behavior and proposal boundary |
+| --- | --- |
+| Remote report | `POST /api/worker/activity-tasks/{task_id}/fail` validates the v1 failure object, normalizes selected fields and Avro-encodes the exception. The store applies task/attempt/lease fencing and computes retry from the top-level class, type, flag, and existing activity policy. It also stores the raw report in a private completion receipt. Validate the extension before retention and carry only the admitted list in relevant receipts and exception projections. Preserve existing fencing and stale-report behavior. [Intake](../../rust/src/runtime/http.rs) · [Normalization and storage](../../rust/src/runtime/activity_failures.rs) · [Private receipt](../../rust/src/runtime/store.rs) |
+| Retained failure | `ActivityRetryScheduled.payload.exception` and `ActivityFailed.payload.exception` contain the exception. Native also embeds a copy in `payload.activity.exception` and stores the terminal activity exception as Avro. Use the event exception as the canonical chain and derive any retained snapshot copy from it. The `workflow_failures` row provides a diagnostic summary. [Activity failure writer](../../rust/src/runtime/activity_failures.rs) · [Failure views](../../rust/src/runtime/failure_describe.rs) |
+| Reads and replay | Poll history, fenced history pages and public history share event presentation. The `ActivityFailed` allowlist currently drops unrecognized exception fields. Add only the validated cause list. SDKs must decode it identically from live task history and cold replay. For example, the published Go decoder uses a fixed application failure struct. [History presentation](../../rust/src/runtime/history_presentation.rs) · [History reads](../../rust/src/runtime/store.rs) · [Go v0.9.0 failure decoder](https://github.com/durable-workflow/sdk-go/blob/v0.9.0/worker/internal/failure/application.go) |
+| Export and import | Export normalizes the retained event payload. Portable import checks integrity, supported codecs, references and eligibility, then writes the event payload as JSON. Cause bounds and reader eligibility need explicit validation on import. An older reader can preserve raw JSON and still lose its meaning when presenting or replaying the history. Treat the failure-envelope version and portable history compatibility as separate decisions. [Export](../../rust/src/runtime/history_export.rs) · [Import](../../rust/src/runtime/workflow_import.rs) |
+| Other failure paths | Workflow-task failure reports handle lease faults and retries. Application `fail_workflow` emits a separate durable event. Child and local activity failures have their own projections. Qualify those paths separately before extending authoring to them. [Workflow-task failure](../../rust/src/runtime/task_failures.rs) · [Application failure command](workflow-failure-command.md) |
+
+## v1 failure extension
+
+- A capable producer may send an optional `failure.causes` array. Retained events expose `exception.causes`. Each entry has exactly two string fields, `type` and `message`. Use application-authored portable types and messages. The immediate cause comes first, followed by each cause's cause. Preserve strings and list order exactly. Use absence when the list is empty.
+- Bound the array to eight entries and 16,384 encoded bytes. The per-entry limits are 128 UTF-8 bytes for a nonempty type and 2,048 UTF-8 bytes for a nonempty message. Measure the compact JSON array as UTF-8 with literal Unicode and solidus, and the required JSON escapes for quotes, backslashes, and control characters. Producers may emit the longest bounded prefix and stop at the first unrepresentable cause. A capable server rejects malformed or oversized lists before committing the report. It does not coerce or truncate accepted data. Cause records carry type and message only. Apply the existing privacy and payload-protection rules to those messages before authoring.
+- Keep the top-level `type`, `message`, `non_retryable` and optional Avro `details` unchanged. SDKs still classify wrapped errors before producing the top-level flag. Server retry classification uses the existing top-level values and exact class/type policy. Nested types and messages are descriptive.
+- Advertise `worker_protocol.server_capabilities.activity_failure_cause_chain` on cluster discovery and the matching worker `server_capabilities` responses, with this value `{"version":1,"max_causes":8,"max_encoded_bytes":16384,"max_type_bytes":128,"max_message_bytes":2048}`. Absent or unsupported discovery makes the producer use the existing v1 report. Preserve the meaning of histories without causes.
+- Intake discovery alone is insufficient for a mixed queue. Enable authoring only after a qualified reader capability can protect the first retained cause-bearing event and every subsequent eligible claim or history page, including carried claims and workers already registered. Restore that requirement on import. A live import or offline replay target must demonstrably preserve causes or refuse before execution. An unknown marker in an already-accepted bundle cannot by itself enforce that on deployed readers. Qualify a history-level admission mechanism before emitting or handing off cause-bearing bundles.
+
+## Two-cause conformance
+
+1. Extend the existing `application_failure_with_avro_details` fixture with immediate `ledger.storage_busy` and then `ledger.connection_reset`. Put only the first nested type in the Server retry policy. The outer `ledger.limit_exceeded` report remains retryable and produces one retry. The next report sets the top-level stop flag and produces one terminal failure. Assert the ordered pairs, exact Avro bytes, original outer values and those two attempt outcomes.
+2. Compare the retry and terminal events, public history, the applying worker's history and a cold replay using a published receiving SDK distinct from the producer. Export and import using the existing integrity and open-lease gates. Re-export and replay on the qualified target. Assert that cause strings and order, the outer exception, the Avro detail, and all attempt counts match.
+3. Include an absent-list legacy control and an early read with an older worker. A legacy producer and an unaware server exchange the existing v1 shape. An older reader receives no cause-bearing task, and a target that cannot preserve the chain refuses live import or replay. Exercise wrong entry shape, count and byte overflow, an unsupported discovery version, and legacy history replay. Use the PHP, Python, Rust and Go pairwise fixture roster to qualify any reader admitted by the final capability.
+
+## Published history revision controls
+
+The compatibility probe captured complete v2 and v3 histories from published
+Native 3.40.0. Each prospective copy changes only `schema_version` to the test
+value 4 and recomputes the integrity checksum. The payloads and turn data remain
+identical. The v2 baseline has SHA-256
+`ec6ec2eedc6758967ade7eb47c5b6362458f21916c283c620155ad202308badd`.
+The v3 baseline has SHA-256
+`29966b3ea09e750e092b145add556c715774899af745679694221fe2a4f4ba49`.
+Revision 4 was a flat-format probe. The selected envelope uses its own schema at revision 1.
+
+| Installed path | Original control | Prospective revision |
+| --- | --- | --- |
+| PHP Workflow 2.49.0 history reconstruction and integrity verifier | Accept v2 | Reject for the unsupported revision |
+| PHP SDK 3.47.0 export client with an explicit v2 request | Accepts the v2 response | Rejects the response revision mismatch |
+| PHP SDK 3.47.0 export client with its default request | Returns the v2 response | Returns the response body with revision 4. The Workflow reader still rejects that body. |
+| Python 2.40.0 integrity verifier | Accepts v2 and v3 | Rejects both prospective copies with `bundle.schema_version_unsupported` |
+| Python 2.40.0 public `Replayer.replay` | Replays v2. Refuses the v3 bundle as tracked history. | Replays both prospective copies to completion. The v3-derived copy bypasses the exact revision-3 dispatch check. |
+| Rust 5.9.0 `WorkflowHistory::from_export` | Replays v2. Refuses v3 because it contains logical turns. | Replays the v2-derived copy to completion. Refuses the v3-derived copy because it still contains logical turns. |
+| Rust 5.9.0 `WorkflowHistory::from_tracked_export` | Replays v3 | Rejects both prospective copies because tracked replay requires revision 3 |
+| PHP Workflow 2.49.0 embedded importer and Native 3.40.0 embedded-v2 importer | The embedded v2 control passes a dry run | Both refuse before writing with `bundle.schema_version_unsupported` |
+| Native 3.40.0 portable history importer | The v3 control passes a dry run | Refuses before writing with `bundle.schema_version_unsupported` |
+
+## Portable history envelope
+
+A cause-bearing export uses the schema `durable-workflow.portable.history-export`
+and integer `schema_version` 1. The top-level object has four fields.
+
+| Field | Value |
+| --- | --- |
+| `schema` | `durable-workflow.portable.history-export` |
+| `schema_version` | `1` |
+| `replay_body` | The complete replay body, including event lists, workflow metadata, payloads, and any turn projection. The outer envelope supplies the schema, revision, and integrity framing. |
+| `integrity` | The established `json-recursive-ksort-v1` canonicalization and SHA-256 checksum over the outer object with the `integrity` field excluded. This covers the schema, revision, and complete body, including ordered arrays and the full cause strings. Existing integrity requirements for the transfer apply to this same canonical document. |
+
+An adapter passes the intact outer envelope to a compatible reader. Validate
+the schema, revision, body, and integrity before invoking workflow code or
+admitting an import. Legacy `events`, `history_events`, and `history` belong
+inside `replay_body`. A format boundary depends on adapters preserving this
+shape. The ordinary Native v2 and v3 formats remain available for histories
+without causes. The live reader and import admission checks still gate authoring.
+[Envelope decision](https://github.com/durable-workflow/server/issues/1477#issuecomment-7459110352)
+
+## Exact envelope controls
+
+The exact revision 1 controls reuse the pinned v2 and v3 replay data. The outer
+envelope replaces the legacy framing and takes ownership of the integrity
+check. The v2-derived control has SHA-256
+`a41cfbff41aa985e4fc04a45cf521894fb79280c3f25fd4ebf32d5c896e08faf`
+and the v3-derived control has SHA-256
+`79a79c524b90ffbf1774d9d184994cb5b9171ece297b276f6f9193f028c5d8be`.
+The reference checksum check accepts both intact envelopes. Changing the
+outer schema, the revision, or a result inside the body breaks the checksum.
+
+| Installed control | Result at the exact legacy boundary |
+| --- | --- |
+| Python 2.40.0 public replayer | Refuses for missing flat events before the workflow is called. The legacy v2 positive control calls the workflow once and yields 7. |
+| Rust 5.9.0 public untracked and tracked replay | Both refuse before the workflow is called. The original v2 and v3 controls each call the workflow once through the matching path. |
+| PHP Workflow 2.49.0 replay | Rejects the outer schema before reconstructing a run. The original v2 bundle reconstructs. |
+| PHP SDK 3.47.0 export transport | The default fetch and an explicitly requested legacy revision 1 can return the exact envelope. A v2 request rejects the revision mismatch. PHP Workflow's replay entry point independently rejects the outer schema. |
+| PHP Workflow 2.49.0 embedded import and Native 3.40.0 embedded-v2 and portable import | Reject the intact envelope during admission. The matching legacy inputs pass a dry run. |
+
+The exact-format control qualifies legacy refusal. Compatible-reader replay
+and import of cause-bearing histories still require the cross-SDK fixtures and
+live admission checks described above.
