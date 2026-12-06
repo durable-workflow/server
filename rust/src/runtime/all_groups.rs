@@ -401,7 +401,7 @@ impl AllHistory {
         let closes = metadata["parallel_group_path"].as_array().unwrap().iter().all(|frame| {
             self.groups.get(frame["parallel_group_id"].as_str().unwrap()).is_some_and(|group| match event {
                 "ActivityCompleted" => group.completed_activities + 1 == group.size,
-                "ActivityFailed" => group.members.len() == group.size && !group.failed,
+                "ActivityFailed" | "ActivityTimedOut" => group.members.len() == group.size && !group.failed,
                 _ => false,
             })
         });

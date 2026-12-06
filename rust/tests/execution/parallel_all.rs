@@ -397,7 +397,86 @@ async fn fail_fast_activity_group_applies_only_the_first_terminal_failure() {
     assert!(resumed_id.is_string());
     assert_eq!(fail(&sibling, true).await, resumed_id);
 
-    let export_path = format!("/api/workflows/fail-fast-groups/runs/{}/history/export?schema_version=3", run["run_id"].as_str().unwrap());
+    assert_fail_fast_group_round_trip(&app, &run, worker, "ActivityFailed", [&first, &retry, &sibling], Some(&resumed_id)).await;
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn fail_fast_activity_group_applies_only_the_first_terminal_timeout() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_group_inputs();
+    let app = router(runtime.clone());
+    let worker = "timeout-groups";
+    register_tracked_groups(&app, worker).await;
+    let run = start(&app, "timeout-groups").await;
+
+    let initial = claim_tracked_group(&app, worker, "initial", 0).await;
+    let mut commands = all_activities(2);
+    commands[0]["retry_policy"] = json!({"max_attempts": 2, "backoff_seconds": [0]});
+    for command in commands.as_array_mut().unwrap() {
+        command["start_to_close_timeout"] = json!(300);
+    }
+    complete_tracked_group(&app, &initial, commands).await;
+
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let retrying_member = &history.as_array().unwrap().iter().find(|event| {
+        event["event_type"] == "ActivityScheduled" && event["payload"]["sequence"] == 1
+    }).unwrap()["payload"]["activity_execution_id"];
+    let mut first = poll(&app, worker, "activity").await;
+    let mut sibling = poll(&app, worker, "activity").await;
+    if first["activity_execution_id"] != *retrying_member {
+        std::mem::swap(&mut first, &mut sibling);
+    }
+    assert_eq!(first["activity_execution_id"], *retrying_member);
+    assert!(sibling.is_object());
+
+    let expire = async |task: &Value, expected_event: &str| {
+        let affected = database.forge(
+            "UPDATE activity_executions SET close_deadline_at='2020-01-02 03:04:05' WHERE id=$1",
+            &[task["activity_execution_id"].as_str().unwrap()],
+        ).await;
+        assert_eq!(affected, 1);
+        let deadline = tokio::time::Instant::now() + TIMER_FIRE_BOUND;
+        loop {
+            let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+            if history.as_array().unwrap().iter().any(|event| {
+                event["event_type"] == expected_event
+                    && event["payload"]["activity_attempt_id"] == task["activity_attempt_id"]
+            }) {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "missing {expected_event}: {history}");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    };
+    expire(&first, "ActivityRetryScheduled").await;
+    assert!(claim_tracked_group(&app, worker, "while-retrying", 0).await.is_null());
+    let retry = poll_with_timeout(&app, worker, "activity", 5).await;
+    assert_eq!(retry["activity_execution_id"], first["activity_execution_id"]);
+    assert_eq!(retry["attempt_number"], 2);
+    expire(&retry, "ActivityTimedOut").await;
+    expire(&sibling, "ActivityTimedOut").await;
+
+    assert_fail_fast_group_round_trip(&app, &run, worker, "ActivityTimedOut", [&first, &retry, &sibling], None).await;
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[cfg(debug_assertions)]
+async fn assert_fail_fast_group_round_trip(
+    app: &Router,
+    run: &Value,
+    worker: &str,
+    terminal_event: &str,
+    [first, retry, sibling]: [&Value; 3],
+    expected_resume: Option<&Value>,
+) {
+    let export_path = format!(
+        "/api/workflows/{}/runs/{}/history/export?schema_version=3",
+        run["workflow_id"].as_str().unwrap(), run["run_id"].as_str().unwrap(),
+    );
     let export = async |app: &Router| {
         let (status, bundle) = request(app, "GET", &export_path, Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{bundle}");
@@ -406,14 +485,21 @@ async fn fail_fast_activity_group_applies_only_the_first_terminal_failure() {
     let import = async |app: &Router, bundle: &Value, dry_run: bool| {
         request(app, "POST", "/api/workflows/import/history", json!({"bundle":bundle, "dry_run":dry_run})).await
     };
-    let ready = export(&app).await;
+    let ready = export(app).await;
+    let ready_tasks: Vec<_> = ready["tasks"].as_array().unwrap().iter()
+        .filter(|task| task["type"] == "workflow" && task["status"] == "ready").collect();
+    let [ready_task] = ready_tasks.as_slice() else { panic!("expected one ready workflow task: {ready}"); };
+    let resumed_id = &ready_task["id"];
+    if let Some(expected) = expected_resume {
+        assert_eq!(resumed_id, expected);
+    }
     let activities = ready["history_events"].as_array().unwrap();
     let position = |kind: &str, task: &Value| activities.iter().find(|event| {
         event["type"] == kind && event["payload"]["activity_attempt_id"] == task["activity_attempt_id"]
     }).unwrap()["sequence"].as_i64().unwrap();
-    let retried = position("ActivityRetryScheduled", &first);
-    let terminal = position("ActivityFailed", &retry);
-    let late = position("ActivityFailed", &sibling);
+    let retried = position("ActivityRetryScheduled", first);
+    let terminal = position(terminal_event, retry);
+    let late = position(terminal_event, sibling);
     assert!(retried < terminal && terminal < late);
     assert_eq!(ready["workflow_task_turn_inputs"], json!([]));
     assert_eq!(ready["workflow_task_group_wakes"], json!([{
@@ -435,9 +521,9 @@ async fn fail_fast_activity_group_applies_only_the_first_terminal_failure() {
     assert_eq!(status, StatusCode::CREATED, "{report}");
     register_tracked_groups(&restored, worker).await;
     let application = json!([{"history_sequence":terminal, "turn_sequence":2}]);
-    for app in [&app, &restored] {
-        let claimed = claim_tracked_group(app, worker, "first-terminal-failure", 0).await;
-        assert_eq!(claimed["task_id"], resumed_id);
+    for app in [app, &restored] {
+        let claimed = claim_tracked_group(app, worker, "first-terminal-outcome", 0).await;
+        assert_eq!(&claimed["task_id"], resumed_id);
         assert_eq!(claimed["workflow_task_turn"]["turn_sequence"], 2);
         assert_eq!(claimed["workflow_task_pending_group_inputs"], application);
         assert_eq!(claimed["workflow_task_turn_inputs"], json!([]));
@@ -449,7 +535,7 @@ async fn fail_fast_activity_group_applies_only_the_first_terminal_failure() {
         assert!(closed.get("workflow_task_group_wakes").is_none());
     }
 
-    let closed = export(&app).await;
+    let closed = export(app).await;
     let closed_database = TestDatabase::new().await;
     let closed_runtime = closed_database.open().await.unwrap().with_workflow_group_inputs();
     let imported = router(closed_runtime.clone());
@@ -461,8 +547,6 @@ async fn fail_fast_activity_group_applies_only_the_first_terminal_failure() {
     closed_database.remove().await;
     restored_runtime.close().await;
     restored_database.remove().await;
-    runtime.close().await;
-    database.remove().await;
 }
 
 /// A positive wait for a timer: it returns as soon as TimerFired is recorded.
