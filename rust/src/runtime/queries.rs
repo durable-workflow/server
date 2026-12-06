@@ -1641,7 +1641,7 @@ where
         let run_id = text(task, "run_id")?;
         let cutoff = task["history_cutoff_sequence"].as_i64().unwrap_or(DB::HISTORY_SEQUENCE_MAX);
         let child_input = Self::has_child_turn_input_through(&mut *conn, run_id, cutoff).await?;
-        let group_input = Self::has_group_turn_input_through(&mut *conn, run_id, cutoff).await?;
+        let group_input = Self::requires_group_inputs_through(&mut *conn, run_id, cutoff).await?;
         if !self.workflow_turn_mode.negotiates() {
             return Ok((!child_input && !group_input).then_some(false));
         }

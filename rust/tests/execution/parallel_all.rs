@@ -416,6 +416,78 @@ async fn coalesced_activity_groups_keep_both_applications_in_one_turn() {
 
 #[cfg(debug_assertions)]
 #[tokio::test]
+async fn group_authoring_seals_reader_requirement_before_wake_and_survives_reopen() {
+    let database = TestDatabase::new().await;
+    let writer = database.open().await.unwrap().with_workflow_group_inputs();
+    let app = router(writer.clone());
+    let reader = "group-capable-reader";
+    let older = "tracked-before-group-authoring";
+    register_tracked_groups(&app, reader).await;
+    register_tracked_group_reader(&app, older, false).await;
+    let run = start(&app, "group-authoring").await;
+    let initial = claim_tracked_group(&app, reader, "initial", 0).await;
+    complete_tracked_group(&app, &initial, all_activities(2)).await;
+    let export = format!("/api/workflows/group-authoring/runs/{}/history/export?schema_version=3",
+        run["run_id"].as_str().unwrap());
+    let (status, scheduled) = request(&app, "GET", &export, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{scheduled}");
+    let history = scheduled["history_events"].as_array().unwrap();
+    assert_eq!(history.iter().filter(|event| event["type"] == "ActivityScheduled"
+        && event["payload"]["grouped_workflow_turn_inputs_required"] == true).count(), 2);
+    assert_eq!(scheduled["workflow_task_turn_inputs"], json!([]));
+    assert!(scheduled.get("workflow_task_group_wakes").is_none());
+    drop(app);
+    writer.close().await;
+
+    let replay = database.open().await.unwrap().with_workflow_turn_replay();
+    let app = router(replay.clone());
+    let (status, disabled_import) = request(&app, "POST", "/api/workflows/import/history",
+        json!({"bundle":scheduled,"dry_run":true})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    workflow_import_fences::refused(&disabled_import, "turns.group_input_authoring_unavailable", "grouped input requirement");
+    let query_app = app.clone();
+    let pending_query = tokio::spawn(async move {
+        request(&query_app, "POST", "/api/workflows/group-authoring/query/state", json!({"input":[1]})).await
+    });
+    let query_poll = async |worker| {
+        let (status, answer) = request_protocol(&app, "POST", "/api/worker/query-tasks/poll", json!({
+            "worker_id":worker,"task_queue":"test","timeout_seconds":1
+        }), "1.20").await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer["task"].clone()
+    };
+    assert!(query_poll(older).await.is_null());
+    let query = query_poll(reader).await;
+    assert_eq!(query["run_id"], run["run_id"], "{query}");
+    assert_eq!(query["workflow_task_turn_inputs"], json!([]));
+    let (status, answered) = request_protocol(&app, "POST",
+        &format!("/api/worker/query-tasks/{}/complete", query["query_task_id"].as_str().unwrap()),
+        json!({"lease_owner":query["lease_owner"],"query_task_attempt":query["query_task_attempt"],
+            "result_envelope":envelope(Payload::Boolean(true))}), "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    assert_eq!(pending_query.await.unwrap().0, StatusCode::OK);
+
+    for value in 0..2 {
+        let activity = poll(&app, reader, "activity").await;
+        assert_eq!(complete_activity(&app, &activity, value).await.0, StatusCode::OK);
+    }
+    assert!(claim_tracked_group(&app, older, "after-activity-group", 0).await.is_null());
+    let successor = claim_tracked_group(&app, reader, "group-resume", 0).await;
+    assert_eq!(successor["run_id"], run["run_id"]);
+    let inputs = successor["workflow_task_pending_group_inputs"].clone();
+    assert_eq!(inputs.as_array().unwrap().len(), 1, "{successor}");
+    complete_tracked_group(&app, &successor, json!([{"type":"complete_workflow",
+        "result":envelope(Payload::Boolean(true))}])).await;
+    let (status, closed) = request(&app, "GET", &export, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    assert_eq!(closed["workflow_task_turn_inputs"], inputs);
+    drop(app);
+    replay.close().await;
+    database.remove().await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
 async fn grouped_outcome_history_routes_update_validation_to_a_group_reader() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap().with_workflow_group_inputs();

@@ -389,6 +389,11 @@ fn eligibility(bundle: &PhpArray, integrity: &str, signature_verified: bool, sum
     if revision == Revision::Legacy && has_sdk_behavior_flags(bundle) {
         errors.push(finding("turns.revision_required", "SDK behavior flag activations require a revision 3 portable history."));
     }
+    if revision == Revision::Legacy && list(bundle.get("history_events")).iter().any(|event| {
+        event.at(&["payload", super::workflow_turns::GROUP_INPUT_AUTHORING]).is_some()
+    }) {
+        errors.push(finding("turns.revision_required", "Grouped workflow input authoring requires a revision 3 portable history."));
+    }
     Eligibility { errors, warnings }
 }
 

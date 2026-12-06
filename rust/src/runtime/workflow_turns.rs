@@ -19,6 +19,7 @@ pub(super) const CHILD_RESUME_EVENT: &str = "child_resume_event_id";
 pub(super) const CAPABILITY: &str = "workflow_task_turns";
 pub(super) const CHILD_INPUT_CAPABILITY: &str = "plain_child_turn_inputs";
 pub(super) const GROUP_INPUT_CAPABILITY: &str = "grouped_workflow_turn_inputs";
+pub(super) const GROUP_INPUT_AUTHORING: &str = "grouped_workflow_turn_inputs_required";
 pub(super) const PATCH_CAPABILITY: &str = "staged_workflow_patches";
 pub(super) const UNSUPPORTED_PATCH: &str = "unsupported_workflow_patch";
 const PATCH_CLAIM_INCARNATION: &str = "_server_staged_patch_claim_incarnation";
@@ -300,6 +301,16 @@ fn group_wake_inputs(payload: &Value) -> Result<Vec<GroupWakeInput>> {
 
 pub(super) fn has_group_wake_inputs(payload: &Value) -> bool {
     payload.get(GROUP_WAKE_INPUTS).is_some()
+}
+
+pub(super) fn mark_group_input_authoring(
+    enrollment: Enrollment, task: &Value, payload: &mut Value, kind: &str,
+) {
+    if enrollment.records_group_wakes() && task[CLAIM_ORDINAL].as_i64().is_some()
+        && super::all_groups::records_member_wake(payload, kind)
+    {
+        payload[GROUP_INPUT_AUTHORING] = json!(true);
+    }
 }
 
 struct ResumeOutcome {
@@ -887,11 +898,18 @@ where
             .bind(run_id).bind(cutoff).bind(cutoff).fetch_optional(connection).await?.is_some())
     }
 
-    pub(super) async fn has_group_turn_input_through(
+    pub(super) async fn requires_group_inputs_through(
         connection: &mut DB::Connection, run_id: &str, cutoff: i64,
     ) -> Result<bool> {
         Ok(Self::query(DB::GROUP_TURN_INPUT_SQL)
-            .bind(run_id).bind(cutoff).bind(cutoff).fetch_optional(connection).await?.is_some())
+            .bind(run_id).bind(cutoff).bind(run_id).bind(cutoff).bind(cutoff)
+            .fetch_optional(connection).await?.is_some())
+    }
+
+    pub(super) async fn group_wakes_enabled(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<bool> {
+        Ok(tx.workflow_turn_enrollment.records_group_wakes()
+            || Self::query(DB::GROUP_INPUT_AUTHORING_SQL).bind(run_id).bind(DB::HISTORY_SEQUENCE_MAX)
+                .fetch_optional(&mut **tx).await?.is_some())
     }
 
     pub(super) async fn write_workflow_turn_history_page(

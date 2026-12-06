@@ -639,7 +639,7 @@ where
         &self, connection: &mut DB::Connection, registration: &DB::Row, run_id: &str,
     ) -> Result<Option<bool>> {
         let child_input = Self::has_child_turn_input_through(&mut *connection, run_id, DB::HISTORY_SEQUENCE_MAX).await?;
-        let group_input = Self::has_group_turn_input_through(&mut *connection, run_id, DB::HISTORY_SEQUENCE_MAX).await?;
+        let group_input = Self::requires_group_inputs_through(&mut *connection, run_id, DB::HISTORY_SEQUENCE_MAX).await?;
         if !self.workflow_turn_mode.negotiates() {
             return Ok((!child_input && !group_input).then_some(false));
         }

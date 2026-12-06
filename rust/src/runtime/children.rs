@@ -350,12 +350,13 @@ where
     pub(super) async fn start_child(
         tx: &mut Transaction<'_, DB>,
         parent: &DB::Row,
-        task_id: &str,
+        task: &DB::Row,
         command: &Value,
         sequence: i64,
         stale_after: i64,
         prepared: Option<&PreparedExternal>,
     ) -> Result<StartedChild> {
+        let task_id = &DB::string(task, "id")?;
         let parent_run = DB::string(parent, "id")?;
         let parent_instance = DB::string(parent, "workflow_instance_id")?;
         let parallel = super::selections::metadata(command, "child")?;
@@ -442,6 +443,9 @@ where
         if let Some(identifier) = requested {
             scheduled["requested_child_id"] = json!(identifier);
         }
+        super::workflow_turns::mark_group_input_authoring(
+            tx.workflow_turn_enrollment, &DB::document_row(task, "payload")?, &mut scheduled, "child",
+        );
         Self::append(
             tx,
             &parent_run,
@@ -737,8 +741,8 @@ where
             Self::resolve_selection(tx, &parent_run, &parallel, "child", &first_child_run, event_type).await?;
         }
         let group_wake = if event_type == "ChildRunCancelled"
-            && tx.workflow_turn_enrollment.records_group_wakes()
             && super::all_groups::records_member_wake(&parallel, "child")
+            && Self::group_wakes_enabled(tx, &parent_run).await?
         {
             Self::grouped_child_cancellation_wake(tx, &parent_run, &event_id, &parallel).await?
         } else {

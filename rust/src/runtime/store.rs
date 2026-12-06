@@ -3584,7 +3584,7 @@ where
             }
             if !workflow_turns::group_inputs_supported(&manifest)
                 && (workflow_turns::has_group_wake_inputs(task_payload)
-                    || Self::has_group_turn_input_through(connection, &run_id, DB::HISTORY_SEQUENCE_MAX).await?)
+                    || Self::requires_group_inputs_through(connection, &run_id, DB::HISTORY_SEQUENCE_MAX).await?)
             {
                 return Ok(None);
             }
@@ -5679,7 +5679,7 @@ where
             Self::guard_pending(tx, &run_id, super::memo_limits::Pending::Children, &limits, task_id, attempt).await?;
             sequence += 1;
             let prepared = external.get(&index).filter(|payload| payload.protected);
-            let started = Self::start_child(tx, &run, task_id, command, sequence, self.worker_stale_after_seconds, prepared).await?;
+            let started = Self::start_child(tx, &run, &task, command, sequence, self.worker_stale_after_seconds, prepared).await?;
             created.push(started.task);
             if command["await"] == super::children::AWAIT_STARTED {
                 let mut turn = start_turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5792,6 +5792,9 @@ where
                 .fetch_one(&mut **tx)
                 .await?;
             let mut payload = Self::scheduled_activity_payload(&activity)?;
+            super::workflow_turns::mark_group_input_authoring(
+                tx.workflow_turn_enrollment, &DB::document_row(&task, "payload")?, &mut payload, "activity",
+            );
             payload["task"] = Self::task_snapshot(&task)?;
             let recorded_at = now();
             Self::append_at(

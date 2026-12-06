@@ -640,8 +640,8 @@ where
         {
             return Ok(None);
         }
-        let grouped_activity = if tx.workflow_turn_enrollment.records_group_wakes()
-            && super::all_groups::records_member_wake(metadata, "activity")
+        let grouped_activity = if super::all_groups::records_member_wake(metadata, "activity")
+            && Self::group_wakes_enabled(tx, run_id).await?
         {
             payload["activity_execution_id"].as_str().map(str::to_owned)
         } else {
