@@ -221,54 +221,51 @@ where
     async fn child_parent_resume(
         tx: &mut Transaction<'_, DB>,
         parent: &DB::Row,
+        group_wake: Option<&super::workflow_turns::GroupWakeInput>,
     ) -> Result<ChildParentResume> {
+        let run_id = DB::string(parent, "id")?;
         let tasks = Self::query("SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') ORDER BY id LIMIT 1001")
-            .bind(DB::string(parent,"id")?).fetch_all(&mut **tx).await?;
+            .bind(&run_id).fetch_all(&mut **tx).await?;
         if tasks.is_empty() {
             return Ok(ChildParentResume::New);
         }
-        if Self::cancellation_request(parent)?.is_none() {
-            // `dispatchParentResumeTasks`: a ready workflow task already
-            // replays the parent with this resolution in its history, so it
-            // serves as the resume and its payload stays as it is. An update
-            // task does not replay the workflow. A leased task's worker may
-            // have read history before this resolution, and published PHP
-            // then leaves the parent without a task until repair; native
-            // gives the resolution its own resume task in both cases.
-            for task in &tasks {
-                if DB::string(task, "status")? == "ready"
-                    && DB::document_row(task, "payload")?["workflow_update_id"]
-                        .as_str()
-                        .is_none()
-                {
-                    return Ok(ChildParentResume::Existing {
-                        id: DB::string(task, "id")?,
-                        status: "ready".into(),
-                    });
-                }
-            }
-            return Ok(ChildParentResume::New);
-        }
-        if tasks.len() > 1000 {
+        let cancelling = Self::cancellation_request(parent)?.is_some();
+        if cancelling && tasks.len() > 1000 {
             return Err(refuse(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "cancellation_inventory_exceeds_budget",
             ));
         }
-        for task in tasks {
-            if DB::document_row(&task, "payload")?["workflow_update_id"]
-                .as_str()
-                .is_none()
+
+        let frozen_writer = if let Some(wake) = group_wake {
+            let row = Self::query("SELECT writing_task_id FROM dw_workflow_turns WHERE workflow_run_id=$1 AND open_guard=1 AND history_start_sequence<$2")
+                .bind(&run_id).bind(wake.history_sequence).fetch_optional(&mut **tx).await?;
+            row.as_ref().map(|row| DB::optional_string(row, "writing_task_id")).transpose()?.flatten()
+        } else {
+            None
+        };
+        let mut deferred = false;
+        for task in &tasks {
+            let status = DB::string(task, "status")?;
+            // An ordinary ready task replays the parent. A leased task may
+            // already be reading old history. A cancellation request retains
+            // its existing delivery association with a leased task.
+            if (!cancelling && status != "ready")
+                || DB::document_row(task, "payload")?["workflow_update_id"].is_string()
             {
-                return Ok(ChildParentResume::Existing {
-                    id: DB::string(&task, "id")?,
-                    status: DB::string(&task, "status")?,
-                });
+                continue;
             }
+            let id = DB::string(task, "id")?;
+            // A replacement that owns an open turn reads the same frozen cut.
+            // A later group outcome needs a task eligible for the next turn.
+            if group_wake.is_some() && (status != "ready" || frozen_writer.as_deref() == Some(id.as_str())) {
+                deferred = true;
+                continue;
+            }
+            return Ok(ChildParentResume::Existing { id, status });
         }
-        // An update claim does not replay the root workflow. Preserve the
-        // unavailable association instead of presenting it as a root resume.
-        Ok(ChildParentResume::UpdateOnly)
+        // Update tasks do not replay the root workflow.
+        Ok(if cancelling && !deferred { ChildParentResume::UpdateOnly } else { ChildParentResume::New })
     }
 
     /// A child link whose call row agrees with it, and its recorded parent-close
@@ -739,7 +736,15 @@ where
             };
             Self::resolve_selection(tx, &parent_run, &parallel, "child", &first_child_run, event_type).await?;
         }
-        let parent_resume = Self::child_parent_resume(tx, &parent).await?;
+        let group_wake = if event_type == "ChildRunCancelled"
+            && tx.workflow_turn_enrollment.records_group_wakes()
+            && super::all_groups::records_member_wake(&parallel, "child")
+        {
+            Self::grouped_child_cancellation_wake(tx, &parent_run, &event_id, &parallel).await?
+        } else {
+            None
+        };
+        let parent_resume = Self::child_parent_resume(tx, &parent, group_wake.as_ref()).await?;
         let (task_id, task_status) = match parent_resume {
             ChildParentResume::UpdateOnly => return Ok(()),
             ChildParentResume::Existing { id, status } => (id, status),
@@ -761,6 +766,9 @@ where
                 (task, "ready".into())
             }
         };
+        if let Some(wake) = group_wake {
+            Self::stamp_group_wake(tx, &parent_run, &task_id, wake).await?;
+        }
         Self::query("UPDATE workflow_run_waits SET task_backed=TRUE,task_id=$1,task_type='workflow',task_status=$2 WHERE workflow_run_id=$3 AND wait_id=$4 AND kind='child' AND status IN ('resolved','cancelled')")
             .bind(task_id).bind(task_status).bind(&parent_run).bind(format!("child:{call_id}")).execute(&mut **tx).await?;
         Ok(())
