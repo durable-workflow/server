@@ -801,7 +801,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let runtime = runtime
         .with_role_tokens(worker_token, operator_token, admin_token)
         .with_metrics_token(metrics_token)
-        .with_auth_options(anonymous, runtime_credentials);
+        .with_auth_options(anonymous, runtime_credentials)
+        .with_observability_context(matches!(env::var("DW_OBSERVABILITY_CONTEXT_ENABLED").as_deref(), Ok("1" | "true")));
     let runtime = if turn_enrollment {
         runtime.with_workflow_turn_rollout()
     } else {

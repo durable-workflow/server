@@ -682,6 +682,7 @@ where
             None,
         ))
     }
+    #[cfg(test)]
     pub(crate) async fn start(
         &self,
         body: Value,
@@ -689,7 +690,18 @@ where
         external: Option<super::external_resolution::PreparedExternal>,
         context: Option<Value>,
     ) -> Result<Value> {
-        self.start_command(body, memo, external, context, false).await
+        self.start_with_observability_context(body, memo, external, context, None).await
+    }
+
+    pub(super) async fn start_with_observability_context(
+        &self,
+        body: Value,
+        memo: super::memos::PreparedMemo,
+        external: Option<super::external_resolution::PreparedExternal>,
+        context: Option<Value>,
+        observability_context: Option<Value>,
+    ) -> Result<Value> {
+        self.start_command(body, memo, external, context, false, observability_context).await
     }
 
     /// A bridge adapter's start (Server #776). Under the transition lock and
@@ -705,7 +717,7 @@ where
         external: Option<super::external_resolution::PreparedExternal>,
         context: Option<Value>,
     ) -> Result<Value> {
-        self.start_command(body, memo, external, context, true).await
+        self.start_command(body, memo, external, context, true, None).await
     }
 
     async fn start_command(
@@ -715,6 +727,7 @@ where
         external: Option<super::external_resolution::PreparedExternal>,
         context: Option<Value>,
         bridge: bool,
+        observability_context: Option<Value>,
     ) -> Result<Value> {
         let mut tx = self.begin().await?;
         let arguments = external.as_ref().map(|prepared| prepared.stored());
@@ -777,6 +790,14 @@ where
             self.worker_stale_after_seconds,
         )
         .await?;
+        // Only the new run may acquire a caller origin. Store it in the same
+        // transaction, outside the command context and all history snapshots.
+        if started["outcome"] == "started_new"
+            && let Some(parent) = observability_context.as_ref().and_then(super::observability_context::parent)
+        {
+            Self::query("INSERT INTO dw_run_trace_origins(workflow_run_id,trace_parent) VALUES ($1,$2)")
+                .bind(text(&started, "run_id")?).bind(parent).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
         self.wake.notify_waiters();
         Ok(started)

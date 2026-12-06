@@ -11,9 +11,22 @@ use tokio::sync::OnceCell;
 
 use super::{Result, refuse};
 
-pub(super) const VERSION: i64 = 22;
+pub(super) const VERSION: i64 = 23;
 
 fn migrator() -> &'static Migrator {
+    static MIGRATOR: OnceLock<Migrator> = OnceLock::new();
+    MIGRATOR.get_or_init(|| {
+        let previous = retained_v22_migrator().iter().next().expect("released SQLite migration");
+        let step = step(previous.version).expect("run trace origins step");
+        let sql = format!("{}\n{step}", previous.sql.as_ref());
+        let description = format!("{} and private run trace origins", previous.description);
+        Migrator::with_migrations(vec![Migration::new(
+            VERSION, description.into(), MigrationType::Simple, sqlx::AssertSqlSafe(sql).into_sql_str(), false,
+        )])
+    })
+}
+
+fn retained_v22_migrator() -> &'static Migrator {
     static MIGRATOR: OnceLock<Migrator> = OnceLock::new();
     MIGRATOR.get_or_init(|| {
         let previous = retained_v21_migrator().iter().next().expect("released SQLite migration");
@@ -21,7 +34,7 @@ fn migrator() -> &'static Migrator {
         let sql = format!("{}\n{step}", previous.sql.as_ref());
         let description = format!("{} and workflow turns", previous.description);
         Migrator::with_migrations(vec![Migration::new(
-            VERSION, description.into(), MigrationType::Simple, sqlx::AssertSqlSafe(sql).into_sql_str(), false,
+            22, description.into(), MigrationType::Simple, sqlx::AssertSqlSafe(sql).into_sql_str(), false,
         )])
     })
 }
@@ -333,6 +346,7 @@ fn earlier_migration(version: i64) -> Option<&'static Migration> {
     static V12: OnceLock<Migration> = OnceLock::new();
     static V13: OnceLock<Migration> = OnceLock::new();
     match version {
+        22 => retained_v22_migrator().iter().next(),
         21 => retained_v21_migrator().iter().next(),
         20 => retained_v20_migrator().iter().next(),
         19 => retained_v19_migrator().iter().next(),
@@ -526,6 +540,7 @@ fn earlier_migration(version: i64) -> Option<&'static Migration> {
 /// Each ends by moving the ownership marker to its own version.
 fn step(version: i64) -> Option<&'static str> {
     match version {
+        22 => Some(include_str!("../../migrations/sqlite/0023_run_trace_origins.sql")),
         21 => Some(include_str!("../../migrations/sqlite/0022_workflow_turns.sql")),
         20 => Some(include_str!("../../migrations/sqlite/0021_namespace_activity_defaults.sql")),
         19 => Some(include_str!("../../migrations/sqlite/0020_same_run_fence_index.sql")),
@@ -651,7 +666,8 @@ pub(super) fn native_relations_sql() -> Result<String> {
                 "\n",
                 include_str!("../../migrations/sqlite/0012_task_queue_pauses.sql"),
                 "\n",
-                include_str!("../../migrations/sqlite/0013_command_intents.sql"), "\n", include_str!("../../migrations/sqlite/0014_schedule_dispatch_summary.sql"), "\n", include_str!("../../migrations/sqlite/0015_external_storage_bindings.sql"), "\n", include_str!("../../migrations/sqlite/0016_child_supervisions.sql"), "\n", include_str!("../../migrations/sqlite/0017_maintenance_scan_indexes.sql"), "\n", include_str!("../../migrations/sqlite/0018_workflow_task_lease_loss.sql"), "\n", include_str!("../../migrations/sqlite/0019_child_summary_checkpoints.sql"), "\n", include_str!("../../migrations/sqlite/0020_same_run_fence_index.sql"), "\n", include_str!("../../migrations/sqlite/0021_namespace_activity_defaults.sql"), "\n", include_str!("../../migrations/sqlite/0022_workflow_turns.sql")
+                include_str!("../../migrations/sqlite/0013_command_intents.sql"), "\n", include_str!("../../migrations/sqlite/0014_schedule_dispatch_summary.sql"), "\n", include_str!("../../migrations/sqlite/0015_external_storage_bindings.sql"), "\n", include_str!("../../migrations/sqlite/0016_child_supervisions.sql"), "\n", include_str!("../../migrations/sqlite/0017_maintenance_scan_indexes.sql"), "\n", include_str!("../../migrations/sqlite/0018_workflow_task_lease_loss.sql"), "\n", include_str!("../../migrations/sqlite/0019_child_summary_checkpoints.sql"), "\n", include_str!("../../migrations/sqlite/0020_same_run_fence_index.sql"), "\n", include_str!("../../migrations/sqlite/0021_namespace_activity_defaults.sql"), "\n", include_str!("../../migrations/sqlite/0022_workflow_turns.sql"),
+                "\n", include_str!("../../migrations/sqlite/0023_run_trace_origins.sql")
         ),
     )
 }

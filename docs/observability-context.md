@@ -65,3 +65,29 @@ fence on every connector. The [native layout decision](https://github.com/durabl
 acknowledges these PHP columns but does not establish an executed native takeover
 or native carrier support. Use the native owner's published layout and conversion
 qualification before attempting that migration.
+
+## Native workflow-start trace origin
+
+An authenticated Native runtime with `DW_OBSERVABILITY_CONTEXT_ENABLED=true`
+advertises the `start` operation and `workflow` claim type in
+`worker_protocol.server_capabilities.observability_context`. The flag defaults
+to off. A client sends the same version 1 `observability_context` envelope
+on `POST /api/workflows`. The Native profile accepts a W3C version `00`
+`traceparent` with nonzero trace and parent identifiers. It discards
+`tracestate` and baggage, and ignores malformed or oversized carriers. The
+maximum envelope size is 4,096 bytes.
+
+For `POST /api/worker/workflow-tasks/poll`, send the advertised header
+`X-Durable-Workflow-Observability-Context: 1` and the current
+`registration_token`. The optional `task.observability_context` member contains
+the start's `traceparent`. Native checks the live run, task, lease owner,
+attempt, expiry, and registration incarnation before projecting it. Repeating
+an authorized poll projects the origin again from the run, independently of
+the cached business response.
+
+Native stores the origin with the newly admitted run in its start transaction.
+It retains the original origin when a start returns an existing run. The
+origin stays outside command fingerprints, public history, portable exports,
+business payloads, and poll receipts. The initial profile covers workflow
+starts and ordinary workflow polls. Command links and other claim paths
+require their own advertised support.
