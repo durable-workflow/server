@@ -194,7 +194,7 @@ impl Projection {
         let unmarked_fixture_import = mode.accepts_unmarked_group_input_imports();
         let mut seen_grouped_schedule = false;
         let mut first_group_authoring = None;
-        for event in &history {
+        for event in history {
             let kind = match event["type"].as_str() {
                 Some("ActivityScheduled") => Some("activity"),
                 Some("ChildWorkflowScheduled") => Some("child"),
