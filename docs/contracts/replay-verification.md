@@ -245,18 +245,20 @@ readers, and the shared golden-history corpus are tracked in
 
 Run the installed Go v0.8.1 reader against the retained PHP SDK 3.47.0,
 Python SDK 2.39.0, and Rust SDK 5.6.0 activity, signal, condition timeout,
-and update histories, plus the embedded PHP Workflow 2.49.0 activity and
-signal histories.
+and update histories. The runner also covers PHP SDK and Rust SDK saga
+compensation and embedded PHP Workflow 2.49.0 activity and signal histories.
 
 ```sh
 bash scripts/conformance/replay-published-artifacts.sh --focus go-activity-reader \
   --result-dir /tmp/go-activity-reader-evidence
 ```
 
-The runner verifies the original revision 2 export checksums with Native
-Server 3.38.1 and runs the reader offline on those exact bytes. It also
-authors and replays a fresh revision 3 activity and signal history on
-that Server release. The fourteen retained histories replay to their recorded
+The runner verifies revision 2 checksums before Go replays the original bytes
+offline. Saga exports use the published PHP Server 2.11.8 offline verifier
+because the legacy Native HTTP dry run normalizes the empty exception file
+field. The other cases use Native Server 3.38.1. The runner also authors and
+replays a fresh revision 3 activity and signal history on that Native release.
+The sixteen retained histories replay to their recorded
 outcomes. Go predicates bind to the recorded condition occurrences and
 fingerprints. The PHP and Python activity cases verify that replay without
 the binding rejects the foreign condition identity.

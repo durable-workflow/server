@@ -215,6 +215,12 @@ func startActivityControl(ctx context.Context) error {
 
 func run(ctx context.Context, args []string) error {
 	switch {
+	case len(args) == 3 && args[0] == "saga-replay":
+		bundle, err := os.ReadFile(args[2])
+		if err != nil {
+			return err
+		}
+		return sagaReader(ctx, args[1], bundle)
 	case len(args) == 3 && args[0] == "timeout-replay":
 		bundle, err := os.ReadFile(args[2])
 		if err != nil {
