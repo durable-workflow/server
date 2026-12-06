@@ -16,7 +16,7 @@ const MAX_CONTEXT_BYTES: usize = 4096;
 pub(super) fn capability() -> Value {
     json!({"supported": true, "schema": SCHEMA, "version": 1,
         "max_context_bytes": MAX_CONTEXT_BYTES, "carrier_fields": ["traceparent"],
-        "operations": ["start", "signal", "update"], "claim_types": ["workflow"], "poll_header": POLL_HEADER,
+        "operations": ["start", "signal", "update", "cancel"], "claim_types": ["workflow"], "poll_header": POLL_HEADER,
         "links_schema": LINKS_SCHEMA, "link_kinds": ["command"], "max_links": 1, "max_links_bytes": MAX_CONTEXT_BYTES,
         "poll_header_value": "1", "registration_token_required": true})
 }
@@ -112,6 +112,10 @@ pub(super) fn command_link(lease: &WorkflowLease<'_>, namespace: &str, command: 
         "namespace": namespace, "links": [{"kind": "command", "command_id": command, "context": envelope(parent)}]})
 }
 
+pub(super) fn pending_cancellation_command(cancellation: &Value) -> Option<&str> {
+    cancellation["request_id"].as_str().filter(|_| cancellation["delivered_at"].is_null())
+}
+
 macro_rules! grant_command_sql {
     ($table:literal, $kind:literal, $status:literal) => {
         concat!("UPDATE dw_command_trace_parents SET grant_task_id=$1,grant_attempt=$2,grant_incarnation_digest=$3 ",
@@ -133,12 +137,30 @@ store_methods! {
         Ok(())
     }
 
-    /// Save a grant only for the retained input of this newly leased task.
+    /// Save a grant for the retained command on this newly leased task.
     pub(super) async fn grant_command_trace(
         tx: &mut super::transaction::Transaction<'_, DB>, task_id: &str, attempt: i64,
-        run_id: &str, workflow_id: &str, payload: &Value,
+        run_id: &str, workflow_id: &str, payload: &Value, cancellation: Option<&Value>,
     ) -> super::Result<()> {
         let Some(digest) = tx.command_trace_grant.clone() else { return Ok(()); };
+        // A pending cancellation takes priority when another command already
+        // supplied the task. The claim can carry one command link.
+        if let Some(command) = cancellation.and_then(pending_cancellation_command) {
+            let result = Self::query("UPDATE dw_command_trace_parents
+                SET grant_task_id=$1,grant_attempt=$2,grant_incarnation_digest=$3
+                WHERE command_id=$4 AND EXISTS (SELECT 1 FROM workflow_runs r JOIN workflow_commands c
+                    ON c.id=r.cancellation_request_command_id AND c.workflow_run_id=r.id
+                    AND c.workflow_instance_id=r.workflow_instance_id
+                    WHERE r.id=$5 AND r.workflow_instance_id=$6 AND r.cancellation_delivered_at IS NULL
+                      AND c.id=dw_command_trace_parents.command_id AND c.resolved_workflow_run_id=r.id
+                      AND c.command_type='request_cancellation' AND c.source='control_plane'
+                      AND c.status='accepted' AND c.accepted_at IS NOT NULL AND c.rejected_at IS NULL)")
+                .bind(task_id).bind(attempt).bind(&digest).bind(command).bind(run_id).bind(workflow_id)
+                .execute(&mut **tx).await?;
+            if DB::affected(result) != 0 {
+                return Ok(());
+            }
+        }
         let (identity, grant) = match payload["resume_source_kind"].as_str() {
             Some("workflow_signal") => ("workflow_signal_id", grant_command_sql!("workflow_signal_records", "signal", "received")),
             Some("workflow_update") => ("workflow_update_id", grant_command_sql!("workflow_updates", "update", "accepted")),

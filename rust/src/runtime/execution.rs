@@ -1790,15 +1790,23 @@ impl Runtime {
     async fn project_command_trace(&self, answer: &mut Value, registration: &str) {
         use super::observability_context::{self, WorkflowLease};
         let Some(lease) = WorkflowLease::from_answer(answer) else { return; };
-        let Some(command) = answer["task"]["workflow_command_id"].as_str() else { return; };
+        let task = &answer["task"];
+        let cancellation = observability_context::pending_cancellation_command(&task["cancellation_request"]);
+        let command = task["workflow_command_id"].as_str().filter(|command| Some(*command) != cancellation);
         let lookup = async {
-            match &*self.storage {
-                Storage::Sqlite(store) => store.trace_parent_for_command_lease(&lease, registration, command).await,
-                Storage::Postgres(store) => store.trace_parent_for_command_lease(&lease, registration, command).await,
-                Storage::MySql(store) => store.trace_parent_for_command_lease(&lease, registration, command).await,
+            for command in [cancellation, command].into_iter().flatten() {
+                let parent = match &*self.storage {
+                    Storage::Sqlite(store) => store.trace_parent_for_command_lease(&lease, registration, command).await,
+                    Storage::Postgres(store) => store.trace_parent_for_command_lease(&lease, registration, command).await,
+                    Storage::MySql(store) => store.trace_parent_for_command_lease(&lease, registration, command).await,
+                }?;
+                if let Some(parent) = parent {
+                    return Ok::<_, super::RuntimeError>(Some((command, parent)));
+                }
             }
+            Ok(None)
         };
-        if let Ok(Ok(Some(parent))) = tokio::time::timeout(Duration::from_millis(100), lookup).await {
+        if let Ok(Ok(Some((command, parent)))) = tokio::time::timeout(Duration::from_millis(100), lookup).await {
             let links = observability_context::command_link(&lease, self.namespace(), command, &parent);
             answer["task"][observability_context::LINKS_FIELD] = links;
         }
@@ -2507,6 +2515,7 @@ impl Runtime {
         run_id: Option<&str>,
         body: Value,
         context: Option<Value>,
+        trace_parent: Option<&str>,
     ) -> Result<(StatusCode, Value)> {
         let (reason, budget) = super::cooperative::validate_request(&body)?;
         match &*self.storage {
@@ -2519,6 +2528,7 @@ impl Runtime {
                         budget,
                         self.transition_codec.clone(),
                         context,
+                        trace_parent,
                     )
                     .await
             }
@@ -2531,6 +2541,7 @@ impl Runtime {
                         budget,
                         self.transition_codec.clone(),
                         context,
+                        trace_parent,
                     )
                     .await
             }
@@ -2543,6 +2554,7 @@ impl Runtime {
                         budget,
                         self.transition_codec.clone(),
                         context,
+                        trace_parent,
                     )
                     .await
             }

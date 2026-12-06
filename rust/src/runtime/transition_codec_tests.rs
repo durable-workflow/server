@@ -74,7 +74,7 @@ async fn cancellation_request_does_not_wait_for_read_codec_capacity() {
         runtime.request_cancellation(
             "codec-cancel",
             None,
-            json!({"reason":"held read permit","cleanup_timeout_seconds":30}), None,
+            json!({"reason":"held read permit","cleanup_timeout_seconds":30}), None, None,
         ),
     )
     .await

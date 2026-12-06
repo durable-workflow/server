@@ -1440,6 +1440,7 @@ where
         Ok(None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn request_cancellation(
         &self,
         workflow_id: &str,
@@ -1448,6 +1449,7 @@ where
         budget: i64,
         codec: Arc<Semaphore>,
         context: Option<Value>,
+        trace_parent: Option<&str>,
     ) -> Result<(StatusCode, Value)> {
         let mut tx = self.begin().await?;
         let instance = Self::query(
@@ -1579,6 +1581,9 @@ where
             .bind(&request_id).bind(workflow_id).bind(run_id).bind(selected_run).bind(run_id).bind(target_scope).bind(DB::document(&command_context))
             .bind(DB::string(&run,"workflow_type")?).bind(DB::string(&run,"workflow_class")?).bind(&blob).bind(sequence)
             .bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut *tx).await?;
+        if let Some(parent) = trace_parent {
+            Self::retain_command_trace(&mut tx, &request_id, parent).await?;
+        }
         Self::query("UPDATE workflow_runs SET cancellation_request_command_id=$1,cancellation_requested_at=$2,cancellation_deadline_at=$3,last_progress_at=$4,last_command_sequence=$5 WHERE id=$6")
             .bind(&request_id).bind(DB::bind_time(at)).bind(DB::bind_time(deadline)).bind(DB::bind_time(at)).bind(sequence).bind(run_id).execute(&mut *tx).await?;
         let mut payload = json!({"workflow_command_id":request_id,"workflow_instance_id":workflow_id,"workflow_run_id":run_id,

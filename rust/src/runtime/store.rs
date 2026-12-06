@@ -4083,7 +4083,7 @@ where
             tx.summary_changed(&run_id);
             let workflow_id = DB::string(&run, "workflow_instance_id")?;
             if kind == "workflow" {
-                Self::grant_command_trace(tx, &task_id, attempt, &run_id, &workflow_id, &task_payload).await?;
+                Self::grant_command_trace(tx, &task_id, attempt, &run_id, &workflow_id, &task_payload, cancellation.as_ref()).await?;
             }
             // Published PHP keeps the admitted run pending until commands
             // change its state; the poll and description must agree.
