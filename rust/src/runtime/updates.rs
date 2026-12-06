@@ -1255,12 +1255,9 @@ where
         if !protected_update_arguments(&DB::string(update, "arguments")?) {
             return Ok(None);
         }
-        let Some(sequence) = DB::optional_number(update, "workflow_sequence")? else {
-            return Ok(None);
-        };
-        let Some(event) = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence=$2 AND event_type='UpdateCompleted'")
+        let Some(event) = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND workflow_command_id=$2 AND event_type='UpdateCompleted' ORDER BY sequence DESC LIMIT 1")
             .bind(DB::string(update, "workflow_run_id")?)
-            .bind(sequence)
+            .bind(DB::string(update, "workflow_command_id")?)
             .fetch_optional(&self.pool)
             .await?
         else {
