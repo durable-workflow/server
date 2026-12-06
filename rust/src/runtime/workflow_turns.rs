@@ -15,7 +15,9 @@ pub(super) const CLAIM_ORDINAL: &str = "_server_workflow_turn_ordinal";
 pub(super) const CLAIM_SNAPSHOT: &str = "_server_workflow_turn_history_snapshot";
 pub(super) const CLAIM_CURSOR_KEY: &str = "_server_workflow_turn_history_cursor_key";
 const GROUP_WAKE_INPUTS: &str = "_server_workflow_group_wake_inputs";
+pub(super) const CHILD_RESUME_EVENT: &str = "child_resume_event_id";
 pub(super) const CAPABILITY: &str = "workflow_task_turns";
+pub(super) const CHILD_INPUT_CAPABILITY: &str = "plain_child_turn_inputs";
 pub(super) const PATCH_CAPABILITY: &str = "staged_workflow_patches";
 pub(super) const UNSUPPORTED_PATCH: &str = "unsupported_workflow_patch";
 const PATCH_CLAIM_INCARNATION: &str = "_server_staged_patch_claim_incarnation";
@@ -34,6 +36,8 @@ pub(super) enum Mode {
     #[cfg(debug_assertions)]
     GroupedInputFixture,
     #[cfg(debug_assertions)]
+    ChildInputFixture,
+    #[cfg(debug_assertions)]
     SdkBehaviorFlagsFixture,
     Rolling,
 }
@@ -46,6 +50,8 @@ pub(super) enum Enrollment {
     Always,
     #[cfg(debug_assertions)]
     GroupedInputFixture,
+    #[cfg(debug_assertions)]
+    ChildInputFixture,
     ReadyCohort { stale_after: i64 },
 }
 
@@ -58,7 +64,7 @@ impl Mode {
         match self {
             Self::Replay | Self::Rolling => true,
             #[cfg(debug_assertions)]
-            Self::Negotiated | Self::GroupedInputFixture | Self::SdkBehaviorFlagsFixture => true,
+            Self::Negotiated | Self::ChildInputFixture | Self::GroupedInputFixture | Self::SdkBehaviorFlagsFixture => true,
             _ => false,
         }
     }
@@ -84,6 +90,14 @@ impl Mode {
         }
     }
 
+    pub(super) fn records_child_inputs(self) -> bool {
+        match self {
+            #[cfg(debug_assertions)]
+            Self::ChildInputFixture => true,
+            _ => false,
+        }
+    }
+
     pub(super) fn enrollment(self, stale_after: i64) -> Enrollment {
         match self {
             Self::Disabled | Self::Replay => Enrollment::Disabled,
@@ -91,6 +105,8 @@ impl Mode {
             Self::Fixture | Self::Negotiated | Self::SdkBehaviorFlagsFixture => Enrollment::Always,
             #[cfg(debug_assertions)]
             Self::GroupedInputFixture => Enrollment::GroupedInputFixture,
+            #[cfg(debug_assertions)]
+            Self::ChildInputFixture => Enrollment::ChildInputFixture,
             Self::Rolling => Enrollment::ReadyCohort { stale_after },
         }
     }
@@ -104,10 +120,47 @@ impl Enrollment {
             _ => false,
         }
     }
+
+    pub(super) fn records_child_inputs(self) -> bool {
+        match self {
+            #[cfg(debug_assertions)]
+            Self::ChildInputFixture => true,
+            _ => false,
+        }
+    }
+}
+
+pub(super) fn child_terminal_kind(kind: &str) -> Option<&'static str> {
+    match kind {
+        "ChildRunCompleted" => Some("ChildRunCompleted"),
+        "ChildRunFailed" => Some("ChildRunFailed"),
+        "ChildRunCancelled" => Some("ChildRunCancelled"),
+        "ChildRunTerminated" => Some("ChildRunTerminated"),
+        _ => None,
+    }
+}
+
+pub(super) fn child_result_in_turn_gap(sequence: i64, previous_end: Option<i64>, start: i64) -> bool {
+    previous_end.is_some_and(|end| end < sequence) && sequence <= start
+}
+
+pub(super) fn plain_child_resume_matches(task: &Value, kind: &str, event: &Value) -> bool {
+    task["workflow_wait_kind"] == "child"
+        && task["resume_source_kind"] == "child_workflow_run"
+        && task["workflow_event_type"] == kind
+        && event.get("parallel_group_id").is_none()
+        && task["child_call_id"].as_str().is_some_and(|id| !id.is_empty() && event["child_call_id"] == id)
+        && task["child_workflow_run_id"].as_str().is_some_and(|id| !id.is_empty()
+            && task["resume_source_id"] == id && event["child_workflow_run_id"] == id)
+        && task["workflow_sequence"].as_i64().is_some_and(|sequence| sequence > 0 && event["sequence"] == sequence)
 }
 
 pub(super) fn supported(manifest: &Value) -> bool {
     supports(manifest, CAPABILITY)
+}
+
+pub(super) fn child_inputs_supported(manifest: &Value) -> bool {
+    supported(manifest) && supports(manifest, CHILD_INPUT_CAPABILITY)
 }
 
 fn supports(manifest: &Value, capability: &str) -> bool {
@@ -749,6 +802,17 @@ where
         Ok(ExportProjection { turns, inputs, open: None, group_wakes: Vec::new() })
     }
 
+    pub(super) async fn has_child_turn_input_through(
+        connection: &mut DB::Connection, run_id: &str, cutoff: i64,
+    ) -> Result<bool> {
+        Ok(Self::query("SELECT i.history_sequence FROM dw_workflow_turn_inputs i
+            JOIN workflow_history_events e ON e.workflow_run_id=i.workflow_run_id AND e.sequence=i.history_sequence
+            JOIN dw_workflow_turns t ON t.workflow_run_id=i.workflow_run_id AND t.turn_sequence=i.turn_sequence
+            WHERE i.workflow_run_id=$1 AND i.history_sequence<=$2 AND t.history_start_sequence<=$3
+            AND e.event_type IN ('ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated') LIMIT 1")
+            .bind(run_id).bind(cutoff).bind(cutoff).fetch_optional(connection).await?.is_some())
+    }
+
     pub(super) async fn write_workflow_turn_history_page(
         connection: &mut DB::Connection, run_id: &str, namespace: &str, mut cursor: HistoryCursor,
         size: i64, cursor_key: &str, response: &mut Value,
@@ -809,6 +873,8 @@ where
         } else if task["resume_source_kind"] == "timer" {
             let timer = super::text(task, "resume_source_id")?;
             Self::workflow_turn_timer_outcome(tx, run_id, timer).await?
+        } else if task.get(CHILD_RESUME_EVENT).is_some() {
+            Some(Self::workflow_turn_child_outcome(tx, run_id, turn.turn_sequence, task).await?)
         } else if task["resume_source_kind"] == "workflow_signal" {
             let signal = super::text(task, "workflow_signal_id")?;
             if let Some(history_sequence) = Self::pending_signal_receipt(tx, run_id, signal).await?
@@ -851,6 +917,41 @@ where
     ) -> Result<Option<i64>> {
         Ok(Self::scalar("SELECT turn_sequence FROM dw_workflow_turn_inputs WHERE workflow_run_id=$1 AND history_sequence=$2")
             .bind(run_id).bind(sequence).fetch_optional(&mut **tx).await?)
+    }
+
+    pub(super) async fn record_workflow_turn_child(
+        tx: &mut Transaction<'_, DB>, run_id: &str, ordinal: i64, task_id: &str, task: &Value,
+    ) -> Result<()> {
+        let outcome = Self::workflow_turn_child_outcome(tx, run_id, ordinal, task).await?;
+        Self::record_resume_outcome(tx, run_id, ordinal, task_id, Some(outcome), "workflow_turn_child_outcome_mismatch").await
+    }
+
+    async fn workflow_turn_child_outcome(
+        tx: &mut Transaction<'_, DB>, run_id: &str, ordinal: i64, task: &Value,
+    ) -> Result<ResumeOutcome> {
+        let mismatch = || refuse(StatusCode::CONFLICT, "workflow_turn_child_outcome_mismatch");
+        let id = task[CHILD_RESUME_EVENT].as_str().ok_or_else(mismatch)?;
+        let row = Self::query("SELECT e.event_type,e.sequence,e.payload,t.history_start_sequence,p.history_end_sequence,i.turn_sequence
+            FROM dw_workflow_turns t
+            JOIN dw_workflow_turns p ON p.workflow_run_id=t.workflow_run_id AND p.turn_sequence=t.turn_sequence-1
+            JOIN workflow_history_events e ON e.workflow_run_id=t.workflow_run_id
+            LEFT JOIN dw_workflow_turn_inputs i ON i.workflow_run_id=e.workflow_run_id AND i.history_sequence=e.sequence
+            WHERE t.workflow_run_id=$1 AND t.turn_sequence=$2 AND e.id=$3")
+            .bind(run_id).bind(ordinal).bind(id).fetch_optional(&mut **tx).await?.ok_or_else(mismatch)?;
+        let event_type = child_terminal_kind(&DB::string(&row, "event_type")?).ok_or_else(mismatch)?;
+        let history_sequence = DB::number(&row, "sequence")?;
+        if !plain_child_resume_matches(task, event_type, &DB::document_row(&row, "payload")?)
+            || !child_result_in_turn_gap(history_sequence, DB::optional_number(&row, "history_end_sequence")?,
+                DB::number(&row, "history_start_sequence")?)
+        {
+            return Err(mismatch());
+        }
+        Ok(ResumeOutcome {
+            event_id: id.to_owned(),
+            event_type,
+            history_sequence,
+            applied_turn: DB::optional_number(&row, "turn_sequence")?,
+        })
     }
 
     pub(super) async fn record_workflow_turn_timer(

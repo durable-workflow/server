@@ -744,7 +744,20 @@ where
             ChildParentResume::UpdateOnly => return Ok(()),
             ChildParentResume::Existing { id, status } => (id, status),
             ChildParentResume::New => {
-                let task = Self::create_task(tx, &parent_run, &DB::string(&parent,"queue")?, "workflow", json!({"workflow_wait_kind":"child","child_call_id":call_id,"child_workflow_run_id":child_run,"resume_source_kind":"child_workflow_run","resume_source_id":child_run,"workflow_sequence":sequence,"workflow_event_type":event_type,"open_wait_id":format!("child:{call_id}")})).await?;
+                let mut resume = json!({"workflow_wait_kind":"child","child_call_id":call_id,"child_workflow_run_id":child_run,
+                    "resume_source_kind":"child_workflow_run","resume_source_id":child_run,"workflow_sequence":sequence,
+                    "workflow_event_type":event_type,"open_wait_id":format!("child:{call_id}")});
+                if tx.workflow_turn_enrollment.records_child_inputs()
+                    && parallel.get("parallel_group_id").is_none()
+                    && DB::string(&parent, "status")? == "waiting"
+                {
+                    let last_end = Self::scalar("SELECT COALESCE(history_end_sequence,-1) FROM dw_workflow_turns WHERE workflow_run_id=$1 ORDER BY turn_sequence DESC LIMIT 1")
+                        .bind(&parent_run).fetch_optional(&mut **tx).await?;
+                    if last_end.is_some_and(|end| end >= 0) {
+                        resume[super::workflow_turns::CHILD_RESUME_EVENT] = json!(event_id);
+                    }
+                }
+                let task = Self::create_task(tx, &parent_run, &DB::string(&parent,"queue")?, "workflow", resume).await?;
                 (task, "ready".into())
             }
         };

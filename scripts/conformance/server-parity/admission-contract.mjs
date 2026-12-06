@@ -54,10 +54,18 @@ export function checkAdmission(fixture, observation, workflowId) {
     const cluster = state.cluster?.worker_protocol;
     assert.equal(cluster?.version, '1.20', 'original advertised worker protocol');
     assert.ok(cluster.server_capabilities && typeof cluster.server_capabilities === 'object', 'original advertised capabilities');
-    const {workflow_task_turns: turns, staged_workflow_patches: patches, ...baselineCapabilities} = cluster.server_capabilities;
+    const {
+      workflow_task_turns: turns, staged_workflow_patches: patches, plain_child_turn_inputs: childInputs,
+      ...baselineCapabilities
+    } = cluster.server_capabilities;
     assert.deepStrictEqual(patches, turns, 'cluster advertises both workflow turn capabilities together');
+    const turnDescriptor = {supported: true, minimum_protocol_version: '1.24'};
     if (turns !== undefined) {
-      assert.deepStrictEqual(turns, {supported: true, minimum_protocol_version: '1.24'}, 'workflow turn capability descriptor');
+      assert.deepStrictEqual(turns, turnDescriptor, 'workflow turn capability descriptor');
+    }
+    if (childInputs !== undefined) {
+      assert.deepStrictEqual(childInputs, turnDescriptor, 'plain child input capability descriptor');
+      assert.deepStrictEqual(turns, turnDescriptor, 'plain child inputs require workflow turns');
     }
     for (const [index, expected] of definition.requests.entries()) {
       const receipt = state.requests[index];

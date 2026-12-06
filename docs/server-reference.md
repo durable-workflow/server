@@ -1678,6 +1678,13 @@ only a task poll may be sent again without the header. Requests without the
 header are unchanged. The full contract is in
 `docs/contracts/server-capabilities-digest.md`.
 
+When the server advertises logical workflow turns, workers can also negotiate
+`plain_child_turn_inputs` at protocol 1.24 in their registration manifest. A
+pending child input on a workflow task or an applied child input in replay
+history requires a worker that acknowledged this capability. Read-only replay
+uses the capability for the selected history cutoff. The replay-only server
+mode can apply pending inputs already recorded by the qualification fixture.
+
 Workflow task polling returns a leased task plus `workflow_task_attempt`. Clients
 must echo both `workflow_task_attempt` and `lease_owner` on workflow-task
 `heartbeat`, `complete`, and `fail` calls. Workflow-task completion supports

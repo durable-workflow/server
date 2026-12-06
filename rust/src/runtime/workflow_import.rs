@@ -789,14 +789,14 @@ fn configured_signing_key() -> Option<String> {
 }
 
 /// Summary, verification, eligibility and the report's base fields.
-fn prepare(bundle: PhpArray, options: Options, namespace: &str, revision: Revision, body: &[u8], group_wakes_enabled: bool) -> Prepared {
+fn prepare(bundle: PhpArray, options: Options, namespace: &str, revision: Revision, body: &[u8], mode: super::workflow_turns::Mode) -> Prepared {
     let summary = Summary::of(&bundle, namespace);
     let configured = configured_signing_key();
     let verification = bundle_verifier::verify(&bundle, options.signing_key.as_deref(), configured.as_deref(), revision);
     let verified = verification.report["integrity"]["signature_verified"] == json!(true);
     let mut eligibility = eligibility(&bundle, verification.status, verified, &summary, &options, revision);
     let projection = if revision == Revision::WorkflowTurns && eligibility.errors.is_empty() {
-        match Projection::parse(body, group_wakes_enabled) {
+        match Projection::parse(body, mode) {
             Ok(projection) => Some(projection),
             Err(error) => {
                 eligibility.errors.push(finding(error.rule, error.message));
@@ -1243,9 +1243,9 @@ impl Runtime {
             Request::Import(bundle, options) => (bundle, options),
         };
         let namespace = self.namespace_name();
-        let group_wakes_enabled = self.workflow_turn_mode().records_group_wakes();
+        let mode = self.workflow_turn_mode();
         // Canonical JSON, hashing and Avro decoding stay off the async workers.
-        let prepared = tokio::task::spawn_blocking(move || prepare(bundle, options, &namespace, revision, &body, group_wakes_enabled))
+        let prepared = tokio::task::spawn_blocking(move || prepare(bundle, options, &namespace, revision, &body, mode))
             .await
             .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "history_import_unavailable"))?;
         let empty = [0; 15];

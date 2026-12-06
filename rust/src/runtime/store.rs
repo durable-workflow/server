@@ -2286,6 +2286,11 @@ where
         if let Some(ordinal) = turn.filter(|_| tx.workflow_turn_enrollment.records_group_wakes()) {
             Self::record_group_wake_inputs(tx, run_id, ordinal, task_id, &payload).await?;
         }
+        if let Some(ordinal) = turn
+            && payload.get(super::workflow_turns::CHILD_RESUME_EVENT).is_some()
+        {
+            Self::record_workflow_turn_child(tx, run_id, ordinal, task_id, &payload).await?;
+        }
         if confirmation.is_some() && !clock::authorized(&payload) {
             return Err(clock::authoring_required());
         }
@@ -3509,12 +3514,22 @@ where
                 return Ok(None);
             }
             let replay_manifest = if can_read_turns { &manifest } else { &Value::Null };
+            if !super::workflow_turns::child_inputs_supported(replay_manifest)
+                && (task_payload.get(super::workflow_turns::CHILD_RESUME_EVENT).is_some()
+                    || Self::has_child_turn_input_through(connection, &run_id, DB::HISTORY_SEQUENCE_MAX).await?)
+            {
+                return Ok(None);
+            }
             if !Self::staged_patches_replayable(connection, &run_id, replay_manifest).await?
                 || !Self::staged_open_turn_replayable(connection, &run_id, replay_manifest).await?
                 || !self.staged_patch_claim_allowed(connection, task_payload, &DB::string(worker, "worker_id")?).await?
             {
                 return Ok(None);
             }
+        } else if kind == "workflow" && (task_payload.get(super::workflow_turns::CHILD_RESUME_EVENT).is_some()
+            || Self::has_child_turn_input_through(connection, &run_id, DB::HISTORY_SEQUENCE_MAX).await?)
+        {
+            return Ok(None);
         }
         let cancellation = if open { Self::cancellation_request(run)? } else { None };
         if cancellation.is_some()
@@ -5019,8 +5034,12 @@ where
         Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds)
             .await
             .map_err(|error| Self::not_recorded(&task, &body, error))?;
+        // Workflow-turn workers can use a later protocol for an implicit inherited continuation.
+        // An explicit build target still requires the capability on the current registration.
         if super::continuations::target_build_protocol(protocol)
-            && commands.iter().any(|command| command["type"] == "continue_as_new")
+            && commands.iter().any(|command| {
+                command["type"] == "continue_as_new" && command.get("target_build").is_some()
+            })
         {
             Self::require_target_build_registration(&mut tx, &task, text(&body, "lease_owner")?).await?;
         }
@@ -6753,7 +6772,7 @@ where
         let enrolled = match tx.workflow_turn_enrollment {
             Enrollment::Disabled => false,
             #[cfg(debug_assertions)]
-            Enrollment::Always | Enrollment::GroupedInputFixture => true,
+            Enrollment::Always | Enrollment::ChildInputFixture | Enrollment::GroupedInputFixture => true,
             Enrollment::ReadyCohort { stale_after } => {
                 let namespace = Self::run_tags(tx, run_id).await?.namespace;
                 let cohort = Self::live_workflow_poller_manifests(tx, &namespace, queue, stale_after).await?;

@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Result, json_body, sdk_behavior_flags, transaction::Transaction,
-    workflow_turns::{GroupWakeInput, PortableGroupWakes, PortableOpenTurn}};
+use super::{Result, json_body, sdk_behavior_flags, transaction::Transaction, workflow_turns::{
+    CHILD_RESUME_EVENT, GroupWakeInput, Mode, PortableGroupWakes, PortableOpenTurn, child_result_in_turn_gap, child_terminal_kind, plain_child_resume_matches,
+}};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -86,7 +87,9 @@ fn validate_sdk_behavior_flag_activations(history: &[Value], turns: &[Turn]) -> 
 }
 
 impl Projection {
-    pub(super) fn parse(body: &[u8], group_wakes_enabled: bool) -> std::result::Result<Self, Invalid> {
+    pub(super) fn parse(body: &[u8], mode: Mode) -> std::result::Result<Self, Invalid> {
+        let child_inputs_enabled = mode.records_child_inputs();
+        let group_wakes_enabled = mode.records_group_wakes();
         let raw: Value = json_body::from_slice(body)
             .map_err(|_| invalid("turns.invalid_bundle", "The portable bundle must be a JSON object."))?;
         let bundle = raw.get("bundle").filter(|bundle| bundle.is_object()).unwrap_or(&raw);
@@ -151,6 +154,36 @@ impl Projection {
         {
             return Err(bad_open());
         }
+        let mut child_tasks = tasks.iter().filter(|task| task["payload"].get(CHILD_RESUME_EVENT).is_some()).peekable();
+        if child_tasks.peek().is_some() {
+            if !child_inputs_enabled {
+                return Err(child_inputs_unavailable());
+            }
+            let events_by_id: BTreeMap<_, _> = history.iter().filter_map(|event| {
+                Some((event["id"].as_str()?, event))
+            }).collect();
+            let invalid_task = || invalid("turns.invalid_child_resume", "A child resume task must name its own plain terminal child event.");
+            for task in child_tasks {
+                let payload = &task["payload"];
+                let event = payload[CHILD_RESUME_EVENT].as_str()
+                    .and_then(|id| events_by_id.get(id)).ok_or_else(invalid_task)?;
+                let kind = event["type"].as_str().and_then(child_terminal_kind).ok_or_else(invalid_task)?;
+                if task["type"] != "workflow" || !plain_child_resume_matches(payload, kind, &event["payload"]) {
+                    return Err(invalid_task());
+                }
+                if task["status"] == "ready" {
+                    let (previous_end, start) = match open.as_ref().filter(|open| task["id"] == open.workflow_task_id) {
+                        Some(_) => (turns.iter().rev().nth(1).and_then(|turn| turn.history_end_sequence),
+                            tail.expect("validated open turn").history_start_sequence),
+                        None if open.is_none() => (turns.last().and_then(|turn| turn.history_end_sequence), head),
+                        None => return Err(invalid_task()),
+                    };
+                    if !child_result_in_turn_gap(event["sequence"].as_i64().expect("validated sequence"), previous_end, start) {
+                        return Err(invalid_task());
+                    }
+                }
+            }
+        }
 
         let bad_input = || invalid("turns.invalid_input_reference", "Each committed input must identify one outcome in its applying turn's history.");
         let bad_wake = || invalid("turns.invalid_group_wake", "Each pending group wake must identify a closing outcome on its ready workflow task.");
@@ -183,6 +216,20 @@ impl Projection {
                 return Err(bad_input());
             }
             let event = &history[input.history_sequence as usize - 1];
+            if event["type"].as_str().and_then(child_terminal_kind).is_some() {
+                if !child_inputs_enabled {
+                    return Err(child_inputs_unavailable());
+                }
+                let previous_end = input.turn_sequence.checked_sub(2).and_then(|index| usize::try_from(index).ok())
+                    .and_then(|index| turns.get(index)).and_then(|turn| turn.history_end_sequence);
+                if event["payload"].get("parallel_group_id").is_some()
+                    || !child_result_in_turn_gap(input.history_sequence, previous_end, turn.history_start_sequence)
+                {
+                    return Err(bad_input());
+                }
+                previous_input = input.history_sequence;
+                continue;
+            }
             let (kind, earlier) = match event["type"].as_str() {
                 Some(kind @ ("TimerFired" | "ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut")) => (kind, true),
                 Some(kind @ ("SignalApplied" | "ConditionWaitSatisfied" | "ConditionWaitTimedOut" | "UpdateCompleted" | "UpdateApplied")) => (kind, false),
@@ -253,6 +300,10 @@ impl Projection {
         }
         Ok(Self { turns, inputs, open, markers, group_wakes })
     }
+}
+
+fn child_inputs_unavailable() -> Invalid {
+    invalid("turns.child_inputs_unavailable", "This target does not support runnable plain child input applications.")
 }
 
 store_methods! {

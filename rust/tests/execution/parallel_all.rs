@@ -252,9 +252,12 @@ async fn coalesced_activity_groups_keep_both_applications_in_one_turn() {
     let closed_database = TestDatabase::new().await;
     let closed_runtime = closed_database.open().await.unwrap();
     let stable = router(closed_runtime.clone().with_workflow_turn_replay());
-    let (status, report) = import(&stable, &ready, true).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    workflow_import_fences::refused(&report, "turns.invalid_group_wake", "pending group wake");
+    let child_only = router(closed_runtime.clone().with_workflow_child_inputs());
+    for ineligible in [&stable, &child_only] {
+        let (status, report) = import(ineligible, &ready, true).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        workflow_import_fences::refused(&report, "turns.invalid_group_wake", "pending group wake");
+    }
 
     let target_database = TestDatabase::new().await;
     let target_runtime = target_database.open().await.unwrap().with_workflow_group_inputs();
@@ -322,9 +325,11 @@ async fn coalesced_activity_groups_keep_both_applications_in_one_turn() {
     assert!(claim(&app, "after-completion", 0).await.is_null());
     let finished = export(&app).await;
     assert_eq!(finished["workflow_task_turn_inputs"], json!(outcomes));
-    let (status, report) = import(&stable, &finished, true).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    workflow_import_fences::refused(&report, "turns.invalid_input_reference", "committed input");
+    for ineligible in [&stable, &child_only] {
+        let (status, report) = import(ineligible, &finished, true).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        workflow_import_fences::refused(&report, "turns.invalid_input_reference", "committed input");
+    }
     let closed = router(closed_runtime.clone().with_workflow_group_inputs());
     let mut invalid_finished = finished.clone();
     invalid_finished["workflow_task_turn_inputs"][0]["history_sequence"] = earlier_member.clone();
