@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "82"
+  version: "83"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -183,6 +183,7 @@ x-durable-workflow-cooperative-cancellation-contract:
   status: stable
   minimum_protocol_version: "1.20"
   worker_capability: cooperative_cancellation
+  tracked_claim_release_capability: workflow_cancellation_turn_release
   request_operation: POST /workflows/{workflowId}/request-cancellation
   observation_field: cancellation_request
   observation_surfaces: [workflow_task_claim, successful_workflow_task_heartbeat]
@@ -2091,6 +2092,9 @@ components:
         cooperative_cancellation:
           type: boolean
           description: Explicit support for claim-bound cooperative request delivery, requiring worker protocol 1.20 or newer in the same major version. Workers must opt in on an immutable claim.
+        workflow_cancellation_turn_release:
+          type: boolean
+          description: A workflow claim released during cooperative cancellation closes its tracked turn before a successor can claim. SDKs that serve cooperative workflow tasks require this capability in discovery and the registration receipt.
         activity_cancellation_acknowledgement:
           type: boolean
           description: Original remote callback-stop receipts require an installed runtime primitive and worker protocol 1.20. False for earlier protocols and runtimes without that primitive.
