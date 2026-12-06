@@ -3,9 +3,9 @@
 //! renewing or releasing a lease also proves the caller holds the lease
 //! owner's current registration token, which only that worker received.
 //!
-//! Workers opt in by declaring [`LEASE_TOKEN_CAPABILITY`] when they register;
-//! after that, their lease requests without the token are refused.
-//! `DW_WORKER_LEASE_CREDENTIAL=required` requires the token from every worker.
+//! Every worker proves the request by default. The explicit
+//! `DW_WORKER_LEASE_CREDENTIAL=declared` compatibility opt-down requires the
+//! token only after a worker declares [`LEASE_TOKEN_CAPABILITY`].
 //!
 //! Consistency: registration (which rotates the token and releases the
 //! replaced worker's leases), the fenced deregistration and every lease
@@ -48,11 +48,24 @@ fn environment(name: &str) -> Option<String> {
 }
 
 impl LeaseCredentialPolicy {
+    fn load(policy: Self) -> std::result::Result<Self, &'static str> {
+        let configured = *POLICY.get_or_init(|| policy);
+        if configured == policy {
+            Ok(configured)
+        } else {
+            Err("DW_WORKER_LEASE_CREDENTIAL cannot change while the process is running.")
+        }
+    }
+
     /// Validates `DW_WORKER_LEASE_CREDENTIAL` at startup and fixes the
     /// process's policy. An unrecognized value is a configuration error.
     pub(crate) fn load_configured() -> std::result::Result<Self, &'static str> {
         let policy = crate::config_audit::worker_lease_credential(environment)?;
-        Ok(*POLICY.get_or_init(|| policy))
+        Self::load(policy)
+    }
+
+    pub(crate) fn load_explicit(policy: Self) -> std::result::Result<Self, &'static str> {
+        Self::load(policy)
     }
 
     /// The policy fixed at startup. A process that never validated the

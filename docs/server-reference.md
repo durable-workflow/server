@@ -1517,7 +1517,11 @@ worker is deregistered only through
 `POST /api/worker/registrations/{worker_id}/deregister`. Its fleet heartbeat
 (`POST /api/worker/heartbeat`) carries the same token, so no other caller can
 keep a stopped worker listed as active.
-`DW_WORKER_LEASE_CREDENTIAL=required` applies this to every worker.
+This proof applies to every worker by default. Upgrade workers before upgrading
+the Server. `DW_WORKER_LEASE_CREDENTIAL=declared` is an explicit, temporary
+compatibility opt-down that requires the token only from declaring workers;
+non-declaring workers retain the cross-worker authorization exposure while it
+is selected.
 
 Registering again rotates the token and releases the replaced registration's
 leases. Registration, fenced deregistration and every lease request are
@@ -3072,7 +3076,7 @@ compatibility checks. The Native startup audit classifies each setting.
 | `DW_ACTIVITY_TASK_TIMEOUT` | `300` | Default activity-task lease timeout (seconds). |
 | `DW_WORKER_STALE_AFTER_SECONDS` | `max(DW_WORKER_HEARTBEAT_INTERVAL_SECONDS * 3, 30)` | Seconds before a worker heartbeat is considered stale. |
 | `DW_WORKER_REGISTRATION_RETENTION_SECONDS` | `86400` | Native server only: seconds without a heartbeat after which a worker registration is deleted. Never less than `DW_WORKER_STALE_AFTER_SECONDS`. |
-| `DW_WORKER_LEASE_CREDENTIAL` | `declared` | Native server only: which workers must send their current `registration_token` with lease requests. `declared`: workers whose registration declares the `lease_registration_token` capability. `required`: every worker. Unset or blank means `declared`; any other value stops startup with `invalid_worker_lease_credential_configuration`. |
+| `DW_WORKER_LEASE_CREDENTIAL` | `required` | Native server only: which workers must send their current `registration_token` with lease requests. `required`: every worker. `declared`: explicit temporary compatibility opt-down for workers whose registration declares the `lease_registration_token` capability. Unset or blank means `required`; any other value stops startup with `invalid_worker_lease_credential_configuration`. |
 | `DW_WORKER_HEARTBEAT_INTERVAL_SECONDS` | `10` | Cadence in seconds advertised to SDK workers for fleet heartbeats. |
 | `DW_MAX_HISTORY_EVENTS` | `50000` | Has no effect. No Server release reads it and history per run is not capped. Bound long histories with continue-as-new. |
 | `DW_HISTORY_RETENTION_DAYS` | `30` | Default retention for closed-run history (namespaces can override). |

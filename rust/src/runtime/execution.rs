@@ -551,20 +551,63 @@ impl Runtime {
     }
 
     pub async fn open(database: &str, token: String) -> Result<Self> {
-        Self::open_database(DatabaseOptions::Sqlite(database), token).await
+        Self::open_database(DatabaseOptions::Sqlite(database), token, None).await
     }
 
     pub async fn open_postgres(options: PgConnectOptions, token: String) -> Result<Self> {
-        Self::open_database(DatabaseOptions::Postgres(options), token).await
+        Self::open_database(DatabaseOptions::Postgres(options), token, None).await
     }
 
     pub async fn open_mysql(options: MySqlConnectOptions, token: String) -> Result<Self> {
-        Self::open_database(DatabaseOptions::MySql(options), token).await
+        Self::open_database(DatabaseOptions::MySql(options), token, None).await
     }
 
-    async fn open_database(database: DatabaseOptions<'_>, token: String) -> Result<Self> {
+    /// Opens a SQLite runtime with an explicit lease-credential policy.
+    ///
+    /// This keeps the execution compatibility suite on its intentional
+    /// `declared` coverage while a separate integration test proves the
+    /// production default. Product callers should use [`Self::open`].
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub async fn open_with_worker_lease_credential(
+        database: &str,
+        token: String,
+        policy: crate::config_audit::WorkerLeaseCredential,
+    ) -> Result<Self> {
+        Self::open_database(DatabaseOptions::Sqlite(database), token, Some(policy)).await
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub async fn open_postgres_with_worker_lease_credential(
+        options: PgConnectOptions,
+        token: String,
+        policy: crate::config_audit::WorkerLeaseCredential,
+    ) -> Result<Self> {
+        Self::open_database(DatabaseOptions::Postgres(options), token, Some(policy)).await
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub async fn open_mysql_with_worker_lease_credential(
+        options: MySqlConnectOptions,
+        token: String,
+        policy: crate::config_audit::WorkerLeaseCredential,
+    ) -> Result<Self> {
+        Self::open_database(DatabaseOptions::MySql(options), token, Some(policy)).await
+    }
+
+    async fn open_database(
+        database: DatabaseOptions<'_>,
+        token: String,
+        lease_credential_policy: Option<crate::config_audit::WorkerLeaseCredential>,
+    ) -> Result<Self> {
         Self::validate_token(&token)?;
-        super::lease_credentials::LeaseCredentialPolicy::load_configured()
+        let policy = match lease_credential_policy {
+            Some(policy) => super::lease_credentials::LeaseCredentialPolicy::load_explicit(policy),
+            None => super::lease_credentials::LeaseCredentialPolicy::load_configured(),
+        };
+        policy
             .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_worker_lease_credential_configuration"))?;
         let offer_keys = Self::configured_offer_keys()?;
         let external = super::ExternalPayloadConfig::from_env()?;

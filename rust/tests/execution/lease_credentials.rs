@@ -113,8 +113,8 @@ fn the_lease_credential_setting_accepts_only_its_documented_values() {
         assert_eq!(name, "DW_WORKER_LEASE_CREDENTIAL");
         value.map(str::to_owned)
     };
-    assert_eq!(worker_lease_credential(with(None)), Ok(WorkerLeaseCredential::Declared));
-    assert_eq!(worker_lease_credential(with(Some(""))), Ok(WorkerLeaseCredential::Declared));
+    assert_eq!(worker_lease_credential(with(None)), Ok(WorkerLeaseCredential::Required));
+    assert_eq!(worker_lease_credential(with(Some(""))), Ok(WorkerLeaseCredential::Required));
     assert_eq!(worker_lease_credential(with(Some("declared"))), Ok(WorkerLeaseCredential::Declared));
     assert_eq!(worker_lease_credential(with(Some(" required "))), Ok(WorkerLeaseCredential::Required));
     for typo in ["require", "Required", "REQUIRED", "true", "1", "strict", "optional", "declared,required"] {

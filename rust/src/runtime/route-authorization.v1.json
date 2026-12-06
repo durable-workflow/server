@@ -4,7 +4,7 @@
   "notes": [
     "Every route the Native Server registers, with the roles route_roles admits and the lease proof its handler verifies.",
     "roles [] means the route is served before authentication (health and readiness only).",
-    "registration_token: the lease owner's current registration token, required from workers that declare lease_registration_token or when DW_WORKER_LEASE_CREDENTIAL=required.",
+    "registration_token: the lease owner's current registration token, required from every worker by default; DW_WORKER_LEASE_CREDENTIAL=declared is an explicit compatibility opt-down for declaring workers only.",
     "Adding a route requires a reviewed row here; route_policy_tests fails otherwise."
   ],
   "routes": [

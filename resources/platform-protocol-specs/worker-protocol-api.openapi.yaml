@@ -2033,7 +2033,7 @@ components:
             version: { const: 1 }
             field: { const: registration_token }
             required_for_every_worker: { type: boolean }
-          description: The server verifies the lease owner's current registration token on lease requests. A worker may then declare the lease_registration_token capability and must send registration_token (LeaseRegistrationToken) on every lease request. required_for_every_worker is true when DW_WORKER_LEASE_CREDENTIAL=required.
+          description: The server verifies the lease owner's current registration token on lease requests. A worker may then declare the lease_registration_token capability and must send registration_token (LeaseRegistrationToken) on every lease request. required_for_every_worker is true by default; DW_WORKER_LEASE_CREDENTIAL=declared is an explicit compatibility opt-down.
         condition_wait_input_order:
           type: string
           const: durable_receipt_order
@@ -4167,7 +4167,7 @@ components:
       pattern: "^[a-f0-9]{32}$"
       minLength: 32
       maxLength: 32
-      description: The registration_token the lease owner's current registration returned. A worker whose registration declared the lease_registration_token capability, or every worker when the server sets DW_WORKER_LEASE_CREDENTIAL=required, must send it on every lease request; a missing or stale token is refused with 409 lease_credential_mismatch and changes nothing. Registering again rotates it. The lease owner and attempt number are visible to other workers and do not prove the request comes from the lease holder.
+      description: The registration_token the lease owner's current registration returned. Every worker sends it on every lease request by default; DW_WORKER_LEASE_CREDENTIAL=declared is an explicit compatibility opt-down that requires it only from workers declaring lease_registration_token. A missing or stale required token is refused with 409 lease_credential_mismatch and changes nothing. Registering again rotates it. The lease owner and attempt number are visible to other workers and do not prove the request comes from the lease holder.
     WorkflowTaskCompleteRequest:
       type: object
       additionalProperties: true
