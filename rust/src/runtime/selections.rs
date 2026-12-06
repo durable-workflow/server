@@ -641,7 +641,7 @@ where
             return Ok(None);
         }
         let grouped_activity = if tx.workflow_turn_enrollment.records_group_wakes()
-            && super::all_groups::records_activity_wake(metadata)
+            && super::all_groups::records_member_wake(metadata, "activity")
         {
             payload["activity_execution_id"].as_str().map(str::to_owned)
         } else {

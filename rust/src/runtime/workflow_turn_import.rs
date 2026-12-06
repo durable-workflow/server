@@ -202,7 +202,7 @@ impl Projection {
             let mut all = super::all_groups::AllHistory::default();
             for (index, event) in history.iter().enumerate() {
                 let kind = event["type"].as_str().expect("checked event type");
-                if all.activity_wake(kind, &event["payload"]).map_err(|_| bad_input())? {
+                if all.group_wake(kind, &event["payload"]).map_err(|_| bad_input())? {
                     anchors.insert(index as i64 + 1);
                 }
             }
@@ -216,28 +216,26 @@ impl Projection {
                 return Err(bad_input());
             }
             let event = &history[input.history_sequence as usize - 1];
-            if event["type"].as_str().and_then(child_terminal_kind).is_some() {
+            if event["type"].as_str().and_then(child_terminal_kind).is_some() && !grouped(event) {
                 if !child_inputs_enabled {
                     return Err(child_inputs_unavailable());
                 }
                 let previous_end = input.turn_sequence.checked_sub(2).and_then(|index| usize::try_from(index).ok())
                     .and_then(|index| turns.get(index)).and_then(|turn| turn.history_end_sequence);
-                if event["payload"].get("parallel_group_id").is_some()
-                    || !child_result_in_turn_gap(input.history_sequence, previous_end, turn.history_start_sequence)
-                {
+                if !child_result_in_turn_gap(input.history_sequence, previous_end, turn.history_start_sequence) {
                     return Err(bad_input());
                 }
                 previous_input = input.history_sequence;
                 continue;
             }
             let (kind, earlier) = match event["type"].as_str() {
-                Some(kind @ ("TimerFired" | "ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut")) => (kind, true),
+                Some(kind @ ("TimerFired" | "ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut" | "ChildRunCancelled")) => (kind, true),
                 Some(kind @ ("SignalApplied" | "ConditionWaitSatisfied" | "ConditionWaitTimedOut" | "UpdateCompleted" | "UpdateApplied")) => (kind, false),
                 _ => return Err(bad_input()),
             };
             if (input.history_sequence <= turn.history_start_sequence) != earlier
                 || kind == "TimerFired" && super::wait_timeouts::uses_condition_input_order(&event["payload"])
-                || matches!(kind, "ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut")
+                || matches!(kind, "ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut" | "ChildRunCancelled")
                     && grouped(event) && !anchors.remove(&input.history_sequence)
             {
                 return Err(bad_input());

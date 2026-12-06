@@ -3,6 +3,7 @@ use super::*;
 fn entry(base: i64, size: usize, index: usize, kind: &str) -> Value {
     let prefix = match kind {
         "activity" => "parallel-activities",
+        "child" => "parallel-children",
         "timer" => "parallel-timers",
         _ => "parallel-calls",
     };
@@ -547,6 +548,157 @@ async fn assert_fail_fast_group_round_trip(
     closed_database.remove().await;
     restored_runtime.close().await;
     restored_database.remove().await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn coalesced_child_cancellation_survives_carried_claim_retry_and_import() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_group_inputs();
+    let app = router(runtime.clone());
+    let worker = "tracked-cancellation";
+    register_tracked_groups(&app, worker).await;
+    let run = start(&app, "tracked-cancellation").await;
+    let initial = claim_tracked_group(&app, worker, "initial", 0).await;
+
+    let children = ["first-cancelled-child", "later-cancelled-child"];
+    let mut commands = all_activities(2).as_array().unwrap().clone();
+    commands.extend(children.iter().enumerate().map(|(index, id)| with_path(
+        json!({"type":"start_child_workflow", "workflow_type":"child", "queue":"children",
+            "workflow_id":id, "arguments":envelope(Payload::Array(vec![]))}),
+        vec![entry(3, 2, index, "child")],
+    )));
+    complete_tracked_group(&app, &initial, json!(commands)).await;
+    let first = poll(&app, worker, "activity").await;
+    let last = poll(&app, worker, "activity").await;
+    let (status, earlier) = complete_activity(&app, &first, 1).await;
+    assert_eq!((status, &earlier["next_task_id"]), (StatusCode::OK, &Value::Null));
+    let (status, closed) = complete_activity(&app, &last, 2).await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    let wake_id = closed["next_task_id"].as_str().unwrap();
+
+    for id in children {
+        let (status, response) = request(&app, "POST", &format!("/api/workflows/{id}/cancel"),
+            json!({"reason":"terminal child cancellation fixture"})).await;
+        assert!(status.is_success(), "{response}");
+    }
+
+    let history_path = format!("/api/workflows/tracked-cancellation/runs/{}/history/export?schema_version=3", run["run_id"].as_str().unwrap());
+    let export = async |app: &Router| {
+        let (status, bundle) = request(app, "GET", &history_path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{bundle}");
+        bundle
+    };
+    let ready = export(&app).await;
+    let events = ready["history_events"].as_array().unwrap();
+    let completed = &events.iter().find(|event| {
+        event["type"] == "ActivityCompleted" && event["payload"]["activity_execution_id"] == last["activity_execution_id"]
+    }).unwrap()["sequence"];
+    let cancelled: Vec<_> = events.iter().filter(|event| event["type"] == "ChildRunCancelled").collect();
+    let [first_cancel, later_cancel] = cancelled.as_slice() else { panic!("expected two child cancellations: {ready}"); };
+    assert_eq!(first_cancel["payload"]["sequence"], 3);
+    assert_eq!(later_cancel["payload"]["sequence"], 4);
+    let cancellation = &first_cancel["sequence"];
+    let late = &later_cancel["sequence"];
+    assert_eq!(ready["workflow_task_turn_inputs"], json!([]));
+    assert_eq!(ready["workflow_task_group_wakes"], json!([{
+        "workflow_task_id":wake_id, "history_sequences":[completed, cancellation],
+    }]));
+    let applications = json!([
+        {"history_sequence":completed,"turn_sequence":2},
+        {"history_sequence":cancellation,"turn_sequence":2},
+    ]);
+
+    let child_bundles = [
+        (children[0], &first_cancel["payload"]["child_workflow_run_id"]),
+        (children[1], &later_cancel["payload"]["child_workflow_run_id"]),
+    ];
+    let mut child_exports = Vec::new();
+    for (id, child_run) in child_bundles {
+        let path = format!("/api/workflows/{id}/runs/{}/history/export?schema_version=2", child_run.as_str().unwrap());
+        let (status, bundle) = request(&app, "GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{bundle}");
+        child_exports.push(bundle);
+    }
+    let import = async |app: &Router, bundle: &Value, dry_run: bool| {
+        request(app, "POST", "/api/workflows/import/history", json!({"bundle":bundle,"dry_run":dry_run})).await
+    };
+
+    let pending_db = TestDatabase::new().await;
+    let pending_runtime = pending_db.open().await.unwrap().with_workflow_group_inputs();
+    let pending = router(pending_runtime.clone());
+    for bundle in &child_exports {
+        let (status, response) = import(&pending, bundle, false).await;
+        assert_eq!(status, StatusCode::CREATED, "{response}");
+    }
+    let mut substituted = ready.clone();
+    substituted["workflow_task_group_wakes"][0]["history_sequences"][1] = late.clone();
+    workflow_import_fences::with_integrity(&mut substituted);
+    let (status, response) = import(&pending, &substituted, true).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    workflow_import_fences::refused(&response, "turns.invalid_group_wake", "closing outcome");
+    let (status, response) = import(&pending, &ready, false).await;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+    register_tracked_groups(&pending, worker).await;
+    let imported = claim_tracked_group(&pending, worker, "imported", 0).await;
+    assert_eq!(imported["task_id"], wake_id);
+    assert_eq!(imported["workflow_task_pending_group_inputs"], applications);
+
+    let (status, response) = request(&app, "POST", "/api/activities", json!({
+        "activity_id":"group-cancellation-carrier","activity_type":"echo_activity","task_queue":"test",
+        "input":envelope(Payload::Array(vec![])),
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+    let carrier = poll(&app, worker, "activity").await;
+    let (status, response) = request_protocol(
+        &app, "POST", &format!("/api/worker/activity-tasks/{}/complete", carrier["task_id"].as_str().unwrap()),
+        json!({"lease_owner":worker,"activity_attempt_id":carrier["activity_attempt_id"],"result":envelope(Payload::Null),
+            "workflow_poll":{"worker_id":worker,"task_queue":"test","timeout_seconds":0,"poll_request_id":"carried-group-cancellation"}}), "1.24",
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["workflow_poll"]["leased"], true, "{response}");
+    let carried = &response["workflow_poll"]["answer"]["task"];
+    assert_eq!(carried["task_id"], wake_id);
+    assert_eq!(carried["workflow_task_turn"]["turn_sequence"], 2);
+    assert_eq!(carried["workflow_task_pending_group_inputs"], applications);
+    assert_eq!(carried["workflow_task_turn_inputs"], json!([]));
+    assert_eq!(&claim_tracked_group(&app, worker, "carried-group-cancellation", 0).await, carried);
+    let (status, failed) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{wake_id}/fail"),
+        json!({"lease_owner":worker,"workflow_task_attempt":carried["workflow_task_attempt"],
+            "failure":{"type":"RuntimeException","message":"replace the carried attempt"}}), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{failed}");
+    let retry = claim_tracked_group(&app, worker, "retry-group-cancellation", 5).await;
+    assert_eq!(retry["task_id"], failed["next_task_id"]);
+    assert_ne!(retry["task_id"], carried["task_id"]);
+    assert_eq!(retry["workflow_task_turn"], carried["workflow_task_turn"]);
+    assert_eq!(retry["workflow_task_pending_group_inputs"], applications);
+    assert_eq!(retry["workflow_task_turn_inputs"], json!([]));
+
+    for (app, task) in [(&app, &retry), (&pending, &imported)] {
+        complete_tracked_group(app, task, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
+        let closed = export(app).await;
+        assert_eq!(closed["history_complete"], true);
+        assert_eq!(closed["workflow_task_turn_inputs"], applications);
+        assert!(closed.get("workflow_task_group_wakes").is_none());
+    }
+
+    let closed_db = TestDatabase::new().await;
+    let closed_runtime = closed_db.open().await.unwrap().with_workflow_group_inputs();
+    let closed = router(closed_runtime.clone());
+    for bundle in &child_exports {
+        let (status, response) = import(&closed, bundle, false).await;
+        assert_eq!(status, StatusCode::CREATED, "{response}");
+    }
+    let (status, response) = import(&closed, &export(&app).await, false).await;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+    assert_eq!(export(&closed).await["workflow_task_turn_inputs"], applications);
+
+    closed_runtime.close().await;
+    closed_db.remove().await;
+    pending_runtime.close().await;
+    pending_db.remove().await;
+    runtime.close().await;
+    database.remove().await;
 }
 
 /// A positive wait for a timer: it returns as soon as TimerFired is recorded.

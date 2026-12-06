@@ -31,10 +31,10 @@ pub(super) fn settles(metadata: &Value) -> bool {
         .is_some_and(|path| path.iter().any(|group| group[POLICY] == "settle"))
 }
 
-pub(super) fn records_activity_wake(metadata: &Value) -> bool {
+pub(super) fn records_member_wake(metadata: &Value, kind: &str) -> bool {
     !super::selections::is_selection(metadata) && !settles(metadata)
         && metadata["parallel_group_path"].as_array().is_some_and(|groups| {
-            !groups.is_empty() && groups.iter().all(|group| group["parallel_group_kind"] == "activity")
+            !groups.is_empty() && groups.iter().all(|group| group["parallel_group_kind"] == kind)
         })
 }
 
@@ -386,22 +386,25 @@ struct Member {
 }
 
 impl AllHistory {
-    /// A portable group wake names the completion that closed every
-    /// enclosing barrier or the first terminal failure on that path.
-    pub(super) fn activity_wake(&mut self, event: &str, payload: &Value) -> Result<bool> {
-        if !matches!(event, "ActivityScheduled" | "ActivityCompleted" | "ActivityFailed" | "ActivityCancelled" | "ActivityTimedOut")
-            || payload.get("parallel_group_id").is_none()
-        {
+    /// Rebuild the authored barriers and identify events that can wake them.
+    /// A child cancellation qualifies only at the first terminal error.
+    pub(super) fn group_wake(&mut self, event: &str, payload: &Value) -> Result<bool> {
+        let kind = match event {
+            "ActivityScheduled" | "ActivityCompleted" | "ActivityFailed" | "ActivityCancelled" | "ActivityTimedOut" => "activity",
+            "ChildWorkflowScheduled" | "ChildRunCompleted" | "ChildRunFailed" | "ChildRunCancelled" | "ChildRunTerminated" => "child",
+            _ => return Ok(false),
+        };
+        if payload.get("parallel_group_id").is_none() {
             return Ok(false);
         }
-        let metadata = super::selections::metadata(payload, "activity")?;
-        if !records_activity_wake(&metadata) {
+        let metadata = super::selections::metadata(payload, kind)?;
+        if !records_member_wake(&metadata, kind) {
             return Ok(false);
         }
         let closes = metadata["parallel_group_path"].as_array().unwrap().iter().all(|frame| {
             self.groups.get(frame["parallel_group_id"].as_str().unwrap()).is_some_and(|group| match event {
                 "ActivityCompleted" => group.completed_activities + 1 == group.size,
-                "ActivityFailed" | "ActivityTimedOut" => group.members.len() == group.size && !group.failed,
+                "ActivityFailed" | "ActivityTimedOut" | "ChildRunCancelled" => group.members.len() == group.size && !group.failed,
                 _ => false,
             })
         });
@@ -611,9 +614,8 @@ impl AllHistory {
                 | "ConditionWaitCancelled"
         ) {
             member.terminal = true;
-            group.failed |= matches!(event, "ActivityFailed" | "ActivityTimedOut")
-                || entry[POLICY] == "cancel_remaining"
-                    && matches!(event, "ChildRunFailed" | "ChildRunCancelled" | "ChildRunTerminated");
+            group.failed |= matches!(event, "ActivityFailed" | "ActivityTimedOut"
+                | "ChildRunFailed" | "ChildRunCancelled" | "ChildRunTerminated");
             member.reopenable = event == "ConditionWaitSatisfied" && member.occurrence.is_some();
             group.terminal_count += 1;
             group.completed_activities += usize::from(event == "ActivityCompleted");

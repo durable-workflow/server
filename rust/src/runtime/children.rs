@@ -761,6 +761,12 @@ where
                 (task, "ready".into())
             }
         };
+        if event_type == "ChildRunCancelled" && task_status == "ready"
+            && tx.workflow_turn_enrollment.records_group_wakes()
+            && super::all_groups::records_member_wake(&parallel, "child")
+        {
+            Self::stamp_grouped_child_cancellation(tx, &parent_run, &task_id, &event_id, &parallel).await?;
+        }
         Self::query("UPDATE workflow_run_waits SET task_backed=TRUE,task_id=$1,task_type='workflow',task_status=$2 WHERE workflow_run_id=$3 AND wait_id=$4 AND kind='child' AND status IN ('resolved','cancelled')")
             .bind(task_id).bind(task_status).bind(&parent_run).bind(format!("child:{call_id}")).execute(&mut **tx).await?;
         Ok(())
