@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "80"
+  version: "81"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -24,8 +24,8 @@ x-durable-workflow-catalog-schema: durable-workflow.v2.platform-protocol-specs.c
 x-durable-workflow-catalog-version: 16
 x-durable-workflow-evolution-rule: additive_minor_breaking_major
 x-durable-workflow-workflow-task-turns:
-  server_capabilities: [workflow_task_turns, staged_workflow_patches, plain_child_turn_inputs]
-  registration_capability_manifest: [workflow_task_turns, staged_workflow_patches, plain_child_turn_inputs]
+  server_capabilities: [workflow_task_turns, staged_workflow_patches, plain_child_turn_inputs, grouped_workflow_turn_inputs]
+  registration_capability_manifest: [workflow_task_turns, staged_workflow_patches, plain_child_turn_inputs, grouped_workflow_turn_inputs]
   registration_patch_ids_member: supported_patch_ids
   request_version: "1.24"
   versioned_posts:
@@ -38,6 +38,7 @@ x-durable-workflow-workflow-task-turns:
   turn_member: workflow_task_turn
   history_members: [workflow_task_turns, workflow_task_turn_inputs]
   pending_input_member: workflow_task_pending_input
+  pending_group_inputs_member: workflow_task_pending_group_inputs
   staged_state_member: staged_workflow_patch_state
   incompatible_marker_reason: unsupported_workflow_patch
 x-durable-workflow-carried-activity-poll:
@@ -2144,6 +2145,9 @@ components:
         plain_child_turn_inputs:
           $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration"
           description: Reads pending and committed terminal inputs from plain child workflows in logical workflow turns.
+        grouped_workflow_turn_inputs:
+          $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration"
+          description: Reads pending and committed group outcome applications in logical workflow turns.
     PortableWorkerCapabilityDeclaration:
       type: object
       additionalProperties: false
@@ -2785,6 +2789,10 @@ components:
         workflow_task_turns: { type: array, items: { $ref: "#/components/schemas/WorkflowTaskTurn" } }
         workflow_task_turn_inputs: { type: array, items: { $ref: "#/components/schemas/WorkflowTaskTurnInput" } }
         workflow_task_pending_input: { $ref: "#/components/schemas/WorkflowTaskTurnInput" }
+        workflow_task_pending_group_inputs:
+          description: Group outcome applications belonging to this open turn, ordered by history sequence.
+          type: array
+          items: { $ref: "#/components/schemas/WorkflowTaskTurnInput" }
         staged_workflow_patch_state: { $ref: "#/components/schemas/StagedWorkflowPatchState" }
         cancellation_request:
           $ref: "#/components/schemas/CooperativeCancellationRequest"

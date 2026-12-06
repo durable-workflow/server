@@ -639,8 +639,9 @@ where
         &self, connection: &mut DB::Connection, registration: &DB::Row, run_id: &str,
     ) -> Result<Option<bool>> {
         let child_input = Self::has_child_turn_input_through(&mut *connection, run_id, DB::HISTORY_SEQUENCE_MAX).await?;
+        let group_input = Self::requires_group_inputs_through(&mut *connection, run_id, DB::HISTORY_SEQUENCE_MAX).await?;
         if !self.workflow_turn_mode.negotiates() {
-            return Ok((!child_input).then_some(false));
+            return Ok((!child_input && !group_input).then_some(false));
         }
         if Self::query(DB::WORKFLOW_TURN_TRACKING_SQL)
             .bind(run_id).bind(run_id).fetch_optional(&mut *connection).await?.is_none()
@@ -650,6 +651,7 @@ where
         let manifest = DB::optional_document_row(registration, "capability_manifest")?.unwrap_or(Value::Null);
         Ok((workflow_turns::supported(&manifest)
             && (!child_input || workflow_turns::child_inputs_supported(&manifest))
+            && (!group_input || workflow_turns::group_inputs_supported(&manifest))
             && Self::staged_patches_replayable(connection, run_id, &manifest).await?).then_some(true))
     }
 

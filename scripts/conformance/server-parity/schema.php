@@ -52,6 +52,7 @@ $native = array_values(array_filter($native, static fn (array $row): bool =>
     && ! in_array([$row['type'], $row['name'], $row['tbl_name']], [
         ['table', 'dw_run_trace_origins', 'dw_run_trace_origins'],
         ['table', 'dw_command_trace_parents', 'dw_command_trace_parents'],
+        ['table', 'dw_group_input_requirements', 'dw_group_input_requirements'],
     ], true)));
 if ($php !== $native) {
     $byName = static fn (array $rows): array => array_column($rows, null, 'name');
