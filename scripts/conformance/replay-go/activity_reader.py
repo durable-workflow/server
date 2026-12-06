@@ -29,6 +29,7 @@ FAMILIES = {
         "rust": "9482031f519077a5e4a9acd387b659368d9f07cd6a42e147bbe4e6751c9e4887",
     }),
     "signal-wait": ("signal-replay", {
+        "embedded-php": "a3f1fc31c15cf9b82655c25dc81ef441e6e89028556db5f8d3a7e6ca142a9c9c",
         "php": "c1a4e2007c835e8f7346c7c43aa6d4f879877b77bbf3fda5dcb5c7553811bdb6",
         "python": "d07e75f3e5d86992f5815e8a7b1c50a094f6cf5bdd96c7e83dd717409f3a2316",
         "rust": "5667a72ce305bfe3a5b2a64cc9211dc60c9cf6af2d668c17616c34b33a3e9ece",
@@ -76,12 +77,15 @@ def verify_v2_checksum(env, export, embedded):
 def retained_case(name, binary, result, env, family, language):
     package, version = PRODUCERS[language]
     mode, digests = FAMILIES[family]
+    embedded = language == "embedded-php"
+    if embedded:
+        mode = "activity-replay"
     url = f"{CORPUS_URL}/{language}/{package}/{version}/sqlite/{family}.json"
     with urlopen(url, timeout=15) as response:
         raw = response.read(2 << 20)
     digest = digests[language]
     check(hashlib.sha256(raw).hexdigest() == digest, f"{language} {family}: retained export digest mismatch")
-    checksum = verify_v2_checksum(env, raw, embedded=language == "embedded-php")
+    checksum = verify_v2_checksum(env, raw, embedded)
     history = result / f"{language}-{family}.json"
     history.write_bytes(raw)
     observed = replay(name, binary, language, history, mode)

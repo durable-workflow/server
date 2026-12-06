@@ -245,7 +245,8 @@ readers, and the shared golden-history corpus are tracked in
 
 Run the installed Go v0.8.1 reader against the retained PHP SDK 3.47.0,
 Python SDK 2.39.0, and Rust SDK 5.6.0 activity, signal, condition timeout,
-and update histories, plus the embedded PHP Workflow 2.49.0 activity history.
+and update histories, plus the embedded PHP Workflow 2.49.0 activity and
+signal histories.
 
 ```sh
 bash scripts/conformance/replay-published-artifacts.sh --focus go-activity-reader \
@@ -255,7 +256,7 @@ bash scripts/conformance/replay-published-artifacts.sh --focus go-activity-reade
 The runner verifies the original revision 2 export checksums with Native
 Server 3.38.1 and runs the reader offline on those exact bytes. It also
 authors and replays a fresh revision 3 activity and signal history on
-that Server release. The thirteen retained histories replay to their recorded
+that Server release. The fourteen retained histories replay to their recorded
 outcomes. Go predicates bind to the recorded condition occurrences and
 fingerprints. The PHP and Python activity cases verify that replay without
 the binding rejects the foreign condition identity.
