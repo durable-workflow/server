@@ -9,6 +9,10 @@ from urllib.request import urlopen
 from support import GO, api, check, command, docker_run, mount, result_directory, run_published_fixture
 
 READER = "v0.8.1"
+PHP_SERVER = (
+    "durableworkflow/server:2.11.8@"
+    "sha256:3848d5d5cd1b23bd2881e3fdecea64cc44b72e6fb812e577c2db6d0872d065dd"
+)
 CORPUS = "0bab6b9e35e0af2fc9b24abdd34ff824091b3f32"
 CORPUS_URL = (
     f"https://raw.githubusercontent.com/durable-workflow/.github/{CORPUS}"
@@ -78,6 +82,24 @@ def verify_v2_checksum(env, export, embedded):
     return report["integrity"]["integrity"]["recomputed_checksum"]
 
 
+def verify_php_v2_checksum(name, history):
+    # The legacy HTTP dry run normalizes empty exception file names. The
+    # offline command verifies the original bytes before Go reads them.
+    report = json.loads(docker_run(
+        name, "--network", "none", "--read-only", "--memory", "384m",
+        "--tmpfs", "/tmp:mode=1777,size=32m", "--workdir", "/app",
+        "--mount", mount(history, "/fixture.json", readonly=True), "--entrypoint", "php",
+        PHP_SERVER, "artisan", "workflow:v2:replay-verify", "/fixture.json",
+        "--skip-replay", "--json", role="offline",
+    ))
+    evidence = report["evidence"]
+    checksum = report["integrity"]["integrity"]
+    check(report["verdict"] == "ok" and evidence["integrity_checked"]
+          and evidence["replay_skipped"] and checksum["checksum_matches"],
+          "PHP did not verify the retained v2 checksum")
+    return checksum["recomputed_checksum"]
+
+
 def retained_case(name, binary, result, env, family, language):
     package, version = PRODUCERS[language]
     mode, digests = FAMILIES[family]
@@ -89,9 +111,13 @@ def retained_case(name, binary, result, env, family, language):
         raw = response.read(2 << 20)
     digest = digests[language]
     check(hashlib.sha256(raw).hexdigest() == digest, f"{language} {family}: retained export digest mismatch")
-    checksum = verify_v2_checksum(env, raw, embedded)
     history = result / f"{language}-{family}.json"
     history.write_bytes(raw)
+    if family == "saga-compensation":
+        integrity = {"verified_php_v2_checksum": verify_php_v2_checksum(name, history),
+                     "integrity_verifier_image": PHP_SERVER}
+    else:
+        integrity = {"verified_native_v2_checksum": verify_v2_checksum(env, raw, embedded)}
     observed = replay(name, binary, language, history, mode)
     if family == "single-activity" and language in {"php", "python"}:
         opening = json.loads(raw)["history_events"][5]
@@ -105,7 +131,7 @@ def retained_case(name, binary, result, env, family, language):
         check(observed == {"status": "pass"}, f"{language} {family}: retained replay failed: {observed}")
     print(f"{language} {version} {family}: {observed['status']}", flush=True)
     return {"producer": language, "producer_version": version, "family": family, "history_url": url,
-            "export_sha256": digest, "verified_native_v2_checksum": checksum, **observed}
+            "export_sha256": digest, **integrity, **observed}
 
 
 def qualify(name, root, result, env):

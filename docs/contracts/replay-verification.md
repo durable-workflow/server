@@ -253,10 +253,12 @@ bash scripts/conformance/replay-published-artifacts.sh --focus go-activity-reade
   --result-dir /tmp/go-activity-reader-evidence
 ```
 
-The runner verifies the original revision 2 export checksums with Native
-Server 3.38.1 and runs the reader offline on those exact bytes. It also
-authors and replays a fresh revision 3 activity and signal history on
-that Server release. The sixteen retained histories replay to their recorded
+The runner verifies revision 2 checksums before Go replays the original bytes
+offline. Saga exports use the published PHP Server 2.11.8 offline verifier
+because the legacy Native HTTP dry run normalizes the empty exception file
+field. The other cases use Native Server 3.38.1. The runner also authors and
+replays a fresh revision 3 activity and signal history on that Native release.
+The sixteen retained histories replay to their recorded
 outcomes. Go predicates bind to the recorded condition occurrences and
 fingerprints. The PHP and Python activity cases verify that replay without
 the binding rejects the foreign condition identity.
