@@ -43,7 +43,7 @@ curl -X POST http://localhost:8080/api/worker/register \
   -H "Authorization: Bearer $DW_AUTH_TOKEN" \
   -H "Content-Type: application/json" \
   -H "X-Namespace: default" \
-  -H "X-Durable-Workflow-Protocol-Version: 1.13" \
+  -H "X-Durable-Workflow-Protocol-Version: 1.20" \
   -d '{"worker_id":"quickstart-worker","task_queue":"quickstart","runtime":"python","capability_manifest":{"local_activities":{"supported":false,"minimum_protocol_version":"1.20"},"worker_sessions":{"supported":false,"minimum_protocol_version":"1.20"},"sticky_execution":{"supported":false,"minimum_protocol_version":"1.20"}}}'
 ```
 
@@ -138,7 +138,7 @@ curl -X POST http://localhost:8080/api/worker/register \
   -H "Authorization: Bearer $DW_AUTH_TOKEN" \
   -H "Content-Type: application/json" \
   -H "X-Namespace: default" \
-  -H "X-Durable-Workflow-Protocol-Version: 1.13" \
+  -H "X-Durable-Workflow-Protocol-Version: 1.20" \
   -d '{"worker_id":"compose-worker","task_queue":"compose","runtime":"python"}'
 ```
 
@@ -434,7 +434,7 @@ curl -X POST $SERVER/api/worker/register \
   -H "Authorization: Bearer $WORKER_TOKEN" \
   -H "Content-Type: application/json" \
   -H "X-Namespace: default" \
-  -H "X-Durable-Workflow-Protocol-Version: 1.13" \
+  -H "X-Durable-Workflow-Protocol-Version: 1.20" \
   -d '{
     "worker_id": "worker-1",
     "task_queue": "order-workers",
@@ -466,7 +466,7 @@ curl -X POST $SERVER/api/worker/heartbeat \
   -H "Authorization: Bearer $WORKER_TOKEN" \
   -H "Content-Type: application/json" \
   -H "X-Namespace: default" \
-  -H "X-Durable-Workflow-Protocol-Version: 1.13" \
+  -H "X-Durable-Workflow-Protocol-Version: 1.20" \
   -d '{"worker_id": "worker-1"}'
 ```
 
@@ -515,7 +515,7 @@ curl -X POST $SERVER/api/worker/workflow-tasks/poll \
   -H "Authorization: Bearer $WORKER_TOKEN" \
   -H "Content-Type: application/json" \
   -H "X-Namespace: default" \
-  -H "X-Durable-Workflow-Protocol-Version: 1.13" \
+  -H "X-Durable-Workflow-Protocol-Version: 1.20" \
   -d '{
     "worker_id": "worker-1",
     "task_queue": "order-workers"
@@ -526,7 +526,7 @@ The response includes the task, its history events, and lease metadata:
 
 ```json
 {
-  "protocol_version": "1.13",
+  "protocol_version": "1.20",
   "task": {
     "task_id": "task-xyz",
     "workflow_id": "order-42",
@@ -552,7 +552,7 @@ curl -X POST $SERVER/api/worker/workflow-tasks/task-xyz/complete \
   -H "Authorization: Bearer $WORKER_TOKEN" \
   -H "Content-Type: application/json" \
   -H "X-Namespace: default" \
-  -H "X-Durable-Workflow-Protocol-Version: 1.13" \
+  -H "X-Durable-Workflow-Protocol-Version: 1.20" \
   -d '{
     "lease_owner": "worker-1",
     "workflow_task_attempt": 1,
@@ -574,7 +574,7 @@ curl -X POST $SERVER/api/worker/workflow-tasks/task-xyz/complete \
   -H "Authorization: Bearer $WORKER_TOKEN" \
   -H "Content-Type: application/json" \
   -H "X-Namespace: default" \
-  -H "X-Durable-Workflow-Protocol-Version: 1.13" \
+  -H "X-Durable-Workflow-Protocol-Version: 1.20" \
   -d '{
     "lease_owner": "worker-1",
     "workflow_task_attempt": 1,
@@ -602,7 +602,7 @@ curl -X POST $SERVER/api/worker/activity-tasks/poll \
   -H "Authorization: Bearer $WORKER_TOKEN" \
   -H "Content-Type: application/json" \
   -H "X-Namespace: default" \
-  -H "X-Durable-Workflow-Protocol-Version: 1.13" \
+  -H "X-Durable-Workflow-Protocol-Version: 1.20" \
   -d '{"worker_id": "worker-1", "task_queue": "order-workers"}'
 
 # Complete (use task_id, activity_attempt_id and lease_owner from the poll response)
@@ -610,7 +610,7 @@ curl -X POST $SERVER/api/worker/activity-tasks/TASK_ID/complete \
   -H "Authorization: Bearer $WORKER_TOKEN" \
   -H "Content-Type: application/json" \
   -H "X-Namespace: default" \
-  -H "X-Durable-Workflow-Protocol-Version: 1.13" \
+  -H "X-Durable-Workflow-Protocol-Version: 1.20" \
   -d '{
     "activity_attempt_id": "ATTEMPT_ID",
     "lease_owner": "worker-1",
