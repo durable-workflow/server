@@ -5,6 +5,8 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::sync::OnceLock;
+mod avro_json;
+pub use avro_json::AvroJsonError;
 mod ordered;
 mod protected;
 pub(crate) use protected::{PROTECTED_PREFIX_LEN, protected_frame, protected_prefix, validate_protected};
