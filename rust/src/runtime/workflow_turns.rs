@@ -82,8 +82,11 @@ impl Mode {
     }
 
     pub(super) fn group_input_authoring(self) -> bool {
+        matches!(self, Self::Rolling { group_input_authoring: true })
+    }
+
+    pub(super) fn accepts_unmarked_group_input_imports(self) -> bool {
         match self {
-            Self::Rolling { group_input_authoring } => group_input_authoring,
             #[cfg(debug_assertions)]
             Self::GroupedInputFixture => true,
             _ => false,
@@ -91,7 +94,7 @@ impl Mode {
     }
 
     pub(super) fn accepts_group_input_requirements(self) -> bool {
-        matches!(self, Self::Replay | Self::Rolling { .. }) || self.group_input_authoring()
+        matches!(self, Self::Replay | Self::Rolling { .. }) || self.accepts_unmarked_group_input_imports()
     }
 
     pub(super) fn sdk_behavior_flags_fixture(self) -> bool {

@@ -214,7 +214,7 @@ async fn complete_tracked_group(app: &Router, task: &Value, commands: Value) {
 #[tokio::test]
 async fn coalesced_activity_groups_keep_both_applications_in_one_turn() {
     let database = TestDatabase::new().await;
-    let runtime = database.open().await.unwrap().with_workflow_group_inputs();
+    let runtime = database.open().await.unwrap().with_group_input_rollout();
     let app = router(runtime.clone());
     let worker = "tracked-groups";
     let older_reader = "tracked-before-group-inputs";
@@ -293,18 +293,33 @@ async fn coalesced_activity_groups_keep_both_applications_in_one_turn() {
     let closed_database = TestDatabase::new().await;
     let closed_runtime = closed_database.open().await.unwrap();
     let stable = router(closed_runtime.clone().with_workflow_turn_replay());
+    let enabled = router(closed_runtime.clone().with_group_input_rollout());
+    let requirement = "grouped_workflow_turn_inputs_required";
     let without_requirement = |mut bundle: Value| {
         for event in bundle["history_events"].as_array_mut().unwrap() {
             if let Some(payload) = event["payload"].as_object_mut() {
-                payload.remove("grouped_workflow_turn_inputs_required");
+                payload.remove(requirement);
             }
         }
         workflow_import_fences::with_integrity(&mut bundle);
         bundle
     };
-    let (status, report) = import(&stable, &without_requirement(ready.clone()), true).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    workflow_import_fences::refused(&report, "turns.invalid_group_wake", "pending group wake");
+    let unmarked = without_requirement(ready.clone());
+    for importing in [&stable, &enabled] {
+        let (status, report) = import(importing, &unmarked, true).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        workflow_import_fences::refused(&report, "turns.invalid_group_wake", "pending group wake");
+    }
+    let events = ready["history_events"].as_array().unwrap();
+    let later_schedule = events.iter().enumerate()
+        .filter(|(_, event)| event["type"] == "ActivityScheduled").nth(1).unwrap().0;
+    for mut invalid in [unmarked, ready.clone()] {
+        invalid["history_events"][later_schedule]["payload"][requirement] = json!(true);
+        workflow_import_fences::with_integrity(&mut invalid);
+        let (status, report) = import(&enabled, &invalid, true).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        workflow_import_fences::refused(&report, "turns.group_input_authoring_unavailable", "first supported grouped schedule");
+    }
 
     let target_database = TestDatabase::new().await;
     let target_runtime = target_database.open().await.unwrap().with_workflow_turn_replay();
@@ -397,9 +412,12 @@ async fn coalesced_activity_groups_keep_both_applications_in_one_turn() {
     assert_eq!(status, StatusCode::OK, "{answered}");
     let (status, answer) = waiting_query.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{answer}");
-    let (status, report) = import(&stable, &without_requirement(finished.clone()), true).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    workflow_import_fences::refused(&report, "turns.invalid_input_reference", "committed input");
+    let unmarked = without_requirement(finished.clone());
+    for importing in [&stable, &enabled] {
+        let (status, report) = import(importing, &unmarked, true).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        workflow_import_fences::refused(&report, "turns.invalid_input_reference", "committed input");
+    }
     let closed = router(closed_runtime.clone().with_workflow_turn_rollout());
     let mut invalid_finished = finished.clone();
     invalid_finished["workflow_task_turn_inputs"][0]["history_sequence"] = earlier_member.clone();
@@ -424,7 +442,7 @@ async fn coalesced_activity_groups_keep_both_applications_in_one_turn() {
 #[tokio::test]
 async fn group_authoring_seals_reader_requirement_before_wake_and_survives_reopen() {
     let database = TestDatabase::new().await;
-    let writer = database.open().await.unwrap().with_workflow_group_inputs();
+    let writer = database.open().await.unwrap().with_group_input_rollout();
     let app = router(writer.clone());
     let reader = "group-capable-reader";
     let older = "tracked-before-group-authoring";
@@ -441,7 +459,7 @@ async fn group_authoring_seals_reader_requirement_before_wake_and_survives_reope
     let authored: Vec<_> = history.iter().filter(|event| event["type"] == "ActivityScheduled"
         && event["payload"]["grouped_workflow_turn_inputs_required"] == true)
         .map(|event| event["sequence"].as_i64().unwrap()).collect();
-    assert_eq!(authored.len(), 2);
+    assert_eq!(authored.len(), 1);
     let first_requirement = "SELECT first_history_sequence FROM dw_group_input_requirements";
     assert_eq!(task_retry::rows(&database, first_requirement).await, authored[0]);
     assert_eq!(scheduled["workflow_task_turn_inputs"], json!([]));
@@ -458,15 +476,14 @@ async fn group_authoring_seals_reader_requirement_before_wake_and_survives_reope
         json!({"bundle":scheduled})).await;
     assert_eq!(status, StatusCode::CREATED, "{restored}");
     assert_eq!(task_retry::rows(&target_db, first_requirement).await, authored[0]);
-    drop(target);
-    target_runtime.close().await;
-    target_db.remove().await;
-    let query_app = app.clone();
+    register_tracked_groups(&target, reader).await;
+    register_tracked_group_reader(&target, older, false).await;
+    let query_app = target.clone();
     let pending_query = tokio::spawn(async move {
         request(&query_app, "POST", "/api/workflows/group-authoring/query/state", json!({"input":[1]})).await
     });
     let query_poll = async |worker| {
-        let (status, answer) = request_protocol(&app, "POST", "/api/worker/query-tasks/poll", json!({
+        let (status, answer) = request_protocol(&target, "POST", "/api/worker/query-tasks/poll", json!({
             "worker_id":worker,"task_queue":"test","timeout_seconds":1
         }), "1.20").await;
         assert_eq!(status, StatusCode::OK, "{answer}");
@@ -476,12 +493,15 @@ async fn group_authoring_seals_reader_requirement_before_wake_and_survives_reope
     let query = query_poll(reader).await;
     assert_eq!(query["run_id"], run["run_id"], "{query}");
     assert_eq!(query["workflow_task_turn_inputs"], json!([]));
-    let (status, answered) = request_protocol(&app, "POST",
+    let (status, answered) = request_protocol(&target, "POST",
         &format!("/api/worker/query-tasks/{}/complete", query["query_task_id"].as_str().unwrap()),
         json!({"lease_owner":query["lease_owner"],"query_task_attempt":query["query_task_attempt"],
             "result_envelope":envelope(Payload::Boolean(true))}), "1.20").await;
     assert_eq!(status, StatusCode::OK, "{answered}");
     assert_eq!(pending_query.await.unwrap().0, StatusCode::OK);
+    drop(target);
+    target_runtime.close().await;
+    target_db.remove().await;
 
     for value in 0..2 {
         let activity = poll(&app, reader, "activity").await;
@@ -570,7 +590,7 @@ async fn grouped_rollout_grants_authoring_to_capable_claims_without_enrolling_le
 #[tokio::test]
 async fn grouped_outcome_history_routes_update_validation_to_a_group_reader() {
     let database = TestDatabase::new().await;
-    let runtime = database.open().await.unwrap().with_workflow_group_inputs();
+    let runtime = database.open().await.unwrap().with_group_input_rollout();
     let app = router(runtime.clone());
     let reader = "group-validator";
     let older = "tracked-validator";
@@ -595,6 +615,26 @@ async fn grouped_outcome_history_routes_update_validation_to_a_group_reader() {
         let activity = poll(&app, reader, "activity").await;
         assert_eq!(complete_activity(&app, &activity, value).await.0, StatusCode::OK);
     }
+    let older_skips_validation = async || {
+        let (status, skipped) = request(&app, "POST", "/api/worker/update-validation-tasks/poll",
+            json!({"worker_id":older,"task_queue":"test","timeout_seconds":1})).await;
+        assert_eq!(status, StatusCode::OK, "{skipped}");
+        assert!(skipped["task"].is_null(), "{skipped}");
+    };
+    let before_application = update_validation::send_update(&app, "grouped-validation", "check",
+        update_validation::update_body(6, Some("before-group-application")));
+    older_skips_validation().await;
+    let validator = update_validation::poll_validation(&app, reader, "test").await;
+    assert_eq!(validator["run_id"], run["run_id"], "{validator}");
+    assert_eq!(validator["workflow_task_turn_inputs"], json!([]));
+    let (status, verdict) = update_validation::complete(
+        &app, validator["update_validation_task_id"].as_str().unwrap(), "reject",
+        json!({"lease_owner":reader,"update_validation_attempt":validator["update_validation_attempt"],
+            "registration_token":registration["registration_token"],
+            "failure":{"message":"qualification only"}}),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{verdict}");
+    assert_eq!(before_application.await.unwrap().0, StatusCode::UNPROCESSABLE_ENTITY);
     let successor = claim_tracked_group(&app, reader, "group-successor", 0).await;
     let application = &successor["workflow_task_pending_group_inputs"];
     assert_eq!(application.as_array().unwrap().len(), 1, "{successor}");
@@ -602,10 +642,7 @@ async fn grouped_outcome_history_routes_update_validation_to_a_group_reader() {
 
     let pending = update_validation::send_update(&app, "grouped-validation", "check",
         update_validation::update_body(7, Some("grouped-validator")));
-    let (status, skipped) = request(&app, "POST", "/api/worker/update-validation-tasks/poll",
-        json!({"worker_id":older,"task_queue":"test","timeout_seconds":1})).await;
-    assert_eq!(status, StatusCode::OK, "{skipped}");
-    assert!(skipped["task"].is_null(), "{skipped}");
+    older_skips_validation().await;
     let validator = update_validation::poll_validation(&app, reader, "test").await;
     assert_eq!(validator["run_id"], run["run_id"], "{validator}");
     assert_eq!(validator["workflow_task_turn_inputs"], *application);
