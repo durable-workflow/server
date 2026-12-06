@@ -13,7 +13,6 @@ after process or infrastructure restarts.
 
 Applications connect through first-party PHP, Python, and Rust SDKs. Workers
 run in your application environment and can scale independently from Server.
-For a managed runtime, use [Durable Workflow Cloud](https://cloud.durable-workflow.com/).
 Laravel applications can also run the engine directly in
 [embedded mode](https://durable-workflow.com/docs/2.0/category/embedded/).
 
