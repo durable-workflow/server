@@ -44,7 +44,7 @@ curl -X POST http://localhost:8080/api/worker/register \
   -H "Content-Type: application/json" \
   -H "X-Namespace: default" \
   -H "X-Durable-Workflow-Protocol-Version: 1.13" \
-  -d '{"worker_id":"quickstart-worker","task_queue":"quickstart","runtime":"python"}'
+  -d '{"worker_id":"quickstart-worker","task_queue":"quickstart","runtime":"python","capability_manifest":{"local_activities":{"supported":false,"minimum_protocol_version":"1.20"},"worker_sessions":{"supported":false,"minimum_protocol_version":"1.20"},"sticky_execution":{"supported":false,"minimum_protocol_version":"1.20"}}}'
 ```
 
 Use Redis or another shared cache backend for multi-node deployments. The file
@@ -442,9 +442,37 @@ curl -X POST $SERVER/api/worker/register \
     "supported_workflow_types": ["orders.process"],
     "workflow_definition_fingerprints": {
       "orders.process": "sha256:..."
+    },
+    "supported_activity_types": ["orders.send-confirmation"],
+    "capability_manifest": {
+      "local_activities": {"supported": false, "minimum_protocol_version": "1.20"},
+      "worker_sessions": {"supported": false, "minimum_protocol_version": "1.20"},
+      "sticky_execution": {"supported": false, "minimum_protocol_version": "1.20"}
     }
   }'
 ```
+
+`capability_manifest` is required. It must declare `local_activities`,
+`worker_sessions` and `sticky_execution`, each with the server's
+`minimum_protocol_version` for that capability. A worker that implements none
+of them declares each one unsupported, as above. The response includes
+`registration_token` and `heartbeat_interval_seconds`.
+
+Keep the registration live with a heartbeat every `heartbeat_interval_seconds`
+(10 by default):
+
+```bash
+curl -X POST $SERVER/api/worker/heartbeat \
+  -H "Authorization: Bearer $WORKER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "X-Namespace: default" \
+  -H "X-Durable-Workflow-Protocol-Version: 1.13" \
+  -d '{"worker_id": "worker-1"}'
+```
+
+Without heartbeats the registration goes stale after a few missed intervals.
+Polls then return `"task": null` with `"poll_status": "stale_worker_registration"`
+until the worker registers again.
 
 When a worker re-registers the same active `worker_id`, any advertised
 workflow type must keep the same `workflow_definition_fingerprints` value. A
@@ -533,7 +561,7 @@ curl -X POST $SERVER/api/worker/workflow-tasks/task-xyz/complete \
         "type": "schedule_activity",
         "activity_type": "orders.send-confirmation",
         "task_queue": "order-workers",
-        "input": ["order-42"]
+        "arguments": {"codec": "avro", "blob": "wwHioz3/VYAiNwwCChBvcmRlci00MgA="}
       }
     ]
   }'
@@ -553,11 +581,16 @@ curl -X POST $SERVER/api/worker/workflow-tasks/task-xyz/complete \
     "commands": [
       {
         "type": "complete_workflow",
-        "result": {"status": "shipped", "tracking": "TRK-123"}
+        "result": {"codec": "avro", "blob": "wwHioz3/VYAiNw4EDHN0YXR1cwoOc2hpcHBlZBB0cmFja2luZwoOVFJLLTEyMwA="}
       }
     ]
   }'
 ```
+
+Command payloads are Avro payload envelopes (see step 7). The `arguments` blob
+above encodes `["order-42"]`, and the `result` blob encodes
+`{"status": "shipped", "tracking": "TRK-123"}`. A bare JSON `result` is refused
+with HTTP 422.
 
 ### 7. Poll and Complete Activity Tasks
 
@@ -572,7 +605,7 @@ curl -X POST $SERVER/api/worker/activity-tasks/poll \
   -H "X-Durable-Workflow-Protocol-Version: 1.13" \
   -d '{"worker_id": "worker-1", "task_queue": "order-workers"}'
 
-# Complete (use task_id and activity_attempt_id from the poll response)
+# Complete (use task_id, activity_attempt_id and lease_owner from the poll response)
 curl -X POST $SERVER/api/worker/activity-tasks/TASK_ID/complete \
   -H "Authorization: Bearer $WORKER_TOKEN" \
   -H "Content-Type: application/json" \
@@ -581,9 +614,18 @@ curl -X POST $SERVER/api/worker/activity-tasks/TASK_ID/complete \
   -d '{
     "activity_attempt_id": "ATTEMPT_ID",
     "lease_owner": "worker-1",
-    "result": "confirmation-sent"
+    "result": {"codec": "avro", "blob": "wwHioz3/VYAiNwoiY29uZmlybWF0aW9uLXNlbnQ="}
   }'
 ```
+
+Activity arguments and results are payload envelopes, not bare JSON values.
+The polled task carries `arguments` as `{"codec": "avro", "blob": "..."}`, and
+`result` must use the same form. `blob` is the base64 of the value's Avro
+single-object encoding: `C3 01`, the CRC-64-AVRO fingerprint of the fixed
+`durable_workflow.protocol.Value` schema, then the datum. The blob above
+encodes the string `"confirmation-sent"`. A bare JSON `result` is refused with
+HTTP 422 and `reason: unsupported_payload_codec`; JSON is the HTTP document
+transport, not a payload codec.
 
 ### 8. Check Workflow Status
 
