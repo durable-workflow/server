@@ -32,6 +32,7 @@ pub(super) struct Projection {
     pub(super) open: Option<PortableOpenTurn>,
     pub(super) markers: Vec<StagedMarker>,
     pub(super) group_wakes: BTreeMap<String, Vec<GroupWakeInput>>,
+    pub(super) first_group_authoring: Option<i64>,
 }
 
 pub(super) struct StagedMarker {
@@ -276,6 +277,7 @@ impl Projection {
 
         let unavailable = || invalid("turns.group_input_authoring_unavailable",
             "A grouped input requirement must belong to a supported scheduled group member.");
+        let mut first_group_authoring = None;
         for event in history.iter().filter(|event| event["payload"].get(GROUP_INPUT_AUTHORING).is_some()) {
             let kind = match event["type"].as_str() {
                 Some("ActivityScheduled") => "activity",
@@ -291,6 +293,7 @@ impl Projection {
             {
                 return Err(unavailable());
             }
+            first_group_authoring.get_or_insert(sequence);
         }
 
         let mut markers = Vec::new();
@@ -322,7 +325,7 @@ impl Projection {
         if bundle["redaction"]["applied"] == true || bundle["redaction"]["paths"].as_array().is_some_and(|paths| !paths.is_empty()) {
             return Err(invalid("bundle.redacted_payloads", "A runnable history import requires its original payloads."));
         }
-        Ok(Self { turns, inputs, open, markers, group_wakes })
+        Ok(Self { turns, inputs, open, markers, group_wakes, first_group_authoring })
     }
 }
 
@@ -353,6 +356,9 @@ store_methods! {
         }
         for marker in &projection.markers {
             Self::bind_staged_patch_marker(tx, run_id, &marker.event_id, &marker.change_id, marker.version).await?;
+        }
+        if let Some(sequence) = projection.first_group_authoring {
+            Self::record_group_input_requirement(tx, run_id, sequence).await?;
         }
         Ok(())
     }

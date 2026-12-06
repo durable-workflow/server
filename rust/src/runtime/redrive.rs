@@ -444,6 +444,8 @@ where
             staged_patch_states: tracked.staged_patch_states };
         Self::restore_workflow_turns(tx, run_id, &Projection {
             turns: tracked.turns, inputs: tracked.inputs, open: Some(open), markers, group_wakes: BTreeMap::new(),
+            // The append loop already projected any retained authoring marker.
+            first_group_authoring: None,
         }).await?;
         Ok(task_id)
     }

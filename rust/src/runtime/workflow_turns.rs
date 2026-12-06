@@ -907,9 +907,20 @@ where
     }
 
     pub(super) async fn group_wakes_enabled(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<bool> {
-        Ok(tx.workflow_turn_enrollment.records_group_wakes()
-            || Self::query(DB::GROUP_INPUT_AUTHORING_SQL).bind(run_id).bind(DB::HISTORY_SEQUENCE_MAX)
-                .fetch_optional(&mut **tx).await?.is_some())
+        Ok(tx.workflow_turn_enrollment.records_group_wakes() || Self::query(
+            "SELECT 1 FROM dw_group_input_requirements WHERE workflow_run_id=$1",
+        ).bind(run_id).fetch_optional(&mut **tx).await?.is_some())
+    }
+
+    /// The run transition serializes inserts. Appends arrive in history order,
+    /// and import supplies its first validated marker.
+    pub(super) async fn record_group_input_requirement(
+        tx: &mut Transaction<'_, DB>, run_id: &str, sequence: i64,
+    ) -> Result<()> {
+        Self::query("INSERT INTO dw_group_input_requirements(workflow_run_id,first_history_sequence)
+            SELECT $1,$2 WHERE NOT EXISTS (SELECT 1 FROM dw_group_input_requirements WHERE workflow_run_id=$3)")
+            .bind(run_id).bind(sequence).bind(run_id).execute(&mut **tx).await?;
+        Ok(())
     }
 
     pub(super) async fn write_workflow_turn_history_page(

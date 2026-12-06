@@ -7167,6 +7167,11 @@ where
         let event_id = id();
         Self::query("INSERT INTO workflow_history_events(id,workflow_run_id,sequence,event_type,payload,workflow_task_id,workflow_command_id,recorded_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
         .bind(&event_id).bind(run_id).bind(sequence).bind(event_type).bind(DB::document(&payload)).bind(task_id).bind(command_id).bind(DB::bind_time(recorded_at)).execute(&mut **tx).await?;
+        if matches!(event_type, "ActivityScheduled" | "ChildWorkflowScheduled")
+            && payload[super::workflow_turns::GROUP_INPUT_AUTHORING] == true
+        {
+            Self::record_group_input_requirement(tx, run_id, sequence).await?;
+        }
         Self::project_event(tx, run_id, event_type, &payload, recorded_at).await?;
         if let Some(reason) = closed_reason(event_type) {
             Self::settle_closed_wait_timeouts(tx, run_id, recorded_at).await?;

@@ -432,8 +432,12 @@ async fn group_authoring_seals_reader_requirement_before_wake_and_survives_reope
     let (status, scheduled) = request(&app, "GET", &export, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{scheduled}");
     let history = scheduled["history_events"].as_array().unwrap();
-    assert_eq!(history.iter().filter(|event| event["type"] == "ActivityScheduled"
-        && event["payload"]["grouped_workflow_turn_inputs_required"] == true).count(), 2);
+    let authored: Vec<_> = history.iter().filter(|event| event["type"] == "ActivityScheduled"
+        && event["payload"]["grouped_workflow_turn_inputs_required"] == true)
+        .map(|event| event["sequence"].as_i64().unwrap()).collect();
+    assert_eq!(authored.len(), 2);
+    let first_requirement = "SELECT first_history_sequence FROM dw_group_input_requirements";
+    assert_eq!(task_retry::rows(&database, first_requirement).await, authored[0]);
     assert_eq!(scheduled["workflow_task_turn_inputs"], json!([]));
     assert!(scheduled.get("workflow_task_group_wakes").is_none());
     drop(app);
@@ -445,6 +449,16 @@ async fn group_authoring_seals_reader_requirement_before_wake_and_survives_reope
         json!({"bundle":scheduled,"dry_run":true})).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     workflow_import_fences::refused(&disabled_import, "turns.group_input_authoring_unavailable", "grouped input requirement");
+    let target_db = TestDatabase::new().await;
+    let target_runtime = target_db.open().await.unwrap().with_workflow_group_inputs();
+    let target = router(target_runtime.clone());
+    let (status, restored) = request(&target, "POST", "/api/workflows/import/history",
+        json!({"bundle":scheduled})).await;
+    assert_eq!(status, StatusCode::CREATED, "{restored}");
+    assert_eq!(task_retry::rows(&target_db, first_requirement).await, authored[0]);
+    drop(target);
+    target_runtime.close().await;
+    target_db.remove().await;
     let query_app = app.clone();
     let pending_query = tokio::spawn(async move {
         request(&query_app, "POST", "/api/workflows/group-authoring/query/state", json!({"input":[1]})).await
