@@ -16,6 +16,7 @@ pub(super) const CLAIM_SNAPSHOT: &str = "_server_workflow_turn_history_snapshot"
 pub(super) const CLAIM_CURSOR_KEY: &str = "_server_workflow_turn_history_cursor_key";
 pub(super) const CHILD_RESUME_EVENT: &str = "child_resume_event_id";
 pub(super) const CAPABILITY: &str = "workflow_task_turns";
+pub(super) const CHILD_INPUT_CAPABILITY: &str = "plain_child_turn_inputs";
 pub(super) const PATCH_CAPABILITY: &str = "staged_workflow_patches";
 pub(super) const UNSUPPORTED_PATCH: &str = "unsupported_workflow_patch";
 const PATCH_CLAIM_INCARNATION: &str = "_server_staged_patch_claim_incarnation";
@@ -137,6 +138,10 @@ pub(super) fn plain_child_resume_matches(task: &Value, kind: &str, event: &Value
 
 pub(super) fn supported(manifest: &Value) -> bool {
     supports(manifest, CAPABILITY)
+}
+
+pub(super) fn child_inputs_supported(manifest: &Value) -> bool {
+    supported(manifest) && supports(manifest, CHILD_INPUT_CAPABILITY)
 }
 
 fn supports(manifest: &Value, capability: &str) -> bool {
@@ -672,6 +677,17 @@ where
         Ok(ExportProjection { turns, inputs, open: None })
     }
 
+    pub(super) async fn has_child_turn_input_through(
+        connection: &mut DB::Connection, run_id: &str, cutoff: i64,
+    ) -> Result<bool> {
+        Ok(Self::query("SELECT i.history_sequence FROM dw_workflow_turn_inputs i
+            JOIN workflow_history_events e ON e.workflow_run_id=i.workflow_run_id AND e.sequence=i.history_sequence
+            JOIN dw_workflow_turns t ON t.workflow_run_id=i.workflow_run_id AND t.turn_sequence=i.turn_sequence
+            WHERE i.workflow_run_id=$1 AND i.history_sequence<=$2 AND t.history_start_sequence<=$3
+            AND e.event_type IN ('ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated') LIMIT 1")
+            .bind(run_id).bind(cutoff).bind(cutoff).fetch_optional(connection).await?.is_some())
+    }
+
     pub(super) async fn write_workflow_turn_history_page(
         connection: &mut DB::Connection, run_id: &str, namespace: &str, mut cursor: HistoryCursor,
         size: i64, cursor_key: &str, response: &mut Value,
@@ -732,7 +748,7 @@ where
         } else if task["resume_source_kind"] == "timer" {
             let timer = super::text(task, "resume_source_id")?;
             Self::workflow_turn_timer_outcome(tx, run_id, timer).await?
-        } else if tx.workflow_turn_enrollment.records_child_inputs() && task.get(CHILD_RESUME_EVENT).is_some() {
+        } else if task.get(CHILD_RESUME_EVENT).is_some() {
             Some(Self::workflow_turn_child_outcome(tx, run_id, turn.turn_sequence, task).await?)
         } else if task["resume_source_kind"] == "workflow_signal" {
             let signal = super::text(task, "workflow_signal_id")?;

@@ -1387,6 +1387,7 @@ async fn cluster(
     let mut worker_capabilities = capabilities();
     if runtime.workflow_turn_negotiation() {
         worker_capabilities[super::workflow_turns::CAPABILITY] = super::workflow_turns::descriptor();
+        worker_capabilities[super::workflow_turns::CHILD_INPUT_CAPABILITY] = super::workflow_turns::descriptor();
         worker_capabilities[super::workflow_turns::PATCH_CAPABILITY] = super::workflow_turns::descriptor();
     }
     Ok(Json(
@@ -2157,9 +2158,13 @@ async fn register(
         .map_err(worker_refusal)?;
     let turns = runtime.workflow_turn_negotiation() && protocol.trim() == super::WORKER_PROTOCOL_VERSION
         && super::workflow_turns::supported(&raw["capability_manifest"]);
+    let child_inputs = turns && super::workflow_turns::child_inputs_supported(&raw["capability_manifest"]);
     let mut patches = false;
     if turns {
         body["capability_manifest"][super::workflow_turns::CAPABILITY] = super::workflow_turns::descriptor();
+        if child_inputs {
+            body["capability_manifest"][super::workflow_turns::CHILD_INPUT_CAPABILITY] = super::workflow_turns::descriptor();
+        }
         if let Some(registration) = super::workflow_turns::patch_registration(&raw).map_err(worker_refusal)? {
             body["capability_manifest"][super::workflow_turns::PATCH_CAPABILITY] = registration;
             patches = true;
@@ -2205,6 +2210,9 @@ async fn register(
     }
     let selected = if turns {
         response["server_capabilities"][super::workflow_turns::CAPABILITY] = super::workflow_turns::descriptor();
+        if child_inputs {
+            response["server_capabilities"][super::workflow_turns::CHILD_INPUT_CAPABILITY] = super::workflow_turns::descriptor();
+        }
         if patches {
             response["server_capabilities"][super::workflow_turns::PATCH_CAPABILITY] = super::workflow_turns::descriptor();
         }

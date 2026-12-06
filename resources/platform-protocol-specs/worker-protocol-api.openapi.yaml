@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "76"
+  version: "77"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -24,8 +24,8 @@ x-durable-workflow-catalog-schema: durable-workflow.v2.platform-protocol-specs.c
 x-durable-workflow-catalog-version: 16
 x-durable-workflow-evolution-rule: additive_minor_breaking_major
 x-durable-workflow-workflow-task-turns:
-  server_capabilities: [workflow_task_turns, staged_workflow_patches]
-  registration_capability_manifest: [workflow_task_turns, staged_workflow_patches]
+  server_capabilities: [workflow_task_turns, staged_workflow_patches, plain_child_turn_inputs]
+  registration_capability_manifest: [workflow_task_turns, staged_workflow_patches, plain_child_turn_inputs]
   registration_patch_ids_member: supported_patch_ids
   request_version: "1.24"
   versioned_posts:
@@ -2048,6 +2048,9 @@ components:
         sticky_execution: { $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration" }
         workflow_task_turns: { $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration" }
         staged_workflow_patches: { $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration" }
+        plain_child_turn_inputs:
+          $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration"
+          description: Reads pending and committed terminal inputs from plain child workflows in logical workflow turns.
     PortableWorkerCapabilityDeclaration:
       type: object
       additionalProperties: false

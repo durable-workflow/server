@@ -2284,7 +2284,6 @@ where
             Self::record_workflow_turn_activity(tx, run_id, ordinal, task_id, activity_id).await?;
         }
         if let Some(ordinal) = turn
-            && tx.workflow_turn_enrollment.records_child_inputs()
             && payload.get(super::workflow_turns::CHILD_RESUME_EVENT).is_some()
         {
             Self::record_workflow_turn_child(tx, run_id, ordinal, task_id, &payload).await?;
@@ -3512,12 +3511,22 @@ where
                 return Ok(None);
             }
             let replay_manifest = if can_read_turns { &manifest } else { &Value::Null };
+            if !super::workflow_turns::child_inputs_supported(replay_manifest)
+                && (task_payload.get(super::workflow_turns::CHILD_RESUME_EVENT).is_some()
+                    || Self::has_child_turn_input_through(connection, &run_id, DB::HISTORY_SEQUENCE_MAX).await?)
+            {
+                return Ok(None);
+            }
             if !Self::staged_patches_replayable(connection, &run_id, replay_manifest).await?
                 || !Self::staged_open_turn_replayable(connection, &run_id, replay_manifest).await?
                 || !self.staged_patch_claim_allowed(connection, task_payload, &DB::string(worker, "worker_id")?).await?
             {
                 return Ok(None);
             }
+        } else if kind == "workflow" && (task_payload.get(super::workflow_turns::CHILD_RESUME_EVENT).is_some()
+            || Self::has_child_turn_input_through(connection, &run_id, DB::HISTORY_SEQUENCE_MAX).await?)
+        {
+            return Ok(None);
         }
         let cancellation = if open { Self::cancellation_request(run)? } else { None };
         if cancellation.is_some()
