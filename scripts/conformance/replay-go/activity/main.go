@@ -244,7 +244,7 @@ func run(ctx context.Context, args []string) error {
 	case len(args) == 1 && args[0] == "activity-control":
 		return startActivityControl(ctx)
 	default:
-		return errors.New("usage: fixture activity-replay LANGUAGE EXPORT | activity-control")
+		return errors.New("usage: fixture {activity|saga|signal|timeout|update}-replay LANGUAGE EXPORT | activity-control")
 	}
 }
 

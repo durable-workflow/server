@@ -258,18 +258,15 @@ offline. Saga exports use the published PHP Server 2.11.8 offline verifier
 because the legacy Native HTTP dry run normalizes the empty exception file
 field. The other cases use Native Server 3.38.1. The runner also authors and
 replays a fresh revision 3 activity and signal history on that Native release.
-The sixteen retained histories replay to their recorded
-outcomes. Go predicates bind to the recorded condition occurrences and
-fingerprints. The PHP and Python activity cases verify that replay without
-the binding rejects the foreign condition identity.
+All sixteen retained histories must replay to their recorded outcomes. Go
+predicates bind to the recorded condition occurrences and fingerprints. The
+PHP and Python activity cases verify that replay without the binding rejects
+the foreign condition identity.
 
 The earlier [Go v0.4.0 baseline](https://github.com/durable-workflow/server/pull/1573)
-recorded the typed clock refusals for those same PHP and Python exports.
-
-The fixture command succeeds when it reproduces that baseline. Its
-receipt records the PHP and Python cells as `product-fail` and the
-fixture verdict as `non_passing`. The Published Go replay workflow
-retains the receipt and histories. Follow the remaining reader work in
+recorded the typed clock refusals for the PHP and Python activity exports.
+The Published Go replay workflow retains the receipt and histories.
+Follow the remaining reader work in
 [Server #1476](https://github.com/durable-workflow/server/issues/1476).
 
 ### Aggregate verdict
