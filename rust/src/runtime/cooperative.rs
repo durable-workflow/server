@@ -462,6 +462,7 @@ where
         // Activities whose `wait_cancellation_completed` policy holds this
         // delivery until their workers acknowledge the stop (Server #958).
         let mut waits: Vec<String> = Vec::new();
+        let mut waiting_for_child = false;
         if call_kind == "parallel" {
             // `parallelEligibility`; a boundary at the next sequence has no
             // authored member yet.
@@ -502,21 +503,8 @@ where
                 .map_err(refusal)?;
                 // `ChildCancellation::prepare`: a waiting policy holds the
                 // delivery and releases the claim until the child closes.
-                if boundary.policy != "abandon"
-                    && Self::prepare_child_cancellation(&mut tx, &task, request_id, &requested["cancellation"], sequence, &boundary, codec).await?
-                {
-                    let at = now();
-                    Self::query("UPDATE workflow_runs SET status='waiting',last_progress_at=$1 WHERE id=$2")
-                        .bind(DB::bind_time(at)).bind(&run_id).execute(&mut *tx).await?;
-                    Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL WHERE id=$1")
-                        .bind(task_id).execute(&mut *tx).await?;
-                    tx.summary_changed(&run_id);
-                    tx.commit().await?;
-                    self.wake.notify_waiters();
-                    return Ok(json!({"delivered":false,"task_id":task_id,"workflow_run_id":run_id,"request_id":null,
-                        "sequence":null,"call_kind":null,"sequence_span":null,"operation_sequence":null,
-                        "operation_sequence_span":null,"reason":"cancellation_waiting_for_child","claim_released":true}));
-                }
+                waiting_for_child = boundary.policy != "abandon"
+                    && Self::prepare_child_cancellation(&mut tx, &task, request_id, &requested["cancellation"], sequence, &boundary, codec).await?;
             }
         } else if call_kind == "activity" {
             // `validateCallBoundary`, then `cancelOpenWaitAtSequence` under
@@ -559,28 +547,38 @@ where
                 Self::cancel_root_timer(&mut tx, &run, request_id, &timer, Some(task_id), now()).await?;
             }
         }
-        if !waits.is_empty() {
-            // `ActivityCancellationWait::prepare`: the delivery waits, the
-            // claim is released, and the run waits for the stop receipts. The
-            // task keeps the wait so a receipt can resume it.
-            let mut held = DB::optional_document_row(&task, "payload")?.unwrap_or_else(|| json!({}));
-            if !held.is_object() {
-                held = json!({});
-            }
-            held["cancellation_activity_wait"] = json!({"request_id":request_id,
-                "root_request_id":requested["cancellation"]["root_request_id"],
-                "cleanup_deadline_at":requested["cancellation"]["cleanup_deadline_at"],"execution_ids":waits});
+        if waiting_for_child || !waits.is_empty() {
+            let task_payload = DB::optional_document_row(&task, "payload")?;
+            let turn = task_payload.as_ref().and_then(|payload| payload[super::workflow_turns::CLAIM_ORDINAL].as_i64());
             let at = now();
             Self::query("UPDATE workflow_runs SET status='waiting',last_progress_at=$1 WHERE id=$2")
                 .bind(DB::bind_time(at)).bind(&run_id).execute(&mut *tx).await?;
-            Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL,payload=$1 WHERE id=$2")
-                .bind(DB::document(&held)).bind(task_id).execute(&mut *tx).await?;
+            let reason = if waiting_for_child {
+                Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL WHERE id=$1")
+                    .bind(task_id).execute(&mut *tx).await?;
+                "cancellation_waiting_for_child"
+            } else {
+                // The released workflow task retains the activity stop wait
+                // so the final receipt can resume the run.
+                let mut held = task_payload.filter(Value::is_object).unwrap_or_else(|| json!({}));
+                held["cancellation_activity_wait"] = json!({"request_id":request_id,
+                    "root_request_id":requested["cancellation"]["root_request_id"],
+                    "cleanup_deadline_at":requested["cancellation"]["cleanup_deadline_at"],"execution_ids":waits});
+                Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL,payload=$1 WHERE id=$2")
+                    .bind(DB::document(&held)).bind(task_id).execute(&mut *tx).await?;
+                "cancellation_waiting_for_activity"
+            };
+            // The prerequisite wakes a different task. Close this writer's
+            // turn in the same transaction as releasing its claim.
+            if let Some(ordinal) = turn {
+                Self::advance_workflow_turn(&mut tx, &run_id, ordinal, task_id).await?;
+            }
             tx.summary_changed(&run_id);
             tx.commit().await?;
             self.wake.notify_waiters();
             return Ok(json!({"delivered":false,"task_id":task_id,"workflow_run_id":run_id,"request_id":null,
                 "sequence":null,"call_kind":null,"sequence_span":null,"operation_sequence":null,
-                "operation_sequence_span":null,"reason":"cancellation_waiting_for_activity","claim_released":true}));
+                "operation_sequence_span":null,"reason":reason,"claim_released":true}));
         }
         let at = now();
         let expires = self.cancellation_lease_expiry(&run)?;

@@ -388,7 +388,8 @@ async fn protected_update_failures_expose_only_the_allowlisted_fixed_type() {
             request_id,
         )
         .await;
-        let task = poll(&app, worker, "workflow").await;
+        let task = poll_with_timeout(&app, worker, "workflow", 5).await;
+        assert_eq!(task["workflow_run_id"], started["run_id"], "expected the update claim for {workflow}: {task}");
         let (status, completed) = finish_task(&app, &task, json!([{
             "type":"fail_update","update_id":update_id,
             "message":"private update failure sentinel","exception_class":"PrivateApplicationClass",
@@ -424,7 +425,8 @@ async fn protected_update_failures_expose_only_the_allowlisted_fixed_type() {
         "input":envelope(Payload::Array(vec![Payload::Long(7)])),"wait_for":"accepted",
     })).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
-    let task = poll(&app, worker, "workflow").await;
+    let task = poll_with_timeout(&app, worker, "workflow", 5).await;
+    assert_eq!(task["workflow_run_id"], started["run_id"], "expected the update claim for {workflow}: {task}");
     let (status, completed) = finish_task(&app, &task, json!([{
         "type":"fail_update","update_id":accepted["update_id"],"message":"ordinary application failure",
         "exception_class":"OrdinaryApplicationClass","exception_type":"OrdinaryApplicationFailure",
