@@ -210,6 +210,24 @@ store_methods! {
         assert_eq!(self.delivery_test_event_count(&case, "ActivityStarted").await, 0);
     }
 
+    async fn qualify_legacy_replacement(&self, other: &Self) {
+        let case = self.delivery_test_case("legacy-replacement").await;
+        other.register_delivery_test_worker("original", &case.name, false).await;
+        let request = poll("original", &case.name, "legacy-delivery");
+        let task = other.poll(request.clone(), "activity", "1.20").await.unwrap()["task"].clone();
+        assert_eq!(task["task_id"], case.task["task_id"]);
+        assert_ne!(task["activity_attempt_id"], case.task["activity_attempt_id"]);
+        assert_eq!(task["attempt_number"], 1);
+        assert!(task.get("admission_required").is_none());
+        assert_eq!(self.poll(request, "activity", "1.20").await.unwrap()["task"], task);
+        assert!(self.admit_activity_delivery(case.task_id(), case.fence.clone()).await.is_err());
+        assert!(self.release_activity_delivery(case.task_id(), case.fence.clone()).await.is_err());
+        assert_eq!(self.delivery_test_event_count(&case, "ActivityStarted").await, 1);
+
+        self.deregister("original").await.unwrap();
+        assert_eq!(self.delivery_test_event_count(&case, "ActivityFailed").await, 1);
+    }
+
     pub(super) async fn qualify_activity_deliveries(&self, peer: &Self) {
         let first = self.in_namespace("delivery-history");
         let second = peer.in_namespace("delivery-history");
@@ -217,6 +235,9 @@ store_methods! {
         let first = self.in_namespace("delivery-races");
         let second = peer.in_namespace("delivery-races");
         first.qualify_activity_delivery_races(&second).await;
+        let first = self.in_namespace("delivery-legacy-replacement");
+        let second = peer.in_namespace("delivery-legacy-replacement");
+        first.qualify_legacy_replacement(&second).await;
     }
 }
 

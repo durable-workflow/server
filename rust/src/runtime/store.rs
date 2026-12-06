@@ -3972,6 +3972,10 @@ where
             };
             if let Some(delivery) = &delivery {
                 task_payload[super::activity_deliveries::DELIVERY_KEY] = serde_json::to_value(delivery)?;
+            } else if kind == "activity" && let Some(payload) = task_payload.as_object_mut() {
+                // A legacy claimant can take a task returned by a replaced worker.
+                // Its poll receipt and lease settlement must use the new claim's mode.
+                payload.remove(super::activity_deliveries::DELIVERY_KEY);
             }
             let count = if delivery.is_some() { attempt - 1 } else { attempt };
             let allow_ordered_condition_open = kind == "workflow"
