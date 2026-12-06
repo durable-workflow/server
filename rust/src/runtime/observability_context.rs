@@ -97,7 +97,7 @@ pub(super) fn envelope(parent: &str) -> Value {
 
 store_methods! {
     pub(super) async fn trace_parent_for_lease(&self, lease: &WorkflowLease<'_>, registration: &str) -> super::Result<Option<String>> {
-        let row = Self::query("SELECT o.trace_parent,t.lease_expires_at FROM workflow_tasks t JOIN dw_run_trace_origins o ON o.workflow_run_id=t.workflow_run_id WHERE t.namespace=$1 AND t.id=$2 AND t.workflow_run_id=$3 AND t.lease_owner=$4 AND t.attempt_count=$5 AND t.status='leased' AND t.task_type='workflow' AND EXISTS (SELECT 1 FROM dw_worker_registration_incarnations w WHERE w.namespace=t.namespace AND w.worker_id=t.lease_owner AND w.token=$6 AND w.status='active')")
+        let row = Self::query("SELECT o.trace_parent,t.lease_expires_at FROM workflow_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id AND r.namespace=t.namespace JOIN dw_run_trace_origins o ON o.workflow_run_id=r.id WHERE t.namespace=$1 AND t.id=$2 AND r.id=$3 AND t.lease_owner=$4 AND t.attempt_count=$5 AND t.status='leased' AND t.task_type='workflow' AND EXISTS (SELECT 1 FROM dw_worker_registration_incarnations w WHERE w.namespace=t.namespace AND w.worker_id=t.lease_owner AND w.token=$6 AND w.status='active')")
             .bind(self.namespace.as_ref()).bind(lease.task_id).bind(lease.run_id).bind(lease.owner)
             .bind(lease.attempt).bind(registration).fetch_optional(&self.pool).await?;
         let Some(row) = row else { return Ok(None); };
