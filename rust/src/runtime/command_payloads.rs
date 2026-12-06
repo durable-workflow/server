@@ -49,6 +49,14 @@ pub(super) fn checks(body: &Value) -> Vec<Check> {
         return checks;
     };
     for (index, command) in commands.iter().enumerate() {
+        // Diagnose the workflow-start field before command normalization drops it.
+        if command["type"] == "schedule_activity" && command.get("input").is_some() {
+            checks.push(Check::Refuse(invalid(
+                &format!("commands.{index}.input"),
+                "Unknown schedule_activity field [input]. Send an Avro payload in [arguments].",
+            )));
+            return checks;
+        }
         // `PayloadCodecContract::canonicalize` on any command's codec.
         if let Some(codec) = command.get("payload_codec")
             && let Some(message) = codec_refusal(codec)
