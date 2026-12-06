@@ -59,6 +59,7 @@ async fn a_plain_child_terminal_event_is_applied_to_its_parent_turn_once() {
     let source = router(source_runtime.clone());
     let target = router(target_runtime.clone());
     let target_writer = router(target_storage.clone().with_workflow_child_inputs());
+    let group_only = router(target_storage.clone().with_workflow_group_inputs());
     let closed_gate = router(target_storage.with_workflow_turn_negotiation());
     let register = async |app: &Router, worker: &str, supports_child_input| {
         let mut request = json!({
@@ -111,9 +112,11 @@ async fn a_plain_child_terminal_event_is_applied_to_its_parent_turn_once() {
         .find(|event| event["type"] == "ChildRunCompleted").expect("the parent retained the child result");
     let expected = json!({"history_sequence":result["sequence"],"turn_sequence":2});
     let import_path = "/api/workflows/import/history";
-    let (status, rejected) = request(&closed_gate, "POST", import_path, json!({"bundle":waiting})).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejected}");
-    workflow_import_fences::refused(&rejected, "turns.child_inputs_unavailable", "plain child input");
+    for ineligible in [&closed_gate, &group_only] {
+        let (status, rejected) = request(ineligible, "POST", import_path, json!({"bundle":waiting})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejected}");
+        workflow_import_fences::refused(&rejected, "turns.child_inputs_unavailable", "plain child input");
+    }
     let (status, imported) = request(&target_writer, "POST", import_path, json!({"bundle":waiting})).await;
     assert_eq!(status, StatusCode::CREATED, "{imported}");
 
@@ -179,6 +182,7 @@ async fn a_plain_child_terminal_event_is_applied_to_its_parent_turn_once() {
     assert_eq!(status, StatusCode::OK, "{answer}");
 
     drop(closed_gate);
+    drop(group_only);
     drop(target_writer);
     drop(target);
     drop(source);

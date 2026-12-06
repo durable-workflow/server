@@ -331,6 +331,11 @@ impl Runtime {
     pub fn with_workflow_turn_negotiation(self) -> Self {
         self.with_workflow_turn_mode(super::workflow_turns::Mode::Negotiated)
     }
+    /// Qualify grouped outcome applications without advertising them to workers.
+    #[cfg(debug_assertions)]
+    pub fn with_workflow_group_inputs(self) -> Self {
+        self.with_workflow_turn_mode(super::workflow_turns::Mode::GroupedInputFixture)
+    }
     /// Qualify plain child outcome applications in a fixture runtime.
     #[cfg(debug_assertions)]
     pub fn with_workflow_child_inputs(self) -> Self {

@@ -14,6 +14,7 @@ pub(super) const ENROLLMENT: &str = "_server_workflow_turn_enrollment";
 pub(super) const CLAIM_ORDINAL: &str = "_server_workflow_turn_ordinal";
 pub(super) const CLAIM_SNAPSHOT: &str = "_server_workflow_turn_history_snapshot";
 pub(super) const CLAIM_CURSOR_KEY: &str = "_server_workflow_turn_history_cursor_key";
+const GROUP_WAKE_INPUTS: &str = "_server_workflow_group_wake_inputs";
 pub(super) const CHILD_RESUME_EVENT: &str = "child_resume_event_id";
 pub(super) const CAPABILITY: &str = "workflow_task_turns";
 pub(super) const CHILD_INPUT_CAPABILITY: &str = "plain_child_turn_inputs";
@@ -33,6 +34,8 @@ pub(super) enum Mode {
     #[cfg(debug_assertions)]
     Negotiated,
     #[cfg(debug_assertions)]
+    GroupedInputFixture,
+    #[cfg(debug_assertions)]
     ChildInputFixture,
     #[cfg(debug_assertions)]
     SdkBehaviorFlagsFixture,
@@ -45,6 +48,8 @@ pub(super) enum Enrollment {
     Disabled,
     #[cfg(debug_assertions)]
     Always,
+    #[cfg(debug_assertions)]
+    GroupedInputFixture,
     #[cfg(debug_assertions)]
     ChildInputFixture,
     ReadyCohort { stale_after: i64 },
@@ -59,7 +64,7 @@ impl Mode {
         match self {
             Self::Replay | Self::Rolling => true,
             #[cfg(debug_assertions)]
-            Self::Negotiated | Self::ChildInputFixture | Self::SdkBehaviorFlagsFixture => true,
+            Self::Negotiated | Self::ChildInputFixture | Self::GroupedInputFixture | Self::SdkBehaviorFlagsFixture => true,
             _ => false,
         }
     }
@@ -68,9 +73,13 @@ impl Mode {
         match self {
             Self::Rolling => true,
             #[cfg(debug_assertions)]
-            Self::Negotiated => true,
+            Self::Negotiated | Self::GroupedInputFixture => true,
             _ => false,
         }
+    }
+
+    pub(super) fn records_group_wakes(self) -> bool {
+        self.enrollment(0).records_group_wakes()
     }
 
     pub(super) fn sdk_behavior_flags_fixture(self) -> bool {
@@ -95,6 +104,8 @@ impl Mode {
             #[cfg(debug_assertions)]
             Self::Fixture | Self::Negotiated | Self::SdkBehaviorFlagsFixture => Enrollment::Always,
             #[cfg(debug_assertions)]
+            Self::GroupedInputFixture => Enrollment::GroupedInputFixture,
+            #[cfg(debug_assertions)]
             Self::ChildInputFixture => Enrollment::ChildInputFixture,
             Self::Rolling => Enrollment::ReadyCohort { stale_after },
         }
@@ -102,6 +113,14 @@ impl Mode {
 }
 
 impl Enrollment {
+    pub(super) fn records_group_wakes(self) -> bool {
+        match self {
+            #[cfg(debug_assertions)]
+            Self::GroupedInputFixture => true,
+            _ => false,
+        }
+    }
+
     pub(super) fn records_child_inputs(self) -> bool {
         match self {
             #[cfg(debug_assertions)]
@@ -229,6 +248,19 @@ pub(super) struct InputApplication {
     pub(super) turn_sequence: i64,
 }
 
+#[derive(Deserialize, Serialize)]
+pub(super) struct GroupWakeInput {
+    pub(super) event_id: String,
+    pub(super) history_sequence: i64,
+}
+
+fn group_wake_inputs(payload: &Value) -> Result<Vec<GroupWakeInput>> {
+    match payload.get(GROUP_WAKE_INPUTS) {
+        Some(value) => Ok(Vec::deserialize(value)?),
+        None => Ok(Vec::new()),
+    }
+}
+
 struct ResumeOutcome {
     event_id: String,
     event_type: &'static str,
@@ -253,10 +285,36 @@ pub(super) struct PortableOpenTurn {
     pub(super) staged_patch_states: std::collections::BTreeMap<String, String>,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PortableGroupWakes {
+    pub(super) workflow_task_id: String,
+    pub(super) history_sequences: Vec<i64>,
+}
+
 pub(super) struct ExportProjection {
     pub(super) turns: Vec<OpenTurn>,
     pub(super) inputs: Vec<InputApplication>,
     pub(super) open: Option<PortableOpenTurn>,
+    pub(super) group_wakes: Vec<PortableGroupWakes>,
+}
+
+impl ExportProjection {
+    pub(super) fn capture_group_wakes(&mut self, tasks: &[Value]) -> Result<()> {
+        for task in tasks.iter().filter(|task| task["task_type"] == "workflow" && task["status"] == "ready") {
+            let history_sequences: Vec<_> = group_wake_inputs(&task["payload"])?.into_iter()
+                .map(|wake| wake.history_sequence)
+                .filter(|sequence| self.inputs.binary_search_by_key(sequence, |input| input.history_sequence).is_err())
+                .collect();
+            if !history_sequences.is_empty() {
+                let task_id = task["id"].as_str()
+                    .ok_or_else(|| refuse(StatusCode::CONFLICT, "workflow_turn_group_wake_mismatch"))?;
+                self.group_wakes.push(PortableGroupWakes { workflow_task_id: task_id.to_owned(), history_sequences });
+            }
+        }
+        self.group_wakes.sort_by(|left, right| left.workflow_task_id.cmp(&right.workflow_task_id));
+        Ok(())
+    }
 }
 
 /// A portable task preserves durable enrollment and resume data. The target
@@ -265,6 +323,10 @@ pub(super) fn remove_local_claim_fields(payload: &mut Value) {
     if let Some(fields) = payload.as_object_mut() {
         fields.retain(|key, _| key == ENROLLMENT || !key.starts_with("_server_"));
     }
+}
+
+pub(super) fn restore_group_wake_inputs(payload: &mut Value, inputs: &[GroupWakeInput]) {
+    payload[GROUP_WAKE_INPUTS] = json!(inputs);
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -624,6 +686,69 @@ where
         Self::insert_workflow_turn_input(tx, run_id, ordinal, task_id, event_id, None).await
     }
 
+    pub(super) async fn stamp_grouped_activity_wake(
+        tx: &mut Transaction<'_, DB>, run_id: &str, task_id: &str, activity_id: &str,
+    ) -> Result<()> {
+        let event = Self::query(DB::ACTIVITY_RESULT_EVENT_SQL)
+            .bind(run_id).bind(activity_id).bind(activity_id)
+            .fetch_one(&mut **tx).await?;
+        let mismatch = || refuse(StatusCode::CONFLICT, "workflow_turn_group_wake_mismatch");
+        if DB::string(&event, "event_type")? != "ActivityCompleted" {
+            return Err(mismatch());
+        }
+        let input = GroupWakeInput {
+            event_id: DB::string(&event, "id")?,
+            history_sequence: DB::number(&event, "sequence")?,
+        };
+        let task = Self::query("SELECT payload FROM workflow_tasks WHERE id=$1 AND workflow_run_id=$2 AND status='ready'")
+            .bind(task_id).bind(run_id).fetch_optional(&mut **tx).await?.ok_or_else(mismatch)?;
+        let mut payload = DB::document_row(&task, "payload")?;
+        let mut inputs = group_wake_inputs(&payload)?;
+        if inputs.iter().any(|existing| existing.history_sequence == input.history_sequence) {
+            return Ok(());
+        }
+        inputs.push(input);
+        inputs.sort_by_key(|input| input.history_sequence);
+        payload[GROUP_WAKE_INPUTS] = json!(inputs);
+        Self::query("UPDATE workflow_tasks SET payload=$1 WHERE id=$2")
+            .bind(DB::document(&payload)).bind(task_id).execute(&mut **tx).await?;
+        Ok(())
+    }
+
+    pub(super) async fn pending_group_wake_inputs(
+        tx: &mut Transaction<'_, DB>, run_id: &str, turn: &OpenTurn, task: &Value,
+    ) -> Result<Vec<InputApplication>> {
+        let mut pending = Vec::new();
+        for wake in group_wake_inputs(task)? {
+            if wake.history_sequence > turn.history_start_sequence {
+                return Err(refuse(StatusCode::CONFLICT, "workflow_turn_group_wake_mismatch"));
+            }
+            if Self::workflow_turn_input_application(tx, run_id, wake.history_sequence).await?.is_none() {
+                pending.push(InputApplication {
+                    history_sequence: wake.history_sequence,
+                    turn_sequence: turn.turn_sequence,
+                });
+            }
+        }
+        Ok(pending)
+    }
+
+    pub(super) async fn record_group_wake_inputs(
+        tx: &mut Transaction<'_, DB>, run_id: &str, ordinal: i64, task_id: &str, task: &Value,
+    ) -> Result<()> {
+        for wake in group_wake_inputs(task)? {
+            let applied_turn = Self::workflow_turn_input_application(tx, run_id, wake.history_sequence).await?;
+            let outcome = ResumeOutcome {
+                event_id: wake.event_id,
+                event_type: "ActivityCompleted",
+                history_sequence: wake.history_sequence,
+                applied_turn,
+            };
+            Self::record_resume_outcome(tx, run_id, ordinal, task_id, Some(outcome), "workflow_turn_group_wake_mismatch").await?;
+        }
+        Ok(())
+    }
+
     async fn latest_application(
         connection: &mut DB::Connection, run_id: &str, turn_sequence: i64,
     ) -> Result<i64> {
@@ -674,7 +799,7 @@ where
             .bind(run_id).bind(cutoff).bind(turns.last().map_or(0, |turn| turn.turn_sequence))
             .fetch_all(connection).await?;
         let inputs = input_rows.iter().map(InputApplication::from_row::<DB>).collect::<Result<_>>()?;
-        Ok(ExportProjection { turns, inputs, open: None })
+        Ok(ExportProjection { turns, inputs, open: None, group_wakes: Vec::new() })
     }
 
     pub(super) async fn has_child_turn_input_through(
