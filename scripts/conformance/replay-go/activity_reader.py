@@ -44,6 +44,10 @@ FAMILIES = {
         "python": "f4ecb4257098ae955a785b7d8847574db5deece0535cb1f9dff1dd72e5d22a56",
         "rust": "23fd37f3675bdfafa58dfa6eed7e7a70d2ba3cec404d3f9522ac87644aa3e1e7",
     }),
+    "saga-compensation": ("saga-replay", {
+        "php": "516953fe218e12800e298b8697ede8900b1ad59bfb985f51202ff57530450218",
+        "rust": "1dcd900be88c7205187b29172fda394eb5e30bab3320b39b55b543c85b4c4d0b",
+    }),
 }
 
 
