@@ -217,6 +217,9 @@ pub(super) struct Store<DB: Backend> {
     pub(super) default_history_retention_days: i64,
     pub(super) ordered_condition_wait_authoring: bool,
     pub(super) workflow_turn_mode: super::workflow_turns::Mode,
+    /// The scheduler holds its own Store clone before the fixture is enabled.
+    #[cfg(debug_assertions)]
+    pub(super) grouped_timeout_fixture: Arc<std::sync::atomic::AtomicBool>,
     /// How long a claimed workflow task stays leased (DW_WORKFLOW_TASK_TIMEOUT).
     pub(super) workflow_task_lease_seconds: i64,
     pub(super) workflow_task_lost_lease_attention_threshold: i64,
@@ -422,6 +425,8 @@ where
                 Ok("1" | "true")
             ),
             workflow_turn_mode: super::workflow_turns::Mode::Disabled,
+            #[cfg(debug_assertions)]
+            grouped_timeout_fixture: Default::default(),
             workflow_task_lease_seconds: 60,
             workflow_task_lost_lease_attention_threshold: std::env::var("DW_V2_WORKFLOW_TASK_LOST_LEASE_ATTENTION_THRESHOLD")
                 .ok()
@@ -468,6 +473,8 @@ where
             default_history_retention_days: self.default_history_retention_days,
             ordered_condition_wait_authoring: self.ordered_condition_wait_authoring,
             workflow_turn_mode: self.workflow_turn_mode,
+            #[cfg(debug_assertions)]
+            grouped_timeout_fixture: self.grouped_timeout_fixture.clone(),
             workflow_task_lease_seconds: self.workflow_task_lease_seconds,
             workflow_task_lost_lease_attention_threshold: self.workflow_task_lost_lease_attention_threshold,
             activity_task_lease_seconds: self.activity_task_lease_seconds,

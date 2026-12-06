@@ -448,6 +448,10 @@ where
     pub(super) fn with_workflow_turn_mode(&self, mode: Mode) -> Self {
         let mut store = self.in_namespace(&self.namespace);
         store.workflow_turn_mode = mode;
+        #[cfg(debug_assertions)]
+        if mode == Mode::GroupedInputFixture {
+            store.grouped_timeout_fixture.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         store
     }
 
