@@ -152,3 +152,131 @@ async fn a_timer_that_fired_after_the_request_still_takes_the_delivery() {
     runtime.close().await;
     database.remove().await;
 }
+
+async fn tracked_cancellation_worker(app: &Router, worker: &str, queue: &str, workflow_type: &str) {
+    let (status, response) = request_protocol(app, "POST", "/api/worker/register", json!({
+        "worker_id":worker, "task_queue":queue, "runtime":"php",
+        "supported_workflow_types":[workflow_type], "supported_activity_types":["stop-activity"],
+        "capabilities":["cooperative_cancellation"],
+        "capability_manifest":{
+            "local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
+            "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},
+            "sticky_execution":{"supported":false,"minimum_protocol_version":"1.18"},
+            "workflow_task_turns":{"supported":true,"minimum_protocol_version":"1.24"},
+        },
+    }), "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+}
+
+async fn cancellation_poll(app: &Router, worker: &str, queue: &str, kind: &str) -> Value {
+    let protocol = if kind == "workflow" { "1.24" } else { "1.20" };
+    let (status, response) = request_protocol(app, "POST", &format!("/api/worker/{kind}-tasks/poll"), json!({
+        "worker_id":worker, "task_queue":queue, "timeout_seconds":0,
+    }), protocol).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    response["task"].clone()
+}
+
+async fn tracked_cancellation_complete(app: &Router, task: &Value, commands: Value) {
+    let id = task["task_id"].as_str().unwrap();
+    let (status, response) = request_protocol(app, "POST", &format!("/api/worker/workflow-tasks/{id}/complete"),
+        completion(task, commands), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+}
+
+#[tokio::test]
+async fn released_tracked_cancellation_turns_allow_activity_and_child_successors() {
+    use super::activity_cancellation_ack::deliver_at;
+
+    for kind in ["activity", "child"] {
+        let database = TestDatabase::new().await;
+        let runtime = database.open().await.unwrap().with_workflow_turn_rollout();
+        let app = router(runtime.clone());
+        tracked_cancellation_worker(&app, "release-parent", "test", "echo").await;
+        if kind == "child" {
+            tracked_cancellation_worker(&app, "release-child", "child-queue", "child").await;
+        }
+
+        let run = start(&app, "tracked-cancellation-release").await;
+        let initial = cancellation_poll(&app, "release-parent", "test", "workflow").await;
+        assert_eq!(initial["workflow_task_turn"]["turn_sequence"], 1, "{initial}");
+        let command = if kind == "activity" {
+            json!({"type":"schedule_activity", "activity_type":"stop-activity",
+                "arguments":envelope(Payload::Array(vec![])), "start_to_close_timeout":300,
+                "cancellation_policy":"wait_cancellation_completed"})
+        } else {
+            let mut command = child_command(1);
+            command["queue"] = json!("child-queue");
+            command["parent_close_policy"] = json!("request_cancellation");
+            command["cancellation_policy"] = json!("wait_cancellation_completed");
+            command
+        };
+        tracked_cancellation_complete(&app, &initial, json!([command])).await;
+
+        let activity = if kind == "activity" {
+            let active = cancellation_poll(&app, "release-parent", "test", "activity").await;
+            assert!(active["activity_attempt_id"].is_string(), "{active}");
+            Some(active)
+        } else {
+            let child = cancellation_poll(&app, "release-child", "child-queue", "workflow").await;
+            tracked_cancellation_complete(&app, &child, json!([{"type":"start_timer","delay_seconds":600}])).await;
+            None
+        };
+
+        let request_id = request_root(&app, "tracked-cancellation-release").await;
+        let releasing = cancellation_poll(&app, "release-parent", "test", "workflow").await;
+        assert_eq!(releasing["workflow_task_turn"]["turn_sequence"], 2, "{releasing}");
+        let (status, held) = deliver_at(&app, &releasing, &request_id, 1, kind).await;
+        assert_eq!(status, StatusCode::OK, "{held}");
+        assert_eq!(held["claim_released"], true, "{held}");
+        assert_eq!(held["delivered"], false, "{held}");
+        let reason = format!("cancellation_waiting_for_{kind}");
+        assert_eq!(held["reason"], reason, "{held}");
+        assert!(cancellation_poll(&app, "release-parent", "test", "workflow").await.is_null());
+        let released_history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let released_cut = released_history.as_array().unwrap().last().unwrap()["sequence"].clone();
+
+        if let Some(activity) = &activity {
+            let task_id = activity["task_id"].as_str().unwrap();
+            let (status, ack) = request_protocol(&app, "POST",
+                &format!("/api/worker/activity-tasks/{task_id}/acknowledge-cancellation"),
+                json!({"lease_owner":activity["lease_owner"], "activity_attempt_id":activity["activity_attempt_id"],
+                    "request_id":request_id}), "1.20").await;
+            assert_eq!(status, StatusCode::OK, "{ack}");
+            assert_eq!(ack["acknowledged"], true, "{ack}");
+        } else {
+            let child = cancellation_poll(&app, "release-child", "child-queue", "workflow").await;
+            let (status, delivered) = deliver_at(&app, &child, &child["cancellation_request"]["request_id"], 1, "timer").await;
+            assert_eq!(status, StatusCode::OK, "{delivered}");
+            assert_eq!(delivered["delivered"], true, "{delivered}");
+            tracked_cancellation_complete(&app, &child,
+                json!([{"type":"complete_workflow", "result":envelope(Payload::Null)}])).await;
+        }
+
+        let successor = cancellation_poll(&app, "release-parent", "test", "workflow").await;
+        assert_eq!(successor["workflow_task_turn"]["turn_sequence"], 3, "{kind}: {successor}");
+        assert_ne!(successor["task_id"], releasing["task_id"]);
+        let (status, delivered) = deliver_at(&app, &successor, &request_id, 1, kind).await;
+        assert_eq!(status, StatusCode::OK, "{delivered}");
+        assert_eq!(delivered["delivered"], true, "{delivered}");
+        tracked_cancellation_complete(&app, &successor,
+            json!([{"type":"complete_workflow", "result":envelope(Payload::Null)}])).await;
+
+        let run_id = run["run_id"].as_str().unwrap();
+        let (status, exported) = request(&app, "GET",
+            &format!("/api/workflows/tracked-cancellation-release/runs/{run_id}/history/export?schema_version=3"),
+            Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{exported}");
+        let turns = exported["workflow_task_turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 3, "{turns:?}");
+        assert_eq!(turns[1]["history_end_sequence"], released_cut, "{turns:?}");
+        let history = exported["history_events"].as_array().unwrap();
+        let deliveries = history.iter().filter(|item| item["type"] == "CooperativeCancellationDelivered").count();
+        assert_eq!(deliveries, 1, "{history:?}");
+        let terminal = history.last().unwrap();
+        assert_eq!(terminal["type"], "WorkflowCancelled", "{terminal}");
+        assert_eq!(terminal["payload"]["cancellation_cleanup"]["outcome"], "completed", "{terminal}");
+        runtime.close().await;
+        database.remove().await;
+    }
+}
