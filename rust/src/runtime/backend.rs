@@ -241,8 +241,8 @@ macro_rules! history_payload_reference_queries {
 
 macro_rules! turn_input_through_sql {
     ($types:literal, $not:literal, $group_metadata:literal) => {
-        concat!("SELECT i.history_sequence FROM dw_workflow_turn_inputs i ",
-            "JOIN workflow_history_events e ON e.workflow_run_id=i.workflow_run_id AND e.sequence=i.history_sequence ",
+        concat!("SELECT i.history_sequence FROM dw_workflow_turn_inputs i \
+            JOIN workflow_history_events e ON e.workflow_run_id=i.workflow_run_id AND e.sequence=i.history_sequence ",
             "JOIN dw_workflow_turns t ON t.workflow_run_id=i.workflow_run_id AND t.turn_sequence=i.turn_sequence ",
             "WHERE i.workflow_run_id=$1 AND i.history_sequence<=$2 AND t.history_start_sequence<=$3 ",
             "AND e.event_type IN ", $types, " AND ", $not, "(", $group_metadata, ") LIMIT 1")
