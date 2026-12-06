@@ -293,15 +293,21 @@ async fn coalesced_activity_groups_keep_both_applications_in_one_turn() {
     let closed_database = TestDatabase::new().await;
     let closed_runtime = closed_database.open().await.unwrap();
     let stable = router(closed_runtime.clone().with_workflow_turn_replay());
-    let child_only = router(closed_runtime.clone().with_workflow_child_inputs());
-    for ineligible in [&stable, &child_only] {
-        let (status, report) = import(ineligible, &ready, true).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        workflow_import_fences::refused(&report, "turns.invalid_group_wake", "pending group wake");
-    }
+    let without_requirement = |mut bundle: Value| {
+        for event in bundle["history_events"].as_array_mut().unwrap() {
+            if let Some(payload) = event["payload"].as_object_mut() {
+                payload.remove("grouped_workflow_turn_inputs_required");
+            }
+        }
+        workflow_import_fences::with_integrity(&mut bundle);
+        bundle
+    };
+    let (status, report) = import(&stable, &without_requirement(ready.clone()), true).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    workflow_import_fences::refused(&report, "turns.invalid_group_wake", "pending group wake");
 
     let target_database = TestDatabase::new().await;
-    let target_runtime = target_database.open().await.unwrap().with_workflow_group_inputs();
+    let target_runtime = target_database.open().await.unwrap().with_workflow_turn_replay();
     let target = router(target_runtime.clone());
     let earlier_member = &ready["history_events"].as_array().unwrap().iter().find(|event| {
         event["type"] == "ActivityCompleted" && event["payload"]["activity_execution_id"] == *activity_ids[0].1
@@ -315,6 +321,8 @@ async fn coalesced_activity_groups_keep_both_applications_in_one_turn() {
     let (status, report) = import(&target, &ready, false).await;
     assert_eq!(status, StatusCode::CREATED, "{report}");
     register_tracked_groups(&target, worker).await;
+    register_tracked_group_reader(&target, older_reader, false).await;
+    assert!(claim_tracked_group(&target, older_reader, "older-after-import", 0).await.is_null());
     let imported = claim_tracked_group(&target, worker, "imported-wake", 0).await;
     assert_eq!(imported["task_id"], successor["task_id"]);
     assert_eq!(imported["workflow_task_pending_group_inputs"], json!(outcomes));
@@ -389,12 +397,10 @@ async fn coalesced_activity_groups_keep_both_applications_in_one_turn() {
     assert_eq!(status, StatusCode::OK, "{answered}");
     let (status, answer) = waiting_query.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{answer}");
-    for ineligible in [&stable, &child_only] {
-        let (status, report) = import(ineligible, &finished, true).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        workflow_import_fences::refused(&report, "turns.invalid_input_reference", "committed input");
-    }
-    let closed = router(closed_runtime.clone().with_workflow_group_inputs());
+    let (status, report) = import(&stable, &without_requirement(finished.clone()), true).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    workflow_import_fences::refused(&report, "turns.invalid_input_reference", "committed input");
+    let closed = router(closed_runtime.clone().with_workflow_turn_rollout());
     let mut invalid_finished = finished.clone();
     invalid_finished["workflow_task_turn_inputs"][0]["history_sequence"] = earlier_member.clone();
     workflow_import_fences::with_integrity(&mut invalid_finished);
@@ -445,12 +451,8 @@ async fn group_authoring_seals_reader_requirement_before_wake_and_survives_reope
 
     let replay = database.open().await.unwrap().with_workflow_turn_replay();
     let app = router(replay.clone());
-    let (status, disabled_import) = request(&app, "POST", "/api/workflows/import/history",
-        json!({"bundle":scheduled,"dry_run":true})).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    workflow_import_fences::refused(&disabled_import, "turns.group_input_authoring_unavailable", "grouped input requirement");
     let target_db = TestDatabase::new().await;
-    let target_runtime = target_db.open().await.unwrap().with_workflow_group_inputs();
+    let target_runtime = target_db.open().await.unwrap().with_workflow_turn_replay();
     let target = router(target_runtime.clone());
     let (status, restored) = request(&target, "POST", "/api/workflows/import/history",
         json!({"bundle":scheduled})).await;

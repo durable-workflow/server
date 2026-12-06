@@ -90,6 +90,10 @@ impl Mode {
         }
     }
 
+    pub(super) fn accepts_group_input_requirements(self) -> bool {
+        matches!(self, Self::Replay | Self::Rolling { .. }) || self.group_input_authoring()
+    }
+
     pub(super) fn sdk_behavior_flags_fixture(self) -> bool {
         match self {
             #[cfg(debug_assertions)]

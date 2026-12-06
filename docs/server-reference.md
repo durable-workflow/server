@@ -1702,7 +1702,9 @@ rebuilds the lookup from the original scheduling events.
 
 Disabling authoring stops new claims from acquiring this ability. An already
 leased capable worker can finish its authorized turn, and marked runs continue
-to apply their grouped outcomes in replay-only mode.
+to apply their grouped outcomes in replay-only mode. Replay-only import
+validates the recorded scheduling marker and restores the reader requirement
+before exposing work from that run.
 
 Workflow task polling returns a leased task plus `workflow_task_attempt`. Clients
 must echo both `workflow_task_attempt` and `lease_owner` on workflow-task

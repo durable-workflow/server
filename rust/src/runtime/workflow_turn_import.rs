@@ -92,7 +92,6 @@ fn validate_sdk_behavior_flag_activations(history: &[Value], turns: &[Turn]) -> 
 impl Projection {
     pub(super) fn parse(body: &[u8], mode: Mode) -> std::result::Result<Self, Invalid> {
         let child_inputs_enabled = mode.records_child_inputs();
-        let group_wakes_enabled = mode.group_input_authoring();
         let raw: Value = json_body::from_slice(body)
             .map_err(|_| invalid("turns.invalid_bundle", "The portable bundle must be a JSON object."))?;
         let bundle = raw.get("bundle").filter(|bundle| bundle.is_object()).unwrap_or(&raw);
@@ -188,6 +187,28 @@ impl Projection {
             }
         }
 
+        let unavailable = || invalid("turns.group_input_authoring_unavailable",
+            "A grouped input requirement must belong to a supported scheduled group member.");
+        let mut first_group_authoring = None;
+        for event in history.iter().filter(|event| event["payload"].get(GROUP_INPUT_AUTHORING).is_some()) {
+            let kind = match event["type"].as_str() {
+                Some("ActivityScheduled") => "activity",
+                Some("ChildWorkflowScheduled") => "child",
+                _ => return Err(unavailable()),
+            };
+            let sequence = event["sequence"].as_i64().expect("checked history sequence");
+            let authoring_turn = turns.partition_point(|turn| turn.history_start_sequence < sequence)
+                .checked_sub(1).and_then(|index| turns.get(index));
+            if !mode.accepts_group_input_requirements() || event["payload"][GROUP_INPUT_AUTHORING] != true
+                || !super::all_groups::records_member_wake(&event["payload"], kind)
+                || !authoring_turn.is_some_and(|turn| sequence <= turn.history_end_sequence.unwrap_or(head))
+            {
+                return Err(unavailable());
+            }
+            first_group_authoring.get_or_insert(sequence);
+        }
+        let group_wakes_enabled = mode.group_input_authoring() || first_group_authoring.is_some();
+
         let bad_input = || invalid("turns.invalid_input_reference", "Each committed input must identify one outcome in its applying turn's history.");
         let bad_wake = || invalid("turns.invalid_group_wake", "Each pending group wake must identify a closing outcome on its ready workflow task.");
         let pending_wakes: Option<Vec<PortableGroupWakes>> = bundle.get("workflow_task_group_wakes").cloned()
@@ -273,27 +294,6 @@ impl Projection {
                 })
             }).collect::<std::result::Result<_, _>>()?;
             group_wakes.insert(task_id, wakes);
-        }
-
-        let unavailable = || invalid("turns.group_input_authoring_unavailable",
-            "A grouped input requirement must belong to a supported scheduled group member.");
-        let mut first_group_authoring = None;
-        for event in history.iter().filter(|event| event["payload"].get(GROUP_INPUT_AUTHORING).is_some()) {
-            let kind = match event["type"].as_str() {
-                Some("ActivityScheduled") => "activity",
-                Some("ChildWorkflowScheduled") => "child",
-                _ => return Err(unavailable()),
-            };
-            let sequence = event["sequence"].as_i64().expect("checked history sequence");
-            let authoring_turn = turns.partition_point(|turn| turn.history_start_sequence < sequence)
-                .checked_sub(1).and_then(|index| turns.get(index));
-            if !group_wakes_enabled || event["payload"][GROUP_INPUT_AUTHORING] != true
-                || !super::all_groups::records_member_wake(&event["payload"], kind)
-                || !authoring_turn.is_some_and(|turn| sequence <= turn.history_end_sequence.unwrap_or(head))
-            {
-                return Err(unavailable());
-            }
-            first_group_authoring.get_or_insert(sequence);
         }
 
         let mut markers = Vec::new();
