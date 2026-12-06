@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{Result, json_body, sdk_behavior_flags, transaction::Transaction, workflow_turns::{
-    CHILD_RESUME_EVENT, GroupWakeInput, Mode, PortableGroupWakes, PortableOpenTurn, child_result_in_turn_gap, child_terminal_kind, plain_child_resume_matches,
+    CHILD_RESUME_EVENT, GroupWakeEvent, GroupWakeInput, Mode, PortableGroupWakes, PortableOpenTurn, child_result_in_turn_gap, child_terminal_kind, plain_child_resume_matches,
 }};
 
 #[derive(Deserialize)]
@@ -264,7 +264,12 @@ impl Projection {
                     return Err(bad_wake());
                 }
                 let event = &history[history_sequence as usize - 1];
-                Ok(GroupWakeInput { event_id: event["id"].as_str().expect("checked event id").to_owned(), history_sequence })
+                let kind = event["type"].as_str().and_then(GroupWakeEvent::from_history).ok_or_else(bad_wake)?;
+                Ok(GroupWakeInput {
+                    event_id: event["id"].as_str().expect("checked event id").to_owned(),
+                    history_sequence,
+                    event_type: kind,
+                })
             }).collect::<std::result::Result<_, _>>()?;
             group_wakes.insert(task_id, wakes);
         }

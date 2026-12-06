@@ -386,8 +386,8 @@ struct Member {
 }
 
 impl AllHistory {
-    /// A portable group wake names the successful completion that closed
-    /// every enclosing barrier, with the same membership as its schedule.
+    /// A portable group wake names the completion that closed every
+    /// enclosing barrier or the first terminal failure on that path.
     pub(super) fn activity_wake(&mut self, event: &str, payload: &Value) -> Result<bool> {
         if !matches!(event, "ActivityScheduled" | "ActivityCompleted" | "ActivityFailed" | "ActivityCancelled" | "ActivityTimedOut")
             || payload.get("parallel_group_id").is_none()
@@ -398,9 +398,11 @@ impl AllHistory {
         if !records_activity_wake(&metadata) {
             return Ok(false);
         }
-        let closes = event == "ActivityCompleted" && metadata["parallel_group_path"].as_array().unwrap().iter().all(|frame| {
-            self.groups.get(frame["parallel_group_id"].as_str().unwrap()).is_some_and(|group| {
-                group.completed_activities + 1 == group.size
+        let closes = metadata["parallel_group_path"].as_array().unwrap().iter().all(|frame| {
+            self.groups.get(frame["parallel_group_id"].as_str().unwrap()).is_some_and(|group| match event {
+                "ActivityCompleted" => group.completed_activities + 1 == group.size,
+                "ActivityFailed" => group.members.len() == group.size && !group.failed,
+                _ => false,
             })
         });
         if !self.apply(event, payload) {
@@ -609,13 +611,9 @@ impl AllHistory {
                 | "ConditionWaitCancelled"
         ) {
             member.terminal = true;
-            if entry[POLICY] == "cancel_remaining" {
-                group.failed |= matches!(
-                    event,
-                    "ActivityFailed" | "ActivityTimedOut"
-                        | "ChildRunFailed" | "ChildRunCancelled" | "ChildRunTerminated"
-                );
-            }
+            group.failed |= matches!(event, "ActivityFailed" | "ActivityTimedOut")
+                || entry[POLICY] == "cancel_remaining"
+                    && matches!(event, "ChildRunFailed" | "ChildRunCancelled" | "ChildRunTerminated");
             member.reopenable = event == "ConditionWaitSatisfied" && member.occurrence.is_some();
             group.terminal_count += 1;
             group.completed_activities += usize::from(event == "ActivityCompleted");
