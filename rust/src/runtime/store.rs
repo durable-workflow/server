@@ -5010,8 +5010,12 @@ where
         Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds)
             .await
             .map_err(|error| Self::not_recorded(&task, &body, error))?;
+        // Workflow-turn workers can use a later protocol for an implicit inherited continuation.
+        // An explicit build target still requires the capability on the current registration.
         if super::continuations::target_build_protocol(protocol)
-            && commands.iter().any(|command| command["type"] == "continue_as_new")
+            && commands.iter().any(|command| {
+                command["type"] == "continue_as_new" && command.get("target_build").is_some()
+            })
         {
             Self::require_target_build_registration(&mut tx, &task, text(&body, "lease_owner")?).await?;
         }
