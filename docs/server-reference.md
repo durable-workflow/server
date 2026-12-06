@@ -1488,6 +1488,13 @@ can still ask for the expired diagnostic set with `status=stale`, and stale
 workers stop being considered for query-task dispatch and routing-gate
 admission.
 
+Native advertises `query_task_slot_reporting` in cluster discovery and the
+registration receipt. A query worker can declare `max_concurrent_query_tasks`
+at registration and report `task_slots.query_available` in heartbeats. The
+worker management endpoints show query capacity and availability for those
+registrations. Omission keeps the previous observation, and an explicit null
+clears it. These counts are diagnostic and do not change query routing.
+
 On the native Rust server, `GET /api/workers` returns one page of at most 100
 registrations in worker id order. `page_size` (1 to 100, default 100) sets the
 page length, and the response's `next_page_token` (null on the last page) is

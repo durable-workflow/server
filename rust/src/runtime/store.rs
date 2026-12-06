@@ -8070,6 +8070,7 @@ fn capabilities_template() -> Value {
         "workflow_updates": true, "protected_update_tasks_v1": true, "protected_signal_validation_v1": true,
         "query_tasks": true, "query_task_authority":true, "query_task_poll_request_idempotency": true,
         "claimed_task_ready_age": true, "activity_lease_renewal": true, "activity_cancellation_acknowledgement": true,
+        "query_task_slot_reporting": true,
         "child_workflow_start_turn": true, "condition_wait_idempotent_reopen": true,
         "signal_external_workflow": true,
         "condition_wait_occurrence_deadline": true,
