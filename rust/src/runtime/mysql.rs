@@ -26,7 +26,8 @@ use std::{collections::BTreeMap, sync::OnceLock, time::Duration};
 /// MySQL 23 / MariaDB 22. Namespace activity defaults use MySQL 24 /
 /// MariaDB 23. Workflow turns use MySQL 25 / MariaDB 24, and private run
 /// trace origins use MySQL 26 / MariaDB 25. Private command trace parents
-/// use MySQL 28 / MariaDB 27.
+/// use MySQL 27 / MariaDB 26. Grouped input requirements use MySQL 28 /
+/// MariaDB 27.
 pub const MYSQL_VERSION: i64 = 28;
 pub const MARIADB_VERSION: i64 = 27;
 type Catalog = Vec<(String, String)>;
@@ -2309,11 +2310,12 @@ pub(super) async fn child_summary_checkpoint_ddl(connect_options: MySqlConnectOp
             if checksum.as_slice() != previous.checksum.as_ref() || ledger != [(*version, true, checksum.clone())] {
                 return Err(refused());
             }
-            // Older upgrades can pause for checkpoint privileges before the
-            // later namespace-default table has been created.
-            if *version <= child_summary_catalog_lookup_step(flavor) {
-                expected.retain(|(table, _)| !matches!(table.as_str(),
-                    "dw_namespace_activity_defaults" | "dw_workflow_turns" | "dw_workflow_turn_inputs" | "dw_staged_workflow_patches" | "dw_staged_workflow_patch_markers" | "dw_update_validation_replay" | "dw_run_trace_origins" | "dw_command_trace_parents"));
+            // Upgrades that pause at the checkpoint have not created tables
+            // from later migrations. Use the retained catalog for that step.
+            let checkpoint_version = child_summary_catalog_lookup_step(flavor);
+            if *version <= checkpoint_version {
+                let (_, checkpoint_catalog) = flavor.earlier(checkpoint_version).ok_or_else(refused)?;
+                expected = serde_json::from_str(&canonical(checkpoint_catalog))?;
             }
         }
         engine if engine.starts_with(TAKEOVER_ENGINE)
