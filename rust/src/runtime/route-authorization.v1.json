@@ -1054,7 +1054,7 @@
       "roles": [
         "worker"
       ],
-      "lease_proof": "none"
+      "lease_proof": "registration_token"
     },
     {
       "method": "POST",
@@ -1078,7 +1078,7 @@
       "roles": [
         "worker"
       ],
-      "lease_proof": "none"
+      "lease_proof": "registration_token"
     },
     {
       "method": "POST",
