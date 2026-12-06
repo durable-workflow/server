@@ -253,6 +253,7 @@ pub(super) enum GroupWakeEvent {
     #[default]
     Completed,
     Failed,
+    TimedOut,
 }
 
 impl GroupWakeEvent {
@@ -260,6 +261,7 @@ impl GroupWakeEvent {
         match kind {
             "ActivityCompleted" => Some(Self::Completed),
             "ActivityFailed" => Some(Self::Failed),
+            "ActivityTimedOut" => Some(Self::TimedOut),
             _ => None,
         }
     }
@@ -268,6 +270,7 @@ impl GroupWakeEvent {
         match self {
             Self::Completed => "ActivityCompleted",
             Self::Failed => "ActivityFailed",
+            Self::TimedOut => "ActivityTimedOut",
         }
     }
 }
@@ -720,12 +723,9 @@ where
             .fetch_one(&mut **tx).await?;
         let mismatch = || refuse(StatusCode::CONFLICT, "workflow_turn_group_wake_mismatch");
         let kind = DB::string(&event, "event_type")?;
-        if kind == "ActivityTimedOut" {
-            return Ok(());
-        }
         let wake = GroupWakeEvent::from_history(&kind).ok_or_else(mismatch)?;
         let history_sequence = DB::number(&event, "sequence")?;
-        if matches!(wake, GroupWakeEvent::Failed) {
+        if matches!(wake, GroupWakeEvent::Failed | GroupWakeEvent::TimedOut) {
             let group_id = metadata["parallel_group_path"][0]["parallel_group_id"]
                 .as_str().ok_or_else(mismatch)?;
             let mut group = super::all_groups::AllHistory::default();
