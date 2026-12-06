@@ -1526,6 +1526,12 @@ also advertises command-option support for activity retry policies, activity
 timeouts, child workflow retry policies, child workflow timeouts, parent-close
 policy, and non-retryable failures. SDK workers can therefore negotiate worker
 behavior from either `GET /api/cluster/info` or any worker-plane response.
+Native advertises `workflow_cancellation_turn_release` when cooperative
+cancellation closes a tracked workflow turn as it releases the claim to wait
+for a child close or activity stop. Go workflow workers require that capability
+in discovery and their registration receipt before accepting cooperative
+cancellation. A Go worker that also serves activities requires
+`activity_cancellation_acknowledgement` on both responses.
 Memo upserts and explicit typed search-attribute updates additionally require
 the matching registered worker capability. Durable condition-wait occurrence
 identity requires protocol `1.17`; older workers remain eligible for workflows
