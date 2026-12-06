@@ -1353,11 +1353,13 @@ jobs:
             image: ghcr.io/durable-workflow/ci-mysql@sha256:62fb722c78b24245ddff1796a0fcee4a49cc5b87e0aaaf20c92d1da9e0a2497b
             # The expanded original was OOM-killed at 1 GiB during native pressure.
             memory: 2g
+            cpus: 2
             execution_shards: 2
           - label: existing-php-mysql-matrix
             image: ghcr.io/durable-workflow/ci-mysql@sha256:679e7e924f38a3cbb62a3d7df32924b83f7321a602d3f9f967c01b3df18495d6
             # The expanded shared database was OOM-killed at 1 GiB before TLS checks.
             memory: 2g
+            cpus: 2
             execution_shards: 2
           - label: mariadb-10.11
             image: ghcr.io/durable-workflow/ci-mariadb@sha256:7db29378d4fdab73f8123bbc2b48905c90d1a4b00cf848b028f1e81e623257f2
