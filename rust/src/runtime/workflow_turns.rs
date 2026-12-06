@@ -18,6 +18,8 @@ const GROUP_WAKE_INPUTS: &str = "_server_workflow_group_wake_inputs";
 pub(super) const CHILD_RESUME_EVENT: &str = "child_resume_event_id";
 pub(super) const CAPABILITY: &str = "workflow_task_turns";
 pub(super) const CHILD_INPUT_CAPABILITY: &str = "plain_child_turn_inputs";
+pub(super) const GROUP_INPUT_CAPABILITY: &str = "grouped_workflow_turn_inputs";
+pub(super) const GROUP_INPUT_AUTHORING: &str = "grouped_workflow_turn_inputs_required";
 pub(super) const PATCH_CAPABILITY: &str = "staged_workflow_patches";
 pub(super) const UNSUPPORTED_PATCH: &str = "unsupported_workflow_patch";
 const PATCH_CLAIM_INCARNATION: &str = "_server_staged_patch_claim_incarnation";
@@ -163,6 +165,10 @@ pub(super) fn child_inputs_supported(manifest: &Value) -> bool {
     supported(manifest) && supports(manifest, CHILD_INPUT_CAPABILITY)
 }
 
+pub(super) fn group_inputs_supported(manifest: &Value) -> bool {
+    supported(manifest) && supports(manifest, GROUP_INPUT_CAPABILITY)
+}
+
 fn supports(manifest: &Value, capability: &str) -> bool {
     manifest[capability]["supported"] == true
         && manifest[capability]["minimum_protocol_version"] == PROTOCOL_VERSION
@@ -290,6 +296,20 @@ fn group_wake_inputs(payload: &Value) -> Result<Vec<GroupWakeInput>> {
     match payload.get(GROUP_WAKE_INPUTS) {
         Some(value) => Ok(Vec::deserialize(value)?),
         None => Ok(Vec::new()),
+    }
+}
+
+pub(super) fn has_group_wake_inputs(payload: &Value) -> bool {
+    payload.get(GROUP_WAKE_INPUTS).is_some()
+}
+
+pub(super) fn mark_group_input_authoring(
+    enrollment: Enrollment, task: &Value, payload: &mut Value, kind: &str,
+) {
+    if enrollment.records_group_wakes() && task[CLAIM_ORDINAL].as_i64().is_some()
+        && super::all_groups::records_member_wake(payload, kind)
+    {
+        payload[GROUP_INPUT_AUTHORING] = json!(true);
     }
 }
 
@@ -874,12 +894,33 @@ where
     pub(super) async fn has_child_turn_input_through(
         connection: &mut DB::Connection, run_id: &str, cutoff: i64,
     ) -> Result<bool> {
-        Ok(Self::query("SELECT i.history_sequence FROM dw_workflow_turn_inputs i
-            JOIN workflow_history_events e ON e.workflow_run_id=i.workflow_run_id AND e.sequence=i.history_sequence
-            JOIN dw_workflow_turns t ON t.workflow_run_id=i.workflow_run_id AND t.turn_sequence=i.turn_sequence
-            WHERE i.workflow_run_id=$1 AND i.history_sequence<=$2 AND t.history_start_sequence<=$3
-            AND e.event_type IN ('ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated') LIMIT 1")
+        Ok(Self::query(DB::PLAIN_CHILD_TURN_INPUT_SQL)
             .bind(run_id).bind(cutoff).bind(cutoff).fetch_optional(connection).await?.is_some())
+    }
+
+    pub(super) async fn requires_group_inputs_through(
+        connection: &mut DB::Connection, run_id: &str, cutoff: i64,
+    ) -> Result<bool> {
+        Ok(Self::query(DB::GROUP_TURN_INPUT_SQL)
+            .bind(run_id).bind(cutoff).bind(run_id).bind(cutoff).bind(cutoff)
+            .fetch_optional(connection).await?.is_some())
+    }
+
+    pub(super) async fn group_wakes_enabled(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<bool> {
+        Ok(tx.workflow_turn_enrollment.records_group_wakes() || Self::query(
+            "SELECT 1 FROM dw_group_input_requirements WHERE workflow_run_id=$1",
+        ).bind(run_id).fetch_optional(&mut **tx).await?.is_some())
+    }
+
+    /// The run transition serializes inserts. Appends arrive in history order,
+    /// and import supplies its first validated marker.
+    pub(super) async fn record_group_input_requirement(
+        tx: &mut Transaction<'_, DB>, run_id: &str, sequence: i64,
+    ) -> Result<()> {
+        Self::query("INSERT INTO dw_group_input_requirements(workflow_run_id,first_history_sequence)
+            SELECT $1,$2 WHERE NOT EXISTS (SELECT 1 FROM dw_group_input_requirements WHERE workflow_run_id=$3)")
+            .bind(run_id).bind(sequence).bind(run_id).execute(&mut **tx).await?;
+        Ok(())
     }
 
     pub(super) async fn write_workflow_turn_history_page(

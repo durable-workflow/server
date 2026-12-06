@@ -6,7 +6,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{Result, json_body, sdk_behavior_flags, transaction::Transaction, workflow_turns::{
-    CHILD_RESUME_EVENT, GroupWakeEvent, GroupWakeInput, Mode, PortableGroupWakes, PortableOpenTurn, child_result_in_turn_gap, child_terminal_kind, plain_child_resume_matches,
+    CHILD_RESUME_EVENT, GROUP_INPUT_AUTHORING, GroupWakeEvent, GroupWakeInput, Mode,
+    PortableGroupWakes, PortableOpenTurn, child_result_in_turn_gap, child_terminal_kind,
+    plain_child_resume_matches,
 }};
 
 #[derive(Deserialize)]
@@ -30,6 +32,7 @@ pub(super) struct Projection {
     pub(super) open: Option<PortableOpenTurn>,
     pub(super) markers: Vec<StagedMarker>,
     pub(super) group_wakes: BTreeMap<String, Vec<GroupWakeInput>>,
+    pub(super) first_group_authoring: Option<i64>,
 }
 
 pub(super) struct StagedMarker {
@@ -272,6 +275,27 @@ impl Projection {
             group_wakes.insert(task_id, wakes);
         }
 
+        let unavailable = || invalid("turns.group_input_authoring_unavailable",
+            "A grouped input requirement must belong to a supported scheduled group member.");
+        let mut first_group_authoring = None;
+        for event in history.iter().filter(|event| event["payload"].get(GROUP_INPUT_AUTHORING).is_some()) {
+            let kind = match event["type"].as_str() {
+                Some("ActivityScheduled") => "activity",
+                Some("ChildWorkflowScheduled") => "child",
+                _ => return Err(unavailable()),
+            };
+            let sequence = event["sequence"].as_i64().expect("checked history sequence");
+            let authoring_turn = turns.partition_point(|turn| turn.history_start_sequence < sequence)
+                .checked_sub(1).and_then(|index| turns.get(index));
+            if !group_wakes_enabled || event["payload"][GROUP_INPUT_AUTHORING] != true
+                || !super::all_groups::records_member_wake(&event["payload"], kind)
+                || !authoring_turn.is_some_and(|turn| sequence <= turn.history_end_sequence.unwrap_or(head))
+            {
+                return Err(unavailable());
+            }
+            first_group_authoring.get_or_insert(sequence);
+        }
+
         let mut markers = Vec::new();
         let mut marker_ids = BTreeSet::new();
         for event in history.iter().filter(|event| event["payload"]["staged_workflow_patch"] == true) {
@@ -301,7 +325,7 @@ impl Projection {
         if bundle["redaction"]["applied"] == true || bundle["redaction"]["paths"].as_array().is_some_and(|paths| !paths.is_empty()) {
             return Err(invalid("bundle.redacted_payloads", "A runnable history import requires its original payloads."));
         }
-        Ok(Self { turns, inputs, open, markers, group_wakes })
+        Ok(Self { turns, inputs, open, markers, group_wakes, first_group_authoring })
     }
 }
 
@@ -332,6 +356,9 @@ store_methods! {
         }
         for marker in &projection.markers {
             Self::bind_staged_patch_marker(tx, run_id, &marker.event_id, &marker.change_id, marker.version).await?;
+        }
+        if let Some(sequence) = projection.first_group_authoring {
+            Self::record_group_input_requirement(tx, run_id, sequence).await?;
         }
         Ok(())
     }
