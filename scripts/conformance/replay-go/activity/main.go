@@ -70,6 +70,8 @@ func readiedBySignal(ctx workflow.Context) error {
 func activityRegistry(language string) (*worker.Registry, error) {
 	registry := &worker.Registry{}
 	switch language {
+	case "embedded-php":
+		return registry, registerEmbeddedActivity(registry)
 	case "php", "rust":
 		err := worker.RegisterWorkflow(registry, activityWorkflow, func(ctx workflow.Context, _ dw.Unit) (activityOutcome, error) {
 			value, err := workflow.CallActivity(ctx, activityEcho, avro.String("activity-result"))

@@ -72,7 +72,7 @@ def build(root, name, versions, package):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
         module = project / "go.mod"
-        module.write_text(module.read_text().replace(f"{SDK} v0.8.0", f"{SDK} {version}"))
+        module.write_text(module.read_text().replace(f"{SDK} v0.8.1", f"{SDK} {version}"))
         executable = f"/build/{version}/fixture"
         build_info = docker_run(
             name, "--user", f"{os.getuid()}:{os.getgid()}",

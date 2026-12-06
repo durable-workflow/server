@@ -8,7 +8,7 @@ from urllib.request import urlopen
 
 from support import GO, api, check, command, docker_run, mount, result_directory, run_published_fixture
 
-READER = "v0.8.0"
+READER = "v0.8.1"
 CORPUS = "0bab6b9e35e0af2fc9b24abdd34ff824091b3f32"
 CORPUS_URL = (
     f"https://raw.githubusercontent.com/durable-workflow/.github/{CORPUS}"
@@ -16,12 +16,14 @@ CORPUS_URL = (
 )
 CONTROL_QUEUE = "go-retained-activity-control"
 PRODUCERS = {
+    "embedded-php": ("workflow", "2.49.0"),
     "php": ("durable-workflow-sdk", "3.47.0"),
     "python": ("durable-workflow", "2.39.0"),
     "rust": ("durable-workflow", "5.6.0"),
 }
 FAMILIES = {
     "single-activity": ("activity-replay", {
+        "embedded-php": "f8e685910c157b2152d0c9c1f592977cd52567387ef0198996826424bb95c977",
         "php": "5cbe5f8ffa8f8a21d397548d5f8cc1061f60a494aaee7bd54d368d8044b3e3a9",
         "python": "afb63493a3918b47b56265a3eef98d9f8c4c40f9dc93d91bbc2f20094d0c2be5",
         "rust": "9482031f519077a5e4a9acd387b659368d9f07cd6a42e147bbe4e6751c9e4887",
@@ -53,21 +55,21 @@ def replay(name, binary, language, history, mode="activity-replay"):
     ))
 
 
-def verify_v2_checksum(env, export):
-    # These exports came from standalone Server. The legacy dry-run checks
-    # v2 integrity before refusing that source on embedded-only intake.
+def verify_v2_checksum(env, export, embedded):
+    # The dry run verifies v2 integrity before source eligibility.
     try:
-        api(env, "/api/workflows/import/embedded-v2?dry_run=1", data=export)
+        report = json.loads(api(env, "/api/workflows/import/embedded-v2?dry_run=1", data=export))
     except HTTPError as error:
-        check(error.code == 422, f"unexpected Native dry-run HTTP status {error.code}")
+        check(not embedded and error.code == 422, f"unexpected Native dry-run HTTP status {error.code}")
         report = json.loads(error.read())
     else:
-        raise RuntimeError("embedded-only history intake accepted a standalone export")
+        check(embedded, "embedded-only history intake accepted a standalone export")
+    expected_errors = [] if embedded else ["workflow.source_runtime_unsupported"]
     check(report["dry_run"] and report["integrity"]["status"] == "ok"
           and report["integrity"]["integrity"]["checksum_matches"]
-          and [item["rule"] for item in report["eligibility"]["errors"]]
-          == ["workflow.source_runtime_unsupported"],
-          "Native did not verify the standalone v2 export checksum")
+          and report["eligibility"]["eligible"] == embedded
+          and [item["rule"] for item in report["eligibility"]["errors"]] == expected_errors,
+          "Native did not verify the v2 checksum and expected source eligibility")
     return report["integrity"]["integrity"]["recomputed_checksum"]
 
 
@@ -79,7 +81,7 @@ def retained_case(name, binary, result, env, family, language):
         raw = response.read(2 << 20)
     digest = digests[language]
     check(hashlib.sha256(raw).hexdigest() == digest, f"{language} {family}: retained export digest mismatch")
-    checksum = verify_v2_checksum(env, raw)
+    checksum = verify_v2_checksum(env, raw, embedded=language == "embedded-php")
     history = result / f"{language}-{family}.json"
     history.write_bytes(raw)
     observed = replay(name, binary, language, history, mode)
@@ -101,7 +103,7 @@ def retained_case(name, binary, result, env, family, language):
 def qualify(name, root, result, env):
     binary = root / READER / "fixture"
     cases = [retained_case(name, binary, result, env, family, language)
-             for family in FAMILIES for language in PRODUCERS]
+             for family, (_, digests) in FAMILIES.items() for language in digests]
 
     run = command(str(binary), "activity-control", env=env)
     raw = api(env, f"/api/workflows/{CONTROL_QUEUE}/runs/{run}/history/export?schema_version=3")
