@@ -92,7 +92,7 @@ fn validate_sdk_behavior_flag_activations(history: &[Value], turns: &[Turn]) -> 
 impl Projection {
     pub(super) fn parse(body: &[u8], mode: Mode) -> std::result::Result<Self, Invalid> {
         let child_inputs_enabled = mode.records_child_inputs();
-        let group_wakes_enabled = mode.records_group_wakes();
+        let group_wakes_enabled = mode.group_input_authoring();
         let raw: Value = json_body::from_slice(body)
             .map_err(|_| invalid("turns.invalid_bundle", "The portable bundle must be a JSON object."))?;
         let bundle = raw.get("bundle").filter(|bundle| bundle.is_object()).unwrap_or(&raw);

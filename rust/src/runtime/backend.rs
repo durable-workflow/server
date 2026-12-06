@@ -264,6 +264,11 @@ macro_rules! replay_turn_input_sql {
             "('ActivityCompleted','ActivityFailed','ActivityTimedOut','ChildRunCancelled')",
             "", $group_metadata, "$3", "$4", "$5"
         ), " LIMIT 1");
+        const GROUPED_SCHEDULE_SQL: &str = concat!(
+            "SELECT e.sequence FROM workflow_history_events e WHERE e.workflow_run_id=$1 ",
+            "AND e.event_type IN ('ActivityScheduled','ChildWorkflowScheduled') AND (",
+            $group_metadata, ") LIMIT 1"
+        );
     };
 }
 

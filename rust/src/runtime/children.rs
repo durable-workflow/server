@@ -443,9 +443,7 @@ where
         if let Some(identifier) = requested {
             scheduled["requested_child_id"] = json!(identifier);
         }
-        super::workflow_turns::mark_group_input_authoring(
-            tx.workflow_turn_enrollment, &DB::document_row(task, "payload")?, &mut scheduled, "child",
-        );
+        Self::mark_group_input_authoring(tx, &parent_run, &DB::document_row(task, "payload")?, &mut scheduled, "child").await?;
         Self::append(
             tx,
             &parent_run,

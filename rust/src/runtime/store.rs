@@ -3956,8 +3956,12 @@ where
                 }
                 task_payload = json!({});
             }
+            if kind == "workflow" {
+                task_payload.as_object_mut().expect("normalized workflow task payload")
+                    .remove(super::workflow_turns::CLAIM_GROUP_AUTHORING);
+            }
             let tracked = if kind == "workflow" && self.workflow_turn_mode.records() {
-                use super::workflow_turns::{CLAIM_CURSOR_KEY, CLAIM_ORDINAL, CLAIM_SNAPSHOT, Claim, ENROLLMENT};
+                use super::workflow_turns::{self, CLAIM_CURSOR_KEY, CLAIM_GROUP_AUTHORING, CLAIM_ORDINAL, CLAIM_SNAPSHOT, Claim, ENROLLMENT};
                 let enrolled_at_start = task_payload[ENROLLMENT] == true;
                 match self.record_workflow_turn_claim(tx, &run, &task_id, queue, enrolled_at_start).await? {
                     Claim::Legacy => None,
@@ -3969,6 +3973,12 @@ where
                         task_payload[CLAIM_SNAPSHOT] = json!(snapshot);
                         task_payload[CLAIM_CURSOR_KEY] = json!(cursor_key);
                         let manifest = DB::optional_document_row(&worker, "capability_manifest")?.unwrap_or(Value::Null);
+                        if self.workflow_turn_mode.group_input_authoring()
+                            && protocol_version.trim() == workflow_turns::PROTOCOL_VERSION
+                            && workflow_turns::group_inputs_supported(&manifest)
+                        {
+                            task_payload[CLAIM_GROUP_AUTHORING] = json!(true);
+                        }
                         self.bind_staged_patch_claim(tx, &mut task_payload, &manifest, worker_id).await?;
                         if self.workflow_turn_mode.sdk_behavior_flags_fixture() {
                             let effective = Self::effective_sdk_behavior_flags(tx, &run_id, &turn).await?;
@@ -5792,9 +5802,7 @@ where
                 .fetch_one(&mut **tx)
                 .await?;
             let mut payload = Self::scheduled_activity_payload(&activity)?;
-            super::workflow_turns::mark_group_input_authoring(
-                tx.workflow_turn_enrollment, &DB::document_row(&task, "payload")?, &mut payload, "activity",
-            );
+            Self::mark_group_input_authoring(tx, run_id, &DB::document_row(&task, "payload")?, &mut payload, "activity").await?;
             payload["task"] = Self::task_snapshot(&task)?;
             let recorded_at = now();
             Self::append_at(

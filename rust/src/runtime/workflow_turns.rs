@@ -14,6 +14,7 @@ pub(super) const ENROLLMENT: &str = "_server_workflow_turn_enrollment";
 pub(super) const CLAIM_ORDINAL: &str = "_server_workflow_turn_ordinal";
 pub(super) const CLAIM_SNAPSHOT: &str = "_server_workflow_turn_history_snapshot";
 pub(super) const CLAIM_CURSOR_KEY: &str = "_server_workflow_turn_history_cursor_key";
+pub(super) const CLAIM_GROUP_AUTHORING: &str = "_server_grouped_turn_input_authoring";
 const GROUP_WAKE_INPUTS: &str = "_server_workflow_group_wake_inputs";
 pub(super) const CHILD_RESUME_EVENT: &str = "child_resume_event_id";
 pub(super) const CAPABILITY: &str = "workflow_task_turns";
@@ -41,7 +42,7 @@ pub(super) enum Mode {
     ChildInputFixture,
     #[cfg(debug_assertions)]
     SdkBehaviorFlagsFixture,
-    Rolling,
+    Rolling { group_input_authoring: bool },
 }
 
 #[derive(Clone, Copy, Default)]
@@ -64,7 +65,7 @@ impl Mode {
 
     pub(super) fn negotiates(self) -> bool {
         match self {
-            Self::Replay | Self::Rolling => true,
+            Self::Replay | Self::Rolling { .. } => true,
             #[cfg(debug_assertions)]
             Self::Negotiated | Self::ChildInputFixture | Self::GroupedInputFixture | Self::SdkBehaviorFlagsFixture => true,
             _ => false,
@@ -73,15 +74,20 @@ impl Mode {
 
     pub(super) fn manages_staged_patches(self) -> bool {
         match self {
-            Self::Rolling => true,
+            Self::Rolling { .. } => true,
             #[cfg(debug_assertions)]
             Self::Negotiated | Self::GroupedInputFixture => true,
             _ => false,
         }
     }
 
-    pub(super) fn records_group_wakes(self) -> bool {
-        self.enrollment(0).records_group_wakes()
+    pub(super) fn group_input_authoring(self) -> bool {
+        match self {
+            Self::Rolling { group_input_authoring } => group_input_authoring,
+            #[cfg(debug_assertions)]
+            Self::GroupedInputFixture => true,
+            _ => false,
+        }
     }
 
     pub(super) fn sdk_behavior_flags_fixture(self) -> bool {
@@ -109,7 +115,7 @@ impl Mode {
             Self::GroupedInputFixture => Enrollment::GroupedInputFixture,
             #[cfg(debug_assertions)]
             Self::ChildInputFixture => Enrollment::ChildInputFixture,
-            Self::Rolling => Enrollment::ReadyCohort { stale_after },
+            Self::Rolling { .. } => Enrollment::ReadyCohort { stale_after },
         }
     }
 }
@@ -301,16 +307,6 @@ fn group_wake_inputs(payload: &Value) -> Result<Vec<GroupWakeInput>> {
 
 pub(super) fn has_group_wake_inputs(payload: &Value) -> bool {
     payload.get(GROUP_WAKE_INPUTS).is_some()
-}
-
-pub(super) fn mark_group_input_authoring(
-    enrollment: Enrollment, task: &Value, payload: &mut Value, kind: &str,
-) {
-    if enrollment.records_group_wakes() && task[CLAIM_ORDINAL].as_i64().is_some()
-        && super::all_groups::records_member_wake(payload, kind)
-    {
-        payload[GROUP_INPUT_AUTHORING] = json!(true);
-    }
 }
 
 struct ResumeOutcome {
@@ -910,6 +906,24 @@ where
         Ok(tx.workflow_turn_enrollment.records_group_wakes() || Self::query(
             "SELECT 1 FROM dw_group_input_requirements WHERE workflow_run_id=$1",
         ).bind(run_id).fetch_optional(&mut **tx).await?.is_some())
+    }
+
+    pub(super) async fn mark_group_input_authoring(
+        tx: &mut Transaction<'_, DB>, run_id: &str, task: &Value, payload: &mut Value, kind: &str,
+    ) -> Result<()> {
+        if task[CLAIM_ORDINAL].as_i64().is_none() || !super::all_groups::records_member_wake(payload, kind) {
+            return Ok(());
+        }
+        // A new contract starts at the first grouped activity or child
+        // schedule. Older histories keep their original replay semantics.
+        if tx.workflow_turn_enrollment.records_group_wakes()
+            || task[CLAIM_GROUP_AUTHORING] == true
+                && !Self::group_wakes_enabled(tx, run_id).await?
+                && Self::query(DB::GROUPED_SCHEDULE_SQL).bind(run_id).fetch_optional(&mut **tx).await?.is_none()
+        {
+            payload[GROUP_INPUT_AUTHORING] = json!(true);
+        }
+        Ok(())
     }
 
     /// The run transition serializes inserts. Appends arrive in history order,
