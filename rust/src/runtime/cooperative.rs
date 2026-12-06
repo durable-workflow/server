@@ -461,6 +461,8 @@ where
         }
         // Activities whose `wait_cancellation_completed` policy holds this
         // delivery until their workers acknowledge the stop (Server #958).
+        let task_payload = DB::optional_document_row(&task, "payload")?;
+        let turn = task_payload.as_ref().and_then(|payload| payload[super::workflow_turns::CLAIM_ORDINAL].as_i64());
         let mut waits: Vec<String> = Vec::new();
         if call_kind == "parallel" {
             // `parallelEligibility`; a boundary at the next sequence has no
@@ -510,6 +512,9 @@ where
                         .bind(DB::bind_time(at)).bind(&run_id).execute(&mut *tx).await?;
                     Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL WHERE id=$1")
                         .bind(task_id).execute(&mut *tx).await?;
+                    if let Some(ordinal) = turn {
+                        Self::advance_workflow_turn(&mut tx, &run_id, ordinal, task_id).await?;
+                    }
                     tx.summary_changed(&run_id);
                     tx.commit().await?;
                     self.wake.notify_waiters();
@@ -563,7 +568,7 @@ where
             // `ActivityCancellationWait::prepare`: the delivery waits, the
             // claim is released, and the run waits for the stop receipts. The
             // task keeps the wait so a receipt can resume it.
-            let mut held = DB::optional_document_row(&task, "payload")?.unwrap_or_else(|| json!({}));
+            let mut held = task_payload.unwrap_or_else(|| json!({}));
             if !held.is_object() {
                 held = json!({});
             }
@@ -575,6 +580,11 @@ where
                 .bind(DB::bind_time(at)).bind(&run_id).execute(&mut *tx).await?;
             Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL,payload=$1 WHERE id=$2")
                 .bind(DB::document(&held)).bind(task_id).execute(&mut *tx).await?;
+            // The stop receipt wakes a different task. Release the current
+            // turn's writer together with the activity wait.
+            if let Some(ordinal) = turn {
+                Self::advance_workflow_turn(&mut tx, &run_id, ordinal, task_id).await?;
+            }
             tx.summary_changed(&run_id);
             tx.commit().await?;
             self.wake.notify_waiters();
