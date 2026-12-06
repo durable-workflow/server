@@ -98,6 +98,28 @@ class WorkerProtocolOpenApiContractTest extends TestCase
         }
     }
 
+    public function test_registration_requires_the_affinity_floor_only_for_supported_entries(): void
+    {
+        $schema = OpenApiSchema::fromFile(dirname(__DIR__, 2).'/resources/platform-protocol-specs/worker-protocol-api.openapi.yaml');
+        $ref = '#/components/schemas/WorkerRegistrationRequest';
+        $request = (object) [
+            'task_queue' => 'test',
+            'runtime' => 'go',
+            'capability_manifest' => (object) [
+                'local_activities' => (object) ['supported' => true, 'minimum_protocol_version' => '1.18'],
+                'worker_sessions' => (object) ['supported' => false, 'minimum_protocol_version' => '1.13'],
+                'sticky_execution' => (object) ['supported' => false],
+            ],
+            'capabilities' => ['local_activities'],
+        ];
+        $schema->assertReferenceMatches($ref, $request);
+
+        unset($request->capability_manifest->local_activities->minimum_protocol_version);
+        $this->expectException(AssertionFailedError::class);
+        $this->expectExceptionMessage('$/capability_manifest/local_activities must match exactly one oneOf branch.');
+        $schema->assertReferenceMatches($ref, $request);
+    }
+
     public function test_workflow_claims_publish_an_additive_observation_clock(): void
     {
         $schema = OpenApiSchema::fromFile(dirname(__DIR__, 2).'/resources/platform-protocol-specs/worker-protocol-api.openapi.yaml');
@@ -457,8 +479,17 @@ class WorkerProtocolOpenApiContractTest extends TestCase
         $registration = $this->spec['components']['schemas']['WorkerRegistrationRequest'];
         $this->assertContains('capability_manifest', $registration['required']);
         $this->assertSame(
-            '#/components/schemas/PortableWorkerCapabilityManifest',
+            '#/components/schemas/WorkerRegistrationCapabilityManifest',
             $registration['properties']['capability_manifest']['$ref'],
+        );
+        $this->assertSame(
+            $contract['worker_capabilities'],
+            $this->spec['components']['schemas']['WorkerRegistrationCapabilityManifest']['required'],
+        );
+        $registered = $this->spec['components']['schemas']['WorkerRegistrationEnvelope']['allOf'][1];
+        $this->assertSame(
+            '#/components/schemas/PortableWorkerCapabilityManifest',
+            $registered['properties']['capability_manifest']['$ref'],
         );
         $this->assertSame(
             $contract['worker_capabilities'],

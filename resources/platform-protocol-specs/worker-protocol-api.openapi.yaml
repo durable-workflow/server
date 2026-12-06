@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "81"
+  version: "82"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -396,6 +396,8 @@ x-durable-workflow-portable-worker-affinity-contract:
   capability_manifest:
     required_feature_entries: [local_activities, worker_sessions, sticky_execution]
     supported_entry_must_match_flat_capability: true
+    unsupported_registration_entry_may_omit_minimum_protocol_version: true
+    omitted_unsupported_floor_defaults_to_capability_minimum_in_registered_manifest: true
   local_activities:
     command_type: record_local_activity
     attempt_reports_required_from_protocol_version: "1.19"
@@ -2157,6 +2159,33 @@ components:
         minimum_protocol_version: { type: string, pattern: "^1\\.[0-9]+$" }
         implementation: { type: string, minLength: 1, maxLength: 255 }
         reason: { type: string, minLength: 1, maxLength: 255 }
+    WorkerRegistrationCapabilityManifest:
+      type: object
+      additionalProperties: true
+      required: [local_activities, worker_sessions, sticky_execution]
+      properties:
+        local_activities: { $ref: "#/components/schemas/WorkerAffinityRegistrationDeclaration" }
+        worker_sessions: { $ref: "#/components/schemas/WorkerAffinityRegistrationDeclaration" }
+        sticky_execution: { $ref: "#/components/schemas/WorkerAffinityRegistrationDeclaration" }
+        workflow_task_turns: { $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration" }
+        staged_workflow_patches: { $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration" }
+        plain_child_turn_inputs: { $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration" }
+        grouped_workflow_turn_inputs: { $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration" }
+    WorkerAffinityRegistrationDeclaration:
+      type: object
+      additionalProperties: false
+      required: [supported]
+      properties:
+        supported: { type: boolean }
+        minimum_protocol_version: { type: string, pattern: "^1\\.[0-9]+$" }
+        implementation: { type: string, minLength: 1, maxLength: 255 }
+        reason: { type: string, minLength: 1, maxLength: 255 }
+      oneOf:
+        - properties:
+            supported: { const: false }
+        - required: [minimum_protocol_version]
+          properties:
+            supported: { const: true }
     LocalActivityCapability:
       type: object
       additionalProperties: true
@@ -2324,7 +2353,7 @@ components:
             prepared_local_activity_groups: "1.20"
             prepared_local_activity_cancellation_policies: "1.20"
         capability_manifest:
-          $ref: "#/components/schemas/PortableWorkerCapabilityManifest"
+          $ref: "#/components/schemas/WorkerRegistrationCapabilityManifest"
     WorkerWorkflowCommandDeclaration:
       oneOf:
         - type: object
