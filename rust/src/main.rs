@@ -285,6 +285,15 @@ fn workflow_turn_enrollment(value: Option<&str>) -> Result<bool, &'static str> {
     }
 }
 
+fn grouped_input_authoring(value: Option<&str>, turn_enrollment: bool) -> Result<bool, &'static str> {
+    let enabled = workflow_turn_enrollment(value)
+        .map_err(|_| "DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING must be true, false, 1 or 0")?;
+    if enabled && !turn_enrollment {
+        return Err("DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING requires DW_WORKFLOW_TURN_ENROLLMENT");
+    }
+    Ok(enabled)
+}
+
 /// The contract audit refuses unqualified auth providers, principal tokens,
 /// forwarded attribution and disabled backward compatibility. Only the token
 /// and none drivers are qualified.
@@ -738,6 +747,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Err(env::VarError::NotPresent) => false,
         Err(env::VarError::NotUnicode(_)) => return Err("DW_WORKFLOW_TURN_ENROLLMENT must be text".into()),
     };
+    let grouped_authoring = match env::var("DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING") {
+        Ok(value) => grouped_input_authoring(Some(&value), turn_enrollment)?,
+        Err(env::VarError::NotPresent) => false,
+        Err(env::VarError::NotUnicode(_)) => return Err("DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING must be text".into()),
+    };
     // Every authentication setting is read before storage is selected, so an
     // unreadable value is refused as authentication configuration.
     let (anonymous, runtime_credentials) = (anonymous_driver()?, runtime_credentials_enabled()?);
@@ -803,7 +817,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .with_metrics_token(metrics_token)
         .with_auth_options(anonymous, runtime_credentials)
         .with_observability_context(matches!(env::var("DW_OBSERVABILITY_CONTEXT_ENABLED").as_deref(), Ok("1" | "true")));
-    let runtime = if turn_enrollment {
+    let runtime = if grouped_authoring {
+        runtime.with_group_input_rollout()
+    } else if turn_enrollment {
         runtime.with_workflow_turn_rollout()
     } else {
         runtime.with_workflow_turn_replay()
@@ -841,6 +857,15 @@ mod startup_tests {
             assert_eq!(workflow_turn_enrollment(Some(value)).unwrap(), enabled);
         }
         assert!(workflow_turn_enrollment(Some("unknown")).is_err());
+    }
+
+    #[test]
+    fn grouped_input_authoring_is_explicit_and_requires_turn_enrollment() {
+        assert!(!grouped_input_authoring(None, true).unwrap());
+        assert!(!grouped_input_authoring(Some("false"), false).unwrap());
+        assert!(grouped_input_authoring(Some("on"), true).is_err());
+        assert!(grouped_input_authoring(Some("true"), false).is_err());
+        assert!(grouped_input_authoring(Some("true"), true).unwrap());
     }
 
     #[test]

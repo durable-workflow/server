@@ -1691,12 +1691,20 @@ applications. This check also applies to carried workflow polls, queries, and
 update-validation work. A plain child input and a grouped child cancellation
 require their respective capabilities. Ordinary tracked work remains available
 to workers that only negotiate workflow turns. Group outcome authoring is
-available in the isolated qualification runtime.
-That runtime records the reader requirement when it schedules the group.
-Later claims and read-only replays use the indexed first requirement at their
-history cutoff. A portable import rebuilds the lookup from the original
-scheduling events. An existing marked run can reach its applying turn after a
-restart in replay-only mode.
+disabled by default. After qualifying the reader on the enrolled queues, set
+`DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING=true` alongside
+`DW_WORKFLOW_TURN_ENROLLMENT=true`. A tracked claim with a compatible
+registration can author the reader requirement when it schedules the run's
+first grouped activity or child operation. Runs with earlier grouped schedules
+keep their original replay semantics. Later claims and read-only replays use
+the indexed first requirement at their history cutoff. A portable import
+rebuilds the lookup from the original scheduling events.
+
+Disabling authoring stops new claims from acquiring this ability. An already
+leased capable worker can finish its authorized turn, and marked runs continue
+to apply their grouped outcomes in replay-only mode. Replay-only import
+validates the recorded scheduling marker and restores the reader requirement
+before exposing work from that run.
 
 Workflow task polling returns a leased task plus `workflow_task_attempt`. Clients
 must echo both `workflow_task_attempt` and `lease_owner` on workflow-task

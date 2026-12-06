@@ -368,7 +368,11 @@ impl Runtime {
     }
     /// Enroll new runs when every live workflow poller on their queue can replay turns.
     pub fn with_workflow_turn_rollout(self) -> Self {
-        self.with_workflow_turn_mode(super::workflow_turns::Mode::Rolling)
+        self.with_workflow_turn_mode(super::workflow_turns::Mode::Rolling { group_input_authoring: false })
+    }
+    /// Enroll new grouped histories on tracked claims by compatible workers.
+    pub fn with_group_input_rollout(self) -> Self {
+        self.with_workflow_turn_mode(super::workflow_turns::Mode::Rolling { group_input_authoring: true })
     }
     fn with_workflow_turn_mode(mut self, mode: super::workflow_turns::Mode) -> Self {
         let storage = match &*self.storage {
