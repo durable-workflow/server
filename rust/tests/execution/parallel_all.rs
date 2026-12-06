@@ -551,6 +551,17 @@ async fn assert_fail_fast_group_round_trip(
 }
 
 #[cfg(debug_assertions)]
+fn cancellation_fixture_groups(children: [&str; 2]) -> Value {
+    let mut commands = all_activities(2).as_array().unwrap().clone();
+    commands.extend(children.iter().enumerate().map(|(index, id)| with_path(
+        json!({"type":"start_child_workflow", "workflow_type":"child", "queue":"children",
+            "workflow_id":id, "arguments":envelope(Payload::Array(vec![]))}),
+        vec![entry(3, 2, index, "child")],
+    )));
+    json!(commands)
+}
+
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn coalesced_child_cancellation_survives_carried_claim_retry_and_import() {
     let database = TestDatabase::new().await;
@@ -562,13 +573,7 @@ async fn coalesced_child_cancellation_survives_carried_claim_retry_and_import() 
     let initial = claim_tracked_group(&app, worker, "initial", 0).await;
 
     let children = ["first-cancelled-child", "later-cancelled-child"];
-    let mut commands = all_activities(2).as_array().unwrap().clone();
-    commands.extend(children.iter().enumerate().map(|(index, id)| with_path(
-        json!({"type":"start_child_workflow", "workflow_type":"child", "queue":"children",
-            "workflow_id":id, "arguments":envelope(Payload::Array(vec![]))}),
-        vec![entry(3, 2, index, "child")],
-    )));
-    complete_tracked_group(&app, &initial, json!(commands)).await;
+    complete_tracked_group(&app, &initial, cancellation_fixture_groups(children)).await;
     let first = poll(&app, worker, "activity").await;
     let last = poll(&app, worker, "activity").await;
     let (status, earlier) = complete_activity(&app, &first, 1).await;
@@ -697,6 +702,84 @@ async fn coalesced_child_cancellation_survives_carried_claim_retry_and_import() 
     closed_db.remove().await;
     pending_runtime.close().await;
     pending_db.remove().await;
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn child_cancellation_after_the_frozen_cut_waits_for_the_next_turn() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_group_inputs();
+    let app = router(runtime.clone());
+    let worker = "tracked-frozen-cancellation";
+    register_tracked_groups(&app, worker).await;
+    let run = start(&app, "tracked-frozen-cancellation").await;
+    let initial = claim_tracked_group(&app, worker, "initial", 0).await;
+    let children = ["cancelled-after-cut", "cancelled-sibling-after-cut"];
+    complete_tracked_group(&app, &initial, cancellation_fixture_groups(children)).await;
+    for result in [1, 2] {
+        let task = poll(&app, worker, "activity").await;
+        assert_eq!(complete_activity(&app, &task, result).await.0, StatusCode::OK);
+    }
+    let claimed = claim_tracked_group(&app, worker, "frozen", 0).await;
+    assert_eq!(claimed["workflow_task_turn"]["turn_sequence"], 2);
+    let original = claimed["workflow_task_pending_group_inputs"].clone();
+    assert_eq!(original.as_array().unwrap().len(), 1);
+    let activity = &original[0]["history_sequence"];
+
+    let leased_id = claimed["task_id"].as_str().unwrap();
+    let (status, failed) = request_protocol(
+        &app, "POST", &format!("/api/worker/workflow-tasks/{leased_id}/fail"),
+        json!({"lease_owner":worker,"workflow_task_attempt":claimed["workflow_task_attempt"],
+            "failure":{"type":"RuntimeException","message":"replace the writer with the frozen cut"}}), "1.24",
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{failed}");
+    let replacement_id = failed["next_task_id"].as_str().unwrap();
+
+    for id in children {
+        let (status, response) = request(&app, "POST", &format!("/api/workflows/{id}/cancel"),
+            json!({"reason":"cancel after the activity turn was frozen"})).await;
+        assert!(status.is_success(), "{response}");
+    }
+    let path = format!("/api/workflows/tracked-frozen-cancellation/runs/{}/history/export?schema_version=3", run["run_id"].as_str().unwrap());
+    let export = async || {
+        let (status, bundle) = request(&app, "GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{bundle}");
+        bundle
+    };
+    let ready = export().await;
+    let cancellation = &ready["history_events"].as_array().unwrap().iter()
+        .find(|event| event["type"] == "ChildRunCancelled" && event["payload"]["sequence"] == 3).unwrap()["sequence"];
+    assert!(cancellation.as_i64().unwrap() > claimed["workflow_task_turn"]["history_start_sequence"].as_i64().unwrap());
+    assert_eq!(ready["workflow_task_open_turn"]["workflow_task_id"], replacement_id);
+    let wakes = ready["workflow_task_group_wakes"].as_array().unwrap();
+    let replacement_wake = wakes.iter().find(|wake| wake["workflow_task_id"] == replacement_id).unwrap();
+    assert_eq!(replacement_wake["history_sequences"], json!([activity]));
+    assert_eq!(wakes.len(), 2);
+    let successor = wakes.iter().find(|wake| wake["workflow_task_id"] != replacement_id).unwrap();
+    assert_eq!(successor["history_sequences"], json!([cancellation]));
+
+    let replacement = claim_tracked_group(&app, worker, "replacement", 5).await;
+    assert_eq!(replacement["task_id"], replacement_id);
+    assert_eq!(replacement["workflow_task_turn"], claimed["workflow_task_turn"]);
+    assert_eq!(replacement["workflow_task_pending_group_inputs"], original);
+    complete_tracked_group(&app, &replacement, json!([{
+        "type":"record_version_marker", "change_id":"before-deferred-child",
+        "version":1, "min_supported":1, "max_supported":1,
+    }])).await;
+
+    let next = claim_tracked_group(&app, worker, "cancellation-next-turn", 0).await;
+    assert_eq!(&next["task_id"], &successor["workflow_task_id"]);
+    assert_eq!(next["workflow_task_turn"]["turn_sequence"], 3);
+    assert_eq!(next["workflow_task_turn_inputs"], original);
+    let deferred = json!({"history_sequence":cancellation,"turn_sequence":3});
+    assert_eq!(next["workflow_task_pending_group_inputs"], json!([deferred]));
+    complete_tracked_group(&app, &next, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
+    let closed = export().await;
+    assert_eq!(closed["history_complete"], true);
+    assert_eq!(closed["workflow_task_turn_inputs"], json!([original[0], deferred]));
+
     runtime.close().await;
     database.remove().await;
 }
