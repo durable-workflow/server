@@ -167,21 +167,30 @@ store_methods! {
         Ok(response)
     }
 
+    pub(super) async fn record_sdk_behavior_flag_activation(
+        tx: &mut Transaction<'_, DB>, run_id: &str, sequence: i64,
+    ) -> std::result::Result<(), sqlx::Error> {
+        Self::query("INSERT INTO dw_sdk_behavior_flag_activations(workflow_run_id,history_sequence) VALUES ($1,$2)")
+            .bind(run_id).bind(sequence).execute(&mut **tx).await?;
+        Ok(())
+    }
+
     pub(super) async fn has_sdk_behavior_activation_through(
         connection: &mut DB::Connection, run_id: &str, cutoff: i64,
     ) -> Result<bool> {
-        Ok(Self::query("SELECT 1 FROM workflow_history_events
-            WHERE workflow_run_id=$1 AND event_type=$2 AND sequence<=$3 LIMIT 1")
-            .bind(run_id).bind(ACTIVATED).bind(cutoff)
+        Ok(Self::query("SELECT 1 FROM dw_sdk_behavior_flag_activations
+            WHERE workflow_run_id=$1 AND history_sequence<=$2 LIMIT 1")
+            .bind(run_id).bind(cutoff)
             .fetch_optional(connection).await?.is_some())
     }
 
     pub(super) async fn effective_sdk_behavior_flags(
         tx: &mut Transaction<'_, DB>, run_id: &str, turn: &OpenTurn,
     ) -> Result<BTreeSet<String>> {
-        let rows = Self::query("SELECT sequence,payload FROM workflow_history_events
-            WHERE workflow_run_id=$1 AND event_type=$2 AND sequence<=$3 ORDER BY sequence")
-            .bind(run_id).bind(ACTIVATED).bind(turn.history_start_sequence)
+        let rows = Self::query("SELECT e.sequence,e.payload FROM dw_sdk_behavior_flag_activations a
+            INNER JOIN workflow_history_events e ON e.workflow_run_id=a.workflow_run_id AND e.sequence=a.history_sequence
+            WHERE a.workflow_run_id=$1 AND a.history_sequence<=$2 ORDER BY a.history_sequence")
+            .bind(run_id).bind(turn.history_start_sequence)
             .fetch_all(&mut **tx).await?;
         let invalid = || refuse(StatusCode::CONFLICT, "invalid_sdk_behavior_flags_history");
         let mut effective = BTreeSet::new();

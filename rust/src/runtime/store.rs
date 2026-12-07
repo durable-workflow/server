@@ -7203,6 +7203,9 @@ where
         {
             Self::record_group_input_requirement(tx, run_id, sequence).await?;
         }
+        if event_type == super::sdk_behavior_flags::ACTIVATED {
+            Self::record_sdk_behavior_flag_activation(tx, run_id, sequence).await?;
+        }
         Self::project_event(tx, run_id, event_type, &payload, recorded_at).await?;
         if let Some(reason) = closed_reason(event_type) {
             Self::settle_closed_wait_timeouts(tx, run_id, recorded_at).await?;

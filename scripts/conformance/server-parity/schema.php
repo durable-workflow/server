@@ -53,6 +53,7 @@ $native = array_values(array_filter($native, static fn (array $row): bool =>
         ['table', 'dw_run_trace_origins', 'dw_run_trace_origins'],
         ['table', 'dw_command_trace_parents', 'dw_command_trace_parents'],
         ['table', 'dw_group_input_requirements', 'dw_group_input_requirements'],
+        ['table', 'dw_sdk_behavior_flag_activations', 'dw_sdk_behavior_flag_activations'],
     ], true)));
 if ($php !== $native) {
     $byName = static fn (array $rows): array => array_column($rows, null, 'name');
