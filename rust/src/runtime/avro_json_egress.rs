@@ -13,6 +13,10 @@ use tokio::sync::Semaphore;
 pub(super) const CAPABILITY: &str = "avro_json_activity_arguments_v1";
 const AUTHORITY_TIMEOUT: Duration = Duration::from_millis(100);
 
+pub(super) fn advertise(capabilities: &mut Value) {
+    capabilities[CAPABILITY] = serde_json::json!({"supported": true, "version": 1});
+}
+
 #[cfg(test)]
 tokio::task_local! {
     pub(super) static AFTER_ENCODE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);

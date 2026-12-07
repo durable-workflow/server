@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "84"
+  version: "85"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -1230,6 +1230,13 @@ paths:
     post:
       operationId: pollActivityTask
       tags: [activity-tasks]
+      description: >-
+        An authenticated worker with the advertised avro_json_activity_arguments_v1
+        profile can opt in on its registration. For an eligible provisional
+        delivery, task.arguments may have codec avro-json and a value member
+        containing an Avro JSON Value datum. Read the arguments codec on each
+        reply and accept the ordinary binary Avro fallback. The task payload_codec
+        still identifies binary Avro storage.
       parameters: [{ $ref: "#/components/parameters/WorkerProtocolVersionHeader" }]
       requestBody:
         required: true
@@ -2078,6 +2085,18 @@ components:
             supported: { type: boolean, const: true }
             version: { type: integer, const: 1 }
             receipt_retention_seconds: { type: integer, const: 600 }
+        avro_json_activity_arguments_v1:
+          type: object
+          description: >-
+            The authenticated Native instance can optionally project inline
+            arguments on an ordinary provisional activity poll. A worker
+            registers this flag alongside activity_delivery_release_v1 and
+            presents the exact registration token on the poll. Binary fallback,
+            admission, storage, and history retain their existing contracts.
+          required: [supported, version]
+          properties:
+            supported: { type: boolean, const: true }
+            version: { type: integer, const: 1 }
         query_task_authority:
           type: boolean
           description: Original query timing and atomic outcome fences with non-renewing protocol-1.20 query status. A 1.19 status request is explicitly unavailable.
@@ -2489,6 +2508,12 @@ components:
         build_id: { type: [string, "null"] }
         poll_request_id: { type: [string, "null"], maxLength: 255 }
         timeout_seconds: { type: [integer, "null"], minimum: 0, maximum: 60 }
+        registration_token:
+          description: >-
+            Send the active 32-character lowercase hexadecimal token from
+            worker registration to request Avro JSON arguments for an eligible
+            provisional delivery. Missing or malformed input keeps ordinary
+            poll behavior.
     CarriedActivityPollRequest:
       type: object
       additionalProperties: false

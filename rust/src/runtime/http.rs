@@ -799,7 +799,11 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
     if response.extensions().get::<super::external_transport::TypedRefusal>().is_some() && (worker || route.is_some()) {
         response = typed_refusal_envelope(response, route, worker).await;
     }
-    finish_answer(response, worker, header, version).await
+    let mut response = finish_answer(response, worker, header, version).await;
+    if worker && response.status().is_success() && runtime.avro_json_activity_poll_enabled() {
+        response.extensions_mut().insert(super::capabilities_digest::AdvertiseActivityArguments);
+    }
+    response
 }
 
 /// Every answer on a plane carries its version header, and every worker
@@ -1387,6 +1391,9 @@ async fn cluster(
     let request_contract = super::visibility::request_contract();
     let client_compatibility = super::cluster_info::client_compatibility(&auth_composition, &request_contract);
     let mut worker_capabilities = capabilities();
+    if runtime.avro_json_activity_poll_enabled() {
+        super::avro_json_egress::advertise(&mut worker_capabilities);
+    }
     if runtime.workflow_turn_negotiation() {
         worker_capabilities[super::workflow_turns::CAPABILITY] = super::workflow_turns::descriptor();
         worker_capabilities[super::workflow_turns::CHILD_INPUT_CAPABILITY] = super::workflow_turns::descriptor();
@@ -2926,11 +2933,19 @@ async fn poll_activity(
     poll_rules(&body, ACTIVITY_POLL_RULES)?;
     let registration = runtime.activity_poll_avro_json_token(&body).map(str::to_owned);
     let wait = runtime.worker_poll_wait();
-    let answer = runtime.poll_with_pages(body, "activity", protocol, Default::default(), wait).await?;
+    let mut answer = runtime.poll_with_pages(body, "activity", protocol, Default::default(), wait).await?;
     let Some(token) = registration else {
         return Ok(Json(answer).into_response());
     };
 
+    // Include the final worker metadata in the uncompressed response budget.
+    // Only capability-digest decoration can increase the projected body later.
+    if answer["protocol_version"].is_null() {
+        answer["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
+    }
+    let mut worker_capabilities = capabilities();
+    super::avro_json_egress::advertise(&mut worker_capabilities);
+    answer["server_capabilities"] = worker_capabilities;
     let answer = std::sync::Arc::new(answer);
     let growth = super::capabilities_digest::activity_poll_response_growth(&headers);
     if let Some(bytes) = runtime.project_activity_poll(&answer, &token, growth).await {

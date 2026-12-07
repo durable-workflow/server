@@ -331,8 +331,12 @@ impl Runtime {
         self
     }
 
+    pub(super) fn avro_json_activity_poll_enabled(&self) -> bool {
+        self.avro_json_activity_poll && !self.auth.anonymous
+    }
+
     pub(super) fn activity_poll_avro_json_token<'a>(&self, body: &'a Value) -> Option<&'a str> {
-        (self.avro_json_activity_poll && !self.auth.anonymous)
+        self.avro_json_activity_poll_enabled()
             .then(|| super::avro_json_egress::registration_token(body))
             .flatten()
     }
