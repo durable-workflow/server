@@ -421,7 +421,7 @@ mod tests {
         };
         let forward = json_envelope(&array(&map(A, B)));
         let reverse = json_envelope(&array(&map(B, A)));
-        let request = |envelope| input("request_id", "http-key", envelope);
+        let request = |envelope: &str| input("request_id", "http-key", envelope);
         let before = signal_counts(dir.path()).await;
 
         // A held codec permit would prevent conversion. These admissions must
