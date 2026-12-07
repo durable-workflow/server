@@ -76,21 +76,14 @@ release.
 
 | # | Capability | Status | Priority | Evidence / notes |
 |---|---|---|---|---|
-| 13 | **Serverless Workers (AWS Lambda)** — Cloud auto-invokes / scales / shuts-down workers based on workload | gap | P2 | The worker protocol does not require a long-lived poller (workers may register, claim, and exit), but Cloud-side auto-invocation against task-queue depth is not built. Cloud-repo tracker. |
+| 13 | **Serverless Workers (AWS Lambda)** — invoke and scale workers based on workload | building blocks present | P2 | Workers can register, claim work, and exit. The deployment handles invocation and scaling. |
 
-## Cloud / operational
-
-These rows live in the `cloud` repo when promoted, not in `server`. They are
-listed here so the parity surface can be read end-to-end.
+## Self-hosted operations
 
 | # | Capability | Status | Priority | Evidence / notes |
 |---|---|---|---|---|
-| 14 | **Prometheus / OpenMetrics endpoint** — Cloud-side metrics endpoint with task-queue / workflow / activity granularity | shipped | P1 | Server publishes the bounded runtime summary at `GET /api/system/prometheus-metrics` with task-queue, workflow, and activity series (`app/Services/PrometheusMetricsSummary.php`, `tests/Feature/SystemPrometheusMetricsTest.php`, and the cardinality policy in `docs/bounded-growth.md`). The Cloud repo exposes the namespace OpenMetrics scrape at `GET /api/v1/projects/{project}/environments/{environment}/namespaces/{namespace}/metrics` (`app/Http/Controllers/Api/OpenMetricsController.php`, `app/Services/OpenMetricsExporter.php`, `docs/openmetrics-endpoint.md`) and pins the required labels and series in `tests/Feature/OpenMetricsEndpointTest.php`. |
-| 15 | **Multi-region + Multi-cloud Replication** — namespace replication with 20-minute RTO automatic failover | building blocks present | P1 | The server publishes only the self-hosted active/passive, operator-driven runbook boundary in `docs/multi-region-validation.md`. Cloud-side namespace replication, automatic failover/failback, observable replication lag, last successful replication, and current-primary state are not shipped on a stable surface yet; do not treat this row as promoted until the Cloud control plane owns that surface. Multi-cloud replication remains deferred. |
-| 16 | **Billing API + Billable Action Metrics** — programmatic spend / usage with namespace + action-type labels | gap | P2 | Cloud-side. |
-| 17 | **SCIM** — automated user provisioning / group management | gap | P2 | Cloud-side. |
-| 18 | **AWS PrivateLink / GCP PSC self-serve** — private connectivity from customer network to Cloud namespace | gap | P2 | Cloud-side. |
-| 19 | **Capacity Modes** — predictable per-namespace capacity sizing (spikes, batch, load-test) | gap | P2 | Cloud-side. |
+| 14 | **Prometheus / OpenMetrics endpoint** — task-queue, workflow, and activity metrics | shipped | P1 | Native Server serves Prometheus text at `GET /metrics` and the bounded namespace summary at `GET /api/system/prometheus-metrics`. See the [metric series limits](bounded-growth.md). |
+| 15 | **Multi-region + Multi-cloud Replication** — namespace replication with 20-minute RTO automatic failover | building blocks present | P1 | The [multi-region runbook](multi-region-validation.md) covers active/passive deployment with database replication. The operator promotes storage, moves traffic, and manages failback. |
 
 ## Recognition (not parity work)
 

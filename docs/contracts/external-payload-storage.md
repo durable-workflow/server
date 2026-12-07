@@ -407,7 +407,6 @@ effect. Authentication failures use the external-payload unauthorized outcome;
 a valid credential querying another namespace receives the non-disclosing
 not-found outcome.
 
-Direct provider adapters may be implemented as an explicitly negotiated
-self-hosted optimization. They are disabled by default, never required by the
-standalone Server default or managed Cloud, and do not change the runtime wire
-reference.
+Self-hosted deployments may add direct provider adapters through explicit
+negotiation. The default Server configuration leaves them disabled. Direct
+adapters use the existing runtime wire reference.
