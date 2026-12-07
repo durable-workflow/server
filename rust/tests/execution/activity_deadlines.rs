@@ -121,6 +121,54 @@ async fn resolution(app: &Router, started: &Value, kind: &str) -> Value {
 }
 
 #[tokio::test]
+async fn activity_status_preserves_the_recorded_heartbeat_timeout_after_maintenance() {
+    for (attempts, event) in [(1, "ActivityTimedOut"), (2, "ActivityRetryScheduled")] {
+        let database = TestDatabase::new().await;
+        let app = router(database.open().await.unwrap());
+        let worker = "retained-timeout-worker";
+        register(&app, worker, json!(["echo"]), json!(["deadline_activity"])).await;
+        let started = start(&app, "retained-timeout").await;
+        let workflow = poll(&app, worker, "workflow").await;
+        let mut scheduled = command("heartbeat_timeout", attempts);
+        scheduled["heartbeat_timeout"] = json!(10);
+        assert_eq!(
+            finish_task(&app, &workflow, json!([scheduled])).await.0,
+            StatusCode::OK
+        );
+        let activity = poll(&app, worker, "activity").await;
+        let status_path = format!(
+            "/api/worker/activity-tasks/{}/status",
+            activity["task_id"].as_str().unwrap()
+        );
+        let request = json!({
+            "activity_attempt_id": activity["activity_attempt_id"],
+            "lease_owner": activity["lease_owner"]
+        });
+        let live = request_protocol(&app, "POST", &status_path, request.clone(), "1.20").await;
+        assert_eq!(live.0, StatusCode::OK, "{}", live.1);
+        assert_eq!(live.1["can_continue"], true);
+        assert!(live.1.get("timeout_kind").is_none());
+
+        database
+            .execute(
+                "UPDATE activity_executions SET heartbeat_deadline_at='2020-01-02 03:04:05.123456'",
+            )
+            .await;
+        let history = resolution(&app, &started, event).await;
+        let closed = request_protocol(&app, "POST", &status_path, request, "1.20").await;
+        assert_eq!(closed.0, StatusCode::OK, "{}", closed.1);
+        assert_eq!(closed.1["reason"], "attempt_closed");
+        assert_eq!(closed.1["timeout_kind"], "heartbeat");
+        assert_eq!(closed.1["can_continue"], false);
+        assert_eq!(closed.1["heartbeat_recorded"], false);
+        assert_eq!(
+            run_history(&app, &started["workflow_id"], &started["run_id"]).await,
+            history
+        );
+    }
+}
+
+#[tokio::test]
 async fn namespace_attempt_default_is_snapshotted_and_explicit_timeouts_win() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
