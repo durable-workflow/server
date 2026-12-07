@@ -63,6 +63,7 @@ pub struct Runtime {
     /// The package's signal, update and payload ceilings (DW_V2_LIMIT_*).
     pub(super) structural: super::StructuralLimits,
     observability_context: bool,
+    avro_json_activity_poll: bool,
 }
 
 struct TimerScheduler {
@@ -322,6 +323,32 @@ impl Runtime {
 
     pub(super) fn observability_context_enabled(&self) -> bool {
         self.observability_context && !self.auth.anonymous
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_avro_json_activity_poll(mut self) -> Self {
+        self.avro_json_activity_poll = true;
+        self
+    }
+
+    pub(super) fn activity_poll_avro_json_token<'a>(&self, body: &'a Value) -> Option<&'a str> {
+        (self.avro_json_activity_poll && !self.auth.anonymous)
+            .then(|| super::avro_json_egress::registration_token(body))
+            .flatten()
+    }
+
+    pub(super) async fn project_activity_poll(
+        &self, answer: &Arc<Value>, token: &str, response_growth: usize,
+    ) -> Option<Vec<u8>> {
+        let budget = super::avro_json_egress::Budget::activity_poll(
+            super::payload_limits::max_payload_bytes(), self.structural.payload_bytes, response_growth,
+        );
+        let codec = self.signal_codec.clone();
+        match &*self.storage {
+            Storage::Sqlite(store) => store.project_avro_json_activity_arguments(answer, Some(token), codec, budget).await,
+            Storage::Postgres(store) => store.project_avro_json_activity_arguments(answer, Some(token), codec, budget).await,
+            Storage::MySql(store) => store.project_avro_json_activity_arguments(answer, Some(token), codec, budget).await,
+        }
     }
 
     pub(super) fn take_command_trace_parent(&self, body: &mut Value) -> Option<String> {
@@ -597,6 +624,7 @@ impl Runtime {
             offer_window: Default::default(),
             structural,
             observability_context: false,
+            avro_json_activity_poll: false,
         };
         runtime.verify_ready().await?;
         let ring = runtime.offer_keys.as_deref();
@@ -707,6 +735,7 @@ impl Runtime {
             offer_window: self.offer_window.clone(),
             structural: self.structural,
             observability_context: self.observability_context,
+            avro_json_activity_poll: self.avro_json_activity_poll,
         }
     }
     pub(super) fn namespace(&self) -> &str {

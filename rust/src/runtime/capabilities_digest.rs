@@ -22,7 +22,7 @@
 use axum::{
     body::{Body, HttpBody as _},
     extract::Request,
-    http::{HeaderValue, header},
+    http::{HeaderMap, HeaderValue, header},
     middleware::Next,
     response::Response,
 };
@@ -30,6 +30,8 @@ use serde_json::{json, value::RawValue};
 use sha2::{Digest, Sha256};
 
 pub(super) const HEADER: &str = "x-durable-workflow-server-capabilities-digest";
+const DIGEST_PREFIX: &str = "sha256:";
+const DIGEST_BYTES: usize = DIGEST_PREFIX.len() + 64;
 /// The largest answer that is rewritten; bigger ones pass through.
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Top level, a carried poll, and its `answer`.
@@ -37,19 +39,29 @@ const MAX_DEPTH: usize = 3;
 
 pub(super) fn digest(text: &str) -> String {
     let hash = Sha256::digest(text.as_bytes());
-    let mut digest = String::with_capacity(7 + 64);
-    digest.push_str("sha256:");
+    let mut digest = String::with_capacity(DIGEST_BYTES);
+    digest.push_str(DIGEST_PREFIX);
     for byte in hash {
         digest.push_str(&format!("{byte:02x}"));
     }
     digest
 }
 
+fn held_digest(headers: &HeaderMap) -> Option<&str> {
+    headers.get(HEADER).and_then(|value| value.to_str().ok()).map(str::trim)
+}
+
+/// An ordinary activity poll has one capabilities object. A digest miss
+/// can add one member, so reserve that space in its uncompressed JSON budget.
+pub(super) fn activity_poll_response_growth(headers: &HeaderMap) -> usize {
+    held_digest(headers).map_or(0, |_| r#","digest":"""#.len() + DIGEST_BYTES)
+}
+
 pub(super) async fn elide(request: Request, next: Next) -> Response {
     let path = request.uri().path();
     let worker = path == "/api/worker" || path.starts_with("/api/worker/");
     let held = worker
-        .then(|| request.headers().get(HEADER).and_then(|value| value.to_str().ok()).map(|value| value.trim().to_owned()))
+        .then(|| held_digest(request.headers()).map(str::to_owned))
         .flatten();
     let response = next.run(request).await;
     match held {

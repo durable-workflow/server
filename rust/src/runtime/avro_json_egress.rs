@@ -1,4 +1,4 @@
-//! Test-gated projection of a provisional activity poll's inline arguments.
+//! Optional projection of a provisional activity poll's inline arguments.
 //! The lease and its stored poll receipt remain in the binary representation.
 
 use super::{Result, activity_deliveries::Delivery, cooperative::CLAIM_KEY, store::now};
@@ -9,15 +9,43 @@ use serde_json::{Map, Value, value::RawValue};
 use std::{io, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 
-// This flag is confined to the test seam until registration and rollout review.
-const CAPABILITY: &str = "avro_json_activity_arguments_v1";
+// The activity-poll adapter is disabled until registration and rollout review.
+pub(super) const CAPABILITY: &str = "avro_json_activity_arguments_v1";
 const AUTHORITY_TIMEOUT: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy)]
-struct Budget {
+pub(super) struct Budget {
     binary_bytes: usize,
     envelope_bytes: usize,
     response_bytes: usize,
+}
+
+impl Budget {
+    pub(super) fn activity_poll(
+        payload_limit: usize,
+        inline_limit: Option<usize>,
+        response_growth: usize,
+    ) -> Self {
+        let inline_bytes = inline_limit.map_or(payload_limit, |limit| limit.min(payload_limit));
+        Self {
+            binary_bytes: inline_bytes,
+            envelope_bytes: inline_bytes,
+            response_bytes: payload_limit.saturating_sub(response_growth),
+        }
+    }
+}
+
+fn valid_registration_token(token: &str) -> bool {
+    token.len() == 32
+        && token
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(super) fn registration_token(body: &Value) -> Option<&str> {
+    body["registration_token"]
+        .as_str()
+        .filter(|token| valid_registration_token(token))
 }
 
 struct Claim<'a> {
@@ -109,12 +137,10 @@ store_methods! {
 
     /// Return a bounded alternate response. The caller retains its binary
     /// response and uses it when no alternate representation is available.
-    async fn project_avro_json_activity_arguments(
+    pub(super) async fn project_avro_json_activity_arguments(
         &self, answer: &Arc<Value>, token: Option<&str>, codec: Arc<Semaphore>, budget: Budget,
     ) -> Option<Vec<u8>> {
-        let token = token.filter(|token| {
-            token.len() == 32 && token.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        })?;
+        let token = token.filter(|token| valid_registration_token(token))?;
         let claim = Claim::from_response(answer, budget.binary_bytes)?;
         let live = || tokio::time::timeout(AUTHORITY_TIMEOUT, self.live_avro_json_delivery(&claim, token));
         if !matches!(live().await, Ok(Ok(true))) {
