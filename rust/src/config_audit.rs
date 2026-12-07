@@ -543,6 +543,7 @@ fn native_only(name: &str) -> bool {
         "DW_BIND_ADDRESS" | "DW_ENV" | "DW_RUST_EXPERIMENTAL" | "DW_RUST_MAINTENANCE_LOOP"
             | "DW_ORDERED_CONDITION_WAIT_AUTHORING" | "DW_UPGRADE_BACKUP_FINGERPRINT"
             | "DW_WORKFLOW_TURN_ENROLLMENT" | "DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING"
+            | "DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED"
     )
         || ["DW_RUST_UPGRADE_QUEUE_", "DW_SCHEMA_TEST_", "DW_TAKEOVER_TEST_", "DW_TEST_"]
             .iter()
@@ -908,6 +909,7 @@ mod tests {
             ("DW_ORDERED_CONDITION_WAIT_AUTHORING", "1"),
             ("DW_WORKFLOW_TURN_ENROLLMENT", "1"),
             ("DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING", "1"),
+            ("DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED", "1"),
             ("DW_BIND_ADDRESS", "0.0.0.0:8080"),
         ];
         let report = audit(&environment(&shipped));

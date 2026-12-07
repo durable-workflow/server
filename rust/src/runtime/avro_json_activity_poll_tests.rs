@@ -35,6 +35,49 @@ async fn activity_poll_fixture() {
     response_budget_and_digest_fallback().await;
 }
 
+#[tokio::test]
+async fn replacement_after_encoding_returns_the_original_binary_response() {
+    use super::avro_json_egress::AFTER_ENCODE;
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::Notify;
+
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = open(&directory).await;
+    let ordinary = router(runtime.clone());
+    let fixture = router(runtime.clone().with_avro_json_activity_poll(true));
+    let token = register(&fixture, true).await;
+    schedule(&runtime, "replaced-after-encode", 8).await;
+    let binary = poll(&ordinary, "before", Some(&token), false).await.json();
+    let encoded = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let projection = AFTER_ENCODE.scope(
+        (encoded.clone(), resume.clone()),
+        poll(&fixture, "before", Some(&token), false),
+    );
+    let replacement = async {
+        encoded.notified().await;
+        let replacement = register(&fixture, true).await;
+        assert_ne!(replacement, token);
+        resume.notify_one();
+        replacement
+    };
+    let (fallback, replacement) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(projection, replacement)
+    })
+    .await
+    .expect("registration changed while the response was encoded");
+    assert_eq!(fallback.json()["task"], binary["task"]);
+    let current = poll(&fixture, "after", Some(&replacement), false)
+        .await
+        .json();
+    assert_eq!(arguments(&current)["codec"], "avro-json");
+    assert_ne!(
+        current["task"]["activity_attempt_id"],
+        binary["task"]["activity_attempt_id"]
+    );
+    runtime.close().await;
+}
+
 async fn open(directory: &tempfile::TempDir) -> Runtime {
     Runtime::open(
         directory.path().join("activity.sqlite").to_str().unwrap(),
@@ -165,7 +208,7 @@ async fn qualification_and_legacy_fallback() {
     let directory = tempfile::tempdir().unwrap();
     let runtime = open(&directory).await;
     let ordinary = router(runtime.clone());
-    let fixture = router(runtime.clone().with_avro_json_activity_poll());
+    let fixture = router(runtime.clone().with_avro_json_activity_poll(true));
     let first_token = register(&fixture, true).await;
     let expected = schedule(&runtime, "auth-work", 8).await;
     let unauthorized = post(
@@ -211,7 +254,7 @@ async fn qualification_and_legacy_fallback() {
     let anonymous = router(
         runtime
             .clone()
-            .with_avro_json_activity_poll()
+            .with_avro_json_activity_poll(true)
             .with_auth_options(true, false),
     );
     let anonymous_response = post(
@@ -257,7 +300,7 @@ async fn qualification_and_legacy_fallback() {
 async fn response_budget_and_digest_fallback() {
     let directory = tempfile::tempdir().unwrap();
     let runtime = open(&directory).await;
-    let fixture = router(runtime.clone().with_avro_json_activity_poll());
+    let fixture = router(runtime.clone().with_avro_json_activity_poll(true));
     let token = register(&fixture, true).await;
     schedule(&runtime, "small-job", 8).await;
     let small = poll(&fixture, "small", Some(&token), false).await;
@@ -306,7 +349,7 @@ async fn response_budget_and_digest_fallback() {
                 payload_bytes: Some(envelope_limit),
                 ..Default::default()
             })
-            .with_avro_json_activity_poll(),
+            .with_avro_json_activity_poll(true),
     );
     let limited_reply = poll(&limited, "large", Some(&token), false).await.json();
     assert_eq!(arguments(&limited_reply), &binary);

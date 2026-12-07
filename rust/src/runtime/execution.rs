@@ -325,9 +325,9 @@ impl Runtime {
         self.observability_context && !self.auth.anonymous
     }
 
-    #[cfg(test)]
-    pub(super) fn with_avro_json_activity_poll(mut self) -> Self {
-        self.avro_json_activity_poll = true;
+    /// Allow registered workers to opt in to Avro JSON for provisional activity polls.
+    pub fn with_avro_json_activity_poll(mut self, enabled: bool) -> Self {
+        self.avro_json_activity_poll = enabled;
         self
     }
 
