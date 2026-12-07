@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 const ERROR: &str = "error";
 const WARNING: &str = "warning";
 const INFO: &str = "info";
+pub(super) const PORTABLE_HISTORY_SCHEMA: &str = "durable-workflow.portable.history-export";
 
 /// `MemoPayload::KEY_PATTERN`.
 const MEMO_KEY_PATTERN: &str = "^(?!-?[0-9]+$)[A-Za-z0-9_.:-]{1,64}$";
@@ -46,6 +47,48 @@ impl Findings {
     fn error(&mut self, rule: &str, message: impl Into<String>, path: impl Into<String>) {
         self.add(rule, ERROR, message.into(), Some(path.into()), json!({}));
     }
+
+    fn status(&self) -> &'static str {
+        if self.0.iter().any(|finding| finding["severity"] == ERROR) {
+            "failed"
+        } else if self.0.iter().any(|finding| finding["severity"] == WARNING) {
+            "warning"
+        } else {
+            "ok"
+        }
+    }
+}
+
+/// Check the outer framing and integrity without interpreting runnable history.
+pub(super) fn verify_portable_envelope(bundle: &PhpArray, key: Option<&str>, require_signature: bool) -> Value {
+    let mut findings = Findings(Vec::new());
+    if string_value(bundle.get("schema")) != Some(PORTABLE_HISTORY_SCHEMA) {
+        findings.error("bundle.schema_unexpected", "Expected the portable history export schema.", "schema");
+    }
+    if !matches!(bundle.get("schema_version"), Some(Php::Int(1))) {
+        findings.error("bundle.schema_version_unsupported", "Portable history export requires integer revision 1.", "schema_version");
+    }
+    if bundle.0.iter().any(|(key, _)| !matches!(key, Key::Str(name)
+        if matches!(name.as_str(), "schema" | "schema_version" | "replay_body" | "integrity")))
+    {
+        findings.error("bundle.unexpected_envelope_fields", "Replay fields must be inside replay_body.", "replay_body");
+    }
+    if !array(bundle.get("replay_body")).is_some_and(valid_replay_body) {
+        findings.error("bundle.replay_body_invalid", "Expected a replay body with workflow metadata and a history_events list.", "replay_body");
+    }
+    let mut unsigned = bundle.clone();
+    unsigned.remove("integrity");
+    let integrity = check_integrity(bundle.get("integrity"), &unsigned, key, &mut findings);
+    if require_signature && integrity["signature_verified"] != json!(true) {
+        findings.error("bundle.signature_required", "A verified history-export signature is required.", "integrity.signature");
+    }
+    json!({"status": findings.status(), "integrity": integrity, "findings": findings.0})
+}
+
+fn valid_replay_body(body: &PhpArray) -> bool {
+    array(body.get("workflow")).is_some_and(|workflow| !workflow.is_list())
+        && array(body.get("history_events")).is_some_and(PhpArray::is_list)
+        && ["schema", "schema_version", "integrity"].iter().all(|field| body.get(field).is_none())
 }
 
 /// The verification report and its status.
@@ -80,13 +123,7 @@ pub(super) fn verify(bundle: &PhpArray, signing_key: Option<&str>, configured_ke
         "workflow_instance_id": string_value(root.at(&["workflow", "instance_id"])),
         "history_event_count": array(bundle.get("history_events")).map_or(0, PhpArray::len),
     });
-    let status = if findings.0.iter().any(|finding| finding["severity"] == ERROR) {
-        "failed"
-    } else if findings.0.iter().any(|finding| finding["severity"] == WARNING) {
-        "warning"
-    } else {
-        "ok"
-    };
+    let status = findings.status();
     let mut by_rule: BTreeMap<String, i64> = BTreeMap::new();
     let mut counts = [0i64; 3];
     for finding in &findings.0 {

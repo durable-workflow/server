@@ -793,6 +793,37 @@ fn configured_signing_key() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+fn is_portable_envelope(bundle: &PhpArray) -> bool {
+    let schema = bundle.get("schema").and_then(Php::str);
+    schema == Some(bundle_verifier::PORTABLE_HISTORY_SCHEMA)
+        || (bundle.get("replay_body").is_some()
+            && !(schema == Some(super::history_export::SCHEMA) && bundle.get("history_events").is_some()))
+}
+
+fn portable_dry_run(bundle: PhpArray, options: Options) -> (StatusCode, Value) {
+    let configured_key = configured_signing_key();
+    let key = options.signing_key.as_deref().or(configured_key.as_deref());
+    let verification = bundle_verifier::verify_portable_envelope(&bundle, key, options.require_signature);
+    let (code, status) = if options.dry_run && verification["status"] != "failed" {
+        (StatusCode::OK, "dry_run")
+    } else {
+        (StatusCode::UNPROCESSABLE_ENTITY, "rejected")
+    };
+    let report = json!({
+        "schema": "durable-workflow.portable.history-import.report",
+        "schema_version": 1,
+        "status": status,
+        "dry_run": options.dry_run,
+        "format_verification": verification,
+        "eligibility": {"eligible": false, "warnings": [], "errors": [finding(
+            "portable_history.live_import_unavailable",
+            "This target verifies the portable envelope format only. Runnable import requires a qualified reader.",
+        )]},
+        "rows": rows_json(&[0; 15]),
+    });
+    (code, super::control_plane::Operation::ImportHistoryV3.response(report))
+}
+
 /// Summary, verification, eligibility and the report's base fields.
 fn prepare(bundle: PhpArray, options: Options, namespace: &str, revision: Revision, body: &[u8], mode: super::workflow_turns::Mode) -> Prepared {
     let summary = Summary::of(&bundle, namespace);
@@ -1247,6 +1278,11 @@ impl Runtime {
             }
             Request::Import(bundle, options) => (bundle, options),
         };
+        if revision == Revision::WorkflowTurns && is_portable_envelope(&bundle) {
+            return tokio::task::spawn_blocking(move || portable_dry_run(bundle, options))
+                .await
+                .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "history_import_unavailable"));
+        }
         let namespace = self.namespace_name();
         let mode = self.workflow_turn_mode();
         // Canonical JSON, hashing and Avro decoding stay off the async workers.

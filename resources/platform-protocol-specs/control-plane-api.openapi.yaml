@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.control-plane-api
-  version: "17"
+  version: "18"
   summary: Durable Workflow control-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the standalone Durable Workflow
@@ -322,6 +322,10 @@ paths:
         export after releasing live source leases. The bundle preserves
         logical turns, applied inputs, and staged decisions. A ready
         continuation receives a new lease.
+        A dry run of a durable-workflow.portable.history-export revision 1
+        envelope reports its framing and integrity in format_verification.
+        Runnable eligibility is false for this format. Live import of the
+        revision 1 envelope returns 422.
       parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }]
       requestBody: { $ref: "#/components/requestBodies/JsonObject" }
       responses:

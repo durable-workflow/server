@@ -406,6 +406,8 @@ mod worker_sessions;
 mod workflow_import_fences;
 #[path = "execution/workflow_import_live_run.rs"]
 mod workflow_import_live_run;
+#[path = "execution/portable_history_envelope.rs"]
+mod portable_history_envelope;
 
 #[path = "execution/large_command_batches.rs"]
 mod large_command_batches;
