@@ -95,15 +95,11 @@ async fn avro_json_activity_poll_rolls_back_with_the_same_registration_and_deliv
     let app = router(runtime.clone());
     let (status, enabled_discovery) = request(&app, "GET", "/api/cluster/info", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        enabled_discovery["worker_protocol"],
-        discovery["worker_protocol"]
-    );
-    assert!(
-        enabled_discovery["worker_protocol"]["server_capabilities"]
-            .get(CAPABILITY)
-            .is_none()
-    );
+    let mut advertised = discovery["worker_protocol"].clone();
+    advertised["server_capabilities"][CAPABILITY] = json!({"supported":true,"version":1});
+    assert_eq!(enabled_discovery["worker_protocol"], advertised);
+    let mut advertised_binary = binary.clone();
+    advertised_binary["server_capabilities"][CAPABILITY] = json!({"supported":true,"version":1});
     let projected = poll_delivery(&app, REQUEST_ID, &token).await;
     assert_eq!(
         projected["task"]["activity_attempt_id"],
@@ -118,7 +114,7 @@ async fn avro_json_activity_poll_rolls_back_with_the_same_registration_and_deliv
     assert_eq!(Some(round_trip.as_str()), arguments["blob"].as_str());
     for unusable in [Value::Null, json!("malformed")] {
         assert_poll_replay(
-            &binary,
+            &advertised_binary,
             &poll_delivery(&app, REQUEST_ID, &unusable).await,
             "unusable registration",
         );
@@ -131,7 +127,7 @@ async fn avro_json_activity_poll_rolls_back_with_the_same_registration_and_deliv
         },
     ));
     assert_poll_replay(
-        &binary,
+        &advertised_binary,
         &poll_delivery(&bounded, REQUEST_ID, &token).await,
         "JSON arguments exceed the structural envelope budget",
     );
