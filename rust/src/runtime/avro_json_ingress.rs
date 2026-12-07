@@ -2,12 +2,100 @@
 //! This module is compiled only for tests while HTTP admission is gated.
 
 use super::{
-    Result, Runtime, RuntimeError, command_payloads, http::ObjectMembers, json_body,
+    Result, Runtime, RuntimeError, command_payloads,
+    http::{AuthenticatedPrincipal, ObjectMembers},
+    json_body::{self, Json},
+    memo_json::StartBody,
     payload_limits, refuse,
 };
 use crate::codec::{AvroJsonError, ValueCodec};
-use axum::http::StatusCode;
+use axum::{
+    body::{Body, Bytes},
+    extract::{FromRequest, Request},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
 use serde_json::{Map, Value, json, value::RawValue};
+
+/// The test router installs this extension. No request can supply it.
+#[derive(Clone, Copy)]
+struct EnableAvroJsonSignal;
+
+pub(super) struct SignalBody(pub(super) StartBody);
+
+impl<S: Send + Sync> FromRequest<S> for SignalBody {
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &S) -> std::result::Result<Self, Response> {
+        if request.extensions().get::<EnableAvroJsonSignal>().is_none() {
+            return Json::<StartBody>::from_request(request, state)
+                .await
+                .map(|Json(body)| Self(body))
+                .map_err(IntoResponse::into_response);
+        }
+
+        let (parts, body) = request.into_parts();
+        let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let selected = keyed_signal_input(&bytes);
+        let runtime = parts.extensions.get::<Runtime>().cloned();
+        if selected.is_some()
+            && parts.extensions.get::<AuthenticatedPrincipal>()
+                .is_none_or(|principal| principal.principal.method == "none")
+        {
+            return Err(refuse(StatusCode::FORBIDDEN, "avro_json_requires_identity").into_response());
+        }
+        let original = Request::from_parts(parts, Body::from(bytes.clone()));
+        let Json(mut body) = Json::<StartBody>::from_request(original, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        if let Some((input, occurrences)) = selected {
+            if occurrences != 1 {
+                return Err(invalid_body().into_response());
+            }
+            if body.0["request_id"].as_str().is_none_or(|key| key.trim().is_empty()) {
+                return Err(command_payloads::invalid(
+                    "request_id", "Avro JSON signals require a request ID.",
+                ).into_response());
+            }
+            let runtime = runtime.ok_or_else(|| unavailable().into_response())?;
+            let normalized = prepare_signal_input(&runtime, input.to_owned())
+                .await
+                .map_err(IntoResponse::into_response)?;
+            body.0["input"] = normalized;
+        }
+        Ok(Self(body))
+    }
+}
+
+fn keyed_signal_input(bytes: &[u8]) -> Option<(&RawValue, usize)> {
+    let ObjectMembers(members) = serde_json::from_slice(bytes).ok()?;
+    let inputs = members.into_iter().filter(|(name, _)| name == "input");
+    let mut count = 0;
+    let mut selected = None;
+    for (_, raw) in inputs {
+        count += 1;
+        if serde_json::from_str::<ObjectMembers<'_>>(raw.get()).is_ok_and(|ObjectMembers(fields)| {
+            fields.iter().any(|(name, value)| avro_json_codec(name, value))
+        }) {
+            selected = Some(raw);
+        }
+    }
+    selected.map(|raw| (raw, count))
+}
+
+async fn prepare_signal_input(runtime: &Runtime, input: Box<RawValue>) -> Result<Value> {
+    let payload_limit = payload_limits::max_payload_bytes();
+    let permit = runtime.signal_codec.clone().acquire_owned().await.map_err(|_| unavailable())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let codec = ValueCodec::new().map_err(|_| unavailable())?;
+        payload(&input, "input", &codec, payload_limit)
+    })
+    .await
+    .map_err(|_| unavailable())?
+}
 
 #[derive(Clone, Copy)]
 enum Route {
@@ -137,22 +225,23 @@ fn ordinary(raw: &RawValue) -> Result<Value> {
     json_body::from_slice(raw.get().as_bytes()).map_err(|_| invalid_body())
 }
 
+fn avro_json_codec(name: &str, raw: &RawValue) -> bool {
+    name == "codec"
+        && serde_json::from_str::<String>(raw.get()).is_ok_and(|codec| codec == "avro-json")
+}
+
 fn payload(raw: &RawValue, path: &str, codec: &ValueCodec, payload_limit: usize) -> Result<Value> {
     if !raw.get().starts_with('{') {
         return ordinary(raw);
     }
     let ObjectMembers(fields) =
         serde_json::from_str::<ObjectMembers<'_>>(raw.get()).map_err(|_| invalid_body())?;
-    let avro_json = |name: &str, raw: &RawValue| {
-        name == "codec"
-            && serde_json::from_str::<String>(raw.get()).is_ok_and(|codec| codec == "avro-json")
-    };
-    if !fields.iter().any(|(name, raw)| avro_json(name, raw)) {
+    if !fields.iter().any(|(name, raw)| avro_json_codec(name, raw)) {
         return ordinary(raw);
     }
     let datum = match fields.as_slice() {
-        [(tag, kind), (name, value)] if name == "value" && avro_json(tag, kind) => *value,
-        [(name, value), (tag, kind)] if name == "value" && avro_json(tag, kind) => *value,
+        [(tag, kind), (name, value)] if name == "value" && avro_json_codec(tag, kind) => *value,
+        [(name, value), (tag, kind)] if name == "value" && avro_json_codec(tag, kind) => *value,
         _ => {
             return Err(command_payloads::invalid(
                 path,
@@ -175,10 +264,12 @@ fn payload(raw: &RawValue, path: &str, codec: &ValueCodec, payload_limit: usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{Extension, Router, body::to_bytes, http::header};
     use crate::codec::OrderedValue;
     use base64::{Engine, engine::general_purpose::STANDARD};
     use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
     use std::path::Path;
+    use tower::ServiceExt;
 
     // Published PHP 2.11.8 wrote these frames for the same map in two wire orders.
     const SORTED: &str = "wwHioz3/VYAiNw4EAmEEAgJiBAQA";
@@ -268,6 +359,213 @@ mod tests {
             .unwrap();
         assert!(answer["task"].is_object(), "{answer}");
         answer["task"].clone()
+    }
+
+    async fn signal_http(
+        app: &Router,
+        route: &str,
+        token: Option<&str>,
+        namespace: Option<&str>,
+        body: Vec<u8>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(route)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-durable-workflow-control-plane-version", "2");
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        if let Some(namespace) = namespace {
+            request = request.header("x-namespace", namespace);
+        }
+        let response = app.clone()
+            .oneshot(request.body(Body::from(body)).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap();
+        (status, body)
+    }
+
+    async fn signal_counts(dir: &Path) -> (i64, i64, i64, i64) {
+        let mut connection = db(dir).await;
+        sqlx::query_as("SELECT
+            (SELECT COUNT(*) FROM workflow_commands),
+            (SELECT COUNT(*) FROM workflow_signal_records),
+            (SELECT COUNT(*) FROM workflow_history_events),
+            (SELECT COUNT(*) FROM workflow_tasks)")
+            .fetch_one(&mut connection).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn keyed_signal_http_preserves_authority_and_typed_receipts() {
+        const ROUTE: &str = "/api/workflows/http-ingress/signal/notify";
+        const TENANT_TOKEN: &str = "fixture-keyed-tenant-operator-only";
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime(dir.path()).await.with_role_tokens(
+            Some("fixture-worker".into()), Some("fixture-operator".into()), None,
+        ).with_auth_options(false, true);
+        let (status, _) = runtime.upsert_runtime_credential("fixture-other-namespace", json!({
+            "token":TENANT_TOKEN,"subject":"fixture:operator","roles":["operator"],
+            "tenant":"other","claims":{}
+        })).await.unwrap();
+        assert_eq!(status, StatusCode::CREATED);
+        start(&runtime, "http-ingress").await;
+        let _ = poll(&runtime).await;
+        let disabled = super::super::router(runtime.clone());
+        let enabled = disabled.clone().layer(Extension(EnableAvroJsonSignal));
+        let anonymous = super::super::router(runtime.clone().with_auth_options(true, false))
+            .layer(Extension(EnableAvroJsonSignal));
+        let array = |value: &str| {
+            format!(r#"{{"value":{{"durable_workflow.protocol.ArrayValue":{{"items":[{value}]}}}}}}"#)
+        };
+        let forward = json_envelope(&array(&map(A, B)));
+        let reverse = json_envelope(&array(&map(B, A)));
+        let request = |envelope: &str| input("request_id", "http-key", envelope);
+        let before = signal_counts(dir.path()).await;
+
+        // A held codec permit would prevent conversion. These admissions must
+        // refuse while the permit is still held.
+        let permit = runtime.signal_codec.clone().acquire_owned().await.unwrap();
+        let untrusted = [
+            (&enabled, None, None, StatusCode::UNAUTHORIZED, "unauthorized"),
+            (&enabled, Some("fixture-worker"), None, StatusCode::FORBIDDEN, "forbidden"),
+            (&enabled, Some(TENANT_TOKEN), None, StatusCode::FORBIDDEN, "forbidden"),
+            (&enabled, Some("fixture-operator"), Some("missing-namespace"),
+                StatusCode::NOT_FOUND, "namespace_not_found"),
+            (&anonymous, None, None, StatusCode::FORBIDDEN, "avro_json_requires_identity"),
+        ];
+        for (router, token, namespace, expected, reason) in untrusted {
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(2),
+                signal_http(router, ROUTE, token, namespace, request(&forward)))
+                .await.expect("refusal must precede codec work");
+            assert_eq!(answer.0, expected, "{}", answer.1);
+            assert_eq!(answer.1["reason"], reason);
+        }
+        drop(permit);
+
+        let token = Some("fixture-operator");
+        let inactive = signal_http(&disabled, ROUTE, token, None, request(&forward)).await;
+        assert_eq!(inactive.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", inactive.1);
+        assert!(!inactive.1.to_string().contains("durable_workflow.protocol.ArrayValue"));
+        assert_eq!(signal_counts(dir.path()).await, before);
+
+        let codec = ValueCodec::new().unwrap();
+        let reverse_blob = codec.encode_ordered_value(&OrderedValue::Array(vec![OrderedValue::Map(vec![
+            ("b".into(), OrderedValue::Long(2)), ("a".into(), OrderedValue::Long(1)),
+        ])])).unwrap();
+        let canonical = codec.transcode_avro_json(array(&map(A, B)).as_bytes(), 2048).unwrap();
+        assert_ne!(canonical, reverse_blob);
+        let accepted = signal_http(&disabled, ROUTE, token, None,
+            request(&binary_envelope(&reverse_blob))).await;
+        assert_eq!(accepted.0, StatusCode::ACCEPTED, "{}", accepted.1);
+        assert_eq!(accepted.1["retained"], false);
+        let once = signal_counts(dir.path()).await;
+        assert_eq!(once.1, before.1 + 1);
+        assert_eq!(once.2, before.2 + 1);
+        for envelope in [&forward, &reverse, &binary_envelope(&canonical)] {
+            let retry = signal_http(&enabled, ROUTE, token, None, request(envelope)).await;
+            assert_eq!(retry.0, StatusCode::ACCEPTED, "{}", retry.1);
+            for field in ["command_id", "run_id", "command_sequence"] {
+                assert_eq!(retry.1[field], accepted.1[field]);
+            }
+            assert_eq!(retry.1["retained"], true);
+        }
+        let changed = B.replace("\"long\":2", "\"long\":3");
+        let envelope = json_envelope(&array(&map(A, &changed)));
+        let conflict = signal_http(&enabled, ROUTE, token, None, request(&envelope)).await;
+        assert_eq!(conflict.0, StatusCode::CONFLICT, "{}", conflict.1);
+        assert_eq!(conflict.1["reason"], "request_id_conflict");
+        assert_eq!(signal_counts(dir.path()).await, once);
+
+        let mut connection = db(dir.path()).await;
+        let signals: Vec<(String, String)> = sqlx::query_as(
+            "SELECT payload_codec,arguments FROM workflow_signal_records"
+        ).fetch_all(&mut connection).await.unwrap();
+        assert_eq!(signals, [("avro".into(), reverse_blob)]);
+
+        let selected = format!("/api/workflows/http-ingress/runs/{}/signal/notify",
+            accepted.1["run_id"].as_str().unwrap());
+        let raw = input("request_id", "fresh-http-key", &reverse);
+        let refused = signal_http(&enabled, &selected, token, None, raw.clone()).await;
+        assert_eq!(refused.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", refused.1);
+        assert_eq!(signal_counts(dir.path()).await, once);
+        let fresh = signal_http(&enabled, ROUTE, token, None, raw).await;
+        assert_eq!(fresh.0, StatusCode::ACCEPTED, "{}", fresh.1);
+        assert_eq!(fresh.1["retained"], false);
+        let stored: (String, String) = sqlx::query_as(
+            "SELECT payload_codec,arguments FROM workflow_signal_records WHERE workflow_command_id=?"
+        ).bind(fresh.1["command_id"].as_str().unwrap()).fetch_one(&mut connection).await.unwrap();
+        assert_eq!(stored, ("avro".into(), canonical));
+        drop(connection);
+        runtime.close().await;
+    }
+
+    #[tokio::test]
+    async fn keyed_signal_http_rejects_ambiguous_and_over_budget_input_without_writes() {
+        const ROUTE: &str = "/api/workflows/http-bounds/signal/notify";
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime(dir.path()).await;
+        start(&runtime, "http-bounds").await;
+        let app = super::super::router(runtime.clone()).layer(Extension(EnableAvroJsonSignal));
+        let before = signal_counts(dir.path()).await;
+        let token = Some("test-token");
+        let too_deep = format!("{}{{\"value\":null}}{}",
+            r#"{"value":{"durable_workflow.protocol.ArrayValue":{"items":["#.repeat(66),
+            "]}}}".repeat(66));
+        let too_many = format!(
+            r#"{{"value":{{"durable_workflow.protocol.ArrayValue":{{"items":[{}]}}}}}}"#,
+            vec![r#"{"value":null}"#; 16_384].join(",")
+        );
+        let byte_limit = payload_limits::max_payload_bytes();
+        let expanded = format!(
+            r#"{{"value":{{"durable_workflow.protocol.StringValue":{{"string":"{}"}}}}}}"#,
+            "x".repeat(byte_limit / 4 * 3 + 64)
+        );
+        let oversized = "x".repeat(byte_limit);
+        for (raw, status) in [
+            (br#"{"request_id":"bad","input":{"codec":"avro-json","value":{"value":null}},"inp\u0075t":[]}"#.to_vec(), StatusCode::UNPROCESSABLE_ENTITY),
+            (br#"{"request_id":"bad","input":{"codec":"avro-json","co\u0064ec":"avro-json","value":{"value":null}}}"#.to_vec(), StatusCode::UNPROCESSABLE_ENTITY),
+            (br#"{"request_id":"bad","input":{"codec":"avro-json","value":{"value":null,"val\u0075e":null}}}"#.to_vec(), StatusCode::UNPROCESSABLE_ENTITY),
+            (br#"{"input":{"codec":"avro-json","value":{"value":null}}}"#.to_vec(), StatusCode::UNPROCESSABLE_ENTITY),
+            (input("request_id", "bad", &json_envelope(&too_deep)), StatusCode::UNPROCESSABLE_ENTITY),
+            (input("request_id", "bad", &json_envelope(&too_many)), StatusCode::UNPROCESSABLE_ENTITY),
+            (input("request_id", "bad", &json_envelope(&expanded)), StatusCode::PAYLOAD_TOO_LARGE),
+            (input("request_id", "bad", &json_envelope(&oversized)), StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let result = signal_http(&app, ROUTE, token, None, raw).await;
+            assert_eq!(result.0, status, "{}", result.1);
+            assert_eq!(signal_counts(dir.path()).await, before);
+        }
+        runtime.close().await;
+    }
+
+    #[tokio::test]
+    async fn keyed_signal_parser_preserves_memo_and_unselected_input() {
+        use crate::runtime::runtime_credentials::Principal;
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime(dir.path()).await;
+        let body = br#"{
+            "request_id":"untouched", "memo":{"empty":{},"list":{"1":"second","0":"first"}},
+            "signal_input":{"z":"first","a":"second"},
+            "input":{"value":{"value":null},"codec":"avro-json"}
+        }"#;
+        let StartBody(mut expected) = json_body::from_slice(body).unwrap();
+        let mut request = Request::builder().header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.as_slice())).unwrap();
+        request.extensions_mut().insert(EnableAvroJsonSignal);
+        request.extensions_mut().insert(AuthenticatedPrincipal {
+            principal: Principal::role("operator", "token", false),
+        });
+        request.extensions_mut().insert(runtime.clone());
+        let SignalBody(StartBody(parsed)) = SignalBody::from_request(request, &()).await.unwrap();
+        let codec = ValueCodec::new().unwrap();
+        let binary = codec.transcode_avro_json(br#"{"value":null}"#, 2048).unwrap();
+        expected["input"] = json!({"codec":"avro","blob":binary});
+        assert_eq!(expected["signal_input"], json!(["first", "second"]));
+        assert_eq!(parsed, expected);
+        runtime.close().await;
     }
 
     #[test]
