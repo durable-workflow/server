@@ -1450,11 +1450,19 @@ if (! $namespaceScope) {
                 $versionMarker = $context->sideEffect(
                     static function () use ($callbackFile, $operationEvidenceFile, $workerId, $context): array {
                         $ordinal = increment_callback($callbackFile, 'replay_matrix_version_marker_callbacks');
+                        $callers = array_column(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS), 'function');
+                        $executionPath = match (true) {
+                            in_array('speculateActivityContinuationV2', $callers, true) => 'activity_continuation_v2',
+                            in_array('speculateActivityContinuation', $callers, true) => 'activity_continuation_v1',
+                            in_array('replayWorkflowClaim', $callers, true) => 'workflow_claim',
+                            default => 'other',
+                        };
                         record_operation_response($operationEvidenceFile, 'replay_matrix.version_marker_callback.'.$ordinal, [
                             'ordinal' => $ordinal,
                             'worker_id' => $workerId,
                             'run_id' => $context->runId,
                             'invoked_at' => replay_timestamp(),
+                            'execution_path' => $executionPath,
                         ]);
 
                         return ['change_id' => 'php-replay-matrix', 'version' => 1];
