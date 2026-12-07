@@ -44,8 +44,9 @@ Environment overrides:
   DW_REPLAY_SKIP_DOCKER_PULL=1   Reuse a local server image instead of pulling.
   DW_REPLAY_SERVER_PORT          Host port for the published server. Defaults to a free port.
   DW_REPLAY_AUTH_TOKEN           Token used against the published server. Defaults to replay-token.
-  DW_REPLAY_NAMESPACE            Namespace used by replay runtime cells. Defaults to replay-conformance.
-  DW_REPLAY_PHP_RUNNER_IMAGE     ghcr.io/durable-workflow/sample-app-devcontainer@sha256:... for --focus php.
+  DW_REPLAY_NAMESPACE            Legacy replay namespace. Defaults to replay-conformance.
+  DW_REPLAY_PHP_RUNNER_IMAGE     Digest-pinned published PHP tooling image for Native runs.
+  DW_WORKFLOW_LIFECYCLE_MYSQL_IMAGE  Digest-pinned MySQL image for Native runs.
 USAGE
 }
 
@@ -661,7 +662,7 @@ capture_compose_diagnostics() {
   docker compose -p "$compose_project" -f "$compose_file" logs --no-color --tail=200 \
     > "$result_dir/${prefix}-logs.log" 2>&1 || true
 
-  for service in bootstrap server mysql redis worker scheduler; do
+  for service in bootstrap schema-plan schema-install server mysql redis worker scheduler; do
     docker compose -p "$compose_project" -f "$compose_file" logs --no-color --tail=200 "$service" \
       > "$result_dir/${service}.log" 2>&1 || true
   done
@@ -722,7 +723,7 @@ def load_compose_ps(path: Path) -> list[dict[str, Any]]:
 
 
 service_logs = {}
-for name in ["bootstrap", "server", "mysql", "redis", "worker", "scheduler"]:
+for name in ["bootstrap", "schema-plan", "schema-install", "server", "mysql", "redis", "worker", "scheduler"]:
     snippet = tail_text(result_dir / f"{name}.log")
     if snippet:
         service_logs[name] = {
@@ -1217,7 +1218,7 @@ def selected_docker_tag() -> str:
             raise RuntimeError("DW_SERVER_VERSION must name the exact release for a digest-pinned server image")
         raise RuntimeError("DW_SERVER_IMAGE must use an exact SemVer tag or an image digest")
     # Auto-selection follows the PHP 2.x line; native releases are 3.x (Server #325).
-    payload = read_json("https://registry.hub.docker.com/v2/repositories/durableworkflow/server/tags?page_size=100")
+    payload = read_json("https://registry.hub.docker.com/v2/repositories/durableworkflow/server/tags?name=2.&page_size=100")
     tags = [
         str(item.get("name", ""))
         for item in payload.get("results", [])
@@ -1439,6 +1440,20 @@ print(json.loads(Path(sys.argv[1]).read_text())["artifact_versions"]["server"])
 PY
 )"
 
+native_server=0
+if [[ "$server_version" == 3.* ]]; then
+  native_server=1
+  published_compose_file="$repo_root/docker-compose.published.yml"
+  if [[ ! -f "$published_compose_file" \
+    || ! "$server_version" =~ ^3\.[0-9]+\.[0-9]+$ \
+    || ! "$server_image" =~ ^(docker.io/)?durableworkflow/server@sha256:[0-9a-f]{64}$ \
+    || ! "${DW_REPLAY_PHP_RUNNER_IMAGE:-}" =~ ^ghcr.io/durable-workflow/sample-app-devcontainer@sha256:[0-9a-f]{64}$ \
+    || ! "${DW_WORKFLOW_LIFECYCLE_MYSQL_IMAGE:-}" =~ ^(docker.io/library/)?mysql@sha256:[0-9a-f]{64}$ ]]; then
+    blocked_result "Native replay requires the published Native Compose file and digest-pinned Native, MySQL and PHP tooling images"
+    exit 1
+  fi
+fi
+
 # Keep scratch Composer apps and the PHP SDK probe caller-owned.
 container_user="$(id -u):$(id -g)"
 waterline_composer_cache="$run_root/waterline-composer-cache"
@@ -1491,9 +1506,28 @@ fi
 
 auth_token="${DW_REPLAY_AUTH_TOKEN:-replay-token}"
 replay_namespace="${DW_REPLAY_NAMESPACE:-replay-conformance}"
+compose_cleanup_needed=1
+if (( native_server )); then
+  # Compose needs the same interpolation inputs during startup, diagnostics and cleanup.
+  export DW_SERVER_IMAGE="$server_image" DW_AUTH_TOKEN="$auth_token"
+  export SERVER_BIND_ADDRESS=127.0.0.1 SERVER_PORT="${DW_REPLAY_SERVER_PORT:-0}"
+  export MYSQL_VERSION="8.0@${DW_WORKFLOW_LIFECYCLE_MYSQL_IMAGE##*@}"
+  if ! docker compose -p "$compose_project" -f "$published_compose_file" up -d --wait --wait-timeout 180 server \
+    > "$result_dir/docker-compose-up.log" 2>&1; then
+    capture_compose_diagnostics docker-compose
+    published_server_topology_failure_result "Replay conformance runner could not start the published Native topology; see docker-compose-up.log and compose-startup-diagnostics.json." "docker_compose_up_native"
+    exit 1
+  fi
+  if ! server_endpoint="$(docker compose -p "$compose_project" -f "$published_compose_file" port server 8080)" \
+    || [[ ! "$server_endpoint" =~ ^127\.0\.0\.1:[1-9][0-9]{0,4}$ ]]; then
+    capture_compose_diagnostics docker-compose
+    published_server_topology_failure_result "Replay conformance runner could not resolve the Native loopback endpoint." "docker_compose_server_port"
+    exit 1
+  fi
+  server_base_url="http://$server_endpoint"
+else
 server_port="${DW_REPLAY_SERVER_PORT:-$(free_port)}"
 server_base_url="http://127.0.0.1:${server_port}"
-compose_cleanup_needed=1
 if ! SERVER_PORT="$server_port" \
   DW_SERVER_IMAGE="$server_image" \
   DW_SERVER_TAG="$server_version" \
@@ -1527,12 +1561,13 @@ if ! SERVER_PORT="$server_port" \
   published_server_topology_failure_result "Replay conformance runner could not start the published server HTTP service; see docker-compose-up.log, docker-compose-ps.log, compose-startup-diagnostics.json, and service logs." "docker_compose_up_server"
   exit 1
 fi
+fi
 if ! wait_for_server "$server_base_url" > "$result_dir/server-ready.log" 2>&1; then
   capture_compose_diagnostics docker-compose
   published_server_topology_failure_result "Replay conformance runner started $server_image but it did not become ready; see server-ready.log, docker-compose-ps.log, compose-startup-diagnostics.json, and service logs." "server_ready_probe"
   exit 1
 fi
-if ! python3 - "$server_base_url" "$auth_token" "$replay_namespace" "$result_dir/replay-namespace-setup.json" "$compose_project" <<'PY' > "$result_dir/replay-namespace-setup.log" 2>&1
+if ! python3 - "$server_base_url" "$auth_token" "$replay_namespace" "$result_dir/replay-namespace-setup.json" "$compose_project" "$native_server" <<'PY' > "$result_dir/replay-namespace-setup.log" 2>&1
 from __future__ import annotations
 
 import json
@@ -1547,7 +1582,9 @@ token = sys.argv[2]
 replay_namespace = sys.argv[3]
 output = Path(sys.argv[4])
 diagnostic_project = sys.argv[5]
-selected_namespaces = list(dict.fromkeys(["default", replay_namespace]))
+native = sys.argv[6] == "1"
+selected_namespace = "default" if native else replay_namespace
+selected_namespaces = list(dict.fromkeys(["default", selected_namespace]))
 
 
 def bounded_response(response: Any) -> tuple[dict[str, Any] | None, str, bool]:
@@ -1632,10 +1669,10 @@ passed = all(item["status"] == "pass" for item in requests)
 evidence = {
     "schema": "durable-workflow.v2.replay-conformance.namespace-setup",
     "outcome": "pass" if passed else "fail",
-    "selected_namespace": replay_namespace,
+    "selected_namespace": selected_namespace,
     "selected_namespaces": selected_namespaces,
     "runtime_namespaces": {
-        "sdk-php": replay_namespace,
+        "sdk-php": "php-replay-conformance" if native else replay_namespace,
         "sdk-python": None,
         "sdk-rust": "default",
     },
@@ -1654,7 +1691,7 @@ then
   blocked_result "Replay conformance runner could not establish selected namespace [$replay_namespace]; see replay-namespace-setup.json and replay-namespace-setup.log"
   exit 1
 fi
-if ! python3 - "$server_base_url" "$auth_token" "$result_dir/server-cluster-info.json" <<'PY' > "$result_dir/server-cluster-info.log" 2>&1
+if ! python3 - "$server_base_url" "$auth_token" "$result_dir/server-cluster-info.json" "$server_version" "$native_server" <<'PY' > "$result_dir/server-cluster-info.log" 2>&1
 from __future__ import annotations
 
 import json
@@ -1676,11 +1713,22 @@ request = urllib.request.Request(
 with urllib.request.urlopen(request, timeout=15) as response:
     payload = json.loads(response.read().decode("utf-8"))
 
-if not isinstance(payload.get("replay_verification_contract"), dict):
+if sys.argv[5] == "1":
+    capabilities = payload.get("capabilities") or {}
+    if (
+        payload.get("implementation") != "rust"
+        or payload.get("version") != sys.argv[4]
+        or payload.get("development") is not False
+        or not all(capabilities.get(name) is True for name in ("history_export", "workflow_tasks", "activity_tasks"))
+    ):
+        raise SystemExit("GET /api/cluster/info did not identify the pinned Native replay runtime")
+    print("cluster info identified the pinned Native replay runtime")
+elif not isinstance(payload.get("replay_verification_contract"), dict):
     raise SystemExit("GET /api/cluster/info did not expose replay_verification_contract")
+else:
+    print("cluster info replay_verification_contract exposed")
 
 output.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-print("cluster info replay_verification_contract exposed")
 PY
 then
   blocked_result "Replay conformance runner could not verify the published server replay contract; see server-cluster-info.log"
@@ -1928,13 +1976,14 @@ deactivate || true
 rust_root="$run_root/rust-sdk"
 mkdir -p "$rust_root"
 set +e
-docker run --rm \
+docker run --rm --init --cpus 2 --memory 3g --pids-limit 256 \
   --user "$container_user" \
-  -e CARGO_HOME=/cargo \
+  -e CARGO_HOME=/cargo -e CARGO_BUILD_JOBS=2 \
   -e HOME=/tmp \
   -v "$rust_root:/cargo" \
   rust:1.86 \
   cargo install durable-workflow --version "$rust_sdk_version" --locked --root /cargo \
+    --bin durable-workflow-replay-conformance \
   > "$result_dir/rust-cargo-install.log" 2>&1
 rust_install_status=$?
 set -e
@@ -1947,7 +1996,7 @@ if [[ "$rust_install_status" -eq 0 ]]; then
 fi
 if [[ "$rust_install_status" -eq 0 && -x "$rust_root/bin/durable-workflow-replay-conformance" ]]; then
   set +e
-  docker run --rm --network host \
+  docker run --rm --init --cpus 1 --memory 512m --pids-limit 128 --network host \
     --user "$container_user" \
     -e HOME=/tmp \
     -v "$rust_root:/cargo:ro" \
@@ -2061,6 +2110,12 @@ fi
 php_sdk_probe_dir="$result_dir/php-sdk-replay-probe"
 mkdir -p "$php_sdk_probe_dir"
 set +e
+if (( native_server )); then
+  DW_SERVER_VERSION="$server_version" DW_PHP_SDK_VERSION="$php_sdk_version" \
+    DW_JOB_RESOURCE_PREFIX="${DW_JOB_RESOURCE_PREFIX:-$compose_project}" \
+    bash "$script_dir/php-sdk-replay-host-published-artifacts.sh" --result-dir "$php_sdk_probe_dir" \
+    > "$result_dir/php-replay-shard.log" 2>&1
+else
 docker run --rm --network host \
   --user "$container_user" \
   -e DW_PHP_SDK_VERSION="$php_sdk_version" \
@@ -2073,6 +2128,7 @@ docker run --rm --network host \
   -v "$php_sdk_probe_dir:/result" \
   "$server_image" scripts/conformance/php-sdk-published-artifacts.sh --result-dir /result \
   > "$result_dir/php-replay-shard.log" 2>&1
+fi
 php_sdk_cell_status=$?
 set -e
 if [[ -d "$php_sdk_probe_dir/composer-cache/files/durable-workflow/sdk" ]]; then
@@ -2363,7 +2419,8 @@ namespace_setup = load("replay-namespace-setup.json")
 php_sdk_result = load("php-sdk-replay-probe/php-sdk-conformance-result.json")
 php_sdk_result_identity = file_identity("php-sdk-replay-probe/php-sdk-conformance-result.json")
 php_sdk_install_pass = (
-    isinstance(php_sdk_result, dict)
+    php_sdk_cell_status == 0
+    and isinstance(php_sdk_result, dict)
     and php_sdk_result.get("local_product_source_checkouts_used") is False
     and (php_sdk_result.get("artifact_versions") or {}).get("sdk-php") == versions.get("sdk-php")
     and bool(php_sdk_result.get("package_provenance"))

@@ -1444,12 +1444,26 @@ if (! $namespaceScope) {
         );
         $worker->registerWorkflow(
             'php.sdk.replay-matrix',
-            static function (WorkflowContext $context) use ($callbackFile): array {
+            static function (WorkflowContext $context) use ($callbackFile, $operationEvidenceFile, $workerId): array {
                 increment_callback($callbackFile, 'replay_matrix_workflow_replays');
                 $activity = $context->activity('php.sdk.echo', [['matrix' => 'activity']]);
                 $versionMarker = $context->sideEffect(
-                    static function () use ($callbackFile): array {
-                        increment_callback($callbackFile, 'replay_matrix_version_marker_callbacks');
+                    static function () use ($callbackFile, $operationEvidenceFile, $workerId, $context): array {
+                        $ordinal = increment_callback($callbackFile, 'replay_matrix_version_marker_callbacks');
+                        $callers = array_column(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS), 'function');
+                        $executionPath = match (true) {
+                            in_array('speculateActivityContinuationV2', $callers, true) => 'activity_continuation_v2',
+                            in_array('speculateActivityContinuation', $callers, true) => 'activity_continuation_v1',
+                            in_array('replayWorkflowClaim', $callers, true) => 'workflow_claim',
+                            default => 'other',
+                        };
+                        record_operation_response($operationEvidenceFile, 'replay_matrix.version_marker_callback.'.$ordinal, [
+                            'ordinal' => $ordinal,
+                            'worker_id' => $workerId,
+                            'run_id' => $context->runId,
+                            'invoked_at' => replay_timestamp(),
+                            'execution_path' => $executionPath,
+                        ]);
 
                         return ['change_id' => 'php-replay-matrix', 'version' => 1];
                     },
@@ -2536,6 +2550,7 @@ if ($phase === 'finish-replay-matrix') {
         'identity' => $identity,
         'completed_query' => $completedQuery,
         'matrix_result' => $matrix['result'] ?? null,
+        'worker_restart_at' => $restartTiming['worker_restart_at'] ?? null,
         'matrix_history_event_counts' => $matrix['history_event_counts'] ?? [],
         'in_flight' => [
             'workflow_id' => $inFlight['workflow_id'],
@@ -2721,6 +2736,11 @@ $matrixResult = is_array($matrixStart['result'] ?? null) ? $matrixStart['result'
 $matrixCounts = is_array($matrixStart['history_event_counts'] ?? null) ? $matrixStart['history_event_counts'] : [];
 $matrixQuery = is_array($matrixRestart['completed_query'] ?? null) ? $matrixRestart['completed_query'] : [];
 $matrixQueryCounts = is_array($matrixQuery['event_counts'] ?? null) ? $matrixQuery['event_counts'] : [];
+$markerCallbackEvents = $replayMatrixEnabled ? array_slice(array_values(array_filter(
+    read_json($resultDir.'/php-sdk-worker-operation-responses.json'),
+    static fn (string $operation): bool => str_starts_with($operation, 'replay_matrix.version_marker_callback.'),
+    ARRAY_FILTER_USE_KEY,
+)), 0, 8) : [];
 $divergence = is_array($matrixStart['divergence'] ?? null) ? $matrixStart['divergence'] : [];
 $inFlight = is_array($matrixRestart['in_flight'] ?? null) ? $matrixRestart['in_flight'] : [];
 $activityHistoryEventCounts = [
@@ -3057,6 +3077,9 @@ if ($replayMatrixEnabled) {
             'version_marker' => $matrixResult['version_marker'] ?? null,
             'side_effect_recorded_events' => $matrixCounts['SideEffectRecorded'] ?? 0,
             'version_marker_callback_count' => $callbacks['replay_matrix_version_marker_callbacks'] ?? 0,
+            'version_marker_callback_events' => $markerCallbackEvents,
+            'completed_at' => $matrixStart['completed_at'] ?? null,
+            'history_event_types' => array_slice($matrixStart['history_event_types'] ?? [], 0, 64),
         ],
         $findings,
     );
@@ -3125,6 +3148,8 @@ if ($replayMatrixEnabled) {
             'version_marker' => $matrixResult['version_marker'] ?? null,
             'side_effect_recorded_events' => $matrixQueryCounts['SideEffectRecorded'] ?? 0,
             'version_marker_callback_count' => $callbacks['replay_matrix_version_marker_callbacks'] ?? 0,
+            'version_marker_callback_events' => $markerCallbackEvents,
+            'worker_restart_at' => $matrixRestart['worker_restart_at'] ?? null,
         ],
         $findings,
     );

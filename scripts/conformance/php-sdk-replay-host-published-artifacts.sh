@@ -36,6 +36,7 @@ network="dw-php-replay-$scope"
 server="dw-php-replay-server-$scope"
 probe="dw-php-replay-probe-$scope"
 mysql="dw-php-replay-mysql-$scope"
+schema="dw-php-replay-schema-$scope"
 label="dw.conformance.php-replay=$scope"
 creating=''
 query() {
@@ -45,7 +46,7 @@ query() {
   printf '%s' "$value"
 }
 # A failed create must not make an existing foreign object eligible for cleanup.
-for name in "$server" "$probe" "$mysql"; do
+for name in "$server" "$probe" "$mysql" "$schema"; do
   existing="$(query container ls -aq --filter "name=^/${name}$")"
   if [[ -n "$existing" ]]; then
     echo "Container name is already in use: $name" >&2; exit 2
@@ -62,7 +63,7 @@ cleanup() {
   # A timed-out create may still commit in the daemon. Do not report clean
   # custody from an immediate empty list after an unproved create.
   if [[ -n "$creating" ]]; then sleep 12; residue=1; fi
-  for name in "$probe" "$server" "$mysql"; do
+  for name in "$probe" "$server" "$schema" "$mysql"; do
     if ! remaining="$(query container ls -aq --filter "name=^/${name}$")"; then residue=1; continue; fi
     if [[ -n "$remaining" ]]; then
       if ! owner="$(query container inspect --format '{{ index .Config.Labels "dw.conformance.php-replay" }}' "$name")"; then residue=1; continue; fi
@@ -72,6 +73,8 @@ cleanup() {
           docker rm -fv "$probe" >/dev/null || residue=1
         elif [[ "$name" == "$server" ]]; then
           docker rm -fv "$server" >/dev/null || residue=1
+        elif [[ "$name" == "$schema" ]]; then
+          docker rm -fv "$schema" >/dev/null || residue=1
         else
           docker rm -fv "$mysql" >/dev/null || residue=1
         fi
@@ -126,6 +129,35 @@ while (( SECONDS < deadline )); do
   sleep 1
 done
 test "$ready" = 1
+
+# Native 3.15 introduced the schema-bootstrap command. Use the published
+# Compose recipe so the long-lived server keeps its scoped MySQL account.
+native_minor="${DW_SERVER_VERSION#3.}"
+if (( 10#${native_minor%%.*} >= 15 )); then
+  creating="$schema"
+  docker run --rm --init --name "$schema" --label "$label" --network "$network" \
+    --cpus=1 --memory=768m --pids-limit=160 --cap-drop=ALL \
+    --security-opt=no-new-privileges --read-only --tmpfs /tmp:rw,mode=1777 \
+    -e DB_CONNECTION=mysql -e DB_HOST="$mysql" -e DB_PORT=3306 \
+    -e DB_DATABASE=durable_workflow -e DB_USERNAME=workflow -e DB_PASSWORD=workflow \
+    --entrypoint bash "$server_image" -euc '
+      if durable-workflow-server schema-bootstrap >/tmp/bootstrap.stdout 2>/tmp/bootstrap.stderr; then
+        exit 0
+      fi
+      if grep -Fxq native_child_checkpoint_trigger_privilege_required /tmp/bootstrap.stderr; then
+        durable-workflow-server schema-checkpoint-ddl
+      else
+        cat /tmp/bootstrap.stderr >&2
+        exit 1
+      fi
+    ' >"$result_dir/php-replay-schema-plan.sql" 2>"$result_dir/php-replay-schema.log"
+  creating=''
+  if [[ -s "$result_dir/php-replay-schema-plan.sql" ]]; then
+    timeout 60 docker exec -i -e MYSQL_PWD=php-replay-root "$mysql" mysql \
+      --protocol=TCP --host=127.0.0.1 --user=root --batch \
+      <"$result_dir/php-replay-schema-plan.sql" >>"$result_dir/php-replay-schema.log" 2>&1
+  fi
+fi
 creating="$server"
 docker create --name "$server" --label "$label" --network "$network" \
   --cpus=1 --memory=2g --pids-limit=512 --cap-drop=ALL \
