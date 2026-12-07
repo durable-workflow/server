@@ -54,7 +54,7 @@ where
         tx: &mut Transaction<'_, DB>,
         task_id: &str,
         body: Value,
-        check_session: bool,
+        read_only_status: bool,
     ) -> Result<(Value, bool)> {
         reject_fields(&body, &["activity_attempt_id", "lease_owner"])?;
         let attempt_id = text(&body, "activity_attempt_id")?;
@@ -143,7 +143,7 @@ where
                 let queue = DB::optional_string(&activity, "queue")?.unwrap_or_default();
                 let connection = DB::optional_string(&activity, "connection")?;
                 let (view, usable) = self.session_for_status(tx, session, &queue, connection.as_deref(), owner).await?;
-                if check_session && can_continue && !usable {
+                if read_only_status && can_continue && !usable {
                     (view, false, Some("worker_session_unavailable"))
                 } else {
                     (view, can_continue, reason)
@@ -160,6 +160,34 @@ where
             "run_status":run_status,"run_closed_reason":DB::optional_string(&run,"closed_reason")?,"run_closed_at":DB::optional_instant(&run,"closed_at")?.map(super::cooperative::timestamp),
             "activity_status":activity_status,"attempt_status":attempt_status,"task_status":task_status,
             "deadlines":super::activity_deadlines::deadlines_view::<DB>(&activity, None)?,"worker_session":worker_session,"protocol_version":super::WORKER_PROTOCOL_VERSION,"server_capabilities":super::store::capabilities()});
+        if read_only_status
+            && reason == Some("attempt_closed")
+            && attempt_status == "failed"
+            && task_status == "cancelled"
+        {
+            let events = Self::query(
+                "SELECT payload FROM workflow_history_events
+                 WHERE workflow_run_id=$1 AND workflow_task_id=$2
+                 AND event_type IN ('ActivityRetryScheduled','ActivityTimedOut') LIMIT 2",
+            )
+            .bind(&run_id)
+            .bind(task_id)
+            .fetch_all(&mut **tx)
+            .await?;
+            if let [event] = events.as_slice() {
+                let payload = DB::document_row(event, "payload")?;
+                let activity_id = DB::string(&activity, "id")?;
+                if payload["activity_execution_id"].as_str() == Some(activity_id.as_str())
+                    && payload["activity_attempt_id"].as_str() == Some(attempt_id)
+                    && let Some(
+                        kind @ ("schedule_to_start" | "start_to_close" | "schedule_to_close"
+                        | "heartbeat"),
+                    ) = payload["timeout_kind"].as_str()
+                {
+                    response["timeout_kind"] = json!(kind);
+                }
+            }
+        }
         // A cooperative request that reached this attempt shows its receipt.
         if cancel_requested
             && let Some(receipt) = Self::activity_cancellation_receipt(tx, &run, &DB::string(&activity, "id")?, attempt_id).await?

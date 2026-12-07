@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "87"
+  version: "88"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -4070,6 +4070,10 @@ components:
             can_continue: { type: boolean }
             cancel_requested: { type: boolean }
             reason: { type: [string, "null"] }
+            timeout_kind:
+              type: string
+              enum: [schedule_to_start, start_to_close, schedule_to_close, heartbeat]
+              description: Deadline kind from the recorded outcome for this exact closed activity attempt.
             heartbeat_recorded: { type: boolean, const: false }
             lease_expires_at: { type: [string, "null"], format: date-time }
             last_heartbeat_at: { type: [string, "null"], format: date-time }
