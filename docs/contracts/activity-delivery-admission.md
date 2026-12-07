@@ -41,3 +41,7 @@ Polls without the negotiated capability, existing admitted leases, local
 activities, worker-session activities, and inline continuation claims keep
 their current protocol. The workflow history vocabulary and shape stay
 unchanged.
+
+The separate [Avro JSON arguments profile](avro-json-activity-poll.md) defines
+the optional response representation for arguments on an eligible provisional
+activity poll.
