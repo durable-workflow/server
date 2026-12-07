@@ -7,6 +7,7 @@ use super::{Result, refuse, transaction::Transaction, workflow_turns::OpenTurn};
 
 pub(super) const READER_CAPABILITY: &str = "sdk_behavior_flags_reader";
 pub(super) const ACTIVATED: &str = "SdkBehaviorFlagsActivated";
+pub(super) const ORDINARY_CLAIM_REQUIRED: &str = "sdk_behavior_flags_require_workflow_claim";
 pub(super) const PROPOSAL: &str = "sdk_behavior_flags";
 pub(super) const EFFECTIVE: &str = "effective_sdk_behavior_flags";
 pub(super) const CLAIM_EFFECTIVE: &str = "_server_effective_sdk_behavior_flags";
@@ -37,7 +38,11 @@ pub(super) fn has_additions(body: &Value) -> bool {
 }
 
 pub(super) fn snapshot_contains_activation(history: &Value) -> bool {
-    history.as_array().is_some_and(|events| events.iter().any(|event| event["event_type"] == ACTIVATED))
+    history.as_array().is_some_and(|events| events_contain_activation(events))
+}
+
+pub(super) fn events_contain_activation(events: &[Value]) -> bool {
+    events.iter().any(|event| event["event_type"] == ACTIVATED)
 }
 
 pub(super) fn reader_supported(manifest: &Value) -> bool {

@@ -1716,7 +1716,7 @@ where
             .unwrap_or(0);
         let replay_cut = cutoff.unwrap_or(last);
         history.retain(|event| event["sequence"].as_i64().is_some_and(|sequence| sequence <= replay_cut));
-        let activated = history.iter().any(|event| event["event_type"] == super::sdk_behavior_flags::ACTIVATED);
+        let activated = super::sdk_behavior_flags::events_contain_activation(&history);
         if activated && !eligibility.flags {
             return Ok(QueryHistory::Incompatible);
         }

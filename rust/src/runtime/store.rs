@@ -5599,7 +5599,7 @@ where
         // Server #1181: after every write of the completion, before the claim
         // records the boundary the worker's cache then holds.
         let tail = match tail {
-            Some(request) => Some(Self::continuation_tail(
+            Some(request) => Some(self.continuation_tail(
                 &mut tx, &run_id, &DB::string(&task, "namespace")?, request.after_sequence,
             ).await?),
             None => None,

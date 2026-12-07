@@ -68,11 +68,16 @@ store_methods! {
     /// last write. It covers exactly the sequences up to the run's last one;
     /// anything else breaks the history invariant and rolls everything back.
     pub(super) async fn continuation_tail(
-        tx: &mut super::transaction::Transaction<'_, DB>, run_id: &str, namespace: &str, after_sequence: i64,
+        &self, tx: &mut super::transaction::Transaction<'_, DB>, run_id: &str, namespace: &str, after_sequence: i64,
     ) -> Result<Tail> {
         let run = Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1")
             .bind(run_id).fetch_one(&mut **tx).await?;
         let last_sequence = DB::number(&run, "last_history_sequence")?;
+        if self.workflow_turn_mode.sdk_behavior_flags_fixture()
+            && Self::has_sdk_behavior_activation_through(&mut **tx, run_id, last_sequence).await?
+        {
+            return Ok(Tail::Omitted { after_sequence, reason: UNAVAILABLE });
+        }
         let limit = i64::try_from(TAIL_MAX_EVENTS + 1).expect("bounded tail");
         let rows = Self::query("SELECT * FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 ORDER BY sequence LIMIT $3")
             .bind(run_id).bind(after_sequence).bind(limit).fetch_all(&mut **tx).await?;
@@ -101,8 +106,13 @@ store_methods! {
     /// A tail answered before, read again by its range for an exact retry.
     /// Committed events never change; a range retention pruned is unavailable.
     pub(super) async fn continuation_tail_range(
-        tx: &mut super::transaction::Transaction<'_, DB>, run_id: &str, namespace: &str, after_sequence: i64, last_sequence: i64,
+        &self, tx: &mut super::transaction::Transaction<'_, DB>, run_id: &str, namespace: &str, after_sequence: i64, last_sequence: i64,
     ) -> Result<Tail> {
+        if self.workflow_turn_mode.sdk_behavior_flags_fixture()
+            && Self::has_sdk_behavior_activation_through(&mut **tx, run_id, last_sequence).await?
+        {
+            return Ok(Tail::Omitted { after_sequence, reason: UNAVAILABLE });
+        }
         let rows = Self::query("SELECT * FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 ORDER BY sequence")
             .bind(run_id).bind(after_sequence).bind(last_sequence).fetch_all(&mut **tx).await?;
         let mut expected = after_sequence;

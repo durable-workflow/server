@@ -459,6 +459,7 @@ a stable machine string stored in the receipt.
 | `standalone_activity` | The run is a standalone activity host. | Process the carried workflow poll answer. |
 | `cancellation_requested` | The run has a cancellation request. | Process the carried workflow poll answer. Keep the cache. |
 | `parallel_group` | The completed activity belongs to a parallel group. | Process the carried workflow poll answer. Keep the cache. |
+| `sdk_behavior_flags_require_workflow_claim` | The run contains an SDK behavior flag activation. | Resume through an ordinary workflow claim with negotiated flag reader support. |
 | `pending_workflow_task` | The run already has a `ready` or `leased` workflow task, for example after a signal or a fired timer. | Process the carried workflow poll answer. Keep the cache. |
 | `pending_update` | The run has an accepted update or a pending or leased update validation task. | Process the carried workflow poll answer. Keep the cache. |
 | `history_changed` | `last_history_sequence` is not `through`, or the event at `through` has another ID. | Process the carried workflow poll answer. Keep the cache. Its suffix shows what changed. |
@@ -466,8 +467,11 @@ a stable machine string stored in the receipt.
 | `no_workflow_task` | The carrier was admitted but leased nothing, for example because the result resumed no task. | Nothing is leased. Continue polling. |
 | `dispatch_selected_other_task` | The carrier leased a task other than the resumed one. `claim_only` makes this a defensive case. | Process the carried workflow poll answer for the task it leased. |
 
-v1 reported several of these conditions as `history_changed`. v2 reports
-them separately so benchmark receipts show why a step declined.
+v1 reports several conditions, including a flag-bearing prefix at completion,
+as `history_changed`. Its history probe reports
+`sdk_behavior_flags_require_workflow_claim` and omits the history. v2 returns
+`tail_unavailable` when asked to seed a continuation cache from a flag-bearing
+history. These flag cases are covered by the SDK behavior flag fixture.
 
 For every decline, the activity result is recorded. The worker never resends
 the activity completion after a decline.

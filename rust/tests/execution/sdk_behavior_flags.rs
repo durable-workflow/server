@@ -7,7 +7,7 @@ const PROPOSAL: &str = "sdk_behavior_flags";
 const ACTIVATION: &str = "sdk_behavior_flags_activation";
 const ACTIVATED: &str = "SdkBehaviorFlagsActivated";
 
-async fn register(app: &Router, worker: &str, offers_reader: bool) -> Value {
+fn registration(worker: &str, offers_reader: bool) -> Value {
     let mut registration = json!({
         "worker_id":worker,"task_queue":"test","runtime":"php","supported_workflow_types":["echo"],
         "supported_activity_types":[],"capabilities":["cooperative_cancellation","workflow_updates","query_tasks","update_validation_tasks"],
@@ -27,7 +27,11 @@ async fn register(app: &Router, worker: &str, offers_reader: bool) -> Value {
     if offers_reader {
         registration["capability_manifest"][READER_CAPABILITY] = json!({"supported":true,"minimum_protocol_version":PROTOCOL});
     }
-    let (status, response) = request_protocol(app, "POST", "/api/worker/register", registration, "1.20").await;
+    registration
+}
+
+async fn register(app: &Router, worker: &str, offers_reader: bool) -> Value {
+    let (status, response) = request_protocol(app, "POST", "/api/worker/register", registration(worker, offers_reader), "1.20").await;
     assert_eq!(status, StatusCode::CREATED, "{response}");
     assert_eq!(response["protocol_version"], PROTOCOL);
     assert!(response["server_capabilities"].get(PROPOSAL).is_none(), "{response}");
@@ -397,6 +401,98 @@ async fn flagged_query_and_validation_require_a_reader_on_the_selected_protocol(
         let (status, result) = pending.await.unwrap();
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{result}");
         assert_eq!(result["update_status"], "rejected", "{result}");
+    }
+    drop(app);
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn flagged_activity_continuations_save_the_result_for_an_ordinary_workflow_claim() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_sdk_behavior_flags_fixture();
+    let app = router(runtime.clone());
+    let worker = "flagged-continuation-reader";
+    let mut body = registration(worker, true);
+    body["build_id"] = json!("flag-reader");
+    body["supported_activity_types"] = json!(["activity"]);
+    body["capabilities"].as_array_mut().unwrap().extend([json!("sticky_execution"), json!("sticky_history_suffix")]);
+    body["capability_manifest"]["sticky_execution"]["supported"] = json!(true);
+    body["capability_manifest"]["sticky_history_suffix"] = json!({"supported":true,"minimum_protocol_version":"1.18","version":1});
+    let (status, registered) = request_protocol(&app, "POST", "/api/worker/register", body, "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "{registered}");
+    assert_eq!(registered["server_capabilities"][READER_CAPABILITY]["supported"], true);
+
+    for version in [1, 2] {
+        let workflow = format!("flagged-continuation-{version}");
+        let run = start(&app, &workflow).await;
+        let first = claim(&app, poll_request(worker, &format!("{workflow}-first"))).await;
+        let sticky = |sequence: &Value| json!({"worker_id":worker,"workflow_id":run["workflow_id"],"run_id":run["run_id"],
+            "build_id":"flag-reader","ttl_seconds":60,"history_last_sequence":sequence});
+        let mut schedule = completion(&first, json!([{"type":"schedule_activity","activity_type":"activity",
+            "arguments":envelope(Payload::Array(vec![]))}]));
+        schedule[PROPOSAL] = json!(["go.selector-order"]);
+        schedule["sticky_cache"] = sticky(&first["history_last_sequence"]);
+        schedule["continuation_tail"] = json!({"version":2});
+        let (status, scheduled) = request_protocol(&app, "POST", &complete_path(&first), schedule, PROTOCOL).await;
+        assert_eq!(status, StatusCode::OK, "{scheduled}");
+        assert_eq!(scheduled["continuation_tail"], json!({"version":2,
+            "after_sequence":first["history_last_sequence"],"omitted":"tail_unavailable"}));
+
+        let (status, polled) = request_protocol(&app, "POST", "/api/worker/activity-tasks/poll",
+            poll_request(worker, &format!("{workflow}-activity")), "1.20").await;
+        assert_eq!(status, StatusCode::OK, "{polled}");
+        let activity = &polled["task"];
+        assert_eq!(activity["run_id"], run["run_id"], "{polled}");
+        let path = format!("/api/worker/activity-tasks/{}/continuation", activity["task_id"].as_str().unwrap());
+        let (status, history) = request_protocol(&app, "POST", &format!("{path}/history"),
+            json!({"lease_owner":worker,"activity_attempt_id":activity["activity_attempt_id"]}), "1.20").await;
+        assert_eq!(status, StatusCode::OK, "{history}");
+        assert_eq!(history["continuation"], json!({"version":1,"eligible":false,
+            "reason":"sdk_behavior_flags_require_workflow_claim"}));
+        assert!(history.get("history_events").is_none(), "{history}");
+
+        // Use the exact current boundary to distinguish the flag fence from
+        // an ordinary prefix mismatch.
+        let bundle = export(&app, &workflow, &run).await;
+        let boundary = bundle["history_events"].as_array().unwrap().last().unwrap();
+        assert!(boundary["id"].is_string(), "missing continuation boundary identity");
+        let mut body = json!({"lease_owner":worker,"activity_attempt_id":activity["activity_attempt_id"],
+            "result":envelope(Payload::Long(7)),
+            "workflow_poll":{"worker_id":worker,"task_queue":"test","timeout_seconds":0,"poll_request_id":format!("{workflow}-fallback")},
+            "continuation":{"version":version,"history_through_sequence":boundary["sequence"],"history_last_event_id":boundary["id"],
+                "commands":[{"type":"start_timer","delay_seconds":3600}]}});
+        if version == 2 {
+            body["continuation"]["sticky_cache"] = sticky(&boundary["sequence"]);
+            body["activity_poll"] = poll_request(worker, &format!("{workflow}-speculative-activity"));
+            body["activity_poll"]["timeout_seconds"] = json!(0);
+        }
+        let (status, result) = request_protocol(&app, "POST", &format!("{path}/complete"), body.clone(), "1.20").await;
+        assert_eq!(status, StatusCode::OK, "v{version}: {}", result["reason"]);
+        let reason = if version == 1 { "history_changed" } else { "sdk_behavior_flags_require_workflow_claim" };
+        assert_eq!(result["continuation"], json!({"version":version,"outcome":"declined","reason":reason}), "{result}");
+        assert_eq!(result["recorded"], true, "{result}");
+        assert_ne!(result["workflow_poll"]["leased"], true, "{result}");
+        assert!(result.get("continuation_tail").is_none(), "{result}");
+        let after = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let events = after.as_array().unwrap();
+        assert_eq!(events.iter().filter(|event| event["event_type"] == "ActivityCompleted").count(), 1, "{after}");
+        assert!(!events.iter().any(|event| event["event_type"] == "TimerScheduled"), "{after}");
+
+        let (status, retry) = request_protocol(&app, "POST", &format!("{path}/complete"), body, "1.20").await;
+        assert_eq!(status, StatusCode::OK, "{retry}");
+        assert_eq!(retry["continuation"], result["continuation"], "{retry}");
+        assert_eq!(retry["recorded"], false, "{retry}");
+        assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, after);
+
+        let next = claim(&app, poll_request(worker, &format!("{workflow}-ordinary"))).await;
+        assert_eq!(next["task_id"], result["next_task_id"], "{next}");
+        assert_eq!(next[EFFECTIVE], json!(["go.selector-order"]));
+        assert_eq!(next["workflow_task_turn"]["turn_sequence"], 2);
+        let complete = completion(&next, json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}]));
+        let (status, done) = request_protocol(&app, "POST", &complete_path(&next), complete, PROTOCOL).await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_eq!(done["run_status"], "completed");
     }
     drop(app);
     runtime.close().await;
