@@ -69,7 +69,7 @@ qualification before attempting that migration.
 ## Native trace origins and command links
 
 An authenticated Native runtime with `DW_OBSERVABILITY_CONTEXT_ENABLED=true`
-advertises the `start`, `signal`, `update`, and `cancel` operations and the `workflow` claim type in
+advertises the `start`, `signal`, `update`, and `cancel` operations and its supported claim types in
 `worker_protocol.server_capabilities.observability_context`. The flag defaults
 to off. A client sends the same version 1 `observability_context` envelope
 on workflow start, signal, update, and cooperative `request-cancellation` requests.
@@ -85,6 +85,14 @@ the start's `traceparent`. Native checks the live run, task, lease owner,
 attempt, expiry, and registration incarnation before projecting it. Repeating
 an authorized poll projects the origin again from the run, independently of
 the cached business response.
+
+When `claim_types` includes `activity`, the same header and token opt in to
+the origin on `POST /api/worker/activity-tasks/poll`. The claim records the
+granting incarnation at acquisition. A retry projects the origin only while
+the exact activity attempt or provisional delivery and its registration are
+live. A retry cannot add opt-in to an earlier claim. The final response check
+runs after optional argument encoding, and the whole reply must fit the
+configured payload ceiling including capabilities-digest metadata.
 
 Native stores the origin with the newly admitted run in its start transaction.
 It retains the original origin when a start returns an existing run. The

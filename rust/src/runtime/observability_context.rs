@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use super::worker_sessions::incarnation_digest;
 
 pub(super) const FIELD: &str = "observability_context";
+pub(super) const ACTIVITY_GRANT: &str = "trace_incarnation_digest";
 pub(super) const LINKS_FIELD: &str = "observability_links";
 pub(super) const POLL_HEADER: &str = "x-durable-workflow-observability-context";
 const SCHEMA: &str = "durable-workflow.trace-context";
@@ -16,7 +17,7 @@ const MAX_CONTEXT_BYTES: usize = 4096;
 pub(super) fn capability() -> Value {
     json!({"supported": true, "schema": SCHEMA, "version": 1,
         "max_context_bytes": MAX_CONTEXT_BYTES, "carrier_fields": ["traceparent"],
-        "operations": ["start", "signal", "update", "cancel"], "claim_types": ["workflow"], "poll_header": POLL_HEADER,
+        "operations": ["start", "signal", "update", "cancel"], "claim_types": ["workflow", "activity"], "poll_header": POLL_HEADER,
         "links_schema": LINKS_SCHEMA, "link_kinds": ["command"], "max_links": 1, "max_links_bytes": MAX_CONTEXT_BYTES,
         "poll_header_value": "1", "registration_token_required": true})
 }
@@ -25,13 +26,13 @@ pub(super) fn take(body: &mut Value) -> Option<Value> {
     body.as_object_mut()?.remove(FIELD)
 }
 
-pub(super) fn poll_registration(headers: &HeaderMap, body: &Value) -> Option<String> {
+pub(super) fn poll_registration<'a>(headers: &HeaderMap, body: &'a Value) -> Option<&'a str> {
     let mut requested = headers.get_all(POLL_HEADER).iter();
     if requested.next()?.as_bytes() != b"1" || requested.next().is_some() {
         return None;
     }
     let token = body["registration_token"].as_str()?;
-    (token.len() == 32 && token.as_bytes().iter().all(lower_hex)).then(|| token.to_owned())
+    (token.len() == 32 && token.as_bytes().iter().all(lower_hex)).then_some(token)
 }
 
 pub(super) struct WorkflowLease<'a> {
@@ -142,7 +143,7 @@ store_methods! {
         tx: &mut super::transaction::Transaction<'_, DB>, task_id: &str, attempt: i64,
         run_id: &str, workflow_id: &str, payload: &Value, cancellation: Option<&Value>,
     ) -> super::Result<()> {
-        let Some(digest) = tx.command_trace_grant.clone() else { return Ok(()); };
+        let Some(digest) = tx.trace_grant.clone() else { return Ok(()); };
         // A pending cancellation takes priority when another command already
         // supplied the task. The claim can carry one command link.
         if let Some(command) = cancellation.and_then(pending_cancellation_command) {

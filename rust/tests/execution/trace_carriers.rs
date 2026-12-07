@@ -216,7 +216,7 @@ async fn only_an_opted_in_live_workflow_claim_projects_the_persisted_start_paren
     let profile = &info["worker_protocol"]["server_capabilities"]["observability_context"];
     assert_eq!(profile["schema"], "durable-workflow.trace-context");
     assert_eq!(profile["operations"], json!(["start", "signal", "update", "cancel"]));
-    assert_eq!(profile["claim_types"], json!(["workflow"]));
+    assert_eq!(profile["claim_types"], json!(["workflow", "activity"]));
     assert_eq!(profile["links_schema"], "durable-workflow.trace-links");
     let info = request(&disabled, "GET", "/api/cluster/info", Value::Null).await.1;
     assert!(info["worker_protocol"]["server_capabilities"].get("observability_context").is_none());

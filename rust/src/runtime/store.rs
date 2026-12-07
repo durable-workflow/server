@@ -2941,7 +2941,7 @@ where
                     let claimed = if !current {
                         Err(super::worker_poll_fence::stale_claim())
                     } else if ready || self.poll_sweeps.is_due(super::poll_sweeps::Kind::Receipts, self.poll_sweep_config.interval) {
-                        self.claim(&body, kind, protocol_version, page, None, Some(fence), claim_until, None).await
+                        self.claim(&body, kind, protocol_version, page, None, Some(fence), claim_until, trace_registration).await
                     } else {
                         Ok(None)
                     };
@@ -3262,7 +3262,7 @@ where
             None => None,
         };
         tx.activity_delivery_admission = kind == "activity" && registration.is_some();
-        tx.command_trace_grant = super::observability_context::granting_incarnation_digest(fence, trace_registration);
+        tx.trace_grant = super::observability_context::granting_incarnation_digest(fence, trace_registration);
         let claimed = self.claim_with_registration(&mut tx, body, kind, protocol_version, page, poll_request, registration).await?;
         tx.commit().await?;
         Ok(claimed)
@@ -3317,7 +3317,7 @@ where
             };
             Some(row)
         } else { None };
-        tx.command_trace_grant = super::observability_context::granting_incarnation_digest(fence, trace_registration);
+        tx.trace_grant = super::observability_context::granting_incarnation_digest(fence, trace_registration);
         let saved = tx.poll_savepoint().await?;
         let claimed = match self.claim_with_registration(&mut tx, body, kind, protocol_version, page, Some(request), registration).await {
             Ok(claimed) => {
@@ -4015,6 +4015,9 @@ where
                     "capabilities":DB::optional_document_row(&worker,"capabilities")?.unwrap_or(json!([])),
                     "updated_at":DB::instant(&worker,"updated_at")?,"last_heartbeat_at":DB::instant(&worker,"last_heartbeat_at")?,
                     "task_id":task_id,"run_id":run_id,"lease_owner":worker_id,"attempt":attempt});
+            }
+            if kind == "activity" && let Some(grant) = &tx.trace_grant {
+                task_payload[super::cooperative::CLAIM_KEY][super::observability_context::ACTIVITY_GRANT] = json!(grant);
             }
             if kind == "workflow" && task_payload["resume_source_kind"] == "workflow_signal"
                 && let Some(name) = task_payload["signal_name"].as_str()
