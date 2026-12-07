@@ -102,12 +102,12 @@ def api(env, path, data=None):
         return response.read()
 
 
-def wait_for_server(env):
+def wait_for_server(env, expected_version):
     deadline = time.monotonic() + 45
     while time.monotonic() < deadline:
         try:
             info = json.loads(api(env, "/api/cluster/info"))
-            check(info.get("version") == SERVER_VERSION, "unexpected Native Server version")
+            check(info.get("version") == expected_version, "unexpected Native Server version")
             return
         except OSError:
             time.sleep(0.5)
@@ -125,7 +125,10 @@ def result_directory(description):
     return result
 
 
-def run_published_fixture(result, fixture, versions, qualify, package="."):
+def run_published_fixture(
+    result, fixture, versions, qualify, package=".", *,
+    server_image=SERVER, server_version=SERVER_VERSION, server_revision=SERVER_REVISION,
+):
     scope = os.environ.get("DW_JOB_RESOURCE_PREFIX", "")
     check(not scope or re.fullmatch(r"[A-Za-z0-9_.-]{1,54}", scope), "invalid Docker resource scope")
     name = f"server-go-{fixture}-{scope + '-' if scope else ''}{secrets.token_hex(4)}"
@@ -143,15 +146,15 @@ def run_published_fixture(result, fixture, versions, qualify, package="."):
                 "--tmpfs", "/tmp:mode=1777,size=64m",
                 "-e", "DB_CONNECTION=sqlite", "-e", "DW_BIND_ADDRESS=0.0.0.0:8080",
                 "-e", "DW_AUTH_DRIVER=token", "-e", "DW_AUTH_TOKEN",
-                "-e", "DW_WORKFLOW_TURN_ENROLLMENT=1", SERVER, detached=True, env=env,
+                "-e", "DW_WORKFLOW_TURN_ENROLLMENT=1", server_image, detached=True, env=env,
             )
             env["DW_ENDPOINT"] = "http://" + command("docker", "port", server, "8080/tcp")
-            wait_for_server(env)
+            wait_for_server(env, server_version)
             revision = command(
-                "docker", "image", "inspect", SERVER, "--format",
+                "docker", "image", "inspect", server_image, "--format",
                 '{{index .Config.Labels "org.opencontainers.image.revision"}}',
             )
-            check(revision == SERVER_REVISION, "unexpected Native Server source revision")
+            check(revision == server_revision, "unexpected Native Server source revision")
             outcomes = qualify(name, root, result, env)
         finally:
             cleanup(name)
@@ -159,7 +162,7 @@ def run_published_fixture(result, fixture, versions, qualify, package="."):
     receipt = {
         "fixture": f"go-{fixture}", "started_at": started,
         "finished_at": datetime.now(timezone.utc).isoformat(), "platform": "linux/amd64",
-        "server": {"image": SERVER, "version": SERVER_VERSION, "revision": SERVER_REVISION},
+        "server": {"image": server_image, "version": server_version, "revision": server_revision},
         "builder_image": GO, "installed": installed, "cleanup": "pass", **outcomes,
     }
     (result / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")

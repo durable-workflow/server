@@ -6,5 +6,7 @@ go.durable-workflow.com/sdk v0.8.0 h1:t9w4rmkKsTOgjs4MPN6mJ6xguKUDA6RmgjRZ2CMuOL
 go.durable-workflow.com/sdk v0.8.0/go.mod h1:Bt7+2PutRA/Oj/BwNfm8UJm9jr/SwIaatTJGzqqRu6g=
 go.durable-workflow.com/sdk v0.8.1 h1:7B7deRNHNJP1jTANVIN5wnqAFsN/dvs0O6LrIB2zTco=
 go.durable-workflow.com/sdk v0.8.1/go.mod h1:Bt7+2PutRA/Oj/BwNfm8UJm9jr/SwIaatTJGzqqRu6g=
+go.durable-workflow.com/sdk v0.13.0 h1:5qa/SO4eK0KQ9fwpmMJL7IYlVSwe3NKyZ3wV7kBHnbY=
+go.durable-workflow.com/sdk v0.13.0/go.mod h1:Bt7+2PutRA/Oj/BwNfm8UJm9jr/SwIaatTJGzqqRu6g=
 go.durable-workflow.com/sdk v0.14.0 h1:QqORSgwnm1gseXyyy1kC45ZiMqe1gRfaz3NyhNZxyyQ=
 go.durable-workflow.com/sdk v0.14.0/go.mod h1:Bt7+2PutRA/Oj/BwNfm8UJm9jr/SwIaatTJGzqqRu6g=
