@@ -243,7 +243,7 @@ readers, and the shared golden-history corpus are tracked in
 
 ### Published Go retained history reader
 
-Run the installed Go v0.8.1 reader against the retained PHP SDK 3.47.0,
+Run the installed Go v0.14.0 reader against the retained PHP SDK 3.47.0,
 Python SDK 2.39.0, and Rust SDK 5.6.0 activity, signal, condition timeout,
 and update histories. The runner also covers PHP SDK and Rust SDK saga
 compensation and embedded PHP Workflow 2.49.0 activity and signal histories.
@@ -262,6 +262,11 @@ All sixteen retained histories must replay to their recorded outcomes. Go
 predicates bind to the recorded condition occurrences and fingerprints. The
 PHP and Python activity cases verify that replay without the binding rejects
 the foreign condition identity.
+
+The Go v0.14.0 release also includes installed replay of all six embedded PHP
+histories, the three standalone version markers, and the Python compensation
+saga. These checks and the Server reader cover 24 distinct retained histories
+with the same Go module checksum and source revision. [Go v0.14.0 replay evidence](https://github.com/durable-workflow/sdk-go/releases/tag/v0.14.0)
 
 The earlier [Go v0.4.0 baseline](https://github.com/durable-workflow/server/pull/1573)
 recorded the typed clock refusals for the PHP and Python activity exports.

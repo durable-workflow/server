@@ -13,9 +13,9 @@ That focus requires --result-dir and emits php-replay-shard.json plus the
 original PHP runtime evidence, without claiming a three-SDK aggregate result.
 Use --focus go-version-marker with an empty --result-dir for the published Go
 upgrade and rollback fixture. It emits portable histories and a receipt.
-Use --focus go-activity-reader with an empty --result-dir for the installed
-Go reader baseline. A successful run reproduces the retained Rust pass and
-the recorded PHP and Python refusals.
+Use --focus go-activity-reader with an empty --result-dir for the public Go
+reader. It replays the retained PHP, Python, and Rust histories and the fresh
+Native control, and checks the PHP and Python condition bindings.
 
 The runner writes these files to the result directory:
   pins.json
