@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {expectedFor} from './native-divergences.mjs';
+import {expectedFor, nativeDivergence} from './native-divergences.mjs';
 
 // Reviewed workflow-task cancellation scopes (CancellationScopeController over
 // Workflow 2.10's portable scope opening and delivery), with the scope
@@ -48,6 +48,12 @@ export function checkCancellationScopes(fixture, observation, workflowId, target
   }
   // Native's own-close timer cancellation is the named divergence
   // run-close-settles-open-work (Server #1193).
+  if (nativeDivergence(target, 'run-close-settles-open-work')) {
+    const history = actual.scope_checkpoints?.history;
+    const closedTimer = Array.isArray(history) && history.find(event => event?.event_type === 'TimerCancelled');
+    // The millisecond clock serializes an exact second without fractional digits.
+    if (closedTimer?.payload?.cancelled_at === '{time:Z0}') closedTimer.payload.cancelled_at = '{time:Z3}';
+  }
   for (const [step, expected] of Object.entries(expectedFor(definition, target))) {
     assert.deepStrictEqual(actual[step], expected, `cancellation scopes ${step}`);
   }

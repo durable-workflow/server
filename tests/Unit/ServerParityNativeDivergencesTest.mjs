@@ -66,4 +66,12 @@ test('cancellation scopes: the native scope checkpoints pass only for the native
   assert.deepStrictEqual(checkCancellationScopes(scopes, observation(native), id, 'rust'), {scope: 'cancellation_scopes'});
   assert.throws(() => checkCancellationScopes(scopes, observation(native), id, 'php'));
   assert.throws(() => checkCancellationScopes(scopes, observation(structuredClone(recordedScopes)), id, 'rust'));
+
+  const timer = native.scope_checkpoints.history.find(event => event.event_type === 'TimerCancelled');
+  timer.payload.cancelled_at = '{time:Z0}';
+  assert.deepStrictEqual(checkCancellationScopes(scopes, observation(native), id, 'rust'), {scope: 'cancellation_scopes'});
+  assert.throws(() => checkCancellationScopes(scopes, observation(native), id, 'php'), /scope_checkpoints/);
+
+  timer.payload.fire_at = '{time:Z0}';
+  assert.throws(() => checkCancellationScopes(scopes, observation(native), id, 'rust'), /scope_checkpoints/);
 });
