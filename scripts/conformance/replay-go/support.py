@@ -71,8 +71,6 @@ def build(root, name, versions, package):
             target = project / source.relative_to(HERE)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
-        module = project / "go.mod"
-        module.write_text(module.read_text().replace(f"{SDK} v0.8.1", f"{SDK} {version}"))
         executable = f"/build/{version}/fixture"
         build_info = docker_run(
             name, "--user", f"{os.getuid()}:{os.getgid()}",
@@ -81,8 +79,8 @@ def build(root, name, versions, package):
             "-e", "GOTOOLCHAIN=local", "-e", "GOENV=off", "-e", "CGO_ENABLED=0",
             "-e", "GOPROXY=https://proxy.golang.org", "-e", "GOSUMDB=sum.golang.org",
             GO, "sh", "-ec",
-            'go build -mod=readonly -p=2 -trimpath -o "$1" "$2"; go version -m "$1"',
-            "build", executable, package, role="build", timeout=240,
+            'go mod edit -require="$3"; go build -mod=readonly -p=2 -trimpath -o "$1" "$2"; go version -m "$1"',
+            "build", executable, package, f"{SDK}@{version}", role="build", timeout=240,
         )
         toolchain = build_info.splitlines()[0].split()[-1]
         expected = next(line.split()[-1] for line in sums if line.startswith(f"{SDK} {version} "))

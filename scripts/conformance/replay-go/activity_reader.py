@@ -6,9 +6,10 @@ import json
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
-from support import GO, api, check, command, docker_run, mount, result_directory, run_published_fixture
+from support import GO, SDK, api, check, command, docker_run, mount, result_directory, run_published_fixture
 
-READER = "v0.8.1"
+READER = "v0.14.0"
+READER_REVISION = "85a5668a4f68b478d9593b3a27a4f6a634fd77e4"
 PHP_SERVER = (
     "durableworkflow/server:2.11.8@"
     "sha256:3848d5d5cd1b23bd2881e3fdecea64cc44b72e6fb812e577c2db6d0872d065dd"
@@ -135,6 +136,12 @@ def retained_case(name, binary, result, env, family, language):
 
 
 def qualify(name, root, result, env):
+    with urlopen(f"https://proxy.golang.org/{SDK}/@v/{READER}.info", timeout=15) as response:
+        module = json.load(response)
+    origin = module.get("Origin", {})
+    check(module.get("Version") == READER and origin.get("Hash") == READER_REVISION
+          and origin.get("Ref") == f"refs/tags/{READER}",
+          "public Go module revision differs from the pinned release")
     binary = root / READER / "fixture"
     cases = [retained_case(name, binary, result, env, family, language)
              for family, (_, digests) in FAMILIES.items() for language in digests]
@@ -152,7 +159,7 @@ def qualify(name, root, result, env):
           "offline replay failed for the fresh Native control")
 
     return {
-        "verdict": "pass", "corpus_revision": CORPUS,
+        "verdict": "pass", "corpus_revision": CORPUS, "reader_source_revision": READER_REVISION,
         "cases": cases, "native_control": {"run_id": run, "schema_version": 3,
                                           "export_sha256": hashlib.sha256(raw).hexdigest(),
                                           "offline_replay": "pass"},
