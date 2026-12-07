@@ -475,6 +475,10 @@ async fn assert_signal_checkpoint(clocked: bool, declared: bool, track_turns: bo
         ]));
         assert_eq!(tracked["history_events"][(application["sequence"].as_u64().unwrap() - 1) as usize]["type"], application_kind);
         assert_eq!(tracked["integrity"]["checksum"], super::history_export::checksum(&tracked));
+        if let Some(path) = std::env::var_os("DW_GENERAL_TRACKED_FIXTURE_DIR") {
+            let filename = if declared { "declared-signal.json" } else { "condition-signal.json" };
+            std::fs::write(std::path::Path::new(&path).join(filename), serde_json::to_vec(&tracked).unwrap()).unwrap();
+        }
         let (_, repeated) = request(&app, "GET", &tracked_export_path, Value::Null).await;
         assert_eq!(repeated["dedupe_key"], tracked["dedupe_key"]);
     } else {
