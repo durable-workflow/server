@@ -331,8 +331,12 @@ impl Runtime {
         self
     }
 
+    pub(super) fn avro_json_activity_poll_enabled(&self) -> bool {
+        self.avro_json_activity_poll && !self.auth.anonymous
+    }
+
     pub(super) fn activity_poll_avro_json_token<'a>(&self, body: &'a Value) -> Option<&'a str> {
-        (self.avro_json_activity_poll && !self.auth.anonymous)
+        self.avro_json_activity_poll_enabled()
             .then(|| super::avro_json_egress::registration_token(body))
             .flatten()
     }
@@ -2340,7 +2344,6 @@ impl Runtime {
     }
     #[cfg(test)]
     delegate!(poll(body: Value, kind: &'static str, protocol_version: &str) -> Result<Value>);
-    delegate!(poll_with_pages(body: Value, kind: &'static str, protocol_version: &str, pages: super::history_pages::HistoryPages, default_wait: u64) -> Result<Value>);
     delegate!(poll_with_trace_registration(body: Value, kind: &'static str, protocol_version: &str, pages: super::history_pages::HistoryPages, default_wait: u64, trace_registration: Option<&str>) -> Result<Value>);
     delegate!(create_worker_session(body: Value, protocol: &str) -> Result<super::worker_sessions::Answer>);
     delegate!(heartbeat_worker_session(session_id: &str, body: Value, protocol: &str) -> Result<super::worker_sessions::Answer>);

@@ -193,7 +193,11 @@ async fn origin_poll(app: &Router, id: &str, registration: &Value, opt_in: bool,
 }
 
 async fn trace_poll(app: &Router, body: Value, opt_in: bool, protocol: &str) -> (StatusCode, Value) {
-    let mut poll = Request::builder().method("POST").uri("/api/worker/workflow-tasks/poll")
+    trace_poll_path(app, "/api/worker/workflow-tasks/poll", body, opt_in, protocol).await
+}
+
+async fn trace_poll_path(app: &Router, path: &str, body: Value, opt_in: bool, protocol: &str) -> (StatusCode, Value) {
+    let mut poll = Request::builder().method("POST").uri(path)
         .header("authorization", "Bearer test-token")
         .header("content-type", "application/json")
         .header("x-durable-workflow-protocol-version", protocol);
@@ -516,6 +520,128 @@ async fn a_pending_cancellation_gets_its_own_link_on_a_new_lease() {
             assert!(!text.contains(excluded), "leaked into {suffix}");
         }
     }
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn provisional_activity_origin_and_avro_json_preserve_the_binary_receipt() {
+    const ACTIVITY_POLL: &str = "/api/worker/activity-tasks/poll";
+    let database = TestDatabase::new().await;
+    let runtime = database
+        .open()
+        .await
+        .unwrap()
+        .with_avro_json_activity_poll(true)
+        .with_observability_context(true);
+    let app = router(runtime.clone());
+    let (status, worker) = request_protocol(
+        &app,
+        "POST",
+        "/api/worker/register",
+        json!({"worker_id":"worker","task_queue":"test","runtime":"rust",
+            "supported_workflow_types":["echo"],"supported_activity_types":["act"],
+            "capabilities":["activity_delivery_release_v1","avro_json_activity_arguments_v1"]}),
+        "1.20",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{worker}");
+    let start = traced(
+        json!({"workflow_id":"activity-origin","workflow_type":"echo",
+        "task_queue":"test","input":envelope(Payload::Array(vec![]))}),
+    );
+    let parent = start["observability_context"]["carrier"]["traceparent"].clone();
+    let (status, started) = request(&app, "POST", "/api/workflows", start).await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let workflow = poll(&app, "worker", "workflow").await;
+    let arguments = envelope(Payload::Array(vec![Payload::Long(i64::MAX)]));
+    let command = json!({"type":"schedule_activity","activity_type":"act",
+        "arguments":arguments,"schedule_to_start_timeout":600});
+    assert_eq!(
+        finish_task(&app, &workflow, json!([command])).await.0,
+        StatusCode::OK
+    );
+    let body = json!({"worker_id":"worker","task_queue":"test","timeout_seconds":0,
+        "poll_request_id":"activity-origin","registration_token":worker["registration_token"]});
+    let (status, projected) =
+        trace_poll_path(&app, ACTIVITY_POLL, body.clone(), true, "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{projected}");
+    let task = &projected["task"];
+    let origin = &task["observability_context"];
+    assert_eq!(origin["carrier"]["traceparent"], parent);
+    assert!(origin["carrier"].get("baggage").is_none());
+    assert_eq!(task["admission_required"], true);
+    assert_eq!(task["arguments"]["codec"], "avro-json");
+    let round_trip = ValueCodec::new()
+        .unwrap()
+        .transcode_avro_json(
+            &serde_json::to_vec(&task["arguments"]["value"]).unwrap(),
+            32 * 1024,
+        )
+        .unwrap();
+    assert_eq!(Some(round_trip.as_str()), arguments["blob"].as_str());
+
+    let binary = router(runtime.clone().with_avro_json_activity_poll(false));
+    let (status, fallback) =
+        trace_poll_path(&binary, ACTIVITY_POLL, body.clone(), true, "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{fallback}");
+    let mut expected = task.clone();
+    expected["arguments"] = arguments.clone();
+    assert_eq!(fallback["task"], expected);
+    let (status, untraced) =
+        trace_poll_path(&binary, ACTIVITY_POLL, body.clone(), false, "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{untraced}");
+    expected
+        .as_object_mut()
+        .unwrap()
+        .remove("observability_context");
+    assert_eq!(untraced["task"], expected);
+    let rows = text_rows(
+        &database,
+        "SELECT request_id,response FROM dw_poll_receipts WHERE kind='activity'",
+        "SELECT request_id,response::text FROM dw_poll_receipts WHERE kind='activity'",
+        "SELECT request_id,CAST(response AS CHAR) FROM dw_poll_receipts WHERE kind='activity'",
+    )
+    .await;
+    let [(id, receipt)] = rows.as_slice() else {
+        panic!("expected one activity poll receipt");
+    };
+    assert_eq!(id, "activity-origin");
+    assert_eq!(serde_json::from_str::<Value>(receipt).unwrap(), expected);
+
+    let path = format!(
+        "/api/worker/activity-tasks/{}/admit",
+        task["task_id"].as_str().unwrap()
+    );
+    let (status, admitted) = request_protocol(
+        &app,
+        "POST",
+        &path,
+        json!({"lease_owner":task["lease_owner"],"activity_attempt_id":task["activity_attempt_id"],
+            "registration_token":worker["registration_token"]}),
+        "1.20",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{admitted}");
+    let (status, after_admission) = trace_poll_path(&app, ACTIVITY_POLL, body, true, "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{after_admission}");
+    assert_eq!(after_admission["task"], expected);
+    let history = format!(
+        "/api/workflows/activity-origin/runs/{}/history",
+        started["run_id"].as_str().unwrap()
+    );
+    for path in [history.clone(), format!("{history}/export")] {
+        let (status, visible) = request(&app, "GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{visible}");
+        let encoded = visible.to_string();
+        assert!(
+            !encoded.contains(TRACE_ID)
+                && !encoded.contains("observability_context")
+                && !encoded.contains("avro-json")
+        );
+    }
+    drop(binary);
+    drop(app);
     runtime.close().await;
     database.remove().await;
 }

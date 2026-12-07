@@ -2812,6 +2812,7 @@ where
     /// A workflow or activity poll, with the configured history page sizes.
     /// A poll that names no `timeout_seconds` waits `default_wait` seconds,
     /// as PHP's `LongPoller` waits DW_WORKER_POLL_TIMEOUT.
+    #[cfg(test)]
     pub(crate) async fn poll_with_pages(
         &self,
         body: Value,

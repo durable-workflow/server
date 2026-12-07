@@ -16,8 +16,8 @@ X-Durable-Workflow-Server-Capabilities-Digest: <digest>|none
 ```
 
 on worker-plane requests. The value is the digest of the capabilities the
-worker holds, or `none` if it holds none yet. A request without the header gets
-exactly the same bytes as before.
+worker holds, or `none` if it holds none yet. A request without the header
+receives the full capabilities objects.
 
 ## Answer
 
