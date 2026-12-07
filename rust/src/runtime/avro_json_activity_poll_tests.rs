@@ -37,6 +37,7 @@ async fn activity_poll_fixture() {
     assert_eq!(payload_limits::max_payload_bytes(), HTTP_BUDGET);
     qualification_and_legacy_fallback().await;
     response_budget_and_digest_fallback().await;
+    trace_and_argument_projections_share_the_capability_budget().await;
 }
 
 #[tokio::test]
@@ -606,5 +607,83 @@ async fn response_budget_and_digest_fallback() {
     let edge = schedule(&runtime, "edge-work", just_over).await;
     let edge_reply = poll(&fixture, "edge1", Some(&token), None).await.json();
     assert_eq!(arguments(&edge_reply), &edge);
+    runtime.close().await;
+}
+
+async fn trace_and_argument_projections_share_the_capability_budget() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = open(&directory)
+        .await
+        .with_observability_context(true)
+        .with_avro_json_activity_poll(true);
+    let app = router(runtime.clone());
+    let token = register(&app, true).await;
+    schedule_with_origin(&runtime, "trace-tiny", 8, Some(PARENT)).await;
+    let small = trace_poll(&app, "tiny", &token).await;
+    let tagged = poll_with_trace(&app, "tiny", Some(&token), Some("none"), true).await;
+    let tagged_task = tagged.json()["task"].clone();
+    assert_eq!(
+        tagged_task["observability_context"],
+        observability_context::envelope(PARENT)
+    );
+    assert_eq!(tagged_task["arguments"]["codec"], "avro-json");
+    let digest_growth = tagged.bytes.len() - small.bytes.len();
+    assert!(digest_growth >= 16);
+
+    // Avro JSON with the origin fits without the digest member; the same
+    // argument representation still fits after dropping only the origin.
+    let fixed_bytes = small.bytes.len() - 8 * 6;
+    let expanded_bytes = (HTTP_BUDGET - digest_growth / 2 - fixed_bytes) / 6;
+    let binary = schedule_with_origin(&runtime, "trace-near", expanded_bytes, Some(PARENT)).await;
+    let projected = trace_poll(&app, "near", &token).await;
+    let task = projected.json()["task"].clone();
+    assert_eq!(task["arguments"]["codec"], "avro-json");
+    assert_eq!(
+        task["observability_context"],
+        observability_context::envelope(PARENT)
+    );
+    assert!(projected.bytes.len() <= HTTP_BUDGET);
+    assert!(projected.bytes.len() + digest_growth > HTTP_BUDGET);
+
+    let tagged = poll_with_trace(&app, "near", Some(&token), Some("none"), true).await;
+    let tagged_body = tagged.json();
+    assert_eq!(tagged_body["task"]["arguments"], task["arguments"]);
+    assert_eq!(
+        tagged_body["task"]["activity_attempt_id"],
+        task["activity_attempt_id"]
+    );
+    assert!(tagged_body["task"].get("observability_context").is_none());
+    assert_eq!(
+        tagged_body["server_capabilities"]["digest"].as_str(),
+        tagged.headers[capabilities_digest::HEADER].to_str().ok()
+    );
+    assert!(tagged.bytes.len() <= HTTP_BUDGET);
+
+    // When the inline limit forces binary arguments, the smaller response
+    // can still return the independently negotiated origin and digest.
+    let binary_only = router(
+        runtime
+            .clone()
+            .with_structural_limits(super::StructuralLimits {
+                payload_bytes: Some(64),
+                ..Default::default()
+            }),
+    );
+    let fallback = poll_with_trace(&binary_only, "near", Some(&token), Some("none"), true).await;
+    let fallback_body = fallback.json();
+    assert_eq!(fallback_body["task"]["arguments"], binary);
+    assert_eq!(
+        fallback_body["task"]["observability_context"],
+        observability_context::envelope(PARENT)
+    );
+    assert_eq!(
+        fallback_body["task"]["activity_attempt_id"],
+        task["activity_attempt_id"]
+    );
+    assert_eq!(
+        fallback_body["server_capabilities"]["digest"].as_str(),
+        fallback.headers[capabilities_digest::HEADER].to_str().ok()
+    );
+    assert!(fallback.bytes.len() <= HTTP_BUDGET);
     runtime.close().await;
 }
