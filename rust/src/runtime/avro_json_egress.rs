@@ -518,8 +518,8 @@ mod tests {
                 "UPDATE workflow_worker_registrations SET task_queue='egress'",
             ),
             (
-                "UPDATE dw_worker_registration_incarnations SET status='deregistered'",
-                "UPDATE dw_worker_registration_incarnations SET status='active'",
+                "UPDATE dw_worker_registration_incarnations SET status='deregistered',finished_at=CURRENT_TIMESTAMP,recovered_workflow_task_count=0",
+                "UPDATE dw_worker_registration_incarnations SET status='active',finished_at=NULL,recovered_workflow_task_count=NULL",
             ),
         ] {
             sqlx::query(change).execute(&store.pool).await.unwrap();
