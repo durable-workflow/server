@@ -182,7 +182,7 @@ pub(super) fn group_inputs_supported(manifest: &Value) -> bool {
     supported(manifest) && supports(manifest, GROUP_INPUT_CAPABILITY)
 }
 
-fn supports(manifest: &Value, capability: &str) -> bool {
+pub(super) fn supports(manifest: &Value, capability: &str) -> bool {
     manifest[capability]["supported"] == true
         && manifest[capability]["minimum_protocol_version"] == PROTOCOL_VERSION
 }

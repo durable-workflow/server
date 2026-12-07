@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use super::{Result, refuse, transaction::Transaction, workflow_turns::OpenTurn};
 
+pub(super) const READER_CAPABILITY: &str = "sdk_behavior_flags_reader";
 pub(super) const ACTIVATED: &str = "SdkBehaviorFlagsActivated";
 pub(super) const PROPOSAL: &str = "sdk_behavior_flags";
 pub(super) const EFFECTIVE: &str = "effective_sdk_behavior_flags";
@@ -35,7 +36,20 @@ pub(super) fn has_additions(body: &Value) -> bool {
     body.get(PROPOSAL).and_then(ids).is_some_and(|flags| !flags.is_empty())
 }
 
+pub(super) fn reader_supported(manifest: &Value) -> bool {
+    super::workflow_turns::supported(manifest) && super::workflow_turns::supports(manifest, READER_CAPABILITY)
+}
+
 store_methods! {
+    pub(super) async fn has_sdk_behavior_activation_through(
+        connection: &mut DB::Connection, run_id: &str, cutoff: i64,
+    ) -> Result<bool> {
+        Ok(Self::query("SELECT 1 FROM workflow_history_events
+            WHERE workflow_run_id=$1 AND event_type=$2 AND sequence<=$3 LIMIT 1")
+            .bind(run_id).bind(ACTIVATED).bind(cutoff)
+            .fetch_optional(connection).await?.is_some())
+    }
+
     pub(super) async fn effective_sdk_behavior_flags(
         tx: &mut Transaction<'_, DB>, run_id: &str, turn: &OpenTurn,
     ) -> Result<BTreeSet<String>> {

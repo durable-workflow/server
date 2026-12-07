@@ -2,12 +2,13 @@ use super::*;
 
 const PROTOCOL: &str = "1.24";
 const EFFECTIVE: &str = "effective_sdk_behavior_flags";
+const READER_CAPABILITY: &str = "sdk_behavior_flags_reader";
 const PROPOSAL: &str = "sdk_behavior_flags";
 const ACTIVATION: &str = "sdk_behavior_flags_activation";
 const ACTIVATED: &str = "SdkBehaviorFlagsActivated";
 
-async fn register(app: &Router, worker: &str) {
-    let (status, response) = request_protocol(app, "POST", "/api/worker/register", json!({
+async fn register(app: &Router, worker: &str, offers_reader: bool) -> Value {
+    let mut registration = json!({
         "worker_id":worker,"task_queue":"test","runtime":"php","supported_workflow_types":["echo"],
         "supported_activity_types":[],"capabilities":["cooperative_cancellation","workflow_updates"],
         "capability_manifest":{
@@ -21,10 +22,15 @@ async fn register(app: &Router, worker: &str) {
             "signals":["finish"],"signal_contracts":[{"name":"finish","parameters":[]}],
             "updates":["set"],"update_validators":[],"update_contracts":[{"name":"set","parameters":[]}]
         }},
-    }), "1.20").await;
+    });
+    if offers_reader {
+        registration["capability_manifest"][READER_CAPABILITY] = json!({"supported":true,"minimum_protocol_version":PROTOCOL});
+    }
+    let (status, response) = request_protocol(app, "POST", "/api/worker/register", registration, "1.20").await;
     assert_eq!(status, StatusCode::CREATED, "{response}");
     assert_eq!(response["protocol_version"], PROTOCOL);
     assert!(response["server_capabilities"].get(PROPOSAL).is_none(), "{response}");
+    response
 }
 
 fn poll_request(worker: &str, id: &str) -> Value {
@@ -85,7 +91,8 @@ async fn an_advancing_completion_applies_flags_to_the_carried_turn_only() {
     let app = router(runtime.clone());
     let worker = "activating-worker";
     let workflow = "retained-flag-emitter";
-    register(&app, worker).await;
+    let registration = register(&app, worker, true).await;
+    assert_eq!(registration["server_capabilities"][READER_CAPABILITY]["supported"], true);
     let run = start(&app, workflow).await;
     let initial_poll = poll_request(worker, "flag-initial");
     let first = claim(&app, initial_poll.clone()).await;
@@ -187,7 +194,7 @@ async fn import_recreates_the_open_turn_flags_and_refuses_them_on_an_unqualified
     let target = router(target_runtime.clone());
     let closed_gate = router(target_storage.clone().with_workflow_turn_negotiation());
     let workflow = "portable-flag-turn";
-    register(&source, "source").await;
+    register(&source, "source", true).await;
     let run = start(&source, workflow).await;
     let first = claim(&source, poll_request("source", "source-first")).await;
     let mut body = completion(&first, json!([{"type":"start_timer","delay_seconds":0}]));
@@ -196,7 +203,7 @@ async fn import_recreates_the_open_turn_flags_and_refuses_them_on_an_unqualified
     assert_eq!(status, StatusCode::OK, "{receipt}");
     let open = claim(&source, poll_request("source", "source-open")).await;
     assert_eq!(open[EFFECTIVE], json!(["go.selector-order"]));
-    register(&source, "source").await;
+    register(&source, "source", true).await;
 
     let bundle = export(&source, workflow, &run).await;
     assert_eq!(bundle["workflow_task_open_turn"]["workflow_task_id"], open["task_id"]);
@@ -208,7 +215,8 @@ async fn import_recreates_the_open_turn_flags_and_refuses_them_on_an_unqualified
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejected}");
     workflow_import_fences::refused(&rejected, "turns.sdk_behavior_flags_unavailable", "runnable SDK behavior flag histories");
 
-    register(&closed_gate, "default-worker").await;
+    let registration = register(&closed_gate, "default-worker", true).await;
+    assert!(registration["server_capabilities"].get(READER_CAPABILITY).is_none());
     let legacy = start(&closed_gate, "gated-proposal").await;
     let legacy_claim = claim(&closed_gate, poll_request("default-worker", "no-flags")).await;
     assert!(legacy_claim.get(EFFECTIVE).is_none());
@@ -226,7 +234,24 @@ async fn import_recreates_the_open_turn_flags_and_refuses_them_on_an_unqualified
 
     let (status, imported) = request(&target, "POST", import_path, json!({"bundle":bundle})).await;
     assert_eq!((status, imported["status"].as_str()), (StatusCode::CREATED, Some("imported")), "{imported}");
-    register(&target, "target").await;
+    let registration = register(&target, "target", true).await;
+    assert_eq!(registration["server_capabilities"][READER_CAPABILITY]["supported"], true);
+    let replacement = register(&target, "target", false).await;
+    assert!(replacement["server_capabilities"].get(READER_CAPABILITY).is_none());
+    let mut poll = poll_request("target", "replacement-without-reader");
+    poll["timeout_seconds"] = json!(0);
+    let (status, incompatible) = request_protocol(&target, "POST", "/api/worker/workflow-tasks/poll", poll, PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{incompatible}");
+    assert!(incompatible["task"].is_null(), "{incompatible}");
+
+    let unflagged = start(&target, "unflagged-on-the-same-queue").await;
+    let ordinary = claim(&target, poll_request("target", "ordinary-without-reader")).await;
+    assert_eq!(ordinary["run_id"], unflagged["run_id"]);
+    let complete = completion(&ordinary, json!([{"type":"complete_workflow","result":envelope(Payload::Long(2))}]));
+    let (status, recorded) = request_protocol(&target, "POST", &complete_path(&ordinary), complete, PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{recorded}");
+
+    register(&target, "target", true).await;
     let restored = claim(&target, poll_request("target", "restored-open")).await;
     assert_eq!(restored["task_id"], open["task_id"]);
     assert_eq!(restored["workflow_task_turn"], open["workflow_task_turn"]);

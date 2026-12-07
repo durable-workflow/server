@@ -3589,6 +3589,12 @@ where
             {
                 return Ok(None);
             }
+            if self.workflow_turn_mode.sdk_behavior_flags_fixture()
+                && !super::sdk_behavior_flags::reader_supported(&manifest)
+                && Self::has_sdk_behavior_activation_through(connection, &run_id, DB::number(run, "last_history_sequence")?).await?
+            {
+                return Ok(None);
+            }
             if negotiates
                 && (!Self::staged_patches_replayable(connection, &run_id, &manifest).await?
                     || !Self::staged_open_turn_replayable(connection, &run_id, &manifest).await?
