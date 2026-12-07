@@ -1408,6 +1408,9 @@ async fn cluster(
         worker_capabilities[super::workflow_turns::GROUP_INPUT_CAPABILITY] = super::workflow_turns::descriptor();
         worker_capabilities[super::workflow_turns::PATCH_CAPABILITY] = super::workflow_turns::descriptor();
     }
+    if runtime.workflow_turn_mode().sdk_behavior_flags_fixture() {
+        worker_capabilities[super::sdk_behavior_flags::READER_CAPABILITY] = super::workflow_turns::descriptor();
+    }
     if runtime.observability_context_enabled() {
         worker_capabilities[super::observability_context::FIELD] = super::observability_context::capability();
     }

@@ -502,10 +502,23 @@ async fn flagged_activity_continuations_save_the_result_for_an_ordinary_workflow
 #[tokio::test]
 async fn unsupported_flag_releases_the_same_turn_for_a_different_registration() {
     let database = TestDatabase::new().await;
-    let runtime = database.open().await.unwrap().with_sdk_behavior_flags_fixture();
+    let stored = database.open().await.unwrap();
+    let ordinary = router(stored.clone().with_workflow_turn_negotiation());
+    let (status, discovery) = request(&ordinary, "GET", "/api/cluster/info", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{discovery}");
+    assert!(discovery["worker_protocol"]["server_capabilities"].get(READER_CAPABILITY).is_none());
+    drop(ordinary);
+
+    let runtime = stored.with_sdk_behavior_flags_fixture();
     let app = router(runtime.clone());
+    let (status, discovery) = request(&app, "GET", "/api/cluster/info", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{discovery}");
+    let advertised = &discovery["worker_protocol"]["server_capabilities"][READER_CAPABILITY];
+    assert_eq!(advertised["supported"], true);
+    assert_eq!(advertised["minimum_protocol_version"], PROTOCOL);
     let writer = register(&app, "emitter", true).await;
     let reader = register(&app, "replay-reader", true).await;
+    assert_eq!(reader["server_capabilities"][READER_CAPABILITY], *advertised);
     let run = start(&app, "unsupported-flag-release").await;
     let first = claim(&app, poll_request("emitter", "flag-release-emitter")).await;
     let mut body = completion(&first, json!([{"type":"start_timer","delay_seconds":0}]));
