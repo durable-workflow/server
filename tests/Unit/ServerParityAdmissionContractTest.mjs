@@ -29,6 +29,27 @@ test('discovery can advertise child inputs while older worker responses omit the
   delete discovery.staged_workflow_patches;
   assert.throws(() => check(raw), /plain child inputs require workflow turns/);
 });
+test('discovery advertises SDK behavior flag readers while protocol 1.20 omits the capability', () => {
+  const raw = structuredClone(examples[0]);
+  const descriptor = {supported: true, minimum_protocol_version: '1.24'};
+  const discovery = raw.admission.cluster.worker_protocol.server_capabilities;
+  discovery.workflow_task_turns = descriptor;
+  discovery.staged_workflow_patches = descriptor;
+  discovery.sdk_behavior_flags_reader = descriptor;
+  assert.deepStrictEqual(check(raw), check(examples[0]));
+
+  const refusal = raw.admission.requests.find(request => request.id === 'worker_missing_auth');
+  refusal.response.server_capabilities.sdk_behavior_flags_reader = descriptor;
+  assert.throws(() => check(raw), /worker admission retains capabilities for protocol 1.20/);
+  delete refusal.response.server_capabilities.sdk_behavior_flags_reader;
+
+  discovery.sdk_behavior_flags_reader = {...descriptor, minimum_protocol_version: '1.20'};
+  assert.throws(() => check(raw), /SDK behavior flag reader capability descriptor/);
+  discovery.sdk_behavior_flags_reader = descriptor;
+  delete discovery.workflow_task_turns;
+  delete discovery.staged_workflow_patches;
+  assert.throws(() => check(raw), /SDK behavior flag readers require workflow turns/);
+});
 for (const example of examples) {
   const mutations = {
     'missing admission observation': raw => { delete raw.admission; },

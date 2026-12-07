@@ -1681,7 +1681,7 @@ where
             return Ok(None);
         }
         let manifest = DB::optional_document_row(worker, "capability_manifest")?.unwrap_or(Value::Null);
-        let flag_fixture = self.workflow_turn_mode.sdk_behavior_flags_fixture();
+        let flag_fixture = self.workflow_turn_mode.reads_sdk_behavior_flags();
         let flags = flag_fixture && reader.flag_protocol && super::sdk_behavior_flags::reader_supported(&manifest);
         if flag_fixture && !flags && Self::has_sdk_behavior_activation_through(&mut *conn, run_id, cutoff).await? {
             return Ok(None);

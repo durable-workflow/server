@@ -306,6 +306,38 @@ async fn validators_approve_and_reject_updates_before_acceptance() {
 }
 
 #[tokio::test]
+async fn replay_only_keeps_legacy_completion_for_untracked_validation() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_turn_replay();
+    let app = router(runtime);
+    validating_worker(&app, "validator", "vq", Some(json!(["approve_me"])), true).await;
+    waiting_run(&app, "legacy-validation", "vq", "validator").await;
+
+    let pending = send_update(&app, "legacy-validation", "approve_me", update_body(3, Some("original")));
+    let task = poll_validation(&app, "validator", "vq").await;
+    assert!(task.get("workflow_task_turns").is_none(), "{task}");
+    let id = task["update_validation_task_id"].as_str().unwrap();
+    let (status, approved) = complete(&app, id, "approve", json!({
+        "lease_owner":"validator","update_validation_attempt":task["update_validation_attempt"],
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["outcome"], "approved");
+    let (status, accepted) = pending.await.unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    assert_eq!(accepted["update_id"], id);
+
+    let path = "/api/workflows/legacy-validation/update/approve_me";
+    let (status, retained) = request(&app, "POST", path, update_body(3, Some("original"))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{retained}");
+    assert_eq!(retained["update_id"], id);
+    assert_eq!(retained["retained"], true);
+    let (status, conflict) = request(&app, "POST", path, update_body(99, Some("original"))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["reason"], "request_id_conflict");
+    assert_eq!(conflict["retained"], true);
+}
+
+#[tokio::test]
 async fn validation_routes_time_out_and_fence_like_php() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());

@@ -210,7 +210,7 @@ store_methods! {
             return Ok(Some("parallel_group"));
         }
         let last = DB::number(run, "last_history_sequence")?;
-        if self.workflow_turn_mode.sdk_behavior_flags_fixture()
+        if self.workflow_turn_mode.reads_sdk_behavior_flags()
             && Self::has_sdk_behavior_activation_through(&mut **tx, &run_id, last).await?
         {
             return Ok(Some(super::sdk_behavior_flags::ORDINARY_CLAIM_REQUIRED));

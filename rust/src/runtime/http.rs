@@ -681,7 +681,7 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
     let activity_completion = path.strip_prefix("/api/worker/activity-tasks/")
         .and_then(|path| path.split_once('/'))
         .is_some_and(|(task, operation)| !task.is_empty() && operation == "complete");
-    let flag_reader_route = runtime.workflow_turn_mode().sdk_behavior_flags_fixture()
+    let flag_reader_route = runtime.workflow_turn_mode().reads_sdk_behavior_flags()
         && match (request.method().as_str(), path.split('/').collect::<Vec<_>>().as_slice()) {
             ("POST", ["", "api", "worker", "query-tasks" | "update-validation-tasks", "poll"]) => true,
             ("POST", ["", "api", "worker", "query-tasks", _, "complete" | "fail"]) => true,
@@ -1413,7 +1413,7 @@ async fn cluster(
         worker_capabilities[super::workflow_turns::GROUP_INPUT_CAPABILITY] = super::workflow_turns::descriptor();
         worker_capabilities[super::workflow_turns::PATCH_CAPABILITY] = super::workflow_turns::descriptor();
     }
-    if runtime.workflow_turn_mode().sdk_behavior_flags_fixture() {
+    if runtime.workflow_turn_mode().reads_sdk_behavior_flags() {
         worker_capabilities[super::sdk_behavior_flags::READER_CAPABILITY] = super::workflow_turns::descriptor();
     }
     if runtime.observability_context_enabled() {
@@ -2182,7 +2182,7 @@ async fn register(
         && super::workflow_turns::supported(&raw["capability_manifest"]);
     let child_inputs = turns && super::workflow_turns::child_inputs_supported(&raw["capability_manifest"]);
     let group_inputs = turns && super::workflow_turns::group_inputs_supported(&raw["capability_manifest"]);
-    let flag_reader = turns && runtime.workflow_turn_mode().sdk_behavior_flags_fixture()
+    let flag_reader = turns && runtime.workflow_turn_mode().reads_sdk_behavior_flags()
         && super::sdk_behavior_flags::reader_supported(&raw["capability_manifest"]);
     let mut patches = false;
     if turns {

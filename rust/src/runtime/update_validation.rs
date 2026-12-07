@@ -655,10 +655,12 @@ where
         if Self::query(DB::WORKFLOW_TURN_TRACKING_SQL)
             .bind(run_id).bind(run_id).fetch_optional(&mut *connection).await?.is_none()
         {
-            return Ok(Some(false));
+            let has_flags = self.workflow_turn_mode.reads_sdk_behavior_flags()
+                && Self::has_sdk_behavior_activation_through(&mut *connection, run_id, DB::HISTORY_SEQUENCE_MAX).await?;
+            return Ok((!has_flags).then_some(false));
         }
         let manifest = DB::optional_document_row(registration, "capability_manifest")?.unwrap_or(Value::Null);
-        if self.workflow_turn_mode.sdk_behavior_flags_fixture()
+        if self.workflow_turn_mode.reads_sdk_behavior_flags()
             && !(flag_protocol && super::sdk_behavior_flags::reader_supported(&manifest))
             && Self::has_sdk_behavior_activation_through(&mut *connection, run_id, DB::HISTORY_SEQUENCE_MAX).await?
         {
@@ -710,11 +712,13 @@ where
             return Ok(None);
         }
         let flag_protocol = protocol == workflow_turns::PROTOCOL_VERSION;
-        let flag_fixture = self.workflow_turn_mode.sdk_behavior_flags_fixture();
+        let flag_fixture = self.workflow_turn_mode.reads_sdk_behavior_flags();
         match self.validation_replay_mode(&mut *connection, row, &run_id, flag_protocol).await? {
             None => Ok(None),
-            Some(false) if !flag_fixture => Ok(Some(ValidationReplay::Legacy)),
-            Some(project_turns) => {
+            // An untracked validation has no turn snapshot. Its completion
+            // continues to use the legacy lease owner and attempt.
+            Some(false) => Ok(Some(ValidationReplay::Legacy)),
+            Some(true) => {
                 let Some(token) = DB::optional_string(row, "incarnation_token")? else { return Ok(None); };
                 let digest = super::worker_sessions::incarnation_digest(&token);
                 let task_id = DB::string(task, "id")?;
@@ -724,7 +728,7 @@ where
                 }
                 let manifest = DB::optional_document_row(row, "capability_manifest")?.unwrap_or(Value::Null);
                 let flag_reader = flag_fixture && flag_protocol && super::sdk_behavior_flags::reader_supported(&manifest);
-                Ok(Some(ValidationReplay::Snapshot { digest, state, project_turns, flag_reader }))
+                Ok(Some(ValidationReplay::Snapshot { digest, state, flag_reader }))
             }
         }
     }
@@ -732,28 +736,26 @@ where
     async fn freeze_validation_replay(
         &self, connection: &mut DB::Connection, task_id: &str, run_id: &str, replay: ValidationReplay,
     ) -> Result<bool> {
-        let ValidationReplay::Snapshot { digest, state, project_turns, flag_reader } = replay else {
+        let ValidationReplay::Snapshot { digest, state, flag_reader } = replay else {
             return Ok(true);
         };
         let run = Self::query("SELECT status,last_history_sequence FROM workflow_runs WHERE id=$1")
             .bind(run_id).fetch_one(&mut *connection).await?;
         let cutoff = DB::number(&run, "last_history_sequence")?;
-        let requires_flag_reader = self.workflow_turn_mode.sdk_behavior_flags_fixture()
+        let requires_flag_reader = self.workflow_turn_mode.reads_sdk_behavior_flags()
             && Self::has_sdk_behavior_activation_through(&mut *connection, run_id, cutoff).await?;
-        if requires_flag_reader && (!flag_reader || !project_turns) {
+        if requires_flag_reader && !flag_reader {
             return Ok(false);
         }
         let existing = state.is_some();
         let mut state = state.unwrap_or_else(|| json!({}));
         let mut snapshot = json!({"incarnation":digest,"last_history_sequence":cutoff,"run_status":DB::string(&run, "status")?});
-        if project_turns {
-            let projection = Self::workflow_turn_projection_through(&mut *connection, run_id, cutoff).await?;
-            if requires_flag_reader && projection.turns.is_empty() {
-                return Ok(false);
-            }
-            snapshot["workflow_task_turns"] = json!(projection.turns);
-            snapshot["workflow_task_turn_inputs"] = json!(projection.inputs);
+        let projection = Self::workflow_turn_projection_through(&mut *connection, run_id, cutoff).await?;
+        if requires_flag_reader && projection.turns.is_empty() {
+            return Ok(false);
         }
+        snapshot["workflow_task_turns"] = json!(projection.turns);
+        snapshot["workflow_task_turn_inputs"] = json!(projection.inputs);
         if requires_flag_reader {
             snapshot["sdk_behavior_flags_reader_required"] = json!(true);
         }
@@ -1369,7 +1371,7 @@ pub(super) struct ValidationClaim {
 
 enum ValidationReplay {
     Legacy,
-    Snapshot { digest: String, state: Option<Value>, project_turns: bool, flag_reader: bool },
+    Snapshot { digest: String, state: Option<Value>, flag_reader: bool },
 }
 
 /// What a multiplexed poll leased.
@@ -1429,7 +1431,7 @@ where
         if !self.worker_validates(worker_id).await? {
             return Err(not_advertised());
         }
-        let fence = if self.workflow_turn_mode.sdk_behavior_flags_fixture() {
+        let fence = if self.workflow_turn_mode.reads_sdk_behavior_flags() {
             let mut admission = self.probe_connection().await?;
             let result = self.admit_worker_poll_on(admission.get(), worker_id, task_queue).await?;
             admission.finish().await;

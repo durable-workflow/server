@@ -325,6 +325,51 @@ class WorkerProtocolOpenApiContractTest extends TestCase
             ->assertReferenceMatches('#/components/schemas/ClaimedTaskReadyAgeMs', $value);
     }
 
+    public function test_sdk_behavior_flag_replay_has_typed_claim_history_and_reports(): void
+    {
+        $schema = OpenApiSchema::fromFile(dirname(__DIR__, 2).'/resources/platform-protocol-specs/worker-protocol-api.openapi.yaml');
+        $contract = $this->spec['x-durable-workflow-sdk-behavior-flag-replay'];
+        $this->assertSame('1.24', $contract['request_version']);
+        $this->assertSame('sdk_behavior_flags_reader', $contract['server_capability']);
+        $this->assertSame('SdkBehaviorFlagsActivated', $contract['activation_history_event']);
+
+        $request = $this->spec['components']['schemas']['WorkflowTaskFailureRequest'];
+        $this->assertSame(['sdk_behavior_flag_incompatibility'], $request['if']['required']);
+        $this->assertSame('#/components/schemas/SdkBehaviorFlagIncompatibilityReport', $request['then']['$ref']);
+
+        $schema->assertReferenceMatches('#/components/schemas/SdkBehaviorFlagsActivatedHistoryPayload', (object) [
+            'schema_version' => 1,
+            'turn_sequence' => 1,
+            'effective_history_sequence' => 4,
+            'added_sdk_behavior_flags' => ['go.timer-ceil-v1'],
+        ]);
+        $schema->assertReferenceMatches('#/components/schemas/SdkBehaviorFlagIncompatibilityReport', (object) [
+            'lease_owner' => 'reader',
+            'workflow_task_attempt' => 1,
+            'registration_token' => str_repeat('a', 32),
+            'sdk_behavior_flag_incompatibility' => (object) ['flag_id' => 'go.timer-ceil-v1', 'turn_sequence' => 2],
+        ]);
+        $schema->assertReferenceMatches('#/components/schemas/SdkBehaviorFlagIncompatibilityReceipt', (object) [
+            'task_id' => 'task-1',
+            'run_id' => 'run-1',
+            'workflow_task_attempt' => 1,
+            'outcome' => 'released',
+            'recorded' => true,
+            'reason' => 'unsupported_sdk_behavior_flag',
+        ]);
+    }
+
+    public function test_sdk_behavior_flag_report_requires_the_registration_token(): void
+    {
+        $schema = OpenApiSchema::fromFile(dirname(__DIR__, 2).'/resources/platform-protocol-specs/worker-protocol-api.openapi.yaml');
+        $this->expectException(AssertionFailedError::class);
+        $schema->assertReferenceMatches('#/components/schemas/SdkBehaviorFlagIncompatibilityReport', (object) [
+            'lease_owner' => 'reader',
+            'workflow_task_attempt' => 1,
+            'sdk_behavior_flag_incompatibility' => (object) ['flag_id' => 'go.timer-ceil-v1', 'turn_sequence' => 2],
+        ]);
+    }
+
     public function test_http_spec_publishes_the_runtime_negotiation_contract(): void
     {
         $negotiation = $this->spec['x-durable-workflow-worker-protocol-negotiation'];

@@ -97,8 +97,9 @@ impl Mode {
         matches!(self, Self::Replay | Self::Rolling { .. }) || self.accepts_unmarked_group_input_imports()
     }
 
-    pub(super) fn sdk_behavior_flags_fixture(self) -> bool {
+    pub(super) fn reads_sdk_behavior_flags(self) -> bool {
         match self {
+            Self::Replay | Self::Rolling { .. } => true,
             #[cfg(debug_assertions)]
             Self::SdkBehaviorFlagsFixture { .. } => true,
             _ => false,

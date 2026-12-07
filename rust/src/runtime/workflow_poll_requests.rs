@@ -452,7 +452,7 @@ store_methods! {
         let Some(row) = row else {
             return Ok(false);
         };
-        if self.workflow_turn_mode.sdk_behavior_flags_fixture()
+        if self.workflow_turn_mode.reads_sdk_behavior_flags()
             && let Some(state) = Self::validation_replay_state(&mut **tx, task_id).await?
             && state["snapshot"]["sdk_behavior_flags_reader_required"] == true
         {

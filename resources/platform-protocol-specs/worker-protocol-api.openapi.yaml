@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "86"
+  version: "87"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -41,6 +41,15 @@ x-durable-workflow-workflow-task-turns:
   pending_group_inputs_member: workflow_task_pending_group_inputs
   staged_state_member: staged_workflow_patch_state
   incompatible_marker_reason: unsupported_workflow_patch
+x-durable-workflow-sdk-behavior-flag-replay:
+  server_capability: sdk_behavior_flags_reader
+  registration_capability_manifest_member: sdk_behavior_flags_reader
+  request_version: "1.24"
+  activation_history_event: SdkBehaviorFlagsActivated
+  effective_set_member: effective_sdk_behavior_flags
+  incompatible_claim_report_member: sdk_behavior_flag_incompatibility
+  incompatible_claim_report_endpoint: /worker/workflow-tasks/{taskId}/fail
+  incompatible_claim_receipt: { outcome: released, reason: unsupported_sdk_behavior_flag }
 x-durable-workflow-carried-activity-poll:
   server_capability: workflow_task_completion_activity_poll
   endpoint: /worker/workflow-tasks/{taskId}/complete
@@ -641,7 +650,16 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/HistoryPageRequest" }
       responses:
-        "200": { $ref: "#/components/responses/WorkerEnvelope" }
+        "200":
+          description: Workflow task history page for the current claim.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/WorkerEnvelope"
+                  - type: object
+                    properties:
+                      effective_sdk_behavior_flags: { $ref: "#/components/schemas/SdkBehaviorFlagSet" }
         "404": { $ref: "#/components/responses/WorkerError" }
         "409": { $ref: "#/components/responses/WorkerError" }
   /worker/workflow-tasks/{taskId}/heartbeat:
@@ -1085,8 +1103,21 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/WorkflowTaskFailureRequest" }
       responses:
-        "200": { $ref: "#/components/responses/WorkerEnvelope" }
+        "200":
+          description: Failure response or receipt for releasing an unsupported flag claim.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/WorkerEnvelope"
+                  - if:
+                      required: [reason]
+                      properties:
+                        reason: { const: unsupported_sdk_behavior_flag }
+                    then:
+                      $ref: "#/components/schemas/SdkBehaviorFlagIncompatibilityReceipt"
         "409": { $ref: "#/components/responses/WorkerError" }
+        "422": { $ref: "#/components/responses/WorkerError" }
   /worker/update-validation-tasks/poll:
     post:
       operationId: pollUpdateValidationTask
@@ -1970,6 +2001,9 @@ components:
       additionalProperties: true
       required: [supported_workflow_task_commands, workflow_task_poll_request_idempotency, workflow_memo_updates, message_streams, typed_search_attributes, condition_wait_occurrence_identity, update_validation_tasks, synchronous_update_validation, local_activities, sticky_execution]
       properties:
+        sdk_behavior_flags_reader:
+          $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration"
+          description: Discovery advertises replay support. Registration acknowledges the reader offer for that live registration.
         observability_context:
           type: object
           required: [supported, schema, version]
@@ -2182,6 +2216,9 @@ components:
         grouped_workflow_turn_inputs:
           $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration"
           description: Reads pending and committed group outcome applications in logical workflow turns.
+        sdk_behavior_flags_reader:
+          $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration"
+          description: Reads recorded SDK behavior flags and can release a claim whose effective flag is unsupported.
     PortableWorkerCapabilityDeclaration:
       type: object
       additionalProperties: false
@@ -2203,6 +2240,9 @@ components:
         staged_workflow_patches: { $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration" }
         plain_child_turn_inputs: { $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration" }
         grouped_workflow_turn_inputs: { $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration" }
+        sdk_behavior_flags_reader:
+          $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration"
+          description: Reads recorded SDK behavior flags and can release a claim whose effective flag is unsupported.
     WorkerAffinityRegistrationDeclaration:
       type: object
       additionalProperties: false
@@ -2870,6 +2910,7 @@ components:
           x-durable-workflow-minimum-protocol-version: "1.18"
         history_events: { type: array, items: { $ref: "#/components/schemas/WorkerHistoryEvent" } }
         workflow_task_turn: { $ref: "#/components/schemas/WorkflowTaskTurn" }
+        effective_sdk_behavior_flags: { $ref: "#/components/schemas/SdkBehaviorFlagSet" }
         workflow_task_turns: { type: array, items: { $ref: "#/components/schemas/WorkflowTaskTurn" } }
         workflow_task_turn_inputs: { type: array, items: { $ref: "#/components/schemas/WorkflowTaskTurnInput" } }
         workflow_task_pending_input: { $ref: "#/components/schemas/WorkflowTaskTurnInput" }
@@ -2894,6 +2935,23 @@ components:
           minLength: 1
           maxLength: 191
           description: The physical wait authorized to consume this task's clock. Present with the candidate.
+    SdkBehaviorFlagSet:
+      type: array
+      uniqueItems: true
+      items: { type: string, minLength: 1 }
+      description: SDK-owned flag IDs effective at the logical turn's original start.
+    SdkBehaviorFlagsActivatedHistoryPayload:
+      type: object
+      required: [schema_version, turn_sequence, effective_history_sequence, added_sdk_behavior_flags]
+      properties:
+        schema_version: { type: integer, const: 1 }
+        turn_sequence: { type: integer, minimum: 1, description: Logical turn that recorded the activation. }
+        effective_history_sequence: { type: integer, minimum: 1, description: History sequence of this activation. }
+        added_sdk_behavior_flags:
+          allOf:
+            - $ref: "#/components/schemas/SdkBehaviorFlagSet"
+            - minItems: 1
+          description: Flag additions take effect for following logical turns.
     WorkflowTaskTurn:
       type: object
       required: [turn_sequence, history_start_sequence, history_end_sequence]
@@ -3602,6 +3660,14 @@ components:
             required: [payload]
             properties:
               payload: { $ref: "#/components/schemas/SearchAttributesUpsertedHistoryPayload" }
+        - if:
+            required: [event_type]
+            properties:
+              event_type: { const: SdkBehaviorFlagsActivated }
+          then:
+            required: [payload]
+            properties:
+              payload: { $ref: "#/components/schemas/SdkBehaviorFlagsActivatedHistoryPayload" }
     SearchAttributesUpsertedHistoryPayload:
       type: object
       additionalProperties: true
@@ -4629,9 +4695,43 @@ components:
             activity_poll:
               $ref: "#/components/schemas/CarriedActivityPollResult"
               description: Version 2 accepted answers only.
+    SdkBehaviorFlagIncompatibilityReport:
+      type: object
+      required: [lease_owner, workflow_task_attempt, registration_token, sdk_behavior_flag_incompatibility]
+      not:
+        required: [failure]
+      properties:
+        lease_owner: { type: string, minLength: 1 }
+        workflow_task_attempt: { type: integer, minimum: 1 }
+        registration_token:
+          type: string
+          pattern: "^[0-9a-f]{32}$"
+          description: Token of the live registration that claimed this task attempt.
+        sdk_behavior_flag_incompatibility:
+          type: object
+          additionalProperties: false
+          required: [flag_id, turn_sequence]
+          properties:
+            flag_id: { type: string, minLength: 1 }
+            turn_sequence: { type: integer, minimum: 1 }
+    SdkBehaviorFlagIncompatibilityReceipt:
+      type: object
+      required: [task_id, run_id, workflow_task_attempt, outcome, recorded, reason]
+      properties:
+        task_id: { type: string, minLength: 1 }
+        run_id: { type: string, minLength: 1 }
+        workflow_task_attempt: { type: integer, minimum: 1 }
+        outcome: { type: string, const: released }
+        recorded: { type: boolean, const: true }
+        reason: { type: string, const: unsupported_sdk_behavior_flag }
     WorkflowTaskFailureRequest:
+      if:
+        required: [sdk_behavior_flag_incompatibility]
+      then:
+        $ref: "#/components/schemas/SdkBehaviorFlagIncompatibilityReport"
       anyOf:
         - $ref: "#/components/schemas/TaskFailureRequest"
+        - $ref: "#/components/schemas/SdkBehaviorFlagIncompatibilityReport"
         - type: object
           required: [lease_owner, workflow_task_attempt, failure]
           properties:

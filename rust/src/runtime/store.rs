@@ -3589,7 +3589,7 @@ where
             {
                 return Ok(None);
             }
-            if self.workflow_turn_mode.sdk_behavior_flags_fixture()
+            if self.workflow_turn_mode.reads_sdk_behavior_flags()
                 && Self::has_sdk_behavior_activation_through(connection, &run_id, DB::number(run, "last_history_sequence")?).await?
                 && (!super::sdk_behavior_flags::reader_supported(&manifest)
                     || !self.flag_reader_may_claim(connection, task_payload, &DB::string(worker, "worker_id")?).await?)
@@ -3988,7 +3988,7 @@ where
                             task_payload[CLAIM_GROUP_AUTHORING] = json!(true);
                         }
                         self.bind_staged_patch_claim(tx, &mut task_payload, &manifest, worker_id).await?;
-                        if self.workflow_turn_mode.sdk_behavior_flags_fixture() {
+                        if self.workflow_turn_mode.reads_sdk_behavior_flags() {
                             let effective = Self::effective_sdk_behavior_flags(tx, &run_id, &turn).await?;
                             self.bind_sdk_behavior_flag_reader(tx, &mut task_payload, worker_id, &effective).await?;
                         }
@@ -4164,7 +4164,7 @@ where
                 claim["workflow_task_attempt"] = json!(attempt);
                 if let Some((turn, _, _)) = &tracked {
                     claim["workflow_task_turn"] = json!(turn);
-                    if self.workflow_turn_mode.sdk_behavior_flags_fixture() {
+                    if self.workflow_turn_mode.reads_sdk_behavior_flags() {
                         claim[super::sdk_behavior_flags::EFFECTIVE] = task_payload[super::sdk_behavior_flags::CLAIM_EFFECTIVE].clone();
                     }
                     let manifest = DB::optional_document_row(&worker, "capability_manifest")?.unwrap_or(Value::Null);
@@ -4589,7 +4589,7 @@ where
             Self::write_workflow_turn_history_page(&mut tx, &run_id, &namespace, cursor, size, key, &mut response).await?;
             // A refresh can move the history cutoff, but the effective
             // flags are frozen at this claim's logical turn start.
-            if self.workflow_turn_mode.sdk_behavior_flags_fixture()
+            if self.workflow_turn_mode.reads_sdk_behavior_flags()
                 && let Some(effective) = payload.get(super::sdk_behavior_flags::CLAIM_EFFECTIVE)
             {
                 response[super::sdk_behavior_flags::EFFECTIVE] = effective.clone();
@@ -4923,7 +4923,7 @@ where
             let member = body.as_object_mut().and_then(|fields| fields.remove("continuation_tail"));
             super::continuation_tail::parse(member.as_ref(), &body)?
         } else { None };
-        let sdk_flags = flags::proposal(&body, self.workflow_turn_mode.sdk_behavior_flags_fixture()
+        let sdk_flags = flags::proposal(&body, self.workflow_turn_mode.reads_sdk_behavior_flags()
             && protocol == Some(super::workflow_turns::PROTOCOL_VERSION) && checkpoint.is_none() && transaction.is_none())?;
         // A confirmation or a flag activation can advance a turn on its own.
         // Checkpoints still require commands of their own.
@@ -7202,6 +7202,9 @@ where
             && payload[super::workflow_turns::GROUP_INPUT_AUTHORING] == true
         {
             Self::record_group_input_requirement(tx, run_id, sequence).await?;
+        }
+        if event_type == super::sdk_behavior_flags::ACTIVATED {
+            Self::record_sdk_behavior_flag_activation(tx, run_id, sequence).await?;
         }
         Self::project_event(tx, run_id, event_type, &payload, recorded_at).await?;
         if let Some(reason) = closed_reason(event_type) {

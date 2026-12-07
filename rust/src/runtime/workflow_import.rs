@@ -1265,7 +1265,7 @@ impl Runtime {
         if !prepared.eligibility.errors.is_empty() {
             return Ok(answer("rejected", None, &empty, None));
         }
-        if revision == Revision::WorkflowTurns && !self.workflow_turn_mode().sdk_behavior_flags_fixture()
+        if revision == Revision::WorkflowTurns && !self.workflow_turn_mode().reads_sdk_behavior_flags()
             && has_sdk_behavior_flags(&prepared.bundle)
         {
             return Ok(answer("rejected", Some(prepared.eligibility.with_error("turns.sdk_behavior_flags_unavailable",
@@ -1812,12 +1812,16 @@ store_methods! {
             let recorded = time(event.get("recorded_at"))?;
             let created = recorded.unwrap_or_else(stamp_now);
             let event_id = text(event.get("id")).map_or_else(id, str::to_owned);
+            let sequence = int(event.get("sequence")).unwrap_or(0);
             Self::query("INSERT INTO workflow_history_events(id,workflow_run_id,sequence,event_type,payload,workflow_task_id,workflow_command_id,recorded_at,recorded_at_utc,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
-                .bind(event_id).bind(run_id).bind(int(event.get("sequence")).unwrap_or(0)).bind(kind)
+                .bind(event_id).bind(run_id).bind(sequence).bind(kind)
                 .bind(DB::document(&document_or_empty(event.get("payload")))).bind(text(event.get("workflow_task_id")))
                 .bind(text(event.get("workflow_command_id"))).bind(DB::optional_time(recorded.map(|stamp| stamp.utc)))
                 .bind(DB::optional_time(recorded.map(|stamp| stamp.utc))).bind(DB::bind_time(created.wall)).bind(DB::bind_time(created.wall))
                 .execute(&mut **tx).await.map_err(db)?;
+            if kind == super::sdk_behavior_flags::ACTIVATED {
+                Self::record_sdk_behavior_flag_activation(tx, run_id, sequence).await.map_err(db)?;
+            }
             rows[row("workflow_history_events")] += 1;
         }
 
