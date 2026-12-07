@@ -194,9 +194,9 @@ async fn import_recreates_the_open_turn_flags_and_refuses_them_on_an_unqualified
     let target_db = TestDatabase::new().await;
     let source_runtime = source_db.open().await.unwrap().with_sdk_behavior_flags_fixture();
     let target_storage = target_db.open().await.unwrap();
-    let target_runtime = target_storage.clone().with_sdk_behavior_flags_fixture();
+    let target_runtime = target_storage.clone().with_sdk_behavior_flags_replay_fixture();
     let source = router(source_runtime.clone());
-    let target = router(target_runtime.clone());
+    let mut target = router(target_runtime.clone());
     let closed_gate = router(target_storage.clone().with_workflow_turn_negotiation());
     let workflow = "portable-flag-turn";
     register(&source, "source", true).await;
@@ -262,6 +262,15 @@ async fn import_recreates_the_open_turn_flags_and_refuses_them_on_an_unqualified
     assert_eq!(restored["workflow_task_turn"], open["workflow_task_turn"]);
     assert_eq!(restored[EFFECTIVE], open[EFFECTIVE]);
     let mut closure = completion(&restored, json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}]));
+    let history = run_history(&target, &run["workflow_id"], &run["run_id"]).await;
+    closure[PROPOSAL] = json!(["go.final-order"]);
+    let (status, refused) = request_protocol(&target, "POST", &complete_path(&restored), closure.clone(), PROTOCOL).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["reason"], "sdk_behavior_flags_unavailable");
+    assert_eq!(claim(&target, poll_request("target", "restored-open")).await, restored);
+    assert_eq!(run_history(&target, &run["workflow_id"], &run["run_id"]).await, history);
+
+    target = router(target_storage.with_sdk_behavior_flags_fixture());
     closure[PROPOSAL] = json!(["go.selector-order"]);
     let (status, refused) = request_protocol(&target, "POST", &complete_path(&restored), closure.clone(), PROTOCOL).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
@@ -584,6 +593,65 @@ async fn unsupported_flag_releases_the_same_turn_for_a_different_registration() 
         assert!(task["payload"].get("_server_sdk_behavior_flag_refusals").is_none());
         assert!(task["payload"].get("_server_sdk_behavior_flag_claim_incarnation").is_none());
     }
+    drop(app);
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn replay_after_authoring_is_disabled_keeps_flags_and_the_original_receipt() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_sdk_behavior_flags_fixture();
+    let app = router(runtime.clone());
+    let workflow_id = "flag-authoring-stopped";
+    register(&app, "emitter", true).await;
+    let run = start(&app, workflow_id).await;
+    let initial = claim(&app, poll_request("emitter", "before-authoring-stops")).await;
+    let mut completion_with_flag = completion(&initial, json!([{"type":"start_timer","delay_seconds":0}]));
+    completion_with_flag[PROPOSAL] = json!(["go.timer-ceil-v1"]);
+    let (status, recorded) = request_protocol(
+        &app, "POST", &complete_path(&initial), completion_with_flag.clone(), PROTOCOL,
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{recorded}");
+    assert_eq!(recorded["recorded"], true);
+    assert_eq!(recorded[ACTIVATION]["added_sdk_behavior_flags"], completion_with_flag[PROPOSAL]);
+    drop(app);
+    runtime.close().await;
+
+    let runtime = database.open().await.unwrap().with_sdk_behavior_flags_replay_fixture();
+    let app = router(runtime.clone());
+    let registered = register(&app, "reader", true).await;
+    assert_eq!(registered["server_capabilities"][READER_CAPABILITY]["supported"], true);
+    let (status, replay) = request_protocol(
+        &app, "POST", &complete_path(&initial), completion_with_flag, PROTOCOL,
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["reason"], "already_completed");
+    assert_eq!(replay["recorded"], false);
+    assert_eq!(replay[ACTIVATION], recorded[ACTIVATION]);
+
+    let reader_poll = poll_request("reader", "after-authoring-stops");
+    let successor = claim(&app, reader_poll.clone()).await;
+    assert_eq!(successor["run_id"], run["run_id"]);
+    assert_eq!(successor[EFFECTIVE], json!(["go.timer-ceil-v1"]));
+    assert_eq!(successor["workflow_task_turn"]["turn_sequence"], 2);
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let finish = completion(&successor, json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}]));
+    let mut proposed = finish.clone();
+    proposed[PROPOSAL] = json!(["go.fixture-future-branch"]);
+    let (status, refused) = request_protocol(&app, "POST", &complete_path(&successor), proposed, PROTOCOL).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["reason"], "sdk_behavior_flags_unavailable");
+    assert_eq!(claim(&app, reader_poll).await, successor);
+    assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, history);
+
+    let (status, done) = request_protocol(&app, "POST", &complete_path(&successor), finish, PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["run_status"], "completed");
+    let exported = export(&app, workflow_id, &run).await;
+    let retained = activations(&exported["history_events"]);
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0]["payload"], recorded[ACTIVATION]);
     drop(app);
     runtime.close().await;
     database.remove().await;

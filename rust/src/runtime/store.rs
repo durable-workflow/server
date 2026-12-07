@@ -4561,7 +4561,14 @@ where
             if self.workflow_turn_mode.negotiates() && protocol.trim() != super::workflow_turns::PROTOCOL_VERSION {
                 return Err(refuse(StatusCode::CONFLICT, "workflow_task_turns_required"));
             }
+            use super::sdk_behavior_flags as flags;
             use super::workflow_turns::{CLAIM_CURSOR_KEY, HistoryCursor, HistorySnapshot};
+
+            if flags::carries_effective_flags(&payload[flags::CLAIM_EFFECTIVE])
+                && !self.sdk_flag_claim_reader_current(&mut tx, &payload, text(&body, "lease_owner")?).await?
+            {
+                return Err(refuse(StatusCode::CONFLICT, "sdk_behavior_flags_reader_not_negotiated"));
+            }
             let mut snapshot: HistorySnapshot = serde_json::from_value(snapshot.clone())?;
             let key = text(&payload, CLAIM_CURSOR_KEY)?;
             let attempt = DB::number(&task, "attempt_count")?;
@@ -5153,6 +5160,11 @@ where
         Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds)
             .await
             .map_err(|error| Self::not_recorded(&task, &body, error))?;
+        // An exact recorded completion can be replayed above after flag authoring
+        // is disabled. Only a new completion needs permission to author flags.
+        if body.get(flags::PROPOSAL).is_some() && !self.workflow_turn_mode.sdk_behavior_flag_authoring() {
+            return Err(refuse(StatusCode::CONFLICT, "sdk_behavior_flags_unavailable"));
+        }
         // Workflow-turn workers can use a later protocol for an implicit inherited continuation.
         // An explicit build target still requires the capability on the current registration.
         if super::continuations::target_build_protocol(protocol)

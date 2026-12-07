@@ -41,6 +41,14 @@ pub(super) fn has_additions(body: &Value) -> bool {
     body.get(PROPOSAL).and_then(ids).is_some_and(|flags| !flags.is_empty())
 }
 
+pub(super) fn carries_effective_flags(value: &Value) -> bool {
+    value.as_array().is_some_and(|flags| !flags.is_empty())
+}
+
+fn claim_matches_reader(payload: &Value, token: &str) -> bool {
+    payload[CLAIM_INCARNATION] == super::worker_sessions::incarnation_digest(token)
+}
+
 pub(super) fn snapshot_contains_activation(history: &Value) -> bool {
     history.as_array().is_some_and(|events| events_contain_activation(events))
 }
@@ -98,6 +106,16 @@ store_methods! {
         }
         payload[CLAIM_EFFECTIVE] = json!(effective);
         Ok(())
+    }
+
+    pub(super) async fn sdk_flag_claim_reader_current(
+        &self, connection: &mut DB::Connection, payload: &Value, worker: &str,
+    ) -> Result<bool> {
+        if !self.workflow_turn_mode.sdk_behavior_flags_fixture() {
+            return Ok(false);
+        }
+        let token = self.workflow_reader_registration_token(connection, worker).await?;
+        Ok(token.is_some_and(|token| claim_matches_reader(payload, &token)))
     }
 
     pub(super) async fn release_unsupported_sdk_behavior_flag(&self, task_id: &str, body: Value) -> Result<Value> {
@@ -183,5 +201,20 @@ store_methods! {
             }
         }
         Ok(effective)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bound_claim_matches_its_reader_incarnation() {
+        let reader = "original-registration";
+        let digest = super::super::worker_sessions::incarnation_digest(reader);
+        let payload = json!({CLAIM_INCARNATION: digest});
+        assert!(claim_matches_reader(&payload, reader));
+        assert!(!claim_matches_reader(&payload, "replacement-registration"));
+        assert!(!claim_matches_reader(&json!({}), reader));
     }
 }
