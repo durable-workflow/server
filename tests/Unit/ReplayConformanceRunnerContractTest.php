@@ -222,15 +222,18 @@ class ReplayConformanceRunnerContractTest extends TestCase
         $pythonShard = strpos($source, 'durable-workflow-replay-conformance --json');
         $rustShard = strpos($source, '/cargo/bin/durable-workflow-replay-conformance');
         $phpShard = strpos($source, 'scripts/conformance/php-sdk-published-artifacts.sh --result-dir /result');
+        $nativePhpShard = strpos($source, 'bash "$script_dir/php-sdk-replay-host-published-artifacts.sh"');
 
         $this->assertIsInt($namespaceSetup);
         $this->assertIsInt($pythonShard);
         $this->assertIsInt($rustShard);
         $this->assertIsInt($phpShard);
+        $this->assertIsInt($nativePhpShard);
         $this->assertLessThan($pythonShard, $namespaceSetup);
         $this->assertLessThan($rustShard, $namespaceSetup);
         $this->assertLessThan($phpShard, $namespaceSetup);
-        $this->assertStringContainsString('selected_namespaces = list(dict.fromkeys(["default", replay_namespace]))', $source);
+        $this->assertLessThan($nativePhpShard, $namespaceSetup);
+        $this->assertStringContainsString('selected_namespaces = list(dict.fromkeys(["default", selected_namespace]))', $source);
         $this->assertStringContainsString('DW_PHP_SDK_CONFORMANCE_NAMESPACE="$replay_namespace"', $source);
         $this->assertStringContainsString('"X-Durable-Workflow-Control-Plane-Version": "2"', $source);
         $this->assertStringContainsString('"fresh_published_server_topology": True', $source);

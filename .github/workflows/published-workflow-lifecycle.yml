@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       experiment:
-        description: Lifecycle aggregate, complete PHP replay, or replay plus installed condition-wait cases
+        description: Lifecycle, Native replay aggregate, PHP replay, or PHP replay with condition waits
         required: true
         default: lifecycle
         type: choice
-        options: [lifecycle, php-replay, php-replay-conditions]
+        options: [lifecycle, replay-aggregate, php-replay, php-replay-conditions]
       php_runner_image:
-        description: Published tooling image digest for php-replay (no product source)
+        description: Published PHP tooling image digest for replay (no product source)
         required: false
         type: string
       server_version:
@@ -85,8 +85,9 @@ jobs:
           done
           case "$DW_CONFORMANCE_EXPERIMENT" in
             lifecycle) ;;
-            php-replay|php-replay-conditions)
+            replay-aggregate|php-replay|php-replay-conditions)
               [[ "$DW_REPLAY_PHP_RUNNER_IMAGE" =~ ^ghcr.io/durable-workflow/sample-app-devcontainer@sha256:[0-9a-f]{64}$ ]]
+              [[ "$DW_SERVER_VERSION" == 3.* ]]
               ;;
             *) exit 2 ;;
           esac
@@ -96,6 +97,10 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/published-workflow-lifecycle"
           case "$DW_CONFORMANCE_EXPERIMENT" in
+            replay-aggregate)
+              bash scripts/conformance/replay-published-artifacts.sh \
+                --result-dir "$RUNNER_TEMP/published-workflow-lifecycle"
+              ;;
             php-replay|php-replay-conditions)
               bash scripts/conformance/replay-published-artifacts.sh --focus php \
                 --result-dir "$RUNNER_TEMP/published-workflow-lifecycle"
@@ -108,7 +113,7 @@ jobs:
           esac
 
       - name: Remove job-owned lifecycle containers and network
-        if: always()
+        if: ${{ always() && inputs.experiment != 'replay-aggregate' }}
         run: |
           network="$(docker network ls --no-trunc --filter "label=org.durable-workflow.lifecycle-run=$DW_JOB_RESOURCE_PREFIX" --format '{{.ID}} {{.Name}}')"
           network_id="${network%% *}"
@@ -134,9 +139,29 @@ jobs:
           fi
           docker compose -p "$COMPOSE_PROJECT_NAME" -f docker-compose.php.yml down --volumes --remove-orphans >/dev/null 2>&1 || true
 
+      - name: Remove the job-owned Native replay topology
+        if: ${{ always() && steps.validate.outcome == 'success' && inputs.experiment == 'replay-aggregate' }}
+        env:
+          DW_AUTH_TOKEN: replay-token
+        run: |
+          set -euo pipefail
+          docker compose -p "$COMPOSE_PROJECT_NAME" -f docker-compose.published.yml down --volumes --remove-orphans || true
+          remaining_containers="$(docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME")"
+          remaining_volumes="$(docker volume ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME")"
+          remaining_networks="$(docker network ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME")"
+          test -z "$remaining_containers$remaining_volumes$remaining_networks"
+
       - name: Require PHP replay cleanup receipt
         if: ${{ always() && steps.validate.outcome == 'success' && (inputs.experiment == 'php-replay' || inputs.experiment == 'php-replay-conditions') }}
         run: test "$(<"$RUNNER_TEMP/published-workflow-lifecycle/php-replay-cleanup.txt")" = 'cleanup=0'
+
+      - name: Verify aggregate PHP replay cleanup
+        if: ${{ always() && steps.validate.outcome == 'success' && inputs.experiment == 'replay-aggregate' }}
+        run: |
+          php_evidence_dir="$RUNNER_TEMP/published-workflow-lifecycle/php-sdk-replay-probe"
+          if [[ -d "$php_evidence_dir" ]]; then
+            test "$(<"$php_evidence_dir/php-replay-cleanup.txt")" = 'cleanup=0'
+          fi
 
       - name: Make lifecycle evidence readable
         if: ${{ always() && steps.validate.outcome == 'success' && inputs.experiment == 'lifecycle' }}
@@ -163,6 +188,7 @@ jobs:
             ${{ runner.temp }}/published-workflow-lifecycle/*.tsv
             ${{ runner.temp }}/published-workflow-lifecycle/*.sql
             ${{ runner.temp }}/published-workflow-lifecycle/*.sqlite
+            ${{ runner.temp }}/published-workflow-lifecycle/php-sdk-replay-probe/php-replay-cleanup.txt
           if-no-files-found: error
           retention-days: 30
 

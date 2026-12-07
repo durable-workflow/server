@@ -217,6 +217,16 @@ The Go shard must cover all retained histories and the fresh Native control.
 The Go report names its separate Native image and the installed module and
 archive digest. A missing or failing Go shard keeps the aggregate non-passing.
 
+To run the aggregate on Native, set `DW_SERVER_VERSION` to the exact Native
+release and `DW_SERVER_IMAGE` to its published Docker Hub digest. Set
+`DW_WORKFLOW_LIFECYCLE_MYSQL_IMAGE` and `DW_REPLAY_PHP_RUNNER_IMAGE` to the
+published MySQL and PHP tooling image digests. The runner starts the published
+Native Compose topology, verifies the live server version and replay
+capabilities, and uses the published tooling image for the PHP SDK worker.
+With no Native override, the legacy aggregate uses the published PHP 2.x image.
+The [published workflow lifecycle job](https://github.com/durable-workflow/server/actions/workflows/published-workflow-lifecycle.yml)
+also accepts the same pins in its `replay-aggregate` experiment.
+
 ### Published Go version-marker fixture
 
 On an x86-64 Linux host with Docker and Python 3, run the focused fixture
