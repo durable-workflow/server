@@ -295,7 +295,7 @@ mod tests {
         writer.register(register("querying", json!(["query_tasks"])), &config, Some("1.20")).await.unwrap();
         let readiness = pause_workflow_poll("querying", PollPoint::QueryReadiness);
         let (answer, ()) = tokio::join!(
-            store.poll_query(json!({"worker_id":"querying","task_queue":"querying","timeout_seconds":1}), &config),
+            store.poll_query(json!({"worker_id":"querying","task_queue":"querying","timeout_seconds":1}), &config, "1.20"),
             async {
                 readiness.reached.await.unwrap();
                 unbudgeted.store(0, Ordering::SeqCst);
@@ -347,7 +347,7 @@ mod tests {
                 if kind == "query" {
                     let mut body = body.clone();
                     body.as_object_mut().unwrap().remove("poll_request_id");
-                    store.poll_query(body, &config).await
+                    store.poll_query(body, &config, "1.20").await
                 } else {
                     store.poll(body.clone(), kind, "1.20").await
                 }

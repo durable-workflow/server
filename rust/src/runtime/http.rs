@@ -676,7 +676,15 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
     let activity_completion = path.strip_prefix("/api/worker/activity-tasks/")
         .and_then(|path| path.split_once('/'))
         .is_some_and(|(task, operation)| !task.is_empty() && operation == "complete");
-    let turn_request = request.method() == Method::POST && runtime.workflow_turn_negotiation()
+    let flag_reader_route = runtime.workflow_turn_mode().sdk_behavior_flags_fixture()
+        && match (request.method().as_str(), path.split('/').collect::<Vec<_>>().as_slice()) {
+            ("POST", ["", "api", "worker", "query-tasks" | "update-validation-tasks", "poll"]) => true,
+            ("POST", ["", "api", "worker", "query-tasks", _, "complete" | "fail"]) => true,
+            ("POST", ["", "api", "worker", "update-validation-tasks", _, "approve" | "reject"]) => true,
+            ("GET", ["", "api", "worker", "query-tasks", _, "status"]) => true,
+            _ => false,
+        };
+    let turn_request = flag_reader_route || request.method() == Method::POST && runtime.workflow_turn_negotiation()
         && (continuation_request || activity_completion
             || matches!(task_operation, Some("history" | "cancellation-scopes/checkpoint"))
             || path == "/api/worker/workflow-tasks/poll");
@@ -1399,6 +1407,9 @@ async fn cluster(
         worker_capabilities[super::workflow_turns::CHILD_INPUT_CAPABILITY] = super::workflow_turns::descriptor();
         worker_capabilities[super::workflow_turns::GROUP_INPUT_CAPABILITY] = super::workflow_turns::descriptor();
         worker_capabilities[super::workflow_turns::PATCH_CAPABILITY] = super::workflow_turns::descriptor();
+    }
+    if runtime.workflow_turn_mode().sdk_behavior_flags_fixture() {
+        worker_capabilities[super::sdk_behavior_flags::READER_CAPABILITY] = super::workflow_turns::descriptor();
     }
     if runtime.observability_context_enabled() {
         worker_capabilities[super::observability_context::FIELD] = super::observability_context::capability();
@@ -2165,6 +2176,8 @@ async fn register(
         && super::workflow_turns::supported(&raw["capability_manifest"]);
     let child_inputs = turns && super::workflow_turns::child_inputs_supported(&raw["capability_manifest"]);
     let group_inputs = turns && super::workflow_turns::group_inputs_supported(&raw["capability_manifest"]);
+    let flag_reader = turns && runtime.workflow_turn_mode().sdk_behavior_flags_fixture()
+        && super::sdk_behavior_flags::reader_supported(&raw["capability_manifest"]);
     let mut patches = false;
     if turns {
         body["capability_manifest"][super::workflow_turns::CAPABILITY] = super::workflow_turns::descriptor();
@@ -2173,6 +2186,9 @@ async fn register(
         }
         if group_inputs {
             body["capability_manifest"][super::workflow_turns::GROUP_INPUT_CAPABILITY] = super::workflow_turns::descriptor();
+        }
+        if flag_reader {
+            body["capability_manifest"][super::sdk_behavior_flags::READER_CAPABILITY] = super::workflow_turns::descriptor();
         }
         if let Some(registration) = super::workflow_turns::patch_registration(&raw).map_err(worker_refusal)? {
             body["capability_manifest"][super::workflow_turns::PATCH_CAPABILITY] = registration;
@@ -2224,6 +2240,9 @@ async fn register(
         }
         if group_inputs {
             response["server_capabilities"][super::workflow_turns::GROUP_INPUT_CAPABILITY] = super::workflow_turns::descriptor();
+        }
+        if flag_reader {
+            response["server_capabilities"][super::sdk_behavior_flags::READER_CAPABILITY] = super::workflow_turns::descriptor();
         }
         if patches {
             response["server_capabilities"][super::workflow_turns::PATCH_CAPABILITY] = super::workflow_turns::descriptor();
@@ -2894,9 +2913,9 @@ async fn poll_update_validation(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
     require_legacy_poll(&headers, &body)?;
-    request_protocol(&headers)?;
+    let protocol = request_protocol(&headers)?;
     runtime
-        .poll_update_validation(body)
+        .poll_update_validation(body, protocol)
         .await
         .map(|body| Json(worker_response(body)))
         .map_err(worker_refusal)
@@ -3147,6 +3166,13 @@ async fn fail_workflow_task(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
+    if body.get(super::sdk_behavior_flags::INCOMPATIBILITY).is_some() {
+        if request_protocol(&headers)? != super::workflow_turns::PROTOCOL_VERSION {
+            return Err(worker_refusal(refuse(StatusCode::CONFLICT, "sdk_behavior_flags_reader_not_negotiated")));
+        }
+        return runtime.release_unsupported_sdk_behavior_flag(&task_id, body).await
+            .map(|body| Json(worker_response(body))).map_err(worker_refusal);
+    }
     if body["failure"]["reason"] == super::workflow_turns::UNSUPPORTED_PATCH {
         if request_protocol(&headers)? != super::workflow_turns::PROTOCOL_VERSION {
             return Err(worker_refusal(refuse(StatusCode::CONFLICT, "staged_workflow_patches_not_negotiated")));
@@ -3465,7 +3491,7 @@ async fn poll_query(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
     require_legacy_poll(&headers, &body)?;
-    runtime.poll_query(body).await.map(Json)
+    runtime.poll_query(body, request_protocol(&headers)?).await.map(Json)
 }
 async fn complete_query(
     Extension(runtime): Extension<Runtime>,

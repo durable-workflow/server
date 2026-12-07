@@ -26,8 +26,9 @@ pub(super) const CONTINUATION_PROOF_SQL: &str = "SELECT
     CASE WHEN $4=1 THEN (SELECT id FROM workflow_history_events WHERE workflow_run_id=$5 AND sequence=$6)
          END AS boundary_event_id";
 /// The decline reasons, in the order the Server checks them.
-const DECLINES: [&str; 12] = ["external_payload", "cache_identity_mismatch", "run_not_open", "standalone_activity",
-    "cancellation_requested", "parallel_group", "pending_workflow_task", "pending_update", "history_changed",
+const DECLINES: [&str; 13] = ["external_payload", "cache_identity_mismatch", "run_not_open", "standalone_activity",
+    "cancellation_requested", "parallel_group", super::sdk_behavior_flags::ORDINARY_CLAIM_REQUIRED,
+    "pending_workflow_task", "pending_update", "history_changed",
     "workflow_slot_unavailable", "no_workflow_task", "dispatch_selected_other_task"];
 /// The proof's reason, reported by `complete_activity_in`.
 pub(super) const DECLINE_FIELD: &str = "continuation_v2_decline";
@@ -209,6 +210,11 @@ store_methods! {
             return Ok(Some("parallel_group"));
         }
         let last = DB::number(run, "last_history_sequence")?;
+        if self.workflow_turn_mode.sdk_behavior_flags_fixture()
+            && Self::has_sdk_behavior_activation_through(&mut **tx, &run_id, last).await?
+        {
+            return Ok(Some(super::sdk_behavior_flags::ORDINARY_CLAIM_REQUIRED));
+        }
         let proof = Self::query(CONTINUATION_PROOF_SQL)
             .bind(run_id.as_str()).bind(run_id.as_str()).bind(run_id.as_str())
             .bind(i64::from(last == request.through)).bind(run_id.as_str()).bind(request.through)
@@ -276,7 +282,7 @@ store_methods! {
                 let tail = match range["omitted"].as_str() {
                     Some(reason) => Tail::Omitted { after_sequence: after,
                         reason: BUDGET_REASONS.into_iter().find(|known| *known == reason).expect("validated tail range") },
-                    None => Self::continuation_tail_range(
+                    None => self.continuation_tail_range(
                         &mut tx, &DB::string(&task, "workflow_run_id")?, &DB::string(&task, "namespace")?, after,
                         range["last_sequence"].as_i64().expect("validated tail range")).await?,
                 };

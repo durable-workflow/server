@@ -356,6 +356,9 @@ store_methods! {
         if events.iter().any(|event| event["recorded_at"].is_null()) {
             return Ok(ineligible("untimed_history"));
         }
+        if super::sdk_behavior_flags::events_contain_activation(&events) {
+            return Ok(ineligible(super::sdk_behavior_flags::ORDINARY_CLAIM_REQUIRED));
+        }
         if contains_external(&json!([DB::string(&run, "arguments")?, events])) {
             return Ok(ineligible("external_payload"));
         }
@@ -402,6 +405,7 @@ store_methods! {
         if next.is_some() || events.len() as i64 != through
             || events.iter().enumerate().any(|(index, event)| event["sequence"].as_i64() != Some(index as i64 + 1)
                 || event["recorded_at"].is_null())
+            || super::sdk_behavior_flags::events_contain_activation(&events)
             || contains_external(&json!([DB::string(&run, "arguments")?, events])) {
             return Ok(false);
         }

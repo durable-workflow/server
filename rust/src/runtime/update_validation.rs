@@ -368,7 +368,7 @@ where
                 && Self::group_policies_supported(&mut *connection, row, request.run_id).await?
             {
                 if Self::condition_resolution_clock_supported(&mut *connection, row, request.run_id).await? {
-                    if self.validation_replay_mode(&mut *connection, row, request.run_id).await?.is_some() {
+                    if self.validation_replay_mode(&mut *connection, row, request.run_id, true).await?.is_some() {
                         return Ok(None);
                     }
                     missing_replay_support = true;
@@ -595,9 +595,18 @@ where
 
     /// `claim`: the oldest claimable task this worker can validate, leased
     /// to it for the lease timeout.
-    async fn claim_update_validation(&self, worker_id: &str, task_queue: &str) -> Result<Option<ValidationClaim>> {
+    async fn claim_update_validation(
+        &self, worker_id: &str, task_queue: &str, protocol: &str,
+        fence: Option<&super::worker_poll_fence::WorkerPollFence>,
+    ) -> Result<Option<ValidationClaim>> {
         let mut tx = self.begin().await?;
-        let claimed = self.claim_update_validation_in(&mut tx, worker_id, task_queue).await?;
+        if let Some(fence) = fence
+            && !self.worker_poll_fence_holds_in(&mut tx, fence, worker_id).await?
+        {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let claimed = self.claim_update_validation_in(&mut tx, worker_id, task_queue, protocol).await?;
         tx.commit().await?;
         Ok(claimed)
     }
@@ -636,7 +645,7 @@ where
     /// decision in the history it will replay. Protected signal validation
     /// checks its argument contract without replaying a workflow.
     async fn validation_replay_mode(
-        &self, connection: &mut DB::Connection, registration: &DB::Row, run_id: &str,
+        &self, connection: &mut DB::Connection, registration: &DB::Row, run_id: &str, flag_protocol: bool,
     ) -> Result<Option<bool>> {
         let child_input = Self::has_child_turn_input_through(&mut *connection, run_id, DB::HISTORY_SEQUENCE_MAX).await?;
         let group_input = Self::requires_group_inputs_through(&mut *connection, run_id, DB::HISTORY_SEQUENCE_MAX).await?;
@@ -649,13 +658,19 @@ where
             return Ok(Some(false));
         }
         let manifest = DB::optional_document_row(registration, "capability_manifest")?.unwrap_or(Value::Null);
+        if self.workflow_turn_mode.sdk_behavior_flags_fixture()
+            && !(flag_protocol && super::sdk_behavior_flags::reader_supported(&manifest))
+            && Self::has_sdk_behavior_activation_through(&mut *connection, run_id, DB::HISTORY_SEQUENCE_MAX).await?
+        {
+            return Ok(None);
+        }
         Ok((workflow_turns::supported(&manifest)
             && (!child_input || workflow_turns::child_inputs_supported(&manifest))
             && (!group_input || workflow_turns::group_inputs_supported(&manifest))
             && Self::staged_patches_replayable(connection, run_id, &manifest).await?).then_some(true))
     }
 
-    async fn validation_replay_state(connection: &mut DB::Connection, task_id: &str) -> Result<Option<Value>> {
+    pub(super) async fn validation_replay_state(connection: &mut DB::Connection, task_id: &str) -> Result<Option<Value>> {
         let row = Self::query("SELECT replay_state FROM dw_update_validation_replay WHERE validation_task_id=$1")
             .bind(task_id).fetch_optional(connection).await?;
         row.as_ref().map(|row| DB::document_row(row, "replay_state")).transpose()
@@ -680,7 +695,7 @@ where
     }
 
     async fn validation_candidate_replay(
-        &self, connection: &mut DB::Connection, worker: &Registration, row: &DB::Row, task: &DB::Row,
+        &self, connection: &mut DB::Connection, worker: &Registration, row: &DB::Row, task: &DB::Row, protocol: &str,
     ) -> Result<Option<ValidationReplay>> {
         if !Self::validator_matches_task(worker, task)? {
             return Ok(None);
@@ -694,10 +709,12 @@ where
         {
             return Ok(None);
         }
-        match self.validation_replay_mode(&mut *connection, row, &run_id).await? {
+        let flag_protocol = protocol == workflow_turns::PROTOCOL_VERSION;
+        let flag_fixture = self.workflow_turn_mode.sdk_behavior_flags_fixture();
+        match self.validation_replay_mode(&mut *connection, row, &run_id, flag_protocol).await? {
             None => Ok(None),
-            Some(false) => Ok(Some(ValidationReplay::Legacy)),
-            Some(true) => {
+            Some(false) if !flag_fixture => Ok(Some(ValidationReplay::Legacy)),
+            Some(project_turns) => {
                 let Some(token) = DB::optional_string(row, "incarnation_token")? else { return Ok(None); };
                 let digest = super::worker_sessions::incarnation_digest(&token);
                 let task_id = DB::string(task, "id")?;
@@ -705,23 +722,44 @@ where
                 if state.as_ref().is_some_and(|state| state["refusals"][&worker.worker_id]["incarnation"] == digest) {
                     return Ok(None);
                 }
-                Ok(Some(ValidationReplay::Projected { digest, state }))
+                let manifest = DB::optional_document_row(row, "capability_manifest")?.unwrap_or(Value::Null);
+                let flag_reader = flag_fixture && flag_protocol && super::sdk_behavior_flags::reader_supported(&manifest);
+                Ok(Some(ValidationReplay::Snapshot { digest, state, project_turns, flag_reader }))
             }
         }
     }
 
     async fn freeze_validation_replay(
-        connection: &mut DB::Connection, task_id: &str, run_id: &str, digest: String, state: Option<Value>,
-    ) -> Result<()> {
+        &self, connection: &mut DB::Connection, task_id: &str, run_id: &str, replay: ValidationReplay,
+    ) -> Result<bool> {
+        let ValidationReplay::Snapshot { digest, state, project_turns, flag_reader } = replay else {
+            return Ok(true);
+        };
         let run = Self::query("SELECT status,last_history_sequence FROM workflow_runs WHERE id=$1")
             .bind(run_id).fetch_one(&mut *connection).await?;
         let cutoff = DB::number(&run, "last_history_sequence")?;
-        let projection = Self::workflow_turn_projection_through(&mut *connection, run_id, cutoff).await?;
+        let requires_flag_reader = self.workflow_turn_mode.sdk_behavior_flags_fixture()
+            && Self::has_sdk_behavior_activation_through(&mut *connection, run_id, cutoff).await?;
+        if requires_flag_reader && (!flag_reader || !project_turns) {
+            return Ok(false);
+        }
         let existing = state.is_some();
         let mut state = state.unwrap_or_else(|| json!({}));
-        state["snapshot"] = json!({"incarnation":digest,"last_history_sequence":cutoff,"run_status":DB::string(&run, "status")?,
-            "workflow_task_turns":projection.turns,"workflow_task_turn_inputs":projection.inputs});
-        Self::store_validation_replay_state(connection, task_id, &state, existing).await
+        let mut snapshot = json!({"incarnation":digest,"last_history_sequence":cutoff,"run_status":DB::string(&run, "status")?});
+        if project_turns {
+            let projection = Self::workflow_turn_projection_through(&mut *connection, run_id, cutoff).await?;
+            if requires_flag_reader && projection.turns.is_empty() {
+                return Ok(false);
+            }
+            snapshot["workflow_task_turns"] = json!(projection.turns);
+            snapshot["workflow_task_turn_inputs"] = json!(projection.inputs);
+        }
+        if requires_flag_reader {
+            snapshot["sdk_behavior_flags_reader_required"] = json!(true);
+        }
+        state["snapshot"] = snapshot;
+        Self::store_validation_replay_state(connection, task_id, &state, existing).await?;
+        Ok(true)
     }
 
     fn validation_offer_digest(task: &DB::Row) -> Result<[u8; 32]> {
@@ -746,7 +784,7 @@ where
         let worker = self.registration(&row)?;
         if worker.fresh && worker.capable {
             for task in self.validation_claim_candidates(&mut read, queue, now(), worker.protected_signals, None).await? {
-                if self.validation_candidate_replay(&mut read, &worker, &row, &task).await?.is_none()
+                if self.validation_candidate_replay(&mut read, &worker, &row, &task, super::WORKER_PROTOCOL_VERSION).await?.is_none()
                 {
                     continue;
                 }
@@ -769,6 +807,7 @@ where
         tx: &mut Transaction<'_, DB>,
         worker_id: &str,
         task_queue: &str,
+        protocol: &str,
     ) -> Result<Option<ValidationClaim>> {
         if tx.claim_only.as_ref().is_some_and(|target| target.kind != "update_validation") {
             return Ok(None);
@@ -792,7 +831,7 @@ where
         let tasks = self.validation_claim_candidates(tx, task_queue, at, worker.protected_signals,
             target.as_ref().map(|scope| scope.task_id.as_str())).await?;
         for task in tasks {
-            let Some(replay) = self.validation_candidate_replay(tx, &worker, &row, &task).await? else {
+            let Some(replay) = self.validation_candidate_replay(tx, &worker, &row, &task, protocol).await? else {
                 continue;
             };
             let attempt = DB::number(&task, "attempt_count")?;
@@ -807,9 +846,9 @@ where
                 return Ok(None);
             }
             let task_id = DB::string(&task, "id")?;
-            if let ValidationReplay::Projected { digest, state } = replay {
-                let run_id = DB::string(&task, "workflow_run_id")?;
-                Self::freeze_validation_replay(tx, &task_id, &run_id, digest, state).await?;
+            let run_id = DB::string(&task, "workflow_run_id")?;
+            if !self.freeze_validation_replay(tx, &task_id, &run_id, replay).await? {
+                continue;
             }
             let attempt = attempt.saturating_add(1);
             let lease_expires = at + chrono::Duration::seconds(timeouts().1);
@@ -834,7 +873,7 @@ where
     pub(super) async fn claim_validation_offer_in(
         &self, tx: &mut Transaction<'_, DB>, worker_id: &str, task_queue: &str,
     ) -> Result<Option<Value>> {
-        let Some(claim) = self.claim_update_validation_in(tx, worker_id, task_queue).await? else {
+        let Some(claim) = self.claim_update_validation_in(tx, worker_id, task_queue, super::WORKER_PROTOCOL_VERSION).await? else {
             return Ok(None);
         };
         Self::update_validation_payload_in(tx, &claim.task_id, claim.attempt, self.workflow_turn_mode.negotiates()).await.map(Some)
@@ -999,7 +1038,9 @@ where
                 "history_events":history});
             if let Some(snapshot) = snapshot {
                 for field in ["run_status", "workflow_task_turns", "workflow_task_turn_inputs"] {
-                    payload[field] = snapshot[field].clone();
+                    if let Some(value) = snapshot.get(field) {
+                        payload[field] = value.clone();
+                    }
                 }
             }
             // .github#215: the run's entry instant, as its workflow tasks carry it.
@@ -1328,7 +1369,7 @@ pub(super) struct ValidationClaim {
 
 enum ValidationReplay {
     Legacy,
-    Projected { digest: String, state: Option<Value> },
+    Snapshot { digest: String, state: Option<Value>, project_turns: bool, flag_reader: bool },
 }
 
 /// What a multiplexed poll leased.
@@ -1381,12 +1422,25 @@ where
 
     /// A dedicated validation poll: the registration, its capability, then
     /// the wait for a claim.
-    pub(super) async fn update_validation_poll(&self, worker_id: &str, task_queue: &str, timeout: u64) -> Result<Option<ValidationClaim>> {
+    pub(super) async fn update_validation_poll(
+        &self, worker_id: &str, task_queue: &str, timeout: u64, protocol: &str,
+    ) -> Result<Option<ValidationClaim>> {
         self.validation_poller(worker_id, task_queue).await?;
         if !self.worker_validates(worker_id).await? {
             return Err(not_advertised());
         }
-        self.poll_update_validation(worker_id, task_queue, timeout).await
+        let fence = if self.workflow_turn_mode.sdk_behavior_flags_fixture() {
+            let mut admission = self.probe_connection().await?;
+            let result = self.admit_worker_poll_on(admission.get(), worker_id, task_queue).await?;
+            admission.finish().await;
+            match result {
+                super::worker_poll_fence::PollAdmission::Fenced(fence) => Some(fence),
+                _ => return Ok(None),
+            }
+        } else {
+            None
+        };
+        self.poll_update_validation(worker_id, task_queue, timeout, protocol, fence.as_ref()).await
     }
 
     /// A workflow poll that asked for validation tasks: the registration,
@@ -1423,7 +1477,10 @@ where
     }
 
     /// `poll`: claim a validation task, waiting up to `timeout` seconds.
-    async fn poll_update_validation(&self, worker_id: &str, task_queue: &str, timeout: u64) -> Result<Option<ValidationClaim>> {
+    async fn poll_update_validation(
+        &self, worker_id: &str, task_queue: &str, timeout: u64, protocol: &str,
+        fence: Option<&super::worker_poll_fence::WorkerPollFence>,
+    ) -> Result<Option<ValidationClaim>> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout);
         let mut pace = super::poll_readiness::ReadPace::new();
         let mut first = true;
@@ -1432,7 +1489,7 @@ where
             let probe = self.poll_capacity.probe().await;
             let wake = self.wake.notified();
             if (std::mem::take(&mut first) || self.validation_waiting(task_queue).await?)
-                && let Some(task_id) = self.claim_update_validation(worker_id, task_queue).await?
+                && let Some(task_id) = self.claim_update_validation(worker_id, task_queue, protocol, fence).await?
             {
                 return Ok(Some(task_id));
             }
@@ -1705,7 +1762,7 @@ where
                 self.claim_with_registration(tx, body, "workflow", protocol_version, page, request, registration.take()).await?.map(|task| {
                     Leased::Workflow(json!({"task":task,"poll_status":"leased","server_capabilities":super::store::capabilities()}))
                 })
-            } else if let Some(claim) = self.claim_update_validation_in(tx, worker_id, task_queue).await? {
+            } else if let Some(claim) = self.claim_update_validation_in(tx, worker_id, task_queue, protocol_version).await? {
                 if let Some(request) = request {
                     let delivered = json!({"task_kind":"update_validation","update_validation_task_id":claim.task_id,
                         "update_validation_attempt":claim.attempt,"lease_expires_at":super::cooperative::timestamp(claim.expires)});

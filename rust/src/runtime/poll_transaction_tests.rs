@@ -500,7 +500,7 @@ store_methods! {
                 }).await.unwrap();
                 let body = json!({"worker_id":"count-worker","task_queue":"counted","timeout_seconds":timeout,"poll_request_id":format!("counted-query-{timeout}")});
                 self.count_reset();
-                let (claimed, statements) = super::sql_counts::measure(self.poll_query(body.clone(), &config)).await;
+                let (claimed, statements) = super::sql_counts::measure(self.poll_query(body.clone(), &config, "1.20")).await;
                 let claimed = claimed.unwrap();
                 assert_eq!(statements.count(super::queries::QUERY_WORKER_PROOF_SQL), if timeout == 0 {2} else {3},
                     "fresh immediate admission reuses its proof under the same lock");
@@ -511,12 +511,12 @@ store_methods! {
                 assert_eq!(self.count_get(), if timeout == 0 {1} else {5});
                 if timeout == 0 {
                     self.count_reset();
-                    let mut repeated = self.poll_query(body.clone(), &config).await.unwrap();
+                    let mut repeated = self.poll_query(body.clone(), &config, "1.20").await.unwrap();
                     assert_eq!(self.count_get(), 1);
                     repeated["task"]["server_time"] = claimed["task"]["server_time"].clone();
                     assert_eq!(repeated, claimed);
                     self.count_reset();
-                    let empty = self.poll_query(json!({"poll_request_id":"counted-query-other","worker_id":"count-worker","task_queue":"counted","timeout_seconds":0}), &config).await.unwrap();
+                    let empty = self.poll_query(json!({"poll_request_id":"counted-query-other","worker_id":"count-worker","task_queue":"counted","timeout_seconds":0}), &config, "1.20").await.unwrap();
                     assert!(empty["task"].is_null());
                     assert_eq!(self.count_get(), 1);
                 }

@@ -4,7 +4,7 @@
 //! request from the same worker ends an older one that is still waiting.
 use super::{
     Backend, ColumnIndex, Decode, Duration, Encode, Executor, IntoArguments, QueryTaskConfig, Result, Store,
-    Transaction, Type, Value, QueryClaim, CheckedQueryPoll, authority, json, key, now, poll_result, text,
+    Transaction, Type, Value, QueryClaim, QueryReader, CheckedQueryPoll, authority, json, key, now, poll_result, text,
 };
 use sha2::{Digest, Sha256};
 
@@ -228,11 +228,11 @@ where
         &self,
         keys: &PollKeys,
         body: &Value,
-        proof: &str,
+        reader: QueryReader<'_>,
         config: &QueryTaskConfig,
     ) -> Result<Option<Value>> {
         let mut tx = self.begin().await?;
-        let response = self.cached_query_poll_in(&mut tx, keys, body, proof, config).await?;
+        let response = self.cached_query_poll_in(&mut tx, keys, body, reader, config).await?;
         tx.commit().await?;
         Ok(response)
     }
@@ -242,7 +242,7 @@ where
         tx: &mut Transaction<'_, DB>,
         keys: &PollKeys,
         body: &Value,
-        proof: &str,
+        reader: QueryReader<'_>,
         config: &QueryTaskConfig,
     ) -> Result<Option<Value>> {
         let owner = text(body, "worker_id")?;
@@ -261,11 +261,16 @@ where
                 && task["namespace"] == self.namespace.as_ref()
                 && task["task_queue"] == queue
                 && task["lease_owner"] == owner
-                && task["registration_incarnation"] == proof
+                && task["registration_incarnation"] == reader.proof
                 && authority::timestamp(&task["lease_expires_at"]).is_some_and(|lease| lease > at)
                 && authority::deadline(task).is_some_and(|deadline| deadline > at)
         });
         let response = match deliverable {
+            Some(task) if !reader.flag_protocol
+                && super::super::sdk_behavior_flags::snapshot_contains_activation(&task["history_events"]) =>
+            {
+                poll_result(None, "empty")
+            }
             Some(task) => poll_result(Some(Self::query_delivery(task)), "leased"),
             None => {
                 Self::put_poll_row(
@@ -349,7 +354,7 @@ where
         &self,
         body: &Value,
         config: &QueryTaskConfig,
-        proof: &str,
+        reader: QueryReader<'_>,
         fence: Option<&crate::runtime::worker_poll_fence::WorkerPollFence>,
         keys: &PollKeys,
     ) -> Result<Option<Value>> {
@@ -366,11 +371,11 @@ where
             Some(fence) => !self.worker_poll_fence_holds_in(&mut tx, fence, owner).await?,
             None => false,
         };
-        if current.as_deref() != Some(proof) || fenced {
+        if current.as_deref() != Some(reader.proof) || fenced {
             tx.commit().await?;
             return Ok(Some(poll_result(None, "stale_worker_registration")));
         }
-        let cached = if fresh { None } else { self.cached_query_poll_in(&mut tx, keys, body, proof, config).await? };
+        let cached = if fresh { None } else { self.cached_query_poll_in(&mut tx, keys, body, reader, config).await? };
         if let Some(cached) = cached {
             tx.commit().await?;
             return Ok(Some(cached));
@@ -380,8 +385,8 @@ where
             return Ok(None);
         }
         let saved = tx.poll_savepoint().await?;
-        let checked = fresh.then_some(CheckedQueryPoll { proof });
-        let claim = match self.claim_query_in(&mut tx, body, config, proof, fence, Some(keys), checked).await {
+        let checked = fresh.then_some(CheckedQueryPoll { proof: reader.proof });
+        let claim = match self.claim_query_in(&mut tx, body, config, reader, fence, Some(keys), checked).await {
             Ok(claim) => {
                 tx.release_poll_claim().await?;
                 claim
@@ -527,17 +532,17 @@ where
         &self,
         body: &Value,
         config: &QueryTaskConfig,
-        proof: &str,
+        reader: QueryReader<'_>,
         fence: Option<&crate::runtime::worker_poll_fence::WorkerPollFence>,
         timeout: u64,
         deadline: tokio::time::Instant,
         keys: &PollKeys,
     ) -> Result<Value> {
         if timeout == 0 {
-            if self.peek_empty_poll(body, config, proof, fence, keys, std::future::ready(())).await? {
+            if self.peek_empty_poll(body, config, reader.proof, fence, keys, std::future::ready(())).await? {
                 return Ok(poll_result(None, "empty"));
             }
-            if let Some(response) = self.immediate_query_poll(body, config, proof, fence, keys).await? {
+            if let Some(response) = self.immediate_query_poll(body, config, reader, fence, keys).await? {
                 return Ok(response);
             }
         } else {
@@ -559,15 +564,15 @@ where
                 Some(holds) => !holds?,
                 None => false,
             };
-            if current.as_deref() != Some(proof) || fenced {
+            if current.as_deref() != Some(reader.proof) || fenced {
                 return Ok(poll_result(None, "stale_worker_registration"));
             }
-            if let Some(cached) = self.cached_query_poll(keys, body, proof, config).await? {
+            if let Some(cached) = self.cached_query_poll(keys, body, reader, config).await? {
                 return Ok(cached);
             }
             if self.try_start_query_poll(keys, config).await? {
                 let outcome = self
-                    .wait_for_query(body, config, proof, fence, timeout, deadline, Some(keys))
+                    .wait_for_query(body, config, reader, fence, timeout, deadline, Some(keys))
                     .await;
                 match &outcome {
                     Ok(response) => self.remember_query_poll(keys, response, config).await?,
@@ -579,7 +584,7 @@ where
             let follower_deadline = tokio::time::Instant::now()
                 + Duration::from_millis(config.poll_timeout_seconds.max(1) as u64 * 1000 + 250);
             loop {
-                if let Some(cached) = self.cached_query_poll(keys, body, proof, config).await? {
+                if let Some(cached) = self.cached_query_poll(keys, body, reader, config).await? {
                     return Ok(cached);
                 }
                 let mut tx = self.begin().await?;
@@ -592,7 +597,7 @@ where
             }
         }
         Ok(self
-            .cached_query_poll(keys, body, proof, config)
+            .cached_query_poll(keys, body, reader, config)
             .await?
             .unwrap_or_else(|| poll_result(None, "empty")))
     }

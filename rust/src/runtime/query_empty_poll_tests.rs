@@ -43,7 +43,7 @@ store_methods! {
             Default::default(), None, None).await.unwrap();
         // One locked poll finishes the cutover, starts the receipt sweep's
         // mark and reserves the poll-row sweep.
-        let warm = self.poll_query(body("warm"), &config()).await.unwrap();
+        let warm = self.poll_query(body("warm"), &config(), "1.20").await.unwrap();
         assert!(warm["task"].is_null(), "{warm}");
         self.pin_expiry_mark().await;
         registration["registration_token"].as_str().unwrap().to_owned()
@@ -94,7 +94,7 @@ store_methods! {
     /// One public non-waiting poll and the transition locks it took.
     async fn locks_for(&self, id: &str) -> (crate::runtime::Result<Value>, usize) {
         self.test_transitions.store(0, Ordering::Relaxed);
-        let answer = self.poll_query(body(id), &config()).await;
+        let answer = self.poll_query(body(id), &config(), "1.20").await;
         (answer, self.test_transitions.load(Ordering::Relaxed))
     }
 
@@ -244,7 +244,7 @@ store_methods! {
         let (_, _, keys) = self.proof_inputs("waiting").await;
         let waiting = async {
             let started = Instant::now();
-            let answer = self.poll_query(json!({"worker_id":WORKER,"task_queue":QUEUE,"poll_request_id":"waiting","timeout_seconds":5}), &config()).await.unwrap();
+            let answer = self.poll_query(json!({"worker_id":WORKER,"task_queue":QUEUE,"poll_request_id":"waiting","timeout_seconds":5}), &config(), "1.20").await.unwrap();
             (answer, started.elapsed())
         };
         let newer = async {
@@ -254,7 +254,7 @@ store_methods! {
                 }
             }).await.expect("the older request starts waiting");
             assert!(!self.peek("newer", None).await, "a pending current request forces the lock");
-            let newer = self.poll_query(body("newer"), &config()).await.unwrap();
+            let newer = self.poll_query(body("newer"), &config(), "1.20").await.unwrap();
             assert!(newer["task"].is_null(), "{newer}");
         };
         let ((answer, elapsed), ()) = tokio::join!(waiting, newer);
@@ -264,7 +264,7 @@ store_methods! {
 
     async fn qualify_registration_mismatch_keeps_its_refusal(&self) {
         let other = json!({"worker_id":WORKER,"task_queue":"another-queue","poll_request_id":"wrong-queue","timeout_seconds":0});
-        match self.poll_query(other, &config()).await {
+        match self.poll_query(other, &config(), "1.20").await {
             Err(RuntimeError::Refused { reason: "task_queue_mismatch", .. }) => {}
             answer => panic!("a queue the registration does not hold keeps the locked refusal: {answer:?}"),
         }

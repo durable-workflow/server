@@ -2,14 +2,15 @@ use super::*;
 
 const PROTOCOL: &str = "1.24";
 const EFFECTIVE: &str = "effective_sdk_behavior_flags";
+const READER_CAPABILITY: &str = "sdk_behavior_flags_reader";
 const PROPOSAL: &str = "sdk_behavior_flags";
 const ACTIVATION: &str = "sdk_behavior_flags_activation";
 const ACTIVATED: &str = "SdkBehaviorFlagsActivated";
 
-async fn register(app: &Router, worker: &str) {
-    let (status, response) = request_protocol(app, "POST", "/api/worker/register", json!({
+fn registration(worker: &str, offers_reader: bool) -> Value {
+    let mut registration = json!({
         "worker_id":worker,"task_queue":"test","runtime":"php","supported_workflow_types":["echo"],
-        "supported_activity_types":[],"capabilities":["cooperative_cancellation","workflow_updates"],
+        "supported_activity_types":[],"capabilities":["cooperative_cancellation","workflow_updates","query_tasks","update_validation_tasks"],
         "capability_manifest":{
             "local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
             "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},
@@ -19,12 +20,22 @@ async fn register(app: &Router, worker: &str) {
         },
         "workflow_command_contracts":{"echo":{
             "signals":["finish"],"signal_contracts":[{"name":"finish","parameters":[]}],
-            "updates":["set"],"update_validators":[],"update_contracts":[{"name":"set","parameters":[]}]
+            "queries":["state"],"query_contracts":[{"name":"state","parameters":[]}],
+            "updates":["set","validate"],"update_validators":["validate"],"update_contracts":[{"name":"set","parameters":[]},{"name":"validate","parameters":[]}]
         }},
-    }), "1.20").await;
+    });
+    if offers_reader {
+        registration["capability_manifest"][READER_CAPABILITY] = json!({"supported":true,"minimum_protocol_version":PROTOCOL});
+    }
+    registration
+}
+
+async fn register(app: &Router, worker: &str, offers_reader: bool) -> Value {
+    let (status, response) = request_protocol(app, "POST", "/api/worker/register", registration(worker, offers_reader), "1.20").await;
     assert_eq!(status, StatusCode::CREATED, "{response}");
     assert_eq!(response["protocol_version"], PROTOCOL);
     assert!(response["server_capabilities"].get(PROPOSAL).is_none(), "{response}");
+    response
 }
 
 fn poll_request(worker: &str, id: &str) -> Value {
@@ -85,7 +96,8 @@ async fn an_advancing_completion_applies_flags_to_the_carried_turn_only() {
     let app = router(runtime.clone());
     let worker = "activating-worker";
     let workflow = "retained-flag-emitter";
-    register(&app, worker).await;
+    let registration = register(&app, worker, true).await;
+    assert_eq!(registration["server_capabilities"][READER_CAPABILITY]["supported"], true);
     let run = start(&app, workflow).await;
     let initial_poll = poll_request(worker, "flag-initial");
     let first = claim(&app, initial_poll.clone()).await;
@@ -187,7 +199,7 @@ async fn import_recreates_the_open_turn_flags_and_refuses_them_on_an_unqualified
     let target = router(target_runtime.clone());
     let closed_gate = router(target_storage.clone().with_workflow_turn_negotiation());
     let workflow = "portable-flag-turn";
-    register(&source, "source").await;
+    register(&source, "source", true).await;
     let run = start(&source, workflow).await;
     let first = claim(&source, poll_request("source", "source-first")).await;
     let mut body = completion(&first, json!([{"type":"start_timer","delay_seconds":0}]));
@@ -196,7 +208,7 @@ async fn import_recreates_the_open_turn_flags_and_refuses_them_on_an_unqualified
     assert_eq!(status, StatusCode::OK, "{receipt}");
     let open = claim(&source, poll_request("source", "source-open")).await;
     assert_eq!(open[EFFECTIVE], json!(["go.selector-order"]));
-    register(&source, "source").await;
+    register(&source, "source", true).await;
 
     let bundle = export(&source, workflow, &run).await;
     assert_eq!(bundle["workflow_task_open_turn"]["workflow_task_id"], open["task_id"]);
@@ -208,7 +220,8 @@ async fn import_recreates_the_open_turn_flags_and_refuses_them_on_an_unqualified
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejected}");
     workflow_import_fences::refused(&rejected, "turns.sdk_behavior_flags_unavailable", "runnable SDK behavior flag histories");
 
-    register(&closed_gate, "default-worker").await;
+    let registration = register(&closed_gate, "default-worker", true).await;
+    assert!(registration["server_capabilities"].get(READER_CAPABILITY).is_none());
     let legacy = start(&closed_gate, "gated-proposal").await;
     let legacy_claim = claim(&closed_gate, poll_request("default-worker", "no-flags")).await;
     assert!(legacy_claim.get(EFFECTIVE).is_none());
@@ -226,7 +239,24 @@ async fn import_recreates_the_open_turn_flags_and_refuses_them_on_an_unqualified
 
     let (status, imported) = request(&target, "POST", import_path, json!({"bundle":bundle})).await;
     assert_eq!((status, imported["status"].as_str()), (StatusCode::CREATED, Some("imported")), "{imported}");
-    register(&target, "target").await;
+    let registration = register(&target, "target", true).await;
+    assert_eq!(registration["server_capabilities"][READER_CAPABILITY]["supported"], true);
+    let replacement = register(&target, "target", false).await;
+    assert!(replacement["server_capabilities"].get(READER_CAPABILITY).is_none());
+    let mut poll = poll_request("target", "replacement-without-reader");
+    poll["timeout_seconds"] = json!(0);
+    let (status, incompatible) = request_protocol(&target, "POST", "/api/worker/workflow-tasks/poll", poll, PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{incompatible}");
+    assert!(incompatible["task"].is_null(), "{incompatible}");
+
+    let unflagged = start(&target, "unflagged-on-the-same-queue").await;
+    let ordinary = claim(&target, poll_request("target", "ordinary-without-reader")).await;
+    assert_eq!(ordinary["run_id"], unflagged["run_id"]);
+    let complete = completion(&ordinary, json!([{"type":"complete_workflow","result":envelope(Payload::Long(2))}]));
+    let (status, recorded) = request_protocol(&target, "POST", &complete_path(&ordinary), complete, PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{recorded}");
+
+    register(&target, "target", true).await;
     let restored = claim(&target, poll_request("target", "restored-open")).await;
     assert_eq!(restored["task_id"], open["task_id"]);
     assert_eq!(restored["workflow_task_turn"], open["workflow_task_turn"]);
@@ -267,4 +297,294 @@ async fn import_recreates_the_open_turn_flags_and_refuses_them_on_an_unqualified
     source_runtime.close().await;
     target_db.remove().await;
     source_db.remove().await;
+}
+
+#[tokio::test]
+async fn flagged_query_and_validation_require_a_reader_on_the_selected_protocol() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_sdk_behavior_flags_fixture();
+    let app = router(runtime.clone());
+    let worker = register(&app, "reader", true).await;
+    register(&app, "turn-reader", false).await;
+    let workflow_id = "flagged-read-snapshots";
+    let run = start(&app, workflow_id).await;
+    let first = claim(&app, poll_request("reader", "writer")).await;
+    let mut complete = completion(&first, json!([{"type":"open_signal_wait","signal_name":"finish"}]));
+    complete[PROPOSAL] = json!(["go.selector-order"]);
+    let (status, wrote) = request_protocol(&app, "POST", &complete_path(&first), complete, PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{wrote}");
+    assert!(wrote[ACTIVATION].is_object(), "{wrote}");
+
+    let query_app = app.clone();
+    let query = tokio::spawn(async move {
+        request(&query_app, "POST", "/api/workflows/flagged-read-snapshots/query/state", json!({"input":[]})).await
+    });
+    let query_path = "/api/worker/query-tasks/poll";
+    let poll = async |worker: &str, id: &str, protocol: &str| {
+        let body = json!({"worker_id":worker,"task_queue":"test","poll_request_id":id,"timeout_seconds":1});
+        let (status, response) = request_protocol(&app, "POST", query_path, body, protocol).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        response["task"].clone()
+    };
+    assert!(poll("turn-reader", "query-without-reader", PROTOCOL).await.is_null());
+    assert!(poll("reader", "query-older-protocol", "1.20").await.is_null());
+    let task = poll("reader", "query-qualified", PROTOCOL).await;
+    assert_eq!(task["run_id"], run["run_id"], "{task}");
+    assert_eq!(activations(&task["history_events"])[0]["payload"], wrote[ACTIVATION]);
+    assert_eq!(task["workflow_task_turns"][0]["history_end_sequence"], task["last_history_sequence"]);
+    assert!(poll("reader", "query-qualified", "1.20").await.is_null());
+    let retry = poll("reader", "query-qualified", PROTOCOL).await;
+    assert_eq!(retry["query_task_id"], task["query_task_id"]);
+    assert_eq!(retry["query_task_attempt"], task["query_task_attempt"]);
+    assert_eq!(retry["history_events"], task["history_events"]);
+    let (status, result) = request_protocol(&app, "POST",
+        &format!("/api/worker/query-tasks/{}/complete", task["query_task_id"].as_str().unwrap()),
+        json!({"lease_owner":"reader","query_task_attempt":task["query_task_attempt"],
+            "result_envelope":envelope(Payload::Long(7))}), PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let (status, result) = query.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{result}");
+
+    // Queue a wake without claiming it. Validation now needs a history cut
+    // past the emitter's end while the run still has that one recorded turn.
+    let (status, signal) = request(&app, "POST", "/api/workflows/flagged-read-snapshots/signal/finish",
+        json!({"input":envelope(Payload::Array(vec![]))})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{signal}");
+    for multiplexed in [false, true] {
+        let paths = ("/api/worker/update-validation-tasks/poll", "/api/worker/workflow-tasks/poll");
+        let path = if multiplexed { paths.1 } else { paths.0 };
+        let pending = update_validation::send_update(&app, workflow_id, "validate", json!({
+            "input":envelope(Payload::Array(vec![])),
+            "request_id":if multiplexed { "mixed-read" } else { "dedicated-read" },
+            "wait_for":"accepted",
+        }));
+        let validation = |reader: &str, id: &str| {
+            let mut body = json!({"worker_id":reader,"task_queue":"test","timeout_seconds":1});
+            if multiplexed {
+                body["task_kinds"] = json!(["update_validation"]);
+                body["poll_request_id"] = json!(id);
+            }
+            body
+        };
+        for (id, reader, protocol) in [("no-role", "turn-reader", PROTOCOL), ("older-version", "reader", "1.20")] {
+            let (status, response) = request_protocol(&app, "POST", path, validation(reader, id), protocol).await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            assert!(response["task"].is_null(), "{response}");
+        }
+        let qualified = validation("reader", "qualified-validator");
+        let (status, response) = request_protocol(&app, "POST", path, qualified.clone(), PROTOCOL).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let task = &response["task"];
+        assert_eq!(task["run_id"], run["run_id"], "{response}");
+        assert_eq!(activations(&task["history_events"])[0]["payload"], wrote[ACTIVATION]);
+        assert_eq!(task["workflow_task_turns"], retry["workflow_task_turns"]);
+        let history = task["history_events"].as_array().unwrap();
+        assert!(history.iter().any(|event| event["event_type"] == "SignalReceived"), "{task}");
+        assert_eq!(history.last().unwrap()["sequence"], task["last_history_sequence"]);
+        assert!(task["last_history_sequence"].as_i64() > retry["last_history_sequence"].as_i64());
+        if multiplexed {
+            let (status, downgrade) = request_protocol(&app, "POST", path, qualified.clone(), "1.20").await;
+            assert_eq!(status, StatusCode::CONFLICT, "{downgrade}");
+            assert!(downgrade["history_events"].is_null(), "{downgrade}");
+            let (status, retried) = request_protocol(&app, "POST", path, qualified, PROTOCOL).await;
+            assert_eq!(status, StatusCode::OK, "{retried}");
+            assert_eq!(retried["task"], *task);
+        }
+        let (status, result) = request_protocol(&app, "POST",
+            &format!("/api/worker/update-validation-tasks/{}/reject", task["update_validation_task_id"].as_str().unwrap()),
+            json!({"lease_owner":"reader","update_validation_attempt":task["update_validation_attempt"],
+                "registration_token": worker["registration_token"],"failure":{
+                    "type":"FixtureRefusal","message":"Keep the run waiting for the next validation case.",
+                }}), PROTOCOL).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["outcome"], "rejected", "{result}");
+        let (status, result) = pending.await.unwrap();
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{result}");
+        assert_eq!(result["update_status"], "rejected", "{result}");
+    }
+    drop(app);
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn flagged_activity_continuations_save_the_result_for_an_ordinary_workflow_claim() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_sdk_behavior_flags_fixture();
+    let app = router(runtime.clone());
+    let worker = "flagged-continuation-reader";
+    let mut body = registration(worker, true);
+    body["build_id"] = json!("flag-reader");
+    body["supported_activity_types"] = json!(["activity"]);
+    body["capabilities"].as_array_mut().unwrap().extend([json!("sticky_execution"), json!("sticky_history_suffix")]);
+    body["capability_manifest"]["sticky_execution"]["supported"] = json!(true);
+    body["capability_manifest"]["sticky_history_suffix"] = json!({"supported":true,"minimum_protocol_version":"1.18","version":1});
+    let (status, registered) = request_protocol(&app, "POST", "/api/worker/register", body, "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "{registered}");
+    assert_eq!(registered["server_capabilities"][READER_CAPABILITY]["supported"], true);
+
+    for version in [1, 2] {
+        let workflow = format!("flagged-continuation-{version}");
+        let run = start(&app, &workflow).await;
+        let first = claim(&app, poll_request(worker, &format!("{workflow}-first"))).await;
+        let sticky = |sequence: &Value| json!({"worker_id":worker,"workflow_id":run["workflow_id"],"run_id":run["run_id"],
+            "build_id":"flag-reader","ttl_seconds":60,"history_last_sequence":sequence});
+        let mut schedule = completion(&first, json!([{"type":"schedule_activity","activity_type":"activity",
+            "arguments":envelope(Payload::Array(vec![]))}]));
+        schedule[PROPOSAL] = json!(["go.selector-order"]);
+        schedule["sticky_cache"] = sticky(&first["history_last_sequence"]);
+        schedule["continuation_tail"] = json!({"version":2});
+        let (status, scheduled) = request_protocol(&app, "POST", &complete_path(&first), schedule, PROTOCOL).await;
+        assert_eq!(status, StatusCode::OK, "{scheduled}");
+        assert_eq!(scheduled["continuation_tail"], json!({"version":2,
+            "after_sequence":first["history_last_sequence"],"omitted":"tail_unavailable"}));
+
+        let (status, polled) = request_protocol(&app, "POST", "/api/worker/activity-tasks/poll",
+            poll_request(worker, &format!("{workflow}-activity")), "1.20").await;
+        assert_eq!(status, StatusCode::OK, "{polled}");
+        let activity = &polled["task"];
+        assert_eq!(activity["run_id"], run["run_id"], "{polled}");
+        let path = format!("/api/worker/activity-tasks/{}/continuation", activity["task_id"].as_str().unwrap());
+        let (status, history) = request_protocol(&app, "POST", &format!("{path}/history"),
+            json!({"lease_owner":worker,"activity_attempt_id":activity["activity_attempt_id"]}), "1.20").await;
+        assert_eq!(status, StatusCode::OK, "{history}");
+        assert_eq!(history["continuation"], json!({"version":1,"eligible":false,
+            "reason":"sdk_behavior_flags_require_workflow_claim"}));
+        assert!(history.get("history_events").is_none(), "{history}");
+
+        // Use the exact current boundary to distinguish the flag fence from
+        // an ordinary prefix mismatch.
+        let bundle = export(&app, &workflow, &run).await;
+        let boundary = bundle["history_events"].as_array().unwrap().last().unwrap();
+        assert!(boundary["id"].is_string(), "missing continuation boundary identity");
+        let mut body = json!({"lease_owner":worker,"activity_attempt_id":activity["activity_attempt_id"],
+            "result":envelope(Payload::Long(7)),
+            "workflow_poll":{"worker_id":worker,"task_queue":"test","timeout_seconds":0,"poll_request_id":format!("{workflow}-fallback")},
+            "continuation":{"version":version,"history_through_sequence":boundary["sequence"],"history_last_event_id":boundary["id"],
+                "commands":[{"type":"start_timer","delay_seconds":3600}]}});
+        if version == 2 {
+            body["continuation"]["sticky_cache"] = sticky(&boundary["sequence"]);
+            body["activity_poll"] = poll_request(worker, &format!("{workflow}-speculative-activity"));
+            body["activity_poll"]["timeout_seconds"] = json!(0);
+        }
+        let (status, result) = request_protocol(&app, "POST", &format!("{path}/complete"), body.clone(), "1.20").await;
+        assert_eq!(status, StatusCode::OK, "v{version}: {}", result["reason"]);
+        let reason = if version == 1 { "history_changed" } else { "sdk_behavior_flags_require_workflow_claim" };
+        assert_eq!(result["continuation"], json!({"version":version,"outcome":"declined","reason":reason}), "{result}");
+        assert_eq!(result["recorded"], true, "{result}");
+        assert_ne!(result["workflow_poll"]["leased"], true, "{result}");
+        assert!(result.get("continuation_tail").is_none(), "{result}");
+        let after = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let events = after.as_array().unwrap();
+        assert_eq!(events.iter().filter(|event| event["event_type"] == "ActivityCompleted").count(), 1, "{after}");
+        assert!(!events.iter().any(|event| event["event_type"] == "TimerScheduled"), "{after}");
+
+        let (status, retry) = request_protocol(&app, "POST", &format!("{path}/complete"), body, "1.20").await;
+        assert_eq!(status, StatusCode::OK, "{retry}");
+        assert_eq!(retry["continuation"], result["continuation"], "{retry}");
+        assert_eq!(retry["recorded"], false, "{retry}");
+        assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, after);
+
+        let next = claim(&app, poll_request(worker, &format!("{workflow}-ordinary"))).await;
+        assert_eq!(next["task_id"], result["next_task_id"], "{next}");
+        assert_eq!(next[EFFECTIVE], json!(["go.selector-order"]));
+        assert_eq!(next["workflow_task_turn"]["turn_sequence"], 2);
+        let complete = completion(&next, json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}]));
+        let (status, done) = request_protocol(&app, "POST", &complete_path(&next), complete, PROTOCOL).await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_eq!(done["run_status"], "completed");
+    }
+    drop(app);
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn unsupported_flag_releases_the_same_turn_for_a_different_registration() {
+    let database = TestDatabase::new().await;
+    let stored = database.open().await.unwrap();
+    let ordinary = router(stored.clone().with_workflow_turn_negotiation());
+    let (status, discovery) = request(&ordinary, "GET", "/api/cluster/info", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{discovery}");
+    assert!(discovery["worker_protocol"]["server_capabilities"].get(READER_CAPABILITY).is_none());
+    drop(ordinary);
+
+    let runtime = stored.with_sdk_behavior_flags_fixture();
+    let app = router(runtime.clone());
+    let (status, discovery) = request(&app, "GET", "/api/cluster/info", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{discovery}");
+    let advertised = &discovery["worker_protocol"]["server_capabilities"][READER_CAPABILITY];
+    assert_eq!(advertised["supported"], true);
+    assert_eq!(advertised["minimum_protocol_version"], PROTOCOL);
+    let writer = register(&app, "emitter", true).await;
+    let reader = register(&app, "replay-reader", true).await;
+    assert_eq!(reader["server_capabilities"][READER_CAPABILITY], *advertised);
+    let run = start(&app, "unsupported-flag-release").await;
+    let first = claim(&app, poll_request("emitter", "flag-release-emitter")).await;
+    let mut body = completion(&first, json!([{"type":"start_timer","delay_seconds":0}]));
+    body[PROPOSAL] = json!(["go.selector-order"]);
+    let (status, wrote) = request_protocol(&app, "POST", &complete_path(&first), body, PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{}", wrote["reason"]);
+
+    let pending = claim(&app, poll_request("replay-reader", "flag-first-reader")).await;
+    assert_eq!(pending[EFFECTIVE], json!(["go.selector-order"]));
+    let path = format!("/api/worker/workflow-tasks/{}/fail", pending["task_id"].as_str().unwrap());
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let report = json!({"lease_owner":"replay-reader","registration_token":reader["registration_token"],
+        "workflow_task_attempt":pending["workflow_task_attempt"],"sdk_behavior_flag_incompatibility":{
+            "flag_id":"go.selector-order","turn_sequence":pending["workflow_task_turn"]["turn_sequence"],
+        }});
+
+    let mut wrong_turn = report.clone();
+    wrong_turn["sdk_behavior_flag_incompatibility"]["turn_sequence"] = json!(1);
+    let mut wrong_flag = report.clone();
+    wrong_flag["sdk_behavior_flag_incompatibility"]["flag_id"] = json!("go.foreign");
+    for invalid in [wrong_turn, wrong_flag] {
+        let (status, response) = request_protocol(&app, "POST", &path, invalid, PROTOCOL).await;
+        assert_eq!((status, response["reason"].as_str()), (StatusCode::CONFLICT, Some("sdk_behavior_flag_incompatibility_mismatch")));
+    }
+    let mut wrong_token = report.clone();
+    wrong_token["registration_token"] = writer["registration_token"].clone();
+    let (status, lost) = request_protocol(&app, "POST", &path, wrong_token, PROTOCOL).await;
+    assert_eq!((status, lost["reason"].as_str()), (StatusCode::CONFLICT, Some("worker_registration_lost_authority")));
+    assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, history);
+
+    let (status, released) = request_protocol(&app, "POST", &path, report.clone(), PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{}", released["reason"]);
+    assert_eq!(released["outcome"], "released");
+    assert_eq!(released["reason"], "unsupported_sdk_behavior_flag");
+    assert_eq!(released["task_id"], pending["task_id"]);
+    let (status, retry) = request_protocol(&app, "POST", &path, report.clone(), PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{}", retry["reason"]);
+    assert_eq!(retry, released);
+    assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, history);
+    let mut poll = poll_request("replay-reader", "flag-refused-reader");
+    poll["timeout_seconds"] = json!(0);
+    let (status, answer) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll", poll, PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{}", answer["reason"]);
+    assert!(answer["task"].is_null());
+
+    let new = register(&app, "replay-reader", true).await;
+    assert_ne!(reader["registration_token"], new["registration_token"]);
+    let recovered = claim(&app, poll_request("replay-reader", "flag-compatible-reader")).await;
+    assert_eq!(recovered["task_id"], pending["task_id"]);
+    assert_eq!(recovered["workflow_task_turn"], pending["workflow_task_turn"]);
+    assert_eq!(recovered[EFFECTIVE], pending[EFFECTIVE]);
+    assert_eq!(recovered["workflow_task_attempt"].as_i64().unwrap(), pending["workflow_task_attempt"].as_i64().unwrap() + 1);
+
+    let (status, lost) = request_protocol(&app, "POST", &path, report, PROTOCOL).await;
+    assert_eq!((status, lost["reason"].as_str()), (StatusCode::CONFLICT, Some("worker_registration_lost_authority")));
+    assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, history);
+    let complete = completion(&recovered, json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}]));
+    let (status, done) = request_protocol(&app, "POST", &complete_path(&recovered), complete, PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{}", done["reason"]);
+    assert_eq!(done["run_status"], "completed");
+    let completed = export(&app, "unsupported-flag-release", &run).await;
+    for task in completed["tasks"].as_array().unwrap() {
+        assert!(task["payload"].get("_server_sdk_behavior_flag_refusals").is_none());
+        assert!(task["payload"].get("_server_sdk_behavior_flag_claim_incarnation").is_none());
+    }
+    drop(app);
+    runtime.close().await;
+    database.remove().await;
 }
