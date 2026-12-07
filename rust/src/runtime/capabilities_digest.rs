@@ -15,7 +15,7 @@
 //!   the worker keeps for its next request;
 //! - every opted-in answer also has the current digest in the same header.
 //!
-//! A request without the header gets exactly the bytes it got before. The
+//! A request without the header receives the full capability objects. The
 //! digest is `sha256:` and the lowercase hex SHA-256 of the capabilities'
 //! compact JSON. A copy that differs from the current capabilities is never
 //! replaced.
@@ -26,7 +26,7 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use serde_json::{json, value::RawValue};
+use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 
 pub(super) const HEADER: &str = "x-durable-workflow-server-capabilities-digest";
@@ -36,6 +36,10 @@ const DIGEST_BYTES: usize = DIGEST_PREFIX.len() + 64;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Top level, a carried poll, and its `answer`.
 const MAX_DEPTH: usize = 3;
+
+/// Set by the worker guard after authentication and a successful reply.
+#[derive(Clone, Copy)]
+pub(super) struct AdvertiseActivityArguments;
 
 pub(super) fn digest(text: &str) -> String {
     let hash = Sha256::digest(text.as_bytes());
@@ -64,15 +68,23 @@ pub(super) async fn elide(request: Request, next: Next) -> Response {
         .then(|| held_digest(request.headers()).map(str::to_owned))
         .flatten();
     let response = next.run(request).await;
-    match held {
-        Some(held) => rewrite(response, &held).await,
-        None => response,
+    let advertise = worker && response.extensions().get::<AdvertiseActivityArguments>().is_some();
+    if held.is_some() || advertise {
+        rewrite(response, held.as_deref(), advertise).await
+    } else {
+        response
     }
 }
 
-async fn rewrite(response: Response, held: &str) -> Response {
-    let current = super::store::capabilities().to_string();
-    let current_digest = digest(&current);
+async fn rewrite(response: Response, held: Option<&str>, advertise: bool) -> Response {
+    let mut capabilities = super::store::capabilities();
+    let base = capabilities.to_string();
+    let advertised = advertise.then(|| {
+        super::avro_json_egress::advertise(&mut capabilities);
+        capabilities.to_string()
+    });
+    let current = advertised.as_deref().unwrap_or(&base);
+    let current_digest = held.map(|_| digest(current));
     let json = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -80,7 +92,7 @@ async fn rewrite(response: Response, held: &str) -> Response {
         .is_some_and(|value| value.starts_with("application/json"));
     let size = response.body().size_hint().exact();
     let (mut parts, body) = response.into_parts();
-    if let Ok(value) = HeaderValue::from_str(&current_digest) {
+    if let Some(value) = current_digest.as_deref().and_then(|digest| HeaderValue::from_str(digest).ok()) {
         parts.headers.insert(HEADER, value);
     }
     if !json || parts.headers.contains_key(header::CONTENT_ENCODING) || !size.is_some_and(|size| size <= MAX_BYTES) {
@@ -90,18 +102,27 @@ async fn rewrite(response: Response, held: &str) -> Response {
         // An exact-sized in-memory body cannot fail to collect.
         return Response::from_parts(parts, Body::empty());
     };
-    let replacement = if held == current_digest {
-        json!(current_digest).to_string()
-    } else {
-        // `{...}` plus the digest member before the closing brace.
-        let mut tagged = current[..current.len() - 1].to_owned();
-        if tagged.len() > 1 {
-            tagged.push(',');
+    let replacement = match current_digest.as_deref() {
+        Some(digest) if held == Some(digest) => json!(digest).to_string(),
+        Some(digest) => {
+            // `{...}` plus the digest member before the closing brace.
+            let mut tagged = current[..current.len() - 1].to_owned();
+            if tagged.len() > 1 {
+                tagged.push(',');
+            }
+            tagged.push_str(&format!("\"digest\":{}}}", json!(digest)));
+            tagged
         }
-        tagged.push_str(&format!("\"digest\":{}}}", json!(current_digest)));
-        tagged
+        None => current.to_owned(),
     };
-    match std::str::from_utf8(&bytes).ok().and_then(|text| replace(text, &current, &replacement, 1)) {
+    let rewritten = std::str::from_utf8(&bytes).ok().and_then(|text| {
+        if advertise {
+            replace_advertised(text, &base, current, &replacement)
+        } else {
+            replace(text, current, &replacement, 1)
+        }
+    });
+    match rewritten {
         Some(rewritten) => {
             parts.headers.remove(header::CONTENT_LENGTH);
             Response::from_parts(parts, Body::from(rewritten))
@@ -115,6 +136,45 @@ async fn rewrite(response: Response, held: &str) -> Response {
 /// Members are rewritten from their raw text, so only whitespace between
 /// them changes.
 fn replace(text: &str, current: &str, replacement: &str, depth: usize) -> Option<String> {
+    edit_members(text, |key, raw| {
+        if key == "server_capabilities" && raw == current {
+            Some(replacement.to_owned())
+        } else if depth < MAX_DEPTH {
+            replace(raw, current, replacement, depth + 1)
+        } else {
+            None
+        }
+    })
+}
+
+/// Advertise only in the worker envelope and the two carry-answer envelopes.
+/// Preserve distinct negotiated objects in full even if the common digest matches.
+fn replace_advertised(text: &str, base: &str, current: &str, replacement: &str) -> Option<String> {
+    let capabilities = |name: &str, raw: &str| {
+        if name != "server_capabilities" {
+            return None;
+        }
+        if raw == base || raw == current {
+            return (raw != replacement).then(|| replacement.to_owned());
+        }
+        let mut distinct: Value = serde_json::from_str(raw).ok()?;
+        distinct.as_object()?;
+        super::avro_json_egress::advertise(&mut distinct);
+        Some(distinct.to_string())
+    };
+    edit_members(text, |name, raw| match name {
+        "activity_poll" | "workflow_poll" => edit_members(raw, |name, raw| {
+            if name == "answer" {
+                edit_members(raw, capabilities)
+            } else {
+                None
+            }
+        }),
+        _ => capabilities(name, raw),
+    })
+}
+
+fn edit_members(text: &str, edit: impl Fn(&str, &str) -> Option<String>) -> Option<String> {
     if !text.trim_start().starts_with('{') {
         return None;
     }
@@ -124,17 +184,9 @@ fn replace(text: &str, current: &str, replacement: &str, depth: usize) -> Option
         .iter()
         .map(|(key, raw): &(String, &RawValue)| {
             let raw = raw.get();
-            let value = if key == "server_capabilities" && raw == current {
+            let value = if let Some(value) = edit(key, raw) {
                 changed = true;
-                replacement.to_owned()
-            } else if depth < MAX_DEPTH {
-                match replace(raw, current, replacement, depth + 1) {
-                    Some(nested) => {
-                        changed = true;
-                        nested
-                    }
-                    None => raw.to_owned(),
-                }
+                value
             } else {
                 raw.to_owned()
             };
@@ -153,6 +205,28 @@ mod tests {
 
     fn caps() -> Value {
         super::super::store::capabilities()
+    }
+
+    #[test]
+    fn the_advertised_snapshot_rewrites_protocol_slots_only() {
+        let base = caps();
+        let mut current = base.clone();
+        super::super::avro_json_egress::advertise(&mut current);
+        let current_digest = digest(&current.to_string());
+        let embedded = json!({"server_capabilities":base,"long":9007199254740993_i64});
+        let reply = json!({"server_capabilities":base,
+            "activity_poll":{"answer":{"server_capabilities":base,"task":{"arguments":embedded}}},
+            "workflow_poll":{"answer":{"server_capabilities":current}},
+            "other":{"answer":{"server_capabilities":base}}});
+        let projected = replace_advertised(
+            &reply.to_string(), &base.to_string(), &current.to_string(), &json!(current_digest).to_string(),
+        ).unwrap();
+        let projected: Value = serde_json::from_str(&projected).unwrap();
+        assert_eq!(projected["server_capabilities"], current_digest);
+        assert_eq!(projected["activity_poll"]["answer"]["server_capabilities"], current_digest);
+        assert_eq!(projected["workflow_poll"]["answer"]["server_capabilities"], current_digest);
+        assert_eq!(projected["activity_poll"]["answer"]["task"]["arguments"], embedded);
+        assert_eq!(projected["other"], reply["other"]);
     }
 
     fn app() -> Router {

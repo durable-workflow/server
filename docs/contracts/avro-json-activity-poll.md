@@ -3,11 +3,11 @@
 Native 3.43.0 ships an opt-in Avro JSON response for the arguments of an
 authenticated provisional activity poll. Binary Avro remains the default.
 3.43.0 omits the capability from discovery and worker registration responses.
-The descriptor in this contract is proposed for public discovery and requires
-separate qualification before advertising. The installed image verifies the
-response and rollback behavior described here. [Qualification on Server #1598](https://github.com/durable-workflow/server/issues/1598#issuecomment-7477200199)
+The advertisement contract below applies to releases that implement the
+descriptor. The installed 3.43.0 image verifies the response and rollback
+behavior described here. [Qualification on Server #1598](https://github.com/durable-workflow/server/issues/1598#issuecomment-7477200199)
 
-## Proposed discovery
+## Discovery
 
 When a server advertises this profile, it publishes the following member under
 `worker_protocol.server_capabilities` in `GET /api/cluster/info` and under
@@ -32,6 +32,13 @@ a rollout. If a response uses the existing capabilities digest, resolve it
 against that request's capabilities snapshot. An unresolved digest gives the
 worker no affirmative support until it recovers the descriptor through the
 existing discovery procedure. [Server capabilities digest](server-capabilities-digest.md)
+
+An enabled instance includes the profile in its common capabilities digest
+for successful authenticated worker replies. Discovery can also list other
+features that require their own registration negotiation, such as workflow
+task turns. A registration reply whose capability object differs from the
+common snapshot carries the full object. The digest changes when the profile
+is withdrawn.
 
 ## Worker registration and polling
 
