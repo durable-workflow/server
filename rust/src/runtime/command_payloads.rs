@@ -10,7 +10,7 @@ use super::RuntimeError;
 use serde_json::Value;
 
 /// `WorkflowCommandNormalizer::PAYLOAD_ENVELOPE_FIELDS`.
-const FIELDS: &[(&str, &[&str])] = &[
+pub(super) const FIELDS: &[(&str, &[&str])] = &[
     ("complete_workflow", &["result"]),
     ("schedule_activity", &["arguments"]),
     ("start_child_workflow", &["arguments"]),
