@@ -658,7 +658,7 @@ where
             return Ok(Some(false));
         }
         let manifest = DB::optional_document_row(registration, "capability_manifest")?.unwrap_or(Value::Null);
-        if self.workflow_turn_mode.sdk_behavior_flags_fixture()
+        if self.workflow_turn_mode.reads_sdk_behavior_flags()
             && !(flag_protocol && super::sdk_behavior_flags::reader_supported(&manifest))
             && Self::has_sdk_behavior_activation_through(&mut *connection, run_id, DB::HISTORY_SEQUENCE_MAX).await?
         {
@@ -710,7 +710,7 @@ where
             return Ok(None);
         }
         let flag_protocol = protocol == workflow_turns::PROTOCOL_VERSION;
-        let flag_fixture = self.workflow_turn_mode.sdk_behavior_flags_fixture();
+        let flag_fixture = self.workflow_turn_mode.reads_sdk_behavior_flags();
         match self.validation_replay_mode(&mut *connection, row, &run_id, flag_protocol).await? {
             None => Ok(None),
             Some(false) if !flag_fixture => Ok(Some(ValidationReplay::Legacy)),
@@ -738,7 +738,7 @@ where
         let run = Self::query("SELECT status,last_history_sequence FROM workflow_runs WHERE id=$1")
             .bind(run_id).fetch_one(&mut *connection).await?;
         let cutoff = DB::number(&run, "last_history_sequence")?;
-        let requires_flag_reader = self.workflow_turn_mode.sdk_behavior_flags_fixture()
+        let requires_flag_reader = self.workflow_turn_mode.reads_sdk_behavior_flags()
             && Self::has_sdk_behavior_activation_through(&mut *connection, run_id, cutoff).await?;
         if requires_flag_reader && (!flag_reader || !project_turns) {
             return Ok(false);
@@ -1429,7 +1429,7 @@ where
         if !self.worker_validates(worker_id).await? {
             return Err(not_advertised());
         }
-        let fence = if self.workflow_turn_mode.sdk_behavior_flags_fixture() {
+        let fence = if self.workflow_turn_mode.reads_sdk_behavior_flags() {
             let mut admission = self.probe_connection().await?;
             let result = self.admit_worker_poll_on(admission.get(), worker_id, task_queue).await?;
             admission.finish().await;

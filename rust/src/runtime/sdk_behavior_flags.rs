@@ -111,7 +111,7 @@ store_methods! {
     pub(super) async fn sdk_flag_claim_reader_current(
         &self, connection: &mut DB::Connection, payload: &Value, worker: &str,
     ) -> Result<bool> {
-        if !self.workflow_turn_mode.sdk_behavior_flags_fixture() {
+        if !self.workflow_turn_mode.reads_sdk_behavior_flags() {
             return Ok(false);
         }
         let token = self.workflow_reader_registration_token(connection, worker).await?;
@@ -121,7 +121,7 @@ store_methods! {
     pub(super) async fn release_unsupported_sdk_behavior_flag(&self, task_id: &str, body: Value) -> Result<Value> {
         use subtle::ConstantTimeEq;
 
-        if !self.workflow_turn_mode.sdk_behavior_flags_fixture() {
+        if !self.workflow_turn_mode.reads_sdk_behavior_flags() {
             return Err(refuse(StatusCode::CONFLICT, "sdk_behavior_flags_reader_not_negotiated"));
         }
         let report = incompatibility(&body)?;

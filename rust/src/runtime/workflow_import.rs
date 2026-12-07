@@ -1265,7 +1265,7 @@ impl Runtime {
         if !prepared.eligibility.errors.is_empty() {
             return Ok(answer("rejected", None, &empty, None));
         }
-        if revision == Revision::WorkflowTurns && !self.workflow_turn_mode().sdk_behavior_flags_fixture()
+        if revision == Revision::WorkflowTurns && !self.workflow_turn_mode().reads_sdk_behavior_flags()
             && has_sdk_behavior_flags(&prepared.bundle)
         {
             return Ok(answer("rejected", Some(prepared.eligibility.with_error("turns.sdk_behavior_flags_unavailable",

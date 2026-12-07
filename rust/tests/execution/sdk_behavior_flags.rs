@@ -194,7 +194,7 @@ async fn import_recreates_the_open_turn_flags_and_refuses_them_on_an_unqualified
     let target_db = TestDatabase::new().await;
     let source_runtime = source_db.open().await.unwrap().with_sdk_behavior_flags_fixture();
     let target_storage = target_db.open().await.unwrap();
-    let target_runtime = target_storage.clone().with_sdk_behavior_flags_replay_fixture();
+    let target_runtime = target_storage.clone().with_workflow_turn_replay();
     let source = router(source_runtime.clone());
     let mut target = router(target_runtime.clone());
     let closed_gate = router(target_storage.clone().with_workflow_turn_negotiation());
