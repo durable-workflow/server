@@ -509,13 +509,12 @@ impl Drop for TestDatabase {
     fn drop(&mut self) {
         let (url, postgres) = match self {
             Self::Sqlite(_) => return,
-            Self::Postgres { url, .. } => (url.clone(), true),
+            Self::Postgres { url, .. } if url.is_empty() => return,
+            Self::Postgres { url, .. } => (std::mem::take(url), true),
             Self::MySql { url, .. } => (url.clone(), false),
         };
-        let _phase = if postgres { PostgresPhase::begin("teardown") } else { None };
-        // The test's runtime may be single-threaded or unwinding, so the drop
-        // runs on a thread and runtime of its own.
-        let dropped = std::thread::spawn(move || -> Result<(), String> {
+        let cleanup = move || -> Result<(), String> {
+            let _phase = if postgres { PostgresPhase::begin("teardown") } else { None };
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|error| error.to_string())?;
             runtime.block_on(async {
                 if postgres {
@@ -523,11 +522,29 @@ impl Drop for TestDatabase {
                 }
                 force_drop_mysql_database(&url).await
             })
-        })
-        .join()
-        .unwrap_or_else(|_| Err("drop thread panicked".into()));
-        if let Err(error) = dropped {
-            eprintln!("test_database_drop_failed: {error}");
+        };
+        if postgres && let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            // PostgreSQL DROP DATABASE waits for all backends to acknowledge a
+            // barrier. Joining here can freeze a current-thread test runtime
+            // before it finishes or cancels another connection's authentication.
+            // Confirm the blocking task started so Tokio waits for it at shutdown.
+            let (started, wait) = std::sync::mpsc::channel();
+            runtime.spawn_blocking(move || {
+                let _ = started.send(());
+                if let Err(error) = cleanup() {
+                    eprintln!("test_database_drop_failed: {error}");
+                }
+            });
+            if wait.recv().is_err() {
+                eprintln!("test_database_drop_failed: cleanup task did not start");
+            }
+        } else {
+            let dropped = std::thread::spawn(cleanup)
+                .join()
+                .unwrap_or_else(|_| Err("drop thread panicked".into()));
+            if let Err(error) = dropped {
+                eprintln!("test_database_drop_failed: {error}");
+            }
         }
     }
 }
@@ -1018,13 +1035,13 @@ impl TestDatabase {
         }
     }
 
-    /// Drops the database now and fails the test if it cannot. The drop on
-    /// `Drop` then finds nothing (`IF EXISTS`).
-    async fn remove(self) {
-        match &self {
+    /// Drops the database now and fails the test if it cannot.
+    async fn remove(mut self) {
+        match &mut self {
             Self::Postgres { url, .. } => {
                 let _phase = PostgresPhase::begin("explicit-drop");
                 Postgres::drop_database(url).await.unwrap();
+                url.clear();
             }
             Self::MySql { url, .. } => MySql::drop_database(url).await.unwrap(),
             Self::Sqlite(_) => {}
