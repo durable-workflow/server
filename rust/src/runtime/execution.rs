@@ -342,16 +342,17 @@ impl Runtime {
     }
 
     pub(super) async fn project_activity_poll(
-        &self, answer: &Arc<Value>, token: &str, response_growth: usize,
+        &self, answer: &Arc<Value>, token: &str, projection: super::avro_json_egress::Projection,
+        response_growth: usize,
     ) -> Option<Vec<u8>> {
         let budget = super::avro_json_egress::Budget::activity_poll(
             super::payload_limits::max_payload_bytes(), self.structural.payload_bytes, response_growth,
         );
         let codec = self.signal_codec.clone();
         match &*self.storage {
-            Storage::Sqlite(store) => store.project_avro_json_activity_arguments(answer, Some(token), codec, budget).await,
-            Storage::Postgres(store) => store.project_avro_json_activity_arguments(answer, Some(token), codec, budget).await,
-            Storage::MySql(store) => store.project_avro_json_activity_arguments(answer, Some(token), codec, budget).await,
+            Storage::Sqlite(store) => store.project_activity_response(answer, token, projection, codec, budget).await,
+            Storage::Postgres(store) => store.project_activity_response(answer, token, projection, codec, budget).await,
+            Storage::MySql(store) => store.project_activity_response(answer, token, projection, codec, budget).await,
         }
     }
 
@@ -2343,7 +2344,6 @@ impl Runtime {
     }
     #[cfg(test)]
     delegate!(poll(body: Value, kind: &'static str, protocol_version: &str) -> Result<Value>);
-    delegate!(poll_with_pages(body: Value, kind: &'static str, protocol_version: &str, pages: super::history_pages::HistoryPages, default_wait: u64) -> Result<Value>);
     delegate!(poll_with_trace_registration(body: Value, kind: &'static str, protocol_version: &str, pages: super::history_pages::HistoryPages, default_wait: u64, trace_registration: Option<&str>) -> Result<Value>);
     delegate!(create_worker_session(body: Value, protocol: &str) -> Result<super::worker_sessions::Answer>);
     delegate!(heartbeat_worker_session(session_id: &str, body: Value, protocol: &str) -> Result<super::worker_sessions::Answer>);

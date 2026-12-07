@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "85"
+  version: "86"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -1237,7 +1237,13 @@ paths:
         containing an Avro JSON Value datum. Read the arguments codec on each
         reply and accept the ordinary binary Avro fallback. The task payload_codec
         still identifies binary Avro storage.
-      parameters: [{ $ref: "#/components/parameters/WorkerProtocolVersionHeader" }]
+      parameters:
+        - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
+        - name: X-Durable-Workflow-Observability-Context
+          in: header
+          required: false
+          schema: { type: string, const: "1" }
+          description: Request the run origin when the advertised profile includes activity claims. Send the current registration token in the request body.
       requestBody:
         required: true
         content:
@@ -1968,7 +1974,7 @@ components:
           type: object
           required: [supported, schema, version]
           additionalProperties: true
-          description: Native advertises its implemented operations, claim types, and the header that requests trace metadata on a live workflow claim.
+          description: Native advertises its implemented operations, claim types, and the header that requests trace metadata on a live worker claim.
           properties:
             supported: { type: boolean, const: true }
             schema: { type: string, const: durable-workflow.trace-context }
@@ -2512,8 +2518,8 @@ components:
           description: >-
             Send the active 32-character lowercase hexadecimal token from
             worker registration to request Avro JSON arguments for an eligible
-            provisional delivery. Missing or malformed input keeps ordinary
-            poll behavior.
+            provisional delivery or to opt in to the trace origin with its
+            request header. Missing or malformed input keeps ordinary poll behavior.
     CarriedActivityPollRequest:
       type: object
       additionalProperties: false
@@ -3861,6 +3867,9 @@ components:
               additionalProperties: true
               required: [task_id, activity_execution_id, activity_attempt_id, activity_type, attempt_number, lease_owner, lease_expires_at, payload_codec]
               properties:
+                observability_context:
+                  description: Optional run start trace origin for an ordinary activity poll with a live opted-in attempt or provisional delivery and its granting registration.
+                  $ref: "#/components/schemas/CallerTraceContext"
                 ready_age_ms:
                   $ref: "#/components/schemas/ClaimedTaskReadyAgeMs"
                 task_id: { type: string }

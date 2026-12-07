@@ -1,5 +1,6 @@
 use super::{
-    Runtime, activity_deliveries, avro_json_egress, capabilities_digest, payload_limits, router,
+    Runtime, activity_deliveries, avro_json_egress, capabilities_digest, observability_context,
+    payload_limits, router,
 };
 use crate::codec::{Value as Payload, ValueCodec};
 use axum::{
@@ -13,6 +14,7 @@ use tower::ServiceExt as _;
 const HTTP_BUDGET: usize = 32 * 1024;
 const POLL: &str = "/api/worker/activity-tasks/poll";
 const TOKEN: &str = "activity-poll-fixture";
+const PARENT: &str = "00-741253e8cf144663995c41f074e0a112-5bd535fb17ed42af-01";
 
 #[test]
 fn activity_poll_uses_the_ordinary_budget_and_registration() {
@@ -35,6 +37,7 @@ async fn activity_poll_fixture() {
     assert_eq!(payload_limits::max_payload_bytes(), HTTP_BUDGET);
     qualification_and_legacy_fallback().await;
     response_budget_and_digest_fallback().await;
+    trace_and_argument_projections_share_the_capability_budget().await;
 }
 
 #[tokio::test]
@@ -44,17 +47,28 @@ async fn replacement_after_encoding_returns_the_original_binary_response() {
     use tokio::sync::Notify;
 
     let directory = tempfile::tempdir().unwrap();
-    let runtime = open(&directory).await;
+    let runtime = open(&directory).await.with_observability_context(true);
     let ordinary = router(runtime.clone());
     let fixture = router(runtime.clone().with_avro_json_activity_poll(true));
     let token = register(&fixture, true).await;
-    schedule(&runtime, "replaced-after-encode", 8).await;
+    schedule_with_origin(&runtime, "replaced-after-encode", 8, Some(PARENT)).await;
+    let first = trace_poll(&ordinary, "before", &token).await.json();
+    assert!(
+        first["server_capabilities"]
+            .get(avro_json_egress::CAPABILITY)
+            .is_none()
+    );
+    assert_eq!(
+        first["task"][observability_context::FIELD],
+        observability_context::envelope(PARENT)
+    );
     let binary = poll(&ordinary, "before", Some(&token), None).await.json();
+    assert!(binary["task"].get(observability_context::FIELD).is_none());
     let encoded = Arc::new(Notify::new());
     let resume = Arc::new(Notify::new());
     let projection = AFTER_ENCODE.scope(
         (encoded.clone(), resume.clone()),
-        poll(&fixture, "before", Some(&token), None),
+        trace_poll(&fixture, "before", &token),
     );
     let replacement = async {
         encoded.notified().await;
@@ -69,13 +83,71 @@ async fn replacement_after_encoding_returns_the_original_binary_response() {
     .await
     .expect("registration changed while the response was encoded");
     assert_eq!(fallback.json()["task"], binary["task"]);
-    let current = poll(&fixture, "after", Some(&replacement), None)
-        .await
-        .json();
+    let current = trace_poll(&fixture, "after", &replacement).await.json();
     assert_eq!(arguments(&current)["codec"], "avro-json");
+    assert_eq!(
+        current["task"][observability_context::FIELD],
+        observability_context::envelope(PARENT)
+    );
     assert_ne!(
         current["task"]["activity_attempt_id"],
         binary["task"]["activity_attempt_id"]
+    );
+    runtime.close().await;
+}
+
+#[tokio::test]
+async fn activity_origin_requires_the_original_opted_in_legacy_claim() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = open(&directory).await.with_observability_context(true);
+    let app = router(runtime.clone());
+    let token = register_worker(&app, &[]).await;
+    schedule_with_origin(&runtime, "ordinary-origin", 8, Some(PARENT)).await;
+    let ordinary = trace_poll(&app, "legacy", &token).await.json();
+    assert_eq!(arguments(&ordinary)["codec"], "avro");
+    assert_eq!(
+        ordinary["task"][observability_context::FIELD],
+        observability_context::envelope(PARENT)
+    );
+
+    let replay = trace_poll(&app, "legacy", &token).await.json();
+    assert_eq!(replay["task"], ordinary["task"]);
+    let plain = poll(&app, "legacy", Some(&token), None).await.json();
+    assert!(plain["task"].get(observability_context::FIELD).is_none());
+    assert_eq!(
+        plain["task"]["activity_attempt_id"],
+        ordinary["task"]["activity_attempt_id"]
+    );
+
+    let disabled = router(runtime.clone().with_observability_context(false));
+    assert_eq!(
+        trace_poll(&disabled, "legacy", &token).await.json()["task"],
+        plain["task"]
+    );
+
+    let task = &ordinary["task"];
+    let completion = runtime
+        .complete_activity(
+            task["task_id"].as_str().unwrap(),
+            json!({
+                "lease_owner":task["lease_owner"],"activity_attempt_id":task["activity_attempt_id"],
+                "result":avro(&Payload::Null),
+            }),
+            "1.20",
+        )
+        .await
+        .unwrap();
+    assert_eq!(completion["recorded"], true);
+
+    // A second request cannot add an opt-in to a receipt granted without it.
+    schedule_with_origin(&runtime, "legacy-no-grant", 8, Some(PARENT)).await;
+    let never_opted_in = poll(&app, "legacy-no-grant", Some(&token), None)
+        .await
+        .json();
+    assert!(never_opted_in["task"].is_object());
+    assert_eq!(
+        trace_poll(&app, "legacy-no-grant", &token).await.json()["task"],
+        never_opted_in["task"]
     );
     runtime.close().await;
 }
@@ -109,6 +181,17 @@ async fn post(
     authenticate: bool,
     digest: Option<&str>,
 ) -> Reply {
+    post_with_trace(app, path, body, authenticate, digest, false).await
+}
+
+async fn post_with_trace(
+    app: &Router,
+    path: &str,
+    body: Value,
+    authenticate: bool,
+    digest: Option<&str>,
+    trace: bool,
+) -> Reply {
     let mut request = Request::post(path)
         .header(header::CONTENT_TYPE, "application/json")
         .header("x-durable-workflow-protocol-version", "1.20");
@@ -117,6 +200,9 @@ async fn post(
     }
     if let Some(digest) = digest {
         request = request.header(capabilities_digest::HEADER, digest);
+    }
+    if trace {
+        request = request.header(observability_context::POLL_HEADER, "1");
     }
     send(app, request.body(Body::from(body.to_string())).unwrap()).await
 }
@@ -149,7 +235,11 @@ async fn register(app: &Router, avro_json: bool) -> String {
     if avro_json {
         flags.push(avro_json_egress::CAPABILITY);
     }
-    let reply = post(app, REGISTER, registration(&flags), true, None).await;
+    register_worker(app, &flags).await
+}
+
+async fn register_worker(app: &Router, flags: &[&str]) -> String {
+    let reply = post(app, REGISTER, registration(flags), true, None).await;
     assert_eq!(reply.status, StatusCode::CREATED);
     reply.json()["registration_token"]
         .as_str()
@@ -162,10 +252,20 @@ fn avro(value: &Payload) -> Value {
 }
 
 async fn schedule(runtime: &Runtime, workflow_id: &str, zero_bytes: usize) -> Value {
+    schedule_with_origin(runtime, workflow_id, zero_bytes, None).await
+}
+
+async fn schedule_with_origin(
+    runtime: &Runtime,
+    workflow_id: &str,
+    zero_bytes: usize,
+    parent: Option<&str>,
+) -> Value {
     runtime
-        .start(
+        .start_with_observability_context(
             json!({"workflow_id":workflow_id,"workflow_type":"echo","task_queue":"activity","input":[]}),
             None,
+            parent.map(observability_context::envelope),
         )
         .await
         .unwrap();
@@ -194,11 +294,25 @@ async fn schedule(runtime: &Runtime, workflow_id: &str, zero_bytes: usize) -> Va
 }
 
 async fn poll(app: &Router, request_id: &str, token: Option<&str>, digest: Option<&str>) -> Reply {
+    poll_with_trace(app, request_id, token, digest, false).await
+}
+
+async fn trace_poll(app: &Router, request_id: &str, token: &str) -> Reply {
+    poll_with_trace(app, request_id, Some(token), None, true).await
+}
+
+async fn poll_with_trace(
+    app: &Router,
+    request_id: &str,
+    token: Option<&str>,
+    digest: Option<&str>,
+    trace: bool,
+) -> Reply {
     let body = json!({
         "worker_id":"worker","task_queue":"activity","timeout_seconds":0,
         "poll_request_id":request_id,"registration_token":token,
     });
-    let response = post(app, POLL, body, true, digest).await;
+    let response = post_with_trace(app, POLL, body, true, digest, trace).await;
     assert_eq!(response.status, StatusCode::OK);
     assert_eq!(response.headers[header::CONTENT_TYPE], "application/json");
     response
@@ -493,5 +607,83 @@ async fn response_budget_and_digest_fallback() {
     let edge = schedule(&runtime, "edge-work", just_over).await;
     let edge_reply = poll(&fixture, "edge1", Some(&token), None).await.json();
     assert_eq!(arguments(&edge_reply), &edge);
+    runtime.close().await;
+}
+
+async fn trace_and_argument_projections_share_the_capability_budget() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = open(&directory)
+        .await
+        .with_observability_context(true)
+        .with_avro_json_activity_poll(true);
+    let app = router(runtime.clone());
+    let token = register(&app, true).await;
+    schedule_with_origin(&runtime, "trace-tiny", 8, Some(PARENT)).await;
+    let small = trace_poll(&app, "tiny", &token).await;
+    let tagged = poll_with_trace(&app, "tiny", Some(&token), Some("none"), true).await;
+    let tagged_task = tagged.json()["task"].clone();
+    assert_eq!(
+        tagged_task["observability_context"],
+        observability_context::envelope(PARENT)
+    );
+    assert_eq!(tagged_task["arguments"]["codec"], "avro-json");
+    let digest_growth = tagged.bytes.len() - small.bytes.len();
+    assert!(digest_growth >= 16);
+
+    // Avro JSON with the origin fits without the digest member; the same
+    // argument representation still fits after dropping only the origin.
+    let fixed_bytes = small.bytes.len() - 8 * 6;
+    let expanded_bytes = (HTTP_BUDGET - digest_growth / 2 - fixed_bytes) / 6;
+    let binary = schedule_with_origin(&runtime, "trace-near", expanded_bytes, Some(PARENT)).await;
+    let projected = trace_poll(&app, "near", &token).await;
+    let task = projected.json()["task"].clone();
+    assert_eq!(task["arguments"]["codec"], "avro-json");
+    assert_eq!(
+        task["observability_context"],
+        observability_context::envelope(PARENT)
+    );
+    assert!(projected.bytes.len() <= HTTP_BUDGET);
+    assert!(projected.bytes.len() + digest_growth > HTTP_BUDGET);
+
+    let tagged = poll_with_trace(&app, "near", Some(&token), Some("none"), true).await;
+    let tagged_body = tagged.json();
+    assert_eq!(tagged_body["task"]["arguments"], task["arguments"]);
+    assert_eq!(
+        tagged_body["task"]["activity_attempt_id"],
+        task["activity_attempt_id"]
+    );
+    assert!(tagged_body["task"].get("observability_context").is_none());
+    assert_eq!(
+        tagged_body["server_capabilities"]["digest"].as_str(),
+        tagged.headers[capabilities_digest::HEADER].to_str().ok()
+    );
+    assert!(tagged.bytes.len() <= HTTP_BUDGET);
+
+    // When the inline limit forces binary arguments, the smaller response
+    // can still return the independently negotiated origin and digest.
+    let binary_only = router(
+        runtime
+            .clone()
+            .with_structural_limits(super::StructuralLimits {
+                payload_bytes: Some(64),
+                ..Default::default()
+            }),
+    );
+    let fallback = poll_with_trace(&binary_only, "near", Some(&token), Some("none"), true).await;
+    let fallback_body = fallback.json();
+    assert_eq!(fallback_body["task"]["arguments"], binary);
+    assert_eq!(
+        fallback_body["task"]["observability_context"],
+        observability_context::envelope(PARENT)
+    );
+    assert_eq!(
+        fallback_body["task"]["activity_attempt_id"],
+        task["activity_attempt_id"]
+    );
+    assert_eq!(
+        fallback_body["server_capabilities"]["digest"].as_str(),
+        fallback.headers[capabilities_digest::HEADER].to_str().ok()
+    );
+    assert!(fallback.bytes.len() <= HTTP_BUDGET);
     runtime.close().await;
 }

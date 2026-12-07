@@ -2877,7 +2877,7 @@ async fn poll_workflow(
     let protocol = request_protocol(&headers)?;
     poll_rules(&body, WORKFLOW_POLL_RULES)?;
     let registration = if runtime.observability_context_enabled() {
-        super::observability_context::poll_registration(&headers, &body)
+        super::observability_context::poll_registration(&headers, &body).map(str::to_owned)
     } else {
         None
     };
@@ -2931,24 +2931,31 @@ async fn poll_activity(
     require_legacy_poll(&headers, &body)?;
     let protocol = request_protocol(&headers)?;
     poll_rules(&body, ACTIVITY_POLL_RULES)?;
-    let registration = runtime.activity_poll_avro_json_token(&body).map(str::to_owned);
+    let trace = runtime.observability_context_enabled()
+        .then(|| super::observability_context::poll_registration(&headers, &body)).flatten();
+    let avro = runtime.activity_poll_avro_json_token(&body);
+    let projection = super::avro_json_egress::Projection { avro: avro.is_some(), trace: trace.is_some() };
+    let registration = trace.or(avro).map(str::to_owned);
     let wait = runtime.worker_poll_wait();
-    let mut answer = runtime.poll_with_pages(body, "activity", protocol, Default::default(), wait).await?;
+    let trace_registration = registration.as_deref().filter(|_| projection.trace);
+    let mut answer = runtime.poll_with_trace_registration(body, "activity", protocol, Default::default(), wait, trace_registration).await?;
     let Some(token) = registration else {
         return Ok(Json(answer).into_response());
     };
 
     // Include the final worker metadata in the uncompressed response budget.
     // Only capability-digest decoration can increase the projected body later.
-    if answer["protocol_version"].is_null() {
-        answer["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
+    if projection.avro {
+        if answer["protocol_version"].is_null() {
+            answer["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
+        }
+        let mut worker_capabilities = capabilities();
+        super::avro_json_egress::advertise(&mut worker_capabilities);
+        answer["server_capabilities"] = worker_capabilities;
     }
-    let mut worker_capabilities = capabilities();
-    super::avro_json_egress::advertise(&mut worker_capabilities);
-    answer["server_capabilities"] = worker_capabilities;
     let answer = std::sync::Arc::new(answer);
     let growth = super::capabilities_digest::activity_poll_response_growth(&headers);
-    if let Some(bytes) = runtime.project_activity_poll(&answer, &token, growth).await {
+    if let Some(bytes) = runtime.project_activity_poll(&answer, &token, projection, growth).await {
         return Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response());
     }
     Ok(Json(answer.as_ref()).into_response())

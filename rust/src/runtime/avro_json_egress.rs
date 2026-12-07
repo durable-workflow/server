@@ -1,7 +1,10 @@
-//! Optional projection of a provisional activity poll's inline arguments.
-//! The lease and its stored poll receipt remain in the binary representation.
+//! Optional Avro JSON arguments and trace origin on ordinary activity polls.
+//! Neither projection changes the stored poll receipt.
 
-use super::{Result, activity_deliveries::Delivery, cooperative::CLAIM_KEY, store::now};
+use super::{
+    Result, activity_deliveries::Delivery, cooperative::CLAIM_KEY, observability_context,
+    store::now, worker_sessions::incarnation_digest,
+};
 use crate::codec::{OrderedValue, ValueCodec};
 use chrono::{DateTime, Utc};
 use serde::{Serialize, Serializer, ser::SerializeMap};
@@ -57,6 +60,12 @@ pub(super) fn registration_token(body: &Value) -> Option<&str> {
         .filter(|token| valid_registration_token(token))
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Projection {
+    pub(super) avro: bool,
+    pub(super) trace: bool,
+}
+
 struct Claim<'a> {
     task: &'a str,
     run: &'a str,
@@ -67,23 +76,15 @@ struct Claim<'a> {
     delivery: &'a str,
     attempt: i64,
     deadline: DateTime<Utc>,
-    blob: &'a str,
+    provisional: bool,
 }
 
 impl<'a> Claim<'a> {
-    fn from_response(answer: &'a Value, binary_bytes: usize) -> Option<Self> {
+    fn from_response(answer: &'a Value) -> Option<Self> {
+        if answer["poll_status"] != "leased" {
+            return None;
+        }
         let task = &answer["task"];
-        if answer["poll_status"] != "leased" || task["admission_required"] != true {
-            return None;
-        }
-        let arguments = task["arguments"].as_object()?;
-        if arguments.len() != 2 || arguments.get("codec")?.as_str()? != "avro" {
-            return None;
-        }
-        let blob = arguments.get("blob")?.as_str()?;
-        if blob.len() > binary_bytes {
-            return None;
-        }
         Some(Self {
             task: task["task_id"].as_str()?,
             run: task["run_id"].as_str()?,
@@ -96,9 +97,20 @@ impl<'a> Claim<'a> {
             deadline: DateTime::parse_from_rfc3339(task["lease_expires_at"].as_str()?)
                 .ok()?
                 .to_utc(),
-            blob,
+            provisional: task["admission_required"] == true,
         })
     }
+}
+
+fn binary_arguments(answer: &Value, limit: usize) -> Option<&str> {
+    let arguments = answer["task"]["arguments"].as_object()?;
+    if arguments.len() != 2 || arguments.get("codec")?.as_str()? != "avro" {
+        return None;
+    }
+    arguments
+        .get("blob")?
+        .as_str()
+        .filter(|blob| blob.len() <= limit)
 }
 
 fn opted_in(capabilities: &Value) -> bool {
@@ -107,77 +119,122 @@ fn opted_in(capabilities: &Value) -> bool {
         .is_some_and(|flags| flags.iter().any(|flag| flag == CAPABILITY))
 }
 
+struct Authority {
+    avro: bool,
+    origin: Option<String>,
+}
+
 store_methods! {
-    /// A replacement can take over the same task and provisional attempt
-    /// number. Match both its unique delivery ID and its granting incarnation.
-    async fn live_avro_json_delivery(&self, claim: &Claim<'_>, token: &str) -> Result<bool> {
-        if claim.namespace != self.namespace.as_ref() { return Ok(false); }
+    // Both representations use the same snapshot of the lease and incarnation.
+    // The read also checks the provisional delivery ID or the running attempt.
+    async fn activity_response_authority(
+        &self, claim: &Claim<'_>, token: &str, blob: Option<&str>, want_trace: bool,
+    ) -> Result<Option<Authority>> {
+        if claim.namespace != self.namespace.as_ref() { return Ok(None); }
         let row = Self::query(
-            "SELECT t.lease_expires_at,t.attempt_count,t.payload,a.arguments,w.status,w.capabilities,w.last_heartbeat_at
+            "SELECT t.lease_expires_at,t.attempt_count,t.payload,a.arguments,a.status AS activity_status,
+                    p.id AS running_attempt,w.status,w.capabilities,w.last_heartbeat_at,o.trace_parent
              FROM workflow_tasks t
-             JOIN activity_executions a ON a.workflow_run_id=t.workflow_run_id
+             JOIN workflow_runs r ON r.id=t.workflow_run_id AND r.namespace=t.namespace
+             JOIN activity_executions a ON a.workflow_run_id=r.id
              JOIN workflow_worker_registrations w ON w.namespace=t.namespace AND w.worker_id=t.lease_owner AND w.task_queue=t.queue
              JOIN dw_worker_registration_incarnations i ON i.namespace=w.namespace AND i.worker_id=w.worker_id
-             WHERE t.namespace=$1 AND t.id=$2 AND t.workflow_run_id=$3 AND t.lease_owner=$4
+             LEFT JOIN activity_attempts p ON p.id=a.current_attempt_id AND p.workflow_task_id=t.id
+               AND p.activity_execution_id=a.id AND p.workflow_run_id=r.id AND p.lease_owner=t.lease_owner
+               AND p.attempt_number=t.attempt_count AND p.status='running' AND p.lease_expires_at=t.lease_expires_at
+             LEFT JOIN dw_run_trace_origins o ON o.workflow_run_id=r.id
+             WHERE t.namespace=$1 AND t.id=$2 AND r.id=$3 AND t.lease_owner=$4
                AND a.id=$5 AND i.token=$6 AND i.status='active' AND t.queue=$7
-               AND t.status='leased' AND t.task_type='activity' AND a.status='pending'",
+               AND t.status='leased' AND t.task_type='activity'",
         ).bind(self.namespace.as_ref()).bind(claim.task).bind(claim.run).bind(claim.owner)
             .bind(claim.activity).bind(token).bind(claim.queue).fetch_optional(&self.pool).await?;
-        let Some(row) = row else { return Ok(false); };
+        let Some(row) = row else { return Ok(None); };
         if !super::worker_poll_fence::WorkerPollFence::fresh::<DB>(&row, self.worker_stale_after_seconds)?
             || DB::optional_instant(&row, "lease_expires_at")? != Some(claim.deadline)
             || claim.deadline <= now()
-            || DB::number(&row, "attempt_count")?.checked_add(1) != Some(claim.attempt)
-            || DB::optional_string(&row, "arguments")?.as_deref() != Some(claim.blob)
-            || !DB::optional_document_row(&row, "capabilities")?.as_ref().is_some_and(opted_in)
         {
-            return Ok(false);
+            return Ok(None);
         }
-
         let payload = DB::document_row(&row, "payload")?;
-        Ok(payload["activity_execution_id"] == claim.activity
-            && opted_in(&payload[CLAIM_KEY]["capabilities"])
-            && Delivery::read(&payload)?.is_some_and(|delivery| {
-                !delivery.admitted
-                    && delivery.attempt_id == claim.delivery
-                    && delivery.matches_registration(token)
-            }))
+        let immutable = &payload[CLAIM_KEY];
+        let attempt = DB::number(&row, "attempt_count")?;
+        let status = DB::string(&row, "activity_status")?;
+        let live = if claim.provisional {
+            status == "pending" && attempt.checked_add(1) == Some(claim.attempt)
+                && Delivery::read(&payload)?.is_some_and(|delivery| {
+                    !delivery.admitted && delivery.attempt_id == claim.delivery && delivery.matches_registration(token)
+                })
+        } else {
+            status == "running" && attempt == claim.attempt
+                && DB::optional_string(&row, "running_attempt")?.as_deref() == Some(claim.delivery)
+        };
+        if !live || payload["activity_execution_id"] != claim.activity {
+            return Ok(None);
+        }
+        let origin = if want_trace && immutable[observability_context::ACTIVITY_GRANT] == incarnation_digest(token) {
+            DB::optional_string(&row, "trace_parent")?.filter(|parent| observability_context::valid_parent(parent))
+        } else {
+            None
+        };
+        let avro = claim.provisional && blob.is_some()
+            && opted_in(&immutable["capabilities"])
+            && DB::optional_document_row(&row, "capabilities")?.as_ref().is_some_and(opted_in)
+            && DB::optional_string(&row, "arguments")?.as_deref() == blob;
+        Ok(Some(Authority { avro, origin }))
     }
 
-    /// Return a bounded alternate response. The caller retains its binary
-    /// response and uses it when no alternate representation is available.
-    pub(super) async fn project_avro_json_activity_arguments(
-        &self, answer: &Arc<Value>, token: Option<&str>, codec: Arc<Semaphore>, budget: Budget,
+    pub(super) async fn project_activity_response(
+        &self, answer: &Arc<Value>, token: &str, projection: Projection, codec: Arc<Semaphore>, budget: Budget,
     ) -> Option<Vec<u8>> {
-        let token = token.filter(|token| valid_registration_token(token))?;
-        let claim = Claim::from_response(answer, budget.binary_bytes)?;
-        let live = || tokio::time::timeout(AUTHORITY_TIMEOUT, self.live_avro_json_delivery(&claim, token));
-        if !matches!(live().await, Ok(Ok(true))) {
+        if !valid_registration_token(token) { return None; }
+        let claim = Claim::from_response(answer)?;
+        let claim = &claim;
+        let authority = |blob, trace| async move {
+            tokio::time::timeout(AUTHORITY_TIMEOUT, self.activity_response_authority(claim, token, blob, trace))
+                .await.ok()?.ok()?
+        };
+        if projection.avro && claim.provisional
+            && let Some(blob) = binary_arguments(answer, budget.binary_bytes)
+            && authority(Some(blob), false).await.is_some_and(|active| active.avro)
+            && let Ok(permit) = codec.clone().try_acquire_owned()
+        {
+            let response = Arc::clone(answer);
+            let rendered = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                render(&response, binary_arguments(&response, budget.binary_bytes)?, budget, projection.trace)
+            }).await.ok().flatten();
+            #[cfg(test)]
+            if let Ok((encoded, resume)) = AFTER_ENCODE.try_with(Clone::clone) {
+                encoded.notify_one();
+                resume.notified().await;
+            }
+            if let Some(mut bytes) = rendered
+                && let Some(active) = authority(Some(blob), projection.trace).await.filter(|active| active.avro)
+            {
+                if let Some(parent) = active.origin {
+                    append_origin(&mut bytes, &parent, budget.response_bytes);
+                }
+                return Some(bytes);
+            }
+        }
+        if !projection.trace {
             return None;
         }
-
+        // Encode the binary fallback before checking trace authority as well.
         let permit = codec.try_acquire_owned().ok()?;
         let response = Arc::clone(answer);
-        let projected = tokio::task::spawn_blocking(move || {
+        let mut bytes = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let claim = Claim::from_response(&response, budget.binary_bytes)?;
-            render(&response, claim.blob, budget)
+            render_response(&response, &response["task"], budget.response_bytes, true)
         }).await.ok()??;
-
-        #[cfg(test)]
-        if let Ok((encoded, resume)) = AFTER_ENCODE.try_with(Clone::clone) {
-            encoded.notify_one();
-            resume.notified().await;
-        }
-        // Re-read authority after encoding, before returning projected bytes.
-        matches!(live().await, Ok(Ok(true))).then_some(projected)
+        let parent = authority(None, true).await?.origin?;
+        append_origin(&mut bytes, &parent, budget.response_bytes).then_some(bytes)
     }
 }
 
-fn render(answer: &Value, blob: &str, budget: Budget) -> Option<Vec<u8>> {
+fn render(answer: &Value, blob: &str, budget: Budget, trace: bool) -> Option<Vec<u8>> {
     let codec = ValueCodec::new().ok()?;
-    // Verify a complete inline Value within logical limits before allocating
-    // its array/map representation. Protected frames and references stay opaque.
+    // Verify a complete inline Value before allocating its array/map representation.
     codec.validate_inline_v1_structure(blob).ok()?;
     let datum = codec.decode_ordered(blob).ok()?;
     let envelope = bounded_json(
@@ -192,15 +249,48 @@ fn render(answer: &Value, blob: &str, budget: Budget) -> Option<Vec<u8>> {
         members: answer["task"].as_object()?,
         field: "arguments",
         value: &*envelope,
+        last: false,
     };
+    render_response(answer, &task, budget.response_bytes, trace)
+}
+
+fn render_response(
+    answer: &Value,
+    task: &impl Serialize,
+    limit: usize,
+    trace: bool,
+) -> Option<Vec<u8>> {
+    let members = answer.as_object()?;
+    let task_members = members.get("task")?.as_object()?;
+    if task_members.is_empty() || task_members.contains_key(observability_context::FIELD) {
+        return None;
+    }
+    // Replace writes its selected field last, so the closing pair belongs to
+    // the task map and the response map. Reserve the existing digest growth.
     bounded_json(
         &Replace {
-            members: answer.as_object()?,
+            members,
             field: "task",
-            value: &task,
+            value: task,
+            last: trace,
         },
-        budget.response_bytes,
+        limit,
     )
+}
+
+fn append_origin(bytes: &mut Vec<u8>, parent: &str, limit: usize) -> bool {
+    const KEY: &[u8] = b",\"observability_context\":";
+    let Ok(origin) = serde_json::to_vec(&observability_context::envelope(parent)) else {
+        return false;
+    };
+    if !bytes.ends_with(b"}}") || KEY.len() + origin.len() > limit.saturating_sub(bytes.len()) {
+        return false;
+    }
+    bytes.truncate(bytes.len() - 2);
+    bytes.extend_from_slice(KEY);
+    bytes.extend_from_slice(&origin);
+    bytes.extend_from_slice(b"}}");
+    true
 }
 
 #[derive(Serialize)]
@@ -213,17 +303,21 @@ struct Replace<'a, T: ?Sized> {
     members: &'a Map<String, Value>,
     field: &'static str,
     value: &'a T,
+    last: bool,
 }
 
 impl<T: Serialize + ?Sized> Serialize for Replace<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(self.members.len()))?;
         for (key, value) in self.members {
-            if key == self.field {
-                map.serialize_entry(key, self.value)?;
-            } else {
+            if key != self.field {
                 map.serialize_entry(key, value)?;
+            } else if !self.last {
+                map.serialize_entry(key, self.value)?;
             }
+        }
+        if self.last {
+            map.serialize_entry(self.field, self.value)?;
         }
         map.end()
     }
@@ -410,15 +504,47 @@ mod tests {
         token: Option<&str>,
         budget: Budget,
     ) -> Vec<u8> {
-        store
-            .project_avro_json_activity_arguments(
-                binary,
-                token,
-                Arc::new(Semaphore::new(1)),
-                budget,
-            )
-            .await
-            .unwrap_or_else(|| serde_json::to_vec(binary.as_ref()).unwrap())
+        let projected = if let Some(token) = token {
+            store
+                .project_activity_response(
+                    binary,
+                    token,
+                    Projection {
+                        avro: true,
+                        trace: false,
+                    },
+                    Arc::new(Semaphore::new(1)),
+                    budget,
+                )
+                .await
+        } else {
+            None
+        };
+        projected.unwrap_or_else(|| serde_json::to_vec(binary.as_ref()).unwrap())
+    }
+
+    #[test]
+    fn trace_origin_fits_only_within_the_final_response_budget() {
+        let parent = "00-741253e8cf144663995c41f074e0a112-5bd535fb17ed42af-01";
+        let answer =
+            json!({"task":{"arguments":{"codec":"avro","blob":"example"}},"server_time":"example"});
+        let original =
+            render_response(&answer, &answer["task"], TEST_BUDGET.response_bytes, true).unwrap();
+        let mut traced = original.clone();
+        assert!(append_origin(
+            &mut traced,
+            parent,
+            TEST_BUDGET.response_bytes
+        ));
+        let mut exact = original.clone();
+        assert!(append_origin(&mut exact, parent, traced.len()));
+        assert_eq!(exact, traced);
+        let mut too_small = original.clone();
+        assert!(!append_origin(&mut too_small, parent, traced.len() - 1));
+        assert_eq!(too_small, original);
+        let mut expected = answer;
+        expected["task"][observability_context::FIELD] = observability_context::envelope(parent);
+        assert_eq!(serde_json::from_slice::<Value>(&traced).unwrap(), expected);
     }
 
     #[test]
@@ -641,7 +767,16 @@ mod tests {
         let exhausted = Arc::new(Semaphore::new(0));
         assert!(
             store
-                .project_avro_json_activity_arguments(&first, Some(&token), exhausted, exact)
+                .project_activity_response(
+                    &first,
+                    &token,
+                    Projection {
+                        avro: true,
+                        trace: false
+                    },
+                    exhausted,
+                    exact
+                )
                 .await
                 .is_none()
         );
