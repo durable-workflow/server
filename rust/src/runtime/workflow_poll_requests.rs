@@ -203,7 +203,7 @@ store_methods! {
         let deliverable = if kind == "update_validation" {
             self.validation_deliverable(read, &result["task"], worker_id, queue).await?
         } else {
-            Self::workflow_lease_deliverable(read, &mut result["task"], worker_id, queue).await?
+            self.workflow_lease_deliverable(read, &mut result["task"], worker_id, queue).await?
         };
         Ok(deliverable.then_some(result))
     }
@@ -373,7 +373,7 @@ store_methods! {
         let deliverable = if task_kind(&result) == "update_validation" {
             self.validation_deliverable(tx, &result["task"], worker_id, queue).await?
         } else {
-            Self::workflow_lease_deliverable(tx, &mut result["task"], worker_id, queue).await?
+            self.workflow_lease_deliverable(tx, &mut result["task"], worker_id, queue).await?
         };
         if deliverable {
             return Ok(Some(result));
@@ -402,11 +402,21 @@ store_methods! {
     /// `cachedTaskStillDeliverable` for a workflow task: leased on this
     /// queue to this worker at the delivered attempt, with a live lease,
     /// which the replay then shows.
-    async fn workflow_lease_deliverable(tx: &mut Transaction<'_, DB>, task: &mut Value, worker_id: &str, queue: &str) -> Result<bool> {
+    async fn workflow_lease_deliverable(
+        &self, tx: &mut Transaction<'_, DB>, task: &mut Value, worker_id: &str, queue: &str,
+    ) -> Result<bool> {
+        use super::sdk_behavior_flags as flags;
+
         let Some(task_id) = task["task_id"].as_str().map(str::to_owned) else {
             return Ok(false);
         };
-        let row = Self::query("SELECT status,queue,lease_owner,lease_expires_at,attempt_count FROM workflow_tasks WHERE id=$1 AND task_type='workflow'")
+        let flagged = flags::carries_effective_flags(&task[flags::EFFECTIVE]);
+        let sql = if flagged {
+            "SELECT status,queue,lease_owner,lease_expires_at,attempt_count,payload FROM workflow_tasks WHERE id=$1 AND task_type='workflow'"
+        } else {
+            "SELECT status,queue,lease_owner,lease_expires_at,attempt_count FROM workflow_tasks WHERE id=$1 AND task_type='workflow'"
+        };
+        let row = Self::query(sql)
             .bind(&task_id)
             .fetch_optional(&mut **tx)
             .await?;
@@ -417,6 +427,9 @@ store_methods! {
             && task["workflow_task_attempt"].as_i64() == Some(DB::number(&row, "attempt_count")?)
             && let Some(expires) = DB::optional_instant(&row, "lease_expires_at")?.filter(|expires| *expires > now())
         {
+            if flagged && !self.sdk_flag_claim_reader_current(&mut **tx, &DB::document_row(&row, "payload")?, worker_id).await? {
+                return Ok(false);
+            }
             task["lease_expires_at"] = json!(super::cooperative::timestamp(expires));
             return Ok(true);
         }

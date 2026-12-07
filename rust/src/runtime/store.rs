@@ -4561,7 +4561,14 @@ where
             if self.workflow_turn_mode.negotiates() && protocol.trim() != super::workflow_turns::PROTOCOL_VERSION {
                 return Err(refuse(StatusCode::CONFLICT, "workflow_task_turns_required"));
             }
+            use super::sdk_behavior_flags as flags;
             use super::workflow_turns::{CLAIM_CURSOR_KEY, HistoryCursor, HistorySnapshot};
+
+            if flags::carries_effective_flags(&payload[flags::CLAIM_EFFECTIVE])
+                && !self.sdk_flag_claim_reader_current(&mut tx, &payload, text(&body, "lease_owner")?).await?
+            {
+                return Err(refuse(StatusCode::CONFLICT, "sdk_behavior_flags_reader_not_negotiated"));
+            }
             let mut snapshot: HistorySnapshot = serde_json::from_value(snapshot.clone())?;
             let key = text(&payload, CLAIM_CURSOR_KEY)?;
             let attempt = DB::number(&task, "attempt_count")?;
