@@ -391,7 +391,12 @@ impl Runtime {
     /// Exercise the producer and portable format before SDK readers qualify.
     #[cfg(debug_assertions)]
     pub fn with_sdk_behavior_flags_fixture(self) -> Self {
-        self.with_workflow_turn_mode(super::workflow_turns::Mode::SdkBehaviorFlagsFixture)
+        self.with_workflow_turn_mode(super::workflow_turns::Mode::SdkBehaviorFlagsFixture { authoring: true })
+    }
+    /// Qualify replay of existing flags with authoring disabled.
+    #[cfg(debug_assertions)]
+    pub fn with_sdk_behavior_flags_replay_fixture(self) -> Self {
+        self.with_workflow_turn_mode(super::workflow_turns::Mode::SdkBehaviorFlagsFixture { authoring: false })
     }
     /// Replay and advance runs that already use the logical turn format.
     /// New runs keep the legacy format until enrollment is enabled.

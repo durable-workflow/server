@@ -5153,6 +5153,11 @@ where
         Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds)
             .await
             .map_err(|error| Self::not_recorded(&task, &body, error))?;
+        // An exact recorded completion can be replayed above after flag authoring
+        // is disabled. Only a new completion needs permission to author flags.
+        if body.get(flags::PROPOSAL).is_some() && !self.workflow_turn_mode.sdk_behavior_flag_authoring() {
+            return Err(refuse(StatusCode::CONFLICT, "sdk_behavior_flags_unavailable"));
+        }
         // Workflow-turn workers can use a later protocol for an implicit inherited continuation.
         // An explicit build target still requires the capability on the current registration.
         if super::continuations::target_build_protocol(protocol)

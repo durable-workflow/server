@@ -41,7 +41,7 @@ pub(super) enum Mode {
     #[cfg(debug_assertions)]
     ChildInputFixture,
     #[cfg(debug_assertions)]
-    SdkBehaviorFlagsFixture,
+    SdkBehaviorFlagsFixture { authoring: bool },
     Rolling { group_input_authoring: bool },
 }
 
@@ -67,7 +67,7 @@ impl Mode {
         match self {
             Self::Replay | Self::Rolling { .. } => true,
             #[cfg(debug_assertions)]
-            Self::Negotiated | Self::ChildInputFixture | Self::GroupedInputFixture | Self::SdkBehaviorFlagsFixture => true,
+            Self::Negotiated | Self::ChildInputFixture | Self::GroupedInputFixture | Self::SdkBehaviorFlagsFixture { .. } => true,
             _ => false,
         }
     }
@@ -100,7 +100,15 @@ impl Mode {
     pub(super) fn sdk_behavior_flags_fixture(self) -> bool {
         match self {
             #[cfg(debug_assertions)]
-            Self::SdkBehaviorFlagsFixture => true,
+            Self::SdkBehaviorFlagsFixture { .. } => true,
+            _ => false,
+        }
+    }
+
+    pub(super) fn sdk_behavior_flag_authoring(self) -> bool {
+        match self {
+            #[cfg(debug_assertions)]
+            Self::SdkBehaviorFlagsFixture { authoring } => authoring,
             _ => false,
         }
     }
@@ -117,7 +125,7 @@ impl Mode {
         match self {
             Self::Disabled | Self::Replay => Enrollment::Disabled,
             #[cfg(debug_assertions)]
-            Self::Fixture | Self::Negotiated | Self::SdkBehaviorFlagsFixture => Enrollment::Always,
+            Self::Fixture | Self::Negotiated | Self::SdkBehaviorFlagsFixture { .. } => Enrollment::Always,
             #[cfg(debug_assertions)]
             Self::GroupedInputFixture => Enrollment::GroupedInputFixture,
             #[cfg(debug_assertions)]
