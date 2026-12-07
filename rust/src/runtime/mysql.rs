@@ -28,8 +28,8 @@ use std::{collections::BTreeMap, sync::OnceLock, time::Duration};
 /// trace origins use MySQL 26 / MariaDB 25. Private command trace parents
 /// use MySQL 27 / MariaDB 26. Grouped input requirements use MySQL 28 /
 /// MariaDB 27.
-pub const MYSQL_VERSION: i64 = 28;
-pub const MARIADB_VERSION: i64 = 27;
+pub const MYSQL_VERSION: i64 = 29;
+pub const MARIADB_VERSION: i64 = 28;
 type Catalog = Vec<(String, String)>;
 const CHILD_SUMMARY_CHECKPOINT_SCHEMA: &str = include_str!("../../migrations/mysql/0021_child_summary_checkpoints.sql");
 const CHILD_SUMMARY_CALL_INDEX: &str = "CREATE INDEX dw_child_calls_run_status_sequence ON workflow_child_calls(parent_workflow_run_id,status,sequence);";
@@ -78,6 +78,27 @@ impl Flavor {
         static MARIA: OnceLock<Migrator> = OnceLock::new();
         let slot = match self { Self::MySql => &MYSQL, Self::MariaDb => &MARIA };
         slot.get_or_init(|| {
+            let previous = self.flag_activation_predecessor();
+            let step = self.step(previous.version).expect("SDK behavior flag activation lookup step");
+            let checkpoint_code = checkpoint_catalog::bootstrap_sql();
+            let relations = previous.sql.as_ref().strip_suffix(checkpoint_code)
+                .expect("compiled checkpoint code at the end of the bootstrap");
+            let sql = format!("{relations}\n{}\n{checkpoint_code}", step.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "));
+            let description = format!("{} and SDK behavior flag activations", previous.description);
+            let mut migrations = Migrator::with_migrations(vec![Migration::new(
+                self.version(), description.into(), MigrationType::Simple,
+                AssertSqlSafe(sql).into_sql_str(), false,
+            )]);
+            migrations.set_locking(false);
+            migrations
+        })
+    }
+
+    fn flag_activation_predecessor(self) -> &'static Migration {
+        static MYSQL: OnceLock<Migrator> = OnceLock::new();
+        static MARIA: OnceLock<Migrator> = OnceLock::new();
+        let slot = match self { Self::MySql => &MYSQL, Self::MariaDb => &MARIA };
+        slot.get_or_init(|| {
             let previous = self.group_requirements_predecessor();
             let step = self.step(previous.version).expect("group input requirements step");
             let checkpoint_code = checkpoint_catalog::bootstrap_sql();
@@ -86,12 +107,12 @@ impl Flavor {
             let sql = format!("{relations}\n{}\n{checkpoint_code}", step.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "));
             let description = format!("{} and grouped input requirements", previous.description);
             let mut migrations = Migrator::with_migrations(vec![Migration::new(
-                self.version(), description.into(), MigrationType::Simple,
+                match self { Self::MySql => 28, Self::MariaDb => 27 }, description.into(), MigrationType::Simple,
                 AssertSqlSafe(sql).into_sql_str(), false,
             )]);
             migrations.set_locking(false);
             migrations
-        })
+        }).iter().next().expect("retained MySQL group input requirements migration")
     }
 
     fn group_requirements_predecessor(self) -> &'static Migration {
@@ -801,8 +822,8 @@ impl Flavor {
     }
     fn expected(self) -> Result<Catalog> {
         Ok(serde_json::from_str(&canonical(match self {
-            Self::MySql => include_str!("../../migrations/mysql/0028_catalog.json"),
-            Self::MariaDb => include_str!("../../migrations/mariadb/0027_catalog.json"),
+            Self::MySql => include_str!("../../migrations/mysql/0029_catalog.json"),
+            Self::MariaDb => include_str!("../../migrations/mariadb/0028_catalog.json"),
         }))?)
     }
     /// The single native migration, which a takeover records as applied.
@@ -908,6 +929,8 @@ impl Flavor {
     static DISPATCH_MYSQL: OnceLock<Migration> = OnceLock::new();
     static DISPATCH_MARIADB: OnceLock<Migration> = OnceLock::new();
         match (self, version) {
+            (Self::MySql, 28) => Some((self.flag_activation_predecessor(), include_str!("../../migrations/mysql/0028_catalog.json"))),
+            (Self::MariaDb, 27) => Some((self.flag_activation_predecessor(), include_str!("../../migrations/mariadb/0027_catalog.json"))),
             (Self::MySql, 27) => Some((self.group_requirements_predecessor(), include_str!("../../migrations/mysql/0027_catalog.json"))),
             (Self::MariaDb, 26) => Some((self.group_requirements_predecessor(), include_str!("../../migrations/mariadb/0026_catalog.json"))),
             (Self::MySql, 26) => Some((self.command_trace_predecessor(), include_str!("../../migrations/mysql/0026_catalog.json"))),
@@ -1340,6 +1363,7 @@ impl Flavor {
     /// The step file that moves a native database from `version` to the next.
     fn step(self, version: i64) -> Option<&'static str> {
         match (self, version) {
+            (Self::MySql, 28) | (Self::MariaDb, 27) => Some(include_str!("../../migrations/mysql/0029_sdk_behavior_flag_activations.sql")),
             (Self::MySql, 27) | (Self::MariaDb, 26) => Some(include_str!("../../migrations/mysql/0028_group_input_requirements.sql")),
             (Self::MySql, 26) | (Self::MariaDb, 25) => Some(include_str!("../../migrations/mysql/0027_command_trace_parents.sql")),
             (Self::MySql, 25) | (Self::MariaDb, 24) => Some(include_str!("../../migrations/mysql/0026_run_trace_origins.sql")),
@@ -1653,6 +1677,10 @@ pub(super) async fn ensure_command_trace_parents(connection: &mut MySqlConnectio
 
 pub(super) async fn ensure_group_input_requirements(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {
     ensure_native_table(connection, flavor, flavor.group_requirements_predecessor().version, "dw_group_input_requirements").await
+}
+
+pub(super) async fn ensure_sdk_behavior_flag_activations(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {
+    ensure_native_table(connection, flavor, flavor.flag_activation_predecessor().version, "dw_sdk_behavior_flag_activations").await
 }
 
 pub(super) async fn ensure_workflow_turns(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {
