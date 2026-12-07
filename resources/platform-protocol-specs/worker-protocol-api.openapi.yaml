@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "83"
+  version: "84"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -2089,6 +2089,9 @@ components:
             supported: { type: boolean }
             endpoint: { type: string, const: "/worker/registrations/{workerId}/deregister" }
             receipt_retention_seconds: { type: integer, const: 600 }
+        query_task_slot_reporting:
+          type: boolean
+          description: Registration and heartbeat can report query capacity and available query slots for worker management.
         cooperative_cancellation:
           type: boolean
           description: Explicit support for claim-bound cooperative request delivery, requiring worker protocol 1.20 or newer in the same major version. Workers must opt in on an immutable claim.
@@ -2327,6 +2330,12 @@ components:
           description: >
             The exact change IDs this worker can replay. A registration
             advertising staged_workflow_patches must send this array.
+        max_concurrent_query_tasks:
+          type: [integer, "null"]
+          minimum: 0
+          maximum: 4294967295
+          description: Optional query capacity when the runtime advertises query_task_slot_reporting.
+        task_slots: { $ref: "#/components/schemas/WorkerTaskSlotReport" }
         workflow_definition_fingerprints: { type: object, additionalProperties: { type: string } }
         workflow_command_contracts:
           description: >
@@ -2422,6 +2431,17 @@ components:
         worker_id: { type: string, minLength: 1 }
         task_queues: { type: array, items: { type: string } }
         active_slots: { type: integer, minimum: 0 }
+        task_slots: { $ref: "#/components/schemas/WorkerTaskSlotReport" }
+    WorkerTaskSlotReport:
+      type: [object, array, "null"]
+      additionalProperties: true
+      properties:
+        query_available:
+          type: [integer, "null"]
+          minimum: 0
+          description: >-
+            Free query slots for a registration that declared query capacity.
+            A null observation clears the previous count.
     WorkerDeregistrationResult:
       type: object
       additionalProperties: true

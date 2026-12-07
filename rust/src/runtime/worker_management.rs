@@ -95,6 +95,46 @@ fn slot(value: &Value, capacity: i64) -> Option<i64> {
 pub(super) const PROTOCOL_METRIC: &str = "_worker_protocol_version";
 const SLOT_OBSERVATIONS_METRIC: &str = "_task_slot_observations";
 
+// Query slots are optional management observations. Keep them with the other
+// registration-scoped metrics without changing the shared worker table.
+const QUERY_SLOTS_METRIC: &str = "_query_task_slots";
+
+struct QuerySlots {
+    capacity: i64,
+    available: Option<i64>,
+}
+
+impl QuerySlots {
+    fn stored(metrics: &Value) -> Option<Self> {
+        let value = metrics.get(QUERY_SLOTS_METRIC)?;
+        Some(Self {
+            capacity: value["capacity"].as_i64()?,
+            available: value["available"].as_i64(),
+        })
+    }
+
+    fn store(&self, metrics: &mut Value) {
+        metrics[QUERY_SLOTS_METRIC] =
+            json!({"capacity": self.capacity, "available": self.available});
+    }
+}
+
+fn update_query_slots(body: &Value, slots: Option<&mut QuerySlots>) -> Result<()> {
+    let Some(available) = body["task_slots"].get("query_available") else {
+        return Ok(());
+    };
+    let slots = slots.ok_or_else(invalid)?;
+    slots.available = if available.is_null() {
+        None
+    } else {
+        if integer(available).is_none_or(|count| count < 0) {
+            return Err(invalid());
+        }
+        slot(available, slots.capacity)
+    };
+    Ok(())
+}
+
 fn record_slot_observation(observations: &mut Map<String, Value>, field: &str, count: Option<i64>, at: DateTime<Utc>) {
     if !matches!(field, "workflow_available" | "activity_available") {
         return;
@@ -249,6 +289,7 @@ pub(super) struct Registration {
     fingerprints: Option<BTreeMap<String, String>>,
     capacity: [i64; 3],
     slots: [Option<i64>; 3],
+    query_slots: Option<QuerySlots>,
     process_metrics: Option<Value>,
     heartbeat_interval: Option<i64>,
 }
@@ -308,10 +349,14 @@ impl Registration {
             return Err(invalid());
         }
         let slots = task_slots(body, capacity)?.unwrap_or([None; 3]);
+        let mut query_slots = bounded(body, "max_concurrent_query_tasks", 0, i64::from(u32::MAX))?
+            .map(|capacity| QuerySlots { capacity, available: None });
+        update_query_slots(body, query_slots.as_mut())?;
         Ok(Self {
             fingerprints,
             capacity,
             slots,
+            query_slots,
             process_metrics: process_metrics(body)?.flatten(),
             heartbeat_interval: bounded(body, "heartbeat_interval_seconds", 1, 3600)?,
         })
@@ -471,6 +516,9 @@ where
             record_slot_observation(&mut observations, count.field, value, at);
         }
         store_slot_observations(&mut metrics, observations);
+        if let Some(query_slots) = &registration.query_slots {
+            query_slots.store(&mut metrics);
+        }
         Self::query("UPDATE workflow_worker_registrations SET workflow_definition_fingerprints=$1,max_concurrent_workflow_tasks=$2,max_concurrent_activity_tasks=$3,max_concurrent_worker_sessions=$4,process_metrics=$5 WHERE worker_id=$6 AND namespace=$7")
             .bind(DB::document(fingerprints)).bind(workflow).bind(activity).bind(sessions)
             .bind(DB::optional_document(&metrics))
@@ -592,6 +640,8 @@ where
         let reported = task_slots(&body, capacity)?;
         let namespace = self.namespace.as_ref();
         let previous_metrics = DB::optional_document_row(&worker, "process_metrics").ok().flatten();
+        let mut query_slots = previous_metrics.as_ref().and_then(QuerySlots::stored);
+        update_query_slots(&body, query_slots.as_mut())?;
         let mut observations = previous_metrics.as_ref()
             .and_then(|metrics| metrics[SLOT_OBSERVATIONS_METRIC].as_object()).cloned().unwrap_or_default();
         if let (Some(bounded), Some(slots)) = (reported, body["task_slots"].as_object()) {
@@ -606,6 +656,9 @@ where
         // this heartbeat's protocol version either way.
         let mut metrics = with_protocol(metrics.unwrap_or(previous_metrics), protocol);
         store_slot_observations(&mut metrics, observations);
+        if let Some(query_slots) = query_slots {
+            query_slots.store(&mut metrics);
+        }
         Self::query("UPDATE workflow_worker_registrations SET process_metrics=$1 WHERE worker_id=$2 AND namespace=$3")
             .bind(DB::document(&metrics)).bind(worker_id).bind(namespace)
             .execute(&mut *tx).await?;
@@ -652,10 +705,12 @@ where
             DB::number(row, "max_concurrent_worker_sessions")?,
         ];
         let mut metrics = DB::optional_document_row(row, "process_metrics")?.filter(|value| !value.is_null());
+        let query_slots = metrics.as_ref().and_then(QuerySlots::stored);
         if let Some(metrics) = metrics.as_mut().and_then(Value::as_object_mut) {
             metrics.remove(SLOT_OBSERVATIONS_METRIC);
+            metrics.remove(QUERY_SLOTS_METRIC);
         }
-        Ok(json!({
+        let mut summary = json!({
             "worker_id": DB::string(row, "worker_id")?,
             "namespace": DB::string(row, "namespace")?,
             "task_queue": DB::string(row, "task_queue")?,
@@ -684,7 +739,13 @@ where
             "status": if stale { "stale".to_owned() } else { stored },
             "last_heartbeat_at": time(heartbeat),
             "registered_at": time(DB::optional_instant(row, "created_at")?),
-        }))
+        });
+        if let Some(query_slots) = query_slots {
+            summary["max_concurrent_query_tasks"] = json!(query_slots.capacity);
+            summary["task_slots"]["query_capacity"] = json!(query_slots.capacity);
+            summary["task_slots"]["query_available"] = json!(query_slots.available);
+        }
+        Ok(summary)
     }
 
     /// `GET /api/workers`, one bounded page in worker id order (Server #553).
