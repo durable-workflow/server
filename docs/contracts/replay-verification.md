@@ -200,20 +200,22 @@ runtime produced the report.
 The `replay_conformance` block names the minimum surface a conformance
 run must cover before deterministic replay can count as passing. The run
 uses only published install channels resolved at run time: the server
-Docker image, the official `dw` install script, the Composer
-`durable-workflow/workflow` package, and the PyPI `durable-workflow`
-package. Local product source checkouts are forbidden as artifacts under
-test.
+Docker image, the official `dw` install script, the Composer and PyPI packages,
+the Rust crate, and the Go module from the public module proxy. Local product
+source checkouts are forbidden as artifacts under test.
 
 Every run record must carry artifact versions, start and finish
 timestamps, an overall outcome, scenario results, findings, and finding
-links. Artifact versions cover the current published tuple: server, CLI,
-PHP workflow runtime, Python SDK, and Waterline. They must be concrete
+links. Artifact versions cover Server, CLI, the PHP workflow runtime, the PHP,
+Python, Rust, and Go SDKs, and Waterline. They must be concrete
 published versions pinned at run time; placeholder or unresolved tokens
 such as `latest`, `current`, `head`, `unresolved`, `placeholder`,
 `<latest>`, `${VERSION}`, or `{{ version }}` keep the run non-passing.
-The required runtime axis is `workflow-php` and `sdk-python`; a passing
-run covers both.
+The aggregate runner requires `sdk-php`, `sdk-python`, `sdk-rust`, and
+`sdk-go`. Go became a required runtime with its first published preview.
+The Go shard must cover all retained histories and the fresh Native control.
+The Go report names its separate Native image and the installed module and
+archive digest. A missing or failing Go shard keeps the aggregate non-passing.
 
 ### Published Go version-marker fixture
 
@@ -243,30 +245,30 @@ readers, and the shared golden-history corpus are tracked in
 
 ### Published Go retained history reader
 
-Run the installed Go v0.14.0 reader against the retained PHP SDK 3.47.0,
-Python SDK 2.39.0, and Rust SDK 5.6.0 activity, signal, condition timeout,
-and update histories. The runner also covers PHP SDK and Rust SDK saga
-compensation and embedded PHP Workflow 2.49.0 activity and signal histories.
+Run the installed Go v0.14.1 reader against every retained family from PHP
+Workflow 2.49.0, PHP SDK 3.47.0, Python SDK 2.39.0, and Rust SDK 5.6.0.
+Each producer supplies activity, signal, condition timeout, update, saga
+compensation, and version-marker histories.
 
 ```sh
 bash scripts/conformance/replay-published-artifacts.sh --focus go-activity-reader \
   --result-dir /tmp/go-activity-reader-evidence
 ```
 
-The runner verifies revision 2 checksums before Go replays the original bytes
-offline. Saga exports use the published PHP Server 2.11.8 offline verifier
-because the legacy Native HTTP dry run normalizes the empty exception file
-field. The other cases use Native Server 3.38.1. The runner also authors and
-replays a fresh revision 3 activity and signal history on that Native release.
-All sixteen retained histories must replay to their recorded outcomes. Go
-predicates bind to the recorded condition occurrences and fingerprints. The
-PHP and Python activity cases verify that replay without the binding rejects
-the foreign condition identity.
+The runner checks the pinned corpus hashes before Go replays the original
+bytes offline. The existing sixteen cases also verify revision 2 checksums.
+The PHP and Rust saga exports use the published PHP Server 2.11.8 offline
+verifier because the legacy Native HTTP dry run normalizes the empty exception
+file field. The other checksum checks use Native Server 3.38.1. The runner
+also authors and replays a fresh revision 3 activity and signal history on
+that Native release. The release replay adapters verify their pinned input
+histories and report the exact cases they ran against the same installed Go
+module. The PHP and Python activity cases verify that replay without the
+recorded predicate binding rejects the foreign condition identity.
 
-The Go v0.14.0 release also includes installed replay of all six embedded PHP
-histories, the three standalone version markers, and the Python compensation
-saga. These checks and the Server reader cover 24 distinct retained histories
-with the same Go module checksum and source revision. [Go v0.14.0 replay evidence](https://github.com/durable-workflow/sdk-go/releases/tag/v0.14.0)
+The recipe uses the adapters from the checksum-pinned Go v0.14.0 evidence
+archive as fixture code. The receipt lists 24 distinct replayed histories,
+the installed module identity, and the adapter archive identity. [Go v0.14.0 replay evidence](https://github.com/durable-workflow/sdk-go/releases/tag/v0.14.0)
 
 The earlier [Go v0.4.0 baseline](https://github.com/durable-workflow/server/pull/1573)
 recorded the typed clock refusals for the PHP and Python activity exports.

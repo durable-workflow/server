@@ -10,12 +10,13 @@ Use --focus php for the complete PHP replay matrix against Native Server,
 using a separate digest-pinned published tooling image (DW_REPLAY_PHP_RUNNER_IMAGE).
 The focused path retains MySQL, pinned by DW_WORKFLOW_LIFECYCLE_MYSQL_IMAGE.
 That focus requires --result-dir and emits php-replay-shard.json plus the
-original PHP runtime evidence, without claiming a three-SDK aggregate result.
+original PHP runtime evidence.
 Use --focus go-version-marker with an empty --result-dir for the published Go
 upgrade and rollback fixture. It emits portable histories and a receipt.
 Use --focus go-activity-reader with an empty --result-dir for the public Go
-reader. It replays the retained PHP, Python, and Rust histories and the fresh
-Native control, and checks the PHP and Python condition bindings.
+reader. It replays all 24 retained histories from embedded PHP, standalone
+PHP, Python, and Rust, checks the PHP and Python condition bindings, and
+replays the fresh Native control.
 
 The runner writes these files to the result directory:
   pins.json
@@ -24,6 +25,7 @@ The runner writes these files to the result directory:
   python-replay-shard.json
   php-replay-shard.json
   rust-replay-shard.json
+  go-replay-shard.json
   replay-conformance-result.json
   replay-conformance-record.json
 
@@ -343,6 +345,7 @@ REPLAY_REQUIRED_SCENARIOS=(
   "${ADVERSARIAL_REPLAY_SCENARIOS[@]}"
   "${IN_FLIGHT_TIMING_SCENARIOS[@]}"
   "${RUST_REPLAY_SCENARIOS[@]}"
+  "go_retained_history_replay"
 )
 
 emit_shell_blocked_finding() {
@@ -473,8 +476,8 @@ blocked_result_without_python() {
   "executed_distribution_identities": {},
   "artifact_sources": {},
   "runtime_matrix": {
-    "runtimes": ["sdk-php", "sdk-python", "sdk-rust"],
-    "coverage_scopes": ["sdk-php-runtime-shard", "sdk-python-runtime-shard", "sdk-rust-runtime-shard"]
+    "runtimes": ["sdk-php", "sdk-python", "sdk-rust", "sdk-go"],
+    "coverage_scopes": ["sdk-php-runtime-shard", "sdk-python-runtime-shard", "sdk-rust-runtime-shard", "sdk-go-runtime-shard"]
   },
   "source_policy": {
     "artifact_source": "published_artifacts",
@@ -588,8 +591,8 @@ result = {
         "local_product_source_checkouts_used": False,
     },
     "runtime_matrix": {
-        "runtimes": ["sdk-php", "sdk-python", "sdk-rust"],
-        "coverage_scopes": ["sdk-php-runtime-shard", "sdk-python-runtime-shard", "sdk-rust-runtime-shard"],
+        "runtimes": ["sdk-php", "sdk-python", "sdk-rust", "sdk-go"],
+        "coverage_scopes": ["sdk-php-runtime-shard", "sdk-python-runtime-shard", "sdk-rust-runtime-shard", "sdk-go-runtime-shard"],
     },
     "scenario_results": scenario_results,
     "completed_history_replay": {"status": "runner_blocked", "scenarios": required[1:11] + required[-2:-1]},
@@ -892,8 +895,8 @@ result = {
         "local_product_source_checkouts_used": False,
     },
     "runtime_matrix": {
-        "runtimes": ["sdk-php", "sdk-python", "sdk-rust"],
-        "coverage_scopes": ["sdk-php-runtime-shard", "sdk-python-runtime-shard", "sdk-rust-runtime-shard"],
+        "runtimes": ["sdk-php", "sdk-python", "sdk-rust", "sdk-go"],
+        "coverage_scopes": ["sdk-php-runtime-shard", "sdk-python-runtime-shard", "sdk-rust-runtime-shard", "sdk-go-runtime-shard"],
     },
     "scenario_results": scenario_results,
     "completed_history_replay": section(REQUIRED[1:11]),
@@ -1145,6 +1148,9 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+sys.path.insert(0, sys.argv[1])
+from activity_reader import READER as GO_READER, READER_REVISION as GO_READER_REVISION
+
 
 def env(name: str) -> str | None:
     value = os.environ.get(name)
@@ -1324,6 +1330,7 @@ result = {
     "schema": "durable-workflow.v2.replay-conformance.pins",
     "server_image": server_image,
     "cli_install_url": cli_install_url,
+    "go_source_revision": GO_READER_REVISION,
     "artifact_versions": {
         "server": server_version,
         "cli": cli_version,
@@ -1331,6 +1338,7 @@ result = {
         "sdk-php": php_sdk_version,
         "sdk-python": python_version,
         "sdk-rust": rust_version,
+        "sdk-go": GO_READER.removeprefix("v"),
         "waterline": waterline_version,
     },
     "artifact_sources": {
@@ -1340,6 +1348,7 @@ result = {
         "sdk-php": "packagist_package",
         "sdk-python": "pypi_package",
         "sdk-rust": "crates_io_package",
+        "sdk-go": "go_module_proxy",
         "waterline": "packagist_package",
     },
 }
@@ -1347,7 +1356,7 @@ json.dump(result, sys.stdout, indent=2, sort_keys=True)
 print()
 PY
 
-if ! python3 "$run_root/resolve-pins.py" > "$result_dir/pins.json"; then
+if ! PYTHONDONTWRITEBYTECODE=1 python3 "$run_root/resolve-pins.py" "$script_dir/replay-go" > "$result_dir/pins.json"; then
   blocked_result "Replay conformance runner could not resolve a complete published artifact tuple"
   exit 1
 fi
@@ -1741,7 +1750,8 @@ import sys
 from pathlib import Path
 versions = json.loads(Path(sys.argv[1]).read_text())["artifact_versions"]
 for key, value in versions.items():
-    print(f"{key}={value}")
+    if key != "sdk-go":
+        print(f"{key}={value}")
 PY
 )
 while IFS='=' read -r key value; do
@@ -1752,7 +1762,8 @@ import sys
 from pathlib import Path
 sources = json.loads(Path(sys.argv[1]).read_text())["artifact_sources"]
 for key, value in sources.items():
-    print(f"{key}={value}")
+    if key != "sdk-go":
+        print(f"{key}={value}")
 PY
 )
 
@@ -2183,7 +2194,49 @@ if [[ "$php_shard_status" -ne 0 ]]; then
     > "$result_dir/php-replay-surface.json"
 fi
 
-python3 - "$result_dir" "$result_dir/pins.json" "$server_image" "$server_base_url" "$auth_token" "$dw_bin" "$result_dir/server-image-digest.txt" "$python_pip_status" "$python_install_status" "$python_probe_status" "$php_sdk_cell_status" "$php_shard_status" "$rust_install_status" "$rust_shard_status" <<'PY'
+go_evidence_dir="$(mktemp -d "$result_dir/go-replay.XXXXXXXX")"
+go_shard_status=0
+if python3 -B "$script_dir/replay-go/activity_reader.py" --result-dir "$go_evidence_dir" \
+  > "$result_dir/go-replay-shard.log" 2>&1 &&
+  python3 -B - "$script_dir" "$distribution_identity_file" "$result_dir/pins.json" "$go_evidence_dir/go-replay-shard.json" \
+    <<'PY' >> "$result_dir/go-replay-shard.log" 2>&1
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+from distribution_identities import identity, record
+sys.path.insert(0, str(Path(sys.argv[1]) / "replay-go"))
+from activity_reader import CORPUS, PRODUCERS
+from release_families import FAMILIES
+
+pins, shard = [json.loads(Path(path).read_text(encoding="utf-8")) for path in sys.argv[3:]]
+version = pins["artifact_versions"]["sdk-go"]
+module = shard["module"]
+if shard["schema"] != "durable-workflow.v2.replay-conformance.sdk-go-shard" or shard["outcome"] != "pass" or (
+    shard["artifact_versions"]["sdk-go"] != version
+    or module["module"] != "go.durable-workflow.com/sdk" or module["version"] != "v" + version
+    or module["source_revision"] != pins["go_source_revision"]
+):
+    raise SystemExit("Go replay shard does not identify the pinned passing SDK")
+scenario = shard["scenario_results"]["go_retained_history_replay"]
+observed = scenario["observed_outputs"]
+expected = {(producer, family) for producer in PRODUCERS for family in FAMILIES}
+cases = observed["cases"]
+passed = {(case["producer"], case["family"]) for case in cases if case["status"] == "pass"}
+if scenario["status"] != "pass" or observed["corpus_revision"] != CORPUS or len(cases) != len(expected) or (
+    passed != expected or observed["native_control"]["offline_replay"] != "pass"
+):
+    raise SystemExit("Go replay shard does not cover the retained corpus and Native control")
+record(Path(sys.argv[2]), "sdk-go", identity("sdk-go", version, "module.zip", module["module_zip_sha256"]))
+PY
+then
+  cp "$go_evidence_dir/go-replay-shard.json" "$result_dir/go-replay-shard.json"
+else
+  go_shard_status=1
+fi
+
+python3 - "$result_dir" "$result_dir/pins.json" "$server_image" "$server_base_url" "$auth_token" "$dw_bin" "$result_dir/server-image-digest.txt" "$python_pip_status" "$python_install_status" "$python_probe_status" "$php_sdk_cell_status" "$php_shard_status" "$rust_install_status" "$rust_shard_status" "$go_shard_status" <<'PY'
 from __future__ import annotations
 
 import hashlib
@@ -2205,6 +2258,7 @@ php_sdk_cell_status = int(sys.argv[11])
 php_shard_status = int(sys.argv[12])
 rust_install_status = int(sys.argv[13])
 rust_shard_status = int(sys.argv[14])
+go_shard_status = int(sys.argv[15])
 
 def load(path: str) -> object:
     file = result_dir / path
@@ -2297,6 +2351,14 @@ def bounded_runtime_report(path: str) -> dict[str, object]:
 
 versions = pins.get("artifact_versions") or {}
 sources = pins.get("artifact_sources") or {}
+go_report = load("go-replay-shard.json") if go_shard_status == 0 else None
+go_module = go_report.get("module", {}) if isinstance(go_report, dict) else {}
+go_install_pass = (
+    go_shard_status == 0
+    and go_module.get("module") == "go.durable-workflow.com/sdk"
+    and go_module.get("version") == "v" + str(versions.get("sdk-go"))
+    and go_module.get("source_revision") == pins.get("go_source_revision")
+)
 namespace_setup = load("replay-namespace-setup.json")
 php_sdk_result = load("php-sdk-replay-probe/php-sdk-conformance-result.json")
 php_sdk_result_identity = file_identity("php-sdk-replay-probe/php-sdk-conformance-result.json")
@@ -2401,6 +2463,13 @@ artifacts = [
         },
     },
     {
+        "artifact": "sdk-go",
+        "version": versions.get("sdk-go"),
+        "source": sources.get("sdk-go"),
+        "status": "pass" if go_install_pass else "fail",
+        "probe": {"replay_shard_exit_code": go_shard_status, "module": go_module},
+    },
+    {
         "artifact": "waterline",
         "version": versions.get("waterline"),
         "source": sources.get("waterline"),
@@ -2438,7 +2507,8 @@ started_at = sys.argv[2]
 python_status = int(sys.argv[3])
 php_status = int(sys.argv[4])
 rust_status = int(sys.argv[5])
-identity_status = int(sys.argv[6])
+go_status = int(sys.argv[6])
+identity_status = int(sys.argv[7])
 
 PORTABLE_RESULT_LIMIT_BYTES = 4 * 1024 * 1024
 PORTABLE_RESULT_TARGET_BYTES = 3 * 1024 * 1024
@@ -2528,6 +2598,7 @@ REQUIRED = [
     "php_in_flight_signal_restart_timing",
     "rust_side_effect_replay_after_worker_restart",
     "rust_version_marker_replay_after_code_upgrade",
+    "go_retained_history_replay",
 ]
 PYTHON_SCENARIOS = {scenario for scenario in REQUIRED if scenario.startswith("python_")}
 PHP_SCENARIOS = {scenario for scenario in REQUIRED if scenario.startswith("php_")}
@@ -2830,9 +2901,11 @@ namespace_setup = load_json(result_dir / "replay-namespace-setup.json") or {}
 python_report = load_json(result_dir / "python-replay-shard.json")
 php_report = load_json(result_dir / "php-replay-shard.json")
 rust_report = load_json(result_dir / "rust-replay-shard.json")
+go_report = load_json(result_dir / "go-replay-shard.json") if go_status == 0 else None
 python_results = scenario_map(python_report)
 php_results = scenario_map(php_report)
 rust_results = scenario_map(rust_report)
+go_results = scenario_map(go_report)
 
 results: dict[str, dict[str, Any]] = {}
 findings: list[dict[str, Any]] = []
@@ -2844,7 +2917,7 @@ artifact_install_statuses = {
     for item in artifact_install_artifacts or []
     if isinstance(item, dict) and item.get("artifact")
 }
-required_install_artifacts = ["server", "cli", "sdk-php", "sdk-python", "sdk-rust", "workflow-php", "waterline"]
+required_install_artifacts = ["server", "cli", "sdk-php", "sdk-python", "sdk-rust", "sdk-go", "workflow-php", "waterline"]
 artifact_install_pass = (
     isinstance(artifact_install_evidence, dict)
     and artifact_install_evidence != {}
@@ -2868,8 +2941,9 @@ results["published_artifact_install_only"] = {
         "python_shard_status": python_results.get("published_artifact_install_only", {}).get("status"),
         "php_shard_status": php_results.get("published_artifact_install_only", {}).get("status"),
         "rust_shard_status": rust_status,
+        "go_shard_status": go_status,
     },
-    "runtime_matrix": {"runtimes": ["sdk-php", "sdk-python", "sdk-rust"]},
+    "runtime_matrix": {"runtimes": ["sdk-php", "sdk-python", "sdk-rust", "sdk-go"]},
 }
 
 for scenario in REQUIRED:
@@ -2884,6 +2958,8 @@ for scenario in REQUIRED:
             candidates.append(php_results[scenario])
     if scenario in RUST_SCENARIOS and scenario in rust_results:
         candidates.append(rust_results[scenario])
+    if scenario == "go_retained_history_replay" and scenario in go_results:
+        candidates.append(go_results[scenario])
 
     if not candidates:
         if scenario in PYTHON_SCENARIOS and python_report is None:
@@ -2891,6 +2967,8 @@ for scenario in REQUIRED:
         elif scenario in PHP_SCENARIOS and php_report is None:
             status = "runner_blocked"
         elif scenario in RUST_SCENARIOS and rust_report is None:
+            status = "runner_blocked"
+        elif scenario == "go_retained_history_replay" and go_report is None:
             status = "runner_blocked"
         else:
             status = "not_covered"
@@ -2902,6 +2980,7 @@ for scenario in REQUIRED:
                 "python_shard_exit_code": python_status,
                 "php_shard_exit_code": php_status,
                 "rust_shard_exit_code": rust_status,
+                "go_shard_exit_code": go_status,
             },
         )
         results[scenario] = {
@@ -2948,7 +3027,7 @@ for scenario_id, scenario in results.items():
     findings.append(generated)
     finding_links[scenario_id] = [generated]
 
-for report in (python_report, php_report, rust_report):
+for report in (python_report, php_report, rust_report, go_report):
     if not report:
         continue
     raw_findings = report.get("findings") or []
@@ -3012,8 +3091,8 @@ result = {
         "local_product_source_checkouts_used": False,
     },
     "runtime_matrix": {
-        "runtimes": ["sdk-php", "sdk-python", "sdk-rust"],
-        "coverage_scopes": ["sdk-php-runtime-shard", "sdk-python-runtime-shard", "sdk-rust-runtime-shard"],
+        "runtimes": ["sdk-php", "sdk-python", "sdk-rust", "sdk-go"],
+        "coverage_scopes": ["sdk-php-runtime-shard", "sdk-python-runtime-shard", "sdk-rust-runtime-shard", "sdk-go-runtime-shard"],
         "shards": {
             "sdk-php": {
                 "reported": php_report is not None,
@@ -3030,10 +3109,17 @@ result = {
                 "exit_code": rust_status,
                 "outcome": (rust_report or {}).get("outcome"),
             },
+            "sdk-go": {
+                "reported": go_report is not None,
+                "exit_code": go_status,
+                "outcome": (go_report or {}).get("outcome"),
+            },
         },
     },
     "scenario_results": retained_results,
-    "completed_history_replay": section_summary(results, REQUIRED[1:11] + ["rust_side_effect_replay_after_worker_restart"]),
+    "completed_history_replay": section_summary(results, REQUIRED[1:11] + [
+        "rust_side_effect_replay_after_worker_restart", "go_retained_history_replay",
+    ]),
     "worker_restart_replay": section_summary(results, REQUIRED[11:23] + ["rust_version_marker_replay_after_code_upgrade"]),
     "adversarial_replay": section_summary(results, REQUIRED[23:27]),
     "in_flight_timing": section_summary(results, REQUIRED[27:29]),
@@ -3102,6 +3188,7 @@ metadata = {
     "python_shard_exit_code": python_status,
     "php_shard_exit_code": php_status,
     "rust_shard_exit_code": rust_status,
+    "go_shard_exit_code": go_status,
     "executed_distribution_identities_status": identity_status,
     "result_files": [
         "pins.json",
@@ -3111,6 +3198,7 @@ metadata = {
         "python-replay-shard.json",
         "php-replay-shard.json",
         "rust-replay-shard.json",
+        "go-replay-shard.json",
         "replay-conformance-result.json",
         "replay-conformance-record.json",
     ],
@@ -3134,7 +3222,7 @@ PY
 
 set +e
 python3 "$script_dir/distribution_identities.py" validate \
-  "$distribution_identity_file" workflow waterline server cli sdk-php sdk-python sdk-rust \
+  "$distribution_identity_file" workflow waterline server cli sdk-php sdk-python sdk-rust sdk-go \
   > "$result_dir/executed-distribution-identities-validation.log" 2>&1
 identity_status=$?
 python3 "$run_root/merge-replay-shards.py" \
@@ -3143,6 +3231,7 @@ python3 "$run_root/merge-replay-shards.py" \
   "$python_shard_status" \
   "$php_shard_status" \
   "$rust_shard_status" \
+  "$go_shard_status" \
   "$identity_status" \
   > "$result_dir/replay-conformance-merge.log" 2>&1
 merge_status=$?

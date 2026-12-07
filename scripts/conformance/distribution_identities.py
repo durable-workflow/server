@@ -58,6 +58,7 @@ COMPONENTS = {
     "sdk-php": ("composer", "durable-workflow/sdk"),
     "sdk-python": ("pypi", "durable-workflow"),
     "sdk-rust": ("crates.io", "durable-workflow"),
+    "sdk-go": ("go-proxy", "go.durable-workflow.com/sdk"),
 }
 
 

@@ -642,6 +642,10 @@ SH);
                 $repoRoot.'/scripts/conformance/php_sdk_replay_scenarios.py',
                 dirname($stagedScript).'/php_sdk_replay_scenarios.py',
             );
+            $this->mkdirp(dirname($stagedScript).'/replay-go');
+            foreach (['activity_reader.py', 'release_families.py', 'support.py'] as $source) {
+                copy($repoRoot.'/scripts/conformance/replay-go/'.$source, dirname($stagedScript).'/replay-go/'.$source);
+            }
             copy($repoRoot.'/docker-compose.php.yml', $serverCheckout.'/docker-compose.php.yml');
 
             // The staged runner hands its venv to the patched-pip bootstrap;
@@ -880,11 +884,38 @@ PYSH
   exit 0
 fi
 
+if [[ "${1:-}" == "-B" && "${2:-}" == */replay-go/activity_reader.py ]]; then
+  "$real_python" -B - "$(dirname "$2")" "$4" <<'PY'
+import json
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from activity_reader import CORPUS, PRODUCERS
+from release_families import FAMILIES
+
+scenario = "go_retained_history_replay"
+shard = {
+    "schema": "durable-workflow.v2.replay-conformance.sdk-go-shard",
+    "runtime": "sdk-go", "outcome": "pass", "artifact_versions": {"sdk-go": "0.1.2"},
+    "module": {"module": "go.durable-workflow.com/sdk", "version": "v0.1.2",
+               "source_revision": "a" * 40, "module_zip_sha256": "b" * 64},
+    "scenario_results": {scenario: {"scenario_id": scenario, "status": "pass", "observed_outputs": {
+        "corpus_revision": CORPUS, "native_control": {"offline_replay": "pass"},
+        "cases": [{"producer": producer, "family": family, "status": "pass"}
+                  for producer in PRODUCERS for family in FAMILIES],
+    }}},
+}
+(Path(sys.argv[2]) / "go-replay-shard.json").write_text(json.dumps(shard))
+PY
+  exit 0
+fi
+
 if [[ "${1:-}" == */resolve-pins.py ]]; then
   cat <<'JSON'
 {
   "artifact_sources": {
     "cli": "github_release_asset",
+    "sdk-go": "go_module_proxy",
     "sdk-php": "packagist_package",
     "sdk-python": "pypi_package",
     "sdk-rust": "crates_io_package",
@@ -894,6 +925,7 @@ if [[ "${1:-}" == */resolve-pins.py ]]; then
   },
   "artifact_versions": {
     "cli": "0.1.81",
+    "sdk-go": "0.1.2",
     "sdk-php": "0.1.1",
     "sdk-python": "0.4.89",
     "sdk-rust": "0.1.13",
@@ -902,6 +934,7 @@ if [[ "${1:-}" == */resolve-pins.py ]]; then
     "workflow-php": "2.0.0-alpha.210"
   },
   "cli_install_url": "https://example.invalid/install.sh",
+  "go_source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "schema": "durable-workflow.v2.replay-conformance.pins",
   "server_image": "durableworkflow/server:0.2.449"
 }
@@ -1291,12 +1324,13 @@ SH);
             $record = json_decode((string) file_get_contents($resultDir.'/replay-conformance-record.json'), true, flags: JSON_THROW_ON_ERROR);
             $namespaceSetup = json_decode((string) file_get_contents($resultDir.'/replay-namespace-setup.json'), true, flags: JSON_THROW_ON_ERROR);
 
-            $expectedIdentities = ['cli', 'sdk-php', 'sdk-python', 'sdk-rust', 'server', 'waterline', 'workflow'];
+            $expectedIdentities = ['cli', 'sdk-go', 'sdk-php', 'sdk-python', 'sdk-rust', 'server', 'waterline', 'workflow'];
             $executedIdentities = array_keys($result['executed_distribution_identities'] ?? []);
             sort($executedIdentities);
             $this->assertSame($expectedIdentities, $executedIdentities);
             $this->assertSame([
                 'cli' => '0.1.81',
+                'sdk-go' => '0.1.2',
                 'sdk-php' => '0.1.1',
                 'sdk-python' => '0.4.89',
                 'sdk-rust' => '0.1.13',
@@ -1316,10 +1350,11 @@ SH);
             );
             $this->assertSame(4 * 1024 * 1024, $result['portable_evidence_contract']['max_result_bytes']);
             $this->assertSame(
-                ['sdk-php', 'sdk-python', 'sdk-rust'],
+                ['sdk-php', 'sdk-python', 'sdk-rust', 'sdk-go'],
                 $result['runtime_matrix']['runtimes'],
             );
-            $this->assertCount(31, $result['scenario_results']);
+            $this->assertCount(32, $result['scenario_results']);
+            $this->assertSame('pass', $result['scenario_results']['go_retained_history_replay']['status']);
             $installOutputs = $result['scenario_results']['published_artifact_install_only']['observed_outputs'];
             $this->assertLessThanOrEqual(
                 64 * 1024,
@@ -1335,6 +1370,7 @@ SH);
                     'workflow-php' => 'pass',
                     'sdk-php' => 'pass',
                     'sdk-rust' => 'pass',
+                    'sdk-go' => 'pass',
                     'waterline' => 'pass',
                 ],
                 array_column($installArtifacts, 'status', 'artifact'),

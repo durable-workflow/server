@@ -6,10 +6,11 @@ import json
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
+from release_families import replay_release_families
 from support import GO, SDK, api, check, command, docker_run, mount, result_directory, run_published_fixture
 
-READER = "v0.14.0"
-READER_REVISION = "85a5668a4f68b478d9593b3a27a4f6a634fd77e4"
+READER = "v0.14.1"
+READER_REVISION = "769a052aae2e89ef1935fabd0c63c6910bb1c26d"
 PHP_SERVER = (
     "durableworkflow/server:2.11.8@"
     "sha256:3848d5d5cd1b23bd2881e3fdecea64cc44b72e6fb812e577c2db6d0872d065dd"
@@ -145,6 +146,9 @@ def qualify(name, root, result, env):
     binary = root / READER / "fixture"
     cases = [retained_case(name, binary, result, env, family, language)
              for family, (_, digests) in FAMILIES.items() for language in digests]
+    cases, release_driver = replay_release_families(
+        name, root, result, READER, CORPUS, CORPUS_URL, PRODUCERS, cases,
+    )
 
     run = command(str(binary), "activity-control", env=env)
     raw = api(env, f"/api/workflows/{CONTROL_QUEUE}/runs/{run}/history/export?schema_version=3")
@@ -160,13 +164,30 @@ def qualify(name, root, result, env):
 
     return {
         "verdict": "pass", "corpus_revision": CORPUS, "reader_source_revision": READER_REVISION,
-        "cases": cases, "native_control": {"run_id": run, "schema_version": 3,
-                                          "export_sha256": hashlib.sha256(raw).hexdigest(),
-                                          "offline_replay": "pass"},
+        "cases": cases, "release_driver": release_driver,
+        "native_control": {"run_id": run, "schema_version": 3,
+                           "export_sha256": hashlib.sha256(raw).hexdigest(), "offline_replay": "pass"},
     }
 
 
 if __name__ == "__main__":
     result = result_directory(__doc__)
-    run_published_fixture(result, "activity-reader", (READER,), qualify, package="./activity")
+    receipt = run_published_fixture(result, "activity-reader", (READER,), qualify, package="./activity")
+    installed = receipt["installed"][READER]
+    check(installed == receipt["release_driver"]["installed"], "retained readers used different Go modules")
+    scenario = "go_retained_history_replay"
+    shard = {
+        "schema": "durable-workflow.v2.replay-conformance.sdk-go-shard",
+        "runtime": "sdk-go", "outcome": "pass", "runner_blocked": False,
+        "artifact_versions": {"sdk-go": READER.removeprefix("v")},
+        "module": {**installed, "version": READER, "source_revision": READER_REVISION},
+        "scenario_results": {scenario: {
+            "scenario_id": scenario, "status": "pass",
+            "observed_outputs": {
+                "corpus_revision": CORPUS, "cases": receipt["cases"],
+                "native_control": receipt["native_control"], "server": receipt["server"],
+            },
+        }},
+    }
+    (result / "go-replay-shard.json").write_text(json.dumps(shard, indent=2) + "\n")
     print(f"Retained histories replayed. Evidence in {result}")
