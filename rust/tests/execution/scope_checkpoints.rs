@@ -289,7 +289,10 @@ async fn a_tracked_activity_outcome_is_applied_once_on_the_resuming_turn() {
             "supported_activity_types":["activity"],"capabilities":["cooperative_cancellation"],
         }), "1.20").await;
         assert_eq!(registered.0, StatusCode::CREATED, "{}", registered.1);
-        let run = start(&app, "tracked-activity").await;
+        let (status, run) = request(&app, "POST", "/api/workflows", json!({
+            "workflow_id":"tracked-activity","workflow_type":"echo","task_queue":"test","input":envelope(Payload::Array(vec![])),
+        })).await;
+        assert_eq!(status, StatusCode::CREATED, "{run}");
         let first = claim(&app, worker).await;
         let scheduled = finish_task(&app, &first, json!([{
             "type":"schedule_activity","activity_type":"activity","arguments":envelope(Payload::Array(vec![])),
@@ -334,7 +337,9 @@ async fn a_tracked_activity_outcome_is_applied_once_on_the_resuming_turn() {
 
         for (sequence, id) in [(2, "observed-activity"), (3, "retained-activity")] {
             let (status, receipt) = checkpoint(&app, &resumed,
-                json!({"checkpoint_id":id,"start_sequence":sequence,"commands":[marker(id)]}), "1.20").await;
+                json!({"checkpoint_id":id,"start_sequence":sequence,"commands":[
+                    {"type":"record_version_marker","change_id":id,"version":1,"min_supported":-1,"max_supported":1}
+                ]}), "1.20").await;
             assert_eq!((status, receipt["checkpointed"].clone()), (StatusCode::OK, json!(true)), "{outcome}: {}", receipt["reason"]);
             let (status, retained) = request(&app, "GET", &export_path, Value::Null).await;
             assert_eq!(status, StatusCode::OK, "{retained}");
@@ -348,6 +353,10 @@ async fn a_tracked_activity_outcome_is_applied_once_on_the_resuming_turn() {
             assert_eq!(status, StatusCode::OK, "{closed}");
             assert_eq!(closed["history_complete"], true);
             assert_eq!(closed["workflow_task_turn_inputs"], json!([{"history_sequence":events[0]["sequence"],"turn_sequence":2}]));
+            if let Some(directory) = std::env::var_os("DW_GENERAL_COLD_REPLAY_FIXTURE_DIR") {
+                let path = std::path::Path::new(&directory).join("native-activity-with-closed-turns.json");
+                std::fs::write(path, serde_json::to_vec(&closed).unwrap()).unwrap();
+            }
         }
         drop(app);
         runtime.close().await;
