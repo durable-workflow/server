@@ -2,6 +2,7 @@
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -61,33 +62,38 @@ def mount(path, target, readonly=False):
     return f"type=bind,src={path},dst={target}" + (",readonly" if readonly else "")
 
 
-def build(root, name, versions, package):
+def build(root, name, versions, package, *, source_dir=HERE, variant="", tags=""):
     sums = (HERE / "go.sum").read_text().splitlines()
     installed = {}
     for version in versions:
-        project = root / version
+        project = root / f"{version}{variant}"
         project.mkdir()
-        for source in (HERE / "go.mod", HERE / "go.sum", *HERE.rglob("*.go")):
-            target = project / source.relative_to(HERE)
+        for source in (source_dir / "go.mod", *source_dir.rglob("*.go")):
+            target = project / source.relative_to(source_dir)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
-        executable = f"/build/{version}/fixture"
+        shutil.copyfile(HERE / "go.sum", project / "go.sum")
+        executable = f"/build/{project.name}/fixture"
         build_info = docker_run(
             name, "--user", f"{os.getuid()}:{os.getgid()}",
-            "--mount", mount(root, "/build"), "-w", f"/build/{version}",
+            "--mount", mount(root, "/build"), "-w", f"/build/{project.name}",
             "-e", "GOCACHE=/build/cache", "-e", "GOMODCACHE=/build/modules",
-            "-e", "GOTOOLCHAIN=local", "-e", "GOENV=off", "-e", "CGO_ENABLED=0",
+            "-e", "GOTOOLCHAIN=local", "-e", "GOENV=off", "-e", "GOWORK=off", "-e", "CGO_ENABLED=0",
             "-e", "GOPROXY=https://proxy.golang.org", "-e", "GOSUMDB=sum.golang.org",
             GO, "sh", "-ec",
-            'go mod edit -require="$3"; go build -mod=readonly -p=2 -trimpath -o "$1" "$2"; go version -m "$1"',
-            "build", executable, package, f"{SDK}@{version}", role="build", timeout=240,
+            'go mod edit -require="$3"; go build -mod=readonly -tags "$4" -p=2 -trimpath -o "$1" "$2"; go version -m "$1"',
+            "build", executable, package, f"{SDK}@{version}", tags, role="build", timeout=240,
         )
         toolchain = build_info.splitlines()[0].split()[-1]
         expected = next(line.split()[-1] for line in sums if line.startswith(f"{SDK} {version} "))
         dependencies = [line.split()[1:] for line in build_info.splitlines()
                         if line.split()[:2] == ["dep", SDK]]
         check(dependencies == [[SDK, version, expected]], f"unexpected SDK in {version} binary")
-        installed[version] = {"module": SDK, "sum": expected, "go": toolchain}
+        archive = root / "modules/cache/download" / SDK / "@v" / f"{version}.zip"
+        installed[version] = {
+            "module": SDK, "sum": expected, "go": toolchain,
+            "module_zip_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+        }
     return installed
 
 
@@ -163,3 +169,4 @@ def run_published_fixture(result, fixture, versions, qualify, package="."):
         "builder_image": GO, "installed": installed, "cleanup": "pass", **outcomes,
     }
     (result / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    return receipt
