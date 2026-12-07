@@ -2920,15 +2920,23 @@ async fn poll_activity(
     Extension(runtime): Extension<Runtime>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Result<Json<Value>> {
+) -> Result<Response> {
     require_legacy_poll(&headers, &body)?;
     let protocol = request_protocol(&headers)?;
     poll_rules(&body, ACTIVITY_POLL_RULES)?;
+    let registration = runtime.activity_poll_avro_json_token(&body).map(str::to_owned);
     let wait = runtime.worker_poll_wait();
-    runtime
-        .poll_with_pages(body, "activity", protocol, Default::default(), wait)
-        .await
-        .map(Json)
+    let answer = runtime.poll_with_pages(body, "activity", protocol, Default::default(), wait).await?;
+    let Some(token) = registration else {
+        return Ok(Json(answer).into_response());
+    };
+
+    let answer = std::sync::Arc::new(answer);
+    let growth = super::capabilities_digest::activity_poll_response_growth(&headers);
+    if let Some(bytes) = runtime.project_activity_poll(&answer, &token, growth).await {
+        return Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response());
+    }
+    Ok(Json(answer.as_ref()).into_response())
 }
 
 fn request_protocol(headers: &HeaderMap) -> Result<&str> {
