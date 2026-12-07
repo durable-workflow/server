@@ -194,9 +194,9 @@ async fn import_recreates_the_open_turn_flags_and_refuses_them_on_an_unqualified
     let target_db = TestDatabase::new().await;
     let source_runtime = source_db.open().await.unwrap().with_sdk_behavior_flags_fixture();
     let target_storage = target_db.open().await.unwrap();
-    let target_runtime = target_storage.clone().with_sdk_behavior_flags_fixture();
+    let target_runtime = target_storage.clone().with_sdk_behavior_flags_replay_fixture();
     let source = router(source_runtime.clone());
-    let target = router(target_runtime.clone());
+    let mut target = router(target_runtime.clone());
     let closed_gate = router(target_storage.clone().with_workflow_turn_negotiation());
     let workflow = "portable-flag-turn";
     register(&source, "source", true).await;
@@ -262,6 +262,15 @@ async fn import_recreates_the_open_turn_flags_and_refuses_them_on_an_unqualified
     assert_eq!(restored["workflow_task_turn"], open["workflow_task_turn"]);
     assert_eq!(restored[EFFECTIVE], open[EFFECTIVE]);
     let mut closure = completion(&restored, json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}]));
+    let history = run_history(&target, &run["workflow_id"], &run["run_id"]).await;
+    closure[PROPOSAL] = json!(["go.final-order"]);
+    let (status, refused) = request_protocol(&target, "POST", &complete_path(&restored), closure.clone(), PROTOCOL).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["reason"], "sdk_behavior_flags_unavailable");
+    assert_eq!(claim(&target, poll_request("target", "restored-open")).await, restored);
+    assert_eq!(run_history(&target, &run["workflow_id"], &run["run_id"]).await, history);
+
+    target = router(target_storage.with_sdk_behavior_flags_fixture());
     closure[PROPOSAL] = json!(["go.selector-order"]);
     let (status, refused) = request_protocol(&target, "POST", &complete_path(&restored), closure.clone(), PROTOCOL).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
