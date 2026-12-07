@@ -1758,7 +1758,7 @@ impl Runtime {
         }
     }
     /// `pollUpdateValidationTasks`.
-    pub(crate) async fn poll_update_validation(&self, body: Value) -> Result<Value> {
+    pub(crate) async fn poll_update_validation(&self, body: Value, protocol: &str) -> Result<Value> {
         super::update_validation::poll_rules(&body)?;
         let timeout = match body.get("timeout_seconds") {
             None | Some(Value::Null) => self.worker_poll_wait(),
@@ -1767,9 +1767,9 @@ impl Runtime {
         let worker_id = super::text(&body, "worker_id")?;
         let task_queue = super::text(&body, "task_queue")?;
         let leased = match &*self.storage {
-            Storage::Sqlite(store) => store.update_validation_poll(worker_id, task_queue, timeout).await?,
-            Storage::Postgres(store) => store.update_validation_poll(worker_id, task_queue, timeout).await?,
-            Storage::MySql(store) => store.update_validation_poll(worker_id, task_queue, timeout).await?,
+            Storage::Sqlite(store) => store.update_validation_poll(worker_id, task_queue, timeout, protocol).await?,
+            Storage::Postgres(store) => store.update_validation_poll(worker_id, task_queue, timeout, protocol).await?,
+            Storage::MySql(store) => store.update_validation_poll(worker_id, task_queue, timeout, protocol).await?,
         };
         let task = match leased {
             Some(claim) => Some(self.update_validation_task(&claim.task_id, claim.attempt).await?),
@@ -1891,6 +1891,11 @@ impl Runtime {
             super::update_validation::Leased::Workflow(answer) => mark(answer),
             super::update_validation::Leased::Validation(task_id, attempt) => {
                 let mut task = self.update_validation_task(&task_id, attempt).await?;
+                if super::sdk_behavior_flags::snapshot_contains_activation(&task["history_events"])
+                    && protocol_version != super::workflow_turns::PROTOCOL_VERSION
+                {
+                    return Err(refuse(StatusCode::CONFLICT, "workflow_task_turns_required"));
+                }
                 // The multiplexed poll's history paging field.
                 task["next_history_page_token"] = Value::Null;
                 Ok(json!({"task":task,"poll_status":"leased","server_capabilities":super::store::capabilities()}))
@@ -2001,11 +2006,11 @@ impl Runtime {
         Ok((StatusCode::OK, body))
     }
 
-    pub(crate) async fn poll_query(&self, body: Value) -> Result<Value> {
+    pub(crate) async fn poll_query(&self, body: Value, protocol: &str) -> Result<Value> {
         match &*self.storage {
-            Storage::Sqlite(store) => store.poll_query(body, &self.queries).await,
-            Storage::Postgres(store) => store.poll_query(body, &self.queries).await,
-            Storage::MySql(store) => store.poll_query(body, &self.queries).await,
+            Storage::Sqlite(store) => store.poll_query(body, &self.queries, protocol).await,
+            Storage::Postgres(store) => store.poll_query(body, &self.queries, protocol).await,
+            Storage::MySql(store) => store.poll_query(body, &self.queries, protocol).await,
         }
     }
 

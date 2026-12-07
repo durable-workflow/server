@@ -36,6 +36,10 @@ pub(super) fn has_additions(body: &Value) -> bool {
     body.get(PROPOSAL).and_then(ids).is_some_and(|flags| !flags.is_empty())
 }
 
+pub(super) fn snapshot_contains_activation(history: &Value) -> bool {
+    history.as_array().is_some_and(|events| events.iter().any(|event| event["event_type"] == ACTIVATED))
+}
+
 pub(super) fn reader_supported(manifest: &Value) -> bool {
     super::workflow_turns::supported(manifest) && super::workflow_turns::supports(manifest, READER_CAPABILITY)
 }

@@ -347,7 +347,7 @@ async fn qualification_query_readiness_leaves_registration_a_connection_during_a
         let pause = pause_workflow_poll("stall-query", PollPoint::QueryReadiness);
         let store = stall.store.clone();
         let body = json!({"worker_id":"stall-query","task_queue":"stall-query","timeout_seconds":8});
-        stall.polls.push(tokio::spawn(async move { store.poll_query(body, &QueryTaskConfig::default()).await }));
+        stall.polls.push(tokio::spawn(async move { store.poll_query(body, &QueryTaskConfig::default(), "1.20").await }));
         pause.reached.await.unwrap();
         stall.releases.push(pause.release);
         stall.hold_waiting_polls(stall.store.probe_slots.available_permits()).await;

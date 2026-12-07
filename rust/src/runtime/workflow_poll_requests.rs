@@ -439,6 +439,18 @@ store_methods! {
         let Some(row) = row else {
             return Ok(false);
         };
+        if self.workflow_turn_mode.sdk_behavior_flags_fixture()
+            && let Some(state) = Self::validation_replay_state(&mut **tx, task_id).await?
+            && state["snapshot"]["sdk_behavior_flags_reader_required"] == true
+        {
+            let registration = Self::query(super::worker_poll_fence::FENCE_REGISTRATION)
+                .bind(self.namespace.as_ref()).bind(worker_id).fetch_optional(&mut **tx).await?;
+            let Some(registration) = registration else { return Ok(false); };
+            let Some(token) = DB::optional_string(&registration, "incarnation_token")? else { return Ok(false); };
+            if state["snapshot"]["incarnation"] != super::worker_sessions::incarnation_digest(&token) {
+                return Ok(false);
+            }
+        }
         let attempt_count = DB::number(&row, "attempt_count")?;
         let attempt = task.get("update_validation_attempt").and_then(Value::as_i64);
         Ok(DB::string(&row, "status")? == "leased"

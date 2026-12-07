@@ -676,7 +676,15 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
     let activity_completion = path.strip_prefix("/api/worker/activity-tasks/")
         .and_then(|path| path.split_once('/'))
         .is_some_and(|(task, operation)| !task.is_empty() && operation == "complete");
-    let turn_request = request.method() == Method::POST && runtime.workflow_turn_negotiation()
+    let flag_reader_route = runtime.workflow_turn_mode().sdk_behavior_flags_fixture()
+        && match (request.method().as_str(), path.split('/').collect::<Vec<_>>().as_slice()) {
+            ("POST", ["", "api", "worker", "query-tasks" | "update-validation-tasks", "poll"]) => true,
+            ("POST", ["", "api", "worker", "query-tasks", _, "complete" | "fail"]) => true,
+            ("POST", ["", "api", "worker", "update-validation-tasks", _, "approve" | "reject"]) => true,
+            ("GET", ["", "api", "worker", "query-tasks", _, "status"]) => true,
+            _ => false,
+        };
+    let turn_request = flag_reader_route || request.method() == Method::POST && runtime.workflow_turn_negotiation()
         && (continuation_request || activity_completion
             || matches!(task_operation, Some("history" | "cancellation-scopes/checkpoint"))
             || path == "/api/worker/workflow-tasks/poll");
@@ -2902,9 +2910,9 @@ async fn poll_update_validation(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
     require_legacy_poll(&headers, &body)?;
-    request_protocol(&headers)?;
+    let protocol = request_protocol(&headers)?;
     runtime
-        .poll_update_validation(body)
+        .poll_update_validation(body, protocol)
         .await
         .map(|body| Json(worker_response(body)))
         .map_err(worker_refusal)
@@ -3473,7 +3481,7 @@ async fn poll_query(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
     require_legacy_poll(&headers, &body)?;
-    runtime.poll_query(body).await.map(Json)
+    runtime.poll_query(body, request_protocol(&headers)?).await.map(Json)
 }
 async fn complete_query(
     Extension(runtime): Extension<Runtime>,

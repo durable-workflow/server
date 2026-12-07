@@ -77,6 +77,7 @@ async fn original(timeout_seconds: i64) -> Original {
             let response = runtime
                 .poll_query(
                     json!({"worker_id":"codec-worker","task_queue":"test","timeout_seconds":0}),
+                    "1.20",
                 )
                 .await
                 .unwrap();

@@ -10,7 +10,7 @@ const ACTIVATED: &str = "SdkBehaviorFlagsActivated";
 async fn register(app: &Router, worker: &str, offers_reader: bool) -> Value {
     let mut registration = json!({
         "worker_id":worker,"task_queue":"test","runtime":"php","supported_workflow_types":["echo"],
-        "supported_activity_types":[],"capabilities":["cooperative_cancellation","workflow_updates"],
+        "supported_activity_types":[],"capabilities":["cooperative_cancellation","workflow_updates","query_tasks","update_validation_tasks"],
         "capability_manifest":{
             "local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
             "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},
@@ -20,7 +20,8 @@ async fn register(app: &Router, worker: &str, offers_reader: bool) -> Value {
         },
         "workflow_command_contracts":{"echo":{
             "signals":["finish"],"signal_contracts":[{"name":"finish","parameters":[]}],
-            "updates":["set"],"update_validators":[],"update_contracts":[{"name":"set","parameters":[]}]
+            "queries":["state"],"query_contracts":[{"name":"state","parameters":[]}],
+            "updates":["set","validate"],"update_validators":["validate"],"update_contracts":[{"name":"set","parameters":[]},{"name":"validate","parameters":[]}]
         }},
     });
     if offers_reader {
@@ -292,4 +293,112 @@ async fn import_recreates_the_open_turn_flags_and_refuses_them_on_an_unqualified
     source_runtime.close().await;
     target_db.remove().await;
     source_db.remove().await;
+}
+
+#[tokio::test]
+async fn flagged_query_and_validation_require_a_reader_on_the_selected_protocol() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_sdk_behavior_flags_fixture();
+    let app = router(runtime.clone());
+    let worker = register(&app, "reader", true).await;
+    register(&app, "turn-reader", false).await;
+    let workflow_id = "flagged-read-snapshots";
+    let run = start(&app, workflow_id).await;
+    let first = claim(&app, poll_request("reader", "writer")).await;
+    let mut complete = completion(&first, json!([{"type":"open_signal_wait","signal_name":"finish"}]));
+    complete[PROPOSAL] = json!(["go.selector-order"]);
+    let (status, wrote) = request_protocol(&app, "POST", &complete_path(&first), complete, PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{wrote}");
+    assert!(wrote[ACTIVATION].is_object(), "{wrote}");
+
+    let query_app = app.clone();
+    let query = tokio::spawn(async move {
+        request(&query_app, "POST", "/api/workflows/flagged-read-snapshots/query/state", json!({"input":[]})).await
+    });
+    let query_path = "/api/worker/query-tasks/poll";
+    let poll = async |worker: &str, id: &str, protocol: &str| {
+        let body = json!({"worker_id":worker,"task_queue":"test","poll_request_id":id,"timeout_seconds":1});
+        let (status, response) = request_protocol(&app, "POST", query_path, body, protocol).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        response["task"].clone()
+    };
+    assert!(poll("turn-reader", "query-without-reader", PROTOCOL).await.is_null());
+    assert!(poll("reader", "query-older-protocol", "1.20").await.is_null());
+    let task = poll("reader", "query-qualified", PROTOCOL).await;
+    assert_eq!(task["run_id"], run["run_id"], "{task}");
+    assert_eq!(activations(&task["history_events"])[0]["payload"], wrote[ACTIVATION]);
+    assert_eq!(task["workflow_task_turns"][0]["history_end_sequence"], task["last_history_sequence"]);
+    assert!(poll("reader", "query-qualified", "1.20").await.is_null());
+    let retry = poll("reader", "query-qualified", PROTOCOL).await;
+    assert_eq!(retry["query_task_id"], task["query_task_id"]);
+    assert_eq!(retry["query_task_attempt"], task["query_task_attempt"]);
+    assert_eq!(retry["history_events"], task["history_events"]);
+    let (status, result) = request_protocol(&app, "POST",
+        &format!("/api/worker/query-tasks/{}/complete", task["query_task_id"].as_str().unwrap()),
+        json!({"lease_owner":"reader","query_task_attempt":task["query_task_attempt"],
+            "result_envelope":envelope(Payload::Long(7))}), PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let (status, result) = query.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{result}");
+
+    // Queue a wake without claiming it. Validation now needs a history cut
+    // past the emitter's end while the run still has that one recorded turn.
+    let (status, signal) = request(&app, "POST", "/api/workflows/flagged-read-snapshots/signal/finish",
+        json!({"input":envelope(Payload::Array(vec![]))})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{signal}");
+    for multiplexed in [false, true] {
+        let paths = ("/api/worker/update-validation-tasks/poll", "/api/worker/workflow-tasks/poll");
+        let path = if multiplexed { paths.1 } else { paths.0 };
+        let pending = update_validation::send_update(&app, workflow_id, "validate", json!({
+            "input":envelope(Payload::Array(vec![])),
+            "request_id":if multiplexed { "mixed-read" } else { "dedicated-read" },
+            "wait_for":"accepted",
+        }));
+        let validation = |reader: &str, id: &str| {
+            let mut body = json!({"worker_id":reader,"task_queue":"test","timeout_seconds":1});
+            if multiplexed {
+                body["task_kinds"] = json!(["update_validation"]);
+                body["poll_request_id"] = json!(id);
+            }
+            body
+        };
+        for (id, reader, protocol) in [("no-role", "turn-reader", PROTOCOL), ("older-version", "reader", "1.20")] {
+            let (status, response) = request_protocol(&app, "POST", path, validation(reader, id), protocol).await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            assert!(response["task"].is_null(), "{response}");
+        }
+        let qualified = validation("reader", "qualified-validator");
+        let (status, response) = request_protocol(&app, "POST", path, qualified.clone(), PROTOCOL).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let task = &response["task"];
+        assert_eq!(task["run_id"], run["run_id"], "{response}");
+        assert_eq!(activations(&task["history_events"])[0]["payload"], wrote[ACTIVATION]);
+        assert_eq!(task["workflow_task_turns"], retry["workflow_task_turns"]);
+        let history = task["history_events"].as_array().unwrap();
+        assert!(history.iter().any(|event| event["event_type"] == "SignalReceived"), "{task}");
+        assert_eq!(history.last().unwrap()["sequence"], task["last_history_sequence"]);
+        assert!(task["last_history_sequence"].as_i64() > retry["last_history_sequence"].as_i64());
+        if multiplexed {
+            let (status, downgrade) = request_protocol(&app, "POST", path, qualified.clone(), "1.20").await;
+            assert_eq!(status, StatusCode::CONFLICT, "{downgrade}");
+            assert!(downgrade["history_events"].is_null(), "{downgrade}");
+            let (status, retried) = request_protocol(&app, "POST", path, qualified, PROTOCOL).await;
+            assert_eq!(status, StatusCode::OK, "{retried}");
+            assert_eq!(retried["task"], *task);
+        }
+        let (status, result) = request_protocol(&app, "POST",
+            &format!("/api/worker/update-validation-tasks/{}/reject", task["update_validation_task_id"].as_str().unwrap()),
+            json!({"lease_owner":"reader","update_validation_attempt":task["update_validation_attempt"],
+                "registration_token": worker["registration_token"],"failure":{
+                    "type":"FixtureRefusal","message":"Keep the run waiting for the next validation case.",
+                }}), PROTOCOL).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["outcome"], "rejected", "{result}");
+        let (status, result) = pending.await.unwrap();
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{result}");
+        assert_eq!(result["update_status"], "rejected", "{result}");
+    }
+    drop(app);
+    runtime.close().await;
+    database.remove().await;
 }
