@@ -563,3 +563,91 @@ async fn silent_registrations_expire_after_retention_and_pinned_builds_stay_visi
     runtime.close().await;
     database.remove().await;
 }
+
+#[tokio::test]
+async fn workers_report_optional_query_capacity_and_availability() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let worker = "query-slots";
+    let (_, discovery) = request(&app, "GET", "/api/cluster/info", Value::Null).await;
+    assert_eq!(
+        discovery["worker_protocol"]["server_capabilities"]["query_task_slot_reporting"],
+        true
+    );
+    let legacy = registration(worker, "test", json!({}));
+    let with_query = registration(
+        worker,
+        "test",
+        json!({
+            "capabilities": ["query_tasks"],
+            "max_concurrent_query_tasks": 2
+        }),
+    );
+    let (status, receipt) =
+        worker_request(&app, "POST", "/api/worker/register", with_query).await;
+    assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    assert_eq!(receipt["server_capabilities"]["query_task_slot_reporting"], true);
+
+    let (status, heartbeat) = worker_request(
+        &app,
+        "POST",
+        "/api/worker/heartbeat",
+        json!({"worker_id": worker, "task_slots": {"query_available": 7}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{heartbeat}");
+
+    let (status, described) = request(
+        &app,
+        "GET",
+        "/api/workers/query-slots",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{described}");
+    assert_eq!(described["max_concurrent_query_tasks"], 2);
+    assert_eq!(described["task_slots"]["query_capacity"], 2);
+    assert_eq!(described["task_slots"]["query_available"], 2);
+    assert!(described["process_metrics"].get("_query_task_slots").is_none());
+
+    for (heartbeat, expected) in [
+        (
+            json!({"task_slots": {"query_available": 0}}),
+            json!(0),
+        ),
+        (
+            json!({"task_slots": {"activity_available": 1}, "process_metrics": {"process_id": 17}}),
+            json!(0),
+        ),
+        (
+            json!({"task_slots": {"query_available": null}}),
+            Value::Null,
+        ),
+    ] {
+        let mut heartbeat = heartbeat;
+        heartbeat["worker_id"] = json!(worker);
+        let (status, response) =
+            worker_request(&app, "POST", "/api/worker/heartbeat", heartbeat).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let rows = ours(&app, "").await;
+        assert_eq!(rows[0]["task_slots"]["query_capacity"], 2);
+        assert_eq!(rows[0]["task_slots"]["query_available"], expected);
+    }
+    let (status, receipt) = worker_request(&app, "POST", "/api/worker/register", legacy).await;
+    assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    let rows = ours(&app, "").await;
+    assert!(rows[0]["task_slots"].get("query_available").is_none());
+    assert!(rows[0].get("max_concurrent_query_tasks").is_none());
+    let (status, response) = worker_request(
+        &app,
+        "POST",
+        "/api/worker/heartbeat",
+        json!({"worker_id": worker, "task_slots": {"query_available": 1}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+    drop(app);
+    runtime.close().await;
+    database.remove().await;
+}
