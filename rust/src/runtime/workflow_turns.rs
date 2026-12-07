@@ -572,7 +572,7 @@ where
             .bind(run_id).fetch_all(connection).await?)
     }
 
-    async fn staged_patch_incarnation(
+    pub(super) async fn workflow_reader_registration_token(
         &self, connection: &mut DB::Connection, worker: &str,
     ) -> Result<Option<String>> {
         let namespace = self.namespace.as_ref();
@@ -592,7 +592,7 @@ where
         let Some(rejected) = payload[PATCH_REFUSALS][worker]["incarnation"].as_str() else {
             return Ok(true);
         };
-        let token = self.staged_patch_incarnation(connection, worker).await?;
+        let token = self.workflow_reader_registration_token(connection, worker).await?;
         Ok(token.is_some_and(|token| incarnation_digest(&token) != rejected))
     }
 
@@ -604,7 +604,7 @@ where
         }
         payload.as_object_mut().expect("normalized workflow task payload").shift_remove(PATCH_CLAIM_INCARNATION);
         if patch_support(manifest).is_some()
-            && let Some(token) = self.staged_patch_incarnation(connection, worker).await?
+            && let Some(token) = self.workflow_reader_registration_token(connection, worker).await?
         {
             payload[PATCH_CLAIM_INCARNATION] = json!(incarnation_digest(&token));
         }
@@ -627,7 +627,7 @@ where
         if DB::string(&task, "task_type")? != "workflow" {
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
         }
-        let token = self.staged_patch_incarnation(&mut tx, worker).await?.ok_or_else(lost)?;
+        let token = self.workflow_reader_registration_token(&mut tx, worker).await?.ok_or_else(lost)?;
         if !bool::from(token.as_bytes().ct_eq(supplied.as_bytes())) {
             return Err(lost());
         }
@@ -655,16 +655,24 @@ where
         let refusals = payload.as_object_mut().ok_or_else(invalid)?
             .entry(PATCH_REFUSALS).or_insert_with(|| json!({}));
         refusals.as_object_mut().ok_or_else(invalid)?.insert(worker.to_owned(), released);
+        Self::release_workflow_reader_lease(&mut tx, task_id, &run_id, &payload, UNSUPPORTED_PATCH).await?;
+        tx.commit().await?;
+        self.wake.notify_waiters();
+        Ok(receipt)
+    }
+
+    /// Return the same logical task to polling without recording a workflow failure.
+    pub(super) async fn release_workflow_reader_lease(
+        tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str, payload: &Value, reason: &str,
+    ) -> Result<()> {
         let now = super::store::now();
         Self::query("UPDATE workflow_tasks SET status='ready',lease_owner=NULL,leased_at=NULL,lease_expires_at=NULL,
             sticky_worker_id=NULL,sticky_until=NULL,sticky_replay_mode=NULL,sticky_claimed_at=NULL,
             last_error=$1,payload=$2,ready_origin_at=$3,updated_at=$4 WHERE id=$5")
-            .bind(UNSUPPORTED_PATCH).bind(DB::document(&payload)).bind(DB::bind_time(now)).bind(DB::bind_time(now))
-            .bind(task_id).execute(&mut *tx).await?;
-        tx.summary_changed(&run_id);
-        tx.commit().await?;
-        self.wake.notify_waiters();
-        Ok(receipt)
+            .bind(reason).bind(DB::document(payload)).bind(DB::bind_time(now)).bind(DB::bind_time(now))
+            .bind(task_id).execute(&mut **tx).await?;
+        tx.summary_changed(run_id);
+        Ok(())
     }
 
     pub(super) async fn staged_patches_replayable(

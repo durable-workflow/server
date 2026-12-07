@@ -498,3 +498,80 @@ async fn flagged_activity_continuations_save_the_result_for_an_ordinary_workflow
     runtime.close().await;
     database.remove().await;
 }
+
+#[tokio::test]
+async fn unsupported_flag_releases_the_same_turn_for_a_different_registration() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_sdk_behavior_flags_fixture();
+    let app = router(runtime.clone());
+    let writer = register(&app, "emitter", true).await;
+    let reader = register(&app, "replay-reader", true).await;
+    let run = start(&app, "unsupported-flag-release").await;
+    let first = claim(&app, poll_request("emitter", "flag-release-emitter")).await;
+    let mut body = completion(&first, json!([{"type":"start_timer","delay_seconds":0}]));
+    body[PROPOSAL] = json!(["go.selector-order"]);
+    let (status, wrote) = request_protocol(&app, "POST", &complete_path(&first), body, PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{}", wrote["reason"]);
+
+    let pending = claim(&app, poll_request("replay-reader", "flag-first-reader")).await;
+    assert_eq!(pending[EFFECTIVE], json!(["go.selector-order"]));
+    let path = format!("/api/worker/workflow-tasks/{}/fail", pending["task_id"].as_str().unwrap());
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let report = json!({"lease_owner":"replay-reader","registration_token":reader["registration_token"],
+        "workflow_task_attempt":pending["workflow_task_attempt"],"sdk_behavior_flag_incompatibility":{
+            "flag_id":"go.selector-order","turn_sequence":pending["workflow_task_turn"]["turn_sequence"],
+        }});
+
+    let mut wrong_turn = report.clone();
+    wrong_turn["sdk_behavior_flag_incompatibility"]["turn_sequence"] = json!(1);
+    let mut wrong_flag = report.clone();
+    wrong_flag["sdk_behavior_flag_incompatibility"]["flag_id"] = json!("go.foreign");
+    for invalid in [wrong_turn, wrong_flag] {
+        let (status, response) = request_protocol(&app, "POST", &path, invalid, PROTOCOL).await;
+        assert_eq!((status, response["reason"].as_str()), (StatusCode::CONFLICT, Some("sdk_behavior_flag_incompatibility_mismatch")));
+    }
+    let mut wrong_token = report.clone();
+    wrong_token["registration_token"] = writer["registration_token"].clone();
+    let (status, lost) = request_protocol(&app, "POST", &path, wrong_token, PROTOCOL).await;
+    assert_eq!((status, lost["reason"].as_str()), (StatusCode::CONFLICT, Some("worker_registration_lost_authority")));
+    assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, history);
+
+    let (status, released) = request_protocol(&app, "POST", &path, report.clone(), PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{}", released["reason"]);
+    assert_eq!(released["outcome"], "released");
+    assert_eq!(released["reason"], "unsupported_sdk_behavior_flag");
+    assert_eq!(released["task_id"], pending["task_id"]);
+    let (status, retry) = request_protocol(&app, "POST", &path, report.clone(), PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{}", retry["reason"]);
+    assert_eq!(retry, released);
+    assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, history);
+    let mut poll = poll_request("replay-reader", "flag-refused-reader");
+    poll["timeout_seconds"] = json!(0);
+    let (status, answer) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll", poll, PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{}", answer["reason"]);
+    assert!(answer["task"].is_null());
+
+    let new = register(&app, "replay-reader", true).await;
+    assert_ne!(reader["registration_token"], new["registration_token"]);
+    let recovered = claim(&app, poll_request("replay-reader", "flag-compatible-reader")).await;
+    assert_eq!(recovered["task_id"], pending["task_id"]);
+    assert_eq!(recovered["workflow_task_turn"], pending["workflow_task_turn"]);
+    assert_eq!(recovered[EFFECTIVE], pending[EFFECTIVE]);
+    assert_eq!(recovered["workflow_task_attempt"].as_i64().unwrap(), pending["workflow_task_attempt"].as_i64().unwrap() + 1);
+
+    let (status, lost) = request_protocol(&app, "POST", &path, report, PROTOCOL).await;
+    assert_eq!((status, lost["reason"].as_str()), (StatusCode::CONFLICT, Some("worker_registration_lost_authority")));
+    assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, history);
+    let complete = completion(&recovered, json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}]));
+    let (status, done) = request_protocol(&app, "POST", &complete_path(&recovered), complete, PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{}", done["reason"]);
+    assert_eq!(done["run_status"], "completed");
+    let completed = export(&app, "unsupported-flag-release", &run).await;
+    for task in completed["tasks"].as_array().unwrap() {
+        assert!(task["payload"].get("_server_sdk_behavior_flag_refusals").is_none());
+        assert!(task["payload"].get("_server_sdk_behavior_flag_claim_incarnation").is_none());
+    }
+    drop(app);
+    runtime.close().await;
+    database.remove().await;
+}

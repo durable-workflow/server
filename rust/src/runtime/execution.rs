@@ -2366,6 +2366,7 @@ impl Runtime {
     }
     delegate!(task_history(task_id: &str, body: Value, pages: super::history_pages::HistoryPages, protocol: &str) -> Result<Value>);
     delegate!(release_unsupported_workflow_patch(task_id: &str, body: Value) -> Result<Value>);
+    delegate!(release_unsupported_sdk_behavior_flag(task_id: &str, body: Value) -> Result<Value>);
     pub(crate) async fn fail_workflow_task(&self, task_id: &str, body: Value) -> Result<Value> {
         let codec = self.transition_codec.clone();
         // Of the failures, only a waiting acknowledgement applies the task's

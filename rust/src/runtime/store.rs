@@ -3590,8 +3590,9 @@ where
                 return Ok(None);
             }
             if self.workflow_turn_mode.sdk_behavior_flags_fixture()
-                && !super::sdk_behavior_flags::reader_supported(&manifest)
                 && Self::has_sdk_behavior_activation_through(connection, &run_id, DB::number(run, "last_history_sequence")?).await?
+                && (!super::sdk_behavior_flags::reader_supported(&manifest)
+                    || !self.flag_reader_may_claim(connection, task_payload, &DB::string(worker, "worker_id")?).await?)
             {
                 return Ok(None);
             }
@@ -3989,7 +3990,7 @@ where
                         self.bind_staged_patch_claim(tx, &mut task_payload, &manifest, worker_id).await?;
                         if self.workflow_turn_mode.sdk_behavior_flags_fixture() {
                             let effective = Self::effective_sdk_behavior_flags(tx, &run_id, &turn).await?;
-                            task_payload[super::sdk_behavior_flags::CLAIM_EFFECTIVE] = json!(effective);
+                            self.bind_sdk_behavior_flag_reader(tx, &mut task_payload, worker_id, &effective).await?;
                         }
                         Some((turn, snapshot, cursor_key))
                     }
@@ -4611,7 +4612,7 @@ where
     /// shaped as `waiting_for_history` (Server #794). Completions, failures
     /// and history waits all use it. A run still inside its deadlines gets its
     /// transaction back unchanged.
-    async fn close_expired_run(
+    pub(super) async fn close_expired_run(
         &self,
         mut tx: Transaction<'static, DB>,
         run: &DB::Row,
