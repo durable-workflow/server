@@ -56,7 +56,7 @@ export function checkAdmission(fixture, observation, workflowId) {
     assert.ok(cluster.server_capabilities && typeof cluster.server_capabilities === 'object', 'original advertised capabilities');
     const {
       workflow_task_turns: turns, staged_workflow_patches: patches, plain_child_turn_inputs: childInputs,
-      grouped_workflow_turn_inputs: groupInputs,
+      grouped_workflow_turn_inputs: groupInputs, sdk_behavior_flags_reader: flagReader,
       ...baselineCapabilities
     } = cluster.server_capabilities;
     assert.deepStrictEqual(patches, turns, 'cluster advertises both workflow turn capabilities together');
@@ -71,6 +71,10 @@ export function checkAdmission(fixture, observation, workflowId) {
     if (groupInputs !== undefined) {
       assert.deepStrictEqual(groupInputs, turnDescriptor, 'grouped input capability descriptor');
       assert.deepStrictEqual(turns, turnDescriptor, 'grouped inputs require workflow turns');
+    }
+    if (flagReader !== undefined) {
+      assert.deepStrictEqual(flagReader, turnDescriptor, 'SDK behavior flag reader capability descriptor');
+      assert.deepStrictEqual(turns, turnDescriptor, 'SDK behavior flag readers require workflow turns');
     }
     for (const [index, expected] of definition.requests.entries()) {
       const receipt = state.requests[index];
