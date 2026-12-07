@@ -19,6 +19,11 @@ use super::http_request_metrics::{self, HttpRequestMetrics};
 use super::runtime_credentials::Principal;
 use super::{Result, Runtime, cancellation::TerminalCommand, refuse, store::capabilities};
 
+#[cfg(test)]
+use super::avro_json_ingress::SignalBody;
+#[cfg(not(test))]
+type SignalBody = Json<super::memo_json::StartBody>;
+
 #[derive(Clone)]
 pub(super) struct AuthenticatedPrincipal {
     pub(super) principal: super::runtime_credentials::Principal,
@@ -1948,8 +1953,9 @@ async fn signal_current(
     Extension(runtime): Extension<Runtime>,
     request: CommandRequest,
     Path((workflow_id, name)): Path<(String, String)>,
-    Json(super::memo_json::StartBody(mut body)): Json<super::memo_json::StartBody>,
+    body: SignalBody,
 ) -> Result<(StatusCode, Json<Value>)> {
+    let super::memo_json::StartBody(mut body) = body.0;
     let trace_parent = runtime.take_command_trace_parent(&mut body);
     let context = signal_context(&request, &body, &workflow_id, &name);
     let response = runtime
