@@ -206,6 +206,8 @@ mod prometheus_metrics;
 
 #[path = "execution/activity_deadlines.rs"]
 mod activity_deadlines;
+#[path = "execution/avro_json_activity_poll.rs"]
+mod avro_json_activity_poll;
 
 #[path = "execution/lock_free_waiting.rs"]
 mod lock_free_waiting;

@@ -9,9 +9,14 @@ use serde_json::{Map, Value, value::RawValue};
 use std::{io, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 
-// The activity-poll adapter is disabled until registration and rollout review.
+// Registration opt-in for the default-off activity-poll response projection.
 pub(super) const CAPABILITY: &str = "avro_json_activity_arguments_v1";
 const AUTHORITY_TIMEOUT: Duration = Duration::from_millis(100);
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static AFTER_ENCODE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Budget {
@@ -155,6 +160,11 @@ store_methods! {
             render(&response, claim.blob, budget)
         }).await.ok()??;
 
+        #[cfg(test)]
+        if let Ok((encoded, resume)) = AFTER_ENCODE.try_with(Clone::clone) {
+            encoded.notify_one();
+            resume.notified().await;
+        }
         // Re-read authority after encoding, before returning projected bytes.
         matches!(live().await, Ok(Ok(true))).then_some(projected)
     }
@@ -497,6 +507,28 @@ mod tests {
             response(&allowed_namespace, &first, Some(&original), TEST_BUDGET).await,
             binary
         );
+
+        for (change, restore) in [
+            (
+                "UPDATE workflow_worker_registrations SET last_heartbeat_at='2000-01-01 00:00:00'",
+                "UPDATE workflow_worker_registrations SET last_heartbeat_at=CURRENT_TIMESTAMP",
+            ),
+            (
+                "UPDATE workflow_worker_registrations SET task_queue='changed'",
+                "UPDATE workflow_worker_registrations SET task_queue='egress'",
+            ),
+            (
+                "UPDATE dw_worker_registration_incarnations SET status='deregistered',finished_at=CURRENT_TIMESTAMP,recovered_workflow_task_count=0",
+                "UPDATE dw_worker_registration_incarnations SET status='active',finished_at=NULL,recovered_workflow_task_count=NULL",
+            ),
+        ] {
+            sqlx::query(change).execute(&store.pool).await.unwrap();
+            assert_eq!(
+                response(&store, &first, Some(&original), TEST_BUDGET).await,
+                binary
+            );
+            sqlx::query(restore).execute(&store.pool).await.unwrap();
+        }
 
         let replacement = register(&store, true, true).await;
         assert!(original != replacement);
