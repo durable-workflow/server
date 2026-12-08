@@ -8,13 +8,18 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 async fn request(app: &Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    let plane = if path.starts_with("/api/worker/") {
+        ("x-durable-workflow-protocol-version", "1.19")
+    } else {
+        ("x-durable-workflow-control-plane-version", "2")
+    };
     let request = Request::builder()
         .method(method)
         .uri(path)
+        .header(plane.0, plane.1)
         .header("authorization", "Bearer test-token")
         .header("content-type", "application/json")
         .header("x-namespace", "default")
-        .header("x-durable-workflow-protocol-version", "1.19")
         .body(Body::from(body.to_string()))
         .unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
@@ -102,6 +107,23 @@ async fn every_worker_proves_its_registration_by_default() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Worker sessions are leases too: the default requires the token there.
+    let session = json!({"worker_id": "default-required-worker", "session_id": "default-required-session"});
+    let (status, body) = request(&app, "POST", "/api/worker/sessions", session.clone()).await;
+    assert_eq!(
+        (status, body["reason"].as_str()),
+        (StatusCode::CONFLICT, Some("stale_worker_registration")),
+        "{body}"
+    );
+    let mut proven = session;
+    proven["registration_token"] = json!(token);
+    let (_, body) = request(&app, "POST", "/api/worker/sessions", proven).await;
+    assert_ne!(body["reason"].as_str(), Some("stale_worker_registration"), "{body}");
+
+    // An administrator removes a worker without the worker's token.
+    let (status, body) = request(&app, "DELETE", "/api/workers/default-required-worker", Value::Null).await;
+    assert_eq!((status, body["outcome"].as_str()), (StatusCode::OK, Some("deregistered")), "{body}");
 
     runtime.close().await;
 }

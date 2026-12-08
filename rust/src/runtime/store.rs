@@ -2772,11 +2772,22 @@ where
         )
     }
 
+    /// The worker-plane unfenced deregistration.
     pub(crate) async fn deregister(&self, worker_id: &str) -> Result<Value> {
+        self.remove_registration(worker_id, false).await
+    }
+
+    /// An administrator's removal (`DELETE /api/workers/{worker_id}`). The
+    /// admin role is the authority, so it needs no worker's registration token.
+    pub(crate) async fn remove_worker(&self, worker_id: &str) -> Result<Value> {
+        self.remove_registration(worker_id, true).await
+    }
+
+    async fn remove_registration(&self, worker_id: &str, administrator: bool) -> Result<Value> {
         let mut tx = self.begin().await?;
         // A worker whose requests carry its registration token is released
         // only through the fenced route that checks it.
-        if Self::lease_credential_required(
+        if !administrator && Self::lease_credential_required(
             &mut tx,
             self.namespace.as_ref(),
             worker_id,

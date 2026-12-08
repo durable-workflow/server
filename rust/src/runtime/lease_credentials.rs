@@ -158,7 +158,6 @@ where
         let presented = body
             .get("registration_token")
             .and_then(Value::as_str)
-            .map(str::trim)
             .filter(|token| !token.is_empty());
         let Some(presented) = presented else {
             return if Self::lease_credential_required(tx, namespace, lease_owner, policy).await? {

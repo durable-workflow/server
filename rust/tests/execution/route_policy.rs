@@ -22,6 +22,11 @@ fn registered_routes() -> BTreeSet<(String, String)> {
         .collect::<Vec<_>>()
         .join(" ");
     let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    // The inventory reads `.route(...)` calls only; a nested, merged or
+    // service-mounted router would register routes this test cannot see.
+    for unseen in [".nest(", ".nest_service(", ".merge(", ".route_service("] {
+        assert!(!flat.contains(unseen), "router() uses {unseen}; extend registered_routes() before adding it");
+    }
     let path = regex_lite::Regex::new(r#"^ ?"([^"]+)""#).unwrap();
     let method = regex_lite::Regex::new(r"(?:^|[.( ]|::)(get|post|put|patch|delete)\(").unwrap();
     let mut routes = BTreeSet::new();
@@ -95,5 +100,5 @@ fn lease_proofs_are_declared_only_on_worker_routes() {
             assert_eq!(row["roles"], serde_json::json!(["worker"]), "{}", row["path"]);
         }
     }
-    assert_eq!(proven, 22, "reviewed lease-proof route count changed");
+    assert_eq!(proven, 27, "reviewed lease-proof route count changed");
 }

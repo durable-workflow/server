@@ -140,7 +140,7 @@ fn check_link(link: &Value, answer: &Value, admitted: &Value, traceparent: &str)
 async fn command_links_follow_only_the_retained_applying_claim() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("command-links.sqlite");
-    let runtime = Runtime::open(path.to_str().unwrap(), "test-token".into()).await.unwrap();
+    let runtime = Runtime::open_with_worker_lease_credential(path.to_str().unwrap(), "test-token".into(), WorkerLeaseCredential::Declared).await.unwrap();
     let app = router(runtime.clone());
     let mut connection = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(path).read_only(true)).await.unwrap();
     let original_token = register(&app, QUEUE).await;

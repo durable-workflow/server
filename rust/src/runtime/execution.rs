@@ -2389,6 +2389,7 @@ impl Runtime {
         }
     }
     delegate!(deregister(worker_id: &str) -> Result<Value>);
+    delegate!(remove_worker(worker_id: &str) -> Result<Value>);
     pub(crate) async fn deregister_fenced(&self, worker_id: &str, body: Value) -> Result<Value> {
         let codec = self.transition_codec.clone();
         match &*self.storage {
@@ -2714,7 +2715,8 @@ impl Runtime {
         let commands = json!({"lease_owner": body["lease_owner"], "workflow_task_attempt": 1, "commands": continuation.commands});
         self.check_command_payloads(&commands).await?;
         let command_external = self.prepare_command_payloads(&commands).await?;
-        let commands = super::completion_rules::canonical_payloads(commands)?;
+        let mut commands = super::completion_rules::canonical_payloads(commands)?;
+        carry_lease_credential(&body, &mut commands);
         match &*self.storage {
             Storage::Sqlite(store) => store.complete_activity_continuation(task_id, body, continuation, external, result,
                 commands, command_external, self.transition_codec.clone(), worker, polling, self.structural).await,
@@ -2747,6 +2749,7 @@ impl Runtime {
         if let Some(poll) = body.get("activity_poll") {
             commands["activity_poll"] = poll.clone();
         }
+        carry_lease_credential(&body, &mut commands);
         match &*self.storage {
             Storage::Sqlite(store) => store.complete_activity_continuation_v2(task_id, body, continuation, external, result,
                 commands, command_external, self.transition_codec.clone(), worker, polling, self.structural).await,
@@ -3160,5 +3163,15 @@ async fn task_offer_replay_survives_heartbeat_and_fences_reregistration() {
         assert_eq!(stale, json!({"task":null,"poll_status":"stale_worker_registration",
             "reason":"worker_registration_lost_authority"}), "process={with_process}");
         runtime.close().await;
+    }
+}
+
+/// An activity continuation completes the workflow task inside the same
+/// request, and that nested completion proves the same lease owner. Carry the
+/// caller's registration token so the nested lease check sees the credential
+/// the outer activity request presented.
+fn carry_lease_credential(body: &Value, commands: &mut Value) {
+    if let Some(token) = body.get("registration_token") {
+        commands["registration_token"] = token.clone();
     }
 }

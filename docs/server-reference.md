@@ -1509,14 +1509,19 @@ namespace, so they do not prove that a request comes from the lease holder.
 A worker that declares the `lease_registration_token` capability when it
 registers sends the `registration_token` that registration returned with
 every lease request: workflow-task complete, fail, heartbeat and history;
-activity complete, fail, heartbeat, renew-lease, acknowledge-cancellation and
-continuation complete; cancellation scopes and deliver-cancellation; query
-complete and fail; and update-validation approve and reject. A missing or
-stale token is refused with `409 lease_credential_mismatch`, and such a
-worker is deregistered only through
-`POST /api/worker/registrations/{worker_id}/deregister`. Its fleet heartbeat
-(`POST /api/worker/heartbeat`) carries the same token, so no other caller can
-keep a stopped worker listed as active.
+activity complete, fail, heartbeat, renew-lease, acknowledge-cancellation,
+continuation history and continuation complete; cancellation scopes and
+deliver-cancellation; query complete and fail; and update-validation approve
+and reject. A missing or stale token is refused with
+`409 lease_credential_mismatch`, and such a worker deregisters itself only
+through `POST /api/worker/registrations/{worker_id}/deregister`. Its fleet
+heartbeat (`POST /api/worker/heartbeat`) carries the same token, so no other
+caller can keep a stopped worker listed as active. Worker-session create,
+heartbeat and close carry it too; a session request without it is refused with
+`409 stale_worker_registration`. An activity continuation completes its
+workflow task with the token the activity request carried. An administrator
+can still remove any worker with `DELETE /api/workers/{workerId}`, which needs
+no worker's token.
 This proof applies to every worker by default. Upgrade workers before upgrading
 the Server. `DW_WORKER_LEASE_CREDENTIAL=declared` is an explicit, temporary
 compatibility opt-down that requires the token only from declaring workers;
@@ -1524,7 +1529,12 @@ non-declaring workers retain the cross-worker authorization exposure while it
 is selected.
 
 Registering again rotates the token and releases the replaced registration's
-leases. Registration, fenced deregistration and every lease request are
+leases. Registration itself needs only a worker credential for the namespace,
+so a caller holding one can replace a registration with the same worker ID.
+That interrupts the replaced worker's in-flight work, which returns to its
+queue, but it cannot complete that work with the replaced worker's token. Give
+each deployment its own namespace or runtime credential where workers must not
+be able to interrupt one another. Registration, fenced deregistration and every lease request are
 serialized transitions: the token is read in the same transaction that
 changes the lease, under the store-wide transition lock (`BEGIN IMMEDIATE` on
 SQLite, a PostgreSQL transaction advisory lock, and a `FOR UPDATE` read of the

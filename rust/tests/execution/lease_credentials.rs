@@ -179,3 +179,106 @@ async fn a_declaring_worker_proves_its_heartbeat_with_its_registration_token() {
     runtime.close().await;
     database.remove().await;
 }
+
+async fn poll_with_token(app: &Router, worker: &str, kind: &str, token: &str) -> Value {
+    let (status, body) = request(app, "POST", &format!("/api/worker/{kind}-tasks/poll"),
+        json!({"worker_id":worker,"task_queue":"test","timeout_seconds":0,"registration_token":token})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["task"].clone()
+}
+
+/// Registers a declaring worker that runs workflows and activities, then
+/// leases one activity task to it.
+async fn declaring_activity_lease(app: &Router, worker: &str, workflow: &str) -> (String, Value) {
+    let (status, body) = request(app, "POST", "/api/worker/register",
+        json!({"worker_id":worker,"task_queue":"test","runtime":"php","supported_workflow_types":["echo"],
+            "supported_activity_types":["activity"],"capabilities":["lease_registration_token"]})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let token = body["registration_token"].as_str().expect("registration token").to_owned();
+    start(app, workflow).await;
+    let task = poll_with_token(app, worker, "workflow", &token).await;
+    let schedule = completion(&task, json!([{"type":"schedule_activity","activity_type":"activity","arguments":envelope(Payload::Array(vec![]))}]));
+    let (status, body) = request(app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
+        with_token(schedule, Some(&token))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let activity = poll_with_token(app, worker, "activity", &token).await;
+    assert_eq!(activity["lease_owner"], worker, "{activity}");
+    (token, activity)
+}
+
+#[tokio::test]
+async fn a_declaring_worker_proves_activity_continuation_history_and_completion() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let (token, activity) = declaring_activity_lease(&app, "continuing-worker", "keyed-continuation").await;
+    let task_id = activity["task_id"].as_str().unwrap();
+    let lease = json!({"lease_owner":"continuing-worker","activity_attempt_id":activity["activity_attempt_id"]});
+    let history_path = format!("/api/worker/activity-tasks/{task_id}/continuation/history");
+
+    // The run's history is not readable with the public lease identifiers alone.
+    for presented in [None, Some("0123456789abcdef0123456789abcdef")] {
+        let (status, body) = request(&app, "POST", &history_path, with_token(lease.clone(), presented)).await;
+        assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some("lease_credential_mismatch")), "{body}");
+        assert!(body.get("history_events").is_none(), "{body}");
+    }
+    let (status, history) = request(&app, "POST", &history_path, with_token(lease.clone(), Some(&token))).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+
+    // The continuation completes the workflow task inside the same request;
+    // the token the activity request carries proves that nested lease too.
+    let mut body = with_token(lease, Some(&token));
+    body["result"] = envelope(Payload::Long(7));
+    body["workflow_poll"] = json!({"worker_id":"continuing-worker","task_queue":"test","poll_request_id":"keyed-continuation-poll","timeout_seconds":0});
+    body["continuation"] = json!({"version":1,"history_through_sequence":history["history_through_sequence"],
+        "history_last_event_id":history["history_last_event_id"],
+        "commands":[{"type":"complete_workflow","result":envelope(Payload::Long(7))}]});
+    let (status, done) = request(&app, "POST", &format!("/api/worker/activity-tasks/{task_id}/continuation/complete"), body).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_ne!(done["reason"], "lease_credential_mismatch", "{done}");
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn activity_lease_requests_refuse_a_missing_or_wrong_registration_token() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let (token, activity) = declaring_activity_lease(&app, "exact-worker", "exact-token").await;
+    let task_id = activity["task_id"].as_str().unwrap();
+    let lease = json!({"lease_owner":"exact-worker","activity_attempt_id":activity["activity_attempt_id"]});
+    let wrong = "0123456789abcdef0123456789abcdef";
+    for (action, presented) in [("heartbeat", None), ("heartbeat", Some(wrong)), ("renew-lease", None), ("renew-lease", Some(wrong))] {
+        let (status, body) = request(&app, "POST", &format!("/api/worker/activity-tasks/{task_id}/{action}"),
+            with_token(lease.clone(), presented)).await;
+        assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some("lease_credential_mismatch")), "{action}: {body}");
+    }
+    let (status, body) = request(&app, "POST", &format!("/api/worker/activity-tasks/{task_id}/heartbeat"),
+        with_token(lease.clone(), Some(&token))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut complete = with_token(lease, Some(&token));
+    complete["result"] = envelope(Payload::Long(1));
+    let (status, body) = request(&app, "POST", &format!("/api/worker/activity-tasks/{task_id}/complete"), complete).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn an_administrator_removes_a_declaring_worker_without_its_token() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    register_with(&app, "removed-worker", json!(["lease_registration_token"])).await;
+    // The worker plane's unfenced route still refuses a declaring worker.
+    let (status, body) = request(&app, "DELETE", "/api/worker/registrations/removed-worker", Value::Null).await;
+    assert_eq!((status, body["reason"].as_str()),
+        (StatusCode::CONFLICT, Some("worker_deregistration_requires_registration_token")), "{body}");
+    let (status, body) = request(&app, "DELETE", "/api/workers/removed-worker", Value::Null).await;
+    assert_eq!((status, body["outcome"].as_str()), (StatusCode::OK, Some("deregistered")), "{body}");
+    let (status, body) = request(&app, "DELETE", "/api/workers/never-registered", Value::Null).await;
+    assert_eq!((status, body["reason"].as_str()), (StatusCode::NOT_FOUND, Some("worker_not_found")), "{body}");
+    runtime.close().await;
+    database.remove().await;
+}

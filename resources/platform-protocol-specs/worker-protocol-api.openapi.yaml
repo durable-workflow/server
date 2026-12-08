@@ -1513,6 +1513,8 @@ paths:
               additionalProperties: true
               required: [lease_owner, activity_attempt_id]
               properties:
+                registration_token:
+                  $ref: "#/components/schemas/LeaseRegistrationToken"
                 lease_owner: { type: string, minLength: 1 }
                 activity_attempt_id: { type: string, minLength: 1 }
       responses:
