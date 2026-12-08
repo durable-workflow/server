@@ -51,7 +51,7 @@ for target in php native; do
     database=/state/database.sqlite
     if test "$target" = php; then touch "$state/php/database.sqlite"; chmod 0666 "$state/php/database.sqlite"; fi
   fi
-  configuration=("${db[@]}" -e DB_DATABASE="$database" -e DW_AUTH_TOKEN=external-fixture-token)
+  configuration=("${db[@]}" -e DB_DATABASE="$database" -e DW_WORKER_LEASE_CREDENTIAL=declared -e DW_AUTH_TOKEN=external-fixture-token)
   mount=(-v "$PWD/$state/$target:/state")
   if test "$target" = php; then
     docker run --rm --user=1000:1000 --cpus=1 --memory=512m --memory-swap=512m --network "$RESOURCE_SCOPE" \

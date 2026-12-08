@@ -82,7 +82,7 @@ for target in php embedded; do
   mode=service
   if test "$target" = embedded; then mode=embedded; fi
   docker run --name "$resource-bootstrap-$target" "${limits[@]}" --network "$RESOURCE_SCOPE" "${database[@]}" -e DB_DATABASE="$db" \
-    -e DW_MODE="$mode" -e CACHE_STORE=file -e QUEUE_CONNECTION=database -e DW_AUTH_TOKEN=parity-test-token \
+    -e DW_MODE="$mode" -e CACHE_STORE=file -e QUEUE_CONNECTION=database -e DW_WORKER_LEASE_CREDENTIAL=declared -e DW_AUTH_TOKEN=parity-test-token \
     "$image" php artisan server:bootstrap --force > "$evidence/$target-bootstrap.txt" 2>&1
 done
 php_db="$php_database"
@@ -93,7 +93,7 @@ if test "$backend" = sqlite; then
 fi
 docker run -d --name "$resource-server" "${limits[@]}" --network "$RESOURCE_SCOPE" \
   --network-alias "$php_alias" "${database[@]}" -e DB_DATABASE="$php_db" \
-  -e CACHE_STORE=file -e QUEUE_CONNECTION=database -e DW_AUTH_TOKEN=parity-test-token "$image" \
+  -e CACHE_STORE=file -e QUEUE_CONNECTION=database -e DW_WORKER_LEASE_CREDENTIAL=declared -e DW_AUTH_TOKEN=parity-test-token "$image" \
   > "$evidence/server-id.txt"
 ready=0
 for attempt in $(seq 1 30); do

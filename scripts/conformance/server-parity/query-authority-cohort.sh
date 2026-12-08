@@ -53,7 +53,7 @@ for target in php native; do
     if test "$target" = php; then touch "$state/php/database.sqlite"; chmod 0666 "$state/php/database.sqlite"; fi
   fi
   configuration=("${db[@]}" -e DB_DATABASE="$database" -e DW_AUTH_DRIVER=token \
-    -e DW_AUTH_TOKEN=query-authority-fixture-token -e DW_QUERY_TASK_TIMEOUT=4)
+    -e DW_WORKER_LEASE_CREDENTIAL=declared -e DW_AUTH_TOKEN=query-authority-fixture-token -e DW_QUERY_TASK_TIMEOUT=4)
   mount=(-v "$PWD/$state/$target:/state")
   if test "$target" = php; then
     php_runtime=(-e APP_ENV=testing -e APP_DEBUG=false -e CACHE_STORE=file -e QUEUE_CONNECTION=database \

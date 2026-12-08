@@ -11,7 +11,7 @@ backend="$1"
 image=$(jq -r '.server.images["linux/amd64"] | sub("^durableworkflow/server@"; "ghcr.io/durable-workflow/server@")' tests/Fixtures/ServerParityBaselines/php-2.11.8.json)
 rust_image=mirror.gcr.io/library/rust@sha256:ba81bc3eaa4422af576c0262515d96b0111a628a6ccc2c86557cf55c9a4bbee0
 fixture=tests/Fixtures/ServerParityProfiles/role-tokens/admission-role-tokens.json
-credentials=(-e DW_AUTH_TOKEN=parity-role-legacy -e DW_WORKER_TOKEN=parity-role-worker
+credentials=(-e DW_WORKER_LEASE_CREDENTIAL=declared -e DW_AUTH_TOKEN=parity-role-legacy -e DW_WORKER_TOKEN=parity-role-worker
   -e DW_OPERATOR_TOKEN=parity-role-operator -e DW_ADMIN_TOKEN=parity-role-admin)
 recorder=(-e DW_PARITY_TOKEN=parity-role-legacy -e DW_PARITY_WORKER_TOKEN=parity-role-worker
   -e DW_PARITY_OPERATOR_TOKEN=parity-role-operator -e DW_PARITY_ADMIN_TOKEN=parity-role-admin)
@@ -48,7 +48,7 @@ for setting in DW_AUTH_DRIVER=signature DW_AUTH_DRIVER= DW_PRINCIPAL_TOKENS=[] D
   configuration_case=$((configuration_case + 1))
   key="${setting%%=*}"
   if docker run --rm --user=1000:1000 --network=none --entrypoint /target/debug/durable-workflow-server \
-    -v "$PWD/rust-target:/target:ro" -e DW_RUST_EXPERIMENTAL=1 -e DW_AUTH_TOKEN=parity-role-legacy \
+    -v "$PWD/rust-target:/target:ro" -e DW_RUST_EXPERIMENTAL=1 -e DW_WORKER_LEASE_CREDENTIAL=declared -e DW_AUTH_TOKEN=parity-role-legacy \
     -e "$setting" "$rust_image" > "parity-evidence/roles-unqualified-$configuration_case-$key.txt" 2>&1; then
     exit 1
   fi

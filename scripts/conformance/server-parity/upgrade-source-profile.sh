@@ -59,7 +59,7 @@ printf '%s\n' "$RESOURCE_SCOPE" > "$evidence/database-owned.txt"
 # Every backend also takes over a copy and resumes the originals, so the
 # timer is short.
 timer_seconds=60
-configuration=("${admin[@]}" -e DB_DATABASE="$database" -e DW_AUTH_TOKEN=upgrade-fixture-token
+configuration=("${admin[@]}" -e DB_DATABASE="$database" -e DW_WORKER_LEASE_CREDENTIAL=declared -e DW_AUTH_TOKEN=upgrade-fixture-token
   -e CACHE_STORE=file -e QUEUE_CONNECTION=database)
 php_run() {
   docker run --rm --name "$resource-control" --user=1000:1000 --cpus=1 --memory=512m --memory-swap=512m \
@@ -277,7 +277,7 @@ if (( ${#target[@]} )); then
     and .stored_representation_compatibility_verified==false' "$evidence/takeover.json" >/dev/null
   docker run -d --name "$resource-native" --network "$RESOURCE_SCOPE" --network-alias parity-upgrade-native \
     --user=1000:1000 --cpus=1 --memory=512m --memory-swap=512m -e DW_RUST_EXPERIMENTAL=1 \
-    -e DW_BIND_ADDRESS=0.0.0.0:8080 -e DW_AUTH_DRIVER=token -e DW_AUTH_TOKEN=upgrade-fixture-token \
+    -e DW_BIND_ADDRESS=0.0.0.0:8080 -e DW_AUTH_DRIVER=token -e DW_WORKER_LEASE_CREDENTIAL=declared -e DW_AUTH_TOKEN=upgrade-fixture-token \
     "${target[@]}" -v "$PWD/$state:/state" -v "$PWD/rust-target:/target:ro" \
     --entrypoint /target/debug/durable-workflow-server "$rust_image" > "$evidence/native-container.txt"
   ready=0
@@ -298,7 +298,7 @@ if (( ${#target[@]} )); then
     and .lease.events[-1]=="WorkflowCompleted"' "$evidence/resume.json" >/dev/null
   docker stop --signal SIGTERM --time 10 "$resource-native" >/dev/null
   if docker run --rm --name "$resource-control" --user=1000:1000 --cpus=1 --memory=512m --memory-swap=512m \
-    --network "$target_network" "${target[@]}" -e DW_AUTH_TOKEN=upgrade-fixture-token \
+    --network "$target_network" "${target[@]}" -e DW_WORKER_LEASE_CREDENTIAL=declared -e DW_AUTH_TOKEN=upgrade-fixture-token \
     -e CACHE_STORE=file -e QUEUE_CONNECTION=database -v "$PWD/$state:/state" --entrypoint php "$image" \
     artisan server:assert-php-database > "$evidence/php-refusal.txt" 2>&1; then exit 1; fi
   grep -q php_database_refused "$evidence/php-refusal.txt"

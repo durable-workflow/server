@@ -127,7 +127,7 @@ if test "$connection" = mysql || test "$connection" = mariadb; then
 fi
 docker run -d --name "$native_server" --user="$(id -u):$(id -g)" --cpus=1 --memory=512m --memory-swap=512m \
   --network "$scope" --network-alias codec-native --entrypoint /bin-owned/server \
-  -v "$binary:/bin-owned:ro" -e DW_RUST_EXPERIMENTAL=1 -e DW_AUTH_TOKEN=parity-test-token \
+  -v "$binary:/bin-owned:ro" -e DW_RUST_EXPERIMENTAL=1 -e DW_WORKER_LEASE_CREDENTIAL=declared -e DW_AUTH_TOKEN=parity-test-token \
   -e DW_BIND_ADDRESS=0.0.0.0:8080 "${env_args[@]}" "$runtime" > "$output/server-container.txt"
 # Startup is checked before any original is admitted. It never rebases an
 # activity, call or cleanup budget, and never retries a failed workload.

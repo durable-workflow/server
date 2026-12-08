@@ -50,7 +50,7 @@ case "$backend" in
   sqlite) test ! -e "$state/php.sqlite"; touch "$state/php.sqlite"; chmod 0666 "$state/php.sqlite" ;;
 esac
 printf '%s\n' "$RESOURCE_SCOPE" > "$evidence/php-database-owned.txt"
-engine=(-e CACHE_STORE=file -e QUEUE_CONNECTION=database -e DW_AUTH_TOKEN=parity-test-token
+engine=(-e CACHE_STORE=file -e QUEUE_CONNECTION=database -e DW_WORKER_LEASE_CREDENTIAL=declared -e DW_AUTH_TOKEN=parity-test-token
   -e DW_SERVER_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=)
 docker run --rm --user=1000:1000 --cpus=1 --memory=512m --memory-swap=512m --network "$RESOURCE_SCOPE" --entrypoint php "${database[@]}" "${engine[@]}" "$image" artisan server:bootstrap --force > "$evidence/php-bootstrap.txt"
 docker run -d --name "$resource-php" --user=1000:1000 --cpus=1 --memory=512m --memory-swap=512m --network "$RESOURCE_SCOPE" --network-alias parity-corrected-php "${database[@]}" "${engine[@]}" "$image" > "$evidence/php-container.txt"
