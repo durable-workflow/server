@@ -196,6 +196,7 @@ impl SelectionHistory {
         if matches!(
             event,
             "ActivityCompleted"
+                | "ActivityFailed"
                 | "ActivityTimedOut"
                 | "TimerFired"
                 | "TimerCancelled"
@@ -211,7 +212,7 @@ impl SelectionHistory {
             if !group.resolved {
                 if !matches!(
                     event,
-                    "ActivityCompleted" | "ActivityTimedOut" | "TimerFired"
+                    "ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut" | "TimerFired"
                         | "ChildRunCompleted" | "ChildRunFailed" | "ChildRunCancelled"
                         | "ChildRunTerminated" | "SignalApplied" | "ConditionWaitSatisfied"
                 ) {

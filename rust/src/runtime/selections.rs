@@ -374,7 +374,7 @@ pub(super) fn merge(payload: &mut Value, metadata: &Value) {
 
 pub(super) fn outcome(event_type: &str) -> &'static str {
     match event_type {
-        "ActivityTimedOut" | "ChildRunFailed" | "ChildRunCancelled" | "ChildRunTerminated" => "failed",
+        "ActivityFailed" | "ActivityTimedOut" | "ChildRunFailed" | "ChildRunCancelled" | "ChildRunTerminated" => "failed",
         _ => "completed",
     }
 }

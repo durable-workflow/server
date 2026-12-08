@@ -460,15 +460,7 @@ where
             &activity,
             "parallel_group_path",
         )?)?;
-        if super::selections::is_selection(&metadata) {
-            // The bounded selection contract covers successful member
-            // resolution. Failed/retrying members need a separate fixture;
-            // preserve this attempt rather than recording a false winner.
-            return Err(refuse(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "development_selection_activity_failure_unqualified",
-            ));
-        }
+        let selection_member = super::selections::is_selection(&metadata);
         let policy = DB::optional_document_row(&activity, "retry_policy")?.unwrap_or(Value::Null);
         super::activity_deadlines::validate_policy(&policy)?;
         let max = policy["max_attempts"].as_i64().unwrap_or(1);
@@ -554,11 +546,25 @@ where
                 None,
             )
             .await?;
+            let won_selection = selection_member
+                && !run_closed
+                && Self::resolve_selection(
+                    &mut tx,
+                    &run_id,
+                    &metadata,
+                    "activity",
+                    &activity_id,
+                    "ActivityFailed",
+                )
+                .await?;
             let host = super::standalone_activities::HostClose::Failed {
                 payload: super::standalone_activities::failed_payload(&failed_event, &activity_id),
                 closed_reason: "failed",
             };
-            let next = if run_closed || Self::close_standalone_host(&mut tx, &run_id, host).await? {
+            let next = if run_closed
+                || Self::close_standalone_host(&mut tx, &run_id, host).await?
+                || (selection_member && !won_selection)
+            {
                 None
             } else {
                 Self::selection_resume(
