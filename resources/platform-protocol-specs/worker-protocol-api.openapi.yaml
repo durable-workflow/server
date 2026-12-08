@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "90"
+  version: "91"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -342,7 +342,7 @@ x-durable-workflow-workflow-memo-update-contract:
   sdk_storage_drivers: false
   published_artifact_conformance:
     worker_languages: [php, python, rust]
-    runtime_targets: [standalone_server, managed_cloud]
+    runtime_targets: [standalone_server]
     required_observations:
       - capability_discovered
       - memo_update_completed

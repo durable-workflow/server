@@ -667,7 +667,7 @@ class WorkerProtocolOpenApiContractTest extends TestCase
             $contract['published_artifact_conformance']['worker_languages'],
         );
         $this->assertSame(
-            ['standalone_server', 'managed_cloud'],
+            ['standalone_server'],
             $contract['published_artifact_conformance']['runtime_targets'],
         );
 
