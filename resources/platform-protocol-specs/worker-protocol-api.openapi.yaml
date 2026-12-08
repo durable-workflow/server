@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "88"
+  version: "89"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -4243,6 +4243,24 @@ components:
             required: [entries]
             properties:
               entries: { $ref: "#/components/schemas/MemoEntriesPayloadEnvelope" }
+        - if:
+            properties:
+              type: { const: cancel_selection_operation }
+            required: [type]
+          then:
+            description: Cancels the exact losing activity or timer of a recorded two-member Native selection. A terminal loser keeps its existing outcome. A successful cancellation records SelectionOperationCancelled on the applying workflow task.
+            required: [selection_group_id, member_key, member_index, member_base_sequence, member_size, operation_kind, operation_identity]
+            properties:
+              selection_group_id: { type: string, pattern: "^select-calls:[1-9][0-9]*:2$" }
+              member_key:
+                oneOf:
+                  - { type: string, minLength: 1 }
+                  - { type: integer, minimum: 0 }
+              member_index: { type: integer, enum: [0, 1] }
+              member_base_sequence: { type: integer, minimum: 1 }
+              member_size: { type: integer, const: 1 }
+              operation_kind: { type: string, enum: [activity, timer] }
+              operation_identity: { type: string, minLength: 1 }
         - if:
             properties:
               type: { const: upsert_search_attributes }

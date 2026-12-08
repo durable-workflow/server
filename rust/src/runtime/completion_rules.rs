@@ -396,6 +396,11 @@ pub(super) fn checked(mut body: Value, protocol: Option<&str>) -> Result<Value> 
             let mut chunk_errors = Vec::new();
             for (key, checks) in COMMAND {
                 for (offset, command) in commands.iter().enumerate() {
+                    if *key == "member_key" && command["type"] == super::selection_cancellation::COMMAND
+                        && command[*key].as_i64().is_some_and(|key| key >= 0)
+                    {
+                        continue;
+                    }
                     let index = chunk * CHUNK + offset;
                     errors(&[(*key, *checks)], Some(command), &format!("commands.{index}"), &mut chunk_errors);
                 }
@@ -840,6 +845,7 @@ const READS: &[(&str, &[&str])] = &[
         "start_to_close_timeout", "schedule_to_start_timeout", "schedule_to_close_timeout", "heartbeat_timeout",
         "cancellation_policy", "worker_session"]),
     ("start_timer", &["delay_seconds", "cancellation_cleanup"]),
+    (super::selection_cancellation::COMMAND, super::selection_cancellation::FIELDS),
     ("start_child_workflow", &["workflow_type", "workflow_id", "arguments", "payload_codec", "connection", "queue", "retry_policy",
         "execution_timeout_seconds", "run_timeout_seconds", "timeout_cleanup_seconds", "parent_close_policy", "cancellation_policy", "await"]),
     ("continue_as_new", &["arguments", "payload_codec", "workflow_type", "queue", "target_build"]),

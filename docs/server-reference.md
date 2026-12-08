@@ -1778,8 +1778,8 @@ Workflow task polling returns a leased task plus `workflow_task_attempt`. Client
 must echo both `workflow_task_attempt` and `lease_owner` on workflow-task
 `heartbeat`, `complete`, and `fail` calls. Workflow-task completion supports
 non-terminal commands such as `schedule_activity`, `start_timer`,
-`start_child_workflow`, `complete_update`, and `fail_update`, plus terminal
-`complete_workflow`, `fail_workflow`, and `continue_as_new` commands. Workers
+`start_child_workflow`, `cancel_selection_operation`, `complete_update`, and `fail_update`,
+plus terminal `complete_workflow`, `fail_workflow`, and `continue_as_new` commands. Workers
 use `complete_update` with `update_id` and an optional encoded `result`
 after applying an accepted update, or `fail_update` with `update_id`,
 `message`, and optional exception metadata when the update handler fails. Poll
@@ -1816,6 +1816,14 @@ envelope with `reason: "run_closed"`, `can_continue: false`,
 or `run_terminated`. The response also includes `run_closed_reason` and
 `run_closed_at` from the durable run so external workers can log the exact
 closure state that stopped their leased task.
+
+For a two-member activity/timer selection, a worker can send
+`cancel_selection_operation` with the recorded selection group, losing member
+coordinates, and durable operation identity. Native preserves the recorded
+`SelectionResolved` winner. If the loser is still open, Native cancels it and
+records `SelectionOperationCancelled` in the same fenced completion. A losing
+operation that already settled keeps its outcome. The command applies during
+workflow-task completion.
 
 Start-boundary command ordering is part of the worker replay contract. When a
 signal or update is accepted after the run is persisted but before the first
