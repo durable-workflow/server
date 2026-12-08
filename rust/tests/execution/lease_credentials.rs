@@ -235,7 +235,9 @@ async fn a_declaring_worker_proves_activity_continuation_history_and_completion(
         "commands":[{"type":"complete_workflow","result":envelope(Payload::Long(7))}]});
     let (status, done) = request(&app, "POST", &format!("/api/worker/activity-tasks/{task_id}/continuation/complete"), body).await;
     assert_eq!(status, StatusCode::OK, "{done}");
-    assert_ne!(done["reason"], "lease_credential_mismatch", "{done}");
+    // The nested workflow-task completion ran: the continuation was accepted,
+    // not declined before reaching it.
+    assert_eq!(done["continuation"]["outcome"], "accepted", "{done}");
     runtime.close().await;
     database.remove().await;
 }

@@ -2725,6 +2725,11 @@ where
                 .bind(DB::bind_time(now())).bind(self.namespace.as_ref()).bind(worker_id).execute(&mut *tx).await?;
             Self::release_replaced_activity_leases(&mut tx, self.namespace.as_ref(), worker_id)
                 .await?;
+            // The new registration's token must not settle a validation the
+            // replaced process holds: its leased update validations return to
+            // pending and a later poll opens a new attempt.
+            Self::query("UPDATE workflow_update_validation_tasks SET status='pending',lease_owner=NULL,lease_expires_at=NULL,updated_at=$1 WHERE namespace=$2 AND lease_owner=$3 AND status='leased'")
+                .bind(DB::bind_time(now())).bind(self.namespace.as_ref()).bind(worker_id).execute(&mut *tx).await?;
         }
         Self::query(DB::WORKER_REGISTRATION_SQL)
             .bind(self.namespace.as_ref())

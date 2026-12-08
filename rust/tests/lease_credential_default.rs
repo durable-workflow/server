@@ -118,8 +118,9 @@ async fn every_worker_proves_its_registration_by_default() {
     );
     let mut proven = session;
     proven["registration_token"] = json!(token);
-    let (_, body) = request(&app, "POST", "/api/worker/sessions", proven).await;
+    let (status, body) = request(&app, "POST", "/api/worker/sessions", proven).await;
     assert_ne!(body["reason"].as_str(), Some("stale_worker_registration"), "{body}");
+    assert!(status.is_success() || status == StatusCode::CONFLICT || status == StatusCode::PRECONDITION_FAILED, "{status}: {body}");
 
     // An administrator removes a worker without the worker's token.
     let (status, body) = request(&app, "DELETE", "/api/workers/default-required-worker", Value::Null).await;
