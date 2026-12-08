@@ -250,12 +250,15 @@ fn selection_pair(base: usize, group_kind: &str, members: [(Value, &str, &str); 
 
 #[tokio::test]
 async fn explicit_selection_cancellation_preserves_the_winner_and_fence() {
-    for (tracked, timer_wins, loser_already_finished) in [
-        (false, true, false),
-        (false, false, false),
-        (true, true, false),
-        (true, false, false),
-        (true, true, true),
+    for (tracked, timer_wins, loser_already_finished, activity_fails) in [
+        (false, true, false, false),
+        (false, false, false, false),
+        (true, true, false, false),
+        (true, false, false, false),
+        (true, true, true, false),
+        (false, false, false, true),
+        (true, false, false, true),
+        (true, true, true, true),
     ] {
         let database = TestDatabase::new().await;
         let runtime = database.open().await.unwrap();
@@ -289,14 +292,24 @@ async fn explicit_selection_cancellation_preserves_the_winner_and_fence() {
             let path = format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap());
             request_protocol(&app, "POST", &path, completion(task, commands), protocol).await
         };
-        let complete_activity = async || {
+        let finish_activity = async || {
             let task = poll("activity", 0).await;
-            let path = format!("/api/worker/activity-tasks/{}/complete", task["task_id"].as_str().unwrap());
-            let (status, body) = request_protocol(&app, "POST", &path, json!({
+            let action = if activity_fails { "fail" } else { "complete" };
+            let path = format!("/api/worker/activity-tasks/{}/{action}", task["task_id"].as_str().unwrap());
+            let mut report = json!({
                 "lease_owner":task["lease_owner"],"activity_attempt_id":task["activity_attempt_id"],
-                "result":envelope(Payload::Long(19)),
-            }), "1.20").await;
+            });
+            if activity_fails {
+                report["failure"] = json!({"type":"RuntimeException","message":"selection activity failed","non_retryable":true});
+            } else {
+                report["result"] = envelope(Payload::Long(19));
+            }
+            let (status, body) = request_protocol(&app, "POST", &path, report, "1.20").await;
             assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["recorded"], true, "{body}");
+            if timer_wins && activity_fails {
+                assert!(body["next_task_id"].is_null(), "losing failure created a wakeup: {body}");
+            }
         };
         let run = start(&app, "cancel-losing-selection-member").await;
         let history = async || run_history(&app, &run["workflow_id"], &run["run_id"]).await;
@@ -311,7 +324,7 @@ async fn explicit_selection_cancellation_preserves_the_winner_and_fence() {
         let (status, scheduled) = finish(&initial, pair).await;
         assert_eq!(status, StatusCode::OK, "{scheduled}");
         if !timer_wins {
-            complete_activity().await;
+            finish_activity().await;
         }
         let resumed = poll("workflow", 5).await;
         assert!(resumed["task_id"].is_string(), "{resumed}");
@@ -319,7 +332,7 @@ async fn explicit_selection_cancellation_preserves_the_winner_and_fence() {
             assert_eq!(resumed["workflow_task_turn"]["turn_sequence"], 2);
         }
         if loser_already_finished {
-            complete_activity().await;
+            finish_activity().await;
         }
         let before = history().await;
         let winner = before.as_array().unwrap().iter().find(|event| event["event_type"] == "SelectionResolved").unwrap().clone();
@@ -330,6 +343,15 @@ async fn explicit_selection_cancellation_preserves_the_winner_and_fence() {
             ("timer", "TimerScheduled", "timer_id", "TimerCancelled")
         };
         assert_eq!(winner["operation_kind"], if timer_wins { "timer" } else { "activity" });
+        if activity_fails && !timer_wins {
+            let failed = before.as_array().unwrap().iter()
+                .find(|event| event["event_type"] == "ActivityFailed").unwrap();
+            assert_eq!(winner["outcome"], "failed");
+            assert_eq!(winner["resolution_event_type"], "ActivityFailed");
+            assert_eq!(winner["resolution_event_id"], database.selection_history_id(
+                run["run_id"].as_str().unwrap(), failed["sequence"].as_i64().unwrap(),
+            ).await);
+        }
         let loser = &before.as_array().unwrap().iter()
             .find(|event| event["event_type"] == scheduled_event).unwrap()["payload"];
         let cancel = json!({"type":"cancel_selection_operation","selection_group_id":loser["parallel_group_id"],
@@ -1161,6 +1183,7 @@ async fn activity_winner_survives_restart_and_losing_timer_without_another_wakeu
     let started = start(&app, "activity-first-selection").await;
     let initial = poll(&app, "activity-first", "workflow").await;
     let mut commands = mixed_commands(2);
+    commands[1]["retry_policy"] = json!({"max_attempts":2,"backoff_seconds":[0]});
     commands[2]["delay_seconds"] = json!(60);
     assert_eq!(
         finish_task(&app, &initial, commands).await.0,
@@ -1179,19 +1202,26 @@ async fn activity_winner_survives_restart_and_losing_timer_without_another_wakeu
     let task_id = activity["task_id"].as_str().unwrap();
     let failure = request(&app, "POST", &format!("/api/worker/activity-tasks/{task_id}/fail"),
         json!({"lease_owner":activity["lease_owner"],"activity_attempt_id":activity["activity_attempt_id"],
-            "failure":{"type":"RuntimeException","message":"selection failure unqualified","non_retryable":false}})).await;
-    assert_eq!(failure.0, StatusCode::UNPROCESSABLE_ENTITY);
+            "failure":{"type":"RuntimeException","message":"selection activity retry","non_retryable":false}})).await;
+    assert_eq!(failure.0, StatusCode::OK, "{}", failure.1);
+    assert_eq!(failure.1["recorded"], true);
+    let after_failure = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+    let before_failure = before_failure.as_array().unwrap();
+    let after_failure = after_failure.as_array().unwrap();
+    assert_eq!(after_failure.len(), before_failure.len() + 1);
+    assert_eq!(&after_failure[..before_failure.len()], before_failure);
+    assert_eq!(after_failure.last().unwrap()["event_type"], "ActivityRetryScheduled");
+    assert!(poll(&app, "activity-first", "workflow").await.is_null());
+    let retry = poll(&app, "activity-first", "activity").await;
+    assert_eq!(retry["task_id"], failure.1["next_task_id"]);
     assert_eq!(
-        failure.1["reason"],
-        "development_selection_activity_failure_unqualified"
+        retry["activity_execution_id"],
+        activity["activity_execution_id"]
     );
-    assert_eq!(
-        run_history(&app, &started["workflow_id"], &started["run_id"]).await,
-        before_failure
-    );
-    let completion = json!({"lease_owner":activity["lease_owner"],"activity_attempt_id":activity["activity_attempt_id"],
+    assert_ne!(retry["activity_attempt_id"], activity["activity_attempt_id"]);
+    let completion = json!({"lease_owner":retry["lease_owner"],"activity_attempt_id":retry["activity_attempt_id"],
         "result":envelope(Payload::Long(9007199254740993))});
-    let path = format!("/api/worker/activity-tasks/{task_id}/complete");
+    let path = format!("/api/worker/activity-tasks/{}/complete", retry["task_id"].as_str().unwrap());
     assert_eq!(
         request(&app, "POST", &path, completion.clone()).await.0,
         StatusCode::OK
@@ -1201,23 +1231,23 @@ async fn activity_winner_survives_restart_and_losing_timer_without_another_wakeu
         false
     );
     let winner = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
-    assert_eq!(winner.as_array().unwrap().len(), 8);
-    assert_eq!(winner[7]["event_type"], "SelectionResolved");
-    assert_eq!(winner[7]["payload"]["operation_kind"], "activity");
+    assert_eq!(winner.as_array().unwrap().len(), 10);
+    assert_eq!(winner[9]["event_type"], "SelectionResolved");
+    assert_eq!(winner[9]["payload"]["operation_kind"], "activity");
     assert_eq!(
         observe_selection(&database, &app, &started).await["current_waits"]["returned_count"],
         1
     );
     assert_eq!(
-        winner[7]["payload"]["operation_identity"],
+        winner[9]["payload"]["operation_identity"],
         activity["activity_execution_id"]
     );
     assert_eq!(
-        winner[7]["payload"]["resolution_event_id"],
+        winner[9]["payload"]["resolution_event_id"],
         database
             .selection_history_id(
                 started["run_id"].as_str().unwrap(),
-                winner[6]["sequence"].as_i64().unwrap()
+                winner[8]["sequence"].as_i64().unwrap()
             )
             .await
     );
@@ -1234,12 +1264,12 @@ async fn activity_winner_survives_restart_and_losing_timer_without_another_wakeu
     let (one, two) = (one.unwrap(), two.unwrap());
     let app = router(one.clone());
     let other = router(two.clone());
-    let after_timer = wait_for_events(&app, &started, 9).await;
+    let after_timer = wait_for_events(&app, &started, 11).await;
     assert_eq!(
-        &after_timer.as_array().unwrap()[..8],
+        &after_timer.as_array().unwrap()[..10],
         winner.as_array().unwrap()
     );
-    assert_eq!(after_timer[8]["event_type"], "TimerFired");
+    assert_eq!(after_timer[10]["event_type"], "TimerFired");
     observe_selection(&database, &app, &started).await;
     let (left, right) = tokio::join!(
         poll(&app, "activity-first", "workflow"),
@@ -1267,7 +1297,7 @@ async fn activity_winner_survives_restart_and_losing_timer_without_another_wakeu
             .as_array()
             .unwrap()
             .len(),
-        10
+        12
     );
     assert!(poll(&app, "activity-first", "workflow").await.is_null());
     assert!(poll(&app, "activity-first", "activity").await.is_null());

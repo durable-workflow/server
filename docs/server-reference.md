@@ -1825,6 +1825,11 @@ records `SelectionOperationCancelled` in the same fenced completion. A losing
 operation that already settled keeps its outcome. The command applies during
 workflow-task completion.
 
+An activity retry keeps both members in the selection. A terminal activity
+failure can win the selection and records its exact `ActivityFailed` event
+as the resolution. A failure reported by an activity after the timer has won
+preserves the timer's winner and does not schedule another workflow task.
+
 Start-boundary command ordering is part of the worker replay contract. When a
 signal or update is accepted after the run is persisted but before the first
 workflow task is polled, the server still records and returns `WorkflowStarted`
