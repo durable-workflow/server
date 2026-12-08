@@ -284,3 +284,32 @@ async fn an_administrator_removes_a_declaring_worker_without_its_token() {
     runtime.close().await;
     database.remove().await;
 }
+
+#[tokio::test]
+async fn a_declaring_worker_proves_workflow_task_failure_and_history_reads() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let token = register_with(&app, "failing-worker", json!(["lease_registration_token"])).await;
+    start(&app, "keyed-failure").await;
+    let task = poll(&app, "failing-worker", "workflow").await;
+    let task_id = task["task_id"].as_str().unwrap();
+    let lease = json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"]});
+    let mut failure = lease.clone();
+    failure["failure"] = json!({"message":"keyed failure","type":"RuntimeError"});
+    for (action, body) in [("history", lease.clone()), ("fail", failure.clone())] {
+        for presented in [None, Some("0123456789abcdef0123456789abcdef")] {
+            let (status, answer) = request(&app, "POST", &format!("/api/worker/workflow-tasks/{task_id}/{action}"),
+                with_token(body.clone(), presented)).await;
+            assert_eq!((status, answer["reason"].as_str()), (StatusCode::CONFLICT, Some("lease_credential_mismatch")), "{action}: {answer}");
+        }
+    }
+    let (status, history) = request(&app, "POST", &format!("/api/worker/workflow-tasks/{task_id}/history"),
+        with_token(lease, Some(&token))).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let (status, failed) = request(&app, "POST", &format!("/api/worker/workflow-tasks/{task_id}/fail"),
+        with_token(failure, Some(&token))).await;
+    assert_eq!(status, StatusCode::OK, "{failed}");
+    runtime.close().await;
+    database.remove().await;
+}

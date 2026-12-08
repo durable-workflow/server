@@ -459,6 +459,36 @@ async fn expired_validation_leases_are_claimed_again() {
 }
 
 #[tokio::test]
+async fn a_declaring_validator_proves_its_verdict_with_its_registration_token() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    validating_worker(&app, "keyed-validator", "q-keyed", Some(json!(["approve_me"])), true).await;
+    waiting_run(&app, "keyed-run", "q-keyed", "keyed-validator").await;
+    // The same worker now declares that it proves its leases.
+    let mut registration = validating_registration("keyed-validator", "q-keyed", Some(json!(["approve_me"])), true);
+    registration["capabilities"].as_array_mut().unwrap().push(json!("lease_registration_token"));
+    let (status, registered) = request(&app, "POST", "/api/worker/register", registration).await;
+    assert_eq!(status, StatusCode::CREATED, "{registered}");
+    let token = registered["registration_token"].as_str().unwrap().to_owned();
+    let pending = send_update(&app, "keyed-run", "approve_me", update_body(8, Some("kv1")));
+    let task = poll_validation(&app, "keyed-validator", "q-keyed").await;
+    let id = task["update_validation_task_id"].as_str().unwrap().to_owned();
+    let lease = json!({"lease_owner":"keyed-validator","update_validation_attempt":1});
+    for (verdict, presented) in [("approve", None), ("reject", None), ("approve", Some("0123456789abcdef0123456789abcdef"))] {
+        let mut body = lease.clone();
+        if let Some(presented) = presented {
+            body["registration_token"] = json!(presented);
+        }
+        let (status, answer) = complete(&app, &id, verdict, body).await;
+        assert_eq!((status, answer["reason"].as_str()), (StatusCode::CONFLICT, Some("lease_credential_mismatch")), "{verdict}: {answer}");
+    }
+    let mut body = lease;
+    body["registration_token"] = json!(token);
+    assert_eq!(complete(&app, &id, "approve", body).await.0, StatusCode::OK);
+    assert_eq!(pending.await.unwrap().0, StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
 async fn re_registration_releases_the_replaced_workers_validation_leases() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
