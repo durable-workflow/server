@@ -279,8 +279,9 @@ async fn explicit_selection_cancellation_preserves_the_winner_and_fence() {
             .as_array().unwrap().contains(&json!("cancel_selection_operation")));
         let protocol = registered["protocol_version"].as_str().unwrap();
         let poll = async |kind: &str, timeout_seconds: u64| {
+            let version = if kind == "workflow" { protocol } else { "1.20" };
             let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/{kind}-tasks/poll"),
-                json!({"worker_id":"selection-canceller","task_queue":"test","timeout_seconds":timeout_seconds}), protocol).await;
+                json!({"worker_id":"selection-canceller","task_queue":"test","timeout_seconds":timeout_seconds}), version).await;
             assert_eq!(status, StatusCode::OK, "{body}");
             body["task"].clone()
         };
@@ -294,7 +295,7 @@ async fn explicit_selection_cancellation_preserves_the_winner_and_fence() {
             let (status, body) = request_protocol(&app, "POST", &path, json!({
                 "lease_owner":task["lease_owner"],"activity_attempt_id":task["activity_attempt_id"],
                 "result":envelope(Payload::Long(19)),
-            }), protocol).await;
+            }), "1.20").await;
             assert_eq!(status, StatusCode::OK, "{body}");
         };
         let run = start(&app, "cancel-losing-selection-member").await;
