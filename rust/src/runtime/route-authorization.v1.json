@@ -848,6 +848,14 @@
     },
     {
       "method": "POST",
+      "path": "/api/worker/activity-tasks/{task_id}/admit",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
       "path": "/api/worker/activity-tasks/{task_id}/complete",
       "roles": [
         "worker"
@@ -881,6 +889,14 @@
     {
       "method": "POST",
       "path": "/api/worker/activity-tasks/{task_id}/heartbeat",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/activity-tasks/{task_id}/release",
       "roles": [
         "worker"
       ],

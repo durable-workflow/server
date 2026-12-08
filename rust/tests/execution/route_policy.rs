@@ -95,5 +95,5 @@ fn lease_proofs_are_declared_only_on_worker_routes() {
             assert_eq!(row["roles"], serde_json::json!(["worker"]), "{}", row["path"]);
         }
     }
-    assert_eq!(proven, 20, "reviewed lease-proof route count changed");
+    assert_eq!(proven, 22, "reviewed lease-proof route count changed");
 }
