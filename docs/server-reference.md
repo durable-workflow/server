@@ -3002,6 +3002,7 @@ compatibility checks. The Native startup audit classifies each setting.
 | `DW_ADMIN_TOKEN` | (unset) | Bearer token for the admin control plane and diagnostic worker registration; polling remains worker-only. |
 | `DW_METRICS_TOKEN` | (unset) | Native only. Scrape-only bearer token for `GET /metrics` in any namespace; reaches no other route and must differ from every other token. |
 | `DW_HTTP_ACCESS_LOG` | `false` | Native only. Set to `true` or `1` to write request timing JSON to stderr. |
+| `DW_HTTP_BODY_READ_TIMEOUT_SECONDS` | `60` | Native only. Seconds a request body may take to arrive in full. A slower body is refused with `408 request_body_timeout` and the connection is closed. External payload uploads keep their own transfer deadline. |
 | `DW_PRINCIPAL_TOKENS` | (unset) | JSON token map for named bearer-token principals used by audit attribution. |
 | `DW_RUNTIME_CREDENTIALS_ENABLED` | `false` | Enable durable, namespace-bound operator and worker credentials managed through the admin API. |
 | `DW_WORKER_SIGNATURE_KEY` | (unset) | Role-scoped HMAC key for worker registration, deregistration, polling, heartbeat, and completion. |
