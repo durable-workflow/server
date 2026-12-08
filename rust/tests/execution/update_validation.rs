@@ -476,6 +476,9 @@ async fn a_declaring_validator_proves_its_verdict_with_its_registration_token() 
     let lease = json!({"lease_owner":"keyed-validator","update_validation_attempt":1});
     for (verdict, presented) in [("approve", None), ("reject", None), ("approve", Some("0123456789abcdef0123456789abcdef"))] {
         let mut body = lease.clone();
+        if verdict == "reject" {
+            body["failure"] = json!({"message":"forged rejection","reason":"validator_error","type":"RuntimeError"});
+        }
         if let Some(presented) = presented {
             body["registration_token"] = json!(presented);
         }
