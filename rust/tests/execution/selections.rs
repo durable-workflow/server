@@ -248,6 +248,148 @@ fn selection_pair(base: usize, group_kind: &str, members: [(Value, &str, &str); 
     Value::Array(commands)
 }
 
+#[tokio::test]
+async fn explicit_selection_cancellation_preserves_the_winner_and_fence() {
+    for (tracked, timer_wins, loser_already_finished) in [
+        (false, true, false),
+        (false, false, false),
+        (true, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let database = TestDatabase::new().await;
+        let runtime = database.open().await.unwrap();
+        let runtime = if tracked { runtime.with_workflow_turn_rollout() } else { runtime };
+        let app = router(runtime.clone());
+        let mut registration = json!({
+            "worker_id":"selection-canceller","task_queue":"test","runtime":"rust",
+            "supported_workflow_types":["echo"],"supported_activity_types":["echo_activity"],
+        });
+        if tracked {
+            registration["capability_manifest"] = json!({
+                "local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
+                "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},
+                "sticky_execution":{"supported":false,"minimum_protocol_version":"1.18"},
+                "workflow_task_turns":{"supported":true,"minimum_protocol_version":"1.24"},
+            });
+        }
+        let (status, registered) = request_protocol(&app, "POST", "/api/worker/register", registration, "1.20").await;
+        assert_eq!(status, StatusCode::CREATED, "{registered}");
+        assert!(registered["server_capabilities"]["supported_workflow_task_commands"]
+            .as_array().unwrap().contains(&json!("cancel_selection_operation")));
+        let protocol = registered["protocol_version"].as_str().unwrap();
+        let poll = async |kind: &str, timeout_seconds: u64| {
+            let version = if kind == "workflow" { protocol } else { "1.20" };
+            let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/{kind}-tasks/poll"),
+                json!({"worker_id":"selection-canceller","task_queue":"test","timeout_seconds":timeout_seconds}), version).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["task"].clone()
+        };
+        let finish = async |task: &Value, commands: Value| {
+            let path = format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap());
+            request_protocol(&app, "POST", &path, completion(task, commands), protocol).await
+        };
+        let complete_activity = async || {
+            let task = poll("activity", 0).await;
+            let path = format!("/api/worker/activity-tasks/{}/complete", task["task_id"].as_str().unwrap());
+            let (status, body) = request_protocol(&app, "POST", &path, json!({
+                "lease_owner":task["lease_owner"],"activity_attempt_id":task["activity_attempt_id"],
+                "result":envelope(Payload::Long(19)),
+            }), "1.20").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        };
+        let run = start(&app, "cancel-losing-selection-member").await;
+        let history = async || run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let initial = poll("workflow", 0).await;
+        assert_eq!(initial.get("workflow_task_turn").is_some(), tracked);
+        let activity = json!({"type":"schedule_activity","activity_type":"echo_activity",
+            "arguments":envelope(Payload::Array(vec![Payload::Long(19)]))});
+        let timer = json!({"type":"start_timer","delay_seconds":if timer_wins { 1 } else { 30 }});
+        let mut pair = selection_pair(1, "mixed", [(activity, "echo", "activity"), (timer, "delay", "timer")]);
+        pair[0]["selection_member_key"] = json!(7);
+        pair[0]["parallel_group_path"][0]["selection_member_key"] = json!(7);
+        let (status, scheduled) = finish(&initial, pair).await;
+        assert_eq!(status, StatusCode::OK, "{scheduled}");
+        if !timer_wins {
+            complete_activity().await;
+        }
+        let resumed = poll("workflow", 5).await;
+        assert!(resumed["task_id"].is_string(), "{resumed}");
+        if tracked {
+            assert_eq!(resumed["workflow_task_turn"]["turn_sequence"], 2);
+        }
+        if loser_already_finished {
+            complete_activity().await;
+        }
+        let before = history().await;
+        let winner = before.as_array().unwrap().iter().find(|event| event["event_type"] == "SelectionResolved").unwrap().clone();
+        let winner = &winner["payload"];
+        let (lost_kind, scheduled_event, id_field, stopped_event) = if timer_wins {
+            ("activity", "ActivityScheduled", "activity_execution_id", "ActivityCancelled")
+        } else {
+            ("timer", "TimerScheduled", "timer_id", "TimerCancelled")
+        };
+        assert_eq!(winner["operation_kind"], if timer_wins { "timer" } else { "activity" });
+        let loser = &before.as_array().unwrap().iter()
+            .find(|event| event["event_type"] == scheduled_event).unwrap()["payload"];
+        let cancel = json!({"type":"cancel_selection_operation","selection_group_id":loser["parallel_group_id"],
+            "member_key":loser["selection_member_key"],"member_index":loser["selection_member_index"],
+            "member_base_sequence":loser["selection_member_base_sequence"],"member_size":1,
+            "operation_kind":lost_kind,"operation_identity":loser[id_field]});
+        let cancel_winner = json!({"type":"cancel_selection_operation","selection_group_id":winner["selection_group_id"],
+            "member_key":winner["member_key"],"member_index":winner["member_index"],
+            "member_base_sequence":winner["member_base_sequence"],"member_size":1,
+            "operation_kind":winner["operation_kind"],"operation_identity":winner["operation_identity"]});
+        let mut unrelated = cancel.clone();
+        unrelated["operation_identity"] = json!("unrelated-member");
+        for invalid in [cancel_winner, unrelated] {
+            let (status, refused) = finish(&resumed, json!([invalid])).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+            assert_eq!(refused["reason"], "selection_cancellation_member_mismatch", "{refused}");
+            assert_eq!(history().await, before);
+        }
+        let commands = json!([cancel, cancel, {"type":"complete_workflow","result":envelope(Payload::Long(19))}]);
+        let (status, completed) = finish(&resumed, commands.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{completed}");
+        assert_eq!(completed["recorded"], true, "{completed}");
+        let saved = history().await;
+        let (status, repeated) = finish(&resumed, commands).await;
+        assert_eq!(status, StatusCode::OK, "{repeated}");
+        assert_eq!(repeated["recorded"], false, "{repeated}");
+        assert_eq!(history().await, saved);
+        if timer_wins {
+            assert!(poll("activity", 0).await.is_null(), "cancelled loser was still claimable");
+        }
+        let events = saved.as_array().unwrap();
+        assert_eq!(events.iter().filter(|event| event["event_type"] == "SelectionResolved")
+            .map(|event| &event["payload"]).collect::<Vec<_>>(), vec![winner]);
+        assert_eq!(events.iter().filter(|event| event["event_type"] == stopped_event).count(),
+            usize::from(!loser_already_finished));
+        let receipts = events.iter().filter(|event| event["event_type"] == "SelectionOperationCancelled").collect::<Vec<_>>();
+        if loser_already_finished {
+            assert!(receipts.is_empty());
+        } else {
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0]["payload"]["operation_identity"], loser[id_field]);
+            assert_eq!(receipts[0]["payload"]["member_key"], loser["selection_member_key"]);
+        }
+        let schema = if tracked { 3 } else { 2 };
+        let export = format!("/api/workflows/cancel-losing-selection-member/runs/{}/history/export?schema_version={schema}",
+            run["run_id"].as_str().unwrap());
+        let (status, bundle) = request(&app, "GET", &export, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{bundle}");
+        assert_eq!(bundle["schema_version"], schema);
+        assert_eq!(bundle["workflow"]["status"], "completed");
+        assert_eq!(bundle["integrity"]["checksum"], super::history_export::checksum(&bundle));
+        let retained = bundle["history_events"].as_array().unwrap();
+        assert_eq!(retained.iter().filter(|event| event["type"] == "SelectionResolved")
+            .map(|event| &event["payload"]).collect::<Vec<_>>(), vec![winner]);
+        assert_eq!(retained.iter().filter(|event| event["type"] == "SelectionOperationCancelled").count(), receipts.len());
+        runtime.close().await;
+        database.remove().await;
+    }
+}
+
 fn child_and_signal_selection() -> Value {
     let child = json!({
         "type": "start_child_workflow",

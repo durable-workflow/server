@@ -75,14 +75,12 @@ const INVALID_COMMANDS: &str = "invalid_cancellation_scope_checkpoint_commands";
 
 /// Commands that cannot be part of a retained-claim prefix: a terminal
 /// command, a wait (it closes a turn) and a local report (it reconstructs an
-/// executed callback). Core also refuses `cancel_selection_operation` here;
-/// native refuses that command type for any workflow task before this point
-/// (`unsupported_workflow_command`).
+/// executed callback). Selection cancellation also belongs to completion.
 fn excluded(command: &Value) -> bool {
     matches!(
         command["type"].as_str(),
         Some("record_local_activity" | "open_condition_wait" | "open_signal_wait" | "complete_workflow" | "fail_workflow"
-            | "continue_as_new")
+            | "continue_as_new" | super::selection_cancellation::COMMAND)
     )
 }
 
