@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "89"
+  version: "90"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -2178,6 +2178,10 @@ components:
           type: array
           uniqueItems: true
           items: { type: string }
+        activity_timer_selection:
+          type: integer
+          const: 1
+          description: Discovery and registration advertise the direct activity/timer selection contract, including activity retries, terminal failure resolution, and explicit cancellation of the losing operation.
         workflow_task_poll_request_idempotency: { type: boolean, const: true }
         workflow_memo_updates:
           $ref: "#/components/schemas/WorkflowMemoUpdateCapability"

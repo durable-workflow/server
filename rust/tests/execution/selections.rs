@@ -278,8 +278,12 @@ async fn explicit_selection_cancellation_preserves_the_winner_and_fence() {
         }
         let (status, registered) = request_protocol(&app, "POST", "/api/worker/register", registration, "1.20").await;
         assert_eq!(status, StatusCode::CREATED, "{registered}");
+        assert_eq!(registered["server_capabilities"]["activity_timer_selection"], 1);
         assert!(registered["server_capabilities"]["supported_workflow_task_commands"]
             .as_array().unwrap().contains(&json!("cancel_selection_operation")));
+        let (status, discovery) = request(&app, "GET", "/api/cluster/info", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{discovery}");
+        assert_eq!(discovery["worker_protocol"]["server_capabilities"]["activity_timer_selection"], 1);
         let protocol = registered["protocol_version"].as_str().unwrap();
         let poll = async |kind: &str, timeout_seconds: u64| {
             let version = if kind == "workflow" { protocol } else { "1.20" };

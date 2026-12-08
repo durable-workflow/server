@@ -8092,6 +8092,7 @@ fn capabilities_template() -> Value {
     // Prepared local activities are not served yet: like a PHP server whose
     // bridge lacks the prepared role, no groups and no cancellation policies.
     let mut value = json!({"supported_workflow_task_commands": ["schedule_activity", "start_timer", "start_child_workflow", "open_condition_wait", "open_signal_wait", "record_version_marker", "record_side_effect", "record_local_activity", "complete_workflow", "fail_workflow", "continue_as_new", "complete_update", "fail_update", super::selection_cancellation::COMMAND],
+        "activity_timer_selection": 1,
         "worker_deregistration_fencing":{"schema":"durable-workflow.v2.worker-deregistration.v1","supported":true,"receipt_retention_seconds":600,"endpoint":"/worker/registrations/{workerId}/deregister"},
         "workflow_memo_updates": false, "cooperative_cancellation": true, "workflow_cancellation_turn_release": true,
         "prepared_local_activities": false,
