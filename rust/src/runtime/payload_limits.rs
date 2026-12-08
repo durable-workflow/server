@@ -28,6 +28,19 @@ const COMPLETION_PAYLOADS: usize = 16;
 const REFUSAL_DRAIN_BYTES: usize = 64 * 1024 * 1024;
 const REFUSAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long a request body may take to arrive in full
+/// (`DW_HTTP_BODY_READ_TIMEOUT_SECONDS`, default 60). Admission reads every
+/// body before authentication, so a client that sends one slowly must not
+/// hold its connection and buffer open indefinitely. External payload uploads
+/// keep their own transfer deadline.
+pub(crate) fn body_read_timeout() -> Duration {
+    std::env::var("DW_HTTP_BODY_READ_TIMEOUT_SECONDS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map_or(Duration::from_secs(60), Duration::from_secs)
+}
+
 /// A request that completes a workflow task with commands.
 fn carries_commands(method: &Method, path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').collect();
@@ -130,6 +143,10 @@ fn oversized_response(response: Response, mut incoming: BodyDataStream) -> Respo
 }
 
 pub(super) async fn enforce(request: Request, next: Next) -> Response {
+    enforce_within(request, next, body_read_timeout()).await
+}
+
+async fn enforce_within(request: Request, next: Next, read_timeout: Duration) -> Response {
     let path = request.uri().path().to_owned();
     if request.method() == Method::POST && path == "/api/external-payloads/v1" {
         return next.run(request).await;
@@ -163,7 +180,17 @@ pub(super) async fn enforce(request: Request, next: Next) -> Response {
         return oversized_response(refuse(StatusCode::PAYLOAD_TOO_LARGE, too_large()).await, incoming);
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = incoming.next().await {
+    let deadline = tokio::time::Instant::now() + read_timeout;
+    loop {
+        let Ok(next_chunk) = tokio::time::timeout_at(deadline, incoming.next()).await else {
+            drop(bytes);
+            let mut response = refuse(StatusCode::REQUEST_TIMEOUT, json!({
+                "message": format!("The request body did not arrive within {} seconds.", read_timeout.as_secs()),
+                "reason": "request_body_timeout", "timeout_seconds": read_timeout.as_secs()})).await;
+            response.headers_mut().insert(header::CONNECTION, axum::http::HeaderValue::from_static("close"));
+            return response;
+        };
+        let Some(chunk) = next_chunk else { break };
         let Ok(chunk) = chunk else {
             return oversized_response(refuse(StatusCode::PAYLOAD_TOO_LARGE, too_large()).await, incoming);
         };
@@ -299,6 +326,42 @@ mod tests {
         assert_eq!(json_error(&nested(511)), None);
         assert_eq!(json_error(&nested(512)), Some("Maximum stack depth exceeded"));
         assert_eq!(json_error(&nested(600)), Some("Maximum stack depth exceeded"));
+    }
+
+    #[tokio::test]
+    async fn a_body_that_does_not_arrive_in_time_is_refused_and_closes_the_connection() {
+        use axum::{Router, body::Body, middleware, routing::post};
+        use tower::ServiceExt;
+        let app = Router::new().route("/api/namespaces", post(|| async { "admitted" })).layer(middleware::from_fn(
+            |request: Request, next: Next| enforce_within(request, next, Duration::from_millis(200)),
+        ));
+        // One byte, then nothing: the sender never finishes its body.
+        let stalled = stream::once(async { Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{")) })
+            .chain(stream::pending());
+        let request = Request::builder().method(Method::POST).uri("/api/namespaces")
+            .header(header::CONTENT_TYPE, "application/json").header(header::CONTENT_LENGTH, "64")
+            .body(Body::from_stream(stalled)).unwrap();
+        let started = std::time::Instant::now();
+        let response = tokio::time::timeout(Duration::from_secs(5), app.clone().oneshot(request)).await
+            .expect("the deadline bounds the read").unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(response.headers().get(header::CONNECTION).unwrap(), "close");
+        let body: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(body["reason"], "request_body_timeout", "{body}");
+
+        // A body that arrives within the deadline is admitted as before.
+        let request = Request::builder().method(Method::POST).uri("/api/namespaces")
+            .header(header::CONTENT_TYPE, "application/json").body(Body::from("{}")).unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn body_read_timeout_defaults_to_a_minute() {
+        if std::env::var_os("DW_HTTP_BODY_READ_TIMEOUT_SECONDS").is_none() {
+            assert_eq!(body_read_timeout(), Duration::from_secs(60));
+        }
     }
 
     #[test]
