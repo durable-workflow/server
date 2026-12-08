@@ -688,6 +688,9 @@ where
                     payload[field] = failure[field].clone();
                 }
                 if matches!(resolution, ChildResolution::Failed(_)) {
+                    if failure["non_retryable"] == true {
+                        payload["non_retryable"] = json!(true);
+                    }
                     for field in ["exception_type", "exception"] {
                         if !failure[field].is_null() {
                             payload[field] = failure[field].clone();

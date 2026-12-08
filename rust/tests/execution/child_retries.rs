@@ -103,6 +103,7 @@ async fn a_child_fails_its_parent_when_attempts_run_out_or_the_failure_is_not_re
         let last = events.last().unwrap();
         assert_eq!(last["event_type"], "ChildRunFailed", "{id}");
         assert_eq!(last["payload"]["child_run_number"], attempts, "{id}");
+        assert_eq!(last["payload"].get("non_retryable"), non_retryable.then_some(&Value::Bool(true)), "{id}");
         assert_eq!(events.iter().filter(|event| event["event_type"] == "ChildRunStarted").count(), attempts as usize, "{id}");
         runtime.close().await;
         database.remove().await;

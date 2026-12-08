@@ -31,8 +31,9 @@ foreach (file($argv[2], FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) as $line)
     foreach ($case['raw_history'] as $event) {
         if ($event['event_type'] === 'ChildRunFailed') {
             $payload = json_decode($event['payload_json'], true, 512, JSON_THROW_ON_ERROR);
-            if (array_key_exists('non_retryable', $payload)) {
-                throw new RuntimeException('Published child resolution does not copy the workflow-only non_retryable field.');
+            // Native retains a true terminal flag for workers replaying the parent's history.
+            if (array_key_exists('non_retryable', $payload) && $payload['non_retryable'] !== true) {
+                throw new RuntimeException('Child resolution only records the non_retryable field when true.');
             }
             foreach (['exception_type', 'exception', 'code'] as $field) {
                 if (array_key_exists($field, $payload) && $payload[$field] === null) {

@@ -163,7 +163,8 @@ async fn workflow_failure_resolves_original_child_failure_and_one_parent_wakeup(
     let resolved = parent_history.as_array().unwrap().last().unwrap();
     assert_eq!(resolved["event_type"], "ChildRunFailed");
     assert_eq!(resolved["payload"]["failure_id"], failure["failure_id"]);
-    assert!(resolved["payload"].get("non_retryable").is_none());
+    assert_eq!(failure["non_retryable"], true);
+    assert_eq!(resolved["payload"]["non_retryable"], failure["non_retryable"]);
     assert!(resolved["payload"].get("exception_type").is_none());
     assert_eq!(resolved["payload"]["exception"], failure["exception"]);
     assert_ne!(failure["failure_id"], activity_failure);

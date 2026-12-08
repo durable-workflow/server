@@ -35,7 +35,10 @@ claim must not manufacture attribution.
 
 A failed sequential child resolves its original child call using the new terminal
 failure ID, never an earlier handled activity failure. The original parent receives
-one ChildRunFailed event and one resume task. Parent notification failure rolls
+one ChildRunFailed event and one resume task. Native records `non_retryable: true`
+on that event when the terminal child failure carries the flag. A missing field
+in older or retryable child outcomes keeps its existing reader semantics.
+Parent notification failure rolls
 back the child's terminal transition. An abandoned child cannot wake a closed or
 replacement parent. [Accepted updates close with the terminal run](terminal-update-closure.md).
 Broader child policies retain their separately stated qualification limits.
