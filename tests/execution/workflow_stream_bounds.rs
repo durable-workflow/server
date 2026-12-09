@@ -322,7 +322,8 @@ async fn due_stream_discovery_reads_the_deadline_index() {
             tx.rollback().await.unwrap();
             let plan = rows.into_iter().map(|row| row.0).collect::<Vec<_>>().join("\n");
             assert!(plan.contains("Index Only Scan using dw_stream_reclaims_due"), "{plan}");
-            assert!(plan.contains("actual rows=10 loops=1"), "{plan}");
+            // PostgreSQL 18 prints fractional row counts (rows=10.00).
+            assert!(plan.contains("actual rows=10 loops=1") || plan.contains("actual rows=10.00 loops=1"), "{plan}");
             assert!(!plan.contains("Sort"), "{plan}");
             plan
         }
