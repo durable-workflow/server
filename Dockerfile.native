@@ -40,11 +40,22 @@ RUN PATH=/opt/cargo-auditable/bin:$PATH cargo auditable build --release --locked
 # CVE-2026-109518 (apt 2.6.2), which the release scan found fixable in the
 # previous pin (server#802).
 FROM mirror.gcr.io/library/debian@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
-# Apply the bookworm-security fixes for PAM, libzstd and zlib until a
-# rebuilt bookworm-slim base image includes them.
+# Apply the bookworm-security fixes for glibc (CVE-2026-136270), util-linux
+# (CVE-2026-53613), PAM, libzstd and zlib until a rebuilt bookworm-slim base
+# image includes them.
 RUN printf 'Acquire::Retries "0";\n' > /etc/apt/apt.conf.d/99-no-retries \
     && DEBIAN_FRONTEND=noninteractive apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        libc6=2.36-9+deb12u15 \
+        libc-bin=2.36-9+deb12u15 \
+        bsdutils=1:2.38.1-5+deb12u4 \
+        libblkid1=2.38.1-5+deb12u4 \
+        libmount1=2.38.1-5+deb12u4 \
+        libsmartcols1=2.38.1-5+deb12u4 \
+        libuuid1=2.38.1-5+deb12u4 \
+        mount=2.38.1-5+deb12u4 \
+        util-linux=2.38.1-5+deb12u4 \
+        util-linux-extra=2.38.1-5+deb12u4 \
         libpam-modules-bin=1.5.2-6+deb12u3 \
         libpam-modules=1.5.2-6+deb12u3 \
         libpam-runtime=1.5.2-6+deb12u3 \
