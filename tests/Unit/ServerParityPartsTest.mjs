@@ -185,7 +185,10 @@ test('PostgreSQL execution runs only the native test parts with their existing b
   const images = block => [...block.matchAll(/^ {12}image: (ghcr\.io\/durable-workflow\/ci-postgres@sha256:[a-f0-9]{64})$/gm)]
     .map(match => match[1]);
   assert.equal(images(fixtures).length, 2);
-  assert.deepEqual(images(execution), images(fixtures));
+  // Native-only PostgreSQL majors run the native tests without the PHP
+  // reference fixtures. PostgreSQL 18 is the first (server#1660).
+  const nativeOnly = ['ghcr.io/durable-workflow/ci-postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328'];
+  assert.deepEqual(images(execution), [...images(fixtures), ...nativeOnly]);
   assert.match(execution, /part: \[native-tests, native-tests-b\]/);
   assert.deepEqual(executionSteps.filter(step => POSTGRES_TEST_PREP.has(step.name)).map(step => step.name),
     [...POSTGRES_TEST_PREP]);
@@ -233,7 +236,7 @@ test('the database bootstraps run the native suites only in the native-tests par
 
 for (const [family, sharded] of [
   ['mysql-native-execution', ['mysql-8.0', 'existing-php-mysql-matrix', 'mariadb-10.11']],
-  ['postgres-native-execution', ['existing-php-matrix', 'postgres-17']],
+  ['postgres-native-execution', ['existing-php-matrix', 'postgres-17', 'postgres-18']],
 ]) {
   test(`${family} splits execution tests into two exhaustive disjoint parts`, () => {
     const block = job(family);
