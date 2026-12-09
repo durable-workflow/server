@@ -69,6 +69,19 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 5.9.1 / Server 3.50.3 (native)
+
+Chart 5.9.1 selects [native Server 3.50.3](../../../../docs/releases/3.50.3.md).
+It uses the same database schema as 3.50.1, so an upgrade from chart 5.9.0
+needs no schema step, and the chart's values are unchanged.
+
+- The image installs the Debian 12 security updates for glibc
+  (CVE-2026-136270) and util-linux (CVE-2026-53613).
+- Activity history records a session activity's worker-session routing. Rust
+  SDK workflows with worker-session activities that stopped with
+  `activity_worker_session_mismatch` on 3.50.1 recover once their workers run
+  Rust SDK 5.12.0.
+
 ### Chart 5.9.0 / Server 3.50.1 (native)
 
 **Upgrade every worker first, then run an explicit native schema upgrade.**
