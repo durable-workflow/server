@@ -16,7 +16,6 @@ Required:
 
 Optional exact supporting artifacts:
   DW_FAILOVER_MYSQL_SOURCE_IMAGE  Defaults to mysql:8.0.42.
-  DW_FAILOVER_REDIS_SOURCE_IMAGE  Defaults to redis:7.4.3-alpine.
   DW_FAILOVER_NGINX_SOURCE_IMAGE  Defaults to nginx:1.27.4-alpine.
   DW_FAILOVER_RESULT_DIR          Alternative to --result-dir.
   DW_FAILOVER_MODE                full or bounded (same required failure cells;
@@ -130,12 +129,10 @@ resolve_public_image() {
 }
 
 mysql_requested="${DW_FAILOVER_MYSQL_SOURCE_IMAGE:-mysql:8.0.42}"
-redis_requested="${DW_FAILOVER_REDIS_SOURCE_IMAGE:-redis:7.4.3-alpine}"
 nginx_requested="${DW_FAILOVER_NGINX_SOURCE_IMAGE:-nginx:1.27.4-alpine}"
 
 export DW_FAILOVER_SERVER_IMAGE="$(resolve_public_image "$server_image" server)"
 export DW_FAILOVER_MYSQL_IMAGE="$(resolve_public_image "$mysql_requested" mysql)"
-export DW_FAILOVER_REDIS_IMAGE="$(resolve_public_image "$redis_requested" redis)"
 export DW_FAILOVER_NGINX_IMAGE="$(resolve_public_image "$nginx_requested" load-balancer)"
 export DW_FAILOVER_SERVER_VERSION="${server_image##*:}"
 if [[ "$server_image" == *@sha256:* ]]; then
@@ -144,12 +141,11 @@ fi
 
 export DW_FAILOVER_SERVER_IMAGE_REQUESTED="$server_image"
 export DW_FAILOVER_MYSQL_IMAGE_REQUESTED="$mysql_requested"
-export DW_FAILOVER_REDIS_IMAGE_REQUESTED="$redis_requested"
 export DW_FAILOVER_NGINX_IMAGE_REQUESTED="$nginx_requested"
 export DW_FAILOVER_DOCKER_VERSION="$(docker version --format '{{.Server.Version}}')"
 export DW_FAILOVER_COMPOSE_VERSION="$(docker compose version --short)"
 export DW_FAILOVER_BASH_VERSION="$BASH_VERSION"
-export DW_FAILOVER_RUNNER_VERSION="10"
+export DW_FAILOVER_RUNNER_VERSION="11"
 export DW_FAILOVER_RESULT_DIR="$result_dir"
 export DW_FAILOVER_COMPOSE_FILE="$compose_file"
 export DW_FAILOVER_KEEP_STACK="$keep_stack"

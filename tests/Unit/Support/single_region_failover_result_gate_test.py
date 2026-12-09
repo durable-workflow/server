@@ -899,8 +899,12 @@ class ResultGateTest(unittest.TestCase):
                 )
                 self.assertEqual(8500, result["recovery_ms"])
                 self.assertNotEqual(result["initial_lease_owner"], result["recovery_lease_owner"])
-                self.assertEqual([runner.SERVER_A, runner.SERVER_B], trace["completion_bases"])
-                self.assertEqual([202, 409], trace["completion_statuses"])
+                # Recovered completion, its exact repeat, then the lost owner's fence.
+                self.assertEqual([runner.SERVER_A, runner.SERVER_B, runner.SERVER_B], trace["completion_bases"])
+                self.assertEqual([202, 409, 409], trace["completion_statuses"])
+                self.assertTrue(
+                    runner.RESULT["phase_evidence"]["worker_lease_loss"]["stale_owner_fence"]["refused"],
+                )
                 self.assertTrue(result["duplicate_completion_refused"])
                 self.assertEqual("completed", result["final_status"])
                 self.assertTrue(result["final_description"]["response_summary"]["is_terminal"])
@@ -1098,7 +1102,7 @@ class ResultGateTest(unittest.TestCase):
             return runner.worker_lease_loss_phase(), trace
 
     def test_final_result_rejects_false_or_unset_bound(self) -> None:
-        bound = "scheduler_fire_after_restart_seconds"
+        bound = "schedule_fire_after_restart_seconds"
 
         for passed in (False, None):
             with self.subTest(passed=passed):
@@ -1135,7 +1139,7 @@ class ResultGateTest(unittest.TestCase):
             self.assertEqual("fail", runner.RESULT["outcome"])
             self.assertIn(
                 bound,
-                runner.RESULT["phase_outcomes"]["singleton_scheduler_restart"]["reason"],
+                runner.RESULT["phase_outcomes"]["durable_schedule_restart"]["reason"],
             )
         finally:
             runner.run_phase = original_run_phase

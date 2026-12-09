@@ -144,12 +144,9 @@ BOUNDS = {
     "api_node_useful_traffic_seconds": 15,
     "database_ready_after_return_seconds": 30,
     "database_reclaim_after_lease_seconds": 10,
-    "redis_poll_discovery_seconds": 10,
-    "redis_recovered_poll_discovery_seconds": 3,
-    "redis_ready_after_return_seconds": 15,
     "workflow_task_lease_seconds": int(os.environ.get("DW_FAILOVER_WORKFLOW_TASK_LEASE_SECONDS", "8")),
     "worker_repair_after_lease_seconds": 10,
-    "scheduler_fire_after_restart_seconds": 15,
+    "schedule_fire_after_restart_seconds": 20,
 }
 
 PHASE_RECOVERY_BOUNDS = {
@@ -158,16 +155,11 @@ PHASE_RECOVERY_BOUNDS = {
         "database_ready_after_return_seconds",
         "database_reclaim_after_lease_seconds",
     ),
-    "redis_interruption": (
-        "redis_poll_discovery_seconds",
-        "redis_recovered_poll_discovery_seconds",
-        "redis_ready_after_return_seconds",
-    ),
     "worker_lease_loss": (
         "workflow_task_lease_seconds",
         "worker_repair_after_lease_seconds",
     ),
-    "singleton_scheduler_restart": ("scheduler_fire_after_restart_seconds",),
+    "durable_schedule_restart": ("schedule_fire_after_restart_seconds",),
 }
 
 REQUIRED_PHASES = {
@@ -175,10 +167,30 @@ REQUIRED_PHASES = {
     "cross_node_workflow_completion",
     "api_node_loss",
     "database_interruption",
-    "redis_interruption",
     "worker_lease_loss",
-    "singleton_scheduler_restart",
+    "durable_schedule_restart",
 }
+
+# The Native services in docker-compose.failover-rehearsal.yml. Each API node
+# runs its own maintenance, so there is no queue worker, scheduler or Redis.
+NATIVE_SERVICES = {"schema-plan", "schema-install", "server-a", "server-b", "load-balancer", "mysql"}
+RUNNING_SERVICES = ("server-a", "server-b", "load-balancer", "mysql")
+
+# Native's public run status (visibility::status_bucket). Native does not
+# publish PHP's single_region_failover_contract, so the runner owns this table.
+NATIVE_RUN_STATUS_CONTRACT: dict[str, dict[str, Any]] = {
+    "pending": {"status_bucket": "running", "is_terminal": False},
+    "running": {"status_bucket": "running", "is_terminal": False},
+    "waiting": {"status_bucket": "running", "is_terminal": False},
+    "completed": {"status_bucket": "completed", "is_terminal": True},
+    "failed": {"status_bucket": "failed", "is_terminal": True},
+    "cancelled": {"status_bucket": "failed", "is_terminal": True},
+    "terminated": {"status_bucket": "failed", "is_terminal": True},
+}
+
+# Registration tokens by worker ID. Native requires the token that
+# registration returned on every lease request (DW_WORKER_LEASE_CREDENTIAL).
+WORKER_TOKENS: dict[str, str] = {}
 
 
 def utc_now() -> dt.datetime:
@@ -478,6 +490,21 @@ def require_effective_workflow_task_lease(
         f"discovery={discovery_lease_seconds!r} configured={expected_seconds!r}",
     )
     return discovery_lease_seconds
+
+
+def require_configured_claim_lease(task: dict[str, Any], claimed_at: dt.datetime) -> float:
+    """Native's cluster info does not advertise the workflow-task lease, so a
+    real claim proves DW_WORKFLOW_TASK_TIMEOUT took effect on the nodes."""
+    raw = task.get("lease_expires_at")
+    require(isinstance(raw, str), f"claimed task has no lease expiry: {task}")
+    expires = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    remaining = (expires - claimed_at).total_seconds()
+    configured = BOUNDS["workflow_task_lease_seconds"]
+    require(
+        configured - 3 <= remaining <= configured + 1,
+        f"claimed lease does not match the configured {configured}s workflow-task lease: {remaining:.2f}s",
+    )
+    return round(remaining, 3)
 
 
 def nonterminal_run_observation(
@@ -805,7 +832,10 @@ def register_worker(worker_id: str, base: str | None = None) -> dict[str, Any]:
     )
     require(status in (200, 201), f"worker registration failed ({status}): {body}")
     require(body.get("registered") is True, f"worker was not registered: {body}")
-    return {"worker_id": worker_id, "status": status, "elapsed_ms": elapsed}
+    token = body.get("registration_token")
+    require(isinstance(token, str) and bool(token), f"worker registration returned no registration token: {sorted(body)}")
+    WORKER_TOKENS[worker_id] = token
+    return {"worker_id": worker_id, "status": status, "elapsed_ms": elapsed, "registration_token_issued": True}
 
 
 def start_workflow(workflow_id: str, base: str | None = None) -> dict[str, Any]:
@@ -870,14 +900,35 @@ def complete_task(
         base,
         f"/api/worker/workflow-tasks/{task['task_id']}/complete",
         method="POST",
-        payload={
-            "lease_owner": task["lease_owner"],
-            "workflow_task_attempt": task["workflow_task_attempt"],
-            "commands": [{"type": "complete_workflow", "result": None}],
-        },
+        payload=completion_payload(task),
         worker=True,
         timeout=timeout,
     )
+
+
+def completion_payload(task: dict[str, Any]) -> dict[str, Any]:
+    """Complete the run with its own input, which Native already encoded as an
+    Avro envelope; Native accepts no JSON result. The lease owner's
+    registration token proves the lease."""
+    command: dict[str, Any] = {"type": "complete_workflow"}
+    arguments = task.get("arguments")
+    if isinstance(arguments, dict) and arguments.get("codec") == "avro":
+        command["result"] = arguments
+    payload = {
+        "lease_owner": task["lease_owner"],
+        "workflow_task_attempt": task["workflow_task_attempt"],
+        "commands": [command],
+    }
+    token = WORKER_TOKENS.get(str(task.get("lease_owner")))
+    if token:
+        payload["registration_token"] = token
+    return payload
+
+
+def repeated_completion_acknowledged(status: int, body: dict[str, Any]) -> bool:
+    """An exact retry of a recorded completion changes nothing. Native
+    acknowledges it as already completed; a refusal is also acceptable."""
+    return status == 409 or (status == 200 and body.get("reason") == "already_completed")
 
 
 def describe(
@@ -909,9 +960,7 @@ RESULT: dict[str, Any] = {
         "connect_host": CONNECT_HOST,
         "published_ports": PUBLISHED_PORTS,
         "database": {"engine": "mysql", "instances": 1, "durability": "named_volume"},
-        "redis": {"instances": 1, "role": "acceleration_layer"},
-        "queue_workers": ["queue-worker"],
-        "scheduler_maintenance_runners": ["scheduler"],
+        "maintenance": "in_process_on_each_api_node",
         "sticky_sessions": False,
     },
     "artifacts": {
@@ -919,8 +968,6 @@ RESULT: dict[str, Any] = {
         "server_image_digest": os.environ["DW_FAILOVER_SERVER_IMAGE"],
         "mysql_image_requested": os.environ["DW_FAILOVER_MYSQL_IMAGE_REQUESTED"],
         "mysql_image_digest": os.environ["DW_FAILOVER_MYSQL_IMAGE"],
-        "redis_image_requested": os.environ["DW_FAILOVER_REDIS_IMAGE_REQUESTED"],
-        "redis_image_digest": os.environ["DW_FAILOVER_REDIS_IMAGE"],
         "load_balancer_image_requested": os.environ["DW_FAILOVER_NGINX_IMAGE_REQUESTED"],
         "load_balancer_image_digest": os.environ["DW_FAILOVER_NGINX_IMAGE"],
     },
@@ -969,42 +1016,6 @@ def require_passing_result() -> None:
         "required scenario did not pass",
     )
     require_recovery_bounds(BOUNDS)
-
-
-def inspect_php_workflow_package() -> dict[str, Any]:
-    package_script = r'''
-$lock = json_decode(file_get_contents('/app/composer.lock'), true);
-$package = null;
-foreach (($lock['packages'] ?? []) as $candidate) {
-    if (($candidate['name'] ?? null) === 'durable-workflow/workflow') {
-        $package = [
-            'name' => $candidate['name'],
-            'version' => $candidate['version'] ?? null,
-            'source_reference' => $candidate['source']['reference'] ?? null,
-            'dist_reference' => $candidate['dist']['reference'] ?? null,
-        ];
-        break;
-    }
-}
-if ($package === null) { fwrite(STDERR, 'workflow package missing'); exit(2); }
-$provenance = is_file('/app/.package-provenance')
-    ? array_values(array_filter(array_map('trim', file('/app/.package-provenance'))))
-    : [];
-$package['image_package_provenance'] = $provenance;
-$package['php_version'] = PHP_VERSION;
-echo json_encode($package, JSON_THROW_ON_ERROR);
-'''
-    package_result = command([
-        "docker", "run", "--rm", "--entrypoint", "php",
-        os.environ["DW_FAILOVER_SERVER_IMAGE"], "-r", package_script,
-    ])
-    workflow_package = json.loads(package_result.stdout)
-    require(bool(workflow_package.get("version")), "embedded workflow package version was not discoverable")
-    require(
-        bool(workflow_package.get("source_reference") or workflow_package.get("dist_reference") or workflow_package.get("image_package_provenance")),
-        "embedded workflow package has no exact source reference",
-    )
-    return {"embedded_workflow_package": workflow_package}
 
 
 def inspect_native_server(image: str, metadata: dict[str, Any]) -> dict[str, Any]:
@@ -1123,9 +1134,8 @@ def inspect_published_server() -> dict[str, Any]:
         and requested == (resolved if "@" in requested else "durableworkflow/server:" + str(labels.get("dev.durable-workflow.release.tag")))
     )
     require(native != php, "unknown or contradictory server implementation identity")
-    if native:
-        return inspect_native_server(image, metadata)
-    return inspect_php_workflow_package()
+    require(native, "the rehearsal runs the Native topology; PHP Server 2.x images are not supported")
+    return inspect_native_server(image, metadata)
 
 
 def provenance_phase() -> dict[str, Any]:
@@ -1133,7 +1143,7 @@ def provenance_phase() -> dict[str, Any]:
     raw = compose("config", "--format", "json").stdout
     config = json.loads(raw)
     services = config.get("services", {})
-    require(set(services) == {"bootstrap", "server-a", "server-b", "queue-worker", "scheduler", "load-balancer", "mysql", "redis"}, "unexpected Compose topology")
+    require(set(services) == NATIVE_SERVICES, f"unexpected Compose topology: {sorted(services)}")
     require(all("build" not in service for service in services.values()), "Compose build sections are forbidden")
     for service_name, service in services.items():
         image = str(service.get("image", ""))
@@ -1141,8 +1151,6 @@ def provenance_phase() -> dict[str, Any]:
         for volume in service.get("volumes", []) or []:
             volume_type = volume.get("type") if isinstance(volume, dict) else "volume"
             require(volume_type != "bind", f"bind mount is forbidden for {service_name}: {volume}")
-    require(sum(1 for name in services if name == "scheduler") == 1, "exactly one scheduler service is required")
-    require(sum(1 for name in services if name == "queue-worker") == 1, "exactly one queue worker service is required")
     identity = inspect_published_server()
     RESULT["artifacts"].update(identity)
     digest = hashlib.sha256(raw.encode()).hexdigest()
@@ -1201,36 +1209,29 @@ def start_topology() -> dict[str, Any]:
     wait_for_topology_readiness(30)
 
     running = compose("ps", "--status", "running", "--services").stdout.splitlines()
-    require(running.count("queue-worker") == 1, f"expected one running queue worker, got: {running}")
-    require(running.count("scheduler") == 1, f"expected one running scheduler, got: {running}")
+    require(sorted(running) == sorted(RUNNING_SERVICES), f"unexpected running services: {running}")
     image_ids: dict[str, str] = {}
-    for service in ("server-a", "server-b", "queue-worker", "scheduler", "load-balancer", "mysql", "redis"):
+    for service in RUNNING_SERVICES:
         container_id = compose("ps", "-q", service).stdout.strip()
         require(bool(container_id), f"missing container for {service}")
         image_ids[service] = command(["docker", "inspect", "--format", "{{.Image}}", container_id]).stdout.strip()
     RESULT["artifacts"]["runtime_image_ids"] = image_ids
     status, cluster, _ = request(LB, "/api/cluster/info")
     require(status == 200, f"cluster info failed: {status} {cluster}")
-    contract = cluster.get("single_region_failover_contract", {})
-    require(contract.get("schema") == "durable-workflow.v2.single-region-failover.contract", "released image does not expose the single-region failover contract")
-    require(contract.get("host_runner_contract", {}).get("runner_key") == "single-region-failover", "released image exposes an incompatible runner contract")
-    discovery_lease_seconds = require_effective_workflow_task_lease(
-        cluster,
-        contract,
-        BOUNDS["workflow_task_lease_seconds"],
-    )
-    suite_schema = parse_public_suite_schema(contract)
-    run_status_contract = parse_public_run_status_contract(contract.get("run_status_contract"))
+    require(cluster.get("implementation") == "rust", f"the shared endpoint is not a Native Server: {cluster.get('implementation')!r}")
+    capability = (cluster.get("worker_protocol", {}).get("server_capabilities", {}) or {}).get("lease_registration_token")
+    run_status_contract = parse_public_run_status_contract(NATIVE_RUN_STATUS_CONTRACT)
     PUBLIC_RUN_STATUS_CONTRACT.clear()
     PUBLIC_RUN_STATUS_CONTRACT.update(run_status_contract)
     RESULT["artifacts"]["server_reported_version"] = cluster.get("version")
-    RESULT["artifacts"]["suite_schema"] = suite_schema
+    RESULT["artifacts"]["server_implementation"] = cluster.get("implementation")
     RESULT["artifacts"]["run_status_contract"] = run_status_contract
-    RESULT["artifacts"]["workflow_task_lease_seconds"] = discovery_lease_seconds
+    RESULT["artifacts"]["workflow_task_lease_seconds"] = BOUNDS["workflow_task_lease_seconds"]
+    RESULT["artifacts"]["lease_registration_token"] = capability
     return {
         "running_services": sorted(running),
-        "cluster_info_contract_version": contract.get("version"),
-        "suite_schema": suite_schema,
+        "server_implementation": cluster.get("implementation"),
+        "lease_registration_token": capability,
         **TOPOLOGY_DIAGNOSTICS,
     }
 
@@ -1239,8 +1240,11 @@ def cross_node_phase() -> dict[str, Any]:
     worker = unique("cross-node-worker")
     registration = register_worker(worker)
     started = start_workflow(unique("cross-node"))
+    claimed_at = utc_now()
     task = poll_task(worker, SERVER_A)
     require(task.get("workflow_id") == started["workflow_id"], f"wrong task claimed: {task}")
+    lease_seconds = require_configured_claim_lease(task, claimed_at)
+    RESULT["artifacts"]["observed_claim_lease_seconds"] = lease_seconds
     status, completed, elapsed = complete_task(task, SERVER_B)
     require(status in (200, 202) and completed.get("recorded") is True, f"cross-node completion failed: {status} {completed}")
     show_status, shown, _ = describe(started["workflow_id"], started["run_id"])
@@ -1531,7 +1535,7 @@ def database_interruption_phase() -> dict[str, Any]:
         observation = wait_for(f"database-down readiness on {node}", lambda base=base: ready(base, 503), 20)
         require(
             observation["body"].get("status") == "not_ready"
-            and observation["body"].get("checks", {}).get("database", {}).get("status") == "unavailable",
+            and observation["body"].get("checks", {}).get("database", {}).get("status") in ("failed", "unavailable"),
             f"database readiness contract mismatch: {observation}",
         )
         transition = {"phase": "database_interruption", "node": node, "state": "not_ready", **observation}
@@ -1839,10 +1843,14 @@ def database_interruption_phase() -> dict[str, Any]:
     phase_evidence["duplicate_completion"] = {
         "http_status": duplicate_status,
         "rejected": duplicate_status == 409,
+        "acknowledged_without_effect": repeated_completion_acknowledged(duplicate_status, duplicate_body),
         "reason": duplicate_body.get("reason"),
         "completion_node": "server-b",
     }
-    require(duplicate_status == 409, f"duplicate completion was not refused: {duplicate_status} {duplicate_body}")
+    require(
+        repeated_completion_acknowledged(duplicate_status, duplicate_body),
+        f"repeated completion was neither refused nor acknowledged as already completed: {duplicate_status} {duplicate_body}",
+    )
     final_status, final, _ = describe(started["workflow_id"], started["run_id"], SERVER_A)
     final_description = {
         "http_status": final_status,
@@ -1900,88 +1908,6 @@ def database_interruption_phase() -> dict[str, Any]:
         "final_status": final_summary["raw_status"],
         "acknowledged_state_present": True,
     }
-
-
-def timed_discovery(worker_id: str, workflow_prefix: str) -> tuple[dict[str, Any], dict[str, Any], int, str]:
-    poll_request_id = unique(f"{workflow_prefix}-poll")
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(poll_task, worker_id, SERVER_A, 15, poll_request_id)
-        time.sleep(0.5)
-        started = start_workflow(unique(workflow_prefix), SERVER_B)
-        acknowledged_at = time.monotonic()
-        task = future.result(timeout=16)
-        discovery_ms = monotonic_ms(acknowledged_at)
-    require(task.get("workflow_id") == started["workflow_id"], f"discovery claimed wrong workflow: {task}")
-    return started, task, discovery_ms, poll_request_id
-
-
-def redis_interruption_phase() -> dict[str, Any]:
-    degraded_worker = unique("redis-degraded-worker")
-    recovered_worker = unique("redis-recovered-worker")
-    register_worker(degraded_worker)
-    register_worker(recovered_worker)
-    compose("stop", "redis", timeout=60)
-    warnings = []
-    for node, base in (("server-a", SERVER_A), ("server-b", SERVER_B)):
-        observation = wait_for(f"Redis warning readiness on {node}", lambda base=base: ready(base), 15)
-        cache = observation["body"].get("checks", {}).get("cache", {})
-        require(cache.get("status") == "warning", f"Redis loss did not report a readiness warning: {observation}")
-        require(cache.get("degraded_capability") == "long_poll_wake_acceleration", f"Redis warning did not name acceleration loss: {observation}")
-        transition = {"phase": "redis_interruption", "node": node, "state": "ready_with_warning", **observation}
-        RESULT["readiness_transitions"].append(transition)
-        warnings.append(transition)
-
-    degraded_started, degraded_task, degraded_ms, degraded_poll_request_id = timed_discovery(degraded_worker, "redis-degraded")
-    duplicate_status, duplicate_body, _ = request(
-        SERVER_B,
-        "/api/worker/workflow-tasks/poll",
-        method="POST",
-        payload={
-            "worker_id": degraded_worker,
-            "task_queue": TASK_QUEUE,
-            "poll_request_id": degraded_poll_request_id,
-        },
-        worker=True,
-        timeout=5,
-    )
-    require(duplicate_status in (200, 204), f"Redis-degraded duplicate poll failed: {duplicate_status} {duplicate_body}")
-    replayed_task = duplicate_body.get("task")
-    require(isinstance(replayed_task, dict), f"Redis-degraded request ID did not replay its durable lease: {duplicate_body}")
-    require(replayed_task.get("task_id") == degraded_task["task_id"], f"Redis-degraded request ID produced a duplicate lease: {duplicate_body}")
-    require(replayed_task.get("workflow_task_attempt") == degraded_task.get("workflow_task_attempt"), f"Redis-degraded request ID changed the lease attempt: {duplicate_body}")
-    status, completed, _ = complete_task(degraded_task, SERVER_B)
-    require(status in (200, 202) and completed.get("recorded") is True, f"Redis-degraded durable completion failed: {status} {completed}")
-
-    redis_returned = time.monotonic()
-    compose("start", "redis")
-    recovered_readiness = []
-    for node, base in (("server-a", SERVER_A), ("server-b", SERVER_B)):
-        observation = wait_for(
-            f"Redis recovery readiness on {node}",
-            lambda base=base: cache_ready(base),
-            BOUNDS["redis_ready_after_return_seconds"],
-        )
-        transition = {"phase": "redis_interruption", "node": node, "state": "ready", **observation}
-        RESULT["readiness_transitions"].append(transition)
-        recovered_readiness.append(transition)
-    redis_ready_ms = monotonic_ms(redis_returned)
-    recovered_started, recovered_task, recovered_ms, _ = timed_discovery(recovered_worker, "redis-recovered")
-    status, completed, _ = complete_task(recovered_task, SERVER_A)
-    require(status in (200, 202) and completed.get("recorded") is True, f"Redis-recovered completion failed: {status} {completed}")
-    require(degraded_ms <= BOUNDS["redis_poll_discovery_seconds"] * 1000, f"Redis-degraded poll discovery exceeded bound: {degraded_ms}ms")
-    require(recovered_ms <= BOUNDS["redis_recovered_poll_discovery_seconds"] * 1000, f"Redis-recovered poll discovery exceeded bound: {recovered_ms}ms")
-    require(redis_ready_ms <= BOUNDS["redis_ready_after_return_seconds"] * 1000, f"Redis readiness recovery exceeded bound: {redis_ready_ms}ms")
-    RESULT["recovery_timings_ms"].update({"redis_degraded_poll_discovery": degraded_ms, "redis_ready_after_return": redis_ready_ms, "redis_recovered_poll_discovery": recovered_ms})
-    RESULT["recovery_bounds"]["redis_poll_discovery_seconds"]["passed"] = True
-    RESULT["recovery_bounds"]["redis_recovered_poll_discovery_seconds"]["passed"] = True
-    RESULT["recovery_bounds"]["redis_ready_after_return_seconds"]["passed"] = True
-    RESULT["identities"]["redis_interruption"] = {
-        "degraded": {**degraded_started, "task_id": degraded_task["task_id"], "poll_request_id": degraded_poll_request_id},
-        "recovered": {**recovered_started, "task_id": recovered_task["task_id"]},
-    }
-    RESULT["loss_assertions"].append({"phase": "redis_interruption", "durable_state_preserved": True, "passed": True})
-    RESULT["duplicate_assertions"].append({"phase": "redis_interruption", "poll_request_id": degraded_poll_request_id, "replayed_task_id": replayed_task["task_id"], "duplicate_lease_observed": False, "passed": True})
-    return {"readiness_warnings": warnings, "readiness_recovered": recovered_readiness, "degraded_poll_discovery_ms": degraded_ms, "redis_ready_after_return_ms": redis_ready_ms, "recovered_poll_discovery_ms": recovered_ms, "request_id_replayed_task_id": replayed_task["task_id"], "request_id_duplicate_lease_observed": False, "durable_state_preserved": True}
 
 
 def worker_lease_loss_phase() -> dict[str, Any]:
@@ -2091,14 +2017,27 @@ def worker_lease_loss_phase() -> dict[str, Any]:
     duplicate_completion = {
         "http_status": duplicate_status,
         "rejected": duplicate_status == 409,
+        "acknowledged_without_effect": repeated_completion_acknowledged(duplicate_status, duplicate_body),
+        "reason": duplicate_body.get("reason"),
         "completion_node": "server-b",
     }
     phase_evidence["duplicate_completion"] = duplicate_completion
     require(
-        duplicate_status == 409,
-        "duplicate recovered-task completion was not refused: "
+        repeated_completion_acknowledged(duplicate_status, duplicate_body),
+        "repeated recovered-task completion was neither refused nor acknowledged as already completed: "
         f"{duplicate_status} {duplicate_body}",
     )
+    # The lost worker still holds its expired lease and its own valid
+    # registration token; the fence must refuse its completion.
+    stale_status, stale_body, _ = complete_task(task, SERVER_B)
+    stale_owner_fence = {
+        "http_status": stale_status,
+        "reason": stale_body.get("reason"),
+        "refused": stale_status == 409,
+        "completion_node": "server-b",
+    }
+    phase_evidence["stale_owner_fence"] = stale_owner_fence
+    require(stale_status == 409, f"the lost worker's completion was not refused: {stale_status} {stale_body}")
     final_status, final, _ = describe(started["workflow_id"], started["run_id"], LB)
     final_description = {
         "http_status": final_status,
@@ -2164,11 +2103,10 @@ def triggered_events(schedule_id: str) -> list[dict[str, Any]]:
     return [event for event in events if event.get("workflow_run_id")]
 
 
-def scheduler_restart_phase() -> dict[str, Any]:
-    compose("stop", "scheduler", timeout=60)
-    running = compose("ps", "--status", "running", "--services").stdout.splitlines()
-    require("scheduler" not in running, f"scheduler did not stop: {running}")
-    schedule_id = unique("scheduler-restart")
+def durable_schedule_restart_phase() -> dict[str, Any]:
+    """A schedule keeps its exact run count across a stop and restart of every
+    API node, with both nodes running maintenance at once."""
+    schedule_id = unique("schedule-restart")
     status, body, _ = request(
         LB,
         "/api/schedules",
@@ -2176,41 +2114,59 @@ def scheduler_restart_phase() -> dict[str, Any]:
         payload={
             "schedule_id": schedule_id,
             "spec": {"intervals": [{"every": "PT5S", "offset": "PT5S"}]},
-            "action": {"workflow_type": WORKFLOW_TYPE, "task_queue": TASK_QUEUE, "input": ["scheduler-restart"]},
-            "overlap_policy": "skip",
-            "max_runs": 1,
+            "action": {"workflow_type": WORKFLOW_TYPE, "task_queue": TASK_QUEUE},
+            "overlap_policy": "allow_all",
+            "max_runs": 2,
         },
     )
     require(status == 201 and body.get("outcome") == "created", f"schedule creation failed: {status} {body}")
-    time.sleep(7)
-    while_stopped = triggered_events(schedule_id)
-    require(len(while_stopped) == 0, f"schedule fired with scheduler stopped: {while_stopped}")
-    restarted_at = time.monotonic()
-    compose("start", "scheduler")
 
-    def one_fire() -> list[dict[str, Any]] | None:
-        events = triggered_events(schedule_id)
-        return events if len(events) >= 1 else None
+    def fires(count: int) -> Callable[[], list[dict[str, Any]] | None]:
+        def check() -> list[dict[str, Any]] | None:
+            events = triggered_events(schedule_id)
+            return events if len(events) >= count else None
+        return check
 
-    fired = wait_for("durable schedule fire after scheduler restart", one_fire, BOUNDS["scheduler_fire_after_restart_seconds"])
-    recovery_ms = monotonic_ms(restarted_at)
+    first = wait_for("first schedule fire with both nodes running", fires(1), 15)
+    require(len(first) == 1, f"two maintenance loops fired the schedule twice: {first}")
+    compose("stop", "server-a", "server-b", timeout=90)
     running = compose("ps", "--status", "running", "--services").stdout.splitlines()
-    require(running.count("scheduler") == 1, f"scheduler restart did not preserve singleton topology: {running}")
-    compose("stop", "scheduler", timeout=60)
-    time.sleep(1)
+    require("server-a" not in running and "server-b" not in running, f"API nodes did not stop: {running}")
+    time.sleep(7)  # at least one interval passes with no node running
+    restarted_at = time.monotonic()
+    compose("start", "server-a", "server-b", timeout=90)
+    # Restarted containers can publish new host ports.
+    for name, node in (("server_a", "server-a"), ("server_b", "server-b")):
+        endpoint = refresh_published_endpoint(name, node)
+        wait_for(f"{node} readiness after restart", lambda base=endpoint["base_url"]: ready(base), 30)
+    second = wait_for("second schedule fire after both nodes restart", fires(2), BOUNDS["schedule_fire_after_restart_seconds"])
+    recovery_ms = monotonic_ms(restarted_at)
+    time.sleep(6)  # one more interval: max_runs must hold across both nodes
     final_fires = triggered_events(schedule_id)
-    require(len(final_fires) == 1, f"scheduler restart produced duplicate fires: {final_fires}")
-    event = final_fires[0]
-    require(event.get("workflow_instance_id") and event.get("workflow_run_id"), f"schedule fire omitted workflow identity: {event}")
-    RESULT["recovery_timings_ms"]["scheduler_fire_after_restart"] = recovery_ms
-    RESULT["recovery_bounds"]["scheduler_fire_after_restart_seconds"]["passed"] = recovery_ms <= BOUNDS["scheduler_fire_after_restart_seconds"] * 1000
-    RESULT["identities"]["singleton_scheduler_restart"] = {
+    require(len(final_fires) == 2, f"the schedule did not fire exactly twice: {final_fires}")
+    run_ids = [event.get("workflow_run_id") for event in final_fires]
+    require(all(run_ids) and len(set(run_ids)) == 2, f"schedule fires did not start two distinct runs: {final_fires}")
+    RESULT["recovery_timings_ms"]["schedule_fire_after_restart"] = recovery_ms
+    RESULT["recovery_bounds"]["schedule_fire_after_restart_seconds"]["passed"] = (
+        recovery_ms <= BOUNDS["schedule_fire_after_restart_seconds"] * 1000
+    )
+    RESULT["identities"]["durable_schedule_restart"] = {"schedule_id": schedule_id, "run_ids": run_ids}
+    RESULT["duplicate_assertions"].append({
+        "phase": "durable_schedule_restart",
+        "api_nodes_running_maintenance": 2,
+        "fires_before_restart": len(first),
+        "fires_total": len(final_fires),
+        "max_runs": 2,
+        "passed": True,
+    })
+    return {
         "schedule_id": schedule_id,
-        "workflow_id": event["workflow_instance_id"],
-        "run_id": event["workflow_run_id"],
+        "fires_before_restart": len(first),
+        "fires_after_restart": len(second) - len(first),
+        "fires_total": len(final_fires),
+        "recovery_ms": recovery_ms,
+        "run_ids": run_ids,
     }
-    RESULT["duplicate_assertions"].append({"phase": "singleton_scheduler_restart", "fires_while_stopped": 0, "fires_after_restart": 1, "passed": True})
-    return {"schedule_id": schedule_id, "scheduler_instances": 1, "fires_while_stopped": 0, "fires_after_restart": len(fired), "recovery_ms": recovery_ms, "workflow_id": event["workflow_instance_id"], "run_id": event["workflow_run_id"]}
 
 
 def cleanup_project() -> dict[str, Any]:
@@ -2254,12 +2210,10 @@ def main() -> int:
         run_phase(active_phase, api_node_loss_phase)
         active_phase = "database_interruption"
         run_phase(active_phase, database_interruption_phase)
-        active_phase = "redis_interruption"
-        run_phase(active_phase, redis_interruption_phase)
         active_phase = "worker_lease_loss"
         run_phase(active_phase, worker_lease_loss_phase)
-        active_phase = "singleton_scheduler_restart"
-        run_phase(active_phase, scheduler_restart_phase)
+        active_phase = "durable_schedule_restart"
+        run_phase(active_phase, durable_schedule_restart_phase)
         require_passing_result()
         RESULT["outcome"] = "pass"
         return 0

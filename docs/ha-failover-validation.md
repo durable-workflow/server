@@ -268,6 +268,12 @@ holding:
 
 ## Exact-artifact Rehearsal
 
+The rehearsal qualifies the Native Server. Native runs the API and its
+maintenance in each node, so its topology is two API nodes on one database
+behind a load balancer, with no Redis, queue worker or scheduler process. The
+Redis, queue-worker and scheduler-runner rules earlier in this document describe
+the PHP Server 2.x topology.
+
 The reusable baseline rehearsal is
 `scripts/conformance/single-region-failover-published-artifacts.sh`, backed by
 `docker-compose.failover-rehearsal.yml`. It requires an explicit public server
@@ -301,12 +307,18 @@ resolve to the inspected index. The checked-out and current remote Git tag must
 both peel to the recorded source commit. Unknown or mixed implementation
 identities are refused before any in-image inspection.
 
-PHP images keep the existing `embedded_workflow_package` version/reference
-inspection. Their requested digest or exact tag must match the recognized PHP
-image identity before the package inspector runs. Passing either artifact
-inspector supplies only the provenance
-phase: every topology and recovery cell is still required before the complete
-rehearsal can pass. An inspector-only check does not qualify native failover.
+A PHP Server 2.x image is refused: the image selector refuses a 2.x tag, and the
+inspector refuses a recognized PHP image named by digest. Passing the artifact
+inspector supplies only the provenance phase: every topology and recovery cell
+is still required before the complete rehearsal can pass. An inspector-only
+check does not qualify native failover.
+
+The runner acts as the worker over HTTP. It registers each worker and sends the
+`registration_token` that registration returned on every lease request, so the
+nodes run at the default `DW_WORKER_LEASE_CREDENTIAL=required`. Native publishes
+no `single_region_failover_contract` in cluster info; the runner owns the
+public run-status table and verifies the configured workflow-task lease from a
+real claim's `lease_expires_at`.
 
 The runner connects to all three published endpoints through `127.0.0.1` by
 default. When the runner itself is in a container that controls a Docker daemon
@@ -344,16 +356,8 @@ The rehearsal:
   it remains live. If database recovery crosses the advertised expiry, it
   verifies the original owner receives the typed `lease_expired` fence, then
   measures a separately bounded replacement-worker reclaim and exactly-once
-  completion.
-- proves a Redis interruption does not cause any
-  acknowledged-work loss and surfaces `checks.cache.status=warning` with
-  `long_poll_wake_acceleration` as the degraded capability, not as an
-  `/api/ready` failure. The test starts a workflow, triggers the
-  Redis failover during steady-state polling, and asserts the
-  workflow continues making progress at the long-poll cadence, including a
-  request-ID poll retried through the other API node as the same durable lease, and
-  resumes accelerated discovery within the recorded recovery bound after the
-  cache reconnects.
+  completion. While the database is down, readiness reports `not_ready` with
+  the database check failed.
 - proves losing one API node mid-traffic does not produce
   acknowledged-write loss. The test claims a workflow task through one node,
   stops that node, and accepts shared-endpoint traffic only when the workflow
@@ -364,25 +368,24 @@ The rehearsal:
   and bounded load-balancer and survivor logs.
 - proves worker lease loss preserves the running workflow until the configured
   lease expires, then reclaims and completes it without mutating workflow input.
-- proves the scheduler/maintenance runner can be stopped and
-  restarted on a different host without firing duplicate schedules
-  and without leaving any schedule unevaluated past its
-  `next_fire_at` plus one tick. The test creates a schedule with a
-  short `next_fire_at`, kills the scheduler runner before its tick,
-  starts a new runner on a different host, and asserts exactly one
-  fire is observed.
+  An exact repeat of the recorded completion is refused or acknowledged as
+  `already_completed` without effect, and the lost worker's completion under
+  its old lease is refused.
+- proves a durable schedule keeps its exact run count across a stop and restart
+  of every API node while both nodes run maintenance. The test creates a
+  schedule limited to two runs, observes one fire with both nodes running,
+  stops both nodes past the next interval, starts them again, and asserts the
+  second fire arrives within the recorded bound and no third fire follows.
 
 The result uses schema `durable-workflow.v2.single-region-failover.result` and
 records, for the operator's recovery packet:
 
 - the elapsed wall-clock recovery time for each event class;
 - the observed substrate behavior (no acknowledged-write loss,
-  bounded discovery latency on Redis failover, bounded traffic
-  removal interval on API node loss, bounded resume latency on
-  scheduler restart);
-- the configuration of the database, Redis, queue worker, load balancer, and
-  scheduler orchestrator at the time of the rehearsal so the
-  evidence is reproducible;
+  bounded traffic removal interval on API node loss, bounded resume latency
+  of schedules after every node restarts);
+- the configuration of the database, API nodes and load balancer at the time
+  of the rehearsal so the evidence is reproducible;
 - the requested image references, resolved repository digests, runtime image
   IDs, Docker/Compose/Python versions, and a hash of the normalized Compose
   configuration;
@@ -394,7 +397,7 @@ records, for the operator's recovery packet:
 
 The baseline uses one MySQL container to exercise the engine-visible outage
 class; it does not claim to validate a cloud provider's promotion mechanism or
-promotion time. An operator claiming managed MySQL, PostgreSQL, or Redis HA
+promotion time. An operator claiming managed MySQL or PostgreSQL HA
 must retain provider-native promotion evidence alongside this result.
 
 A deployment that has not run the rehearsal is not yet self-serve
