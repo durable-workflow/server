@@ -195,3 +195,70 @@ async fn fresh_workflow_start_stores_the_full_api_timeout_range() {
         assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
     }
 }
+
+#[tokio::test]
+async fn namespace_maxima_apply_independently_and_keep_the_original_start_receipt() {
+    use super::namespaces::scoped;
+
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    let execution = "max_workflow_execution_timeout_seconds";
+    let run = "max_workflow_run_timeout_seconds";
+    let (status, namespace) = request(&app, "POST", "/api/namespaces", json!({
+        "name":"deadline-bounded", (execution):1800, (run):900,
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{namespace}");
+    assert_eq!(namespace[execution], 1800);
+    assert_eq!(namespace[run], 900);
+
+    let start = |id: &str| json!({
+        "workflow_id":id, "workflow_type":"echo", "task_queue":"test",
+        "input":envelope(Payload::Array(vec![])), "duplicate_policy":"use-existing",
+    });
+    let (status, unbounded) = request(&app, "POST", "/api/workflows", start("without-maxima")).await;
+    assert_eq!(status, StatusCode::CREATED, "{unbounded}");
+    assert!(unbounded.get("workflow_timeout_limits").is_none());
+    let history = run_history(&app, &json!("without-maxima"), &unbounded["run_id"]).await;
+    let payload = &events_of(&history, "WorkflowStarted")[0]["payload"];
+    assert!(payload["execution_deadline_at"].is_null());
+    assert!(payload["run_deadline_at"].is_null());
+
+    let mut requested = start("with-maxima");
+    requested["run_timeout_seconds"] = json!(1200);
+    let (status, started) = scoped(&app, "deadline-bounded", "POST", "/api/workflows", requested.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let receipt = json!({
+        "execution":{"requested_seconds":null,"maximum_seconds":1800,"effective_seconds":1800,"clamped":false},
+        "run":{"requested_seconds":1200,"maximum_seconds":900,"effective_seconds":900,"clamped":true},
+    });
+    assert_eq!(started["workflow_timeout_limits"], receipt);
+    let path = format!("/api/workflows/with-maxima/runs/{}/history", started["run_id"].as_str().unwrap());
+    let (status, response) = scoped(&app, "deadline-bounded", "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let started_history = events_of(&response["events"], "WorkflowStarted");
+    assert_eq!(started_history[0]["payload"]["run_timeout_seconds"], 900);
+    assert_eq!(started_history[0]["payload"]["execution_timeout_seconds"], 1800);
+    assert_eq!(started_history[0]["payload"]["workflow_timeout_limits"], receipt);
+    let (_, described) = scoped(&app, "deadline-bounded", "GET", "/api/workflows/with-maxima", Value::Null).await;
+    assert!(described["run_deadline_at"].is_string(), "{described}");
+    assert!(described["execution_deadline_at"].is_string(), "{described}");
+    let update = "/api/namespaces/deadline-bounded";
+    let (status, rejected) = request(&app, "PUT", update, json!({(execution):0})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejected}");
+    let (status, namespace) = request(&app, "PUT", update, json!({(run):null})).await;
+    assert_eq!(status, StatusCode::OK, "{namespace}");
+    assert_eq!(namespace[execution], 1800);
+    assert!(namespace.get(run).is_none());
+    let (status, reused) = scoped(&app, "deadline-bounded", "POST", "/api/workflows", requested).await;
+    assert_eq!(status, StatusCode::OK, "{reused}");
+    assert_eq!(reused["run_id"], started["run_id"]);
+    assert_eq!(reused["workflow_timeout_limits"], receipt);
+
+    let mut lower = start("smaller-request");
+    lower["execution_timeout_seconds"] = json!(300);
+    let (status, lower) = scoped(&app, "deadline-bounded", "POST", "/api/workflows", lower).await;
+    assert_eq!(status, StatusCode::CREATED, "{lower}");
+    assert_eq!(lower["workflow_timeout_limits"], json!({
+        "execution":{"requested_seconds":300,"maximum_seconds":1800,"effective_seconds":300,"clamped":false},
+    }));
+}

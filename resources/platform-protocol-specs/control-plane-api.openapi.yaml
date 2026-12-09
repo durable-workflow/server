@@ -12,7 +12,7 @@ info:
     protocol catalog.
 x-durable-workflow-catalog-entry: control_plane_api
 x-durable-workflow-catalog-schema: durable-workflow.v2.platform-protocol-specs.catalog
-x-durable-workflow-catalog-version: 16
+x-durable-workflow-catalog-version: 17
 x-durable-workflow-evolution-rule: additive_minor_breaking_major
 x-durable-workflow-message-streams-contract:
   discovery_path: /cluster/info#/message_streams_contract
@@ -89,7 +89,11 @@ paths:
         Native accepts default_activity_start_to_close_timeout_seconds as a
         positive integer, or null to reset to 3600. The effective namespace
         value applies to new remote activities without an explicit attempt,
-        total or heartbeat timeout.
+        total or heartbeat timeout. The optional Native fields
+        max_workflow_execution_timeout_seconds and max_workflow_run_timeout_seconds
+        accept positive integers up to 3153600000. Null clears the corresponding
+        maximum, and omission preserves the current setting. Namespace responses
+        include the maxima that are set.
       parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }]
       requestBody: { $ref: "#/components/requestBodies/JsonObject" }
       responses:
@@ -112,7 +116,11 @@ paths:
         Native accepts default_activity_start_to_close_timeout_seconds as a
         positive integer, or null to reset to 3600. The effective namespace
         value applies to new remote activities without an explicit attempt,
-        total or heartbeat timeout.
+        total or heartbeat timeout. The optional Native fields
+        max_workflow_execution_timeout_seconds and max_workflow_run_timeout_seconds
+        accept positive integers up to 3153600000. Null clears the corresponding
+        maximum, and omission preserves the current setting. Namespace responses
+        include the maxima that are set.
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/NamespacePath"
@@ -204,6 +212,13 @@ paths:
     post:
       tags: [workflows]
       operationId: startWorkflow
+      description: >
+        When a Native namespace maximum is set for a workflow timeout, the
+        maximum supplies an omitted timeout and clamps a higher request. The
+        optional workflow_timeout_limits receipt includes an execution and/or
+        run object with requested_seconds (nullable), maximum_seconds,
+        effective_seconds, and clamped. Returning an existing active run
+        preserves its original decision.
       parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }]
       requestBody: { $ref: "#/components/requestBodies/JsonObject" }
       responses:

@@ -6,6 +6,7 @@ use super::{
     refuse,
     store::{Store, now},
     text,
+    workflow_deadline_limits::{EXECUTION_FIELD, RUN_FIELD, Limits, Update},
 };
 use axum::http::StatusCode;
 use chrono::SecondsFormat;
@@ -30,8 +31,10 @@ fn requested_activity_default(body: &Value) -> Result<Option<Option<i64>>> {
 macro_rules! namespace_metadata_sql {
     ($suffix:literal) => {
         concat!(
-            "SELECT n.*,d.start_to_close_timeout_seconds AS activity_start_to_close_default FROM workflow_namespaces n ",
-            "LEFT JOIN dw_namespace_activity_defaults d ON d.namespace=n.name", $suffix,
+            "SELECT n.*,d.start_to_close_timeout_seconds AS activity_start_to_close_default,",
+            "l.execution_limit_seconds,l.run_limit_seconds FROM workflow_namespaces n ",
+            "LEFT JOIN dw_namespace_activity_defaults d ON d.namespace=n.name ",
+            "LEFT JOIN dw_namespace_workflow_deadline_limits l ON l.namespace=n.name", $suffix,
         )
     };
 }
@@ -159,15 +162,52 @@ where
         Ok(())
     }
 
+    pub(super) fn workflow_deadline_limits_from(row: &DB::Row) -> Result<Limits> {
+        Ok(Limits {
+            execution: DB::optional_number(row, "execution_limit_seconds")?,
+            run: DB::optional_number(row, "run_limit_seconds")?,
+        })
+    }
+
+    /// The namespace's optional ceilings for new workflow timeouts (server#1473).
+    pub(super) async fn workflow_deadline_limits(tx: &mut Transaction<'_, DB>, name: &str) -> Result<Limits> {
+        let row = Self::query("SELECT execution_limit_seconds,run_limit_seconds FROM dw_namespace_workflow_deadline_limits WHERE namespace=$1")
+            .bind(name).fetch_optional(&mut **tx).await?;
+        row.as_ref().map(Self::workflow_deadline_limits_from).transpose()
+            .map(Option::unwrap_or_default)
+    }
+
+    async fn set_workflow_deadline_limits(tx: &mut Transaction<'_, DB>, name: &str, limits: Limits) -> Result<()> {
+        if limits.execution.is_none() && limits.run.is_none() {
+            Self::query("DELETE FROM dw_namespace_workflow_deadline_limits WHERE namespace=$1")
+                .bind(name).execute(&mut **tx).await?;
+            return Ok(());
+        }
+        let sql = if DB::PHP_CONNECTION == "mysql" {
+            "INSERT INTO dw_namespace_workflow_deadline_limits(namespace,execution_limit_seconds,run_limit_seconds) VALUES ($1,NULLIF($2,0),NULLIF($3,0)) ON DUPLICATE KEY UPDATE execution_limit_seconds=VALUES(execution_limit_seconds),run_limit_seconds=VALUES(run_limit_seconds)"
+        } else {
+            "INSERT INTO dw_namespace_workflow_deadline_limits(namespace,execution_limit_seconds,run_limit_seconds) VALUES ($1,NULLIF($2,0),NULLIF($3,0)) ON CONFLICT(namespace) DO UPDATE SET execution_limit_seconds=excluded.execution_limit_seconds,run_limit_seconds=excluded.run_limit_seconds"
+        };
+        Self::query(sql).bind(name).bind(limits.execution.unwrap_or(0)).bind(limits.run.unwrap_or(0))
+            .execute(&mut **tx).await?;
+        Ok(())
+    }
+
     fn namespace_metadata(row: &DB::Row) -> Result<Value> {
-        Ok(
-            json!({"name":DB::string(row,"name")?,"description":DB::optional_string(row,"description")?,
+        let mut display = json!({"name":DB::string(row,"name")?,"description":DB::optional_string(row,"description")?,
             "retention_mode":DB::string(row,"retention_mode")?,"retention_days":DB::optional_number(row,"retention_days")?,
             "status":DB::string(row,"status")?,"external_payload_storage":DB::optional_document_row(row,"external_payload_storage")?,
             "default_activity_start_to_close_timeout_seconds":DB::optional_number(row,"activity_start_to_close_default")?.unwrap_or(DEFAULT_ACTIVITY_START_TO_CLOSE),
             "created_at":DB::optional_instant(row,"created_at")?.map(|t|t.to_rfc3339_opts(SecondsFormat::Secs,false)),
-            "updated_at":DB::optional_instant(row,"updated_at")?.map(|t|t.to_rfc3339_opts(SecondsFormat::Secs,false))}),
-        )
+            "updated_at":DB::optional_instant(row,"updated_at")?.map(|t|t.to_rfc3339_opts(SecondsFormat::Secs,false))});
+        let limits = Self::workflow_deadline_limits_from(row)?;
+        if let Some(seconds) = limits.execution {
+            display[EXECUTION_FIELD] = json!(seconds);
+        }
+        if let Some(seconds) = limits.run {
+            display[RUN_FIELD] = json!(seconds);
+        }
+        Ok(display)
     }
 
     pub(super) async fn list_namespaces(&self) -> Result<Value> {
@@ -198,6 +238,7 @@ where
         };
         let requested = requested_retention(&body)?;
         let activity_default = requested_activity_default(&body)?;
+        let deadline_limits = Update::parse(&body)?;
         let mut tx = self.begin().await?;
         let row = Self::query(namespace_metadata_sql!(" WHERE n.name=$1"))
             .bind(&name)
@@ -217,6 +258,9 @@ where
             .bind(description).bind(&mode).bind(days).bind(DB::bind_time(now())).bind(&name)
             .execute(&mut *tx).await?;
         Self::set_activity_default(&mut tx, &name, activity_default).await?;
+        if let Some(limits) = deadline_limits.resolve(Self::workflow_deadline_limits_from(&row)?) {
+            Self::set_workflow_deadline_limits(&mut tx, &name, limits).await?;
+        }
         let row = Self::query(namespace_metadata_sql!(" WHERE n.name=$1"))
             .bind(&name)
             .fetch_one(&mut *tx)
@@ -247,6 +291,7 @@ where
     pub(super) async fn create_namespace(&self, body: Value) -> Result<Value> {
         let name = text(&body, "name")?;
         let activity_default = requested_activity_default(&body)?;
+        let deadline_limits = Update::parse(&body)?;
         let description = body.get("description").filter(|v| !v.is_null());
         let mode = body
             .get("retention_mode")
@@ -298,6 +343,9 @@ where
         )
         .await?;
         Self::set_activity_default(&mut tx, &name, activity_default).await?;
+        if let Some(limits) = deadline_limits.resolve(Limits::default()) {
+            Self::set_workflow_deadline_limits(&mut tx, &name, limits).await?;
+        }
         let row = Self::query(namespace_metadata_sql!(" WHERE n.name=$1"))
             .bind(&name)
             .fetch_one(&mut *tx)
