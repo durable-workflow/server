@@ -166,6 +166,33 @@ async fn session_bound_activities_are_admitted_held_limited_and_renewed() {
     assert_eq!(request(&app, "POST", &format!("{path}/complete"), completion).await.0, StatusCode::OK);
 }
 
+// A session activity's history records its routing, like PHP's
+// `ActivitySnapshot::fromExecution`. SDK replay compares it with the authored
+// call (sdk-rust#496), so a missing snapshot fails every cold replay. An
+// activity outside a session records none.
+#[tokio::test]
+async fn session_activity_history_records_its_worker_session_routing() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    session_worker(&app, "author", json!(["worker_sessions"])).await;
+    let run = start(&app, "session-history").await;
+    let task = poll(&app, "author", "workflow").await;
+    let session = json!({"session_id":"recorded","requirements":["gpu"],"lease_seconds":5,"ttl_seconds":60});
+    let plain = json!({"type":"schedule_activity","activity_type":"act","arguments":envelope(Payload::Array(vec![]))});
+    let (status, done) = finish_task(&app, &task, json!([bound(session), plain])).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    let path = format!("/api/workflows/session-history/runs/{}/history", run["run_id"].as_str().unwrap());
+    let (status, history) = request(&app, "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let scheduled: Vec<&Value> = history["events"].as_array().unwrap().iter()
+        .filter(|event| event["event_type"] == "ActivityScheduled").collect();
+    assert_eq!(scheduled.len(), 2, "{history}");
+    let recorded = &scheduled[0]["payload"]["activity"]["worker_session"];
+    assert_eq!((recorded["session_id"].clone(), recorded["requirements"].clone(), recorded["lease_seconds"].clone(),
+        recorded["ttl_seconds"].clone()), (json!("recorded"), json!(["gpu"]), json!(5), json!(60)), "{history}");
+    assert!(scheduled[1]["payload"]["activity"].get("worker_session").is_none(), "{history}");
+}
+
 // Session numbers have portable maxima, the same in PHP (Server #740). One
 // above a maximum, and i64::MAX, are refused with 422 before any arithmetic
 // or write, on the create and heartbeat routes and in a schedule_activity
