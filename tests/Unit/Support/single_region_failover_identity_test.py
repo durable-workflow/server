@@ -59,9 +59,6 @@ class PublishedIdentityTest(unittest.TestCase):
             "signature": {"certificate": self.certificate},
             "statement": {"subject": [{"digest": {"sha256": IMAGE.split("@sha256:")[1]}}]},
         }}]
-        self.php_package = {"name": "durable-workflow/workflow", "version": "2.15.12",
-                            "source_reference": "d" * 40, "dist_reference": "d" * 40,
-                            "image_package_provenance": [], "php_version": "8.4.27"}
         self.verifier_error = None
 
     def command(self, args, **kwargs):
@@ -79,8 +76,6 @@ class PublishedIdentityTest(unittest.TestCase):
             if self.verifier_error:
                 raise self.verifier_error
             value = self.attestations
-        elif args[:3] == ["docker", "run", "--rm"] and "php" in args:
-            value = self.php_package
         else:
             self.fail("Unexpected external command")
         return subprocess.CompletedProcess(args, 0, json.dumps(value), "")
@@ -118,19 +113,12 @@ class PublishedIdentityTest(unittest.TestCase):
         self.assertEqual(CONFIG_DIGEST, identity["image_config_digest"])
         self.assertNotEqual(identity["local_image_id"], identity["image_config_digest"])
 
-    def test_php_inspection_preserves_the_original_package_record(self):
+    def test_php_server_image_is_refused_before_execution(self):
         self.legacy_php()
-        self.assertEqual({"embedded_workflow_package": self.php_package}, self.inspect())
-        self.assertEqual(2, len(self.commands))
-        self.assertIn("/app/composer.lock", self.commands[1][0][-1])
-        self.assertFalse(any(args[0] == "gh" for args, _ in self.commands))
-
-    def test_php_inspection_still_rejects_missing_package_provenance(self):
-        self.legacy_php()
-        self.php_package["source_reference"] = None
-        self.php_package["dist_reference"] = None
-        with self.assertRaisesRegex(AssertionError, "no exact source reference"):
+        with self.assertRaisesRegex(AssertionError, "Native topology"):
             self.inspect()
+        self.assertEqual(1, len(self.commands))
+        self.assertFalse(any(args[:2] == ["docker", "run"] for args, _ in self.commands))
 
     def test_failed_signature_verification_never_falls_back_to_php(self):
         self.verifier_error = subprocess.CalledProcessError(1, ["gh", "attestation", "verify"])
@@ -170,13 +158,14 @@ class PublishedIdentityTest(unittest.TestCase):
             self.inspect()
         self.assertEqual(1, len(self.commands))
 
-    def test_php_requested_tag_and_digest_accept_public_repository_aliases(self):
+    def test_php_requested_tag_and_digest_are_refused_under_every_public_alias(self):
         for prefix in ("", "docker.io/", "index.docker.io/"):
             for reference in ("durableworkflow/server:2.11.8", IMAGE):
                 with self.subTest(prefix=prefix, reference=reference):
                     self.legacy_php()
                     os.environ["DW_FAILOVER_SERVER_IMAGE_REQUESTED"] = prefix + reference
-                    self.assertEqual({"embedded_workflow_package": self.php_package}, self.inspect())
+                    with self.assertRaisesRegex(AssertionError, "Native topology"):
+                        self.inspect()
 
     def test_php_wrong_requested_tag_is_refused_before_execution(self):
         self.legacy_php()
@@ -232,8 +221,7 @@ class PublishedIdentityTest(unittest.TestCase):
         self.assertTrue(any(args[-1] == "durableworkflow/server:3.1.0" for args, _ in self.commands))
 
     def test_native_identity_phase_does_not_pass_recovery_cells(self):
-        services = {name: {"image": IMAGE} for name in ["bootstrap", "server-a", "server-b",
-                    "queue-worker", "scheduler", "load-balancer", "mysql", "redis"]}
+        services = {name: {"image": IMAGE} for name in sorted(runner.NATIVE_SERVICES)}
         raw = json.dumps({"services": services})
         with mock.patch.object(runner, "command", side_effect=self.command), \
                 mock.patch.object(runner, "compose", return_value=subprocess.CompletedProcess([], 0, raw, "")), \
@@ -297,3 +285,42 @@ for name, mutate in [
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NativeWorkerProtocolTest(unittest.TestCase):
+    def tearDown(self):
+        runner.WORKER_TOKENS.clear()
+
+    def test_completion_proves_the_lease_with_the_owner_registration_token(self):
+        runner.WORKER_TOKENS["worker-a"] = "a" * 32
+        envelope = {"codec": "avro", "blob": "wwE="}
+        payload = runner.completion_payload({"lease_owner": "worker-a", "workflow_task_attempt": 2, "arguments": envelope})
+        self.assertEqual("a" * 32, payload["registration_token"])
+        self.assertEqual([{"type": "complete_workflow", "result": envelope}], payload["commands"])
+        self.assertEqual(2, payload["workflow_task_attempt"])
+
+    def test_completion_sends_no_token_for_an_unregistered_owner_and_no_json_result(self):
+        payload = runner.completion_payload({"lease_owner": "stranger", "workflow_task_attempt": 1, "arguments": ["json"]})
+        self.assertNotIn("registration_token", payload)
+        self.assertEqual([{"type": "complete_workflow"}], payload["commands"])
+
+    def test_repeated_completion_is_refused_or_acknowledged_without_effect(self):
+        self.assertTrue(runner.repeated_completion_acknowledged(409, {"reason": "lease_expired"}))
+        self.assertTrue(runner.repeated_completion_acknowledged(200, {"reason": "already_completed"}))
+        self.assertFalse(runner.repeated_completion_acknowledged(200, {"recorded": True}))
+        self.assertFalse(runner.repeated_completion_acknowledged(202, {"reason": "already_completed"}))
+
+    def test_claim_lease_must_match_the_configured_workflow_task_lease(self):
+        claimed = runner.dt.datetime(2026, 12, 9, 8, 0, 0, tzinfo=runner.dt.timezone.utc)
+        lease = runner.BOUNDS["workflow_task_lease_seconds"]
+        expiry = (claimed + runner.dt.timedelta(seconds=lease)).isoformat().replace("+00:00", "Z")
+        self.assertEqual(lease, runner.require_configured_claim_lease({"lease_expires_at": expiry}, claimed))
+        far = (claimed + runner.dt.timedelta(seconds=lease + 30)).isoformat().replace("+00:00", "Z")
+        with self.assertRaisesRegex(AssertionError, "configured"):
+            runner.require_configured_claim_lease({"lease_expires_at": far}, claimed)
+
+    def test_topology_is_the_native_service_set(self):
+        self.assertEqual({"schema-plan", "schema-install", "server-a", "server-b", "load-balancer", "mysql"},
+                         runner.NATIVE_SERVICES)
+        self.assertNotIn("redis_interruption", runner.REQUIRED_PHASES)
+        self.assertIn("durable_schedule_restart", runner.REQUIRED_PHASES)
