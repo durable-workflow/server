@@ -7443,6 +7443,11 @@ where
                     payload["activity"][field] = json!(value);
                 }
             }
+            // `ActivitySnapshot::fromExecution` records a session activity's
+            // routing, which SDK replay compares with the authored call.
+            if options["worker_session"].is_object() {
+                payload["activity"]["worker_session"] = options["worker_session"].clone();
+            }
             // `ActivitySnapshot::fromExecution`: an abandoned activity names
             // the lifetime it keeps after the run stops waiting.
             if options["cancellation_policy"] == "abandon"
