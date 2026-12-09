@@ -1115,6 +1115,10 @@ fn worker_route(rest: &str) -> Option<Allowed> {
             | ["workflow-tasks", _, "local-activities", "prepare" | "recover" | "checkpoint" | "checkpoint-group"]
             | ["workflow-tasks", _, "local-activities", _, "control" | "heartbeat" | "outcome" | "acknowledge-cancellation"]
             | ["activity-tasks", _, "complete" | "fail" | "heartbeat" | "status" | "renew-lease" | "acknowledge-cancellation"]
+            // Provisional delivery and activity continuations act on the task
+            // through the namespace-scoped task row, like the routes above.
+            | ["activity-tasks", _, "admit" | "release"]
+            | ["activity-tasks", _, "continuation", "history" | "complete"]
     )
     .then_some(Allowed::Any)
 }
@@ -3885,3 +3889,48 @@ mod worker_envelope_tests {
         assert_eq!(complete_worker_envelope(b"{\"\xc3\x28\":1}"), None);
     }
 }
+
+#[cfg(test)]
+mod named_namespace_route_tests {
+    use super::*;
+
+    #[test]
+    fn named_namespaces_serve_provisional_delivery_and_continuations() {
+        for path in [
+            "/api/worker/activity-tasks/t-1/admit",
+            "/api/worker/activity-tasks/t-1/release",
+            "/api/worker/activity-tasks/t-1/continuation/history",
+            "/api/worker/activity-tasks/t-1/continuation/complete",
+            "/api/worker/activity-tasks/t-1/renew-lease",
+        ] {
+            assert!(named_namespace_operation("POST", path), "{path}");
+        }
+        assert!(!named_namespace_operation("POST", "/api/worker/activity-tasks/t-1/continuation/other"));
+    }
+
+    /// Every worker route a worker in the default namespace can call is
+    /// also served in a named namespace; a new route that misses the
+    /// allowlist would otherwise answer route-not-found there.
+    #[test]
+    fn every_inventoried_worker_route_is_served_in_named_namespaces() {
+        let inventory: Value = serde_json::from_str(include_str!("route-authorization.v1.json")).unwrap();
+        let mut checked = 0;
+        for route in inventory["routes"].as_array().unwrap() {
+            let path = route["path"].as_str().unwrap();
+            if !path.starts_with("/api/worker/") {
+                continue;
+            }
+            let concrete: String = path
+                .split('/')
+                .map(|segment| if segment.starts_with('{') { "id-1" } else { segment })
+                .collect::<Vec<_>>()
+                .join("/");
+            let method = route["method"].as_str().unwrap();
+            assert!(named_namespace_operation(method, &concrete), "{method} {path}");
+            checked += 1;
+        }
+        assert!(checked >= 47, "only {checked} worker routes inventoried");
+        assert!(!named_namespace_operation("POST", "/api/worker/activity-tasks/t-1/admit/extra"));
+    }
+}
+
