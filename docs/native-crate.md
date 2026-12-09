@@ -312,6 +312,15 @@ moves to `rust-upgrading`, which every node refuses
 resumes an interrupted upgrade. Anything else is refused before any change.
 There is no downgrade: restore the backup to go back.
 
+Upgrading MySQL to 30 or MariaDB to 29 rewrites `workflow_runs` once
+(`ALGORITHM=COPY`) to store run deadlines as UTC `DATETIME(6)` instead of
+`TIMESTAMP(6)`, whose range ends in 2038. The copy runs on a `+00:00` session,
+so every stored deadline keeps its instant. It takes time proportional to the
+table's size, and no node serves while it runs. PostgreSQL 28 widens the two
+stored timeout durations to `bigint`. SQLite already stored the full range.
+These steps let every backend store the start API's maximum timeout of
+3,153,600,000 seconds (server#1486).
+
 Upgradable versions: 7 (`3.0.0-rc.1`, `3.0.0-rc.2`) to 8. Released step
 files never change; `0007_checksum.txt` pins the version 7 migration each
 backend recorded.

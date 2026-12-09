@@ -78,6 +78,17 @@ if ($argc !== 4) {
 $native = projectPostgresChildCheckpoints(catalog($argv[3]));
 $native = projectPostgresTaskAttention($native);
 $native = projectPostgresStorageBindings(projectPostgresDispatchSummary(projectPostgresScopedDispatch(projectPostgresReadyOrigin($native))));
+// Native 28 stores the start API's full timeout range (server#1486); the
+// published PHP schema keeps signed integer durations.
+$native = array_map(static function (array $row): array {
+    if ($row[0] === 'column' && $row[2]['type'] === 'bigint'
+        && (($row[1] === 'workflow_runs.23' && $row[2]['name'] === 'run_timeout_seconds')
+            || ($row[1] === 'workflow_instances.8' && $row[2]['name'] === 'execution_timeout_seconds'))) {
+        $row[2]['type'] = 'integer';
+    }
+
+    return $row;
+}, $native);
 $tables = ['_sqlx_migrations', 'dw_server_schema', 'dw_task_completions', 'dw_poll_receipts', 'dw_query_cache', 'dw_worker_registration_incarnations', 'dw_worker_session_holders', 'dw_stream_reclaims', 'dw_service_call_deadlines', 'dw_service_admission_counters', 'dw_external_payload_deletions', 'dw_run_command_contracts', 'dw_task_queue_pauses', 'dw_namespace_activity_defaults', 'dw_workflow_turns', 'dw_workflow_turn_inputs', 'dw_run_trace_origins', 'dw_command_trace_parents', 'dw_group_input_requirements', 'dw_sdk_behavior_flag_activations', 'dw_staged_workflow_patch_markers', 'dw_staged_workflow_patches', 'dw_update_validation_replay', 'dw_command_intents', 'dw_child_supervisions'];
 $indexes = ['_sqlx_migrations_pkey', 'dw_task_completions_pkey', 'dw_poll_receipts_pkey', 'dw_workflow_tasks_poll', 'dw_query_cache_expiration', 'dw_poll_receipts_expiration', 'dw_query_cache_pkey', 'dw_worker_registration_incarnations_pkey', 'dw_worker_incarnation_authority', 'dw_worker_incarnation_retention', 'dw_worker_session_holders_pkey', 'dw_stream_reclaims_pkey', 'dw_stream_reclaims_due', 'dw_service_call_deadlines_pkey', 'dw_service_call_deadlines_due', 'dw_service_admission_counters_pkey', 'dw_service_admission_counters_expiry', 'dw_external_payload_deletions_pkey', 'dw_external_payload_deletions_uri', 'dw_external_payload_deletions_due', 'dw_run_command_contracts_pkey', 'dw_run_command_contracts_namespace', 'dw_task_queue_pauses_pkey', 'dw_namespace_activity_defaults_pkey', 'dw_workflow_turns_pkey', 'dw_workflow_turns_workflow_run_id_open_guard_key', 'dw_workflow_turn_inputs_pkey', 'dw_workflow_turn_inputs_apply_order', 'dw_workflow_turn_inputs_turn', 'dw_run_trace_origins_pkey', 'dw_command_trace_parents_pkey', 'dw_group_input_requirements_pkey', 'dw_sdk_behavior_flag_activations_pkey', 'dw_staged_workflow_patch_markers_pkey', 'dw_staged_workflow_patches_pkey', 'dw_update_validation_replay_pkey', 'dw_command_intents_pkey', 'dw_command_intents_namespace', 'dw_child_supervisions_pkey', 'dw_child_supervisions_run_link', 'dw_child_supervisions_link', 'dw_child_supervisions_child', 'dw_child_supervisions_namespace', 'dw_workflow_runs_status_deadline', 'dw_activity_executions_status', 'dw_workflow_run_summaries_retention', 'dw_workflow_tasks_run_fence'];
 $native = array_values(array_filter($native, static function (array $row) use ($tables, $indexes): bool {

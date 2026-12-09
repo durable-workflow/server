@@ -163,37 +163,35 @@ pub(super) fn validate(body: &Value) -> Result<StartRequest> {
     })
 }
 
-/// Reject a duration the current storage cannot persist before writing a
-/// workflow. The API maximum is independently enforced during validation.
+/// The deadline a timeout sets from `started_at`. Every backend stores the
+/// start API's full range (server#1486): PostgreSQL 28 uses bigint durations
+/// and MySQL 30 / MariaDB 29 UTC DATETIME deadlines. Only arithmetic overflow,
+/// which validation's API maximum already excludes, is refused here.
 pub(super) fn persisted_deadline<DB: super::backend::Backend>(
     started_at: chrono::DateTime<chrono::Utc>,
     seconds: Option<i64>,
     field: &'static str,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
     let Some(seconds) = seconds else { return Ok(None) };
-    let deadline = chrono::Duration::try_seconds(seconds).and_then(|duration| started_at.checked_add_signed(duration));
-    let limit = match DB::NAME {
-        "PostgreSQL" if seconds > i64::from(i32::MAX) => Some("2147483647 seconds"),
-        "MySQL" if deadline.is_some_and(|value| value.timestamp() > i64::from(i32::MAX)) => Some("2038-01-19T03:14:07Z"),
-        _ => None,
-    };
-    if let (Some(deadline), None) = (deadline, limit) {
-        return Ok(Some(deadline));
-    }
-    Err(super::RuntimeError::Protocol {
-        status: StatusCode::UNPROCESSABLE_ENTITY,
-        response: serde_json::json!({"reason":"workflow_timeout_storage_range", "field":field, "storage_limit":limit,
-            "message":format!("The {field} field exceeds the database's workflow deadline range.")}),
-    })
+    chrono::Duration::try_seconds(seconds)
+        .and_then(|duration| started_at.checked_add_signed(duration))
+        .map(Some)
+        .ok_or_else(|| super::RuntimeError::Protocol {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            response: serde_json::json!({"reason":"workflow_timeout_storage_range", "field":field, "storage_limit":null,
+                "message":format!("The {field} field exceeds the database's workflow deadline range.")}),
+        })
 }
 
 #[cfg(test)]
 #[test]
-fn the_mysql_storage_guard_uses_the_utc_timestamp_boundary() {
+fn every_backend_accepts_the_start_api_maximum_beyond_2038() {
     let now = chrono::DateTime::from_timestamp(2_147_483_646, 0).unwrap();
-    assert_eq!(persisted_deadline::<sqlx::MySql>(now, Some(1), "run_timeout_seconds").unwrap()
-        .unwrap().timestamp(), 2_147_483_647);
-    assert!(matches!(persisted_deadline::<sqlx::MySql>(now, Some(2), "run_timeout_seconds"),
+    let maximum = 3_153_600_000;
+    let mysql = persisted_deadline::<sqlx::MySql>(now, Some(maximum), "run_timeout_seconds").unwrap().unwrap();
+    assert_eq!(mysql.timestamp(), 2_147_483_646 + maximum);
+    assert!(persisted_deadline::<sqlx::Postgres>(now, Some(maximum), "execution_timeout_seconds").unwrap().is_some());
+    assert!(matches!(persisted_deadline::<sqlx::MySql>(now, Some(i64::MAX), "run_timeout_seconds"),
         Err(super::RuntimeError::Protocol { status: StatusCode::UNPROCESSABLE_ENTITY, .. })));
 }
 

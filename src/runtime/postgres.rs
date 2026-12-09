@@ -13,7 +13,7 @@ use sqlx::{
 
 use super::{Result, refuse};
 
-pub const VERSION: i64 = 27;
+pub const VERSION: i64 = 28;
 pub const CATALOG_QUERY: &str = include_str!("postgres-catalog.sql");
 type Catalog = Vec<(String, String, Json<Value>)>;
 
@@ -54,12 +54,27 @@ pub(super) const FIRST_TASK_CANDIDATES_SQL: &str = postgres_task_candidates_sql!
 fn migrator() -> &'static Migrator {
     static MIGRATOR: OnceLock<Migrator> = OnceLock::new();
     MIGRATOR.get_or_init(|| {
+        let previous = retained_v27_migrator().iter().next().expect("retained PostgreSQL migration");
+        let step = step(previous.version).expect("wide workflow deadline duration step");
+        let sql = format!("{}\n{step}", previous.sql.as_ref());
+        let description = format!("{} and wide workflow deadline durations", previous.description);
+        let mut migrations = Migrator::with_migrations(vec![Migration::new(
+            VERSION, description.into(), MigrationType::Simple, sqlx::AssertSqlSafe(sql).into_sql_str(), false,
+        )]);
+        migrations.set_locking(false);
+        migrations
+    })
+}
+
+fn retained_v27_migrator() -> &'static Migrator {
+    static MIGRATOR: OnceLock<Migrator> = OnceLock::new();
+    MIGRATOR.get_or_init(|| {
         let previous = retained_v26_migrator().iter().next().expect("retained PostgreSQL migration");
         let step = step(previous.version).expect("SDK behavior flag activation lookup step");
         let sql = format!("{}\n{step}", previous.sql.as_ref());
         let description = format!("{} and SDK behavior flag activations", previous.description);
         let mut migrations = Migrator::with_migrations(vec![Migration::new(
-            VERSION, description.into(), MigrationType::Simple, sqlx::AssertSqlSafe(sql).into_sql_str(), false,
+            27, description.into(), MigrationType::Simple, sqlx::AssertSqlSafe(sql).into_sql_str(), false,
         )]);
         migrations.set_locking(false);
         migrations
@@ -462,6 +477,7 @@ fn earlier_migration(version: i64) -> Option<(&'static Migration, &'static str)>
     static V13: OnceLock<Migration> = OnceLock::new();
     static V14: OnceLock<Migration> = OnceLock::new();
     match version {
+        27 => retained_v27_migrator().iter().next().map(|migration| (migration, include_str!("../../migrations/postgres/0027_catalog.json"))),
         26 => retained_v26_migrator().iter().next().map(|migration| (migration, include_str!("../../migrations/postgres/0026_catalog.json"))),
         25 => retained_v25_migrator().iter().next().map(|migration| (migration, include_str!("../../migrations/postgres/0025_catalog.json"))),
         24 => retained_v24_migrator().iter().next().map(|migration| (migration, include_str!("../../migrations/postgres/0024_catalog.json"))),
@@ -673,6 +689,7 @@ fn earlier_migration(version: i64) -> Option<(&'static Migration, &'static str)>
 /// The step file that moves a native database from `version` to the next.
 fn step(version: i64) -> Option<&'static str> {
     match version {
+        27 => Some(include_str!("../../migrations/postgres/0028_widen_workflow_deadline_durations.sql")),
         26 => Some(include_str!("../../migrations/postgres/0027_sdk_behavior_flag_activations.sql")),
         25 => Some(include_str!("../../migrations/postgres/0026_group_input_requirements.sql")),
         24 => Some(include_str!("../../migrations/postgres/0025_command_trace_parents.sql")),
@@ -729,7 +746,8 @@ pub(super) fn native_relations_sql() -> Result<String> {
                 "\n", include_str!("../../migrations/postgres/0024_run_trace_origins.sql"),
                 "\n", include_str!("../../migrations/postgres/0025_command_trace_parents.sql"),
                 "\n", include_str!("../../migrations/postgres/0026_group_input_requirements.sql"),
-                "\n", include_str!("../../migrations/postgres/0027_sdk_behavior_flag_activations.sql")
+                "\n", include_str!("../../migrations/postgres/0027_sdk_behavior_flag_activations.sql"),
+                "\n", include_str!("../../migrations/postgres/0028_widen_workflow_deadline_durations.sql")
         ),
     )
 }
@@ -893,7 +911,7 @@ pub(super) async fn verify(connection: &mut PgConnection) -> Result<()> {
     // from SQL text. It retains types, precision, defaults, indexes, foreign
     // keys and sequence ownership while excluding live rows/sequence values.
     let expected: Catalog =
-        serde_json::from_str(include_str!("../../migrations/postgres/0027_catalog.json"))?;
+        serde_json::from_str(include_str!("../../migrations/postgres/0028_catalog.json"))?;
     let actual = catalog(connection).await?;
     if actual != expected {
         return Err(refuse(
@@ -2789,6 +2807,32 @@ mod tests {
     }
 
     // Reconstruct each retained bootstrap and verify its original physical catalog.
+    /// server#1486: the upgrade to 28 widens both stored durations without
+    /// changing existing values, and the widened columns hold the start API's
+    /// maximum.
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL; run qualification_ explicitly"]
+    async fn qualification_wide_workflow_deadline_upgrade_preserves_prior_values() {
+        let db = Database::new().await;
+        version_database(&db, 27).await;
+        let mut connection = db.connection().await;
+        sqlx::query("INSERT INTO workflow_instances(id,workflow_type,workflow_class,execution_timeout_seconds) VALUES ('old-instance','echo','echo',2147483647)")
+            .execute(&mut connection).await.unwrap();
+        sqlx::query("INSERT INTO workflow_runs(id,workflow_instance_id,run_number,workflow_type,workflow_class,status,run_timeout_seconds,run_deadline_at) VALUES ('old-deadline','old-instance',1,'echo','echo','pending',2147483647,'2030-01-01 02:03:04.123456')")
+            .execute(&mut connection).await.unwrap();
+        connection.close().await.unwrap();
+        assert_eq!(PostgresStorage::upgrade(db.options.clone()).await.unwrap(), 27);
+        PostgresStorage::check(db.options.clone()).await.unwrap();
+        let mut connection = db.connection().await;
+        let stored: (i64, i64, bool) = sqlx::query_as("SELECT i.execution_timeout_seconds,r.run_timeout_seconds,r.run_deadline_at='2030-01-01 02:03:04.123456' FROM workflow_runs r JOIN workflow_instances i ON i.id=r.workflow_instance_id WHERE r.id='old-deadline'")
+            .fetch_one(&mut connection).await.unwrap();
+        assert_eq!(stored, (2_147_483_647, 2_147_483_647, true));
+        sqlx::query("UPDATE workflow_runs SET run_timeout_seconds=3153600000 WHERE id='old-deadline'")
+            .execute(&mut connection).await.unwrap();
+        connection.close().await.unwrap();
+        db.remove().await;
+    }
+
     async fn version_database(db: &Database, version: i64) {
         let (earlier, earlier_catalog) = earlier_migration(version).unwrap();
         let mut connection = db.connection().await;

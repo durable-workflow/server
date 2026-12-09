@@ -173,15 +173,14 @@ async fn reports_before_a_deadline_are_acknowledged() {
     }
 }
 
+// server#1486: every backend stores the start API's full range. The API
+// maximum is admitted, also beyond MySQL's former 2038 TIMESTAMP limit, and
+// one second more is refused by validation before any run is written.
 #[tokio::test]
-async fn fresh_workflow_start_refuses_unrepresentable_storage_deadlines() {
+async fn fresh_workflow_start_stores_the_full_api_timeout_range() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
-    let (admitted, refused) = match &database {
-        TestDatabase::Sqlite(_) => (3_153_600_000, 3_153_600_001),
-        TestDatabase::Postgres { .. } => (i64::from(i32::MAX), i64::from(i32::MAX) + 1),
-        TestDatabase::MySql { .. } => (300, 3_153_600_000),
-    };
+    let (admitted, refused) = (3_153_600_000_i64, 3_153_600_001_i64);
     let body = |id: &str, field: &str, seconds: i64| json!({
         "workflow_id":id,"workflow_type":"echo","task_queue":"test","input":envelope(Payload::Array(vec![])),
         (field):seconds,
@@ -192,10 +191,6 @@ async fn fresh_workflow_start_refuses_unrepresentable_storage_deadlines() {
         let id = format!("refused-{field}");
         let (status, response) = request(&app, "POST", "/api/workflows", body(&id, field, refused)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
-        if !matches!(&database, TestDatabase::Sqlite(_)) {
-            assert_eq!(response["reason"], "workflow_timeout_storage_range", "{response}");
-            assert_eq!(response["field"], field, "{response}");
-        }
         let (status, response) = request(&app, "GET", &format!("/api/workflows/{id}"), Value::Null).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
     }
