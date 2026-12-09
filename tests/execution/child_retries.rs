@@ -262,3 +262,33 @@ async fn a_parents_cooperative_cancellation_reaches_a_retried_child() {
         database.remove().await;
     }
 }
+
+// server#1473: a child captures its namespace's workflow timeout limits at its
+// first start. A retry reuses that effective policy even after the namespace
+// setting changes, and ChildWorkflowScheduled keeps the authored options.
+#[tokio::test]
+async fn a_retried_child_keeps_the_namespace_timeout_it_captured_at_its_first_start() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let namespace = "/api/namespaces/default";
+    let run = "max_workflow_run_timeout_seconds";
+    assert_eq!(request(&app, "PUT", namespace, json!({(run):900})).await.0, StatusCode::OK);
+    let parent = parent_with_child(&app, "bounded-retry", json!({"retry_policy":{"max_attempts":2,"backoff_seconds":[0]}})).await;
+    assert_eq!(request(&app, "PUT", namespace, json!({(run):600})).await.0, StatusCode::OK);
+    let first = child_task(&app).await;
+    let (status, body) = finish_task(&app, &first, fail(false)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let events = child_events(&run_history(&app, &json!("bounded-retry"), &parent["run_id"]).await);
+    let kinds: Vec<_> = events.iter().map(|event| event["event_type"].clone()).collect();
+    assert_eq!(kinds, [json!("ChildWorkflowScheduled"), json!("ChildRunStarted"), json!("ChildRunStarted")]);
+    let (scheduled, started, retry) = (&events[0]["payload"], &events[1]["payload"], &events[2]["payload"]);
+    assert!(scheduled["timeout_policy"]["run_timeout_seconds"].is_null(), "{scheduled}");
+    assert_eq!(started["run_timeout_seconds"], 900, "{started}");
+    assert_eq!(started["workflow_timeout_limits"]["run"]["effective_seconds"], 900, "{started}");
+    assert_eq!(retry["child_run_number"], 2, "{retry}");
+    assert_eq!(retry["run_timeout_seconds"], 900, "{retry}");
+    assert!(retry["run_deadline_at"].is_string(), "{retry}");
+    runtime.close().await;
+    database.remove().await;
+}

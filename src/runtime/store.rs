@@ -866,13 +866,19 @@ where
     ) -> Result<Value> {
         let workflow_type = request.workflow_type.as_str();
         let queue = request.task_queue.as_str();
-        let execution_timeout = request.execution_timeout;
-        let run_timeout = request.run_timeout;
+        use super::workflow_deadline_limits::{Limits, attach_receipt};
+        let requested = Limits { execution: request.execution_timeout, run: request.run_timeout };
         let timeout_cleanup = request.timeout_cleanup;
         // Core normalizes the values while seeding the new run, after the
         // reservation, routing and duplicate checks; its refusals name
         // `workflow_type`, as the controller reports Core's LogicException.
         let prepared_attributes = search_attributes.map(|attributes| attributes.prepare()).transpose()?;
+        // server#1473: a namespace maximum sets an omitted timeout and clamps
+        // a larger one. The start command and WorkflowStarted record the
+        // decision, so a retried start returns it after the settings change.
+        let (effective, timeout_receipt) = Self::workflow_deadline_limits(tx, namespace).await?.apply(requested);
+        let Limits { execution: execution_timeout, run: run_timeout } = effective;
+        super::start_request::validate_timeout_cleanup(timeout_cleanup, execution_timeout, run_timeout)?;
         // Server #1201: the opt-in is admitted only where a worker can
         // deliver the timeout interruption, never as a silent hard timeout.
         if timeout_cleanup.is_some() {
@@ -937,9 +943,11 @@ where
         if let Some(prepared) = &prepared_attributes {
             Self::write_typed_rows(tx, &run_id, workflow_id, prepared, 0).await?;
         }
+        let mut start_context = context.cloned().unwrap_or_default();
+        attach_receipt(&mut start_context, timeout_receipt.as_ref());
         Self::query("INSERT INTO workflow_commands(id,workflow_instance_id,workflow_run_id,resolved_workflow_run_id,command_type,source,status,outcome,workflow_type,payload_codec,payload,command_sequence,accepted_at,applied_at,context) VALUES ($1,$2,$3,$4,'start','control_plane','accepted','started_new',$5,'avro',$6,1,$7,$8,$9)")
             .bind(&command_id).bind(workflow_id).bind(&run_id).bind(&run_id).bind(workflow_type).bind(&arguments).bind(DB::bind_time(started_at)).bind(DB::bind_time(started_at))
-            .bind(DB::optional_document(context.unwrap_or(&Value::Null))).execute(&mut **tx).await?;
+            .bind(DB::optional_document(&start_context)).execute(&mut **tx).await?;
         Self::query("UPDATE workflow_runs SET last_command_sequence=1 WHERE id=$1")
             .bind(&run_id)
             .execute(&mut **tx)
@@ -969,6 +977,7 @@ where
         started["run_timeout_seconds"] = json!(run_timeout);
         started["execution_deadline_at"] = json!(execution_deadline);
         started["run_deadline_at"] = json!(run_deadline);
+        attach_receipt(&mut started, timeout_receipt.as_ref());
         // The admitted allowance and derived work deadlines, immutable here;
         // native reads them back from this event (#1201).
         if let Some(allowance) = timeout_cleanup {
@@ -999,12 +1008,12 @@ where
         )
         .await?;
         Self::create_initial_workflow_task(tx, &run_id, queue).await?;
-        Ok(
-            json!({"workflow_id": workflow_id, "run_id": run_id, "workflow_type": workflow_type,
+        let mut response = json!({"workflow_id": workflow_id, "run_id": run_id, "workflow_type": workflow_type,
             "namespace": namespace, "status": "pending", "business_key": request.business_key, "payload_codec": "avro",
             "outcome": "started_new", "command_status": "accepted", "command_source": "control_plane", "reason": null,
-            "rejection_reason": null, "message": null}),
-        )
+            "rejection_reason": null, "message": null});
+        attach_receipt(&mut response, timeout_receipt.as_ref());
+        Ok(response)
     }
 
     /// `WorkflowStartVersionPin::definitionFingerprintForCohort` over the
@@ -1062,11 +1071,26 @@ where
             .ok_or_else(|| refuse(StatusCode::CONFLICT, "command_sequence_exhausted"))?;
         let workflow_type = DB::string(existing, "workflow_type")?;
         let decided = |when: bool| DB::optional_time(when.then_some(at));
+        // A returned run reports the limit decision recorded when it started,
+        // not the namespace's current settings (server#1473).
+        use super::workflow_deadline_limits::{RECEIPT_FIELD, attach_receipt};
+        let timeout_receipt = if returned
+            && (DB::optional_instant(existing, "execution_deadline_at")?.is_some()
+                || DB::optional_instant(existing, "run_deadline_at")?.is_some())
+        {
+            Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='WorkflowStarted' ORDER BY sequence LIMIT 1")
+                .bind(&run_id).fetch_optional(&mut **tx).await?.as_ref()
+                .map(|row| DB::document_row(row, "payload")).transpose()?.and_then(|event| event.get(RECEIPT_FIELD).cloned())
+        } else {
+            None
+        };
+        let mut start_context = context.cloned().unwrap_or_default();
+        attach_receipt(&mut start_context, timeout_receipt.as_ref());
         Self::query("INSERT INTO workflow_commands(id,workflow_instance_id,workflow_run_id,resolved_workflow_run_id,command_type,source,status,outcome,workflow_type,payload_codec,payload,rejection_reason,command_sequence,accepted_at,applied_at,rejected_at,context) VALUES ($1,$2,$3,$4,'start','control_plane',$5,$6,$7,'avro',$8,$9,$10,$11,$12,$13,$14)")
             .bind(&command_id).bind(workflow_id).bind(&run_id).bind(&run_id).bind(command_status).bind(outcome)
             .bind(&workflow_type).bind(arguments).bind(rejection).bind(sequence)
             .bind(decided(returned)).bind(decided(returned)).bind(decided(!returned))
-            .bind(DB::optional_document(context.unwrap_or(&Value::Null))).execute(&mut **tx).await?;
+            .bind(DB::optional_document(&start_context)).execute(&mut **tx).await?;
         Self::query("UPDATE workflow_runs SET last_command_sequence=$1 WHERE id=$2")
             .bind(sequence)
             .bind(&run_id)
@@ -1085,9 +1109,10 @@ where
             "search_attributes":[],"outcome":outcome,"rejection_reason":rejection});
         Self::append(tx, &run_id, event, payload, None, Some(&command_id)).await?;
         tx.summary_changed(&run_id);
-        let body = json!({"workflow_id":workflow_id,"run_id":run_id,"workflow_type":workflow_type,"namespace":namespace,
+        let mut body = json!({"workflow_id":workflow_id,"run_id":run_id,"workflow_type":workflow_type,"namespace":namespace,
             "status":status,"business_key":business_key,"payload_codec":"avro","outcome":outcome,"command_status":command_status,
             "command_source":"control_plane","reason":rejection,"rejection_reason":rejection,"message":null});
+        attach_receipt(&mut body, timeout_receipt.as_ref());
         Ok(body)
     }
 

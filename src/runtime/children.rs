@@ -383,9 +383,19 @@ where
         let compatibility = DB::optional_string(parent, "compatibility")?.filter(|build| !build.trim().is_empty());
         // `applyStartChildWorkflow`: each deadline follows its own timeout.
         // A child without timeout options has no budget or deadline, whatever
-        // its parent's.
-        let execution_timeout = super::child_retries::timeout(command, "execution_timeout_seconds");
-        let run_timeout = super::child_retries::timeout(command, "run_timeout_seconds");
+        // its parent's, unless its namespace sets a maximum (server#1473). The
+        // child captures those limits at its first start. ChildWorkflowScheduled
+        // keeps the authored options for replay, and ChildRunStarted records the
+        // effective policy that retries reuse.
+        use super::workflow_deadline_limits::{Limits, attach_receipt};
+        let requested_timeouts = Limits {
+            execution: super::child_retries::timeout(command, "execution_timeout_seconds"),
+            run: super::child_retries::timeout(command, "run_timeout_seconds"),
+        };
+        let (timeouts, deadline_receipt) = Self::workflow_deadline_limits(tx, namespace.as_deref().unwrap_or("default"))
+            .await?.apply(requested_timeouts);
+        let Limits { execution: execution_timeout, run: run_timeout } = timeouts;
+        let authored_timeout_policy = super::child_retries::timeout_snapshot(requested_timeouts.execution, requested_timeouts.run);
         let execution_deadline = super::start_request::persisted_deadline::<DB>(started_at, execution_timeout, "execution_timeout_seconds")?;
         let run_deadline = super::start_request::persisted_deadline::<DB>(started_at, run_timeout, "run_timeout_seconds")?;
         let retry_policy = super::child_retries::retry_snapshot(command);
@@ -437,7 +447,7 @@ where
         Self::query("INSERT INTO workflow_links(id,link_type,sequence,parent_workflow_instance_id,parent_workflow_run_id,child_workflow_instance_id,child_workflow_run_id,is_primary_parent,parent_close_policy,created_at,updated_at,parallel_group_path) VALUES ($1,'child_workflow',$2,$3,$4,$5,$6,TRUE,$7,$8,$9,$10)")
             .bind(&call).bind(sequence).bind(&parent_instance).bind(&parent_run).bind(&child_instance).bind(&child_run).bind(&policies.parent_close).bind(DB::bind_time(started_at)).bind(DB::bind_time(started_at))
             .bind(parallel.get("parallel_group_path").map(DB::document)).execute(&mut **tx).await?;
-        let mut scheduled = json!({"sequence":sequence,"workflow_link_id":call,"child_call_id":call,"child_workflow_instance_id":child_instance,"child_workflow_run_id":child_run,"child_workflow_class":workflow_type,"child_workflow_type":workflow_type,"parent_close_policy":policies.parent_close,"cancellation_policy":policies.cancellation,"retry_policy":retry_policy,"timeout_policy":timeout_policy});
+        let mut scheduled = json!({"sequence":sequence,"workflow_link_id":call,"child_call_id":call,"child_workflow_instance_id":child_instance,"child_workflow_run_id":child_run,"child_workflow_class":workflow_type,"child_workflow_type":workflow_type,"parent_close_policy":policies.parent_close,"cancellation_policy":policies.cancellation,"retry_policy":retry_policy,"timeout_policy":authored_timeout_policy});
         super::selections::merge(&mut scheduled, &parallel);
         let mut started = scheduled.clone();
         if let Some(identifier) = requested {
@@ -456,6 +466,8 @@ where
         let deadlines = json!({"execution_timeout_seconds":execution_timeout,"run_timeout_seconds":run_timeout,
             "execution_deadline_at":execution_deadline.map(iso8601),"run_deadline_at":run_deadline.map(iso8601)});
         started["child_run_number"] = json!(1);
+        started["timeout_policy"] = json!(timeout_policy);
+        attach_receipt(&mut started, deadline_receipt.as_ref());
         for (field, value) in deadlines.as_object().expect("an object") {
             started[field] = value.clone();
         }
@@ -472,6 +484,7 @@ where
         for (field, value) in deadlines.as_object().expect("an object") {
             child_started[field] = value.clone();
         }
+        attach_receipt(&mut child_started, deadline_receipt.as_ref());
         if let Some(allowance) = timeout_cleanup {
             child_started[super::timeout_cleanup::STARTED_KEY] =
                 super::timeout_cleanup::started_payload(allowance, execution_deadline, run_deadline);
@@ -844,7 +857,21 @@ where
         if super::child_retries::non_retryable(&policy, failure, failed_event.as_ref()) {
             return Ok(false);
         }
-        let timeout_policy = if scheduled["timeout_policy"].is_object() { scheduled["timeout_policy"].clone() } else { Value::Null };
+        // The first run's effective policy, which includes any namespace limit
+        // captured at the child's start (server#1473). Older histories record
+        // the same policy on both events.
+        let mut first_started = Value::Null;
+        for row in Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ChildRunStarted' ORDER BY sequence")
+            .bind(&parent_run).fetch_all(&mut **tx).await?
+        {
+            let payload = DB::document_row(&row, "payload")?;
+            if payload["sequence"] == sequence && payload["child_run_number"] == 1 {
+                first_started = payload;
+                break;
+            }
+        }
+        let timeout_policy = if first_started["timeout_policy"].is_object() { first_started["timeout_policy"].clone() }
+            else if scheduled["timeout_policy"].is_object() { scheduled["timeout_policy"].clone() } else { Value::Null };
         let execution_timeout = timeout_policy["execution_timeout_seconds"].as_i64();
         let run_timeout = timeout_policy["run_timeout_seconds"].as_i64();
         let at = now();
