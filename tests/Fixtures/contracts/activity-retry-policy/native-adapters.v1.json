@@ -95,11 +95,11 @@
     "rule": "Start each row from a fresh valid baseline. Apply only the named request or durable-edge mutation before the before-snapshot. Every unlisted axis, auth/protocol gate, valid override and complete failure remains at baseline. Compare all original and alternate rows after refusal.",
     "positive_control": "The unmutated baseline must reach the actual version-2 failure path and record its selected retry. Setup/constraint failure, absent producer, backend/codec/internal error or a refusal on another axis is unqualified, never this negative passing.",
     "response_source": {
-      "prepare_order": "rust/src/runtime/execution.rs::Runtime::fail_activity -> prepare_failure -> backend fail_activity",
-      "attempt_order": "rust/src/runtime/activity_failures.rs::Store::fail_activity",
-      "namespace_lookup": "rust/src/runtime/store.rs::task_row",
-      "replacement": "rust/src/runtime/worker_management.rs::release_replaced_activity_leases",
-      "http_envelope": "rust/src/runtime/http.rs::activity_not_found and worker_protocol_envelope; rust/src/runtime/mod.rs::RuntimeError::into_response"
+      "prepare_order": "src/runtime/execution.rs::Runtime::fail_activity -> prepare_failure -> backend fail_activity",
+      "attempt_order": "src/runtime/activity_failures.rs::Store::fail_activity",
+      "namespace_lookup": "src/runtime/store.rs::task_row",
+      "replacement": "src/runtime/worker_management.rs::release_replaced_activity_leases",
+      "http_envelope": "src/runtime/http.rs::activity_not_found and worker_protocol_envelope; src/runtime/mod.rs::RuntimeError::into_response"
     },
     "required_source_boundary": "These are required version-2 adoption controls, not an executing result or a claim that reference v1 implements each cross-graph guard. Return any missing task/run/execution consistency check in the future v2 source review; generic backend refusal never passes."
   },

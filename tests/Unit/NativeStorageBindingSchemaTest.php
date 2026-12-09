@@ -15,7 +15,7 @@ class NativeStorageBindingSchemaTest extends TestCase
     public function test_only_exact_storage_additions_are_projected_from_captured_catalogs(): void
     {
         foreach (['mysql' => 16, 'mariadb' => 15, 'postgres' => 15] as $backend => $version) {
-            $path = __DIR__.'/../../rust/migrations/'.$backend.'/';
+            $path = __DIR__.'/../../migrations/'.$backend.'/';
             $old = json_decode(file_get_contents($path.sprintf('%04d_catalog.json', $version)), true, flags: JSON_THROW_ON_ERROR);
             $new = json_decode(file_get_contents($path.sprintf('%04d_catalog.json', $version + 1)), true, flags: JSON_THROW_ON_ERROR);
             $project = $backend === 'postgres' ? 'projectPostgresStorageBindings' : 'projectMysqlStorageBindings';

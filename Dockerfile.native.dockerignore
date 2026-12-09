@@ -1,6 +1,29 @@
-# The native build reads only the Rust crate: its sources, migrations,
-# recorded upgrade layouts, schema, test fixtures and vendored patches.
+# The native build reads only the Rust crate: its manifest, sources,
+# migrations, recorded upgrade layouts, schema, examples, vendored patches,
+# integration tests and the test fixtures the crate embeds.
 *
-!rust
-rust/target
-rust/*.md
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!src
+!migrations
+!schema
+!upgrade
+!vendor
+!examples
+!tests/execution
+!tests/execution.rs
+!tests/lease_credential_default.rs
+!tests/reference
+!tests/upgrade_inspect.rs
+!tests/Fixtures/cron
+!tests/Fixtures/external-payload-reference-v1.json
+!tests/Fixtures/history-archive-v1
+!tests/Fixtures/local-activity-failure-details-structure-v1.json
+!tests/Fixtures/memo-initial-json-v1.json
+!tests/Fixtures/parallel-group-policy-fixtures-v1.json
+!tests/Fixtures/protected-workflow-payloads-v1.json
+!tests/Fixtures/redrive-core-2.33.0.json
+!tests/Fixtures/unserved-php-routes.v2.11.1.txt
+!tests/Fixtures/workflow-task-fault-backoff-v1.json
+target

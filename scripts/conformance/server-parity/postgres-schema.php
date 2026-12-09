@@ -30,7 +30,7 @@ function connection(string $database): PDO
 function catalog(string $database): array
 {
     $pdo = connection($database);
-    $query = file_get_contents(__DIR__.'/../../../rust/src/runtime/postgres-catalog.sql');
+    $query = file_get_contents(__DIR__.'/../../../src/runtime/postgres-catalog.sql');
     $rows = $pdo->query($query)->fetchAll(PDO::FETCH_NUM);
     foreach ($rows as &$row) {
         // PHP's 64-bit integers preserve sequence maxima. Do not round-trip

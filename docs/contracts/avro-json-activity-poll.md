@@ -70,7 +70,7 @@ follow the [activity delivery admission contract](activity-delivery-admission.md
 Read the `codec` on each reply, including retries for the same poll request
 ID. The binary envelope uses `{"codec":"avro","blob":"…"}`. The alternate
 envelope has `codec: "avro-json"` and a `value` member containing one datum in
-the [fixed Value schema](../../rust/schema/durable_workflow.protocol.Value.v1.avsc).
+the [fixed Value schema](../../schema/durable_workflow.protocol.Value.v1.avsc).
 Avro JSON uses fully qualified named union branches. Preserve the full signed
 64-bit precision of `LongValue.long`. For `BytesValue.bytes`, code points
 U+0000 through U+00FF represent byte values 0 through 255 after JSON decoding.

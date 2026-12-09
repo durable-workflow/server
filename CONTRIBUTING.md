@@ -1,6 +1,6 @@
 # Contributing
 
-For native Server changes, run focused Cargo tests from `rust/` with
+For native Server changes, run focused Cargo tests from the repository root with
 `cargo test --locked` and a test filter for the behavior you changed. Use
 `rust-toolchain.toml` in that directory to select the toolchain. Run portable repository contracts with
 `bash scripts/ci/portable-reference-contracts.sh`. It uses the pinned published

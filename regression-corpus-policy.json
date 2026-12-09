@@ -83,19 +83,41 @@
           "glob": "rust/src/codec.rs"
         },
         {
+          "glob": "src/codec.rs"
+        },
+        {
           "glob": "rust/src/codec/*.rs"
+        },
+        {
+          "glob": "src/codec/*.rs"
         },
         {
           "glob": "rust/src/runtime/command_payloads.rs"
         },
         {
+          "glob": "src/runtime/command_payloads.rs"
+        },
+        {
           "glob": "rust/src/runtime/input_envelope.rs"
+        },
+        {
+          "glob": "src/runtime/input_envelope.rs"
         },
         {
           "glob": "rust/src/runtime/start_request.rs"
         },
         {
+          "glob": "src/runtime/start_request.rs"
+        },
+        {
           "glob": "rust/src/runtime/execution.rs",
+          "content_patterns": [
+            "(?i)\\b(?:codec|payload|envelope|input_envelope|output_envelope)\\b",
+            "(?:ingress_diagnosis|decode_ordered|encode_ordered_value|\\.decode\\(|\\.encode\\()"
+          ]
+        },
+        {
+          "glob": "src/runtime/execution.rs",
           "content_patterns": [
             "(?i)\\b(?:codec|payload|envelope|input_envelope|output_envelope)\\b",
             "(?:ingress_diagnosis|decode_ordered|encode_ordered_value|\\.decode\\(|\\.encode\\()"
@@ -109,6 +131,13 @@
           ]
         },
         {
+          "glob": "src/runtime/external_resolution.rs",
+          "content_patterns": [
+            "(?i)\\b(?:codec|payload|envelope|input_envelope|output_envelope)\\b",
+            "(?:ingress_diagnosis|decode_ordered|encode_ordered_value|\\.decode\\(|\\.encode\\()"
+          ]
+        },
+        {
           "glob": "rust/src/runtime/store.rs",
           "content_patterns": [
             "(?i)\\b(?:codec|payload|envelope|input_envelope|output_envelope)\\b",
@@ -116,7 +145,21 @@
           ]
         },
         {
+          "glob": "src/runtime/store.rs",
+          "content_patterns": [
+            "(?i)\\b(?:codec|payload|envelope|input_envelope|output_envelope)\\b",
+            "(?:ingress_diagnosis|decode_ordered|encode_ordered_value|\\.decode\\(|\\.encode\\()"
+          ]
+        },
+        {
           "glob": "rust/src/runtime/workflow_streams.rs",
+          "content_patterns": [
+            "(?i)\\b(?:codec|payload|envelope|input_envelope|output_envelope)\\b",
+            "(?:ingress_diagnosis|decode_ordered|encode_ordered_value|\\.decode\\(|\\.encode\\()"
+          ]
+        },
+        {
+          "glob": "src/runtime/workflow_streams.rs",
           "content_patterns": [
             "(?i)\\b(?:codec|payload|envelope|input_envelope|output_envelope)\\b",
             "(?:ingress_diagnosis|decode_ordered|encode_ordered_value|\\.decode\\(|\\.encode\\()"

@@ -28,16 +28,16 @@ if ! docker run --rm --name "$build_container" --user="$(id -u):$(id -g)" --cpus
   -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS=1 \
   -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_RELEASE_DEBUG=0 \
   -v "$root:/source:ro" -v "$output/cargo:/cargo" -v "$output/target:/target" \
-  -w /source/rust "$image" bash -c 'rustc --version; cargo build --release --locked' > "$output/build.txt" 2>&1; then
+  -w /source "$image" bash -c 'rustc --version; cargo build --release --locked' > "$output/build.txt" 2>&1; then
   tail -n 40 "$output/build.txt" >&2
   exit 1
 fi
 cp "$output/target/release/durable-workflow-server" "$output/server"
 compiler=$(sed -n '/^rustc [0-9]/{p;q;}' "$output/build.txt")
 test -n "$compiler"
-jq -n --arg revision "$(git rev-parse HEAD)" --arg tree "$(git rev-parse HEAD:rust)" \
+jq -n --arg revision "$(git rev-parse HEAD)" --arg tree "$(bash "$(git rev-parse --show-toplevel)/scripts/ci/native-tree.sh")" \
   --arg sha "$(sha256sum "$output/server" | cut -d ' ' -f1)" \
-  --arg lock "$(sha256sum rust/Cargo.lock | cut -d ' ' -f1)" --arg image "$image" \
+  --arg lock "$(sha256sum Cargo.lock | cut -d ' ' -f1)" --arg image "$image" \
   --arg compiler "$compiler" --argjson duration "$((SECONDS-started))" \
   '{source_revision:$revision,native_tree:$tree,binary_sha256:$sha,cargo_lock_sha256:$lock,compiler_image:$image,
     compiler:$compiler,profile:"release",locked:true,build_duration_seconds:$duration,

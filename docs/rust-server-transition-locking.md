@@ -3,7 +3,7 @@
 This note records how the native runtime serializes durable transitions today,
 what that costs under load, and the order of work toward finer-grained locking.
 It is a design input for [Server #325](https://github.com/durable-workflow/server/issues/325),
-not a contract change. Source references are to `rust/src/runtime/`.
+not a contract change. Source references are to `src/runtime/`.
 
 ## Current state
 

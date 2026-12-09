@@ -39,7 +39,7 @@ IMMUTABLE_EVIDENCE = {
 
 # Locks the walk must find, so a moved or renamed tree cannot empty the check.
 REQUIRED = {
-    "rust/Cargo.lock",
+    "Cargo.lock",
     "benchmarks/capacity/v1/bindings/rust/Cargo.lock",
     "tests/Fixtures/ActivityLeaseConsumers/rust/Cargo.lock",
     "scripts/conformance/server-parity/corrected-markers/rust/Cargo.lock",

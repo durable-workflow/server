@@ -740,7 +740,7 @@ class ServerPerfHarnessContractTest extends TestCase
             'scripts/ci/published-php-server-reference.sh',
             'scripts/perf/**',
             'scripts/benchmark/**',
-            'rust/src/runtime/http_request_metrics.rs',
+            'src/runtime/http_request_metrics.rs',
         ];
 
         foreach ($paths as $path) {

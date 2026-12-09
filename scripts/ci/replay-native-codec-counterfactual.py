@@ -14,10 +14,10 @@ import tarfile
 import tempfile
 
 SUITE = "runtime::codec_regression_tests::native_executes_the_versioned_server_codec_corpus"
-ADAPTER = "rust/src/runtime/codec_regression_tests.rs"
+ADAPTER = "src/runtime/codec_regression_tests.rs"
 FIXTURE_INVENTORY = "regression-corpus-policy.json"
 FIXTURE_PATH = re.compile(r"tests/Fixtures/CodecRegression/[a-z0-9][a-z0-9_-]*\.json")
-BOUNDARY_PATH = re.compile(r"rust/src/(?:[a-z_][a-z0-9_]*/)*[a-z_][a-z0-9_]*\.rs")
+BOUNDARY_PATH = re.compile(r"src/(?:[a-z_][a-z0-9_]*/)*[a-z_][a-z0-9_]*\.rs")
 SHA = re.compile(r"[a-f0-9]{40}")
 ASSERTION_RECEIPT = "durable-workflow-native-codec-assertion/v1:"
 PUBLIC_ASSERTIONS = {
@@ -83,6 +83,13 @@ def verify_assertion_result(result, label, receipt, should_pass):
     return outcome
 
 
+def crate_root(tree):
+    """The Native crate root in an archived tree: the repository root, or
+    rust/ in a revision from before the crate moved there."""
+    legacy = tree / "rust"
+    return legacy if (legacy / "Cargo.toml").is_file() else tree
+
+
 def run_case(tree, target, fixture, receipt, should_pass):
     environment = {**os.environ, "DW_NATIVE_CODEC_PROOF_FIXTURE": fixture, "CARGO_INCREMENTAL": "0"}
     # Cargo can reuse a workspace binary across archived snapshots. Refresh
@@ -90,12 +97,12 @@ def run_case(tree, target, fixture, receipt, should_pass):
     subprocess.run(
         ["cargo", "clean", "--locked", "--offline", "--target-dir", str(target),
          "--package", "durable-workflow-server"],
-        cwd=tree / "rust", env=environment, check=True, timeout=90,
+        cwd=crate_root(tree), env=environment, check=True, timeout=90,
     )
     result = subprocess.run(
         ["cargo", "test", "--locked", "--offline", "--jobs", "2", "--target-dir", str(target),
          "--lib", SUITE, "--", "--exact", "--nocapture", "--test-threads=1"],
-        cwd=tree / "rust", env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        cwd=crate_root(tree), env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, timeout=1200,
     )
     return verify_assertion_result(result, tree.name, receipt, should_pass)
@@ -149,7 +156,7 @@ def verify(root, base, candidate, fixture, boundaries, target, fetch=False):
             tree = directory / label
             archive(root, revision, tree)
             if fetch and boundary is None:
-                subprocess.run(["cargo", "fetch", "--locked"], cwd=tree / "rust", check=True, timeout=240)
+                subprocess.run(["cargo", "fetch", "--locked"], cwd=crate_root(tree), check=True, timeout=240)
             if revision == base:
                 fixture_copy = tree / fixture
                 fixture_copy.parent.mkdir(parents=True, exist_ok=True)

@@ -25,7 +25,7 @@ test -f rust-target/debug/durable-workflow-server
 git diff --quiet
 git diff --cached --quiet
 revision=$(git rev-parse HEAD)
-native_tree=$(git rev-parse HEAD:rust)
+native_tree=$(bash "$(git rev-parse --show-toplevel)/scripts/ci/native-tree.sh")
 binary_sha256=$(sha256sum rust-target/debug/durable-workflow-server | cut -d ' ' -f1)
 test ! -e "$state"
 test ! -e "$evidence"

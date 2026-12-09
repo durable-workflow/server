@@ -7,7 +7,7 @@ This is the native contract for
 [published qualification](https://github.com/durable-workflow/server/issues/1181#issuecomment-7236357754)
 verified the PHP worker's explicit opt-in. [Server #1435](https://github.com/durable-workflow/server/issues/1435)
 tracks qualification of the negotiated default. Source references are to
-`rust/src/runtime/` on `main`.
+`src/runtime/` on `main`.
 
 Version 1 (`activity_workflow_continuation` v1,
 [#1078](https://github.com/durable-workflow/server/issues/1078)) stays served
@@ -311,7 +311,7 @@ caught that case only because v1 re-read the whole page. v2 replaces that read
 with three controls. Each must fail if a writer bypasses the invariant.
 
 1. **Writer inventory test.** A unit test scans non-test sources under
-   `rust/src` for SQL that inserts into, updates or deletes from
+   `src` for SQL that inserts into, updates or deletes from
    `workflow_history_events`. It compares each statement with an allowlist
    that names its owner and why it keeps the invariant. Today that is
    `Store::record` and `local_activities::HISTORY_INSERT` (both use the
@@ -565,7 +565,7 @@ reuse needs these controls on SQLite, MySQL and PostgreSQL.
 
 ### Real-HTTP controls
 
-New tests in `rust/tests/execution/` (beside `continuations_v1.rs`) run on
+New tests in `tests/execution/` (beside `continuations_v1.rs`) run on
 SQLite and, with `DW_EXECUTION_MYSQL_URL` and `DW_EXECUTION_POSTGRES_URL`, on
 MySQL and PostgreSQL.
 

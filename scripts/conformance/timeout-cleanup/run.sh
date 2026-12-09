@@ -9,7 +9,7 @@
 #     scripts/conformance/timeout-cleanup/run.sh [evidence-dir]
 #
 # The driver always uses the PHP SDK's codec from Packagist. WORKER_SDK picks
-# the workers: worker.php (Packagist), python/worker.py (PyPI) or rust/
+# the workers: worker.php (Packagist), python/worker.py (PyPI) or .
 # (crates.io); all three register the same workflow types and write the same
 # observations. PYTHON_SDK_SOURCE or RUST_SDK_SOURCE, a source checkout,
 # replaces the published package to try an unreleased SDK; such a run is not

@@ -12,7 +12,7 @@ class NativeScopedDispatchSchemaTest extends TestCase
     public function test_only_the_exact_native_index_is_removed_from_both_physical_catalogs(): void
     {
         foreach (['mysql', 'mariadb'] as $backend) {
-            $path = __DIR__.'/../../rust/migrations/'.$backend.'/';
+            $path = __DIR__.'/../../migrations/'.$backend.'/';
             $old = json_decode(file_get_contents($path.'0010_catalog.json'), true, flags: JSON_THROW_ON_ERROR);
             $new = json_decode(file_get_contents($path.'0011_catalog.json'), true, flags: JSON_THROW_ON_ERROR);
             $this->assertSame($old, projectMysqlScopedDispatch($new));

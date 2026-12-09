@@ -46,7 +46,7 @@ SERVER_CODEC_PROOF_GLOB = "tests/Fixtures/CodecRegressionProofs/*.json"
 NATIVE_CODEC_PROOF_SCHEMA = "durable-workflow.native-server-codec-counterfactual/v1"
 NATIVE_CODEC_PROOF_GLOB = "tests/Fixtures/NativeCodecRegressionProofs/*.json"
 NATIVE_CODEC_FIXTURE_PATH = re.compile(r"tests/Fixtures/CodecRegression/[a-z0-9][a-z0-9_-]*\.json")
-NATIVE_CODEC_BOUNDARY_PATH = re.compile(r"rust/src/(?:[a-z_][a-z0-9_]*/)*[a-z_][a-z0-9_]*\.rs")
+NATIVE_CODEC_BOUNDARY_PATH = re.compile(r"src/(?:[a-z_][a-z0-9_]*/)*[a-z_][a-z0-9_]*\.rs")
 SERVER_CODEC_EXECUTOR_FILES = (
     "tests/Support/ServerCodecRegressionBoundary.php",
     "tests/Support/ServerCodecRegressionBoundaryV2.php",
@@ -2188,7 +2188,7 @@ def _server_proofs(
     new_fixtures: set[str],
     related_paths: set[str],
 ) -> tuple[list[CounterfactualProof], list[CounterfactualProof]]:
-    native_paths = {path for path in related_paths if path.startswith("rust/src/")}
+    native_paths = {path for path in related_paths if path.startswith("src/")}
     php_paths = related_paths - native_paths
     runtime_boundaries = {SERVER_CODEC_PROOF_GLOB: php_paths, NATIVE_CODEC_PROOF_GLOB: native_paths}
     fixture_sets = {}

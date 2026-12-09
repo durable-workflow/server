@@ -33,7 +33,7 @@ yarn-error.log
 /.claude/settings.local.json
 **/.claude/settings.local.json
 /durable_workflow
-/rust/target/
+/target/
 /corrected-marker-adapters/
 /parity-corrected-state/
 /parity-composer-cache-*

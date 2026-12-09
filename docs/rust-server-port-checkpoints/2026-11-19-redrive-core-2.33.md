@@ -4,7 +4,7 @@ Server #980. Native redrive and describe's `can_redrive` /
 `redrive_blocked_reason` now decide a failed run by embedded Workflow
 2.33.0's rules (`FailedRunRedrivePlan`, `ActivityRetryHistory` and
 `FailedRunRedriveEligibility`, tag 2.33.0, commit `83c881d8`). The plan lives
-in `rust/src/runtime/redrive_plan.rs`; `redrive.rs` keeps the eligibility
+in `src/runtime/redrive_plan.rs`; `redrive.rs` keeps the eligibility
 order and the successor writer.
 
 ## Already served before this change
@@ -95,7 +95,7 @@ No schema change. Protocol, control-plane and response shapes are unchanged.
 
 - `cargo test --lib redrive`: the plan's unit tests, including two parity
   tests over Core 2.33.0's replay-regression corpus, copied verbatim with
-  each file's SHA-256 in `rust/tests/fixtures/redrive-core-2.33.0.json`:
+  each file's SHA-256 in `tests/Fixtures/redrive-core-2.33.0.json`:
   - every `redrive_plan` scenario (`redrive-retried-failed-activity`,
     `redrive-retried-completed-activity`,
     `redrive-retried-activity-after-completed-child`,

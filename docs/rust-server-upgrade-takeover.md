@@ -103,7 +103,7 @@ installed run of the published image on every backend.
 | --- | --- |
 | Databases created by published PHP 2.8.0, 2.9.7, 2.11.1, 2.11.3, 2.11.7 and 2.11.8 | Exact-source CI end to end on SQLite, two PostgreSQL images (one is PostgreSQL 17), two MySQL 8 images (one is 8.0) and MariaDB 10.11. Each run inspects, fingerprints, backs up and restores, and takes over. It then resumes a timer, an activity, a signal and an expired lease, refuses the stale attempt, and checks PHP's refusal afterwards (`scripts/conformance/server-parity/upgrade-source-profile.sh`). The installed published-image runs cover PHP 2.11.8 only: on SQLite, MySQL 8.0 and PostgreSQL 17, all on arm64 and all accepted by Security. |
 | 2.11.4 and 2.11.5 | They add no migration, so their databases have the 2.11.3 layout that is tested above. |
-| 2.9.7 databases later migrated by 2.11.1, 2.11.3 or 2.11.8 (the `-from-2.9.7` layouts) | Catalogs captured from real migrated databases, plus backend qualification tests on PostgreSQL, MySQL and MariaDB (`rust/src/runtime/{postgres,mysql}.rs`) and SQLite unit tests. No end-to-end cohort. |
+| 2.9.7 databases later migrated by 2.11.1, 2.11.3 or 2.11.8 (the `-from-2.9.7` layouts) | Catalogs captured from real migrated databases, plus backend qualification tests on PostgreSQL, MySQL and MariaDB (`src/runtime/{postgres,mysql}.rs`) and SQLite unit tests. No end-to-end cohort. |
 | The 2.5.14 layout (`source_layout: "frozen"`) | Backend qualification tests and SQLite unit tests on a database built from that layout. No end-to-end cohort from a real 2.5.14 installation. |
 | Sources PHP wrote through Laravel's `mariadb` connection (`+mariadb-driver` layouts) | Derived from their one known difference, the backup-hold owner column, and covered by a MariaDB backend qualification test. Not captured separately for 2.11.8. |
 | Refusals and interruption | SQLite and PostgreSQL: a refusal or a kill before commit rolls the whole takeover back, and a rerun with the same digest gives the same result. MySQL and MariaDB: refusals before the marker leave the database unchanged. A takeover killed before the marker row, or after journal steps 1, 3, 8 and 9, resumes with the same digest to the same result. A refusal after the MySQL or MariaDB marker leaves the marker in place; see [Refusals](#refusals). |
@@ -277,7 +277,7 @@ Compose service name. Drop it if your database is reachable from the default
 bridge.
 
 What the serving settings preserve, as native reads them
-(`rust/src/main.rs`, `rust/src/runtime/schedule_list.rs`):
+(`src/main.rs`, `src/runtime/schedule_list.rs`):
 
 - **Tokens.** Native reads each token under its `DW_*` name, else its legacy
   `WORKFLOW_SERVER_*` name (`WORKFLOW_SERVER_AUTH_TOKEN`,
@@ -573,7 +573,7 @@ beside the database; the next writable open (a rerun of the takeover) rolls
 it back, and the read-only inspections refuse until then.
 
 **MySQL and MariaDB.** DDL commits implicitly, so the takeover cannot be one
-transaction (`rust/src/runtime/upgrade/takeover/mysql_journal.rs`):
+transaction (`src/runtime/upgrade/takeover/mysql_journal.rs`):
 
 1. Under native's bootstrap lock it checks the sessions, then reads the
    inspections and the fingerprint in one snapshot. **A refusal here leaves
@@ -703,7 +703,7 @@ every native node, back up the database, run the new image once with
 node never upgrades at startup; it refuses an older schema with
 `native_schema_upgrade_required` and a newer one with
 `native_schema_newer_than_binary`. Restore the backup to go back. Details are
-in [schema upgrades](../rust/README.md#native-schema-upgrades).
+in [schema upgrades](native-crate.md#native-schema-upgrades).
 
 ## Behavior that differs from PHP 2.x
 
@@ -828,7 +828,7 @@ procedure remains the record for those bytes.
 
 Native runs PHP's schedules: cron expressions and intervals (with offsets),
 time zones, PHP's six overlap policies including buffering, jitter, run limits,
-memo, notes and namespaces (`rust/src/runtime/upgrade/schedule_scan.rs`).
+memo, notes and namespaces (`src/runtime/upgrade/schedule_scan.rs`).
 Takeover still refuses a live schedule that carries search attributes or
 visibility labels, routes to a Laravel queue (`connection` or `queue`), has a
 status other than active or paused, or has a definition native's own schedule
@@ -964,7 +964,7 @@ Native's frozen physical layout predates the current PHP release, so step 3
 alone does not yield a database native accepts. PHP 2.8.0 adds its own
 `workflow_worker_registration_incarnations` table, a `registration_token`
 column on `workflow_worker_registrations` and a `call_deadline_at` column on
-`workflow_service_calls` (`rust/upgrade/php-2.8.0/`). Server 2.9.7, with Core
+`workflow_service_calls` (`upgrade/php-2.8.0/`). Server 2.9.7, with Core
 2.7.2, also adds `workflow_tasks.queue_delivery_reference`. Native keeps its
 own layout, and step 4 converts each qualified PHP release's layout to it
 with a recorded recipe:
@@ -982,7 +982,7 @@ with a recorded recipe:
 - Later releases add their own recipes: 2.11.1's trace carriers, and
   2.11.3's session holders, full failure messages, idempotency digest,
   dispatch outbox and stream reclaim deadlines. The layout READMEs under
-  `rust/upgrade/` and the port checkpoints describe each one. Published
+  `upgrade/` and the port checkpoints describe each one. Published
   2.11.4, 2.11.5 and 2.11.7 add no migration, so their databases have the
   2.11.3 layouts and the same recipe. 2.11.8 adds pending external payload
   deletions, which takeover carries over to native's own table without

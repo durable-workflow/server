@@ -5,7 +5,7 @@ import test from 'node:test';
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 
 test('Native recognizes the structured replay failure reasons published by PHP', () => {
-  const native = read('../../rust/src/runtime/task_failures.rs')
+  const native = read('../../src/runtime/task_failures.rs')
     .match(/const REPLAY_REASONS: &\[&str\] = &\[([\s\S]*?)\];/);
   const publishedReasons = JSON.parse(read('../Fixtures/ServerParityReplayFailureReasons.json'));
   assert.ok(native, 'the Native reason table is present');

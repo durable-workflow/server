@@ -26,7 +26,7 @@ native_binary_sha256=''
 if test "$target" = rust; then
   native_binary_sha256=$(docker exec "$server" sha256sum /target/debug/durable-workflow-server | cut -d ' ' -f1)
 fi
-jq -n --arg revision "$(git rev-parse HEAD)" --arg native_tree "$(git rev-parse HEAD:rust)" \
+jq -n --arg revision "$(git rev-parse HEAD)" --arg native_tree "$(bash "$(git rev-parse --show-toplevel)/scripts/ci/native-tree.sh")" \
   --arg server_image "$(docker inspect "$server" --format '{{.Image}}')" \
   --arg native_binary_sha256 "$native_binary_sha256" \
   --arg target "$target" --arg profile_sha256 "$(sha256sum "$profile" | cut -d ' ' -f1)" \

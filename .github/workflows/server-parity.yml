@@ -142,7 +142,28 @@ on:
       - tests/Unit/ServerParitySdkSignalDirectionContractTest.mjs
       - tests/Support/ServerParityAdmissionObservation.mjs
       - tests/Support/ServerParityVisibilityObservation.mjs
-      - rust/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - src/**
+      - migrations/**
+      - schema/**
+      - upgrade/**
+      - vendor/**
+      - examples/**
+      - tests/*.rs
+      - tests/execution/**
+      - tests/reference/**
+      - tests/Fixtures/cron/**
+      - tests/Fixtures/external-payload-reference-v1.json
+      - tests/Fixtures/history-archive-v1/**
+      - tests/Fixtures/local-activity-failure-details-structure-v1.json
+      - tests/Fixtures/memo-initial-json-v1.json
+      - tests/Fixtures/parallel-group-policy-fixtures-v1.json
+      - tests/Fixtures/protected-workflow-payloads-v1.json
+      - tests/Fixtures/redrive-core-2.33.0.json
+      - tests/Fixtures/unserved-php-routes.v2.11.1.txt
+      - tests/Fixtures/workflow-task-fault-backoff-v1.json
       - tests/Fixtures/ActivityResultInspection/**
       - tests/Fixtures/ServerParityReaders/**
       - tests/Conformance/ServerParity*.mjs
@@ -253,14 +274,14 @@ jobs:
             cargo-home/registry
             cargo-home/git
             rust-target
-          key: native-cargo-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.NATIVE_RUST_IMAGE }}-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml', 'rust/vendor/**', 'rust/.cargo/**') }}
+          key: native-cargo-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.NATIVE_RUST_IMAGE }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
       - name: Fetch locked Rust dependencies
         run: |
           set -euo pipefail
           mkdir -p cargo-home
           docker run --rm --init --user="$(id -u):$(id -g)" --cpus=2 --memory=2g --memory-swap=2g \
             -e CARGO_HOME=/cargo -e CARGO_NET_RETRY=10 \
-            -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -w /source/rust \
+            -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -w /source \
             "${NATIVE_RUST_IMAGE}" cargo fetch --locked
       - name: Build one run-bound native debug server
         run: bash scripts/ci/native-debug-build.sh native-debug-build
@@ -311,14 +332,14 @@ jobs:
             cargo-home/registry
             cargo-home/git
             rust-target
-          key: native-cargo-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.NATIVE_RUST_IMAGE }}-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml', 'rust/vendor/**', 'rust/.cargo/**') }}
+          key: native-cargo-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.NATIVE_RUST_IMAGE }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
       - name: Fetch locked Rust dependencies
         run: |
           set -euo pipefail
           mkdir -p cargo-home
           docker run --rm --init --user="$(id -u):$(id -g)" --cpus=2 --memory=2g --memory-swap=2g \
             -e CARGO_HOME=/cargo -e CARGO_NET_RETRY=10 \
-            -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -w /source/rust \
+            -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -w /source \
             "${NATIVE_RUST_IMAGE}" cargo fetch --locked
       - name: Compile and verify the PostgreSQL test executables
         run: |
@@ -780,7 +801,7 @@ jobs:
                 -e DW_TEST_MYSQL_URL=mysql://root:parity-disposable-password@parity-mysql:3306/php_ref \
                 -e DW_EXECUTION_MYSQL_URL=mysql://root:parity-disposable-password@parity-mysql:3306/php_ref \
                 -v "$PWD:/source:ro" -v "$PWD/rust-target:/target:ro" \
-                -v "$PWD/parity-evidence:/evidence" -w /source/rust --entrypoint bash \
+                -v "$PWD/parity-evidence:/evidence" -w /source --entrypoint bash \
                 "${NATIVE_RUST_IMAGE}" -c \
                 '
                 set -o pipefail
@@ -1698,7 +1719,7 @@ jobs:
               -e DW_EXECUTION_POSTGRES_URL=postgres://parity:parity-disposable-password@parity-pg:5432/php_ref \
               -e DW_EXECUTION_POSTGRES_RUNTIME_HOST=parity-pg-runtime \
               -v "$PWD:/source:ro" -v "$PWD/rust-target:/target:ro" \
-              -v "$PWD/parity-evidence:/evidence" -w /source/rust --entrypoint sleep \
+              -v "$PWD/parity-evidence:/evidence" -w /source --entrypoint sleep \
               "${NATIVE_RUST_IMAGE}" infinity
             docker network connect "$runtime_network" "$rust_runner"
             direct_address=$(docker inspect --format "{{(index .NetworkSettings.Networks \"$RESOURCE_SCOPE\").IPAddress}}" "$rust_runner")
@@ -2541,7 +2562,7 @@ jobs:
             cargo-home/registry
             cargo-home/git
             rust-target
-          key: native-cargo-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.NATIVE_RUST_IMAGE }}-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml', 'rust/vendor/**', 'rust/.cargo/**') }}
+          key: native-cargo-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.NATIVE_RUST_IMAGE }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
       - name: Fetch locked Rust dependencies
         # A registry or network failure belongs to this step, not to the
         # offline native builds and tests that follow.
@@ -2550,7 +2571,7 @@ jobs:
           mkdir -p cargo-home
           docker run --rm --user="$(id -u):$(id -g)" --cpus=2 --memory=2g --memory-swap=2g \
             -e CARGO_HOME=/cargo -e CARGO_NET_RETRY=10 \
-            -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -w /source/rust \
+            -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -w /source \
             "${NATIVE_RUST_IMAGE}" \
             cargo fetch --locked
       - name: Discard restored native workspace outputs before rebuilding
@@ -2559,7 +2580,7 @@ jobs:
           mkdir -p cargo-home rust-target
           docker run --rm --init --user="$(id -u):$(id -g)" --network=none --cpus=2 --memory=2g --memory-swap=2g \
             -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
-            -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -v "$PWD/rust-target:/target" -w /source/rust \
+            -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -v "$PWD/rust-target:/target" -w /source \
             "${NATIVE_RUST_IMAGE}" cargo clean --locked --offline --package durable-workflow-server
       - name: Require a successful native debug producer
         if: ${{ matrix.part != 'native-tests' && matrix.part != 'native-tests-b' }}
@@ -2606,9 +2627,9 @@ jobs:
             -e CARGO_PROFILE_TEST_INCREMENTAL=false \
             -e DW_UPGRADE_TEST_WRITABLE=/evidence -e DW_UPGRADE_TEST_READONLY=/source/parity-evidence \
             -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -v "$PWD/rust-target:/target" \
-            -v "$PWD/parity-evidence:/evidence" -w /source/rust --entrypoint bash \
+            -v "$PWD/parity-evidence:/evidence" -w /source --entrypoint bash \
             "${NATIVE_RUST_IMAGE}" -c \
-            'cargo test --locked --offline --all-targets > /evidence/rust-tests.txt && cargo build --locked --offline && cargo run --locked --offline --example codec-fixtures -- ../tests/Fixtures/ServerParity/Codec/v1.json > /evidence/rust-codec.json'
+            'cargo test --locked --offline --all-targets > /evidence/rust-tests.txt && cargo build --locked --offline && cargo run --locked --offline --example codec-fixtures -- tests/Fixtures/ServerParity/Codec/v1.json > /evidence/rust-codec.json'
           image=$(jq -r '.server.images["linux/amd64"] | sub("^durableworkflow/server@"; "ghcr.io/durable-workflow/server@")' tests/Fixtures/ServerParityBaselines/php-2.11.8.json)
           docker run --rm --user="$(id -u):$(id -g)" --network=none --entrypoint php \
             -v "$PWD:/source:ro" -v "$PWD/parity-evidence:/evidence" -w /source "$image" \
@@ -2617,10 +2638,10 @@ jobs:
           docker run --rm --user="$(id -u):$(id -g)" --network=none --cpus=2 --memory=2g --memory-swap=2g \
             -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS=2 \
             -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -v "$PWD/rust-target:/target" \
-            -v "$PWD/parity-evidence:/evidence" -w /source/rust \
+            -v "$PWD/parity-evidence:/evidence" -w /source \
             "${NATIVE_RUST_IMAGE}" \
             cargo run --locked --offline --example codec-fixtures -- \
-            ../tests/Fixtures/ServerParity/Codec/v1.json /evidence/php-codec.json > parity-evidence/cross-decode.json
+            tests/Fixtures/ServerParity/Codec/v1.json /evidence/php-codec.json > parity-evidence/cross-decode.json
       - name: Qualify Native database TLS across PostgreSQL, MySQL and MariaDB
         if: ${{ matrix.part == 'native-tests' }}
         timeout-minutes: 10
@@ -3335,7 +3356,7 @@ jobs:
           mkdir -p cargo-home rust-target
           docker run --rm --init --user="$(id -u):$(id -g)" --network=none --cpus=2 --memory=2g --memory-swap=2g \
             -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
-            -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -v "$PWD/rust-target:/target" -w /source/rust \
+            -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -v "$PWD/rust-target:/target" -w /source \
             "${NATIVE_RUST_IMAGE}" cargo clean --locked --offline --package durable-workflow-server
       - name: Save native Cargo dependencies from successful main native tests
         if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.part == 'native-tests' && steps.native_cargo.outputs.cache-hit != 'true' }}
@@ -3345,7 +3366,7 @@ jobs:
             cargo-home/registry
             cargo-home/git
             rust-target
-          key: native-cargo-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.NATIVE_RUST_IMAGE }}-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml', 'rust/vendor/**', 'rust/.cargo/**') }}
+          key: native-cargo-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.NATIVE_RUST_IMAGE }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
 
 
   # The one Shared Server fixtures result. It always runs, including after a
