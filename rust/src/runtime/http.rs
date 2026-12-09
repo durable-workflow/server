@@ -1115,6 +1115,10 @@ fn worker_route(rest: &str) -> Option<Allowed> {
             | ["workflow-tasks", _, "local-activities", "prepare" | "recover" | "checkpoint" | "checkpoint-group"]
             | ["workflow-tasks", _, "local-activities", _, "control" | "heartbeat" | "outcome" | "acknowledge-cancellation"]
             | ["activity-tasks", _, "complete" | "fail" | "heartbeat" | "status" | "renew-lease" | "acknowledge-cancellation"]
+            // Provisional delivery and activity continuations act on the task
+            // through the namespace-scoped task row, like the routes above.
+            | ["activity-tasks", _, "admit" | "release"]
+            | ["activity-tasks", _, "continuation", "history" | "complete"]
     )
     .then_some(Allowed::Any)
 }
@@ -3883,5 +3887,25 @@ mod worker_envelope_tests {
     fn bodies_that_are_not_utf8_pass_through() {
         assert_eq!(complete_worker_envelope(b"{\"a\":\"\xff\"}"), None);
         assert_eq!(complete_worker_envelope(b"{\"\xc3\x28\":1}"), None);
+    }
+}
+
+#[cfg(test)]
+mod named_namespace_route_tests {
+    use super::*;
+
+    #[test]
+    fn named_namespaces_serve_provisional_delivery_and_continuations() {
+        for path in [
+            "/api/worker/activity-tasks/t-1/admit",
+            "/api/worker/activity-tasks/t-1/release",
+            "/api/worker/activity-tasks/t-1/continuation/history",
+            "/api/worker/activity-tasks/t-1/continuation/complete",
+            "/api/worker/activity-tasks/t-1/renew-lease",
+        ] {
+            assert!(named_namespace_operation("POST", path), "{path}");
+        }
+        assert!(!named_namespace_operation("POST", "/api/worker/activity-tasks/t-1/continuation/other"));
+        assert!(!named_namespace_operation("POST", "/api/worker/activity-tasks/t-1/admit/extra"));
     }
 }
