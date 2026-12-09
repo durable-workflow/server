@@ -6,7 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs';
+import {copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname, join, relative, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -47,7 +47,11 @@ test('pull requests run without a path filter and push keeps the one path list',
   const pullRequest = on.slice(on.indexOf('  pull_request:\n'), on.indexOf('  push:\n'));
   assert.doesNotMatch(pullRequest, /paths|branches/);
   const patterns = pushPathPatterns(workflowText);
-  assert.ok(patterns.includes('**'));
+  // Every committed Native crate path (scripts/ci/native-tree.sh) re-runs the fixtures.
+  for (const crate of readFileSync('scripts/ci/native-crate-paths.txt', 'utf8').split('\n').filter(Boolean)) {
+    const probe = /\.[a-z0-9]+$/.test(crate) ? crate : `${crate}/x.rs`;
+    assert.deepEqual(matchingFiles(patterns, [probe]), [probe], `${crate} must re-run the fixtures`);
+  }
   // Inputs the fixture jobs read outside the server-parity directories.
   for (const input of [
     'tests/Fixtures/ActivityResultInspection/v1.json',
@@ -65,12 +69,13 @@ test('pull requests run without a path filter and push keeps the one path list',
 });
 
 test('path patterns follow GitHub filter semantics for the forms in use', () => {
-  assert.ok(patternRegExp('**').test('src/main.rs'));
+  assert.ok(patternRegExp('src/**').test('src/main.rs'));
+  assert.ok(!patternRegExp('src/**').test('tests/src/main.rs'));
   assert.ok(patternRegExp('scripts/conformance/server-parity*').test('scripts/conformance/server-parity.sh'));
   assert.ok(!patternRegExp('scripts/conformance/server-parity*').test('scripts/conformance/server-parity/run.mjs'));
   assert.ok(!patternRegExp('tests/Unit/ServerParityRunnerTest.mjs').test('tests/Unit/ServerParityRunnerTestXmjs'));
   assert.throws(() => patternRegExp('docs/{a,b}/**'), /Unsupported path filter pattern/);
-  assert.deepEqual(matchingFiles(['**', 'docs/x.md'], ['README.md', 'Cargo.toml', 'docs/x.md']), ['Cargo.toml', 'docs/x.md']);
+  assert.deepEqual(matchingFiles(['src/**', 'docs/x.md'], ['README.md', 'src/main.rs', 'docs/x.md']), ['src/main.rs', 'docs/x.md']);
 });
 
 test('only the publication subject is excluded from CI-helper fixture inputs', () => {
@@ -107,7 +112,7 @@ test('literal native inputs and parity imports are covered by the shared input l
     return entry.isDirectory() ? sourceFiles(path, suffix) : entry.isFile() && path.endsWith(suffix) ? [path] : [];
   });
   const patterns = pushPathPatterns(workflowText);
-  const manifest = resolve('rust');
+  const manifest = resolve('.');
   const inputs = new Set();
   for (const file of ['src', 'tests', 'examples'].flatMap(directory => sourceFiles(directory, '.rs'))) {
     const source = readFileSync(file, 'utf8');
@@ -125,7 +130,9 @@ test('literal native inputs and parity imports are covered by the shared input l
       inputs.add(relative('.', resolve(dirname(file), match[1])).replaceAll('\\', '/'));
     }
   }
-  const uncovered = [...inputs].filter(path => matchingFiles(patterns, [path]).length === 0);
+  // A directory input (the config audit reads all of src) is covered when its files are.
+  const probe = path => existsSync(path) && statSync(path).isDirectory() ? `${path}/x.rs` : path;
+  const uncovered = [...inputs].filter(path => matchingFiles(patterns, [probe(path)]).length === 0);
   assert.deepEqual(uncovered, [], `Native inputs absent from the shared path list: ${uncovered.join(', ')}`);
 });
 
@@ -148,11 +155,11 @@ test('path patterns accept no regular-expression syntax and match every other ch
 });
 
 test('path patterns match file names holding newlines and tabs', () => {
-  assert.ok(patternRegExp('**').test('rust/hidden\nfixture.rs'));
-  assert.ok(patternRegExp('**').test('rust/a\n/b\tc.rs'));
+  assert.ok(patternRegExp('src/**').test('src/hidden\nfixture.rs'));
+  assert.ok(patternRegExp('src/**').test('src/a\n/b\tc.rs'));
   assert.ok(patternRegExp('scripts/conformance/server-parity*').test('scripts/conformance/server-parity\n.sh'));
   assert.ok(!patternRegExp('scripts/conformance/server-parity*').test('scripts/conformance/server-parity\n/run.mjs'));
-  assert.ok(!patternRegExp('**').test('docs/x\nrust/y'));
+  assert.ok(!patternRegExp('src/**').test('docs/x\nsrc/y'));
 });
 
 test('the file list splits only on NUL and refuses what it cannot decode', () => {
@@ -395,8 +402,8 @@ for (const [label, change, expected] of [
     write('src/lib.rs', 'x\n');
   }, 'run=true'],
   ['a Rust change runs the fixtures', ({write}) => write('src/lib.rs', 'x\n'), 'run=true'],
-  ['a Rust file whose name holds a newline runs the fixtures', ({write}) => write('rust/hidden\nfixture.rs', 'x\n'), 'run=true'],
-  ['a Rust file whose name holds a tab runs the fixtures', ({write}) => write('rust/hidden\tfixture.rs', 'x\n'), 'run=true'],
+  ['a Rust file whose name holds a newline runs the fixtures', ({write}) => write('src/hidden\nfixture.rs', 'x\n'), 'run=true'],
+  ['a Rust file whose name holds a tab runs the fixtures', ({write}) => write('src/hidden\tfixture.rs', 'x\n'), 'run=true'],
   ['a fixture whose name holds a newline runs the fixtures', ({write}) => write('tests/Fixtures/ServerParity/a\nb.json', '{}\n'), 'run=true'],
   ['a documentation file whose name holds a newline still skips', ({write}) => write('docs/a\nrust/b.md', 'x\n'), 'run=false'],
   ['a file name that is not UTF-8 runs the fixtures', ({root}) => {
@@ -503,9 +510,9 @@ function mergeGroup(change, {nativePredecessor = false} = {}) {
   let predecessor;
   if (nativePredecessor) {
     git('checkout', '-q', '-b', 'queued-native', base);
-    mkdirSync(join(root, 'rust'), {recursive: true});
-    writeFileSync(join(root, 'rust/queued.rs'), 'native predecessor\n');
-    git('add', 'rust');
+    mkdirSync(join(root, 'src'), {recursive: true});
+    writeFileSync(join(root, 'src/queued.rs'), 'native predecessor\n');
+    git('add', 'src');
     git('commit', '-q', '-m', 'queued native change');
     predecessor = git('rev-parse', 'HEAD');
     git('merge', '-q', '--no-ff', '-m', 'combined queue group', firstGroup);

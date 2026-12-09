@@ -25,7 +25,7 @@ database=$(jq -ce --arg id "$database_id" '.databases[]|select(.id==$id)' "$mani
 connection=$(jq -r '.connection' <<< "$database")
 runtime=mirror.gcr.io/library/rust@sha256:ba81bc3eaa4422af576c0262515d96b0111a628a6ccc2c86557cf55c9a4bbee0
 observer_image=$(jq -r '.server.images["linux/amd64"]' tests/Fixtures/ServerParityProfiles/corrected-markers/artifacts-workflow-2.5.16.json)
-native_tree=$(git rev-parse HEAD:rust)
+native_tree=$(bash "$(git rev-parse --show-toplevel)/scripts/ci/native-tree.sh")
 binary_sha=$(sha256sum "$binary/server" | cut -d ' ' -f1)
 jq -e --arg tree "$native_tree" --arg sha "$binary_sha" \
   '.native_tree==$tree and .binary_sha256==$sha and .profile=="release" and .locked==true' \

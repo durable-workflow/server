@@ -35,7 +35,7 @@ fi
 cp "$output/target/release/durable-workflow-server" "$output/server"
 compiler=$(sed -n '/^rustc [0-9]/{p;q;}' "$output/build.txt")
 test -n "$compiler"
-jq -n --arg revision "$(git rev-parse HEAD)" --arg tree "$(git rev-parse HEAD:rust)" \
+jq -n --arg revision "$(git rev-parse HEAD)" --arg tree "$(bash "$(git rev-parse --show-toplevel)/scripts/ci/native-tree.sh")" \
   --arg sha "$(sha256sum "$output/server" | cut -d ' ' -f1)" \
   --arg lock "$(sha256sum Cargo.lock | cut -d ' ' -f1)" --arg image "$image" \
   --arg compiler "$compiler" --argjson duration "$((SECONDS-started))" \

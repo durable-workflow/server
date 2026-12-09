@@ -7,6 +7,11 @@ import {fileURLToPath} from 'node:url';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const git = (root, ...args) => execFileSync('/usr/bin/git', args, {cwd: root, encoding: 'utf8'}).trim();
+// The committed Native crate, as scripts/ci/native-tree.sh identifies it.
+const nativeCratePaths = root => readFileSync(resolve(root, 'scripts/ci/native-crate-paths.txt'), 'utf8')
+  .split('\n').filter(Boolean);
+const nativeTree = (root, crate) => digest(execFileSync('/usr/bin/git',
+  ['ls-tree', '-r', '--full-tree', 'HEAD', '--', ...crate], {cwd: root}));
 const ARTIFACTS = {
   server: {files: ['server'], profile: 'dev', jobs: 2, memory: 6442450944},
   'postgres-tests': {files: ['execution', 'postgres-qualification', 'server'], profile: 'test', jobs: 1,
@@ -32,7 +37,8 @@ function identity(root, env, consumer) {
   const source_revision = git(root, 'rev-parse', 'HEAD');
   assert.equal(required(env, 'GITHUB_SHA', /^[a-f0-9]{40}$/), source_revision,
     'native debug source does not match the workflow checkout');
-  assert.equal(git(root, 'status', '--porcelain', '--untracked-files=all', '--', 'rust'), '',
+  const crate = nativeCratePaths(root);
+  assert.equal(git(root, 'status', '--porcelain', '--untracked-files=all', '--', ...crate), '',
     'native debug source must match the committed native tree');
   const attempt = required(env, 'GITHUB_RUN_ATTEMPT', /^[1-9]\d{0,9}$/);
   const producerAttempt = consumer && env.NATIVE_BUILD_RUN_ATTEMPT !== undefined
@@ -40,7 +46,7 @@ function identity(root, env, consumer) {
   assert.ok(Number(producerAttempt) <= Number(attempt), 'native debug producer attempt is in the future');
   return {
     source_revision,
-    native_tree: git(root, 'rev-parse', 'HEAD:rust'),
+    native_tree: nativeTree(root, crate),
     cargo_lock_sha256: digest(readFileSync(resolve(root, 'Cargo.lock'))),
     compiler_image: required(env, 'NATIVE_RUST_IMAGE', /^mirror\.gcr\.io\/library\/rust@sha256:[a-f0-9]{64}$/),
     repository: required(env, 'GITHUB_REPOSITORY', /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),

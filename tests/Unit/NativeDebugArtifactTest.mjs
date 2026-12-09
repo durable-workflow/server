@@ -26,7 +26,7 @@ function fixture(t) {
   writeFileSync(join(root, 'Cargo.toml'), '[package]\nname="fixture"\nversion="0.0.0"\n');
   writeFileSync(join(root, 'src/main.rs'), 'fn main() {}\n');
   mkdirSync(join(root, 'scripts/ci'), {recursive: true});
-  for (const name of ['native-debug-artifact.mjs', 'native-debug-build.sh']) {
+  for (const name of ['native-debug-artifact.mjs', 'native-debug-build.sh', 'native-crate-paths.txt']) {
     copyFileSync(join(repository, 'scripts/ci', name), join(root, 'scripts/ci', name));
   }
   const git = (...args) => execFileSync('/usr/bin/git', args, {cwd: root, encoding: 'utf8'}).trim();

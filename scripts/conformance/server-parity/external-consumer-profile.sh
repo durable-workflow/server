@@ -22,7 +22,7 @@ if ! docker image inspect "$image" >/dev/null 2>&1; then
 fi
 mkdir -p "$state"/{php,native}/objects "$evidence"/{php,native}
 chmod -R a+rwX "$state" "$evidence"
-jq -n --arg runner "$(git rev-parse HEAD)" --arg tree "$(git rev-parse HEAD:rust)" --arg scope "$RESOURCE_SCOPE" \
+jq -n --arg runner "$(git rev-parse HEAD)" --arg tree "$(bash "$(git rev-parse --show-toplevel)/scripts/ci/native-tree.sh")" --arg scope "$RESOURCE_SCOPE" \
   --arg binary "$(sha256sum rust-target/debug/durable-workflow-server | cut -d ' ' -f1)" \
   --arg php "$image" --arg backend "$backend" \
   --arg lock "$(sha256sum "$sdk/composer.lock" | cut -d ' ' -f1)" \
