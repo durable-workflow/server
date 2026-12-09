@@ -752,6 +752,8 @@ jobs:
           mkdir -p rust-target parity-evidence mysql-state
           chmod 0777 parity-evidence
           docker network create "$RESOURCE_SCOPE"
+          # PostgreSQL 18 images default PGDATA to /var/lib/postgresql/18/docker
+          # and refuse a mount at the older path unless PGDATA names it.
           case "$DW_PARITY_PART" in
             native-tests|native-tests-b)
               docker run -d --name "$RESOURCE_SCOPE-db" --network "$RESOURCE_SCOPE" --network-alias=parity-mysql \
@@ -1671,6 +1673,7 @@ jobs:
               docker run -d --name "$RESOURCE_SCOPE-db" --network "$RESOURCE_SCOPE" --network-alias=parity-pg \
                 --user="$(id -u):$(id -g)" --cpus=2 --memory=512m --memory-swap=512m \
                 -e POSTGRES_USER=parity -e POSTGRES_PASSWORD=parity-disposable-password -e POSTGRES_DB=php_ref \
+                -e PGDATA=/var/lib/postgresql/data \
                 --tmpfs="/var/lib/postgresql/data:rw,nosuid,nodev,size=448m,uid=$(id -u),gid=$(id -g),mode=0700" \
                 -v "$PWD/pg-tls:/tls:ro" "$POSTGRES_IMAGE" -c log_connections=on -c log_disconnections=on
               ;;
@@ -1678,6 +1681,7 @@ jobs:
               docker run -d --name "$RESOURCE_SCOPE-db" --network "$RESOURCE_SCOPE" --network-alias=parity-pg \
                 --user="$(id -u):$(id -g)" --cpus=1 --memory=512m --memory-swap=512m \
                 -e POSTGRES_USER=parity -e POSTGRES_PASSWORD=parity-disposable-password -e POSTGRES_DB=php_ref \
+                -e PGDATA=/var/lib/postgresql/data \
                 -v "$PWD/pg-state:/var/lib/postgresql/data" "$POSTGRES_IMAGE"
               ;;
           esac
