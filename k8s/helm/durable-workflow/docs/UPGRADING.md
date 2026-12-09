@@ -69,6 +69,71 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 5.9.0 / Server 3.50.1 (native)
+
+**Upgrade every worker first, then run an explicit native schema upgrade.**
+Chart 5.9.0 selects [native Server 3.50.1](../../../../docs/releases/3.50.1.md).
+It replaces Server 3.31.2, which falls in the range of the published lease
+authorization advisory fixed in [3.50.0](../../../../docs/releases/3.50.0.md).
+The chart's values are unchanged, so chart 5.8.x values files work as they are.
+
+**Workers.** Server 3.50 requires every worker to send the `registration_token`
+that worker registration returned on its lease requests, history reads, fleet
+heartbeats and worker-session requests. A worker that does not send it gets
+`409 lease_credential_mismatch`. Before the Server rollout, move workers to
+PHP SDK 3.49.0, Python SDK 2.42.0, Rust SDK 5.11.1, Go SDK v0.32.0 or later.
+Use Rust SDK 5.11.1 rather than 5.11.0. For a temporary rollback window you
+can set `config.extraEnv.DW_WORKER_LEASE_CREDENTIAL: "declared"`, which
+requires the token only from workers that declare the capability. Remove it
+once every worker sends the token.
+
+**Schema.** Servers 3.35.0, 3.37.0, 3.40.0, 3.41.0 and 3.46.0 changed the schema.
+One `schema-upgrade` run with the 3.50.1 image applies every step in order:
+
+| Backend | Schema step |
+| --- | --- |
+| SQLite | 20 to 26 |
+| PostgreSQL | 21 to 27 |
+| MySQL | 23 to 29 |
+| MariaDB | 22 to 28 |
+
+3.31.2 and 3.50.1 Servers cannot share a database across this step, so the
+usual rolling Helm upgrade does not work. A 3.50.1 pod refuses the old schema
+with `native_schema_upgrade_required`, and a 3.31.2 pod refuses the upgraded one
+with `native_schema_newer_than_binary`.
+
+1. Upgrade the workers as described above.
+2. Stop every Server replica sharing the database, including replicas outside
+   this Helm release, with autoscaling off. Keep the database running.
+3. Back up the database and every external payload root.
+4. Run the 3.50.1 image's `schema-upgrade` once through the opt-in
+   `native.schemaUpgrade.enabled` hook or the manual Job in
+   [Native schema upgrades](../README.md#native-schema-upgrades). The hook
+   requires live proof that all Server replicas are stopped. On MySQL and
+   MariaDB, an interrupted upgrade is refused with
+   `native_schema_upgrade_incomplete`; keep the replicas stopped and run it
+   again to resume.
+5. Restart every replica on the same new image and verify readiness and
+   reported version 3.50.1. Turn `native.schemaUpgrade.enabled` off again in
+   your next upgrade.
+
+The same run also repairs MySQL checkpoint triggers so `mysqldump` backups
+restore again ([3.35.1](../../../../docs/releases/3.35.1.md)). On a binlogged
+MySQL or MariaDB writer, follow the 5.7.0 notes below if `schema-upgrade`
+reports `native_child_checkpoint_trigger_privilege_required`.
+
+**Behaviour changes to review before the rollout:**
+
+- A newly scheduled activity without a start-to-close, schedule-to-close or
+  heartbeat timeout gets a one-hour start-to-close timeout
+  ([3.35.0](../../../../docs/releases/3.35.0.md#activity-timeout-default)). Set
+  explicit timeouts for longer activities, or raise the namespace's
+  `default_activity_start_to_close_timeout_seconds`.
+- Request bodies must arrive within `DW_HTTP_BODY_READ_TIMEOUT_SECONDS`
+  (default 60). A slower body is refused with `408 request_body_timeout`.
+- Workflow turn enrollment, grouped turn inputs and trace context stay off by
+  default and need their own qualification before you enable them.
+
 ### Chart 5.8.0 / Server 3.31.2 (native)
 
 Chart 5.8.0 selects [native Server 3.31.2](../../../../docs/releases/3.31.2.md),
