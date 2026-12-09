@@ -656,9 +656,21 @@ manifest, original queue/prefix and default corpus retain their identities.
 
 ## Lease credential mode
 
-The parity cohorts drive Native with previously published SDK adapters, which
-predate the worker registration token. They start Native with the explicit
-`DW_WORKER_LEASE_CREDENTIAL=declared` compatibility mode so the cohorts keep
-qualifying those adapters. The production default, `required`, is covered by
-the Native execution and `lease_credential_default` tests. When the adapters
-move to SDK releases that send the token, drop the setting.
+The parity cohorts start Native with `DW_WORKER_LEASE_CREDENTIAL=declared`, and
+that is deliberate. About a hundred probes speak the worker protocol directly
+over HTTP, and the same probes run against the frozen PHP Server 2.11.8, which
+has no registration token. Previously published SDK adapters also predate the
+token. Parity measures behavioural equivalence with that Server, not lease
+authorization, so the cohorts run in the mode where a worker that does not
+declare `lease_registration_token` is not asked for it.
+
+The production default, `required`, is qualified elsewhere:
+
+- Native's `lease_credentials`, `route_policy` and `lease_credential_default`
+  tests;
+- the installed acceptance each Rust SDK release runs against a published
+  Native image at its default;
+- the Sample App polyglot stack, which runs at `required`.
+
+Keep `declared` here unless parity itself starts to compare lease
+authorization.
