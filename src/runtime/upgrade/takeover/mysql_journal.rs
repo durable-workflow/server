@@ -475,6 +475,7 @@ async fn finish(connection: &mut MySqlConnection, run: &Run<'_>) -> Result<()> {
     mysql::ensure_task_lease_loss(connection, run.flavor).await?;
     mysql::ensure_child_summary_checkpoints(connection, run.flavor).await?;
     mysql::ensure_run_fence_index(connection, run.flavor).await?;
+    mysql::ensure_wide_workflow_deadlines(connection, run.flavor).await?;
     connection.execute(LEDGER_SQL).await?;
     let migration = run.flavor.migration();
     let mut tx = connection.begin().await?;
