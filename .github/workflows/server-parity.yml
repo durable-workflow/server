@@ -2351,7 +2351,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        label: [existing-php-matrix, postgres-17]
+        label: [existing-php-matrix, postgres-17, postgres-18]
         part: [native-tests, native-tests-b]
         include:
           - label: existing-php-matrix
@@ -2359,6 +2359,11 @@ jobs:
             execution_shards: 2
           - label: postgres-17
             image: ghcr.io/durable-workflow/ci-postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826
+            execution_shards: 2
+          # server#1660: PostgreSQL 18 records NOT NULL as constraint rows and
+          # can skip-scan multicolumn indexes.
+          - label: postgres-18
+            image: ghcr.io/durable-workflow/ci-postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
             execution_shards: 2
     env:
       DW_PARITY_PART: ${{ matrix.part }}
