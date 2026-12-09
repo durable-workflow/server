@@ -35,6 +35,7 @@ SELECT kind, name, definition FROM (
             'deferred', con.condeferred)
     FROM pg_constraint con JOIN pg_class c ON c.oid=con.conrelid
     JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public'
+        AND con.contype <> 'n'
     UNION ALL
     SELECT 'index', idx.relname,
         jsonb_build_object('definition', pg_get_indexdef(i.indexrelid),
