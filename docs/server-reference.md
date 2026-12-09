@@ -784,6 +784,20 @@ effective policy, and later namespace changes do not alter that policy or
 its retries. Set a per-call `schedule_to_start` when an activity also needs
 a queue wait deadline.
 
+New Native workflows have no execution or per-run deadline when the client
+omits the corresponding timeout and the namespace has no maximum. Configuring
+`max_workflow_execution_timeout_seconds` or `max_workflow_run_timeout_seconds`
+on the namespace supplies an omitted timeout or clamps a larger request.
+Each field accepts a positive integer up to 3,153,600,000 seconds. Set a field
+to null to clear it without affecting the other. Start and signal-with-start
+receipts include `workflow_timeout_limits` when a maximum applied, including
+the requested, maximum, and effective durations and whether the request was
+clamped. Later configuration changes do not change existing deadlines or
+retained start receipts. New child calls capture their own effective policy
+and keep it through child retries. Continue-as-new and redrive keep their
+existing inherited deadline behavior. Set explicit timeouts if your application
+requires the limits previously supplied by an SDK default.
+
 The native Server uses `DW_HISTORY_RETENTION_DAYS` (1–365 days, default 30)
 to seed the initial `default` namespace and when you create a bounded
 namespace without a retention period. The stored policy governs each
