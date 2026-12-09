@@ -68,7 +68,7 @@ the database before starting the Helm release:
    after it succeeds. Keep the administrator credentials in the database
    administration process.
 
-See the [Server checkpoint setup guide](../../../docs/native-crate.md#child-summary-checkpoints-on-mysql-and-mariadb)
+See the [Server checkpoint setup guide](../../../rust/README.md#child-summary-checkpoints-on-mysql-and-mariadb)
 for the original account and stored-code requirements.
 
 ### From the OCI registry (recommended for production)
