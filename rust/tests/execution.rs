@@ -5,6 +5,7 @@ use axum::{
 };
 use durable_workflow_server::{
     codec::{Value as Payload, ValueCodec},
+    config_audit::WorkerLeaseCredential,
     runtime::Runtime,
 };
 use serde_json::{Value, json};
@@ -82,6 +83,10 @@ mod parallel_group_policies;
 mod parallel_group_replay_tasks;
 #[path = "execution/runtime_credentials.rs"]
 mod runtime_credentials;
+#[path = "execution/lease_credentials.rs"]
+mod lease_credentials;
+#[path = "execution/route_policy.rs"]
+mod route_policy;
 #[path = "execution/selected_run_signals.rs"]
 mod selected_run_signals;
 
@@ -703,9 +708,10 @@ impl TestDatabase {
     async fn open(&self) -> Result<Runtime, durable_workflow_server::runtime::RuntimeError> {
         match self {
             Self::Sqlite(dir) => {
-                Runtime::open(
+                Runtime::open_with_worker_lease_credential(
                     dir.path().join("runtime.sqlite").to_str().unwrap(),
                     "test-token".into(),
+                    WorkerLeaseCredential::Declared,
                 )
                 .await
             }
@@ -717,10 +723,20 @@ impl TestDatabase {
                 if let Ok(host) = std::env::var("DW_EXECUTION_POSTGRES_RUNTIME_HOST") {
                     options = options.host(&host);
                 }
-                Runtime::open_postgres(options, "test-token".into()).await
+                Runtime::open_postgres_with_worker_lease_credential(
+                    options,
+                    "test-token".into(),
+                    WorkerLeaseCredential::Declared,
+                )
+                .await
             }
             Self::MySql { options, .. } => {
-                Runtime::open_mysql(options.as_ref().clone(), "test-token".into()).await
+                Runtime::open_mysql_with_worker_lease_credential(
+                    options.as_ref().clone(),
+                    "test-token".into(),
+                    WorkerLeaseCredential::Declared,
+                )
+                .await
             }
         }
     }
@@ -5560,7 +5576,11 @@ async fn existing_php_database_is_refused_without_changes() {
     pool.close().await;
     let before = std::fs::read(&database).unwrap();
     assert!(
-        Runtime::open(database.to_str().unwrap(), "test-token".into())
+        Runtime::open_with_worker_lease_credential(
+            database.to_str().unwrap(),
+            "test-token".into(),
+            WorkerLeaseCredential::Declared,
+        )
             .await
             .is_err()
     );

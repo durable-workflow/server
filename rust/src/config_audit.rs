@@ -226,6 +226,35 @@ where
     }
 }
 
+/// `DW_WORKER_LEASE_CREDENTIAL`: which workers must prove a lease request
+/// with their current registration token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerLeaseCredential {
+    /// Explicit compatibility mode: workers that declared the
+    /// `lease_registration_token` capability.
+    Declared,
+    /// Every worker. This is the secure default.
+    Required,
+}
+
+/// Unset or blank means `required`. Any value other than `declared` or
+/// `required` is a configuration error, so a misspelled security setting
+/// stops startup instead of silently selecting the compatibility opt-down.
+pub fn worker_lease_credential<F>(lookup: F) -> Result<WorkerLeaseCredential, &'static str>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    const INVALID: &str = "DW_WORKER_LEASE_CREDENTIAL must be declared or required.";
+    let Some(value) = lookup("DW_WORKER_LEASE_CREDENTIAL") else {
+        return Ok(WorkerLeaseCredential::Required);
+    };
+    match value.trim() {
+        "declared" => Ok(WorkerLeaseCredential::Declared),
+        "" | "required" => Ok(WorkerLeaseCredential::Required),
+        _ => Err(INVALID),
+    }
+}
+
 pub const DEFAULT_REPAIR_LOOP_THROTTLE_SECONDS: u64 = 5;
 
 pub fn repair_loop_throttle_seconds<F>(lookup: F) -> Result<u64, &'static str>
@@ -600,6 +629,9 @@ pub const NATIVE_HONORED: &[Setting] = &[
     Setting { name: "DW_NATIVE_POLL_SWEEP_BATCH_SIZE", legacy: None, disposition: Honored },
     Setting { name: "DW_NATIVE_DB_STATEMENT_CACHE_CAPACITY", legacy: None, disposition: Honored },
     Setting { name: "DW_WORKER_REGISTRATION_RETENTION_SECONDS", legacy: None, disposition: Honored },
+    // `required` (default) or the explicit `declared` compatibility opt-down:
+    // which workers prove lease requests with their registration token.
+    Setting { name: "DW_WORKER_LEASE_CREDENTIAL", legacy: None, disposition: Honored },
     // Server #534: the scrape-only credential for `GET /metrics`.
     Setting { name: "DW_METRICS_TOKEN", legacy: None, disposition: Honored },
     Setting { name: "DW_V2_LIMIT_HISTORY_TRANSACTION_ROWS", legacy: Some("WORKFLOW_V2_LIMIT_HISTORY_TRANSACTION_ROWS"), disposition: Honored },

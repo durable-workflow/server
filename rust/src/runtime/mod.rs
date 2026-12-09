@@ -106,6 +106,7 @@ mod history_presentation;
 mod http;
 mod http_request_metrics;
 mod laravel_validation;
+mod lease_credentials;
 mod local_activities;
 mod prepared_local;
 mod memo_json;
@@ -275,6 +276,8 @@ pub use execution::Runtime;
 pub use external_config::ExternalPayloadConfig;
 pub use memo_limits::StructuralLimits;
 pub use http::router;
+#[doc(hidden)]
+pub use http::route_roles;
 
 /// The worker protocol version native implements and advertises.
 pub const WORKER_PROTOCOL_VERSION: &str = "1.20";

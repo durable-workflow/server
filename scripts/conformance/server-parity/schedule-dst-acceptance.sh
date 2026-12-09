@@ -36,7 +36,7 @@ else
   docker run -d --rm --init --name "$name" --cpus 1 --memory 512m --pids-limit 256 \
     -p "127.0.0.1:$port:8080" --user "$(id -u):$(id -g)" \
     --tmpfs "/state:uid=$(id -u),gid=$(id -g),mode=0700" \
-    -e DB_CONNECTION=sqlite -e DB_DATABASE=/state/acceptance.sqlite -e DW_AUTH_TOKEN="$token" \
+    -e DB_CONNECTION=sqlite -e DB_DATABASE=/state/acceptance.sqlite -e DW_WORKER_LEASE_CREDENTIAL=declared -e DW_AUTH_TOKEN="$token" \
     "$image" >/dev/null
   base="http://127.0.0.1:$port"
 fi

@@ -322,7 +322,7 @@ pub fn router(runtime: Runtime) -> Router {
         .route("/api/deployments/{*name}", get(show_deployment).post(deployment_action))
         .route(
             "/api/workers/{worker_id}",
-            get(describe_worker).delete(deregister),
+            get(describe_worker).delete(remove_worker),
         )
         .route("/api/worker/workflow-tasks/poll", post(poll_workflow))
         .route("/api/worker/workflow-tasks/offers", post(offer_workflow))
@@ -598,41 +598,11 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
         )
         .await;
     };
-    let allowed_roles: &[&str] = if path == "/api/external-payloads/v1"
-        && request.method() == Method::POST
-        && request
-            .headers()
-            .contains_key("x-durable-workflow-payload-completion")
-    {
-        &["worker"]
-    } else if path == METRICS_PATH {
-        // The `metrics` role reaches no other route. A tenant-bound scrape
-        // reads only the namespace's aggregates.
-        &["metrics", "admin"]
-    } else if payload || path == "/api/worker/register" || path == "/api/cluster/info" {
-        &["worker", "operator", "admin"]
-    } else if worker {
-        &["worker"]
-    } else if path.starts_with("/api/workers/") && request.method() != Method::GET
-        || path == "/api/namespaces" && request.method() == Method::POST
-        || path == "/api/storage/test"
-        // Updating or deleting a namespace, or its external storage, needs an admin.
-        || path.starts_with("/api/namespaces/") && matches!(*request.method(), Method::PUT | Method::DELETE)
-        // Planning or applying a retention change needs an admin.
-        || retention_plan_route(&path)
-        // PHP's system routes are admin-only.
-        || path.starts_with("/api/system/")
-        || path == "/api/runtime-credentials"
-        || path.starts_with("/api/runtime-credentials/")
-        // History import writes runs into the store; PHP serves it to admins.
-        || path.starts_with("/api/workflows/import/")
-        // Service catalog administration.
-        || catalog_admin_route(&path)
-    {
-        &["admin"]
-    } else {
-        &["operator", "admin"]
-    };
+    let allowed_roles = route_roles(
+        request.method(),
+        &path,
+        request.headers().contains_key("x-durable-workflow-payload-completion"),
+    );
     // `RouteAuthorizationResource`: the requested namespace, and the target
     // of a namespace route.
     let requested_namespace = match request.headers().get("x-namespace") {
@@ -1149,8 +1119,20 @@ fn worker_route(rest: &str) -> Option<Allowed> {
     .then_some(Allowed::Any)
 }
 
-async fn list_namespaces(Extension(runtime): Extension<Runtime>) -> Result<Json<Value>> {
-    Ok(Json(runtime.list_namespaces().await?))
+async fn list_namespaces(
+    Extension(runtime): Extension<Runtime>,
+    Extension(AuthenticatedPrincipal { principal }): Extension<AuthenticatedPrincipal>,
+) -> Result<Json<Value>> {
+    let mut listing = runtime.list_namespaces().await?;
+    // A tenant-bound credential sees only its own namespace.
+    if let Some(tenant) = principal.visible_tenant() {
+        if let Some(namespaces) = listing["namespaces"].as_array_mut() {
+            namespaces.retain(|namespace| {
+                namespace["name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(&tenant))
+            });
+        }
+    }
+    Ok(Json(listing))
 }
 async fn describe_namespace(
     Extension(runtime): Extension<Runtime>,
@@ -1188,6 +1170,49 @@ async fn apply_retention_plan(
 }
 
 /// The retention plan and its guarded apply.
+
+/// The roles a request may hold, from its method and path alone. Every
+/// route's row in `route-authorization.v1.json` must agree with this
+/// (`tests/execution/route_policy.rs`).
+#[doc(hidden)]
+pub fn route_roles(method: &Method, path: &str, payload_completion: bool) -> &'static [&'static str] {
+    let worker = path == "/api/worker" || path.starts_with("/api/worker/");
+    let payload = path == "/api/external-payloads/v1" || path.starts_with("/api/external-payloads/v1/");
+    if path == "/api/external-payloads/v1"
+        && *method == Method::POST
+        && payload_completion
+    {
+        &["worker"]
+    } else if path == METRICS_PATH {
+        // The `metrics` role reaches no other route. A tenant-bound scrape
+        // reads only the namespace's aggregates.
+        &["metrics", "admin"]
+    } else if payload || path == "/api/worker/register" || path == "/api/cluster/info" {
+        &["worker", "operator", "admin"]
+    } else if worker {
+        &["worker"]
+    } else if path.starts_with("/api/workers/") && *method != Method::GET
+        || path == "/api/namespaces" && *method == Method::POST
+        || path == "/api/storage/test"
+        // Updating or deleting a namespace, or its external storage, needs an admin.
+        || path.starts_with("/api/namespaces/") && matches!(*method, Method::PUT | Method::DELETE)
+        // Planning or applying a retention change needs an admin.
+        || retention_plan_route(path)
+        // PHP's system routes are admin-only.
+        || path.starts_with("/api/system/")
+        || path == "/api/runtime-credentials"
+        || path.starts_with("/api/runtime-credentials/")
+        // History import writes runs into the store; PHP serves it to admins.
+        || path.starts_with("/api/workflows/import/")
+        // Service catalog administration.
+        || catalog_admin_route(path)
+    {
+        &["admin"]
+    } else {
+        &["operator", "admin"]
+    }
+}
+
 fn retention_plan_route(path: &str) -> bool {
     path.strip_prefix("/api/namespaces/")
         .and_then(|rest| rest.strip_suffix("/retention-plan").or_else(|| rest.strip_suffix("/retention-plan/apply")))
@@ -2780,6 +2805,12 @@ async fn deregister(
     Path(worker_id): Path<String>,
 ) -> Result<Json<Value>> {
     runtime.deregister(&worker_id).await.map(Json)
+}
+async fn remove_worker(
+    Extension(runtime): Extension<Runtime>,
+    Path(worker_id): Path<String>,
+) -> Result<Json<Value>> {
+    runtime.remove_worker(&worker_id).await.map(Json)
 }
 async fn deregister_fenced(
     Extension(runtime): Extension<Runtime>,

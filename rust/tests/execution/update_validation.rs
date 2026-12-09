@@ -458,6 +458,59 @@ async fn expired_validation_leases_are_claimed_again() {
     assert_eq!(pending.await.unwrap().0, StatusCode::ACCEPTED);
 }
 
+#[tokio::test]
+async fn a_declaring_validator_proves_its_verdict_with_its_registration_token() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    validating_worker(&app, "keyed-validator", "q-keyed", Some(json!(["approve_me"])), true).await;
+    waiting_run(&app, "keyed-run", "q-keyed", "keyed-validator").await;
+    // The same worker now declares that it proves its leases.
+    let mut registration = validating_registration("keyed-validator", "q-keyed", Some(json!(["approve_me"])), true);
+    registration["capabilities"].as_array_mut().unwrap().push(json!("lease_registration_token"));
+    let (status, registered) = request(&app, "POST", "/api/worker/register", registration).await;
+    assert_eq!(status, StatusCode::CREATED, "{registered}");
+    let token = registered["registration_token"].as_str().unwrap().to_owned();
+    let pending = send_update(&app, "keyed-run", "approve_me", update_body(8, Some("kv1")));
+    let task = poll_validation(&app, "keyed-validator", "q-keyed").await;
+    let id = task["update_validation_task_id"].as_str().unwrap().to_owned();
+    let lease = json!({"lease_owner":"keyed-validator","update_validation_attempt":1});
+    for (verdict, presented) in [("approve", None), ("reject", None), ("approve", Some("0123456789abcdef0123456789abcdef"))] {
+        let mut body = lease.clone();
+        if verdict == "reject" {
+            body["failure"] = json!({"message":"forged rejection","reason":"validator_error","type":"RuntimeError"});
+        }
+        if let Some(presented) = presented {
+            body["registration_token"] = json!(presented);
+        }
+        let (status, answer) = complete(&app, &id, verdict, body).await;
+        assert_eq!((status, answer["reason"].as_str()), (StatusCode::CONFLICT, Some("lease_credential_mismatch")), "{verdict}: {answer}");
+    }
+    let mut body = lease;
+    body["registration_token"] = json!(token);
+    assert_eq!(complete(&app, &id, "approve", body).await.0, StatusCode::OK);
+    assert_eq!(pending.await.unwrap().0, StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn re_registration_releases_the_replaced_workers_validation_leases() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    validating_worker(&app, "replaced", "q-replaced", Some(json!(["approve_me"])), true).await;
+    waiting_run(&app, "replaced-run", "q-replaced", "replaced").await;
+    let pending = send_update(&app, "replaced-run", "approve_me", update_body(8, Some("rr1")));
+    let first = poll_validation(&app, "replaced", "q-replaced").await;
+    let id = first["update_validation_task_id"].as_str().unwrap().to_owned();
+    // A new registration of the same worker ID gets a new token; the lease the
+    // replaced process held must not be settled under it.
+    validating_worker(&app, "replaced", "q-replaced", Some(json!(["approve_me"])), true).await;
+    let (status, body) = complete(&app, &id, "approve", json!({"lease_owner":"replaced","update_validation_attempt":1})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let second = poll_validation(&app, "replaced", "q-replaced").await;
+    assert_eq!((second["update_validation_task_id"].clone(), second["update_validation_attempt"].clone()), (json!(id), json!(2)));
+    assert_eq!(complete(&app, &id, "approve", json!({"lease_owner":"replaced","update_validation_attempt":2})).await.0, StatusCode::OK);
+    assert_eq!(pending.await.unwrap().0, StatusCode::ACCEPTED);
+}
+
 // Poll request IDs with validation tasks (`WorkflowTaskPollRequestStore` and
 // `WorkflowTaskKindSelector`), as recorded against published 2.11.1.
 

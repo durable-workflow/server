@@ -1303,6 +1303,7 @@ store_methods! {
             Ok((_, run)) => run,
             Err((status, reason)) => return short(status, reason),
         };
+        Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), &owner, &body).await?;
         let run_id = DB::string(&run, "id")?;
         match Self::open_scope(&mut tx, task_id, &run_id, &owner, attempt, sequence, &parent, shield).await {
             Ok(mut response) => {
@@ -1418,6 +1419,7 @@ store_methods! {
             Ok((_, run)) => run,
             Err((status, reason)) => return refused(status, reason),
         };
+        Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), &owner, &body).await?;
         let run_id = DB::string(&run, "id")?;
         let mut response = match self.scope_delivery_engine(&mut tx, task_id, &run_id, &owner, attempt, &scope_id, &request_id, &boundary, preparing).await {
             Ok(response) => {

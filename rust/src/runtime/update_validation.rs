@@ -1170,6 +1170,7 @@ where
             tx.commit().await?;
             return refusal(reason, message, StatusCode::CONFLICT, Some(current));
         }
+        Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), owner, body).await?;
         if let Some(snapshot) = snapshot
             && snapshot["incarnation"].as_str() != registration.as_deref()
         {

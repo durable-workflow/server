@@ -2725,6 +2725,11 @@ where
                 .bind(DB::bind_time(now())).bind(self.namespace.as_ref()).bind(worker_id).execute(&mut *tx).await?;
             Self::release_replaced_activity_leases(&mut tx, self.namespace.as_ref(), worker_id)
                 .await?;
+            // The new registration's token must not settle a validation the
+            // replaced process holds: its leased update validations return to
+            // pending and a later poll opens a new attempt.
+            Self::query("UPDATE workflow_update_validation_tasks SET status='pending',lease_owner=NULL,lease_expires_at=NULL,updated_at=$1 WHERE namespace=$2 AND lease_owner=$3 AND status='leased'")
+                .bind(DB::bind_time(now())).bind(self.namespace.as_ref()).bind(worker_id).execute(&mut *tx).await?;
         }
         Self::query(DB::WORKER_REGISTRATION_SQL)
             .bind(self.namespace.as_ref())
@@ -2772,8 +2777,31 @@ where
         )
     }
 
+    /// The worker-plane unfenced deregistration.
     pub(crate) async fn deregister(&self, worker_id: &str) -> Result<Value> {
+        self.remove_registration(worker_id, false).await
+    }
+
+    /// An administrator's removal (`DELETE /api/workers/{worker_id}`). The
+    /// admin role is the authority, so it needs no worker's registration token.
+    pub(crate) async fn remove_worker(&self, worker_id: &str) -> Result<Value> {
+        self.remove_registration(worker_id, true).await
+    }
+
+    async fn remove_registration(&self, worker_id: &str, administrator: bool) -> Result<Value> {
         let mut tx = self.begin().await?;
+        // A worker whose requests carry its registration token is released
+        // only through the fenced route that checks it.
+        if !administrator && Self::lease_credential_required(
+            &mut tx,
+            self.namespace.as_ref(),
+            worker_id,
+            super::lease_credentials::LeaseCredentialPolicy::configured(),
+        )
+        .await?
+        {
+            return Err(refuse(StatusCode::CONFLICT, "worker_deregistration_requires_registration_token"));
+        }
         let deleted = Self::query(
             "DELETE FROM workflow_worker_registrations WHERE worker_id=$1 AND namespace=$2",
         )
@@ -6248,7 +6276,7 @@ where
             });
         }
         Self::closed_run_outcome(tx, task, &body, "completed").await?;
-        Self::fence(task, &body)?;
+        Self::fence_credentialed(tx, task, &body).await?;
         let run_id = DB::string(task, "workflow_run_id")?;
         let activity_id = DB::string(&attempt, "activity_execution_id")?;
         let activity =
@@ -6701,6 +6729,7 @@ where
                 json!({"current_attempt":current}),
             ));
         }
+        Self::verify_lease_credential(tx, &DB::string(task, "namespace")?, lease_owner, body).await?;
         // Server #1181: a v2 continuation's carried claim fenced this owner's
         // registration moments ago under the same transition lock.
         if tx.fresh_lease_owner.as_deref() != Some(lease_owner)
@@ -6801,6 +6830,13 @@ where
             recovered = true;
         }
         Ok(recovered)
+    }
+
+    /// [`Self::fence`], then the lease owner's registration token
+    /// (`lease_credentials`).
+    pub(super) async fn fence_credentialed(tx: &mut Transaction<'_, DB>, task: &DB::Row, body: &Value) -> Result<()> {
+        Self::fence(task, body)?;
+        Self::verify_lease_credential(tx, &DB::string(task, "namespace")?, text(body, "lease_owner")?, body).await
     }
 
     pub(super) fn fence(task: &DB::Row, body: &Value) -> Result<()> {
@@ -8117,6 +8153,7 @@ fn capabilities_template() -> Value {
         .expect("commands")
         .push(json!(super::wait_timeouts::RESOLVE_CONDITION_WAIT));
     value[super::continuation::CAPABILITY] = super::continuation::capability();
+    value[super::lease_credentials::LEASE_TOKEN_CAPABILITY] = super::lease_credentials::capability();
     value[super::worker_admission::PARALLEL_GROUP_POLICIES] = json!({
         "supported": true, "version": 1, "policies": super::all_groups::ADMITTED_POLICIES,
     });

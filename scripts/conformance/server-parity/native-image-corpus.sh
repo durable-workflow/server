@@ -54,7 +54,7 @@ docker network create --label "dev.durable-workflow.qualification.scope=$RESOURC
 # directory is also its /state, where fixtures put their external payload
 # storage roots (file:///state/...), as on every corpus server.
 docker run --label "dev.durable-workflow.qualification.scope=$RESOURCE_SCOPE" -d --name "$RESOURCE_SCOPE-rust" --network "$RESOURCE_SCOPE" --network-alias=parity-rust \
-  --cpus=1 --memory=256m --memory-swap=256m -e DW_RUST_EXPERIMENTAL=1 -e DW_AUTH_TOKEN=parity-test-token \
+  --cpus=1 --memory=256m --memory-swap=256m -e DW_RUST_EXPERIMENTAL=1 -e DW_WORKER_LEASE_CREDENTIAL=declared -e DW_AUTH_TOKEN=parity-test-token \
   -e DB_DATABASE=/app/database/rust.sqlite -v "$PWD/parity-state:/app/database" -v "$PWD/parity-state:/state" \
   "$native" >/dev/null
 mkdir -p qualification-state
@@ -65,13 +65,13 @@ python3 scripts/ci/native_qualification.py observe-image --kind corpus --image "
 for target in php embedded; do
   docker run --label "dev.durable-workflow.qualification.scope=$RESOURCE_SCOPE" --rm --user=1000:1000 --entrypoint php \
     -v "$PWD/parity-state:/state" -e DB_CONNECTION=sqlite -e DB_DATABASE="/state/$target.sqlite" \
-    -e CACHE_STORE=file -e QUEUE_CONNECTION=database -e DW_AUTH_TOKEN=parity-test-token \
+    -e CACHE_STORE=file -e QUEUE_CONNECTION=database -e DW_WORKER_LEASE_CREDENTIAL=declared -e DW_AUTH_TOKEN=parity-test-token \
     "$image" artisan server:bootstrap --force >> parity-evidence/bootstrap.txt
 done
 docker run --label "dev.durable-workflow.qualification.scope=$RESOURCE_SCOPE" -d --name "$RESOURCE_SCOPE-server" --network "$RESOURCE_SCOPE" --network-alias=parity-server \
   --user=1000:1000 --cpus=1 --memory=512m --memory-swap=512m \
   -v "$PWD/parity-state:/state" -e DB_CONNECTION=sqlite -e DB_DATABASE=/state/php.sqlite -e DB_SQLITE_BUSY_TIMEOUT=30000 \
-  -e CACHE_STORE=file -e QUEUE_CONNECTION=database -e DW_AUTH_TOKEN=parity-test-token "$image" >/dev/null
+  -e CACHE_STORE=file -e QUEUE_CONNECTION=database -e DW_WORKER_LEASE_CREDENTIAL=declared -e DW_AUTH_TOKEN=parity-test-token "$image" >/dev/null
 for target in server rust; do
   ready=0
   for _ in $(seq 1 30); do
@@ -87,7 +87,7 @@ done
 docker run --label "dev.durable-workflow.qualification.scope=$RESOURCE_SCOPE" -d --name "$RESOURCE_SCOPE-php-maintenance" --network "$RESOURCE_SCOPE" \
   --user=1000:1000 --cpus=0.25 --memory=256m --memory-swap=256m --entrypoint sh \
   -v "$PWD/parity-state:/state" -e DB_CONNECTION=sqlite -e DB_DATABASE=/state/php.sqlite -e DB_SQLITE_BUSY_TIMEOUT=30000 \
-  -e CACHE_STORE=file -e QUEUE_CONNECTION=database -e DW_AUTH_TOKEN=parity-test-token \
+  -e CACHE_STORE=file -e QUEUE_CONNECTION=database -e DW_WORKER_LEASE_CREDENTIAL=declared -e DW_AUTH_TOKEN=parity-test-token \
   "$image" -c 'while :; do php artisan workflow:v2:repair-pass --json; php artisan schedule:evaluate --limit=100 --json; sleep 1; done' >/dev/null
 
 mkdir -p parity-consumers

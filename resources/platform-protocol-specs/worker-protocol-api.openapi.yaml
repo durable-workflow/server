@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "91"
+  version: "92"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -1513,6 +1513,8 @@ paths:
               additionalProperties: true
               required: [lease_owner, activity_attempt_id]
               properties:
+                registration_token:
+                  $ref: "#/components/schemas/LeaseRegistrationToken"
                 lease_owner: { type: string, minLength: 1 }
                 activity_attempt_id: { type: string, minLength: 1 }
       responses:
@@ -2024,6 +2026,16 @@ components:
             poll_header: { type: string }
             poll_header_value: { type: string }
             registration_token_required: { type: boolean }
+        lease_registration_token:
+          type: object
+          additionalProperties: true
+          required: [supported, version, field]
+          properties:
+            supported: { const: true }
+            version: { const: 1 }
+            field: { const: registration_token }
+            required_for_every_worker: { type: boolean }
+          description: The server verifies the lease owner's current registration token on lease requests. A worker may then declare the lease_registration_token capability and must send registration_token (LeaseRegistrationToken) on every lease request. required_for_every_worker is true by default; DW_WORKER_LEASE_CREDENTIAL=declared is an explicit compatibility opt-down.
         condition_wait_input_order:
           type: string
           const: durable_receipt_order
@@ -2497,6 +2509,8 @@ components:
       additionalProperties: true
       required: [worker_id]
       properties:
+        registration_token:
+          $ref: "#/components/schemas/LeaseRegistrationToken"
         worker_id: { type: string, minLength: 1 }
         task_queues: { type: array, items: { type: string } }
         active_slots: { type: integer, minimum: 0 }
@@ -3047,6 +3061,8 @@ components:
       additionalProperties: true
       required: [lease_owner, workflow_task_attempt, request_id, sequence, call_kind]
       properties:
+        registration_token:
+          $ref: "#/components/schemas/LeaseRegistrationToken"
         lease_owner: { type: string, minLength: 1 }
         workflow_task_attempt: { type: integer, minimum: 1 }
         request_id: { type: string, minLength: 1 }
@@ -3253,6 +3269,8 @@ components:
       type: object
       required: [lease_owner, workflow_task_attempt, sequence]
       properties:
+        registration_token:
+          $ref: "#/components/schemas/LeaseRegistrationToken"
         lease_owner: { type: string, minLength: 1, maxLength: 255 }
         workflow_task_attempt: { type: integer, minimum: 1 }
         sequence: { type: integer, minimum: 1 }
@@ -3861,6 +3879,8 @@ components:
       additionalProperties: true
       required: [lease_owner, update_validation_attempt]
       properties:
+        registration_token:
+          $ref: "#/components/schemas/LeaseRegistrationToken"
         lease_owner: { type: string, minLength: 1 }
         update_validation_attempt: { type: integer, minimum: 1 }
     UpdateValidationTaskRejectionRequest:
@@ -3965,6 +3985,8 @@ components:
       additionalProperties: true
       required: [lease_owner, workflow_task_attempt, next_history_page_token]
       properties:
+        registration_token:
+          $ref: "#/components/schemas/LeaseRegistrationToken"
         lease_owner: { type: string, minLength: 1 }
         workflow_task_attempt: { type: integer, minimum: 1 }
         next_history_page_token: { type: string, minLength: 1 }
@@ -3975,6 +3997,8 @@ components:
       additionalProperties: true
       required: [activity_attempt_id, lease_owner]
       properties:
+        registration_token:
+          $ref: "#/components/schemas/LeaseRegistrationToken"
         activity_attempt_id: { type: string, minLength: 1 }
         lease_owner: { type: string, minLength: 1 }
     ActivityDeliveryFence:
@@ -4028,6 +4052,8 @@ components:
       additionalProperties: true
       required: [activity_attempt_id, lease_owner, request_id]
       properties:
+        registration_token:
+          $ref: "#/components/schemas/LeaseRegistrationToken"
         activity_attempt_id: { type: string, minLength: 1, maxLength: 255 }
         lease_owner: { type: string, minLength: 1, maxLength: 255 }
         request_id: { type: string, minLength: 1, maxLength: 255 }
@@ -4108,6 +4134,8 @@ components:
       type: object
       additionalProperties: true
       properties:
+        registration_token:
+          $ref: "#/components/schemas/LeaseRegistrationToken"
         worker_id: { type: string }
         progress: true
     WorkflowTaskHeartbeatRequest:
@@ -4115,6 +4143,8 @@ components:
       additionalProperties: true
       required: [lease_owner, workflow_task_attempt]
       properties:
+        registration_token:
+          $ref: "#/components/schemas/LeaseRegistrationToken"
         lease_owner: { type: string, minLength: 1 }
         workflow_task_attempt: { type: integer, minimum: 1 }
     WorkflowTaskHeartbeatResponse:
@@ -4134,11 +4164,19 @@ components:
             cancellation_request:
               $ref: "#/components/schemas/CooperativeCancellationRequest"
               x-durable-workflow-minimum-protocol-version: "1.20"
+    LeaseRegistrationToken:
+      type: string
+      pattern: "^[a-f0-9]{32}$"
+      minLength: 32
+      maxLength: 32
+      description: The registration_token the lease owner's current registration returned. Every worker sends it on every lease request by default; DW_WORKER_LEASE_CREDENTIAL=declared is an explicit compatibility opt-down that requires it only from workers declaring lease_registration_token. A missing or stale required token is refused with 409 lease_credential_mismatch and changes nothing. Registering again rotates it. The lease owner and attempt number are visible to other workers and do not prove the request comes from the lease holder.
     WorkflowTaskCompleteRequest:
       type: object
       additionalProperties: true
       required: [lease_owner, workflow_task_attempt, commands]
       properties:
+        registration_token:
+          $ref: "#/components/schemas/LeaseRegistrationToken"
         lease_owner: { type: string, minLength: 1 }
         workflow_task_attempt: { type: integer, minimum: 1 }
         condition_wait_resolution_clock_wait_id:
@@ -4526,6 +4564,8 @@ components:
       additionalProperties: true
       required: [lease_owner, query_task_attempt]
       properties:
+        registration_token:
+          $ref: "#/components/schemas/LeaseRegistrationToken"
         lease_owner: { type: string, minLength: 1 }
         query_task_attempt: { type: integer, minimum: 1 }
         result: true
@@ -4534,6 +4574,8 @@ components:
       type: object
       required: [lease_owner, query_task_attempt, failure]
       properties:
+        registration_token:
+          $ref: "#/components/schemas/LeaseRegistrationToken"
         lease_owner: { type: string, minLength: 1 }
         query_task_attempt: { type: integer, minimum: 1 }
         failure:
@@ -4625,6 +4667,8 @@ components:
       additionalProperties: true
       required: [lease_owner, activity_attempt_id, result]
       properties:
+        registration_token:
+          $ref: "#/components/schemas/LeaseRegistrationToken"
         lease_owner: { type: string, minLength: 1 }
         activity_attempt_id: { type: string, minLength: 1 }
         result: true
@@ -4659,6 +4703,8 @@ components:
       additionalProperties: true
       required: [lease_owner, activity_attempt_id, result, workflow_poll, continuation]
       properties:
+        registration_token:
+          $ref: "#/components/schemas/LeaseRegistrationToken"
         lease_owner: { type: string, minLength: 1 }
         activity_attempt_id: { type: string, minLength: 1 }
         result: true
@@ -4761,6 +4807,8 @@ components:
         - type: object
           required: [lease_owner, workflow_task_attempt, failure]
           properties:
+            registration_token:
+              $ref: "#/components/schemas/LeaseRegistrationToken"
             lease_owner: { type: string, minLength: 1 }
             workflow_task_attempt: { type: integer, minimum: 1 }
             failure:
@@ -4777,6 +4825,8 @@ components:
       additionalProperties: true
       required: [worker_id]
       properties:
+        registration_token:
+          $ref: "#/components/schemas/LeaseRegistrationToken"
         worker_id: { type: string, minLength: 1 }
         error: { type: [string, "null"] }
         exception_type: { type: [string, "null"] }

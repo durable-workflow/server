@@ -1055,7 +1055,11 @@ store_methods! {
     /// current registration, as published PHP's does.
     async fn stale_registration(&self, tx: &mut Transaction<'_, DB>, worker_id: &str, token: Option<&str>) -> Result<Option<Answer>> {
         let Some(token) = token else {
-            let declared = Self::query(REGISTRATION_CAPABILITIES)
+            // `DW_WORKER_LEASE_CREDENTIAL=required` (the default) requires
+            // the token from every worker, as on its task leases.
+            let required = super::lease_credentials::LeaseCredentialPolicy::configured()
+                == super::lease_credentials::LeaseCredentialPolicy::Required;
+            let declared = required || Self::query(REGISTRATION_CAPABILITIES)
                 .bind(self.namespace.as_ref()).bind(worker_id).fetch_optional(&mut **tx).await?
                 .map(|row| DB::optional_document_row(&row, "capabilities")).transpose()?.flatten()
                 .is_some_and(|flags| flags.as_array().is_some_and(|flags| flags.iter().any(|flag| flag == REGISTRATION_TOKEN_CAPABILITY)));

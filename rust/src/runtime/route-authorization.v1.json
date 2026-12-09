@@ -1,0 +1,1650 @@
+{
+  "schema": "durable-workflow.server.route-authorization",
+  "version": 1,
+  "notes": [
+    "Every route the Native Server registers, with the roles route_roles admits and the lease proof its handler verifies.",
+    "roles [] means the route is served before authentication (health and readiness only).",
+    "registration_token: the lease owner's current registration token, required from every worker by default; DW_WORKER_LEASE_CREDENTIAL=declared is an explicit compatibility opt-down for declaring workers only.",
+    "Adding a route requires a reviewed row here; route_policy_tests fails otherwise."
+  ],
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/api/activities",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/activities",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/activities/{activity_id}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/bridge-adapters/webhook/{adapter}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/cluster/info",
+      "roles": [
+        "worker",
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/deployments",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/deployments/{*name}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/deployments/{*name}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/external-payloads/v1",
+      "roles": [
+        "worker",
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/external-payloads/v1/{reference_id}",
+      "roles": [
+        "worker",
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/health",
+      "roles": [],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/namespaces",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/namespaces",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/namespaces/{namespace}",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/namespaces/{namespace}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/namespaces/{namespace}",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/namespaces/{namespace}/external-storage",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/namespaces/{namespace}/retention-plan",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/namespaces/{namespace}/retention-plan/apply",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/ready",
+      "roles": [],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/runtime-credentials",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/runtime-credentials/{credential_id}",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/runtime-credentials/{credential_id}",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/runtime-credentials/{credential_id}",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/runtime-credentials/{credential_id}/rotate",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/schedules",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/schedules",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/schedules/{schedule_id}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/schedules/{schedule_id}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/schedules/{schedule_id}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/schedules/{schedule_id}/backfill",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/schedules/{schedule_id}/history",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/schedules/{schedule_id}/pause",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/schedules/{schedule_id}/resume",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/schedules/{schedule_id}/trigger",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/search-attributes",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/search-attributes",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/search-attributes/{name}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/service-catalog/{catalog}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/service-catalog/{catalog}/{id}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/service-endpoints",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/service-endpoints",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/service-endpoints/{endpoint}",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/service-endpoints/{endpoint}",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/service-endpoints/{endpoint}",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/service-endpoints/{endpoint}/services",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/service-endpoints/{endpoint}/services",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/service-endpoints/{endpoint}/services/{service}",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/service-endpoints/{endpoint}/services/{service}",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/service-endpoints/{endpoint}/services/{service}",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/service-endpoints/{endpoint}/services/{service}/operations",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/service-endpoints/{endpoint}/services/{service}/operations",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/service-endpoints/{endpoint}/services/{service}/operations/{operation}",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/service-endpoints/{endpoint}/services/{service}/operations/{operation}",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/service-endpoints/{endpoint}/services/{service}/operations/{operation}",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/service-endpoints/{endpoint}/services/{service}/operations/{operation}/execute",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/service-endpoints/{endpoint}/services/{service}/operations/{operation}/service-calls/{call}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/service-endpoints/{endpoint}/services/{service}/operations/{operation}/service-calls/{call}/cancel",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/storage/test",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/system/activity-timeouts",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/system/activity-timeouts/pass",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/system/external-payload-backup-hold",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/system/external-payload-backup-hold/acquire",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/system/external-payload-backup-hold/release",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/system/external-payload-backup-hold/renew",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/system/external-payload-cleanup",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/system/external-payload-cleanup/pass",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/system/health",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/system/metrics",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/system/metrics",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/system/operator-dashboard",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/system/operator-dashboard/bounded",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/system/operator-dashboard/bounded/workflow-types",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/system/operator-metrics",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/system/prometheus-metrics",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/system/repair",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/system/repair/pass",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/system/retention",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/system/retention/pass",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/task-queues",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/task-queues/{task_queue}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/task-queues/{task_queue}/activity-dispatch",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/task-queues/{task_queue}/activity-dispatch/pause",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/task-queues/{task_queue}/activity-dispatch/resume",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/task-queues/{task_queue}/build-ids",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/task-queues/{task_queue}/build-ids/drain",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/task-queues/{task_queue}/build-ids/promote",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/task-queues/{task_queue}/build-ids/resume",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/task-queues/{task_queue}/priority-fairness",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/task-queues/{task_queue}/retire",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/task-queues/{task_queue}/retirement",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/task-queues/{task_queue}/staged-workflow-patches",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/task-queues/{task_queue}/staged-workflow-patches",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/task-queues/{task_queue}/staged-workflow-patches/activate",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/worker-sessions",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/worker-sessions/{session_id}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/activity-tasks/offers",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/activity-tasks/poll",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/activity-tasks/{task_id}/acknowledge-cancellation",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/activity-tasks/{task_id}/admit",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/activity-tasks/{task_id}/complete",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/activity-tasks/{task_id}/continuation/complete",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/activity-tasks/{task_id}/continuation/history",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/activity-tasks/{task_id}/fail",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/activity-tasks/{task_id}/heartbeat",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/activity-tasks/{task_id}/release",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/activity-tasks/{task_id}/renew-lease",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/activity-tasks/{task_id}/status",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/heartbeat",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/query-tasks/offers",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/query-tasks/poll",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/query-tasks/{task_id}/complete",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/query-tasks/{task_id}/fail",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "GET",
+      "path": "/api/worker/query-tasks/{task_id}/status",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/register",
+      "roles": [
+        "worker",
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/worker/registrations/{worker_id}",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/registrations/{worker_id}/deregister",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/sessions",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/worker/sessions/{session_id}",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/sessions/{session_id}/heartbeat",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/update-validation-tasks/offers",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/update-validation-tasks/poll",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/update-validation-tasks/{task_id}/approve",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/update-validation-tasks/{task_id}/reject",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/workflow-tasks/offers",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/workflow-tasks/poll",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/workflow-tasks/{task_id}/cancellation-scopes/checkpoint",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/workflow-tasks/{task_id}/cancellation-scopes/deliver",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/workflow-tasks/{task_id}/cancellation-scopes/open",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/workflow-tasks/{task_id}/cancellation-scopes/prepare",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/workflow-tasks/{task_id}/complete",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/workflow-tasks/{task_id}/deliver-cancellation",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/workflow-tasks/{task_id}/fail",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/workflow-tasks/{task_id}/heartbeat",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/workflow-tasks/{task_id}/history",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/workflow-tasks/{task_id}/local-activities/checkpoint",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/workflow-tasks/{task_id}/local-activities/checkpoint-group",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/workflow-tasks/{task_id}/local-activities/prepare",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/workflow-tasks/{task_id}/local-activities/recover",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/workflow-tasks/{task_id}/local-activities/{attempt_id}/acknowledge-cancellation",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/workflow-tasks/{task_id}/local-activities/{attempt_id}/control",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/workflow-tasks/{task_id}/local-activities/{attempt_id}/heartbeat",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/workflow-tasks/{task_id}/local-activities/{attempt_id}/outcome",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workers",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/workers/{worker_id}",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workers/{worker_id}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workflow-version-usage",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workflows",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/import/embedded-v2",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/import/history",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/import/waterline-v1",
+      "roles": [
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workflows/{workflow_id}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/{workflow_id}/archive",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/{workflow_id}/cancel",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workflows/{workflow_id}/debug",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workflows/{workflow_id}/message-streams",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workflows/{workflow_id}/message-streams/{stream_name}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/{workflow_id}/message-streams/{stream_name}/messages",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workflows/{workflow_id}/nexus-operations",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workflows/{workflow_id}/observation",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/{workflow_id}/query/{query_name}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/{workflow_id}/repair",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/{workflow_id}/request-cancellation",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workflows/{workflow_id}/runs",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workflows/{workflow_id}/runs/{run_id}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workflows/{workflow_id}/runs/{run_id}/activities",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workflows/{workflow_id}/runs/{run_id}/activities/{activity_id}/result",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/{workflow_id}/runs/{run_id}/archive",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/{workflow_id}/runs/{run_id}/cancel",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workflows/{workflow_id}/runs/{run_id}/debug",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workflows/{workflow_id}/runs/{run_id}/history",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workflows/{workflow_id}/runs/{run_id}/history/export",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workflows/{workflow_id}/runs/{run_id}/nexus-operations",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workflows/{workflow_id}/runs/{run_id}/observation",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/{workflow_id}/runs/{run_id}/query/{query_name}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/{workflow_id}/runs/{run_id}/redrive",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/{workflow_id}/runs/{run_id}/repair",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/{workflow_id}/runs/{run_id}/request-cancellation",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/{workflow_id}/runs/{run_id}/signal/{signal_name}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workflows/{workflow_id}/runs/{run_id}/streams",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workflows/{workflow_id}/runs/{run_id}/streams/{stream_name}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/{workflow_id}/runs/{run_id}/streams/{stream_name}/close",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workflows/{workflow_id}/runs/{run_id}/streams/{stream_name}/items",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/{workflow_id}/runs/{run_id}/streams/{stream_name}/items",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/{workflow_id}/runs/{run_id}/terminate",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/{workflow_id}/runs/{run_id}/update/{update_name}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/{workflow_id}/signal-with-start/{signal_name}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/{workflow_id}/signal/{signal_name}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/{workflow_id}/terminate",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workflows/{workflow_id}/update/{update_name}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workflows/{workflow_id}/updates/{update_id}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
+      "path": "/metrics",
+      "roles": [
+        "metrics",
+        "admin"
+      ],
+      "lease_proof": "none"
+    }
+  ]
+}

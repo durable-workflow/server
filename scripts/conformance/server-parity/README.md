@@ -653,3 +653,12 @@ identity; a corrected pending cohort is qualified separately while the old
 completed cohort and failed observations remain unchanged.
 No native pending-activity result is claimed. The completed-activity fixture,
 manifest, original queue/prefix and default corpus retain their identities.
+
+## Lease credential mode
+
+The parity cohorts drive Native with previously published SDK adapters, which
+predate the worker registration token. They start Native with the explicit
+`DW_WORKER_LEASE_CREDENTIAL=declared` compatibility mode so the cohorts keep
+qualifying those adapters. The production default, `required`, is covered by
+the Native execution and `lease_credential_default` tests. When the adapters
+move to SDK releases that send the token, drop the setting.

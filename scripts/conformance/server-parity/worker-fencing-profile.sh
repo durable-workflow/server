@@ -48,7 +48,7 @@ if ! test -f "$sdk_path/vendor/autoload.php"; then
 else
   printf '%s\n' 'Reusing the exact locked sdk dependencies from the preceding source cohort.' > "parity-evidence/${tag}-sdk-install.txt"
 fi
-credentials=(-e DW_AUTH_DRIVER=token -e DW_AUTH_TOKEN=parity-${tag}-legacy)
+credentials=(-e DW_AUTH_DRIVER=token -e DW_WORKER_LEASE_CREDENTIAL=declared -e DW_AUTH_TOKEN=parity-${tag}-legacy)
 runtime=(-e APP_ENV=testing -e APP_DEBUG=false -e APP_VERSION=source-worker-fencing \
   -e DW_SERVER_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
   -e CACHE_STORE=file -e QUEUE_CONNECTION=database -e LOG_CHANNEL=stderr)

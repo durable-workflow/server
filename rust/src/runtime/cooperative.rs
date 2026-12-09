@@ -303,6 +303,7 @@ where
             &body,
             &[
                 "lease_owner",
+                "registration_token",
                 "workflow_task_attempt",
                 "request_id",
                 "sequence",
@@ -363,7 +364,7 @@ where
         if DB::string(&task, "task_type")? != "workflow" {
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
         }
-        Self::fence(&task, &body)?;
+        Self::fence_credentialed(&mut tx, &task, &body).await?;
         if !Self::claim_supports_cancellation(&task)? {
             return Err(refuse(
                 StatusCode::CONFLICT,

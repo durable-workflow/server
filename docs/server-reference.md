@@ -1504,6 +1504,44 @@ applied before the page is cut. An out-of-range `page_size` is refused with
 `400 invalid_page_token`. The response also reports
 `registration_retention_seconds`.
 
+A lease's owner and attempt number are visible to other workers in the
+namespace, so they do not prove that a request comes from the lease holder.
+A worker that declares the `lease_registration_token` capability when it
+registers sends the `registration_token` that registration returned with
+every lease request: workflow-task complete, fail, heartbeat and history;
+activity complete, fail, heartbeat, renew-lease, acknowledge-cancellation,
+continuation history and continuation complete; cancellation scopes and
+deliver-cancellation; query complete and fail; and update-validation approve
+and reject. A missing or stale token is refused with
+`409 lease_credential_mismatch`, and such a worker deregisters itself only
+through `POST /api/worker/registrations/{worker_id}/deregister`. Its fleet
+heartbeat (`POST /api/worker/heartbeat`) carries the same token, so no other
+caller can keep a stopped worker listed as active. Worker-session create,
+heartbeat and close carry it too; a session request without it is refused with
+`409 stale_worker_registration`. An activity continuation completes its
+workflow task with the token the activity request carried. An administrator
+can still remove any worker with `DELETE /api/workers/{workerId}`, which needs
+no worker's token.
+This proof applies to every worker by default. Upgrade workers before upgrading
+the Server. `DW_WORKER_LEASE_CREDENTIAL=declared` is an explicit, temporary
+compatibility opt-down that requires the token only from declaring workers;
+non-declaring workers retain the cross-worker authorization exposure while it
+is selected.
+
+Registering again rotates the token and releases the replaced registration's
+leases. Registration itself needs only a worker credential for the namespace,
+so a caller holding one can replace a registration with the same worker ID.
+That interrupts the replaced worker's in-flight work, which returns to its
+queue, but it cannot complete that work with the replaced worker's token. Give
+each deployment its own namespace or runtime credential where workers must not
+be able to interrupt one another. Registration, fenced deregistration and every lease request are
+serialized transitions: the token is read in the same transaction that
+changes the lease, under the store-wide transition lock (`BEGIN IMMEDIATE` on
+SQLite, a PostgreSQL transaction advisory lock, and a `FOR UPDATE` read of the
+schema row on MySQL and MariaDB). A request therefore commits either before a
+rotation, with the token that was current, or after it, when its old token no
+longer matches and its leases were already released.
+
 The native server deletes a registration that has had no heartbeat for
 `DW_WORKER_REGISTRATION_RETENTION_SECONDS` (default 86400, 24 hours; never
 less than the stale window). A worker that crashed, was OOM-killed or
@@ -3048,6 +3086,7 @@ compatibility checks. The Native startup audit classifies each setting.
 | `DW_ACTIVITY_TASK_TIMEOUT` | `300` | Default activity-task lease timeout (seconds). |
 | `DW_WORKER_STALE_AFTER_SECONDS` | `max(DW_WORKER_HEARTBEAT_INTERVAL_SECONDS * 3, 30)` | Seconds before a worker heartbeat is considered stale. |
 | `DW_WORKER_REGISTRATION_RETENTION_SECONDS` | `86400` | Native server only: seconds without a heartbeat after which a worker registration is deleted. Never less than `DW_WORKER_STALE_AFTER_SECONDS`. |
+| `DW_WORKER_LEASE_CREDENTIAL` | `required` | Native server only: which workers must send their current `registration_token` with lease requests. `required`: every worker. `declared`: explicit temporary compatibility opt-down for workers whose registration declares the `lease_registration_token` capability. Unset or blank means `required`; any other value stops startup with `invalid_worker_lease_credential_configuration`. |
 | `DW_WORKER_HEARTBEAT_INTERVAL_SECONDS` | `10` | Cadence in seconds advertised to SDK workers for fleet heartbeats. |
 | `DW_MAX_HISTORY_EVENTS` | `50000` | Has no effect. No Server release reads it and history per run is not capped. Bound long histories with continue-as-new. |
 | `DW_HISTORY_RETENTION_DAYS` | `30` | Default retention for closed-run history (namespaces can override). |

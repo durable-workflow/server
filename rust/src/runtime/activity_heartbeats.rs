@@ -56,7 +56,7 @@ where
         body: Value,
         read_only_status: bool,
     ) -> Result<(Value, bool)> {
-        reject_fields(&body, &["activity_attempt_id", "lease_owner"])?;
+        reject_fields(&body, &["activity_attempt_id", "lease_owner", "registration_token"])?;
         let attempt_id = text(&body, "activity_attempt_id")?;
         let owner = text(&body, "lease_owner")?;
         let task = self.task_row(tx, task_id).await?;
@@ -203,6 +203,7 @@ where
             &[
                 "activity_attempt_id",
                 "lease_owner",
+                "registration_token",
                 "message",
                 "current",
                 "total",
@@ -272,7 +273,7 @@ where
         if DB::string(&task, "status")? == "cancelled" {
             return Err(refuse(StatusCode::CONFLICT, "stale_attempt"));
         }
-        Self::fence(&task, &body)?;
+        Self::fence_credentialed(&mut tx, &task, &body).await?;
         let attempt =
             Self::query("SELECT * FROM activity_attempts WHERE id=$1 AND workflow_task_id=$2")
                 .bind(attempt_id)
