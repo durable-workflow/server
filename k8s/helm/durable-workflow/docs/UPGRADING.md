@@ -69,6 +69,42 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 5.10.0 / Server 3.51.0 (native)
+
+**Run an explicit native schema upgrade.** Chart 5.10.0 selects
+[native Server 3.51.0](../../../../docs/releases/3.51.0.md). The chart's values
+are unchanged, so chart 5.9.x values files work as they are.
+
+Server 3.51.0 adds PostgreSQL 18 support, stores the start API's full workflow
+timeout range on every backend, and adds optional namespace maxima for
+workflow timeouts. Its schema changes:
+
+| Backend | Schema step |
+| --- | --- |
+| SQLite | 26 to 27 |
+| PostgreSQL | 27 to 29 |
+| MySQL | 29 to 31 |
+| MariaDB | 28 to 30 |
+
+3.50.x and 3.51.0 Servers cannot share a database across this step. A 3.51.0
+pod refuses the old schema with `native_schema_upgrade_required`, and a 3.50.x
+pod refuses the upgraded one with `native_schema_newer_than_binary`.
+
+1. Stop every Server replica sharing the database, including replicas outside
+   this Helm release, with autoscaling off. Keep the database running.
+2. Back up the database and every external payload root.
+3. Run the 3.51.0 image's `schema-upgrade` once through the opt-in
+   `native.schemaUpgrade.enabled` hook or the manual Job in
+   [Native schema upgrades](../README.md#native-schema-upgrades). On MySQL and
+   MariaDB the step rewrites `workflow_runs` once to store run deadlines as UTC
+   `DATETIME(6)`, which takes time proportional to the table's size. An
+   interrupted upgrade there is refused with `native_schema_upgrade_incomplete`;
+   keep the replicas stopped and run it again to resume.
+4. Restart every replica on the new image and verify readiness and reported
+   version 3.51.0. Turn `native.schemaUpgrade.enabled` off again afterwards.
+
+To roll back, restore the backup taken in step 2 and run chart 5.9.1.
+
 ### Chart 5.9.1 / Server 3.50.3 (native)
 
 Chart 5.9.1 selects [native Server 3.50.3](../../../../docs/releases/3.50.3.md).
