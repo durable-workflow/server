@@ -606,7 +606,7 @@ class WorkerProtocolOpenApiContractTest extends TestCase
 
     private function nativeAdvertisedVersion(): string
     {
-        $runtime = file_get_contents(dirname(__DIR__, 2).'/rust/src/runtime/mod.rs');
+        $runtime = file_get_contents(dirname(__DIR__, 2).'/src/runtime/mod.rs');
         $this->assertIsString($runtime);
         $this->assertSame(1, preg_match('/^pub const WORKER_PROTOCOL_VERSION: &str = "([0-9]+\.[0-9]+)";$/m', $runtime, $match));
 
