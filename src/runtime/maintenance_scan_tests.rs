@@ -116,7 +116,14 @@ store_methods! {
             };
             assert!(!full, "{scan} walks a retained table: {plan:?}");
             if let Some(index) = index {
-                assert!(plan.iter().any(|line| line.contains(index)), "{scan} does not seek {index}: {plan:?}");
+                // PostgreSQL 18's B-tree skip scan can seek the open statuses
+                // through the (namespace, status) quota index instead of the
+                // status/deadline index. That is still a status seek, not a
+                // table walk (server#1660).
+                let skip_scan = DB::NAME == "PostgreSQL" && index == "dw_workflow_runs_status_deadline"
+                    && plan.iter().any(|line| line.contains("workflow_runs_namespace_status_quota_idx"))
+                    && plan.iter().any(|line| line.contains("Index Cond: ((status)::text = ANY"));
+                assert!(skip_scan || plan.iter().any(|line| line.contains(index)), "{scan} does not seek {index}: {plan:?}");
             }
         }
         // The scans themselves still find exactly the open work they did.
