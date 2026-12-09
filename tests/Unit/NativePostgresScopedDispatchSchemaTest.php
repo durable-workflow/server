@@ -11,7 +11,7 @@ class NativePostgresScopedDispatchSchemaTest extends TestCase
 {
     public function test_only_the_exact_postgres_native_index_is_projected(): void
     {
-        $path = __DIR__.'/../../rust/migrations/postgres/';
+        $path = __DIR__.'/../../migrations/postgres/';
         $old = json_decode(file_get_contents($path.'0010_catalog.json'), true, flags: JSON_THROW_ON_ERROR);
         $new = json_decode(file_get_contents($path.'0011_catalog.json'), true, flags: JSON_THROW_ON_ERROR);
         $this->assertSame($old, projectPostgresScopedDispatch($new));

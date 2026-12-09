@@ -101,7 +101,7 @@ The manifest's whole `identity` must match the archived export: `workflow_id`,
 `last_history_sequence`, `history_event_count` and `dedupe_key`. Only
 `namespace` cannot be checked, because the export does not carry it.
 
-`rust/tests/fixtures/history-archive-v1/` is the version 1 conformance
+`tests/Fixtures/history-archive-v1/` is the version 1 conformance
 archive. Every verifier must report it `verified`.
 
 ## Creating an archive

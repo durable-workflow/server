@@ -3,7 +3,7 @@
   "reference_producer": {
     "tag": "3.9.1",
     "source_commit": "7d7ad9d6c9aee2e4592d74389ba9efd36e741f44",
-    "tests": "rust/tests/execution/command_keys.rs",
+    "tests": "tests/execution/command_keys.rs",
     "scope": "Source control, not an installed-client receipt or a reusable database dump."
   },
   "synthetic_legacy_shape": {

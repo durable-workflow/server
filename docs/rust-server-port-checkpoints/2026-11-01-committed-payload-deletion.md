@@ -44,7 +44,7 @@
     on (namespace, updated_at, id) for retries. It is a native relation, like
     the version 7 tables, so takeover layout recognition is unchanged. The
     catalogs were captured from MySQL 8.0.46, MariaDB 10.11.19 and PostgreSQL
-    17.11 (`rust/migrations/*/0008_catalog.json`).
+    17.11 (`migrations/*/0008_catalog.json`).
   - `payload_deletions::stage_payload_deletion` records a deletion where
     retention (`retention_payloads::delete_retention_payloads`) and namespace
     delete (`namespace_cleanup::delete_namespace_payloads`, both passes) used
@@ -99,4 +99,4 @@
 - **Database upgrade.** A database created by release candidates 1 or 2
   (schema version 7) refuses to open on this schema. Since November 1,
   `schema-upgrade` moves it to version 8 in place
-  ([schema upgrades](../../rust/README.md#native-schema-upgrades)).
+  ([schema upgrades](../native-crate.md#native-schema-upgrades)).

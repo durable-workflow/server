@@ -1,7 +1,7 @@
 # Rust Server port
 
 [Server #325](https://github.com/durable-workflow/server/issues/325) owns the
-rewrite and its acceptance evidence. The crate in [`rust/`](../rust/README.md)
+rewrite and its acceptance evidence. The crate at the repository root ([crate notes](native-crate.md))
 is the native server, with official Avro encoding and SQLite, PostgreSQL and
 MySQL/MariaDB storage. **Native 3.0.0 was released on November 2, 2026** as
 `durableworkflow/server` and `ghcr.io/durable-workflow/server` 3.0.0, `3.0`,
@@ -115,7 +115,7 @@ Updated October 27, 2026.
   until #794 settles their contract. An execution test sends each route
   through the native router, and the ones still answering
   `501 rust_capability_not_implemented` must match
-  [`unserved-php-routes.v2.11.1.txt`](../rust/tests/fixtures/unserved-php-routes.v2.11.1.txt).
+  [`unserved-php-routes.v2.11.1.txt`](../tests/Fixtures/unserved-php-routes.v2.11.1.txt).
 - **Remaining for the final release** (November 1; completed November 2 with
   3.0.0, above):
   - **Scope (operator decision, November 1).** 3.0.0 ships without prepared
@@ -795,7 +795,7 @@ contract fixture before its correction.
   version (`native_schema_upgrade_required`) or a later one
   (`native_schema_newer_than_binary`) instead of upgrading. MySQL and MariaDB
   fence the marker as `rust-upgrading` and resume an interrupted upgrade
-  ([schema upgrades](../rust/README.md#native-schema-upgrades)).
+  ([schema upgrades](native-crate.md#native-schema-upgrades)).
 - **Deeply nested JSON bodies** (October 30, closed). Published PHP's
   `json_decode` reads bodies nested up to 511 levels (its default depth of
   512) and refuses deeper ones with `400 malformed_json`. Native's handlers
@@ -1288,7 +1288,7 @@ support is not evidence of multi-node safety.
   storage; measure physical disk blocks across cache and targets together. Keep
   cache and build outputs under one container mount so cross-mount copying does
   not erase sharing. Use a per-run compiler wrapper and scoped cleanup.
-  The [first real crate measurements](../rust/build-observations-2026-10-09.md)
+  The [first real crate measurements](build-observations/build-observations-2026-10-09.md)
   observed native clean builds around 22 seconds and 182 MiB targets. Kache
   restored a fresh target in 3.5 seconds but added cold-build time and retained
   disk; native no-op/comment-edit builds were faster in-place. Keep it optional.
@@ -1664,7 +1664,7 @@ October 21, Waterline reads:
     references, and an append to a run whose details are pruned answers
     404 `stream_not_found`.
   A continued run keeps its streams, as in PHP. Native differs in three
-  places, documented in `rust/src/runtime/workflow_streams.rs`:
+  places, documented in `src/runtime/workflow_streams.rs`:
   - a batch whose items hold no item fields gets 400, not PHP's 500;
   - a read at the head never clears the count of a later append;
   - a runtime external payload reference object in `payload_reference`
@@ -2897,7 +2897,7 @@ Current checkpoint, October 18:
   Published Server 2.8.6 / Workflow 2.5.22 agrees on nine three-database liveness
   and history-counter snapshots, and nine current-wait snapshots containing
   three open waits. Those reference checks execute zero queries. The new
-  [wait comparator](../rust/tests/reference/timed_external_waits.php) calls the
+  [wait comparator](../tests/reference/timed_external_waits.php) calls the
   published current-wait projector, preserving its seconds-formatted wire dates;
   its initial handwritten microsecond-date expectation failed and was corrected
   without a runtime change. Existing SQLite references still pass 81 counters
@@ -3080,7 +3080,7 @@ Current checkpoint, October 18:
   child-classifier snapshots/four open waits agree using empty mutable child tables
   (48 reference queries), and four task snapshots agree with zero queries.
   Set `DW_TEST_TERMINAL_UPDATES_REFERENCE` when running `terminal_updates::` and
-  use the [published-PHP comparator](../rust/tests/reference/terminal_updates.php).
+  use the [published-PHP comparator](../tests/reference/terminal_updates.php).
   The PHP image index remains `27c08e15c86e897703c2bab87dcf61847946b379876b15d0a3a491bc91cf30cd`.
   Cooperative-cancellation propagation, continuation transfer and update-owned
   terminal commands keep their existing refusals and separate gates. No PHP
@@ -3341,7 +3341,7 @@ proved the unpatched reader accepted an invalid negative collection byte length
 that frozen PHP rejects. The narrowly vendored patch checks those block bounds,
 streams discarded bytes, and grows scalar buffers from observed data before a
 short-stream refusal. Its source/package provenance and two changed upstream
-files are documented in `rust/vendor/apache-avro/PATCHES.md`. Thirteen actual
+files are documented in `vendor/apache-avro/PATCHES.md`. Thirteen actual
 frozen PHP datum controls pass; native final source passes 66 library tests
 with 18 explicit database/subprocess ignores and all 102 SQLite HTTP tests.
 Formatting and probe syntax checks pass. All completed local runtime, database,
@@ -4061,7 +4061,7 @@ The first reset candidate passes SQLite/PostgreSQL but fails all three
 MySQL-family jobs at the TLS disposal check. Exact TLS 1.3 reproduction confirms
 that reset times out while the driver's hard-close path still awaits TLS I/O;
 flushing before the gate produces the same failure. A scoped
-[native driver patch](../rust/vendor/sqlx-mysql/DURABLE-PATCH.md)
+[native driver patch](../vendor/sqlx-mysql/DURABLE-PATCH.md)
 drops the owned transport on hard close, matching SQLx's immediate-close
 contract. Both unchanged TLS controls then pass with socket closure, freed
 capacity, a different replacement connection and preserved committed data.
@@ -5708,7 +5708,7 @@ evidence; API headroom at that burst size is not qualified. Shared-host backgrou
 work changed between measurements, so a PHP/Rust performance gain still requires
 matched conditions and drift controls.
 
-The unpublished [Rust foundation](../rust/README.md) in
+The unpublished [Rust foundation](native-crate.md) in
 [#329](https://github.com/durable-workflow/server/pull/329) implements the Value
 adapter and complete-frame check, retaining exact int64, bytes/text, array/map
 and finite-double distinctions. Its first tests exposed Apache's streaming EOF
@@ -5739,7 +5739,7 @@ connect to this development database. MySQL/PostgreSQL, scoped auth/namespaces, 
 timers/retries/cancellation, complete capability/consumer matrices and performance
 remain required.
 
-The [native build observations](../rust/runtime-build-observations-2026-10-09.md)
+The [native build observations](build-observations/runtime-build-observations-2026-10-09.md)
 record a clean tests/binary build at 54.65 seconds and 521.4 MiB of targets;
 downloads add 202.6 MiB. Clippy and incremental outputs bring the observed
 combined state to about 868 MiB. Build-only no-op/comment edits took 0.159/1.513
@@ -5836,7 +5836,7 @@ WAL, rollback journal and database must retain its exact hash. Unit cases cover
 both a closed WAL database and committed work still present in a nonempty WAL.
 The final local suite passes 16 cases plus the two invoked fault subprocesses;
 formatting, warning-free Clippy and the 72 Docker-isolation policy cases pass.
-The [build observations](../rust/schema-build-observations-2026-10-09.md)
+The [build observations](build-observations/schema-build-observations-2026-10-09.md)
 record 64.445 seconds for a clean tests/binary build, 541.9 MiB of targets plus
 177.6 MiB of downloads, and 0.137/0.823-second no-op/comment builds. These are
 bounded development measurements, not a full-server or improvement claim.
@@ -5872,7 +5872,7 @@ now uses PHP's exact 64-bit values. A PostgreSQL UNION also inferred the fixed
 the exact sequence maximum. These corrections strengthen the schema checks;
 they do not change the reviewed execution fixtures.
 
-The [PostgreSQL build observations](../rust/postgres-build-observations-2026-10-09.md)
+The [PostgreSQL build observations](build-observations/postgres-build-observations-2026-10-09.md)
 record 86.755 seconds for clean default tests/binary, 747.1 MiB of targets plus
 306.3 MiB of Cargo state, and 0.147/1.614-second no-op/comment builds. Additional
 checking/incremental outputs reach 921.3 MiB of targets. Inputs and exclusions
@@ -5906,7 +5906,7 @@ case does not establish all failure boundaries, routing or full multi-node HA.
 The existing schema, interruption, read-only PHP refusal, TLS and SQLite/codec
 checks remain in the Action. Existing PHP data is still refused, not converted.
 
-The [execution build observations](../rust/postgres-execution-build-observations-2026-10-09.md)
+The [execution build observations](build-observations/postgres-execution-build-observations-2026-10-09.md)
 record 83.054 seconds for clean default tests/binary, 787.0 MiB of targets plus
 306.4 MiB of Cargo state, and 0.145/1.911-second no-op/comment builds. Retained
 incremental outputs total 825.5 MiB. These bounded development samples do not
@@ -5930,7 +5930,7 @@ TLS acceptance/rejection. PostgreSQL 16/17 and SQLite/codec checks pass in the
 same run. A bounded InnoDB ownership-row lock serializes this development
 slice; these results do not establish complete multi-node HA or performance.
 
-The [build observations](../rust/mysql-execution-build-observations-2026-10-09.md)
+The [build observations](build-observations/mysql-execution-build-observations-2026-10-09.md)
 record 89.438 seconds for clean default tests/binary, 865.1 MiB of targets plus
 306.4 MiB of Cargo state, and 0.146/1.031-second no-op/comment builds. Retained
 incremental outputs reach 879.9 MiB. Full-server build cost remains unqualified.

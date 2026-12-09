@@ -5,7 +5,7 @@ declare(strict_types=1);
 // Verify the native checkpoint objects before comparing the unchanged PHP layout.
 function projectSqliteChildCheckpoints(array $rows): array
 {
-    $migration = file_get_contents(__DIR__.'/../../../rust/migrations/sqlite/0019_child_summary_checkpoints.sql');
+    $migration = file_get_contents(__DIR__.'/../../../migrations/sqlite/0019_child_summary_checkpoints.sql');
     $statements = preg_split('/(?=^(?:CREATE|UPDATE) )/m', trim($migration), -1, PREG_SPLIT_NO_EMPTY);
     $expected = [];
     foreach ($statements as $statement) {
@@ -35,7 +35,7 @@ function projectSqliteChildCheckpoints(array $rows): array
 
 function verifyMysqlChildCheckpointCode(PDO $pdo): void
 {
-    $routineBody = trim(file_get_contents(__DIR__.'/../../../rust/migrations/mysql/0023_child_summary_catalog_lookup.sql'));
+    $routineBody = trim(file_get_contents(__DIR__.'/../../../migrations/mysql/0023_child_summary_catalog_lookup.sql'));
     $routines = $pdo->query("SELECT ROUTINE_NAME, ROUTINE_TYPE, SECURITY_TYPE, SQL_DATA_ACCESS, DTD_IDENTIFIER, IS_DETERMINISTIC,
         SHA2(TRIM(TRAILING ';' FROM TRIM(ROUTINE_DEFINITION)),256), BINARY DEFINER=BINARY CURRENT_USER()
         FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE() LIMIT 2")->fetchAll(PDO::FETCH_NUM);
@@ -86,7 +86,7 @@ function verifyMysqlChildCheckpointCode(PDO $pdo): void
 function projectMysqlChildCheckpoints(array $rows, bool $mariadb): array
 {
     $file = $mariadb ? 'mariadb/0020_catalog.json' : 'mysql/0021_catalog.json';
-    $expected = array_column(json_decode(file_get_contents(__DIR__.'/../../../rust/migrations/'.$file), true, 512, JSON_THROW_ON_ERROR), 1, 0);
+    $expected = array_column(json_decode(file_get_contents(__DIR__.'/../../../migrations/'.$file), true, 512, JSON_THROW_ON_ERROR), 1, 0);
     $checkpoint = array_search('dw_child_summary_checkpoints', array_column($rows, 0), true);
     $calls = array_search('workflow_child_calls', array_column($rows, 0), true);
     $index = ",\n  KEY `dw_child_calls_run_status_sequence` (`parent_workflow_run_id`,`status`,`sequence`)";
@@ -103,8 +103,8 @@ function projectMysqlChildCheckpoints(array $rows, bool $mariadb): array
 function projectPostgresChildCheckpoints(array $rows): array
 {
     $key = static fn (array $row): string => $row[0].':'.$row[1];
-    $previous = json_decode(file_get_contents(__DIR__.'/../../../rust/migrations/postgres/0019_catalog.json'), true, 512, JSON_THROW_ON_ERROR);
-    $current = json_decode(file_get_contents(__DIR__.'/../../../rust/migrations/postgres/0020_catalog.json'), true, 512, JSON_THROW_ON_ERROR);
+    $previous = json_decode(file_get_contents(__DIR__.'/../../../migrations/postgres/0019_catalog.json'), true, 512, JSON_THROW_ON_ERROR);
+    $current = json_decode(file_get_contents(__DIR__.'/../../../migrations/postgres/0020_catalog.json'), true, 512, JSON_THROW_ON_ERROR);
     $expected = array_diff_key(array_combine(array_map($key, $current), $current), array_flip(array_map($key, $previous)));
     $result = [];
     foreach ($rows as $row) {

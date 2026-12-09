@@ -13,7 +13,7 @@ class NativeReadyOriginSchemaTest extends TestCase
     public function test_only_the_exact_mysql_or_mariadb_additive_column_is_projected(): void
     {
         foreach (['mysql', 'mariadb'] as $backend) {
-            $path = __DIR__.'/../../rust/migrations/'.$backend.'/';
+            $path = __DIR__.'/../../migrations/'.$backend.'/';
             $old = json_decode(file_get_contents($path.'0008_catalog.json'), true, flags: JSON_THROW_ON_ERROR);
             $new = json_decode(file_get_contents($path.'0009_catalog.json'), true, flags: JSON_THROW_ON_ERROR);
             $this->assertSame($old, projectMysqlReadyOrigin($new));
@@ -37,7 +37,7 @@ class NativeReadyOriginSchemaTest extends TestCase
 
     public function test_postgres_projection_preserves_every_other_catalog_row(): void
     {
-        $path = __DIR__.'/../../rust/migrations/postgres/';
+        $path = __DIR__.'/../../migrations/postgres/';
         $old = json_decode(file_get_contents($path.'0008_catalog.json'), true, flags: JSON_THROW_ON_ERROR);
         $new = json_decode(file_get_contents($path.'0009_catalog.json'), true, flags: JSON_THROW_ON_ERROR);
         $this->assertSame($old, projectPostgresReadyOrigin($new));
@@ -61,7 +61,7 @@ class NativeReadyOriginSchemaTest extends TestCase
     public function test_sqlite_projection_matches_the_real_additive_ddl_catalog(): void
     {
         $pdo = new PDO('sqlite::memory:', options: [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
-        $path = __DIR__.'/../../rust/migrations/sqlite/';
+        $path = __DIR__.'/../../migrations/sqlite/';
         foreach (['0003_full_schema', '0004_worker_incarnations', '0005_worker_session_holders',
             '0006_stream_reclaims', '0007_service_calls', '0008_external_payload_deletions'] as $step) {
             $pdo->exec(file_get_contents($path.$step.'.sql'));

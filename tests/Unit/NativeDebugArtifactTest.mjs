@@ -21,10 +21,10 @@ function workflowJob(id) {
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'native-debug-artifact-'));
   t.after(() => rmSync(root, {recursive: true, force: true}));
-  mkdirSync(join(root, 'rust/src'), {recursive: true});
-  writeFileSync(join(root, 'rust/Cargo.lock'), '# fixture lock\n');
-  writeFileSync(join(root, 'rust/Cargo.toml'), '[package]\nname="fixture"\nversion="0.0.0"\n');
-  writeFileSync(join(root, 'rust/src/main.rs'), 'fn main() {}\n');
+  mkdirSync(join(root, 'src'), {recursive: true});
+  writeFileSync(join(root, 'Cargo.lock'), '# fixture lock\n');
+  writeFileSync(join(root, 'Cargo.toml'), '[package]\nname="fixture"\nversion="0.0.0"\n');
+  writeFileSync(join(root, 'src/main.rs'), 'fn main() {}\n');
   mkdirSync(join(root, 'scripts/ci'), {recursive: true});
   for (const name of ['native-debug-artifact.mjs', 'native-debug-build.sh']) {
     copyFileSync(join(repository, 'scripts/ci', name), join(root, 'scripts/ci', name));
@@ -129,7 +129,7 @@ for (const [key, value] of [['native_tree', '0'.repeat(40)], ['cargo_lock_sha256
 
 test('refuses an edited native working tree before creating or accepting an artifact', t => {
   const {directory, root, options} = fixture(t);
-  writeFileSync(join(root, 'rust/src/main.rs'), 'fn main() { panic!() }\n');
+  writeFileSync(join(root, 'src/main.rs'), 'fn main() { panic!() }\n');
   assert.throws(() => verifyArtifact(directory, options), /committed native tree/);
   assert.throws(() => createArtifact(directory, compiler, 1, options), /committed native tree/);
 });

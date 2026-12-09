@@ -11,7 +11,7 @@
   Worker-plane answers also carry `protocol_version` and
   `server_capabilities`.
 - **What native does now.** Native embeds published 2.11.1's route table
-  (`rust/src/runtime/php-routes.v2.11.1.json`, from `php artisan
+  (`src/runtime/php-routes.v2.11.1.json`, from `php artisan
   route:list`). A request no native route serves is matched against it:
   - a path PHP serves with this method is still `501
     rust_capability_not_implemented`: PHP has the capability and native

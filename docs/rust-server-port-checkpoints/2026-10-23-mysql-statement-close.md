@@ -36,7 +36,7 @@
   and `clear_cached_statements` still send queued closes before returning;
   Security's review of the first revision found that they did not. Packets,
   order and server behavior are unchanged. The patch record is
-  `rust/vendor/sqlx-mysql/DURABLE-PATCH.md`.
+  `vendor/sqlx-mysql/DURABLE-PATCH.md`.
 - **Tests.** A proxy records the TCP read chunks it receives from the client.
   TCP is a byte stream, so a chunk boundary shows bytes that arrived
   separately.

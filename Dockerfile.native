@@ -22,8 +22,8 @@ ENV DW_SERVER_VERSION=${DW_SERVER_VERSION} \
     CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} \
     CARGO_INCREMENTAL=0 \
     CARGO_PROFILE_RELEASE_DEBUG=0
-WORKDIR /source/rust
-COPY rust/ /source/rust/
+WORKDIR /source
+COPY . /source/
 # cargo-auditable embeds the crate dependency list in the binary, so the
 # release SBOM lists the Rust crates as well as the Debian packages
 # (Server #1012). It is installed at an exact version with its own lock file

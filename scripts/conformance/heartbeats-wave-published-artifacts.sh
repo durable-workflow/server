@@ -7,7 +7,7 @@ Usage: heartbeats-wave-published-artifacts.sh [--result-dir DIR|--result-dir=DIR
 
 Runs the PHP, Python, Rust, and Waterline published-artifact heartbeat cells in
 parallel against one clean exact published-server bootstrap. Independent cell
-evidence is retained under php/, python/, rust/, and waterline/.
+evidence is retained under php/, python/, ., and waterline/.
 
 Required exact artifact pins:
   DW_SERVER_VERSION

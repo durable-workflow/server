@@ -41,7 +41,7 @@ function identity(root, env, consumer) {
   return {
     source_revision,
     native_tree: git(root, 'rev-parse', 'HEAD:rust'),
-    cargo_lock_sha256: digest(readFileSync(resolve(root, 'rust/Cargo.lock'))),
+    cargo_lock_sha256: digest(readFileSync(resolve(root, 'Cargo.lock'))),
     compiler_image: required(env, 'NATIVE_RUST_IMAGE', /^mirror\.gcr\.io\/library\/rust@sha256:[a-f0-9]{64}$/),
     repository: required(env, 'GITHUB_REPOSITORY', /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
     github_run_id: required(env, 'GITHUB_RUN_ID', /^[1-9]\d{0,19}$/),

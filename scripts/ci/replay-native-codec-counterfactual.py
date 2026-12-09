@@ -14,10 +14,10 @@ import tarfile
 import tempfile
 
 SUITE = "runtime::codec_regression_tests::native_executes_the_versioned_server_codec_corpus"
-ADAPTER = "rust/src/runtime/codec_regression_tests.rs"
+ADAPTER = "src/runtime/codec_regression_tests.rs"
 FIXTURE_INVENTORY = "regression-corpus-policy.json"
 FIXTURE_PATH = re.compile(r"tests/Fixtures/CodecRegression/[a-z0-9][a-z0-9_-]*\.json")
-BOUNDARY_PATH = re.compile(r"rust/src/(?:[a-z_][a-z0-9_]*/)*[a-z_][a-z0-9_]*\.rs")
+BOUNDARY_PATH = re.compile(r"src/(?:[a-z_][a-z0-9_]*/)*[a-z_][a-z0-9_]*\.rs")
 SHA = re.compile(r"[a-f0-9]{40}")
 ASSERTION_RECEIPT = "durable-workflow-native-codec-assertion/v1:"
 PUBLIC_ASSERTIONS = {

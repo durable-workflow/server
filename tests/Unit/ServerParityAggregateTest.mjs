@@ -47,7 +47,7 @@ test('pull requests run without a path filter and push keeps the one path list',
   const pullRequest = on.slice(on.indexOf('  pull_request:\n'), on.indexOf('  push:\n'));
   assert.doesNotMatch(pullRequest, /paths|branches/);
   const patterns = pushPathPatterns(workflowText);
-  assert.ok(patterns.includes('rust/**'));
+  assert.ok(patterns.includes('**'));
   // Inputs the fixture jobs read outside the server-parity directories.
   for (const input of [
     'tests/Fixtures/ActivityResultInspection/v1.json',
@@ -65,12 +65,12 @@ test('pull requests run without a path filter and push keeps the one path list',
 });
 
 test('path patterns follow GitHub filter semantics for the forms in use', () => {
-  assert.ok(patternRegExp('rust/**').test('rust/src/main.rs'));
+  assert.ok(patternRegExp('**').test('src/main.rs'));
   assert.ok(patternRegExp('scripts/conformance/server-parity*').test('scripts/conformance/server-parity.sh'));
   assert.ok(!patternRegExp('scripts/conformance/server-parity*').test('scripts/conformance/server-parity/run.mjs'));
   assert.ok(!patternRegExp('tests/Unit/ServerParityRunnerTest.mjs').test('tests/Unit/ServerParityRunnerTestXmjs'));
   assert.throws(() => patternRegExp('docs/{a,b}/**'), /Unsupported path filter pattern/);
-  assert.deepEqual(matchingFiles(['rust/**', 'docs/x.md'], ['README.md', 'rust/Cargo.toml', 'docs/x.md']), ['rust/Cargo.toml', 'docs/x.md']);
+  assert.deepEqual(matchingFiles(['**', 'docs/x.md'], ['README.md', 'Cargo.toml', 'docs/x.md']), ['Cargo.toml', 'docs/x.md']);
 });
 
 test('only the publication subject is excluded from CI-helper fixture inputs', () => {
@@ -79,7 +79,7 @@ test('only the publication subject is excluded from CI-helper fixture inputs', (
   assert.deepEqual(matchingFiles(patterns, [subject]), []);
   // These executable helpers remain selected, including the isolation check
   // that the changes job now executes before the expensive fixture fan-out.
-  const selected = ['rust/src/runtime/store.rs', 'Cargo.lock', '.github/workflows/server-parity.yml',
+  const selected = ['src/runtime/store.rs', 'Cargo.lock', '.github/workflows/server-parity.yml',
     'scripts/ci/check-docker-workflow-isolation.py', 'scripts/ci/native_alias_evidence.py',
     'scripts/ci/native_qualification.py', 'scripts/ci/new-helper.sh',
     'scripts/ci/nested/native-qualification-subject.json',
@@ -109,7 +109,7 @@ test('literal native inputs and parity imports are covered by the shared input l
   const patterns = pushPathPatterns(workflowText);
   const manifest = resolve('rust');
   const inputs = new Set();
-  for (const file of ['rust/src', 'rust/tests', 'rust/examples'].flatMap(directory => sourceFiles(directory, '.rs'))) {
+  for (const file of ['src', 'tests', 'examples'].flatMap(directory => sourceFiles(directory, '.rs'))) {
     const source = readFileSync(file, 'utf8');
     for (const match of source.matchAll(/include_(?:str|bytes)!\s*\(\s*"([^"]+)"/g)) {
       inputs.add(relative('.', resolve(dirname(file), match[1])).replaceAll('\\', '/'));
@@ -139,7 +139,7 @@ test('literal workflow helper invocations are covered by input selection', () =>
 });
 
 test('path patterns accept no regular-expression syntax and match every other character literally', () => {
-  for (const pattern of ['rust\\**', 'rust/\\d', 'a+b', 'a?b', 'a(b)', 'a[b]', 'a|b', 'a^b', 'a$b', 'a{1}', 'docs/{a,b}/**', 'a b', '']) {
+  for (const pattern of ['rust\\**', '.\\d', 'a+b', 'a?b', 'a(b)', 'a[b]', 'a|b', 'a^b', 'a$b', 'a{1}', 'docs/{a,b}/**', 'a b', '']) {
     assert.throws(() => patternRegExp(pattern), /Unsupported path filter pattern/, JSON.stringify(pattern));
   }
   assert.ok(!patternRegExp('a.b').test('aXb'));
@@ -148,11 +148,11 @@ test('path patterns accept no regular-expression syntax and match every other ch
 });
 
 test('path patterns match file names holding newlines and tabs', () => {
-  assert.ok(patternRegExp('rust/**').test('rust/hidden\nfixture.rs'));
-  assert.ok(patternRegExp('rust/**').test('rust/a\n/b\tc.rs'));
+  assert.ok(patternRegExp('**').test('rust/hidden\nfixture.rs'));
+  assert.ok(patternRegExp('**').test('rust/a\n/b\tc.rs'));
   assert.ok(patternRegExp('scripts/conformance/server-parity*').test('scripts/conformance/server-parity\n.sh'));
   assert.ok(!patternRegExp('scripts/conformance/server-parity*').test('scripts/conformance/server-parity\n/run.mjs'));
-  assert.ok(!patternRegExp('rust/**').test('docs/x\nrust/y'));
+  assert.ok(!patternRegExp('**').test('docs/x\nrust/y'));
 });
 
 test('the file list splits only on NUL and refuses what it cannot decode', () => {
@@ -392,9 +392,9 @@ for (const [label, change, expected] of [
     write('scripts/ci/native-qualification-subject.json', '{}\n'), 'run=false'],
   ['a publication subject cannot hide a Rust change', ({write}) => {
     write('scripts/ci/native-qualification-subject.json', '{}\n');
-    write('rust/src/lib.rs', 'x\n');
+    write('src/lib.rs', 'x\n');
   }, 'run=true'],
-  ['a Rust change runs the fixtures', ({write}) => write('rust/src/lib.rs', 'x\n'), 'run=true'],
+  ['a Rust change runs the fixtures', ({write}) => write('src/lib.rs', 'x\n'), 'run=true'],
   ['a Rust file whose name holds a newline runs the fixtures', ({write}) => write('rust/hidden\nfixture.rs', 'x\n'), 'run=true'],
   ['a Rust file whose name holds a tab runs the fixtures', ({write}) => write('rust/hidden\tfixture.rs', 'x\n'), 'run=true'],
   ['a fixture whose name holds a newline runs the fixtures', ({write}) => write('tests/Fixtures/ServerParity/a\nb.json', '{}\n'), 'run=true'],
@@ -432,7 +432,7 @@ test('pull request classification runs every fixture when HEAD is not that pull 
 });
 
 test('a push to main without a readable merge-queue qualification runs every fixture job', () => {
-  const {root, head} = pullRequest(({write}) => write('rust/src/lib.rs', 'x\n'));
+  const {root, head} = pullRequest(({write}) => write('src/lib.rs', 'x\n'));
   try {
     for (const env of [
       {},
@@ -534,7 +534,7 @@ for (const [label, change, expected] of [
   ['documentation-only changes skip the fixtures', ({write}) => write('docs/note.md', 'x\n'), 'run=false'],
   ['a publication-subject-only change skips the fixtures', ({write}) =>
     write('scripts/ci/native-qualification-subject.json', '{}\n'), 'run=false'],
-  ['native changes run the fixtures', ({write}) => write('rust/src/lib.rs', 'x\n'), 'run=true'],
+  ['native changes run the fixtures', ({write}) => write('src/lib.rs', 'x\n'), 'run=true'],
   ['parent Cargo configuration runs the fixtures', ({write}) => write('.cargo/config.toml', '[build]\n'), 'run=true'],
   ['parent Cargo manifests run the fixtures', ({write}) => write('Cargo.toml', '[workspace]\n'), 'run=true'],
   ['parent Cargo locks run the fixtures', ({write}) => write('Cargo.lock', 'version = 3\n'), 'run=true'],

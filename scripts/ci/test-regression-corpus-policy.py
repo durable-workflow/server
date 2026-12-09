@@ -1394,7 +1394,7 @@ final class InstrumentedCodecBoundaryRuntimeTest extends TestCase
                 )
 
     def add_native_wire_change(self, *, rust_binding: bool = True) -> tuple[str, str, str]:
-        boundary = "rust/src/runtime/store.rs"
+        boundary = "src/runtime/store.rs"
         source = self.root / boundary
         source.parent.mkdir(parents=True)
         source.write_text('fn input_envelope() { let payload = "unverified"; }\n')
@@ -1440,7 +1440,7 @@ final class InstrumentedCodecBoundaryRuntimeTest extends TestCase
         evidence["bindings"].append("rust")
         self.write_json(fixture, evidence)
         claim = json.loads((self.root / proof).read_text())
-        claim["boundaries"] = ["rust/src/codec.rs"]
+        claim["boundaries"] = ["src/codec.rs"]
         self.write_json(proof, claim)
         unrelated = self.validate()
         self.assertNotEqual(0, unrelated.returncode)

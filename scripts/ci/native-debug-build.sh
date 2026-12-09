@@ -25,14 +25,14 @@ docker run --rm --init --name "$RESOURCE_SCOPE-clean" \
   --label "dw.task=server-native-debug-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
   --user="$(id -u):$(id -g)" --network=none --cpus=2 --memory=2g --memory-swap=2g \
   -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
-  -v "$root:/source:ro" -v "$root/cargo-home:/cargo" -v "$root/rust-target:/target" -w /source/rust \
+  -v "$root:/source:ro" -v "$root/cargo-home:/cargo" -v "$root/rust-target:/target" -w /source \
   "$image" cargo clean --locked --offline --package durable-workflow-server
 if ! docker run --rm --init --name "$RESOURCE_SCOPE-build" \
   --label "dw.task=server-native-debug-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
   --user="$(id -u):$(id -g)" --network=none --cpus=2 --memory="$memory" --memory-swap="$memory" \
   -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS="$jobs" \
   -v "$root:/source:ro" -v "$root/cargo-home:/cargo" -v "$root/rust-target:/target" \
-  -v "$output:/artifact" -w /source/rust "$image" bash -c "$command" \
+  -v "$output:/artifact" -w /source "$image" bash -c "$command" \
   > "$output.build.txt" 2>&1; then
   tail -n 40 "$output.build.txt" >&2
   exit 1

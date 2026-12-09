@@ -9,7 +9,7 @@
   It also read `(true)` as false for `DW_TRUST_FORWARDED_ATTRIBUTION_HEADERS`
   and `DW_RUNTIME_CREDENTIALS_ENABLED`, where Laravel's `env()` reads it as
   true.
-- **Source.** `rust/src/config_audit.rs` gives every contract setting one
+- **Source.** `src/config_audit.rs` gives every contract setting one
   disposition:
   - **Honored (36).** Native reads it and applies PHP's meaning. Four of
     these still differ in detail and are listed below.
