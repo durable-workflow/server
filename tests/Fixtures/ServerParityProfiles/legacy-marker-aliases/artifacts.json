@@ -12,7 +12,7 @@
   },
   "workflow": "2.5.7",
   "workflow_source_commit": "e9a767b08c426234c25d2969adcb09473e7af56e",
-  "embedded_composer_lock_sha256": "23ac83c0308b3eb6f1a1c50f5b96251c06a0723e038b21ba7b1d649175a9f9f1",
+  "embedded_composer_lock_sha256": "1ecc37033f6701d676b57f73602ebde02c44cfbeab1008b3989c290c0a7787ba",
   "workflow_loaded_sources": {
     "src/V2/Support/VersionDecisions.php": "7b57ad40b2514738ccdc377b576d731a16f12d9b55aa628bb5dbb79eac00cdd1",
     "src/V2/Support/WorkflowExecutor.php": "ece1207630be200271925f5770792f03e6bd55224a2abf7a6be86793fdfddaea",
@@ -43,7 +43,7 @@
   "embedded_original": {
     "version": "2.5.5",
     "source_commit": "26a840f25f487676d4e7eb6d75ba1391931566a5",
-    "composer_lock_sha256": "deebd7756c5141973c1281419f54848bc558df01f2f8e91c518b468a2993d359",
+    "composer_lock_sha256": "2e8c890b188c0c62760e678a56d9e197ca27c8740aae08a0ead16533a87b7580",
     "loaded_sources": {
       "src/V2/Support/VersionResolver.php": "e760da9abea6ca74057c84c7e30b841bb4a039fa185ec376b2b3332de16e756c",
       "src/V2/Support/WorkflowExecutor.php": "7616287fcb0fb7445c179939fee1dc91df435c3cff6b4b4b2a614d804f288031",
