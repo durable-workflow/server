@@ -7,8 +7,8 @@ Set `DW_RUST_SDK_VERSION` to add the managed Rust worker cases. Cargo and Rust
 must pass for the aggregate result to pass.
 
 For a focused Rust check, use the **Published Rust worker versioning** Action.
-Select an exact Server version, its immutable image digest and exact Rust, PHP
-and Python SDK versions. It starts an isolated MySQL/Redis/Server stack, verifies
+Select an exact Server version, its immutable image digest and exact PHP, Python
+and Rust SDK versions. It starts an isolated MySQL/Redis/Server stack, verifies
 the image's release metadata and runs both the Rust cases and four mixed build
 cohorts. It removes the stack and consumer image even on failure. Results,
 service logs, worker observations and package provenance are retained for 30 days.

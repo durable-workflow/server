@@ -206,13 +206,13 @@ source checkouts are forbidden as artifacts under test.
 
 Every run record must carry artifact versions, start and finish
 timestamps, an overall outcome, scenario results, findings, and finding
-links. Artifact versions cover Server, CLI, the PHP workflow runtime, the PHP,
-Python, Rust, and Go SDKs, and Waterline. They must be concrete
+links. Artifact versions cover Server, CLI, the PHP workflow runtime, the Go,
+PHP, Python, and Rust SDKs, and Waterline. They must be concrete
 published versions pinned at run time; placeholder or unresolved tokens
 such as `latest`, `current`, `head`, `unresolved`, `placeholder`,
 `<latest>`, `${VERSION}`, or `{{ version }}` keep the run non-passing.
-The aggregate runner requires `sdk-php`, `sdk-python`, `sdk-rust`, and
-`sdk-go`. Go became a required runtime with its first published preview.
+The aggregate runner requires `sdk-go`, `sdk-php`, `sdk-python`, and
+`sdk-rust`. Go became a required runtime with its first published preview.
 The Go shard must cover all retained histories and the fresh Native control.
 The Go report names its separate Native image and the installed module and
 archive digest. A missing or failing Go shard keeps the aggregate non-passing.
