@@ -4,7 +4,7 @@
     "version": "2.11.8"
   },
   "helm_chart": {
-    "version": "5.10.1",
-    "app_version": "3.51.0"
+    "version": "5.10.2",
+    "app_version": "3.51.1"
   }
 }

@@ -69,6 +69,17 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 5.10.2 / Server 3.51.1 (native)
+
+Chart 5.10.2 selects [native Server 3.51.1](../../../../docs/releases/3.51.1.md).
+It uses the same database schema as 3.51.0, so an upgrade from chart 5.10.0 or
+5.10.1 needs no schema step, and the chart's values are unchanged.
+
+- On SQLite, worker polling no longer slows down as retained task history
+  grows (#1671).
+- History import refuses a bundle whose failures carry an activity failure
+  cause chain, before writing any row (`failure_causes.unsupported`).
+
 ### Chart 5.10.1 / Server 3.51.0 (native)
 
 Documentation only. Chart 5.10.1 renders the same manifests as 5.10.0 and
