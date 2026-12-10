@@ -141,10 +141,22 @@ impl TimerScheduler {
         let healthy = self.healthy.clone();
         let repair = self.repair.clone();
         let task = tokio::spawn(async move {
+            let mut ticks: u64 = 0;
             loop {
                 tokio::select! {
                     _ = stop.changed() => break,
                     _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                        ticks = ticks.wrapping_add(1);
+                        // About once a second, keep the SQLite WAL generation
+                        // short (Server #1671). It adds no writes, so it runs
+                        // under storage pressure too.
+                        if ticks % 4 == 0
+                            && let Storage::Sqlite(store) = &*storage
+                            && let Some(pool) = &store.for_maintenance_pool()
+                            && let Err(error) = super::sqlite::bound_wal(pool, super::sqlite::WAL_RESTART_FRAMES).await
+                        {
+                            eprintln!("sqlite_wal_checkpoint_failed: {error}");
+                        }
                         if !admission.snapshot().accepts_new_work() {
                             continue;
                         }

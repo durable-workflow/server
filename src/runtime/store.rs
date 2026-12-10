@@ -578,6 +578,11 @@ where
         }
         store
     }
+
+    /// The maintenance pool itself, when this store has one.
+    pub(super) fn for_maintenance_pool(&self) -> Option<Pool<DB>> {
+        self.maintenance_pool.clone()
+    }
     /// Wait for this transition's turn on the transition queue (FIFO).
     ///
     /// Waiting for the turn is waiting for the transition ahead to finish,

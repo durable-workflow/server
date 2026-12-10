@@ -111,7 +111,8 @@ async fn open_once(database: &str) -> Result<SqlitePool> {
                 .journal_mode(SqliteJournalMode::Wal)
                 .synchronous(SqliteSynchronous::Full)
                 .foreign_keys(true)
-                .busy_timeout(Duration::from_secs(5)),
+                .busy_timeout(Duration::from_secs(5))
+                .pragma("journal_size_limit", WAL_JOURNAL_SIZE_LIMIT.to_string()),
         )
         .await?;
     let bootstrap = async {
@@ -137,6 +138,58 @@ async fn open_once(database: &str) -> Result<SqlitePool> {
     Ok(pool)
 }
 
+/// WAL frames (4 KiB pages) after which the maintenance loop forces a WAL
+/// reset (Server #1671): about 16 MiB.
+pub(super) const WAL_RESTART_FRAMES: i64 = 4_096;
+/// Sets the longest a forced reset waits for readers on older snapshots
+/// (250 ms). It holds off new writers while it waits, so it stays short; a
+/// reset that times out is retried on a later tick.
+const WAL_RESTART_WAIT: &str = "PRAGMA busy_timeout=250";
+/// The WAL file is truncated back to this size after a reset, so one burst
+/// does not keep hundreds of MiB on disk.
+pub(super) const WAL_JOURNAL_SIZE_LIMIT: i64 = 64 * 1024 * 1024;
+
+/// One `PRAGMA wal_checkpoint` answer: (busy, WAL frames, backfilled frames).
+pub(super) type WalCheckpoint = (i64, i64, i64);
+
+/// Keep each WAL generation short (Server #1671).
+///
+/// SQLite resets the WAL only once every frame is copied back and no reader
+/// still uses it. Native's pollers keep a reader open almost all the time,
+/// so on a slow disk the automatic PASSIVE checkpoint fell behind and one WAL
+/// generation grew to hundreds of MiB. Every page a reader looks up that is
+/// not in the WAL is checked against each 4,096-frame hash table of the
+/// generation, so every read slowed as it grew: five-step races slowed 70 to
+/// 160% over seven reps on a 2-vCPU VPS. Run a PASSIVE checkpoint and, when
+/// the WAL still holds at least `restart_frames` frames, a RESTART
+/// checkpoint that waits at most 250 ms ([`WAL_RESTART_WAIT`]) for readers, so the
+/// next writer starts a new generation. Returns the last checkpoint's answer.
+pub(super) async fn bound_wal(pool: &SqlitePool, restart_frames: i64) -> Result<WalCheckpoint> {
+    let mut connection = pool.acquire().await?;
+    let passive: WalCheckpoint = sqlx::query_as("PRAGMA wal_checkpoint(PASSIVE)")
+        .fetch_one(&mut *connection)
+        .await?;
+    if passive.1 < restart_frames {
+        return Ok(passive);
+    }
+    sqlx::query(WAL_RESTART_WAIT)
+        .execute(&mut *connection)
+        .await?;
+    let restart = sqlx::query_as::<_, WalCheckpoint>("PRAGMA wal_checkpoint(RESTART)")
+        .fetch_one(&mut *connection)
+        .await;
+    // Restore the pool's five-second busy timeout before the connection is
+    // reused, whatever the checkpoint answered.
+    let restored = sqlx::query("PRAGMA busy_timeout=5000")
+        .execute(&mut *connection)
+        .await;
+    if restored.is_err() {
+        connection.close_on_drop();
+    }
+    restored?;
+    Ok(restart?)
+}
+
 async fn inspect(connection: &mut SqliteConnection) -> Result<bool> {
     let objects: Vec<(String, String)> =
         sqlx::query_as("SELECT type,name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'")
@@ -159,6 +212,51 @@ async fn inspect(connection: &mut SqliteConnection) -> Result<bool> {
 #[cfg(test)]
 mod pool_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bound_wal_resets_a_wal_generation_a_reader_kept_open() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let directory = tempfile::tempdir().unwrap();
+            let database = directory.path().join("wal.sqlite");
+            let pool = open(database.to_str().unwrap()).await.unwrap();
+            let limit: i64 = sqlx::query_scalar("PRAGMA journal_size_limit").fetch_one(&pool).await.unwrap();
+            assert_eq!(limit, WAL_JOURNAL_SIZE_LIMIT);
+            sqlx::query("CREATE TABLE wal_probe(id INTEGER PRIMARY KEY, body BLOB)").execute(&pool).await.unwrap();
+            // A reader on an old snapshot keeps every later frame in the WAL.
+            let mut reader = pool.acquire().await.unwrap();
+            sqlx::query("BEGIN").execute(&mut *reader).await.unwrap();
+            let _: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wal_probe").fetch_one(&mut *reader).await.unwrap();
+            for _ in 0..40 {
+                sqlx::query("INSERT INTO wal_probe(body) VALUES (zeroblob(65536))").execute(&pool).await.unwrap();
+            }
+            // Below the threshold only PASSIVE runs, and it cannot pass the reader.
+            let passive = bound_wal(&pool, i64::MAX).await.unwrap();
+            assert!(passive.1 >= 600 && passive.2 < passive.1, "{passive:?}");
+            // While the reader stays, RESTART gives up after its short wait.
+            let started = std::time::Instant::now();
+            let busy = bound_wal(&pool, 100).await.unwrap();
+            assert_eq!(busy.0, 1, "{busy:?}");
+            assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+            sqlx::query("COMMIT").execute(&mut *reader).await.unwrap();
+            drop(reader);
+            let reset = bound_wal(&pool, 100).await.unwrap();
+            assert_eq!((reset.0, reset.1), (0, reset.2), "{reset:?}");
+            // The next writer starts a new, short generation.
+            sqlx::query("INSERT INTO wal_probe(body) VALUES (zeroblob(16))").execute(&pool).await.unwrap();
+            let next = bound_wal(&pool, i64::MAX).await.unwrap();
+            assert!(next.1 < 100, "{next:?}");
+            // Every connection keeps the pool's five-second busy timeout.
+            let mut held = Vec::new();
+            for _ in 0..crate::statement_cache::REQUEST_CONNECTIONS {
+                let mut connection = pool.acquire().await.unwrap();
+                let timeout: i64 = sqlx::query_scalar("PRAGMA busy_timeout").fetch_one(&mut *connection).await.unwrap();
+                assert_eq!(timeout, 5000);
+                held.push(connection);
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn idle_pool_preserves_durability_cancellation_rollback_and_capacity() {
