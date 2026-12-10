@@ -20,23 +20,10 @@ Laravel applications can also run the engine directly in
 
 ## Run Server
 
-PHP Server 2.11.8 is retired and contains Laravel dependencies affected by
-published advisories. Existing PHP installations should follow the
-[PHP retirement and security notice](docs/security/retired-php-server-2026-11-13.md)
-for immediate exposure reduction and the supported native migration guidance.
-
-For the 21 October 2026 critical PHP update, follow the
-[PHP runtime security notice](docs/security/php-runtime-2026-10-21.md) and verify
-the patched runtime in every deployed role.
-
 The published Compose stack starts the native Server with MySQL. One-shot
 services prepare the schema before Server starts. The administrator service
 applies only the staged checkpoint DDL when MySQL requires it. Server runs its
-API and maintenance loop with the scoped database account. The PHP 2.x stack
-remains available as [`docker-compose.php.yml`](docker-compose.php.yml) for
-installations that pin it. See the
-[native takeover runbook](docs/rust-server-upgrade-takeover.md) to move an
-existing PHP database to native.
+API and maintenance loop with the scoped database account.
 
 In a repository checkout, `docker compose up -d --wait` uses the same Native
 stack under a separate development project. Set `DW_AUTH_TOKEN` before starting.
@@ -67,8 +54,6 @@ For a tested recovery sequence, see the
 Readiness checks database connectivity and setup. A successful check does not
 verify database write capacity. See [database storage recovery](docs/database-storage-recovery.md)
 for full disks, tablespaces and temporary storage.
-See [PHP database ownership checks](docs/php-database-ownership.md) for Rust
-schema refusal, database permissions and SQLite crash-recovery capacity.
 For terminal summaries that undercount history bytes, follow the
 [selected-run summary repair guide](docs/terminal-summary-recovery.md).
 
@@ -149,7 +134,7 @@ contract, so a workflow in one language can dispatch activities to another.
 | SQLite containers | Local evaluation with minimal infrastructure | [Official image and SQLite](docs/server-reference.md#official-image--sqlite) |
 | Compose with MySQL and Redis | Development and single-host production | [Compose deployment](docs/server-reference.md#official-image--compose) |
 | Small cluster | Multiple API nodes with external persistence | [Small-cluster contract](docs/small-cluster-validation.md) |
-| Kubernetes | Native API replicas on Kubernetes, or the PHP 2.x shape for existing installs | [Helm chart](k8s/helm/durable-workflow/README.md) |
+| Kubernetes | Native API replicas on Kubernetes | [Helm chart](k8s/helm/durable-workflow/README.md) |
 | Active/passive regions | Operator-controlled regional failover | [Multi-region contract](docs/multi-region-validation.md) |
 
 Server supports SQLite for a single-node runtime and MySQL or PostgreSQL for
@@ -189,13 +174,6 @@ generic "workflows per second" number cannot hide the workload being measured.
 - [Storage-pressure admission](docs/storage-admission.md)
 - [External payload storage contract](docs/contracts/external-payload-storage.md)
 - [Helm upgrade guide](k8s/helm/durable-workflow/docs/UPGRADING.md)
-
-## Optional trace context
-
-A configured application image can persist bounded W3C context across compatible
-SDK workers. Enable the optional API and discover the actual capability as
-explained in [PHP Server trace context](docs/observability-context.md). The guide
-covers nullable schema migrations, baggage controls and runtime boundaries.
 
 ## Development
 
