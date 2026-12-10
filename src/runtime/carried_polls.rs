@@ -211,7 +211,7 @@ store_methods! {
         // Validation work uses the workflow slot too. An unverifiable lease
         // deadline remains protected, rather than being treated as free.
         let at = super::store::now();
-        let occupied = Self::query("SELECT (SELECT COUNT(*) FROM workflow_tasks WHERE namespace=$1 AND lease_owner=$2 AND task_type='workflow' AND status='leased' AND (lease_expires_at IS NULL OR lease_expires_at>$3)) AS workflow_leases,(SELECT COUNT(*) FROM workflow_update_validation_tasks WHERE namespace=$4 AND lease_owner=$5 AND status='leased' AND (lease_expires_at IS NULL OR lease_expires_at>$6)) AS validation_leases")
+        let occupied = Self::query(occupied_workflow_slots_sql(DB::PHP_CONNECTION))
             .bind(self.namespace.as_ref()).bind(owner).bind(DB::bind_time(at))
             .bind(self.namespace.as_ref()).bind(owner).bind(DB::bind_time(at))
             .fetch_one(&mut **tx).await?;
@@ -308,7 +308,7 @@ store_methods! {
         let Some(registration) = self.fenced_claim_registration(tx,&poll.fence,owner).await? else {
             return Ok(Outcome::Declined);
         };
-        let occupied = Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE namespace=$1 AND lease_owner=$2 AND task_type='activity' AND status='leased' AND (lease_expires_at IS NULL OR lease_expires_at>$3)")
+        let occupied = Self::scalar(occupied_activity_slots_sql(DB::PHP_CONNECTION))
             .bind(self.namespace.as_ref()).bind(owner).bind(DB::bind_time(super::store::now())).fetch_one(&mut **tx).await?;
         if occupied > 0 { return Ok(Outcome::Declined); }
         let saved = tx.poll_savepoint().await?;
@@ -401,5 +401,28 @@ mod tests {
         assert!(!soft_refusal(&RuntimeError::Protocol { status: StatusCode::SERVICE_UNAVAILABLE,
             response: json!({"reason":"workflow_poll_normalization_pending"}) }));
         assert!(!soft_refusal(&super::super::refuse(StatusCode::INTERNAL_SERVER_ERROR, "poll_cached_task_expired")));
+    }
+}
+
+/// A worker's leased workflow and validation tasks (its workflow slot).
+///
+/// Without table statistics SQLite chose `workflow_tasks`' namespace index
+/// here, counting through every retained task of the namespace on each
+/// carried poll (Server #1671). On SQLite the unary `+` keeps namespace out of
+/// index selection, so the count reads only leased tasks through the status
+/// index. SQLite columns here use BINARY collation, so the comparison is
+/// unchanged; MySQL and PostgreSQL keep the plain predicate.
+pub(super) fn occupied_workflow_slots_sql(connection: &str) -> &'static str {
+    match connection {
+        "sqlite" => "SELECT (SELECT COUNT(*) FROM workflow_tasks WHERE +namespace=$1 AND lease_owner=$2 AND task_type='workflow' AND status='leased' AND (lease_expires_at IS NULL OR lease_expires_at>$3)) AS workflow_leases,(SELECT COUNT(*) FROM workflow_update_validation_tasks WHERE namespace=$4 AND lease_owner=$5 AND status='leased' AND (lease_expires_at IS NULL OR lease_expires_at>$6)) AS validation_leases",
+        _ => "SELECT (SELECT COUNT(*) FROM workflow_tasks WHERE namespace=$1 AND lease_owner=$2 AND task_type='workflow' AND status='leased' AND (lease_expires_at IS NULL OR lease_expires_at>$3)) AS workflow_leases,(SELECT COUNT(*) FROM workflow_update_validation_tasks WHERE namespace=$4 AND lease_owner=$5 AND status='leased' AND (lease_expires_at IS NULL OR lease_expires_at>$6)) AS validation_leases",
+    }
+}
+
+/// A worker's leased activity tasks; see [`occupied_workflow_slots_sql`].
+pub(super) fn occupied_activity_slots_sql(connection: &str) -> &'static str {
+    match connection {
+        "sqlite" => "SELECT COUNT(*) FROM workflow_tasks WHERE +namespace=$1 AND lease_owner=$2 AND task_type='activity' AND status='leased' AND (lease_expires_at IS NULL OR lease_expires_at>$3)",
+        _ => "SELECT COUNT(*) FROM workflow_tasks WHERE namespace=$1 AND lease_owner=$2 AND task_type='activity' AND status='leased' AND (lease_expires_at IS NULL OR lease_expires_at>$3)",
     }
 }

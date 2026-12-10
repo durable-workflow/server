@@ -107,15 +107,20 @@ macro_rules! mysql_page_ids {
 }
 
 macro_rules! page_workers {
-    ($task_source:literal, $scope:expr) => {
+    ($task_source:literal, $task_namespace:literal, $scope:expr) => {
         concat!(
             "SELECT namespace,task_queue,status,last_heartbeat_at,supported_workflow_types,supported_activity_types ",
             "FROM workflow_worker_registrations WHERE namespace=$1 AND last_heartbeat_at>$2 AND status='active' ",
-            "AND task_queue IN (SELECT t.queue FROM ", $task_source, " WHERE t.namespace=$3 ",
+            "AND task_queue IN (SELECT t.queue FROM ", $task_source, " WHERE ", $task_namespace, "=$3 ",
             "AND t.status='ready' AND t.task_type IN ('workflow','activity')", $scope, ")",
         )
     };
 }
+
+/// SQLite's worker-registration read for a page of run IDs; see
+/// `unsupported_ready_tasks_for_runs` (Server #1671).
+pub(super) const SQLITE_PAGE_WORKERS: &str =
+    page_workers!("json_each($4) AS ids CROSS JOIN workflow_tasks t ON t.workflow_run_id=ids.value", "+t.namespace", "");
 
 #[derive(Default)]
 struct AdvertisedTypes {
@@ -471,22 +476,27 @@ where
 
         let (worker_sql, task_sql) = match DB::PHP_CONNECTION {
             // SQLite otherwise prefers the namespace index for an IN
-            // subquery. Drive both reads from the selected run IDs.
+            // subquery. Drive both reads from the selected run IDs. Without
+            // table statistics SQLite still chose the namespace index for
+            // `t`, scanning every retained task of the namespace once per run
+            // ID (Server #1671); the unary `+` keeps namespace out of index
+            // selection, so `t` is read through its run ID. SQLite columns
+            // here use BINARY collation, so the comparison is unchanged.
             "sqlite" => (
-                page_workers!("json_each($4) AS ids CROSS JOIN workflow_tasks t ON t.workflow_run_id=ids.value", ""),
+                SQLITE_PAGE_WORKERS,
                 ready_types_sqlite!(
                     "json_each($3) AS ids CROSS JOIN workflow_tasks t ON t.workflow_run_id=ids.value", "",
                     "run_id, ", ", MIN(queue_unregistered) AS queue_unregistered", queue_registration_check!("")
                 ),
             ),
             "mysql" => (
-                page_workers!("workflow_tasks t", concat!(" AND t.workflow_run_id IN (", mysql_page_ids!("$4"), ")")),
+                page_workers!("workflow_tasks t", "t.namespace", concat!(" AND t.workflow_run_id IN (", mysql_page_ids!("$4"), ")")),
                 ready_types_mysql!(concat!(" AND BINARY t.namespace=BINARY $3 AND t.workflow_run_id IN (",
                     mysql_page_ids!("$4"), ")"), "run_id, ", ", MIN(queue_unregistered) AS queue_unregistered",
                     queue_registration_check!(" AND BINARY w.namespace=BINARY t.namespace AND BINARY w.task_queue=BINARY t.queue")),
             ),
             _ => (
-                page_workers!("workflow_tasks t", concat!(" AND t.workflow_run_id IN (", postgres_page_ids!("$4"), ")")),
+                page_workers!("workflow_tasks t", "t.namespace", concat!(" AND t.workflow_run_id IN (", postgres_page_ids!("$4"), ")")),
                 ready_types_postgres!(concat!(" AND t.workflow_run_id IN (", postgres_page_ids!("$3"), ")"),
                     "run_id, ", ", MIN(queue_unregistered) AS queue_unregistered", queue_registration_check!("")),
             ),
