@@ -224,8 +224,8 @@ therefore non-passing instead of being recorded as green.
 Host conformance runners discover the heartbeat runtime handoff from
 `GET /api/cluster/info` under
 `heartbeat_runtime_contract.host_runner_contract.runner_id=heartbeats` and
-exercise it against the current published server image, CLI release, Python
-SDK, PHP SDK, Rust worker artifact, and Waterline package
+exercise it against the current published server image, CLI release, PHP
+SDK, Python SDK, Rust worker artifact, and Waterline package
 versions. A passing result must record PHP, Python, and Rust SDK heartbeat
 loops; heartbeat-shape uniformity; cadence drift; stale transition timing;
 stale-worker exclusion from task and query routing; worker list/detail API

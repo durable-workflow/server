@@ -2575,7 +2575,7 @@ health and control-plane routes. Empty workflow and activity worker long-polls
 acquire a process-owned wait slot before sleeping; once the node-local slot cap
 is reached, additional idle polls receive `Retry-After: 1` instead of entering
 a tight empty-poll loop or holding another PHP server worker for the full poll
-timeout. Published Python, Rust, PHP, and other supported workers receive a
+timeout. Published PHP, Python, Rust, and other supported workers receive a
 typed HTTP 429 response with the `long_poll_capacity_exhausted` reason,
 `retryable: true`, and an advertised one-second retry delay. Supported workers
 treat the refusal as transient and back off before polling again. Returning the
