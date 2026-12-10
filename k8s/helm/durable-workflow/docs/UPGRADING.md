@@ -130,7 +130,7 @@ The chart's values are unchanged, so chart 5.8.x values files work as they are.
 that worker registration returned on its lease requests, history reads, fleet
 heartbeats and worker-session requests. A worker that does not send it gets
 `409 lease_credential_mismatch`. Before the Server rollout, move workers to
-Go SDK v0.32.0, PHP SDK 3.49.0, Python SDK 2.42.0, Rust SDK 5.11.1 or later.
+PHP SDK 3.49.0, Python SDK 2.42.0, Rust SDK 5.11.1, Go SDK v0.32.0 or later.
 Use Rust SDK 5.11.1 rather than 5.11.0. For a temporary rollback window you
 can set `config.extraEnv.DW_WORKER_LEASE_CREDENTIAL: "declared"`, which
 requires the token only from workers that declare the capability. Remove it
