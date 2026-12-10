@@ -67,8 +67,10 @@ INSTANCE_TRANSITIONS_COMPOSE = HARNESS / "instance-transitions-target.compose.ym
 INSTANCE_TRANSITIONS_ORDER = ("baseline", "scoped", "scoped", "baseline")
 INSTANCE_IDLE_REPS = 5
 INSTANCE_METRICS = ("activity_continuations_committed", "local_completions_committed")
-# Published PHP worker qualified for negotiated v2 on TLS MySQL in #1435.
-INSTANCE_PHP_WORKER_PIN = ("3.38.0", "4829e89eb779315f2bda4bedf1b12f06a6c69041")
+# Published PHP worker for negotiated v2 and local activities (first qualified
+# in #1435 at 3.38.0). Native 3.50 requires the registration token that SDK
+# 3.49.0 and later send, so both race workers use 3.50.0.
+INSTANCE_PHP_WORKER_PIN = ("3.50.0", "9672bfb0d8046341b6709510db8e44a9c50deec1")
 # The paired build uses the shared remote and local workflow entrypoint.
 INSTANCE_PHP_WORKER_ENTRYPOINT_SHA256 = "b3934b1f337b80722f25c60b9a08e231155a1baf236ca251a3965f89b1df1f66"
 
