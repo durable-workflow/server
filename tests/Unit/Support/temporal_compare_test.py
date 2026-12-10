@@ -728,6 +728,8 @@ class ControllerTest(unittest.TestCase):
         self.assertIn("worst case: VM lifetime cap 180 min -> 3 billed h -> $0.321 (limit $0.35)", output)
         self.assertIn("deletion is verified by the cap and at least 10 min before the 210-min job timeout", output)
         self.assertIn("Deadlines: race by", output)
+        self.assertIn("every VM: pause guest package timers and drain existing package work", output)
+        self.assertNotIn("manual startup", output)
         self.assertLess(output.index("Deadlines: race by"), output.index("POST /vpcs"))
         self.assertIn("DRY-RUN Vultr API: POST /vpcs", output)
         self.assertEqual(2, output.count("DRY-RUN Vultr API: POST /instances "))
