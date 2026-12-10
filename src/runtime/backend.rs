@@ -564,6 +564,12 @@ SELECT id,ordinal FROM ordinals WHERE position IS NOT ordinal ORDER BY ordinal L
     const HISTORY_EXTERNAL_PAYLOAD_QUERIES: [[&str; 2]; 2] = history_payload_reference_queries!("json_extract(h.payload,'$.result.external_payload.reference_id') COLLATE BINARY");
     const ACTIVITY_RESULT_EVENT_SQL: &str = "SELECT id,sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','ActivityStarted','ActivityHeartbeatRecorded','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityTimedOut','ActivityCancelled') AND (json_extract(payload,'$.activity_execution_id') COLLATE BINARY=$2 OR json_extract(payload,'$.activity.id') COLLATE BINARY=$3) ORDER BY sequence DESC LIMIT 1";
     const QUERY_CACHE_SCAN: &str = "SELECT \"key\",value,expiration FROM dw_query_cache WHERE \"key\" LIKE 'dw-native-query:%' AND json_extract(value,'$.namespace')=$1 ORDER BY \"key\" LIMIT 65";
+    /// SQLite's `LIKE` is case-insensitive, so it cannot seek the BINARY
+    /// primary key and read every unexpired cache entry through the
+    /// expiration index on each workflow poll (Server #1671). The key range
+    /// seeks only legacy poll keys; native writes those keys in lowercase,
+    /// so the rows selected are the same.
+    const WORKFLOW_POLL_LEGACY_ACTIVE: &str = "SELECT expiration FROM dw_query_cache WHERE \"key\">='dw-native-workflow-poll:' AND \"key\"<'dw-native-workflow-poll;' AND expiration>$1 ORDER BY expiration DESC LIMIT 1";
     const SESSION_RUNNING_ATTEMPTS: &str = "SELECT COUNT(*) FROM activity_attempts p JOIN activity_executions e ON e.id=p.activity_execution_id JOIN workflow_tasks t ON t.id=p.workflow_task_id WHERE t.namespace=$1 AND p.status='running' AND p.lease_expires_at>$2 AND p.lease_owner=$3 AND json_extract(e.activity_options,'$.worker_session.session_id')=$4 AND p.workflow_task_id<>$5";
     const POLL_WAKE_TASKS_SQL: &str = r#"
 WITH utc_tasks AS (

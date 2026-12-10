@@ -30,6 +30,10 @@ async fn sqlite_worker_slot_and_registration_reads_avoid_the_namespace_index() {
         assert!(lines.iter().all(|line| !line.contains("workflow_tasks_namespace_index")), "{name}: {lines:?}");
         assert!(lines.iter().any(|line| line.contains(index)), "{name}: {lines:?}");
     }
+    // The legacy workflow-poll probe seeks its key range, not every
+    // unexpired cache entry.
+    let lines = plan(&store.pool, <sqlx::Sqlite as super::backend::Backend>::WORKFLOW_POLL_LEGACY_ACTIVE, 1).await;
+    assert!(lines.iter().any(|line| line.contains("sqlite_autoindex_dw_query_cache_1 (key>? AND key<?)")), "{lines:?}");
     // The shared statements MySQL and PostgreSQL run keep the plain predicate.
     assert!(!super::carried_polls::occupied_workflow_slots_sql("mysql").contains('+'));
     assert!(!super::carried_polls::occupied_activity_slots_sql("pgsql").contains('+'));
