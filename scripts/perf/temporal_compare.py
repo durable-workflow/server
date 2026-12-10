@@ -888,6 +888,32 @@ def wait_for_idle_hosts(probes: list[tuple[DockerHost, str, str]], args: argpars
     raise RuntimeError(f"hosts did not become idle in {args.idle_wait_seconds}s: {detail}")
 
 
+SQLITE_FILE_STATE = (
+    "cd /app/database && for f in database.sqlite database.sqlite-wal; do "
+    "printf '%s=%s ' \"$f\" \"$(stat -c %s \"$f\" 2>/dev/null || echo 0)\"; done; "
+    "printf 'checkpoints=%s' \"$(od -An -tu4 --endian=big -j12 -N4 database.sqlite-wal 2>/dev/null | tr -d ' ' || echo 0)\""
+)
+
+
+def sqlite_file_state(compose: "Compose") -> dict[str, int] | None:
+    """Native SQLite file sizes and WAL checkpoint count after a rep (#1671).
+
+    The WAL file never shrinks, so its size is the high-water mark so far; the
+    header's checkpoint sequence counts WAL resets. Diagnostics only: a failure
+    to read them never fails the rep.
+    """
+    try:
+        result = compose.run("exec", "-T", "native-sqlite", "bash", "-c", SQLITE_FILE_STATE, timeout=30, check=False)
+    except (subprocess.SubprocessError, OSError):
+        return None
+    pairs = dict(item.split("=", 1) for item in result.stdout.split() if "=" in item)
+    try:
+        return {"database_bytes": int(pairs["database.sqlite"]), "wal_bytes": int(pairs["database.sqlite-wal"]),
+                "wal_checkpoints": int(pairs.get("checkpoints") or 0)}
+    except (KeyError, ValueError):
+        return None
+
+
 def warm_image(docker: DockerHost, image: str, name: str) -> None:
     docker.run("run", "--rm", "--init", "--name", name, "--network", "none", "--pull", "never",
                "--cpus", "0.5", "--memory", "128m", "--pids-limit", "32",
@@ -1418,8 +1444,11 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
             before = None
         for rep in range(1, config["reps"] + 1):
             result = batch(f"rep{rep}", config["workflows"])
+            if system == "native-sqlite":
+                result["sqlite_files"] = sqlite_file_state(target_compose)
             record["reps"].append(result)
-            log(f"{label} rep {rep}: {'ok' if result.get('ok') else 'FAILED'} race {result.get('race_seconds')} s")
+            log(f"{label} rep {rep}: {'ok' if result.get('ok') else 'FAILED'} race {result.get('race_seconds')} s"
+                + (f"; sqlite {result['sqlite_files']}" if "sqlite_files" in result else ""))
             if not result.get("ok"):
                 # One failed rep fails the system; later reps would only spend VM time.
                 raise RuntimeError(f"rep {rep} failed: " + "; ".join(result.get("errors", [])[:3]))

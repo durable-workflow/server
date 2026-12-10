@@ -278,6 +278,24 @@ class IdlePreflightTest(unittest.TestCase):
         self.assertEqual({"check": False, "timeout": 3}, host.run.call_args_list[1].kwargs)
 
 
+class SqliteFileStateTest(unittest.TestCase):
+    def test_reads_sizes_and_checkpoints_without_failing_the_rep(self):
+        compose = Mock()
+        compose.run.return_value = subprocess.CompletedProcess(
+            [], 0, "database.sqlite=100941824 database.sqlite-wal=682659312 checkpoints=81", "")
+        self.assertEqual({"database_bytes": 100941824, "wal_bytes": 682659312, "wal_checkpoints": 81},
+                         tc.sqlite_file_state(compose))
+        args = compose.run.call_args
+        self.assertEqual(("exec", "-T", "native-sqlite", "bash", "-c", tc.SQLITE_FILE_STATE), args.args)
+        self.assertFalse(args.kwargs["check"])
+        compose.run.return_value = subprocess.CompletedProcess([], 0, "database.sqlite=4096 database.sqlite-wal=0 checkpoints=", "")
+        self.assertEqual({"database_bytes": 4096, "wal_bytes": 0, "wal_checkpoints": 0}, tc.sqlite_file_state(compose))
+        compose.run.return_value = subprocess.CompletedProcess([], 1, "", "no such service")
+        self.assertIsNone(tc.sqlite_file_state(compose))
+        compose.run.side_effect = subprocess.TimeoutExpired("docker", 30)
+        self.assertIsNone(tc.sqlite_file_state(compose))
+
+
 class HeadlineTest(unittest.TestCase):
     def slots(self, temporal=(10.0, 10.2), sqlite=8.0, mysql=11.0, pgsql=9.0):
         result = [slot("five-steps", 0, "temporal", [temporal[0]] * 3)]
