@@ -539,10 +539,10 @@ runcmd:
   - ufw --force enable
   - systemctl reload ssh
 EOF
-if (( EARLY_IDLE )); then
-  # Keep Ubuntu package maintenance from starting midway through the manual
-  # comparison. Wait for any transaction already underway to finish.
-  cat >> "$cloud_init" <<'EOF'
+# Keep Ubuntu package maintenance from starting midway through any race: an
+# unattended upgrade on a fresh target held it above the idle limit for a
+# whole slot (run 48449893901). Wait for any transaction already underway.
+cat >> "$cloud_init" <<'EOF'
 bootcmd:
   - [timeout, "60", systemctl, disable, --now, unattended-upgrades.service, apt-daily.timer, apt-daily-upgrade.timer]
   - |
@@ -557,7 +557,6 @@ bootcmd:
       done
     '
 EOF
-fi
 
 # Deadlines, fixed before anything is created. VM_END: both VMs deleted and
 # verified. WORK_END: the last SSH or scp call ends. RACE_END: the race ends,
@@ -647,6 +646,7 @@ describe_dry_run() {
     experiment_flag=" --baseline-native-source ~/server-baseline --cargo-build-jobs 2"
     log "DRY-RUN baseline checkout $BASELINE_REF"
   fi
+  log "DRY-RUN every VM: pause guest package timers and drain existing package work before the race."
   if (( EARLY_IDLE )); then
     log "DRY-RUN manual startup: pause guest package timers, drain existing package work, and check target idle CPU with at most one replacement."
   fi
