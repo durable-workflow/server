@@ -5,7 +5,7 @@
     "license": "MIT",
     "require": {
         "php": ">=8.3",
-        "durable-workflow/sdk": "3.32.0"
+        "durable-workflow/sdk": "3.50.0"
     },
     "minimum-stability": "stable",
     "prefer-stable": true,
