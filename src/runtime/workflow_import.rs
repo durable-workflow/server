@@ -437,6 +437,14 @@ fn inspect_failure_details(value: Option<&Php>, path: &str, errors: &mut Vec<Val
     };
     reject_payload_codec(details.get("details_payload_codec"), &format!("{path}.details_payload_codec"), errors);
     inspect_payload_envelope(details.get("details"), &format!("{path}.details"), errors);
+    // server#1477: Native does not admit activity failure cause chains yet.
+    // A run carrying one may only reach readers that preserve it, so the
+    // import is refused before any row is written rather than stripped. The
+    // finding names the path and rule and never echoes cause text.
+    if details.get("causes").is_some_and(|causes| !matches!(causes, Php::Null)) {
+        errors.push(finding("failure_causes.unsupported", &format!(
+            "Bundle failure at [{path}.causes] carries an activity failure cause chain, which this Server cannot import yet.")));
+    }
 }
 
 /// `rejectUnsupportedPayloadCodecs`, one finding per offending path in the
@@ -2195,6 +2203,20 @@ mod tests {
         let messages = eligibility(&body, "ok", true, &summary, &options, Revision::Legacy).errors;
         assert!(messages[5]["message"].as_str().unwrap().contains("at [payloads.output.codec] must be \"avro\"; found int."));
         assert_eq!(estimated_rows(&Php::Array(body))[row("workflow_tasks")], 1);
+    }
+
+    #[test]
+    fn a_failure_cause_chain_is_refused_without_echoing_it() {
+        let body = bundle(r#"{"history_events":[{"type":"ActivityFailed","payload":{"exception":{"type":"ledger.failed","message":"m",
+            "causes":[{"type":"ledger.storage_busy","message":"secret cause text"}]}}},
+            {"type":"ActivityFailed","payload":{"exception":{"type":"legacy","message":"m","causes":null}}}]}"#);
+        let mut errors = Vec::new();
+        reject_unsupported_payload_codecs(&Php::Array(body), &mut errors);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0]["rule"], "failure_causes.unsupported");
+        let message = errors[0]["message"].as_str().unwrap();
+        assert!(message.contains("history_events.0.payload.exception.causes"), "{message}");
+        assert!(!message.contains("secret cause text") && !message.contains("storage_busy"), "{message}");
     }
 
     #[test]
