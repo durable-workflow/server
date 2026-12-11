@@ -1,5 +1,5 @@
 import { type Page } from '@playwright/test';
-import { announcements, authFile, envelopeText, expect, openRun, tableRegion, test } from './fixtures';
+import { announcements, authFile, envelopeResult, expect, openRun, tableRegion, test } from './fixtures';
 
 // Parity rows 46 to 51: an operator signals, updates, repairs, cancels,
 // terminates and retries (redrives) runs from the run page. Each test acts on
@@ -56,7 +56,12 @@ test.describe('operator commands', () => {
     await expect(dialog.getByLabel('Update name')).toHaveValue('add_item');
     await dialog.getByLabel('Arguments (JSON array)').fill('[{"Item": "widget"}]');
     await dialog.getByLabel('Wait timeout in seconds').fill('20');
+    const updated = page.waitForResponse((response) => response.url().endsWith('/update/add_item'));
     await dialog.getByRole('button', { name: 'Send update' }).click();
+    // add_item returns the item count, projected from the Go worker's envelope.
+    const count = await envelopeResult(await updated);
+    expect(typeof count, JSON.stringify(count)).toBe('number');
+    expect(count).toBeGreaterThanOrEqual(1);
     await expect(dialog).toBeHidden({ timeout: 30_000 });
     await expect(announcements(page)).toContainText('Update add_item completed.');
 
@@ -76,8 +81,11 @@ test.describe('operator commands', () => {
     await query.getByRole('button', { name: 'Run query' }).click();
     const response = await answer;
     expect(response.status()).toBe(200);
+    const items = await envelopeResult(response);
+    expect(typeof items, JSON.stringify(items)).toBe('string');
+    expect(items).toContain('widget');
     await expect(query.getByRole('status')).toContainText('Result of items');
-    expect(await envelopeText(response)).toContain('widget');
+    await expect(query.getByRole('status')).toContainText('widget');
   });
 
   test('repair an open run', async ({ page }) => {

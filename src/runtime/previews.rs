@@ -38,6 +38,62 @@ pub(super) fn project(value: Payload) -> Value {
     }
 }
 
+/// The JSON `result` for a `result_envelope` (Server #1701): a query a worker
+/// answered only with its envelope, as a Go worker does, or a completed
+/// update, whose result is stored only as its envelope. It follows the run
+/// description's preview rules: an inline Value-schema frame is [`project`]ed
+/// and a protected frame becomes its marker. A frame that does not decode, an
+/// external reference, or a blob or projection over the query result budget
+/// stays `null`. The envelope is returned unchanged beside it.
+async fn envelope_result(semaphore: Arc<Semaphore>, envelope: &Value) -> Value {
+    if envelope["codec"] != "avro" || !envelope["blob"].is_string() {
+        return Value::Null;
+    }
+    let Ok(permit) = semaphore.acquire_owned().await else {
+        return Value::Null;
+    };
+    let envelope = envelope.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        project_blob(envelope["blob"].as_str().unwrap_or_default(), super::queries::RESULT_BYTES)
+    })
+    .await
+    .unwrap_or(Value::Null)
+}
+
+fn project_blob(blob: &str, budget: usize) -> Value {
+    if blob.len() > budget {
+        return Value::Null;
+    }
+    if let Some(frame) = protected_frame(blob) {
+        return if frame.is_ok() { json!({"$type":"protected","version":1}) } else { Value::Null };
+    }
+    let Ok(value) = ValueCodec::new().and_then(|codec| codec.decode(blob)) else {
+        return Value::Null;
+    };
+    let projected = project(value);
+    if serde_json::to_vec(&projected).map_or(true, |bytes| bytes.len() > budget) {
+        return Value::Null;
+    }
+    projected
+}
+
+/// A query or update response's `result`, and its control-plane copy, when
+/// the worker supplied only the envelope ([`envelope_result`]).
+pub(super) async fn answer_result(semaphore: Arc<Semaphore>, answer: &mut Value) {
+    if !answer["result"].is_null() || !answer["result_envelope"].is_object() {
+        return;
+    }
+    let result = envelope_result(semaphore, &answer["result_envelope"]).await;
+    if result.is_null() {
+        return;
+    }
+    if answer["control_plane"].get("result").is_some() {
+        answer["control_plane"]["result"] = result.clone();
+    }
+    answer["result"] = result;
+}
+
 pub(super) async fn describe(semaphore: Arc<Semaphore>, mut description: Value) -> Result<Value> {
     let permit = semaphore.acquire_owned().await.map_err(|_| {
         refuse(
@@ -88,6 +144,18 @@ pub(super) async fn describe(semaphore: Arc<Semaphore>, mut description: Value) 
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn an_envelope_result_projects_only_a_whole_frame_within_its_budget() {
+        let blob = ValueCodec::new().unwrap().encode(&Payload::String("widget".into())).unwrap();
+        assert_eq!(project_blob(&blob, blob.len()), json!("widget"));
+        assert_eq!(project_blob(&blob, blob.len() - 1), Value::Null, "blob over budget");
+        let escaped = ValueCodec::new().unwrap().encode(&Payload::String("\u{1}".repeat(64))).unwrap();
+        assert!(escaped.len() < 6 * 64);
+        assert_eq!(project_blob(&escaped, escaped.len()), Value::Null, "projection over budget");
+        assert_eq!(project_blob("not-avro", 1024), Value::Null);
+        assert_eq!(project_blob(&blob[..blob.len() - 4], 1024), Value::Null, "truncated frame");
+    }
 
     #[test]
     fn json_preview_preserves_int64_binary_and_explicit_php_maps() {

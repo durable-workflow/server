@@ -232,8 +232,9 @@ async fn protected_query_result_refuses_a_plain_projection_before_recording() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, answer) = query.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{answer}");
-    assert!(answer["result"].is_null());
-    assert!(answer["control_plane"]["result"].is_null());
+    // The protected result is labelled, never opened (Server #1701).
+    assert_eq!(answer["result"], json!({"$type":"protected","version":1}));
+    assert_eq!(answer["control_plane"]["result"], answer["result"]);
     assert_eq!(answer["result_envelope"], fixture["query_result"]);
 }
 
@@ -281,8 +282,9 @@ async fn protected_query_uses_a_compatible_worker_and_records_only_the_opaque_re
     }
     let (status, answer) = query.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{answer}");
-    assert!(answer["result"].is_null());
-    assert!(answer["control_plane"]["result"].is_null());
+    // The protected result is labelled, never opened (Server #1701).
+    assert_eq!(answer["result"], json!({"$type":"protected","version":1}));
+    assert_eq!(answer["control_plane"]["result"], answer["result"]);
     assert_eq!(answer["result_envelope"], fixture["query_result"]);
 }
 
@@ -318,7 +320,7 @@ async fn protected_update_result_survives_the_retained_response_and_history() {
     );
     let (status, answer) = request(&app, "GET", &path, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
-    assert!(answer["result"].is_null());
+    assert_eq!(answer["result"], json!({"$type":"protected","version":1}));
     assert_eq!(answer["result_envelope"], fixture["update_result"]);
     let history = run_history(&app, &json!("protected-update"), &started["run_id"]).await;
     let event = history

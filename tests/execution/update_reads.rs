@@ -80,3 +80,68 @@ async fn an_update_is_read_later_by_id_without_admitting_another() {
     runtime.close().await;
     database.remove().await;
 }
+
+// A completed update's result arrives only as the stored envelope. Every read
+// projects it into JSON `result`, as published PHP returns a completed
+// update's decoded result, and keeps the envelope unchanged (Server #1701).
+#[tokio::test]
+async fn every_update_read_projects_the_result_envelope_to_json() {
+    let protected: Value = serde_json::from_str(include_str!("../Fixtures/protected-workflow-payloads-v1.json")).unwrap();
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let (status, body) = request(&app, "POST", "/api/worker/register", json!({"worker_id":"projecting-worker","task_queue":"test",
+        "runtime":"go","supported_workflow_types":["echo"],"supported_activity_types":[],"capabilities":["workflow_updates"],
+        "workflow_command_contracts":{"echo":{"signals":[],"queries":[],"updates":["u"],"update_validators":[],
+            "update_contracts":[{"name":"u","parameters":[]}]}}})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, started) = request(&app, "POST", "/api/workflows", json!({"workflow_id":"projected","workflow_type":"echo",
+        "task_queue":"test","input":envelope(Payload::Array(vec![]))})).await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let run = started["run_id"].as_str().unwrap().to_owned();
+    let task = poll(&app, "projecting-worker", "workflow").await;
+    let (status, body) = finish_task(&app, &task, json!([{"type":"start_timer","delay_seconds":3600}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let object = Payload::Map(std::collections::BTreeMap::from([
+        ("count".to_owned(), Payload::Long(2)),
+        ("item".to_owned(), Payload::String("widget".into())),
+    ]));
+    // Fits the result budget as a blob, but its escaped JSON does not.
+    let escaped = envelope(Payload::String("\u{1}".repeat(100_000)));
+    for (case, result, projected) in [
+        ("string", envelope(Payload::String("widget".into())), json!("widget")),
+        ("object", envelope(object), json!({"count":2,"item":"widget"})),
+        ("protected", protected["update_result"].clone(), json!({"$type":"protected","version":1})),
+        ("over budget", escaped, Value::Null),
+    ] {
+        let waiting = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                request(&app, "POST", "/api/workflows/projected/update/u",
+                    json!({"input":envelope(Payload::Array(vec![])),"wait_for":"completed","wait_timeout_seconds":30})).await
+            })
+        };
+        let task = poll_with_timeout(&app, "projecting-worker", "workflow", 5).await;
+        let id = task["workflow_update_id"].as_str().unwrap_or_else(|| panic!("{case}: {task}")).to_owned();
+        let (status, body) = finish_task(&app, &task,
+            json!([{"type":"complete_update","update_id":id,"result":result}])).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        let (status, completed) = waiting.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{case}: {completed}");
+        let instance = format!("/api/workflows/projected/updates/{id}");
+        let (status, read) = request(&app, "GET", &instance, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {read}");
+        let scoped = format!("/api/workflows/projected/runs/{run}/updates/{id}?wait_for=completed");
+        let (status, scoped) = request(&app, "GET", &scoped, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {scoped}");
+        for (route, answer) in [("wait_for completed", &completed), ("read by id", &read), ("run-scoped read", &scoped)] {
+            assert_eq!(answer["update_status"], "completed", "{case}, {route}: {answer}");
+            assert_eq!(answer["result"], projected, "{case}, {route}: {answer}");
+            assert_eq!(answer["control_plane"]["result"], projected, "{case}, {route}: {answer}");
+            assert_eq!(answer["result_envelope"], result, "{case}, {route}: {answer}");
+            assert_eq!(answer["control_plane"]["result_envelope"], result, "{case}, {route}: {answer}");
+        }
+    }
+    runtime.close().await;
+    database.remove().await;
+}

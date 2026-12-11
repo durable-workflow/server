@@ -3637,10 +3637,11 @@ async fn query_current(
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let command = query_context(&request, &body, &workflow_id, &name);
-    let (status, body) = runtime
+    let (status, mut body) = runtime
         .query_workflow(&workflow_id, None, &name, body, Some(command))
         .await
         .map_err(|error| super::control_plane::Operation::Query(&name).refusal(error, &workflow_id, None))?;
+    super::previews::answer_result(runtime.signal_codec.clone(), &mut body).await;
     Ok((status, Json(super::control_plane::Operation::Query(&name).response(body))))
 }
 async fn query_run(
@@ -3650,12 +3651,13 @@ async fn query_run(
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let command = query_context(&request, &body, &workflow_id, &name);
-    let (status, body) = runtime
+    let (status, mut body) = runtime
         .query_workflow(&workflow_id, Some(&run_id), &name, body, Some(command))
         .await
         .map_err(|error| {
             super::control_plane::Operation::Query(&name).refusal(error, &workflow_id, Some(&run_id))
         })?;
+    super::previews::answer_result(runtime.signal_codec.clone(), &mut body).await;
     Ok((status, Json(super::control_plane::Operation::Query(&name).response(body))))
 }
 async fn poll_query(

@@ -204,6 +204,15 @@
       "published_php": "A role refusal on an operator read lists allowed_roles operator and admin.",
       "native": "Native adds the read-only viewer role (DW_VIEWER_TOKEN or a viewer runtime credential), allowed on every operator read, so a refusal on a read lists viewer, operator and admin. Writes still list operator and admin.",
       "harness": "The admission contract expects viewer before the published roles only on the read plane's role refusal, for the native target. Every other admission field, the PHP and embedded recordings and the frozen fixtures are unchanged."
+    },
+    {
+      "id": "envelope-result-projection",
+      "issue": "https://github.com/durable-workflow/server/issues/1701",
+      "since": "native source (unreleased)",
+      "applies_to": [],
+      "published_php": "A query answer's result is only the worker's plain result, so a query completed with only result_envelope answers result null. A completed update's result is its stored payload decoded with the run's codec and projected by AvroValueJsonProjection, whatever its size and including an externally stored payload; one that does not decode answers result and result_envelope null. PHP 2.x has no update read by id, no run-scoped update read and no protected payloads.",
+      "native": "A query answer whose worker sent no plain result, and every completed update response (the update route, GET /api/workflows/{id}/updates/{updateId} and GET /api/workflows/{id}/runs/{runId}/updates/{updateId}), projects an inline Value-schema result_envelope into result and control_plane.result with the run description's preview rules. Both the blob and its projection must fit the 256 KiB query result budget. A protected frame becomes {\"$type\":\"protected\",\"version\":1}. An external reference, a frame that does not decode, or a result over the budget answers result null. result_envelope is always returned unchanged, and a worker's plain query result is still returned as sent.",
+      "harness": "Every published PHP, Python and Rust SDK worker in the corpus completes a query with a plain result beside its envelope, so no recorded query answer changes. Completed updates in the corpus are small inline frames, which native now answers with the same projected result as published PHP; the update comparators already accept that result. No fixture section names this divergence, and the PHP and embedded recordings and frozen fixtures are unchanged. The all-backend execution tests cover envelope-only string, object, null, protected and over-budget query results, and string, object, protected and over-budget results on all three update reads."
     }
   ]
 }
