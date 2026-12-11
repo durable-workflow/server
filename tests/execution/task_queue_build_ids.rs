@@ -223,7 +223,11 @@ async fn build_ids_follow_task_queue_roles_and_namespaces() {
         let listing = call(&app, "worker-token", namespace, "GET", "/api/task-queues/test", Value::Null).await;
         assert_eq!(listing.0, StatusCode::FORBIDDEN, "{}", listing.1);
         assert_eq!(call(&app, "worker-token", namespace, "GET", PATH, Value::Null).await, listing);
-        let action = call(&app, "worker-token", namespace, "POST", &format!("{PATH}/drain"), json!({"build_id":null})).await;
+        // A worker is refused the drain too; only the roles it names differ,
+        // since a read also admits a viewer (server#1691).
+        let mut action = call(&app, "worker-token", namespace, "POST", &format!("{PATH}/drain"), json!({"build_id":null})).await;
+        assert_eq!(action.1["allowed_roles"], json!(["operator", "admin"]), "{}", action.1);
+        action.1["allowed_roles"] = listing.1["allowed_roles"].clone();
         assert_eq!(action, listing);
     }
     let unknown = call(&app, "operator-token", "missing", "GET", "/api/task-queues/test", Value::Null).await;

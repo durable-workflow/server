@@ -170,9 +170,13 @@ async fn hold_requests_need_an_admin_a_uuid_owner_and_a_bounded_ttl() {
     for token in ["operator-token", "worker-token"] {
         let (code, body) = json_request(&router, "POST", &format!("{HOLD}/acquire"), token, json!({"owner": OWNER})).await;
         assert!(matches!(code, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED), "{token} {code} {body}");
-        let (code, body) = json_request(&router, "GET", HOLD, token, Value::Null).await;
-        assert!(matches!(code, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED), "{token} {code} {body}");
     }
+    // Reading the hold is a `GET /api/system/*` read: viewer and up
+    // (server#1691). A worker still cannot.
+    let (code, body) = json_request(&router, "GET", HOLD, "worker-token", Value::Null).await;
+    assert!(matches!(code, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED), "worker {code} {body}");
+    let (code, body) = json_request(&router, "GET", HOLD, "operator-token", Value::Null).await;
+    assert_eq!(code, StatusCode::OK, "operator {body}");
     for (body, field, message) in [
         (json!({}), "owner", "The owner field is required."),
         (json!({"owner": "backup-1"}), "owner", "The owner field must be a valid UUID."),
