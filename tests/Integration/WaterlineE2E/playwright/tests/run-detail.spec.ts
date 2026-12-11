@@ -86,7 +86,8 @@ test.describe('run detail', () => {
     await page.getByRole('button', { name: 'Query', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: 'Query run' });
     await dialog.getByLabel('Query name').fill('items');
-    await dialog.getByLabel('Arguments (JSON array)').fill('[{"Separator": ", "}]');
+    // items takes dw.Unit, so the dialog sends its empty argument list.
+    await expect(dialog.getByLabel('Arguments (JSON array)')).toHaveValue('[]');
     const answer = page.waitForResponse((response) => response.url().endsWith('/query/items'));
     await dialog.getByRole('button', { name: 'Run query' }).click();
     const response = await answer;

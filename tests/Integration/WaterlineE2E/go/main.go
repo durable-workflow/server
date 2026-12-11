@@ -36,13 +36,6 @@ type itemInput struct {
 	Item string
 }
 
-// The query takes an argument: Go SDK v0.33.0 cannot decode a query with no
-// arguments into dw.Unit, which is what a query from the UI with an empty
-// argument list sends (durable-workflow/sdk-go#238).
-type itemsQuery struct {
-	Separator string
-}
-
 type orderState struct {
 	items []string
 }
@@ -53,7 +46,7 @@ var (
 	orderWorkflow = dw.Workflow[orderInput, string]("e2e.go-order")
 	reserve       = dw.Activity[orderInput, string]("e2e.go-reserve")
 	addItem       = dw.Update[itemInput, int64]("add_item")
-	listItems     = dw.Query[itemsQuery, string]("items")
+	listItems     = dw.Query[dw.Unit, string]("items")
 )
 
 func register(registry *worker.Registry) error {
@@ -86,16 +79,12 @@ func register(registry *worker.Registry) error {
 			state.items = append(state.items, input.Item)
 			return int64(len(state.items)), nil
 		}),
-		worker.RegisterQuery(registry, orderWorkflow, listItems, func(ctx workflow.ReadOnlyContext, input itemsQuery) (string, error) {
+		worker.RegisterQuery(registry, orderWorkflow, listItems, func(ctx workflow.ReadOnlyContext, _ dw.Unit) (string, error) {
 			state, ok := ctx.Value(stateKey{}).(*orderState)
 			if !ok || len(state.items) == 0 {
 				return "no items", nil
 			}
-			separator := input.Separator
-			if separator == "" {
-				separator = ","
-			}
-			return strings.Join(state.items, separator), nil
+			return strings.Join(state.items, ","), nil
 		}),
 	)
 }
