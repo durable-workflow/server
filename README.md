@@ -13,8 +13,6 @@ after process or infrastructure restarts.
 
 Applications connect through first-party PHP, Python, and Rust SDKs. Workers
 run in your application environment and can scale independently from Server.
-Laravel applications can also run the engine directly in
-[embedded mode](https://durable-workflow.com/docs/2.0/category/embedded/).
 
 [Documentation](https://durable-workflow.com/docs/2.0/) | [Sample App](https://github.com/durable-workflow/sample-app) | [CLI](https://github.com/durable-workflow/cli) | [Waterline](https://github.com/durable-workflow/waterline)
 
