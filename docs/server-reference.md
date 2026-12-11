@@ -2745,8 +2745,8 @@ The native release runs the UI's checks (typecheck, lint, license allowlist,
 CSP scan and unit tests) on the release tag before either architecture's image
 builds, and its image smoke test requires each image to serve the UI.
 
-Embedding the UI adds about 283 KiB (289,840 bytes, 0.3%) to the linux/amd64
-release binary: 101,080,112 bytes with it and 100,790,272 bytes without it.
+Embedding the UI adds about 284 KiB (290,592 bytes, 0.3%) to the linux/amd64
+release binary: 101,033,856 bytes with it and 100,743,264 bytes without it.
 That is the 267 KiB of `ui/dist` plus its file table. The gzip copies made at
 startup take about 96 KiB of memory while Waterline is enabled. The Waterline
 UI workflow reports both sizes for every change to the UI or its embedding.
