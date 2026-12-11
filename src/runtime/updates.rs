@@ -209,7 +209,7 @@ fn update_argument_errors(contract: &Value, name: &str, values: &[crate::codec::
 // An update reads only its own workflow's command (Server #765).
 const UPDATE_ROW: &str = "SELECT u.*,c.workflow_type,c.message_sequence,c.context AS command_context FROM workflow_updates u JOIN workflow_commands c ON c.id=u.workflow_command_id AND c.workflow_instance_id=u.workflow_instance_id WHERE u.id=$1";
 // A read names the update's workflow, in the caller's namespace.
-const SCOPED_UPDATE_ROW: &str = "SELECT u.id FROM workflow_updates u JOIN workflow_instances i ON i.id=u.workflow_instance_id WHERE u.id=$1 AND u.workflow_instance_id=$2 AND i.namespace=$3";
+const SCOPED_UPDATE_ROW: &str = "SELECT u.id,u.workflow_run_id FROM workflow_updates u JOIN workflow_instances i ON i.id=u.workflow_instance_id WHERE u.id=$1 AND u.workflow_instance_id=$2 AND i.namespace=$3";
 
 #[derive(Clone, Copy)]
 enum UpdateLookup {
@@ -875,9 +875,11 @@ where
     /// It answers as submission does: `wait_for=completed` waits for the
     /// outcome up to `wait_timeout_seconds`; otherwise an accepted update
     /// still open is 202 with `update_status: accepted`, never a null result.
+    /// A run-scoped read (Server #1691) finds only an update of that run.
     pub(crate) async fn read_update(
         &self,
         workflow_id: &str,
+        run_id: Option<&str>,
         update_id: &str,
         query: &Value,
         codec: Arc<Semaphore>,
@@ -889,13 +891,19 @@ where
             .bind(self.namespace.as_ref())
             .fetch_optional(&self.pool)
             .await?;
+        let found = match (found, run_id) {
+            (Some(row), Some(run_id)) => (DB::string(&row, "workflow_run_id")? == run_id).then_some(row),
+            (found, _) => found,
+        };
         if found.is_none() {
             // Missing or pruned: this does not prove it was never admitted.
-            return Err(RuntimeError::Protocol {
-                status: StatusCode::NOT_FOUND,
-                response: json!({"message":format!("Update [{update_id}] is not retained for workflow [{workflow_id}]."),
-                    "reason":"update_not_found","workflow_id":workflow_id,"update_id":update_id}),
-            });
+            let mut response = json!({"message":format!("Update [{update_id}] is not retained for workflow [{workflow_id}]."),
+                "reason":"update_not_found","workflow_id":workflow_id,"update_id":update_id});
+            if let Some(run_id) = run_id {
+                response["message"] = json!(format!("Update [{update_id}] is not retained for run [{run_id}] of workflow [{workflow_id}]."));
+                response["run_id"] = json!(run_id);
+            }
+            return Err(RuntimeError::Protocol { status: StatusCode::NOT_FOUND, response });
         }
         let wait_for = query["wait_for"].as_str().unwrap_or("accepted");
         let timeout = super::laravel_validation::integer(&query["wait_timeout_seconds"]);

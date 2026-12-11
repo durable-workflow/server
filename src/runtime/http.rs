@@ -202,6 +202,10 @@ pub fn router(runtime: Runtime) -> Router {
             get(read_update),
         )
         .route(
+            "/api/workflows/{workflow_id}/runs/{run_id}/updates/{update_id}",
+            get(read_run_update),
+        )
+        .route(
             "/api/workflows/{workflow_id}/runs/{run_id}/query/{query_name}",
             post(query_run),
         )
@@ -1079,7 +1083,8 @@ fn workflow_route(rest: &str) -> Option<Allowed> {
         | [_, "nexus-operations"]
         | [_, "runs", _, "nexus-operations"]
         // A retained update's receipt, read in the request's namespace.
-        | [_, "updates", _] => Some(READ),
+        | [_, "updates", _]
+        | [_, "runs", _, "updates", _] => Some(READ),
         // A run's durable streams are rows in the request's namespace.
         [_, "runs", _, "streams", _, "items"] => Some(READ_WRITE),
         [_, "runs", _, "streams", _, "close"] | [_, "message-streams", _, "messages"] => Some(WRITE),
@@ -1722,13 +1727,17 @@ async fn nexus_operations(
     Ok(Json(super::nexus_operations::listing(workflow_id, run_id, runtime.namespace(), limit, calls)))
 }
 
+/// `GET /api/workflows/{workflow_id}/runs`: one page of runs (Server #1691).
 async fn list_runs(
     Extension(runtime): Extension<Runtime>,
     Path(workflow): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<Value>> {
     let operation = || super::control_plane::Operation::ListRuns;
+    let page = super::continuations::RunPage::requested(&query)
+        .map_err(|error| operation().refusal(error, &workflow, None))?;
     let runs = runtime
-        .list_runs(&workflow)
+        .list_runs(&workflow, &page)
         .await
         .map_err(|error| operation().refusal(error, &workflow, None))?;
     Ok(Json(operation().response(runs)))
@@ -2047,7 +2056,19 @@ async fn read_update(
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let query = Value::Object(query.into_iter().map(|(field, value)| (field, Value::String(value))).collect());
-    let (status, result) = runtime.read_update(&workflow_id, &update_id, &query).await?;
+    let (status, result) = runtime.read_update(&workflow_id, None, &update_id, &query).await?;
+    Ok((status, Json(result)))
+}
+
+/// `GET /api/workflows/{workflow_id}/runs/{run_id}/updates/{update_id}`: the
+/// instance read, limited to one run's updates (Server #1691).
+async fn read_run_update(
+    Extension(runtime): Extension<Runtime>,
+    Path((workflow_id, run_id, update_id)): Path<(String, String, String)>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Result<(StatusCode, Json<Value>)> {
+    let query = Value::Object(query.into_iter().map(|(field, value)| (field, Value::String(value))).collect());
+    let (status, result) = runtime.read_update(&workflow_id, Some(&run_id), &update_id, &query).await?;
     Ok((status, Json(result)))
 }
 
@@ -2116,27 +2137,69 @@ struct HistoryQuery {
     other: std::collections::HashMap<String, String>,
 }
 
+/// `GET /api/workflows/{workflow_id}/runs/{run_id}/activities`: one page of
+/// the run's activity metadata (Server #1691).
 async fn activities(
     Extension(runtime): Extension<Runtime>,
     Path((workflow_id, run_id)): Path<(String, String)>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<Value>> {
-    runtime.activities(&workflow_id, &run_id).await.map(Json)
+    let page = super::activity_metadata_read::ActivityPage::requested(&query)?;
+    runtime.activities(&workflow_id, &run_id, &page).await.map(Json)
 }
 
 #[derive(Deserialize)]
 struct HistoryExportQuery {
     schema_version: Option<String>,
+    download: Option<String>,
 }
 
-/// `HistoryController::export`: the run's replay bundle.
+/// `HistoryController::export`: the run's replay bundle. `download=1` adds
+/// `Content-Disposition: attachment`, so a plain browser link saves the
+/// bundle instead of opening it (Server #1691); the body is unchanged.
 async fn history_export(
     Extension(runtime): Extension<Runtime>,
     Path((workflow_id, run_id)): Path<(String, String)>,
     Query(query): Query<HistoryExportQuery>,
-) -> Result<Json<Value>> {
-    runtime.history_export(&workflow_id, &run_id, query.schema_version.as_deref()).await.map(Json).map_err(|error| {
+) -> Result<Response> {
+    let download = match query.download.as_deref().map(str::trim) {
+        None | Some("" | "0" | "false") => false,
+        Some("1" | "true") => true,
+        Some(_) => return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_download")),
+    };
+    let bundle = runtime.history_export(&workflow_id, &run_id, query.schema_version.as_deref()).await.map_err(|error| {
         super::control_plane::Operation::History.refusal(error, &workflow_id, Some(&run_id))
-    })
+    })?;
+    let mut response = Json(bundle).into_response();
+    if download {
+        response.headers_mut().insert(
+            axum::http::header::CONTENT_DISPOSITION,
+            HeaderValue::from_str(&export_disposition(&workflow_id, &run_id)).expect("an ASCII header value"),
+        );
+    }
+    Ok(response)
+}
+
+/// The export's attachment header: `<workflow>-<run>-history.json`, as an
+/// ASCII `filename` with every other byte replaced by `_`, and the exact name
+/// as RFC 8187 `filename*`.
+fn export_disposition(workflow_id: &str, run_id: &str) -> String {
+    let name = format!("{workflow_id}-{run_id}-history.json");
+    let plain: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .collect();
+    let encoded: String = name
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                (byte as char).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect();
+    format!("attachment; filename=\"{plain}\"; filename*=UTF-8''{encoded}")
 }
 
 async fn history(
@@ -2596,9 +2659,14 @@ async fn list_workers(
         .await
         .map(Json)
 }
-/// `GET /api/task-queues`.
-async fn list_task_queues(Extension(runtime): Extension<Runtime>) -> Result<Json<Value>> {
-    runtime.list_task_queues().await.map(Json)
+/// `GET /api/task-queues`: one page of at most
+/// [`super::task_queues::TASK_QUEUE_PAGE_SIZE`] queues (Server #1691).
+async fn list_task_queues(
+    Extension(runtime): Extension<Runtime>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Result<Json<Value>> {
+    let page = super::list_pages::Page::requested(&query, super::task_queues::TASK_QUEUE_PAGE_SIZE)?;
+    runtime.list_task_queues(&page).await.map(Json)
 }
 /// `GET /api/task-queues/{name}`.
 async fn describe_task_queue(
@@ -3934,3 +4002,20 @@ mod named_namespace_route_tests {
     }
 }
 
+
+#[cfg(test)]
+mod export_download_tests {
+    use super::export_disposition;
+
+    #[test]
+    fn export_downloads_name_the_run_and_keep_the_exact_name() {
+        assert_eq!(
+            export_disposition("order-42", "01RUN"),
+            "attachment; filename=\"order-42-01RUN-history.json\"; filename*=UTF-8''order-42-01RUN-history.json"
+        );
+        assert_eq!(
+            export_disposition("café \"x\"/;", "r"),
+            "attachment; filename=\"caf___x___-r-history.json\"; filename*=UTF-8''caf%C3%A9%20%22x%22%2F%3B-r-history.json"
+        );
+    }
+}

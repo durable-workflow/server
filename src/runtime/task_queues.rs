@@ -29,6 +29,8 @@ const QUERY_PENDING_LIMIT: i64 = 16;
 const TASK_TYPES: [&str; 2] = ["workflow", "activity"];
 
 const TYPE_LIMIT: usize = 100;
+/// The default and largest task queue list page (Server #1691).
+pub(super) const TASK_QUEUE_PAGE_SIZE: usize = 100;
 
 macro_rules! queue_registration_check {
     ($exact:literal) => {
@@ -796,7 +798,29 @@ where
 
     /// `GET /api/task-queues`: every queue with tasks, registered workers or
     /// a pause.
-    pub(crate) async fn list_task_queues(&self, config: &QueryTaskConfig) -> Result<Value> {
+    /// `GET /api/task-queues`: one page of queues in byte order of their
+    /// names (Server #1691). Only the page's queues are viewed; the name
+    /// listing itself is the namespace's distinct queue names. The order is
+    /// chosen here, not by a SQL bound, so database collation cannot reorder
+    /// or skip names between pages.
+    pub(crate) async fn list_task_queues(&self, config: &QueryTaskConfig, page: &super::list_pages::Page) -> Result<Value> {
+        let names = self.task_queue_names().await?;
+        let mut remaining = names
+            .into_iter()
+            .filter(|name| page.after.as_deref().is_none_or(|after| name.as_str() > after));
+        let listed: Vec<String> = remaining.by_ref().take(page.size).collect();
+        let more = remaining.next().is_some();
+        let mut queues = Vec::with_capacity(listed.len());
+        for name in &listed {
+            queues.push(self.queue_view(name, config, false).await?);
+        }
+        let next_page_token = listed.last().filter(|_| more).map(|name| super::list_pages::token(name));
+        Ok(json!({"namespace":self.namespace.as_ref(),"task_queues":queues,"next_page_token":next_page_token}))
+    }
+
+    /// The namespace's task queue names: those of its tasks and worker
+    /// registrations, and its paused queues.
+    async fn task_queue_names(&self) -> Result<BTreeSet<String>> {
         let mut names = BTreeSet::new();
         for row in Self::query("SELECT DISTINCT queue FROM workflow_tasks WHERE namespace=$1 AND queue IS NOT NULL AND queue<>''")
             .bind(self.namespace.as_ref()).fetch_all(&self.pool).await?
@@ -812,11 +836,7 @@ where
         }
         // A paused queue stays listed after its tasks and workers are gone.
         names.extend(self.paused_task_queues().await?);
-        let mut queues = Vec::new();
-        for name in names {
-            queues.push(self.queue_view(&name, config, false).await?);
-        }
-        Ok(json!({"namespace":self.namespace.as_ref(),"task_queues":queues}))
+        Ok(names)
     }
 
     /// `GET /api/task-queues/{name}`.

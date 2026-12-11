@@ -186,6 +186,15 @@
       "published_php": "synchronous_update_validation.sdk_surfaces lists sdk-php and sdk-rust as validators_not_exposed; only sdk-python is validator_capable.",
       "native": "synchronous_update_validation.sdk_surfaces lists sdk-python, sdk-php and sdk-rust as validator_capable: PHP SDK 3.32.0 (sdk-php#487) and Rust SDK 4.25.0 (sdk-rust#322) expose update validators.",
       "harness": "The update-validation contract requires native's capability step to advertise all three SDK surfaces as validator_capable. Every other capability field, the PHP and embedded recordings and the frozen fixtures are unchanged. Retire this entry when the published PHP baseline advertises the same surfaces."
+    },
+    {
+      "id": "run-list-pages",
+      "issue": "https://github.com/durable-workflow/server/issues/1691",
+      "since": "native source (unreleased)",
+      "applies_to": ["workflow-import", "waterline-import"],
+      "published_php": "GET /api/workflows/{id}/runs returns every run of the chain, oldest first, with run_count and no paging fields.",
+      "native": "GET /api/workflows/{id}/runs returns one page of at most 1,024 runs with order (asc or desc), page_size (1 to 1,024, default 1,024) and next_page_token, also projected as control_plane.next_page_token; null on the last page. A chain past 1,024 runs is paged instead of refused with 503.",
+      "harness": "The workflow-import and waterline-import comparators require each native run list to carry next_page_token null at the top level and in control_plane, since every recorded chain fits one page, and then project both away so the rest compares exactly. Published PHP and embedded observations and frozen fixtures remain unchanged. The all-backend execution tests cover both orders, tokens, boundary pages and chains past 1,024 runs."
     }
   ]
 }

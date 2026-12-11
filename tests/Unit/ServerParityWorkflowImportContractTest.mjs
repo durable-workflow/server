@@ -97,3 +97,41 @@ for (const [label, change, message] of [
     assert.throws(() => check(observation(change)), message);
   });
 }
+
+// server#1691 (divergence run-list-pages): native run lists also carry
+// next_page_token, null at the top level and in the list_runs control_plane
+// for every recorded chain; it is checked and projected away for native only.
+const nativeRuns = (change = () => {}) => observation(state => {
+  const addRedrive = value => {
+    if (Array.isArray(value)) return value.forEach(addRedrive);
+    if (!value || typeof value !== 'object') return;
+    for (const [key, item] of Object.entries(value)) {
+      if (key === 'actions' && item && typeof item === 'object' && Object.hasOwn(item, 'can_archive')) {
+        Object.assign(item, {can_redrive: false, redrive_blocked_reason: 'run_not_failed'});
+      } else addRedrive(item);
+    }
+  };
+  addRedrive(state);
+  state.read_runs.response.next_page_token = null;
+  state.read_runs.response.control_plane.next_page_token = null;
+  change(state);
+});
+
+test('a native run list with a null next page passes only for the native target', () => {
+  assert.equal(recorded.read_runs.response.control_plane.operation, 'list_runs');
+  assert.deepStrictEqual(checkWorkflowImport(fixture, nativeRuns(), id, 'rust'), {scope: 'workflow_import'});
+  // Published PHP has no paging fields.
+  assert.throws(() => check(observation(state => { state.read_runs.response.next_page_token = null; })),
+    /workflow import read_runs/);
+});
+
+for (const [label, change, message] of [
+  ['without next_page_token', state => delete state.read_runs.response.next_page_token, /native run list next_page_token/],
+  ['with a further page', state => { state.read_runs.response.next_page_token = 'MQ'; }, /fits one page/],
+  ['without the control_plane token', state => delete state.read_runs.response.control_plane.next_page_token,
+    /list_runs control_plane next_page_token/],
+]) {
+  test(`a native run list ${label} is refused`, () => {
+    assert.throws(() => checkWorkflowImport(fixture, nativeRuns(change), id, 'rust'), message);
+  });
+}

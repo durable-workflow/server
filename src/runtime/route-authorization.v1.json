@@ -1639,6 +1639,15 @@
     },
     {
       "method": "GET",
+      "path": "/api/workflows/{workflow_id}/runs/{run_id}/updates/{update_id}",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
+      "method": "GET",
       "path": "/metrics",
       "roles": [
         "metrics",

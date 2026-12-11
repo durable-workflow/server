@@ -58,12 +58,35 @@ fn without_empty(mut value: Value) -> Value {
 }
 
 /// PHP's describe actions for a run: signal, cancel, terminate and repair
-/// need the current open run; queries need a route; native never runs
-/// in-process workflow classes, so updates are never offered.
-pub(super) fn actions(current: bool, terminal: bool, archived: bool, query_servable: bool) -> Value {
+/// need the current open run; queries need a route; updates need the update
+/// route's admission (`update_admissible`).
+pub(super) fn actions(current: bool, terminal: bool, archived: bool, query_servable: bool, updatable: bool) -> Value {
     let open = current && !terminal;
-    json!({"can_signal":open,"can_query":query_servable,"can_update":false,"can_cancel":open,
+    json!({"can_signal":open,"can_query":query_servable,"can_update":open && updatable,"can_cancel":open,
         "can_terminate":open,"can_repair":open,"can_archive":terminal && !archived})
+}
+
+/// Whether the update route would admit an update on this run now (Server
+/// #1691), by the rules it applies before any one update's name or
+/// arguments: the run is live and its cancellation deadline, if any, has
+/// not passed (`active_run`); its update contract is captured at start or
+/// bound at its first workflow task (Server #962); and that contract
+/// declares at least one update. The caller checks the run is current.
+pub(super) fn update_admissible(
+    status: &str,
+    cancellation_requested: bool,
+    cancellation_deadline: Option<DateTime<Utc>>,
+    started: &Value,
+    bound: Option<&Value>,
+) -> bool {
+    let live = matches!(status, "pending" | "running" | "waiting");
+    let fenced = cancellation_requested && cancellation_deadline.is_none_or(|deadline| deadline <= now());
+    let contracted = super::update_contracts::captured(started) || bound.is_some();
+    let contract = super::update_contracts::effective(started, bound);
+    let declares = contract["declared_updates"]
+        .as_array()
+        .is_some_and(|names| names.iter().any(|name| name.as_str().is_some_and(|name| !name.is_empty())));
+    live && !fenced && contracted && declares
 }
 
 impl<DB: Backend> Store<DB>
@@ -386,7 +409,21 @@ where
             }
         }
         fields.insert("search_attributes".into(), Self::typed_search_attributes(&mut **tx, &run_id).await?);
-        let mut actions = actions(current, terminal, archived, query_servable);
+        let updatable = current && !terminal && {
+            let bound = if super::update_contracts::captured(&started) {
+                None
+            } else {
+                Self::bound_contract(&mut **tx, &run_id).await?
+            };
+            update_admissible(
+                DB::string(run, "status")?.as_str(),
+                DB::optional_string(run, "cancellation_request_command_id")?.is_some(),
+                DB::optional_instant(run, "cancellation_deadline_at")?,
+                &started,
+                bound.as_ref(),
+            )
+        };
+        let mut actions = actions(current, terminal, archived, query_servable, updatable);
         // Core workflow#990: the redrive decision redrive itself applies.
         let blocked = self.redrive_blocked_reason(tx, run, current).await?;
         actions["can_redrive"] = json!(blocked.is_none());
@@ -410,17 +447,44 @@ mod tests {
     #[test]
     fn actions_follow_php_describe() {
         assert_eq!(
-            actions(true, false, false, true),
+            actions(true, false, false, true, false),
             json!({"can_signal":true,"can_query":true,"can_update":false,"can_cancel":true,
                 "can_terminate":true,"can_repair":true,"can_archive":false})
         );
+        assert_eq!(actions(true, false, false, false, true)["can_update"], true);
         // A historical run offers nothing but archive once closed.
         assert_eq!(
-            actions(false, true, false, false),
+            actions(false, true, false, false, true),
             json!({"can_signal":false,"can_query":false,"can_update":false,"can_cancel":false,
                 "can_terminate":false,"can_repair":false,"can_archive":true})
         );
-        assert_eq!(actions(true, true, true, false)["can_archive"], false);
+        assert_eq!(actions(true, true, true, false, false)["can_archive"], false);
+    }
+
+    #[test]
+    fn updates_are_offered_only_where_the_update_route_admits_them() {
+        let declared = json!({"declared_updates":["set"]});
+        let none = json!({"declared_updates":[]});
+        let uncaptured = json!({});
+        let later = now() + chrono::Duration::seconds(60);
+        let earlier = now() - chrono::Duration::seconds(1);
+        for status in ["pending", "running", "waiting"] {
+            assert!(update_admissible(status, false, None, &declared, None), "{status}");
+        }
+        for status in ["completed", "failed", "cancelled", "terminated", "continued"] {
+            assert!(!update_admissible(status, false, None, &declared, None), "{status}");
+        }
+        // A cancellation request fences updates once its deadline passes.
+        assert!(update_admissible("running", true, Some(later), &declared, None));
+        assert!(!update_admissible("running", true, Some(earlier), &declared, None));
+        assert!(!update_admissible("running", true, None, &declared, None));
+        // No contract yet, or one that declares no update.
+        assert!(!update_admissible("running", false, None, &uncaptured, None));
+        assert!(!update_admissible("running", false, None, &none, None));
+        assert!(update_admissible("running", false, None, &uncaptured, Some(&declared)));
+        assert!(!update_admissible("running", false, None, &uncaptured, Some(&none)));
+        // A start-captured contract is never widened by a bound one.
+        assert!(!update_admissible("running", false, None, &none, Some(&declared)));
     }
 
     #[test]

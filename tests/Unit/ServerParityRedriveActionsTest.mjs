@@ -31,6 +31,16 @@ function nativeQueryReason(state) {
     if (Array.isArray(reasons)) reasons.splice(reasons.indexOf('run_not_active') + 1, 0, 'query_history_unavailable');
   }
 }
+// Native run lists carry a null next_page_token (server#1691, run-list-pages.mjs).
+function nativeRunPages(value) {
+  if (Array.isArray(value)) return value.forEach(nativeRunPages);
+  if (!value || typeof value !== 'object') return;
+  for (const item of Object.values(value)) nativeRunPages(item);
+  if (Array.isArray(value.runs) && Object.hasOwn(value, 'run_count')) {
+    value.next_page_token = null;
+    if (value.control_plane?.operation === 'list_runs') value.control_plane.next_page_token = null;
+  }
+}
 const count = (value) => JSON.stringify(value).split('"can_archive"').length - 1;
 
 for (const [label, fixture, recorded, id, scope, check] of cases) {
@@ -39,6 +49,7 @@ for (const [label, fixture, recorded, id, scope, check] of cases) {
     if (add) {
       nativeActions(state, add);
       nativeQueryReason(state);
+      nativeRunPages(state);
     }
     return {mode: 'http', [scope]: state};
   };

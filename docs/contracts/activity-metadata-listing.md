@@ -9,7 +9,7 @@ checks precede the read. The stored namespace, workflow ID and run ID must match
 literally, including on databases whose default collation ignores case. A missing
 or foreign run returns 404. Reading a closed run does not reopen it or append history.
 
-The response contains `workflow_id`, `run_id` and `activities`. Activity fields
+The response contains `workflow_id`, `run_id`, `activities` and `next_page_token`. Activity fields
 include durable identity/sequence/type/class, history authority and event kinds,
 status, retry policy, routing, local/reused/parallel metadata, heartbeat progress,
 timestamps and the separate attempt list. It omits arguments, results and
@@ -27,11 +27,21 @@ Attempt flags retain the released PHP projection semantics. In particular,
 authority and does not replace the non-renewing activity status endpoint or
 atomic completion, failure and heartbeat fences.
 
-The native read limits each history/activity/attempt collection to 10,000 rows
-and activity history JSON to 8 MiB. SQL masks over-budget history payloads before
-driver allocation; the API refuses the whole read with HTTP 413 and reason
-`activity_metadata_exceeds_read_budget`. It never returns a truncated activity
-list. Unrelated event payloads and mutable argument/result/exception columns are
+The listing is paged in its activity order. `page_size` is 1 to 10,000 and
+defaults to 10,000. The response's `next_page_token`, null on the last page, is
+passed back as `next_page_token` for the next page. An out-of-range `page_size`
+returns HTTP 422 `invalid_page_size`, and a token the server did not issue
+returns HTTP 400 `invalid_page_token`. Each page is an exact slice of the whole
+listing. One snapshot pass orders every activity by identity only. A second
+pass reads the history, activity rows and attempts of that page's activities.
+
+Each page's history is limited to 10,000 events and 8 MiB of JSON, and its
+activity and attempt rows to 10,000 each. SQL masks any single payload over
+8 MiB before the driver allocates it. Such an event fits no page, so every page
+of that run is refused. An over-budget page returns HTTP 413 with reason
+`activity_metadata_exceeds_read_budget`. The response never holds a truncated
+page. A smaller `page_size` reads a run whose whole listing exceeds the budget.
+Unrelated event payloads and mutable argument/result/exception columns are
 not selected. Projection work uses the existing bounded blocking-worker permit.
 
 The [projection corpus](../../tests/Fixtures/ActivityMetadataProjection/README.md)

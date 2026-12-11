@@ -27,6 +27,8 @@ mod schedules;
 
 #[path = "execution/visibility.rs"]
 mod visibility;
+#[path = "execution/bounded_lists.rs"]
+mod bounded_lists;
 #[path = "execution/visibility_collation.rs"]
 mod visibility_collation;
 
