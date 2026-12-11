@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {withoutNativeRedriveActions} from './redrive-actions.mjs';
+import {withoutNativeRunListPages} from './run-list-pages.mjs';
 import {withoutEmptyTaskAttention} from './task-attention.mjs';
 
 // Reviewed history import (EmbeddedV2ImportController), recorded against
@@ -26,7 +27,8 @@ export function checkWorkflowImport(fixture, observation, workflowId, target) {
   }
   const definition = fixture.workflow_import;
   const normalized = withoutEmptyTaskAttention(JSON.parse(JSON.stringify(state).replaceAll(workflowId, '{id}')));
-  const actual = withoutNativeRedriveActions(normalized, target, 'workflow import');
+  const actual = withoutNativeRunListPages(
+    withoutNativeRedriveActions(normalized, target, 'workflow import'), target, 'workflow import');
   for (const defect of Object.values(definition.published_defects)) {
     const steps = Object.keys(defect.published);
     let published = true;

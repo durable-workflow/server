@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {nativeDivergence} from './native-divergences.mjs';
 import {withoutNativeRedriveActions} from './redrive-actions.mjs';
+import {withoutNativeRunListPages} from './run-list-pages.mjs';
 import {withoutEmptyTaskAttention} from './task-attention.mjs';
 
 // Native queries closed runs and refuses a run without retained history with
@@ -37,8 +38,8 @@ export function checkWaterlineImport(fixture, observation, workflowId, target) {
   }
   const definition = fixture.waterline_import;
   const normalized = withoutEmptyTaskAttention(JSON.parse(JSON.stringify(state).replaceAll(workflowId, '{id}')));
-  const actual = withoutNativeQueryHistoryReason(
-    withoutNativeRedriveActions(normalized, target, 'waterline import'), target);
+  const actual = withoutNativeRunListPages(withoutNativeQueryHistoryReason(
+    withoutNativeRedriveActions(normalized, target, 'waterline import'), target), target, 'waterline import');
   for (const [step, expected] of Object.entries(definition.expected)) {
     assert.deepStrictEqual(actual[step], expected, `waterline import ${step}`);
   }

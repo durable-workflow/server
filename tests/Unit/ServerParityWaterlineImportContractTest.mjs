@@ -52,6 +52,19 @@ const nativeObservation = (reasons) => observation(state => {
       [...state[step].query.response.control_plane.contract.rejection_reasons]);
   }
   for (const value of Object.values(state)) addRedrive(value);
+  addRunPages(state);
+});
+
+test('the recording has run lists, and native ones carry a null next page', () => {
+  const native = nativeObservation(reasons => insertAfter(reasons, 'run_not_active', 'query_history_unavailable'));
+  assert.ok(native.waterline_import.read_project_runs.response.runs.length > 0);
+  assert.equal(native.waterline_import.read_project_runs.response.next_page_token, null);
+  const continued = structuredClone(native);
+  continued.waterline_import.read_project_runs.response.next_page_token = 'MQ';
+  assert.throws(() => checkWaterlineImport(fixture, continued, id, 'rust'), /a recorded run list fits one page/);
+  const unpaged = structuredClone(native);
+  delete unpaged.waterline_import.read_project_runs.response.control_plane.next_page_token;
+  assert.throws(() => checkWaterlineImport(fixture, unpaged, id, 'rust'), /list_runs control_plane next_page_token/);
 });
 const addRedrive = (value) => {
   if (Array.isArray(value)) return value.forEach(addRedrive);
@@ -60,6 +73,17 @@ const addRedrive = (value) => {
     if (key === 'actions' && item && typeof item === 'object' && Object.hasOwn(item, 'can_archive')) {
       Object.assign(item, {can_redrive: false, redrive_blocked_reason: 'run_not_failed'});
     } else addRedrive(item);
+  }
+};
+// server#1691 (divergence run-list-pages): native run lists carry a null
+// next_page_token at the top level and in their list_runs control_plane.
+const addRunPages = (value) => {
+  if (Array.isArray(value)) return value.forEach(addRunPages);
+  if (!value || typeof value !== 'object') return;
+  for (const item of Object.values(value)) addRunPages(item);
+  if (Array.isArray(value.runs) && Object.hasOwn(value, 'run_count')) {
+    value.next_page_token = null;
+    if (value.control_plane?.operation === 'list_runs') value.control_plane.next_page_token = null;
   }
 };
 const insertAfter = (reasons, after, reason) => {
