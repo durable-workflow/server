@@ -97,7 +97,7 @@ const attributeNames = computed(() => {
   const names = Array.isArray(custom)
     ? custom.map((item) => (typeof item === 'string' ? item : item.name))
     : Object.keys(custom ?? {});
-  return names.filter((name) => typeof name === 'string').sort();
+  return names.filter((name) => typeof name === 'string').sort((a, b) => a.localeCompare(b));
 });
 
 function load(): void {

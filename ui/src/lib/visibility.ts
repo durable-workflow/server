@@ -108,14 +108,37 @@ export function activeFilterCount(filters: ListFilters): number {
 
 /** A string literal in the Server query language. */
 export function literal(value: string): string {
-  return `'${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
+  return `'${value.replaceAll('\\', '\\\\').replaceAll("'", "\\'")}'`;
 }
 
 const IDENTIFIER = /^[A-Za-z][A-Za-z0-9_]*$/;
 
-/** The Server's test for a structured query, `looksLikeVisibilityQuery`. */
+const isLetter = (char: string | undefined) => char !== undefined && /^[A-Za-z]$/.test(char);
+const isWordChar = (char: string | undefined) => char !== undefined && /^\w$/.test(char);
+const isSpace = (char: string | undefined) => char !== undefined && /^\s$/.test(char);
+
+/**
+ * The Server's test for a structured query, `looksLikeVisibilityQuery`: an
+ * identifier followed by `=`, `!=`, `<`, `>` or whitespace then `IN (`. It
+ * scans once instead of using a backtracking regular expression.
+ */
 export function looksLikeQuery(text: string): boolean {
-  return /(^|[^A-Za-z0-9_])[A-Za-z][A-Za-z0-9_]*\s*(=|!=|<|>|\s+IN\s*\()/i.test(text);
+  for (let start = 0; start < text.length; start += 1) {
+    if (!isLetter(text[start]) || isWordChar(text[start - 1])) continue;
+    let index = start + 1;
+    while (isWordChar(text[index])) index += 1;
+    const end = index;
+    while (isSpace(text[index])) index += 1;
+    const next = text[index];
+    if (next === '=' || next === '<' || next === '>' || text.startsWith('!=', index)) return true;
+    if (index > end && text.slice(index, index + 2).toUpperCase() === 'IN') {
+      index += 2;
+      while (isSpace(text[index])) index += 1;
+      if (text[index] === '(') return true;
+    }
+    start = end - 1;
+  }
+  return false;
 }
 
 export interface CompiledListQuery {

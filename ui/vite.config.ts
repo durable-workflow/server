@@ -6,7 +6,7 @@ import { waterlineDevServer } from './dev/server.ts';
 // The build uses relative asset URLs (`base: './'`) so one build works under
 // any base path. The Server writes the real base into index.html; see README.
 export default defineConfig(({ command }) => {
-  const basePath = `/${(process.env.DW_WATERLINE_PATH ?? '/waterline').replace(/^\/+|\/+$/g, '')}/`;
+  const basePath = `/${(process.env.DW_WATERLINE_PATH ?? '/waterline').split('/').filter(Boolean).join('/')}/`;
 
   return {
     base: command === 'build' ? './' : basePath,

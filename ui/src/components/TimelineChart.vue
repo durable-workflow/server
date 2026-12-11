@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, useId } from 'vue';
+import TableRegion from '@/components/TableRegion.vue';
 import { durationBetween, formatTimestamp, humanize, statusTone } from '@/lib/format';
 
 /**
@@ -83,7 +84,7 @@ const bars = computed(() => {
     </svg>
     <details class="chart__table">
       <summary>Data table</summary>
-      <div class="table-region" role="region" :aria-label="`${title} data`" tabindex="0">
+      <TableRegion :label="`${title} data`">
         <table class="table table--compact">
           <thead>
             <tr><th scope="col">Item</th><th scope="col">Status</th><th scope="col">Started</th><th scope="col">Closed</th><th scope="col">Duration</th></tr>
@@ -98,7 +99,7 @@ const bars = computed(() => {
             </tr>
           </tbody>
         </table>
-      </div>
+      </TableRegion>
     </details>
   </figure>
 </template>

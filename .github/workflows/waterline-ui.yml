@@ -44,7 +44,7 @@ jobs:
           cache-dependency-path: ui/package-lock.json
 
       - name: Install locked dependencies
-        run: npm ci --no-audit --no-fund
+        run: npm ci --no-audit --no-fund --ignore-scripts
 
       - name: Typecheck, lint, license check, CSP scan and unit tests
         run: npm run check

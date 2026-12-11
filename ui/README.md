@@ -16,11 +16,11 @@ This app ports the Laravel Waterline package's Vue UI from [durable-workflow/wat
 You need Node 22 or later. CI uses the version in `.node-version`.
 
 ```bash
-npm ci            # install the locked dependencies
-npm run dev       # Vite dev server, proxying to a local Server
-npm run build     # production build into dist/
-npm run check     # typecheck, lint, license check, build, CSP scan, unit tests
-npm test          # unit tests only
+npm ci --ignore-scripts   # install the locked dependencies; none needs an install script
+npm run dev               # Vite dev server, proxying to a local Server
+npm run build             # production build into dist/
+npm run check             # typecheck, lint, license check, build, CSP scan, unit tests
+npm test                  # unit tests only
 ```
 
 `npm run check` runs these steps in order:
@@ -40,7 +40,7 @@ If Node isn't installed on your machine, run the same commands in the official i
 
 ```bash
 docker run --rm -it --name dw-waterline-ui -v "$PWD":/ui -w /ui -p 5173:5173 node:22 \
-  sh -c 'npm ci && npm run dev -- --host 0.0.0.0'
+  sh -c 'npm ci --ignore-scripts && npm run dev -- --host 0.0.0.0'
 ```
 
 ## Develop against a local Server

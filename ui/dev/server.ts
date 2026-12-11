@@ -24,7 +24,9 @@ export interface DevServerOptions {
 const COOKIE = 'dw_waterline_dev_session';
 
 export function waterlineDevServer(options: DevServerOptions): Plugin {
-  const root = options.basePath.replace(/\/+$/, '');
+  let end = options.basePath.length;
+  while (end > 0 && options.basePath[end - 1] === '/') end -= 1;
+  const root = options.basePath.slice(0, end);
   const sessions = new Map<string, { csrf: string; createdAt: string }>();
 
   const proxy: Record<string, ProxyOptions> = options.devToken

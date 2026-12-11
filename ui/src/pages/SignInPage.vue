@@ -86,7 +86,6 @@ async function submit(): Promise<void> {
           required
           :aria-invalid="error ? 'true' : undefined"
           :aria-describedby="error ? errorId : undefined"
-          autofocus
         />
       </div>
       <div class="field">

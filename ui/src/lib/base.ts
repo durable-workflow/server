@@ -29,5 +29,7 @@ export function resolveBasePath(doc: Document = document): string {
 
 /** The base without its trailing slash, for joining `/session` and `/api/*`. */
 export function apiRoot(basePath: string): string {
-  return basePath.replace(/\/+$/, '');
+  let end = basePath.length;
+  while (end > 0 && basePath[end - 1] === '/') end -= 1;
+  return basePath.slice(0, end);
 }

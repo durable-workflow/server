@@ -32,7 +32,7 @@ async function load(options: { quiet?: boolean } = {}): Promise<void> {
   await dashboard.load(options);
   const types = (data.value?.workflow_type_health ?? []).map((row) => row.workflow_type).filter(Boolean);
   if (selectedTypes.value.length === 0) knownTypes.value = types;
-  else knownTypes.value = Array.from(new Set([...knownTypes.value, ...types, ...selectedTypes.value])).sort();
+  else knownTypes.value = Array.from(new Set([...knownTypes.value, ...types, ...selectedTypes.value])).sort((a, b) => a.localeCompare(b));
 }
 
 onMounted(() => void load());

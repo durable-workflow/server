@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { apiRoot, resolveBasePath } from '@/lib/base';
-import { FilterError, compileListQuery, emptyFilters, filtersFromQuery, filtersToQuery, literal } from '@/lib/visibility';
+import { FilterError, compileListQuery, emptyFilters, filtersFromQuery, filtersToQuery, literal, looksLikeQuery } from '@/lib/visibility';
 import { STORAGE_PREFIX, defaultViewFor, listSavedViews, readPref, saveView, setDefaultView, writePref } from '@/lib/storage';
 import { formatDuration, formatTimestamp } from '@/lib/format';
 
@@ -41,6 +41,15 @@ describe('resolveBasePath', () => {
 describe('visibility query builder', () => {
   it('quotes literals with backslash escapes', () => {
     expect(literal("it's \\ fine")).toBe("'it\\'s \\\\ fine'");
+  });
+
+  it('tells a structured query from free text like the Server does', () => {
+    for (const query of ['WorkflowType = "Order"', 'a!=1', 'x<2', 'Status>=3', 'ExecutionStatus IN (1, 2)', 'status in(1)', '(Kind="x")']) {
+      expect(looksLikeQuery(query), query).toBe(true);
+    }
+    for (const text of ['order 123', 'IN (1)', 'typeIN (1)', '9a = 1', '_a = 1', 'name', '', 'a b c']) {
+      expect(looksLikeQuery(text), text).toBe(false);
+    }
   });
 
   it('combines field filters, a time window and search attributes', () => {

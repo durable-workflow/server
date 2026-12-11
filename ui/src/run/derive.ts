@@ -42,11 +42,11 @@ export function eventSummary(event: HistoryEvent): string {
   const delay = num(payload.delay_seconds);
   if (delay !== null) parts.push(`${delay} s`);
   const timerKind = str(payload.timer_kind);
-  if (timerKind) parts.push(timerKind.replace(/_/g, ' '));
+  if (timerKind) parts.push(timerKind.replaceAll('_', ' '));
   const condition = str(payload.condition_key);
   if (condition) parts.push(condition);
   const outcome = str(payload.outcome);
-  if (outcome) parts.push(outcome.replace(/_/g, ' '));
+  if (outcome) parts.push(outcome.replaceAll('_', ' '));
   const exception = obj(payload.exception);
   const message = str(payload.message) ?? (exception ? str(exception.message) : null);
   if (message) parts.push(message);
@@ -142,7 +142,7 @@ export function timelineRows(activities: ActivityRecord[], timers: TimerView[]):
     if (!timer.scheduledAt) continue;
     rows.push({
       id: `timer-${timer.id}`,
-      label: `Timer${timer.kind ? ` (${timer.kind.replace(/_/g, ' ')})` : ''}`,
+      label: `Timer${timer.kind ? ` (${timer.kind.replaceAll('_', ' ')})` : ''}`,
       start: timer.scheduledAt,
       end: timer.closedAt,
       status: timer.status === 'fired' ? 'completed' : timer.status === 'cancelled' ? 'cancelled' : 'waiting',
@@ -192,7 +192,7 @@ export function runDiagnostics(input: {
     results.push({
       id: `finding-${code}-${index}`,
       severity,
-      title: (finding.summary ?? code).replace(/_/g, ' '),
+      title: (finding.summary ?? code).replaceAll('_', ' '),
       detail: finding.message ?? '',
     });
   }
@@ -203,7 +203,7 @@ export function runDiagnostics(input: {
       id: 'history-budget',
       severity: pressure === 'exceeded' || pressure === 'critical' ? 'bad' : 'warn',
       title: 'History budget pressure',
-      detail: `The run's history is ${pressure.replace(/_/g, ' ')} against the Server's history budget.`,
+      detail: `The run's history is ${pressure.replaceAll('_', ' ')} against the Server's history budget.`,
     });
   }
 

@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, useId } from 'vue';
+import TableRegion from '@/components/TableRegion.vue';
+import { vFocusable } from '@/lib/focusable';
 import { formatNumber, formatTimestamp } from '@/lib/format';
 
 /**
@@ -145,8 +147,8 @@ function onKey(event: KeyboardEvent): void {
       :viewBox="`0 0 ${WIDTH} ${HEIGHT}`"
       role="img"
       :aria-label="title"
+      v-focusable
       :aria-describedby="descriptionId"
-      tabindex="0"
       @pointermove="onPointer"
       @pointerleave="active = null"
       @keydown="onKey"
@@ -189,7 +191,7 @@ function onKey(event: KeyboardEvent): void {
     </svg>
     <details class="chart__table">
       <summary>Data table</summary>
-      <div class="table-region" role="region" :aria-label="`${title} data`" tabindex="0">
+      <TableRegion :label="`${title} data`">
         <table class="table table--compact">
           <thead>
             <tr>
@@ -204,7 +206,7 @@ function onKey(event: KeyboardEvent): void {
             </tr>
           </tbody>
         </table>
-      </div>
+      </TableRegion>
     </details>
   </figure>
 </template>
