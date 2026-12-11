@@ -684,7 +684,18 @@ where
         Ok(None)
     }
 
-    /// Explicit recovery of a worker-reported version-range blockage.
+    /// Explicit recovery of a worker-reported replay blockage: the original
+    /// failed task becomes ready again on the same run, as
+    /// `TaskRepair::recoverFailedReplayTask` does.
+    ///
+    /// A received signal or accepted update is not active work. It is
+    /// committed history the replacement worker replays, and usually the very
+    /// input the blocked task carried. Repair keeps its row and the task's
+    /// signal or update fields, so the repaired task delivers it, as
+    /// published PHP repairs it (Server #1685).
+    /// Repair never creates a task beside open work: `range_repair_wait`
+    /// still refuses any other ready or leased task and any pending or
+    /// running activity outside the qualified timer-won selection shape.
     async fn repair_replay_blocked(
         tx: &mut Transaction<'_, DB>,
         workflow_id: &str,
@@ -694,16 +705,9 @@ where
         codec: Arc<Semaphore>,
     ) -> Result<Value> {
         let run_id = DB::string(run, "id")?;
-        let signals = Self::scalar("SELECT COUNT(*) FROM workflow_signal_records WHERE workflow_run_id=$1 AND status='received'")
-            .bind(&run_id).fetch_one(&mut **tx).await?;
-        let updates = Self::scalar(
-            "SELECT COUNT(*) FROM workflow_updates WHERE workflow_run_id=$1 AND status='accepted'",
-        )
-        .bind(&run_id)
-        .fetch_one(&mut **tx)
-        .await?;
-        if signals != 0 || updates != 0 || Self::cancellation_request(run)?.is_some() {
-            // Message/cancellation repair needs its own shared contract.
+        if Self::cancellation_request(run)?.is_some() {
+            // Delivery of a cancellation request to a repaired task is not
+            // qualified. Native also refuses it on a waiting acknowledgement.
             return Err(refuse(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "development_workflow_task_repair_active_work_unqualified",

@@ -4844,7 +4844,9 @@ existing database transition lock; a losing member retains its original work
 and cannot overwrite the winner. Explicit range repair admits only the
 timer-won, unclaimed pending-activity shape, preserves its row/attempt and
 restores the blocked workflow task. Messages, cancellation, running activities,
-additional open work and unsupported groups remain refused. Native regressions
+additional open work and unsupported groups remain refused. Server #1685 later
+admitted a pending signal or accepted update, as published PHP repairs it: the
+restored task delivers it on the same run. The other refusals are unchanged. Native regressions
 cover actual HTTP transitions, two-node timer recovery, original-task repair,
 waiting replay, stale fencing and whole-batch rollback. The exact-source
 six-configuration qualification includes actual published-author native records.

@@ -971,6 +971,21 @@ successor. The repair closes the old turn at the recorded release and
 redispatches that same task so it can claim a new turn. The active cancellation
 deadline still applies.
 
+#### Recovering a replay-blocked run
+
+When a worker reports that it cannot replay a run's history, for example after
+a deployment changed a condition key or a recorded command, the workflow task
+stays failed. The run and its history are kept. Workers are not offered that
+task again until an operator repairs the run. Deploy a compatible worker first, then
+send `POST /api/workflows/{id}/repair`. Repair makes the same task ready again
+on the same run with a higher attempt number. A signal or update that arrived
+before the failure is kept, and the replacement worker receives and consumes it.
+
+Repair returns `422 development_workflow_task_repair_active_work_unqualified`
+and changes nothing when the run also has a cancellation request, another ready
+or leased task, or a pending or running activity. The one admitted activity is
+the unclaimed losing member of a selection that a timer has already won.
+
 #### Signal-with-start
 
 `POST /api/workflows/{id}/signal-with-start/{name}` starts the workflow or
