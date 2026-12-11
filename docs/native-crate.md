@@ -173,6 +173,14 @@ checks survivor readiness, starts a replacement, waits for the actual activity
 lease to expire and resumes work through the published PHP SDK. This is a
 bounded lease-recovery check, not full failure or performance qualification.
 
+The execution test binary opens its runtimes with a 600-second worker freshness
+window and workflow task lease (`DW_WORKER_STALE_AFTER_SECONDS` and
+`DW_WORKFLOW_TASK_TIMEOUT`), so an oversubscribed runner cannot outlast them in
+a test that is about something else. A value already set in the environment is
+kept. A test whose outcome depends on the Server's 30-second and 60-second
+defaults runs itself again in a child process that has those defaults
+(`server_windows` in `tests/execution.rs`).
+
 ## MySQL and MariaDB development execution
 
 The same limited HTTP state machine also has a typed SQLx MySQL adapter.

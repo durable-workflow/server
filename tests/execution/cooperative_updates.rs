@@ -354,6 +354,9 @@ async fn cooperative_updates_original_deadline_closes_update_after_cold_reopen()
 /// seconds ago is refused; native used a fixed 60 seconds and delivered.
 #[tokio::test]
 async fn cooperative_delivery_uses_the_configured_stale_window() {
+    if !server_windows("cooperative_updates::cooperative_delivery_uses_the_configured_stale_window") {
+        return;
+    }
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     let (_run, _update, _update_task, root) = pending(&database, &app).await;

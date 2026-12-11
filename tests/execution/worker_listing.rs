@@ -30,6 +30,9 @@ async fn ours(app: &Router, query: &str) -> Vec<Value> {
 
 #[tokio::test]
 async fn workers_are_listed_with_their_registration_and_heartbeat_facts() {
+    if !server_windows("worker_listing::workers_are_listed_with_their_registration_and_heartbeat_facts") {
+        return;
+    }
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -393,6 +396,9 @@ async fn a_replacement_registration_releases_the_activity_lease_at_once() {
 
 #[tokio::test]
 async fn a_workflow_task_lease_lasts_the_published_sixty_seconds() {
+    if !server_windows("worker_listing::a_workflow_task_lease_lasts_the_published_sixty_seconds") {
+        return;
+    }
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -566,6 +572,9 @@ async fn silent_registrations_expire_after_retention_and_pinned_builds_stay_visi
 
 #[tokio::test]
 async fn workers_report_optional_query_capacity_and_availability() {
+    if !server_windows("worker_listing::workers_report_optional_query_capacity_and_availability") {
+        return;
+    }
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
