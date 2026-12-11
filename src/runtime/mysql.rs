@@ -29,9 +29,10 @@ use std::{collections::BTreeMap, sync::OnceLock, time::Duration};
 /// use MySQL 27 / MariaDB 26. Grouped input requirements use MySQL 28 /
 /// MariaDB 27. SDK behavior flag activations use MySQL 29 / MariaDB 28, and
 /// UTC `DATETIME(6)` workflow run deadlines (server#1486) MySQL 30 / MariaDB 29.
-/// Namespace workflow deadline limits (server#1473) use MySQL 31 / MariaDB 30.
-pub const MYSQL_VERSION: i64 = 31;
-pub const MARIADB_VERSION: i64 = 30;
+/// Namespace workflow deadline limits (server#1473) use MySQL 31 / MariaDB 30,
+/// and Waterline sessions (server#1691) MySQL 32 / MariaDB 31.
+pub const MYSQL_VERSION: i64 = 32;
+pub const MARIADB_VERSION: i64 = 31;
 type Catalog = Vec<(String, String)>;
 const CHILD_SUMMARY_CHECKPOINT_SCHEMA: &str = include_str!("../../migrations/mysql/0021_child_summary_checkpoints.sql");
 const CHILD_SUMMARY_CALL_INDEX: &str = "CREATE INDEX dw_child_calls_run_status_sequence ON workflow_child_calls(parent_workflow_run_id,status,sequence);";
@@ -80,6 +81,27 @@ impl Flavor {
         static MARIA: OnceLock<Migrator> = OnceLock::new();
         let slot = match self { Self::MySql => &MYSQL, Self::MariaDb => &MARIA };
         slot.get_or_init(|| {
+            let previous = self.waterline_sessions_predecessor();
+            let step = self.step(previous.version).expect("Waterline sessions step");
+            let checkpoint_code = checkpoint_catalog::bootstrap_sql();
+            let relations = previous.sql.as_ref().strip_suffix(checkpoint_code)
+                .expect("compiled checkpoint code at the end of the bootstrap");
+            let sql = format!("{relations}\n{}\n{checkpoint_code}", step.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "));
+            let description = format!("{} and Waterline sessions", previous.description);
+            let mut migrations = Migrator::with_migrations(vec![Migration::new(
+                self.version(), description.into(), MigrationType::Simple,
+                AssertSqlSafe(sql).into_sql_str(), false,
+            )]);
+            migrations.set_locking(false);
+            migrations
+        })
+    }
+
+    fn waterline_sessions_predecessor(self) -> &'static Migration {
+        static MYSQL: OnceLock<Migrator> = OnceLock::new();
+        static MARIA: OnceLock<Migrator> = OnceLock::new();
+        let slot = match self { Self::MySql => &MYSQL, Self::MariaDb => &MARIA };
+        slot.get_or_init(|| {
             let previous = self.deadline_limits_predecessor();
             let step = self.step(previous.version).expect("namespace workflow deadline limits step");
             let checkpoint_code = checkpoint_catalog::bootstrap_sql();
@@ -88,12 +110,12 @@ impl Flavor {
             let sql = format!("{relations}\n{}\n{checkpoint_code}", step.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "));
             let description = format!("{} and namespace workflow deadline limits", previous.description);
             let mut migrations = Migrator::with_migrations(vec![Migration::new(
-                self.version(), description.into(), MigrationType::Simple,
+                match self { Self::MySql => 31, Self::MariaDb => 30 }, description.into(), MigrationType::Simple,
                 AssertSqlSafe(sql).into_sql_str(), false,
             )]);
             migrations.set_locking(false);
             migrations
-        })
+        }).iter().next().expect("retained MySQL namespace workflow deadline limits migration")
     }
 
     fn deadline_limits_predecessor(self) -> &'static Migration {
@@ -877,8 +899,8 @@ impl Flavor {
     }
     fn expected(self) -> Result<Catalog> {
         Ok(serde_json::from_str(&canonical(match self {
-            Self::MySql => include_str!("../../migrations/mysql/0031_catalog.json"),
-            Self::MariaDb => include_str!("../../migrations/mariadb/0030_catalog.json"),
+            Self::MySql => include_str!("../../migrations/mysql/0032_catalog.json"),
+            Self::MariaDb => include_str!("../../migrations/mariadb/0031_catalog.json"),
         }))?)
     }
     /// The single native migration, which a takeover records as applied.
@@ -984,6 +1006,8 @@ impl Flavor {
     static DISPATCH_MYSQL: OnceLock<Migration> = OnceLock::new();
     static DISPATCH_MARIADB: OnceLock<Migration> = OnceLock::new();
         match (self, version) {
+            (Self::MySql, 31) => Some((self.waterline_sessions_predecessor(), include_str!("../../migrations/mysql/0031_catalog.json"))),
+            (Self::MariaDb, 30) => Some((self.waterline_sessions_predecessor(), include_str!("../../migrations/mariadb/0030_catalog.json"))),
             (Self::MySql, 30) => Some((self.deadline_limits_predecessor(), include_str!("../../migrations/mysql/0030_catalog.json"))),
             (Self::MariaDb, 29) => Some((self.deadline_limits_predecessor(), include_str!("../../migrations/mariadb/0029_catalog.json"))),
             (Self::MySql, 29) => Some((self.wide_deadline_predecessor(), include_str!("../../migrations/mysql/0029_catalog.json"))),
@@ -1422,6 +1446,7 @@ impl Flavor {
     /// The step file that moves a native database from `version` to the next.
     fn step(self, version: i64) -> Option<&'static str> {
         match (self, version) {
+            (Self::MySql, 31) | (Self::MariaDb, 30) => Some(include_str!("../../migrations/mysql/0032_waterline_sessions.sql")),
             (Self::MySql, 30) | (Self::MariaDb, 29) => Some(include_str!("../../migrations/mysql/0031_namespace_workflow_deadline_limits.sql")),
             (Self::MySql, 29) | (Self::MariaDb, 28) => Some(include_str!("../../migrations/mysql/0030_utc_workflow_run_deadlines.sql")),
             (Self::MySql, 28) | (Self::MariaDb, 27) => Some(include_str!("../../migrations/mysql/0029_sdk_behavior_flag_activations.sql")),
@@ -1744,6 +1769,10 @@ pub(super) async fn ensure_group_input_requirements(connection: &mut MySqlConnec
 
 pub(super) async fn ensure_namespace_workflow_deadline_limits(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {
     ensure_native_table(connection, flavor, flavor.deadline_limits_predecessor().version, "dw_namespace_workflow_deadline_limits").await
+}
+
+pub(super) async fn ensure_waterline_sessions(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {
+    ensure_native_table(connection, flavor, flavor.waterline_sessions_predecessor().version, "dw_waterline_sessions").await
 }
 
 pub(super) async fn ensure_sdk_behavior_flag_activations(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {

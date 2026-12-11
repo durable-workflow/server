@@ -13,7 +13,7 @@ use sqlx::{
 
 use super::{Result, refuse};
 
-pub const VERSION: i64 = 29;
+pub const VERSION: i64 = 30;
 pub const CATALOG_QUERY: &str = include_str!("postgres-catalog.sql");
 type Catalog = Vec<(String, String, Json<Value>)>;
 
@@ -54,12 +54,27 @@ pub(super) const FIRST_TASK_CANDIDATES_SQL: &str = postgres_task_candidates_sql!
 fn migrator() -> &'static Migrator {
     static MIGRATOR: OnceLock<Migrator> = OnceLock::new();
     MIGRATOR.get_or_init(|| {
+        let previous = retained_v29_migrator().iter().next().expect("retained PostgreSQL migration");
+        let step = step(previous.version).expect("Waterline sessions step");
+        let sql = format!("{}\n{step}", previous.sql.as_ref());
+        let description = format!("{} and Waterline sessions", previous.description);
+        let mut migrations = Migrator::with_migrations(vec![Migration::new(
+            VERSION, description.into(), MigrationType::Simple, sqlx::AssertSqlSafe(sql).into_sql_str(), false,
+        )]);
+        migrations.set_locking(false);
+        migrations
+    })
+}
+
+fn retained_v29_migrator() -> &'static Migrator {
+    static MIGRATOR: OnceLock<Migrator> = OnceLock::new();
+    MIGRATOR.get_or_init(|| {
         let previous = retained_v28_migrator().iter().next().expect("retained PostgreSQL migration");
         let step = step(previous.version).expect("namespace workflow deadline limits step");
         let sql = format!("{}\n{step}", previous.sql.as_ref());
         let description = format!("{} and namespace workflow deadline limits", previous.description);
         let mut migrations = Migrator::with_migrations(vec![Migration::new(
-            VERSION, description.into(), MigrationType::Simple, sqlx::AssertSqlSafe(sql).into_sql_str(), false,
+            29, description.into(), MigrationType::Simple, sqlx::AssertSqlSafe(sql).into_sql_str(), false,
         )]);
         migrations.set_locking(false);
         migrations
@@ -492,6 +507,7 @@ fn earlier_migration(version: i64) -> Option<(&'static Migration, &'static str)>
     static V13: OnceLock<Migration> = OnceLock::new();
     static V14: OnceLock<Migration> = OnceLock::new();
     match version {
+        29 => retained_v29_migrator().iter().next().map(|migration| (migration, include_str!("../../migrations/postgres/0029_catalog.json"))),
         28 => retained_v28_migrator().iter().next().map(|migration| (migration, include_str!("../../migrations/postgres/0028_catalog.json"))),
         27 => retained_v27_migrator().iter().next().map(|migration| (migration, include_str!("../../migrations/postgres/0027_catalog.json"))),
         26 => retained_v26_migrator().iter().next().map(|migration| (migration, include_str!("../../migrations/postgres/0026_catalog.json"))),
@@ -705,6 +721,7 @@ fn earlier_migration(version: i64) -> Option<(&'static Migration, &'static str)>
 /// The step file that moves a native database from `version` to the next.
 fn step(version: i64) -> Option<&'static str> {
     match version {
+        29 => Some(include_str!("../../migrations/postgres/0030_waterline_sessions.sql")),
         28 => Some(include_str!("../../migrations/postgres/0029_namespace_workflow_deadline_limits.sql")),
         27 => Some(include_str!("../../migrations/postgres/0028_widen_workflow_deadline_durations.sql")),
         26 => Some(include_str!("../../migrations/postgres/0027_sdk_behavior_flag_activations.sql")),
@@ -765,7 +782,8 @@ pub(super) fn native_relations_sql() -> Result<String> {
                 "\n", include_str!("../../migrations/postgres/0026_group_input_requirements.sql"),
                 "\n", include_str!("../../migrations/postgres/0027_sdk_behavior_flag_activations.sql"),
                 "\n", include_str!("../../migrations/postgres/0028_widen_workflow_deadline_durations.sql"),
-                "\n", include_str!("../../migrations/postgres/0029_namespace_workflow_deadline_limits.sql")
+                "\n", include_str!("../../migrations/postgres/0029_namespace_workflow_deadline_limits.sql"),
+                "\n", include_str!("../../migrations/postgres/0030_waterline_sessions.sql")
         ),
     )
 }
@@ -929,7 +947,7 @@ pub(super) async fn verify(connection: &mut PgConnection) -> Result<()> {
     // from SQL text. It retains types, precision, defaults, indexes, foreign
     // keys and sequence ownership while excluding live rows/sequence values.
     let expected: Catalog =
-        serde_json::from_str(include_str!("../../migrations/postgres/0029_catalog.json"))?;
+        serde_json::from_str(include_str!("../../migrations/postgres/0030_catalog.json"))?;
     let actual = catalog(connection).await?;
     if actual != expected {
         return Err(refuse(

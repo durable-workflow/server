@@ -468,6 +468,7 @@ async fn finish(connection: &mut MySqlConnection, run: &Run<'_>) -> Result<()> {
     mysql::ensure_group_input_requirements(connection, run.flavor).await?;
     mysql::ensure_sdk_behavior_flag_activations(connection, run.flavor).await?;
     mysql::ensure_namespace_workflow_deadline_limits(connection, run.flavor).await?;
+    mysql::ensure_waterline_sessions(connection, run.flavor).await?;
     mysql::ensure_command_intents(connection, run.flavor).await?;
     mysql::ensure_dispatch_summary(connection, run.flavor).await?;
     mysql::ensure_external_storage_bindings(connection, run.flavor).await?;

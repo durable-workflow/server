@@ -636,6 +636,14 @@ pub const NATIVE_HONORED: &[Setting] = &[
     Setting { name: "DW_METRICS_TOKEN", legacy: None, disposition: Honored },
     // Server #1691: the read-only `viewer` credential.
     Setting { name: "DW_VIEWER_TOKEN", legacy: None, disposition: Honored },
+    // Server #1691: Waterline sessions and the cookie API mount.
+    Setting { name: "DW_WATERLINE_ENABLED", legacy: None, disposition: Honored },
+    Setting { name: "DW_WATERLINE_PATH", legacy: None, disposition: Honored },
+    Setting { name: "DW_WATERLINE_COOKIE_SECURE", legacy: None, disposition: Honored },
+    Setting { name: "DW_WATERLINE_SESSION_TTL_SECONDS", legacy: None, disposition: Honored },
+    Setting { name: "DW_WATERLINE_SESSION_IDLE_SECONDS", legacy: None, disposition: Honored },
+    Setting { name: "DW_WATERLINE_ENV_NAME", legacy: Some("WATERLINE_ENV_NAME"), disposition: Honored },
+    Setting { name: "DW_WATERLINE_ENV_COLOR", legacy: Some("WATERLINE_ENV_COLOR"), disposition: Honored },
     Setting { name: "DW_V2_LIMIT_HISTORY_TRANSACTION_ROWS", legacy: Some("WORKFLOW_V2_LIMIT_HISTORY_TRANSACTION_ROWS"), disposition: Honored },
 ];
 
@@ -1304,5 +1312,23 @@ mod tests {
         let mut clean = environment(&[("DW_AUTH_TOKEN", "token")]);
         clean.insert("DW_ENV_AUDIT_STRICT".into(), "1".into());
         assert_eq!(audit(&clean).refusal(), None);
+    }
+
+    /// Server #1691: strict mode starts with every Waterline setting and the
+    /// viewer credential set.
+    #[test]
+    fn strict_mode_accepts_the_waterline_settings() {
+        let mut waterline = environment(&[("DW_AUTH_TOKEN", "token"), ("DW_VIEWER_TOKEN", "viewer"),
+            ("DW_WATERLINE_ENABLED", "true"), ("DW_WATERLINE_PATH", "/waterline"), ("DW_WATERLINE_COOKIE_SECURE", "false"),
+            ("DW_WATERLINE_SESSION_TTL_SECONDS", "3600"), ("DW_WATERLINE_SESSION_IDLE_SECONDS", "600"),
+            ("DW_WATERLINE_ENV_NAME", "production"), ("DW_WATERLINE_ENV_COLOR", "red")]);
+        waterline.insert("DW_ENV_AUDIT_STRICT".into(), "1".into());
+        let report = audit(&waterline);
+        assert_eq!((report.warnings.as_slice(), report.refusal()), (&[] as &[String], None));
+        // Waterline's own names still work, with a rename warning.
+        let mut legacy = environment(&[("DW_AUTH_TOKEN", "token"), ("WATERLINE_ENV_NAME", "production")]);
+        legacy.insert("DW_ENV_AUDIT_STRICT".into(), "1".into());
+        let report = audit(&legacy);
+        assert!(report.warnings.iter().any(|warning| warning.contains("rename to DW_WATERLINE_ENV_NAME")), "{:?}", report.warnings);
     }
 }

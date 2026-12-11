@@ -2599,6 +2599,115 @@ and non-secret claims supplied by the provider. When `DW_AUTH_PROVIDER` is set,
 `/api/ready` verifies that the class resolves and implements `AuthProvider`;
 built-in token or signature credentials are not required for readiness.
 
+### Waterline sessions
+
+The native Server can serve Waterline, the operator UI, from its own port.
+This build has the sign-in sessions and the cookie-authenticated API that the
+UI uses; it does not embed the UI itself yet. Waterline is off by default:
+
+```env
+DW_WATERLINE_ENABLED=true
+# Optional. An absolute path with no trailing slash; not under /api or /metrics.
+DW_WATERLINE_PATH=/waterline
+```
+
+While `DW_WATERLINE_ENABLED` is off, nothing under the path exists: those
+requests are ordinary unknown `/api`-style routes. With it on:
+
+| Request | Answer |
+|---------|--------|
+| `POST {path}/session` | Signs in. The JSON body is `{"token":"..."}`, optionally with `"namespace":"..."` and `"access":"read"`. Returns `201`, the session document and the session cookie. |
+| `GET {path}/session` | The session document, or `401` with `reason: "session_required"`. |
+| `DELETE {path}/session` | Signs out. Returns `204` and clears the cookie, also when there is no live session. |
+| `{path}/api/*` | The same handler as `/api/*`, authenticated by the session cookie. |
+| `GET {path}/` and other UI paths | `503` with a plain-text "this build has no UI" body. |
+
+Sign in with a `viewer`, `operator` or `admin` token, a runtime credential with
+one of those roles, or `DW_AUTH_TOKEN`. Worker and metrics credentials cannot
+sign in. An unknown token gets `401` with `reason: "unauthorized"`. A worker
+or metrics token gets `403` with `reason: "role_not_permitted_for_ui"`; it
+counts as a failed sign-in too. After 10 failed sign-ins from one
+client address within 5 minutes, every sign-in from that address is refused
+with `429`, `reason: "too_many_sign_in_attempts"` and `Retry-After`, until the
+window ends. The limit is kept in memory on each node. The token is never
+logged, stored or returned. `"access":"read"` signs in as a `viewer` whatever
+the token's own role is.
+
+`namespace` is the namespace the session acts in when a request names none.
+It defaults to a runtime credential's tenant, else `default`. A namespace
+outside a tenant-bound credential's tenant gets `403` with
+`reason: "namespace_not_permitted"`, and one that is not registered gets `404`
+with `reason: "namespace_not_found"`.
+
+The session document has this shape:
+
+```json
+{
+  "principal": {"subject": "role:operator", "roles": ["operator"], "tenant": null, "method": "token"},
+  "session": {"access": "write", "created_at": "2026-12-11T09:00:00.000Z",
+              "expires_at": "2026-12-11T17:00:00.000Z", "idle_expires_at": "2026-12-11T09:30:00.000Z",
+              "idle_timeout_seconds": 1800},
+  "csrf_token": "...",
+  "namespace": {"current": "default", "fixed": false},
+  "capabilities": {"read_workflows": true, "query": true, "write_workflows": true,
+                   "read_system_health": true, "read_dashboard": true, "read_workers": true,
+                   "manage_schedules": true, "pause_activity_dispatch": true,
+                   "read_service_catalog": true, "read_version_usage": true, "admin": false},
+  "server": {"version": "3.52.0", "build": "release"},
+  "ui": {"base_path": "/waterline", "api_base_path": "/waterline/api", "csrf_header": "X-DW-CSRF-Token",
+         "environment": {"name": "production", "color": "red"}}
+}
+```
+
+Each capability is the answer the role checks give for that kind of request
+in the current namespace. `namespace.fixed` is `true` for a runtime credential
+bound to one tenant. `server.build` is `release` for a published image.
+`ui.environment` is the badge set by `DW_WATERLINE_ENV_NAME` and
+`DW_WATERLINE_ENV_COLOR` (`blue`, `green`, `orange`, `purple`, `red`, `yellow`
+or `neutral`, the default), or `null`. Waterline's own `WATERLINE_ENV_NAME`
+and `WATERLINE_ENV_COLOR` are still read when the `DW_` names are unset, with
+a deprecation warning.
+
+The cookie is `dw_waterline_session`, with `HttpOnly`, `SameSite=Strict`,
+`Path={path}` and `Secure`. Set `DW_WATERLINE_COOKIE_SECURE=false` only when
+browsers reach the Server over plain HTTP, such as on a development machine.
+Its value is 256 random bits. The database stores only the value's SHA-256
+hash in `dw_waterline_sessions`, with the role, the subject and the session's
+times, so a copy of the database cannot be used to sign in. Signing in again
+from the same browser issues a new id and ends the old session.
+
+A session ends at whichever comes first:
+
+- `DW_WATERLINE_SESSION_TTL_SECONDS` after sign-in (default 28800, from 300 to
+  86400).
+- `DW_WATERLINE_SESSION_IDLE_SECONDS` without a request (default 1800 or the
+  lifetime, whichever is shorter, from 60 up to the lifetime).
+- Sign-out.
+- A change to the credential that signed in: a new value for its role token, a
+  rotated, revoked or expired runtime credential, or a new `DW_AUTH_TOKEN`,
+  which ends every session.
+
+The maintenance loop deletes ended sessions once a minute. At most 50 sessions
+are kept for one credential; signing in past that ends the oldest.
+
+Requests on `{path}/api/*` pass the same role, tenant, namespace,
+control-plane version and admission checks as `/api/*`, using the session's
+principal. Send `X-Durable-Workflow-Control-Plane-Version` as on `/api/*`.
+A request without `X-Namespace` (or a `namespace` query parameter) acts in the
+session's namespace; a tenant-bound credential is refused any other. Every request other than `GET`, `HEAD` and `OPTIONS`, and
+`DELETE {path}/session`, must send the session's `csrf_token` in
+`X-DW-CSRF-Token`, or it is refused with `403` and
+`reason: "csrf_token_mismatch"`. A browser request marked
+`Sec-Fetch-Site` other than `same-origin` that signs in or changes anything is
+refused with `403` and `reason: "cross_site_request"`. Sign-in accepts only
+`application/json`.
+
+The cookie mount refuses an `Authorization` header with `400` and
+`reason: "authorization_header_not_accepted"`, so a request never carries two
+credentials. Send bearer tokens to `/api/*`, which never reads the cookie and
+is unchanged. The mount does not serve the worker protocol:
+`{path}/api/worker/*` is `404`.
+
 ## Deployment
 
 ### Docker
@@ -3119,6 +3228,13 @@ compatibility checks. The Native startup audit classifies each setting.
 | `DW_HTTP_ACCESS_LOG` | `false` | Native only. Set to `true` or `1` to write request timing JSON to stderr. |
 | `DW_HTTP_BODY_READ_TIMEOUT_SECONDS` | `60` | Native only. Seconds a request body may take to arrive in full. A slower body is refused with `408 request_body_timeout` and the connection is closed. External payload uploads keep their own transfer deadline. |
 | `DW_VIEWER_TOKEN` | (unset) | Native only. Bearer token for the read-only `viewer` role: operator reads, `GET /api/system/*`, cluster discovery and workflow queries. Must differ from every other token. |
+| `DW_WATERLINE_ENABLED` | `false` | Native only. Serve [Waterline sessions](#waterline-sessions) and the cookie-authenticated API under `DW_WATERLINE_PATH`. This build has no UI. |
+| `DW_WATERLINE_PATH` | `/waterline` | Native only. Absolute base path for Waterline, with no trailing slash, not under `/api` or `/metrics`. |
+| `DW_WATERLINE_COOKIE_SECURE` | `true` | Native only. Set `false` to drop `Secure` from the session cookie when browsers use plain HTTP. |
+| `DW_WATERLINE_SESSION_TTL_SECONDS` | `28800` | Native only. Absolute session lifetime, from 300 to 86400 seconds. |
+| `DW_WATERLINE_ENV_NAME` | (unset) | Native only. Environment badge name shown by Waterline, at most 64 characters. Replaces `WATERLINE_ENV_NAME`, which is still read when this is unset. |
+| `DW_WATERLINE_ENV_COLOR` | `neutral` | Native only. Badge color: `blue`, `green`, `orange`, `purple`, `red`, `yellow` or `neutral`. Needs `DW_WATERLINE_ENV_NAME`. Replaces `WATERLINE_ENV_COLOR`. |
+| `DW_WATERLINE_SESSION_IDLE_SECONDS` | `1800` | Native only. Idle timeout, from 60 seconds up to the lifetime; defaults to the lifetime when that is shorter. |
 | `DW_PRINCIPAL_TOKENS` | (unset) | Not supported by native. Native refuses to start unless it is unset or empty; use runtime credentials for named principals. |
 | `DW_RUNTIME_CREDENTIALS_ENABLED` | `false` | Enable durable, namespace-bound operator and worker credentials managed through the admin API. |
 | `DW_WORKER_SIGNATURE_KEY` | (unset) | Role-scoped HMAC key for worker registration, deregistration, polling, heartbeat, and completion. |

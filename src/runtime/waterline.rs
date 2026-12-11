@@ -1,0 +1,806 @@
+//! Waterline in the Server (server#1691): sign-in sessions and the
+//! cookie-authenticated API mount under `DW_WATERLINE_PATH`.
+//!
+//! With `DW_WATERLINE_ENABLED` off (the default) nothing here is mounted and
+//! every path under the base path is an ordinary unknown route. With it on:
+//!
+//! - `POST {base}/session` exchanges a Server token for an `HttpOnly`,
+//!   `SameSite=Strict` session cookie scoped to the base path. `GET` reads the
+//!   session, and `DELETE` signs out.
+//! - `{base}/api/*` reaches the same handlers as `/api/*`, authenticated by
+//!   that cookie instead of a bearer token, with the same role, namespace,
+//!   control-plane version and storage admission checks. A request that sends
+//!   an `Authorization` header there is refused, so one request never carries
+//!   two credentials. `/api/*` itself never reads the cookie.
+//! - Every other request under the base path is answered by the UI, which
+//!   this build does not embed yet (`503`).
+//!
+//! A session never stores or logs the token. Each request through the mount
+//! re-checks the credential behind the session: a changed role token, or a
+//! rotated, revoked or expired runtime credential, ends it.
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Json, Router,
+    extract::{ConnectInfo, Request},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::{TimeZone, Utc};
+use hmac::{Hmac, KeyInit, Mac};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tower::ServiceExt;
+
+use super::{
+    Runtime,
+    http::{Credential, authenticate, route_roles},
+    runtime_credentials::Principal,
+    waterline_sessions::SessionRecord,
+};
+
+/// The session cookie's name.
+pub const COOKIE: &str = "dw_waterline_session";
+/// The header that carries the session's CSRF token on every mutating request.
+pub const CSRF_HEADER: &str = "x-dw-csrf-token";
+pub const DEFAULT_PATH: &str = "/waterline";
+pub const DEFAULT_SESSION_TTL_SECONDS: i64 = 28_800;
+pub const MAX_SESSION_TTL_SECONDS: i64 = 86_400;
+pub const MIN_SESSION_TTL_SECONDS: i64 = 300;
+pub const DEFAULT_SESSION_IDLE_SECONDS: i64 = 1_800;
+pub const MIN_SESSION_IDLE_SECONDS: i64 = 60;
+/// Failed sign-ins one client may make in `SIGN_IN_WINDOW` before every
+/// attempt from it is refused until the window ends.
+const SIGN_IN_FAILURES: u32 = 10;
+const SIGN_IN_WINDOW: Duration = Duration::from_secs(300);
+/// Clients the sign-in limiter tracks; past it, untracked clients share one
+/// entry, which still bounds attempts.
+const SIGN_IN_CLIENTS: usize = 10_000;
+const SIGN_IN_BODY_BYTES: usize = 16 * 1024;
+/// A session's idle expiry moves at most this often, so reads do not write
+/// the session row on every request.
+const TOUCH_INTERVAL_MS: i64 = 60_000;
+/// How often the maintenance loop deletes ended sessions.
+pub(super) const SESSION_SWEEP_INTERVAL_SECONDS: u64 = 60;
+/// Roles that may sign in. Worker and metrics credentials cannot.
+const UI_ROLES: [&str; 3] = ["viewer", "operator", "admin"];
+/// `DW_WATERLINE_ENV_COLOR` values, the badge colors the UI draws.
+pub const ENVIRONMENT_COLORS: [&str; 7] = ["blue", "green", "orange", "purple", "red", "yellow", "neutral"];
+const ENVIRONMENT_NAME_CHARS: usize = 64;
+
+/// `DW_WATERLINE_ENV_NAME` and `DW_WATERLINE_ENV_COLOR`: the environment
+/// badge the UI shows, such as a red "production".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaterlineEnvironment {
+    pub name: String,
+    pub color: String,
+}
+
+/// `DW_WATERLINE_*`: whether the UI is served, where, and its sessions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaterlineSettings {
+    /// `DW_WATERLINE_PATH`: an absolute path with no trailing slash.
+    pub base_path: String,
+    /// `DW_WATERLINE_COOKIE_SECURE`: whether the cookie carries `Secure`.
+    pub cookie_secure: bool,
+    /// `DW_WATERLINE_SESSION_TTL_SECONDS`: a session's absolute lifetime.
+    pub session_ttl_seconds: i64,
+    /// `DW_WATERLINE_SESSION_IDLE_SECONDS`: how long a session may go unused.
+    pub session_idle_seconds: i64,
+    /// `DW_WATERLINE_ENV_NAME` / `DW_WATERLINE_ENV_COLOR`, or `None`.
+    pub environment: Option<WaterlineEnvironment>,
+}
+
+impl WaterlineSettings {
+    /// The defaults under `base_path`, which must be a valid base path.
+    pub fn new(base_path: &str) -> Result<Self, String> {
+        Ok(Self {
+            base_path: base_path_setting(base_path)?,
+            cookie_secure: true,
+            session_ttl_seconds: DEFAULT_SESSION_TTL_SECONDS,
+            session_idle_seconds: DEFAULT_SESSION_IDLE_SECONDS,
+            environment: None,
+        })
+    }
+
+    /// The settings from the environment, or `None` while
+    /// `DW_WATERLINE_ENABLED` is off.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
+        if !flag(&lookup, "DW_WATERLINE_ENABLED", false)? {
+            return Ok(None);
+        }
+        let mut settings = Self::new(lookup("DW_WATERLINE_PATH").as_deref().unwrap_or(DEFAULT_PATH))?;
+        settings.cookie_secure = flag(&lookup, "DW_WATERLINE_COOKIE_SECURE", true)?;
+        settings.session_ttl_seconds = seconds(&lookup, "DW_WATERLINE_SESSION_TTL_SECONDS", DEFAULT_SESSION_TTL_SECONDS,
+            MIN_SESSION_TTL_SECONDS, MAX_SESSION_TTL_SECONDS)?;
+        settings.session_idle_seconds = seconds(&lookup, "DW_WATERLINE_SESSION_IDLE_SECONDS",
+            DEFAULT_SESSION_IDLE_SECONDS.min(settings.session_ttl_seconds), MIN_SESSION_IDLE_SECONDS, settings.session_ttl_seconds)?;
+        settings.environment = environment(&lookup)?;
+        Ok(Some(settings))
+    }
+}
+
+fn environment(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<WaterlineEnvironment>, String> {
+    // Waterline's own `WATERLINE_ENV_*` names are honored, deprecated, when
+    // the `DW_` name is unset; the environment audit warns about them.
+    let read = |name: &str, legacy: &str| lookup(name).or_else(|| lookup(legacy));
+    let name = read("DW_WATERLINE_ENV_NAME", "WATERLINE_ENV_NAME").map(|name| name.trim().to_owned()).filter(|name| !name.is_empty());
+    let color = read("DW_WATERLINE_ENV_COLOR", "WATERLINE_ENV_COLOR").map(|color| color.trim().to_ascii_lowercase()).filter(|color| !color.is_empty());
+    let Some(name) = name else {
+        return match color {
+            Some(_) => Err("DW_WATERLINE_ENV_COLOR needs DW_WATERLINE_ENV_NAME".to_owned()),
+            None => Ok(None),
+        };
+    };
+    if name.chars().count() > ENVIRONMENT_NAME_CHARS || name.chars().any(char::is_control) {
+        return Err(format!("DW_WATERLINE_ENV_NAME must be at most {ENVIRONMENT_NAME_CHARS} characters, without control characters"));
+    }
+    let color = color.unwrap_or_else(|| "neutral".to_owned());
+    if !ENVIRONMENT_COLORS.contains(&color.as_str()) {
+        return Err(format!("DW_WATERLINE_ENV_COLOR must be one of {}", ENVIRONMENT_COLORS.join(", ")));
+    }
+    Ok(Some(WaterlineEnvironment { name, color }))
+}
+
+fn flag(lookup: &impl Fn(&str) -> Option<String>, name: &str, default: bool) -> Result<bool, String> {
+    match lookup(name).as_deref().map(str::trim) {
+        None | Some("") => Ok(default),
+        Some("true" | "1") => Ok(true),
+        Some("false" | "0") => Ok(false),
+        Some(_) => Err(format!("{name} must be true, false, 1 or 0")),
+    }
+}
+
+fn seconds(lookup: &impl Fn(&str) -> Option<String>, name: &str, default: i64, min: i64, max: i64) -> Result<i64, String> {
+    match lookup(name).as_deref().map(str::trim) {
+        None | Some("") => Ok(default),
+        Some(value) => value.parse::<i64>().ok().filter(|value| (min..=max).contains(value))
+            .ok_or_else(|| format!("{name} must be a whole number of seconds from {min} to {max}")),
+    }
+}
+
+/// A base path is absolute, has no trailing slash, and is made of URL-safe
+/// segments. It may not shadow `/api` or `/metrics`.
+fn base_path_setting(path: &str) -> Result<String, String> {
+    let refused = |why: &str| Err(format!("DW_WATERLINE_PATH must be an absolute path such as {DEFAULT_PATH}: {why}"));
+    let Some(rest) = path.strip_prefix('/') else {
+        return refused("it must start with /");
+    };
+    if rest.is_empty() || path.len() > 128 {
+        return refused("it must name 1 to 127 characters after the leading /");
+    }
+    let segments: Vec<&str> = rest.split('/').collect();
+    if segments.iter().any(|segment| segment.is_empty() || *segment == "." || *segment == "..") {
+        return refused("it may not have empty, '.' or '..' segments or a trailing /");
+    }
+    if !rest.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte)) {
+        return refused("it may use only letters, digits, '-', '.', '_', '~' and '/'");
+    }
+    if matches!(segments[0].to_ascii_lowercase().as_str(), "api" | "metrics") {
+        return refused("it may not start with /api or /metrics");
+    }
+    Ok(path.to_owned())
+}
+
+/// Failed sign-ins per client address, in fixed windows.
+#[derive(Default)]
+struct SignInLimiter {
+    clients: Mutex<HashMap<String, (Instant, u32)>>,
+}
+
+impl SignInLimiter {
+    /// Seconds until `client` may try again, while it is limited.
+    fn retry_after(&self, client: &str) -> Option<u64> {
+        let clients = self.clients.lock().unwrap();
+        let (started, failures) = clients.get(client)?;
+        let remaining = SIGN_IN_WINDOW.checked_sub(started.elapsed())?;
+        (*failures >= SIGN_IN_FAILURES).then(|| remaining.as_secs().max(1))
+    }
+
+    fn failed(&self, client: &str) {
+        let mut clients = self.clients.lock().unwrap();
+        if clients.len() >= SIGN_IN_CLIENTS && !clients.contains_key(client) {
+            clients.retain(|_, (started, _)| started.elapsed() < SIGN_IN_WINDOW);
+        }
+        let key = if clients.len() >= SIGN_IN_CLIENTS && !clients.contains_key(client) { "overflow" } else { client };
+        let entry = clients.entry(key.to_owned()).or_insert((Instant::now(), 0));
+        if entry.0.elapsed() >= SIGN_IN_WINDOW {
+            *entry = (Instant::now(), 0);
+        }
+        entry.1 = entry.1.saturating_add(1);
+    }
+
+    fn succeeded(&self, client: &str) {
+        self.clients.lock().unwrap().remove(client);
+    }
+}
+
+struct Front {
+    runtime: Runtime,
+    settings: WaterlineSettings,
+    api: Router,
+    limiter: SignInLimiter,
+}
+
+/// The API router behind the Waterline front when it is enabled; else the
+/// API router unchanged.
+pub(super) fn mount(api: Router, runtime: Runtime) -> Router {
+    let Some(settings) = runtime.waterline.clone() else {
+        return api;
+    };
+    let front = Arc::new(Front { runtime, settings: (*settings).clone(), api, limiter: SignInLimiter::default() });
+    Router::new().fallback(move |request: Request| {
+        let front = front.clone();
+        async move { front.serve(request).await }
+    })
+}
+
+/// The principal a session authenticated, for `guard` (server#1691). Only
+/// the Waterline front inserts it, after it has checked the session.
+#[derive(Clone)]
+pub(super) struct SessionPrincipal(pub(super) Principal);
+
+impl Front {
+    async fn serve(&self, request: Request) -> Response {
+        let base = self.settings.base_path.as_str();
+        let path = request.uri().path();
+        let Some(rest) = path.strip_prefix(base).filter(|rest| rest.is_empty() || rest.starts_with('/')) else {
+            return self.api.clone().oneshot(request).await.unwrap_or_else(|never| match never {});
+        };
+        let mut response = if rest == "/session" {
+            match *request.method() {
+                Method::POST => self.sign_in(request).await,
+                Method::GET | Method::HEAD => self.show(request).await,
+                Method::DELETE => self.sign_out(request).await,
+                _ => {
+                    let mut response = refusal(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed", "Use GET, POST or DELETE.");
+                    response.headers_mut().insert(header::ALLOW, HeaderValue::from_static("GET, HEAD, POST, DELETE"));
+                    response
+                }
+            }
+        } else if rest.starts_with("/api/") {
+            let suffix = rest.to_owned();
+            self.through_mount(request, &suffix).await
+        } else if matches!(*request.method(), Method::GET | Method::HEAD) {
+            no_ui()
+        } else {
+            refusal(StatusCode::NOT_FOUND, "not_found", "No Waterline route matches this request.")
+        };
+        response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response
+    }
+
+    /// `POST {base}/session`.
+    async fn sign_in(&self, request: Request) -> Response {
+        if !same_site(request.headers()) {
+            return cross_site();
+        }
+        let json_body = request.headers().get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.split(';').next().is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json")));
+        if !json_body {
+            return refusal(StatusCode::UNSUPPORTED_MEDIA_TYPE, "json_required", "Send the sign-in request as application/json.");
+        }
+        let client = request.extensions().get::<ConnectInfo<SocketAddr>>()
+            .map_or_else(|| "unknown".to_owned(), |ConnectInfo(address)| address.ip().to_string());
+        if let Some(seconds) = self.limiter.retry_after(&client) {
+            let mut response = (StatusCode::TOO_MANY_REQUESTS, Json(json!({"reason":"too_many_sign_in_attempts",
+                "message":"Too many failed sign-in attempts. Wait, then sign in again.","retry_after_seconds":seconds}))).into_response();
+            response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+            return response;
+        }
+        let previous = session_id(request.headers()).map(|id| hash(&id));
+        let Ok(bytes) = axum::body::to_bytes(request.into_body(), SIGN_IN_BODY_BYTES).await else {
+            return refusal(StatusCode::PAYLOAD_TOO_LARGE, "sign_in_request_too_large", "The sign-in request is too large.");
+        };
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        let access = match body.get("access").map(Value::as_str) {
+            None | Some(Some("write")) => "write",
+            Some(Some("read")) => "read",
+            Some(_) => return refusal(StatusCode::UNPROCESSABLE_ENTITY, "invalid_sign_in_request", "access must be \"read\" or \"write\"."),
+        };
+        let token = body.get("token").and_then(Value::as_str).filter(|token| !token.is_empty() && token.len() <= 4096);
+        if token.is_none() && !self.runtime.auth.anonymous {
+            return refusal(StatusCode::UNPROCESSABLE_ENTITY, "invalid_sign_in_request", "Send the Server token as a non-empty \"token\" string.");
+        }
+        let requested_namespace = match body.get("namespace") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(namespace)) if !namespace.trim().is_empty() && namespace.len() <= 128 => Some(namespace.trim().to_lowercase()),
+            Some(_) => return refusal(StatusCode::UNPROCESSABLE_ENTITY, "invalid_sign_in_request", "namespace must be a namespace name."),
+        };
+        let authenticated = match authenticate(&self.runtime, token).await {
+            Ok(authenticated) => authenticated,
+            Err(error) => return storage_failure(error),
+        };
+        let Some((principal, credential)) = authenticated else {
+            self.limiter.failed(&client);
+            return refusal(StatusCode::UNAUTHORIZED, "unauthorized", "The token is not valid.");
+        };
+        // A worker or metrics token is real, and /api/* already tells its
+        // holder so; it still counts as a failed sign-in.
+        if !may_sign_in(&principal) {
+            self.limiter.failed(&client);
+            return refusal(StatusCode::FORBIDDEN, "role_not_permitted_for_ui",
+                "This token's role cannot sign in to Waterline. Sign in with a viewer, operator or admin token.");
+        }
+        // The namespace the session acts in when a request names none: the
+        // requested one, else the credential's tenant, else `default`.
+        let namespace = requested_namespace.clone()
+            .or_else(|| principal.visible_tenant())
+            .unwrap_or_else(|| "default".to_owned());
+        if !principal.allows(&UI_ROLES, &namespace, None, false) {
+            return refusal(StatusCode::FORBIDDEN, "namespace_not_permitted", "This token cannot act in that namespace.");
+        }
+        if requested_namespace.is_some() {
+            match self.runtime.namespace_exists(&namespace).await {
+                Ok(true) => {}
+                Ok(false) => return refusal(StatusCode::NOT_FOUND, "namespace_not_found", "That namespace is not registered."),
+                Err(error) => return storage_failure(error),
+            }
+        }
+        self.limiter.succeeded(&client);
+        let id = new_session_id();
+        let now = Utc::now().timestamp_millis();
+        let (credential_kind, credential_ref) = match credential {
+            Credential::Role(role) => (format!("role:{role}"), None),
+            Credential::Legacy => ("legacy".to_owned(), None),
+            Credential::Runtime => ("runtime".to_owned(), token.map(super::runtime_credentials::token_hash)),
+            Credential::Anonymous => ("anonymous".to_owned(), None),
+            // `may_sign_in` refused the metrics role above.
+            Credential::Metrics => unreachable!("metrics credentials cannot sign in"),
+        };
+        let record = SessionRecord {
+            id_hash: hash(&id),
+            credential_kind,
+            credential_ref,
+            token_fingerprint: self.fingerprint(token.unwrap_or("")),
+            principal: json!({"subject":principal.subject,"roles":principal.roles,"method":principal.method,"tenant":principal.tenant}),
+            access: access.to_owned(),
+            namespace,
+            created_at: now,
+            last_seen_at: now,
+            idle_expires_at: now + self.settings.session_idle_seconds * 1000,
+            expires_at: now + self.settings.session_ttl_seconds * 1000,
+        };
+        if let Err(error) = self.runtime.create_waterline_session(&record, previous.as_deref()).await {
+            return storage_failure(error);
+        }
+        let principal = scoped(principal, access);
+        let mut response = (StatusCode::CREATED, Json(self.document(&id, &record, &principal))).into_response();
+        response.headers_mut().insert(header::SET_COOKIE, self.cookie(&id));
+        response
+    }
+
+    /// `GET {base}/session`: who the session is and what it may do.
+    async fn show(&self, request: Request) -> Response {
+        match self.session(request.headers()).await {
+            Ok(Some((id, record, principal))) => Json(self.document(&id, &record, &principal)).into_response(),
+            Ok(None) => self.session_required(),
+            Err(response) => response,
+        }
+    }
+
+    /// `DELETE {base}/session`: signs out. Signing out of a session that has
+    /// already ended succeeds too.
+    async fn sign_out(&self, request: Request) -> Response {
+        let Some(id) = session_id(request.headers()) else {
+            return self.signed_out();
+        };
+        let found = match self.runtime.waterline_session(&hash(&id), Utc::now().timestamp_millis()).await {
+            Ok(found) => found,
+            Err(error) => return storage_failure(error),
+        };
+        if found.is_some() {
+            if let Some(refused) = csrf_refusal(request.headers(), &id) {
+                return refused;
+            }
+            if let Err(error) = self.runtime.delete_waterline_session(&hash(&id)).await {
+                return storage_failure(error);
+            }
+        }
+        self.signed_out()
+    }
+
+    /// `{base}/api/*`: the `/api/*` request, authenticated by the session.
+    async fn through_mount(&self, mut request: Request, suffix: &str) -> Response {
+        if request.headers().contains_key(header::AUTHORIZATION) {
+            return refusal(StatusCode::BAD_REQUEST, "authorization_header_not_accepted",
+                "The Waterline API authenticates with the session cookie. Send bearer tokens to /api/* instead.");
+        }
+        // The worker protocol is for SDK workers with bearer tokens; a
+        // browser session never polls or completes tasks.
+        if suffix.starts_with("/api/worker/") {
+            return refusal(StatusCode::NOT_FOUND, "not_found", "The worker protocol is not served on the Waterline API.");
+        }
+        let (id, record, principal) = match self.session(request.headers()).await {
+            Ok(Some(session)) => session,
+            Ok(None) => return self.session_required(),
+            Err(response) => return response,
+        };
+        if !matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS)
+            && let Some(refused) = csrf_refusal(request.headers(), &id)
+        {
+            return refused;
+        }
+        let target = match request.uri().query() {
+            Some(query) => format!("{suffix}?{query}"),
+            None => suffix.to_owned(),
+        };
+        let Ok(uri) = target.parse::<Uri>() else {
+            return refusal(StatusCode::BAD_REQUEST, "invalid_request_target", "The request target is not valid.");
+        };
+        *request.uri_mut() = uri;
+        // A request that names no namespace acts in the session's.
+        let names_namespace = request.headers().contains_key("x-namespace")
+            || request.uri().query().is_some_and(|query| query.split('&').any(|pair| pair.split('=').next() == Some("namespace")));
+        if !names_namespace && let Ok(value) = HeaderValue::from_str(&record.namespace) {
+            request.headers_mut().insert("x-namespace", value);
+        }
+        // Handlers see the session's principal, never its cookie.
+        request.headers_mut().remove(header::COOKIE);
+        request.extensions_mut().insert(SessionPrincipal(principal));
+        self.api.clone().oneshot(request).await.unwrap_or_else(|never| match never {})
+    }
+
+    /// The live session the request's cookie names, with the principal it
+    /// may act as now. `Ok(None)` when there is none.
+    async fn session(&self, headers: &HeaderMap) -> Result<Option<(String, SessionRecord, Principal)>, Response> {
+        let Some(id) = session_id(headers) else {
+            return Ok(None);
+        };
+        let now = Utc::now().timestamp_millis();
+        let id_hash = hash(&id);
+        let Some(record) = self.runtime.waterline_session(&id_hash, now).await.map_err(storage_failure)? else {
+            return Ok(None);
+        };
+        let Some(principal) = self.current_principal(&record).await.map_err(storage_failure)? else {
+            // The credential behind the session changed or ended.
+            self.runtime.delete_waterline_session(&id_hash).await.map_err(storage_failure)?;
+            return Ok(None);
+        };
+        let mut record = record;
+        if now - record.last_seen_at >= TOUCH_INTERVAL_MS {
+            let idle_expires_at = (now + self.settings.session_idle_seconds * 1000).min(record.expires_at);
+            self.runtime.touch_waterline_session(&id_hash, now, idle_expires_at).await.map_err(storage_failure)?;
+            record.last_seen_at = now;
+            record.idle_expires_at = idle_expires_at;
+        }
+        Ok(Some((id, record.clone(), scoped(principal, &record.access))))
+    }
+
+    /// The principal the session's credential authenticates as now, or
+    /// `None` when that credential changed, ended or may no longer sign in.
+    async fn current_principal(&self, record: &SessionRecord) -> super::Result<Option<Principal>> {
+        let runtime = &self.runtime;
+        let matches = |token: Option<&str>| token.is_some_and(|token| {
+            bool::from(self.fingerprint(token).as_bytes().ct_eq(record.token_fingerprint.as_bytes()))
+        });
+        let principal = match record.credential_kind.as_str() {
+            "legacy" if !runtime.auth.anonymous && matches(Some(&runtime.token)) => {
+                let mut principal = Principal::role("admin", "token", runtime.role_tokens.iter().all(Option::is_none));
+                principal.subject = "legacy-token".into();
+                principal.claims = json!({"legacy_credential": true});
+                Some(principal)
+            }
+            "anonymous" if runtime.auth.anonymous => {
+                let mut principal = Principal::role("admin", "none", true);
+                principal.subject = "anonymous".into();
+                Some(principal)
+            }
+            "runtime" if runtime.auth.runtime_credentials && !runtime.auth.anonymous => match &record.credential_ref {
+                Some(token_hash) => runtime.runtime_credential_principal_for_hash(token_hash).await?,
+                None => None,
+            },
+            kind if !runtime.auth.anonymous => {
+                let role = kind.strip_prefix("role:").unwrap_or_default();
+                let token = match role {
+                    "worker" => runtime.role_tokens[0].as_deref(),
+                    "operator" => runtime.role_tokens[1].as_deref(),
+                    "admin" => runtime.role_tokens[2].as_deref(),
+                    "viewer" => runtime.viewer_token.as_deref(),
+                    _ => None,
+                };
+                matches(token).then(|| Principal::role(role, "token", false))
+            }
+            _ => None,
+        };
+        Ok(principal.filter(may_sign_in))
+    }
+
+    /// An HMAC of a token under a key derived from `DW_AUTH_TOKEN`, which
+    /// every node of a cluster shares. Changing it ends every session.
+    fn fingerprint(&self, token: &str) -> String {
+        let key = Sha256::new().chain_update(b"durable-workflow/waterline-session-key/v1\0")
+            .chain_update(self.runtime.token.as_bytes()).finalize();
+        let mut mac = Hmac::<Sha256>::new_from_slice(&key).expect("HMAC accepts any key length");
+        mac.update(token.as_bytes());
+        hex(&mac.finalize().into_bytes())
+    }
+
+    /// The session document `POST` and `GET {base}/session` return.
+    fn document(&self, id: &str, record: &SessionRecord, principal: &Principal) -> Value {
+        let tenant = principal.visible_tenant();
+        let namespace = record.namespace.as_str();
+        let can = |method: Method, path: &str| {
+            principal.allows(route_roles(&method, path, false), namespace, None, false)
+        };
+        let base = &self.settings.base_path;
+        json!({
+            "principal": {"subject": principal.subject, "roles": principal.roles, "tenant": tenant, "method": principal.method},
+            "session": {
+                "access": record.access,
+                "created_at": iso(record.created_at),
+                "expires_at": iso(record.expires_at),
+                "idle_expires_at": iso(record.idle_expires_at),
+                "idle_timeout_seconds": self.settings.session_idle_seconds,
+            },
+            "csrf_token": csrf_token(id),
+            "namespace": {"current": namespace, "fixed": tenant.is_some()},
+            // Named for what the UI shows or enables (server#1693).
+            "capabilities": {
+                "read_workflows": can(Method::GET, "/api/workflows"),
+                "query": can(Method::POST, "/api/workflows/probe/query/probe"),
+                "write_workflows": can(Method::POST, "/api/workflows/probe/cancel"),
+                "read_system_health": can(Method::GET, "/api/system/health"),
+                "read_dashboard": can(Method::GET, "/api/system/operator-dashboard/bounded"),
+                "read_workers": can(Method::GET, "/api/workers"),
+                "manage_schedules": can(Method::POST, "/api/schedules/probe/pause"),
+                "pause_activity_dispatch": can(Method::POST, "/api/task-queues/probe/activity-dispatch/pause"),
+                "read_service_catalog": can(Method::GET, "/api/service-catalog/endpoints"),
+                "read_version_usage": can(Method::GET, "/api/workflow-version-usage"),
+                "admin": can(Method::POST, "/api/system/repair/pass"),
+            },
+            "server": {"version": super::cluster_info::version(), "build": super::cluster_info::build_identity().1},
+            "ui": {
+                "base_path": base,
+                "api_base_path": format!("{base}/api"),
+                "csrf_header": "X-DW-CSRF-Token",
+                "environment": self.settings.environment.as_ref().map(|environment| json!({"name": environment.name, "color": environment.color})),
+            },
+        })
+    }
+
+    fn cookie(&self, id: &str) -> HeaderValue {
+        let secure = if self.settings.cookie_secure { "; Secure" } else { "" };
+        HeaderValue::from_str(&format!("{COOKIE}={id}; Path={}; Max-Age={}; HttpOnly; SameSite=Strict{secure}",
+            self.settings.base_path, self.settings.session_ttl_seconds)).expect("validated cookie value")
+    }
+
+    fn cleared_cookie(&self) -> HeaderValue {
+        let secure = if self.settings.cookie_secure { "; Secure" } else { "" };
+        HeaderValue::from_str(&format!("{COOKIE}=; Path={}; Max-Age=0; HttpOnly; SameSite=Strict{secure}", self.settings.base_path))
+            .expect("validated cookie value")
+    }
+
+    fn session_required(&self) -> Response {
+        let mut response = refusal(StatusCode::UNAUTHORIZED, "session_required", "Sign in to Waterline with a Server token.");
+        response.headers_mut().insert(header::SET_COOKIE, self.cleared_cookie());
+        response
+    }
+
+    fn signed_out(&self) -> Response {
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        response.headers_mut().insert(header::SET_COOKIE, self.cleared_cookie());
+        response
+    }
+}
+
+/// A principal that may sign in: a viewer, operator or admin role, or the
+/// legacy token's full access.
+fn may_sign_in(principal: &Principal) -> bool {
+    principal.legacy_full_access || principal.roles.iter().any(|role| UI_ROLES.contains(&role.as_str()))
+}
+
+/// The principal a session acts as: its credential's, or only the viewer
+/// role for a session that signed in with `"access":"read"`.
+fn scoped(mut principal: Principal, access: &str) -> Principal {
+    if access == "read" {
+        principal.roles = vec!["viewer".to_owned()];
+        principal.legacy_full_access = false;
+    }
+    principal
+}
+
+/// The session id from the request's cookie, when it has the shape this
+/// Server issues.
+fn session_id(headers: &HeaderMap) -> Option<String> {
+    headers.get_all(header::COOKIE).iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(name, _)| *name == COOKIE)
+        .map(|(_, value)| value.trim().to_owned())
+        .filter(|value| value.len() == 43 && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'))
+}
+
+/// 256 random bits, base64url without padding.
+fn new_session_id() -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("operating system randomness");
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn hash(id: &str) -> String {
+    hex(&Sha256::digest(id.as_bytes()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The session's CSRF token: derived from the session id, so it is never
+/// stored and changes whenever the id does.
+fn csrf_token(id: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(id.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(b"durable-workflow/waterline-csrf/v1");
+    URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+}
+
+/// The refusal for a mutating request without the session's CSRF token, or
+/// one a browser marks as cross-site.
+fn csrf_refusal(headers: &HeaderMap, id: &str) -> Option<Response> {
+    if !same_site(headers) {
+        return Some(cross_site());
+    }
+    let expected = csrf_token(id);
+    let sent = headers.get(CSRF_HEADER).map(HeaderValue::as_bytes).unwrap_or_default();
+    (!bool::from(sent.ct_eq(expected.as_bytes()))).then(|| refusal(StatusCode::FORBIDDEN, "csrf_token_mismatch",
+        "Send the session's csrf_token in the X-DW-CSRF-Token header."))
+}
+
+/// Browsers mark each request with `Sec-Fetch-Site`. Only a same-origin
+/// request may sign in or change anything; a client that sends no such
+/// header is not a browser acting for another site.
+fn same_site(headers: &HeaderMap) -> bool {
+    headers.get("sec-fetch-site").is_none_or(|site| site.as_bytes().eq_ignore_ascii_case(b"same-origin"))
+}
+
+fn cross_site() -> Response {
+    refusal(StatusCode::FORBIDDEN, "cross_site_request", "Waterline accepts this request only from its own pages.")
+}
+
+fn refusal(status: StatusCode, reason: &str, message: &str) -> Response {
+    (status, Json(json!({"reason": reason, "message": message}))).into_response()
+}
+
+/// A storage failure, answered without its error text.
+fn storage_failure(error: super::RuntimeError) -> Response {
+    if let Some(diagnostic) = error.storage_diagnostic() {
+        eprintln!("{diagnostic}");
+    }
+    let mut response = refusal(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable",
+        "Waterline sessions are temporarily unavailable. Retry the request.");
+    response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    response
+}
+
+/// Every other request under the base path, until a build embeds the UI.
+fn no_ui() -> Response {
+    let mut response = (StatusCode::SERVICE_UNAVAILABLE,
+        "Waterline is enabled, but this Server build has no UI. Its session and API routes are available.\n").into_response();
+    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    response
+}
+
+fn iso(milliseconds: i64) -> Value {
+    Utc.timestamp_millis_opt(milliseconds).single()
+        .map_or(Value::Null, |time| json!(time.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let pairs: Vec<(String, String)> = pairs.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
+        move |name| pairs.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone())
+    }
+
+    #[test]
+    fn waterline_is_off_by_default_and_validates_every_setting() {
+        assert_eq!(WaterlineSettings::from_lookup(lookup(&[])), Ok(None));
+        assert_eq!(WaterlineSettings::from_lookup(lookup(&[("DW_WATERLINE_ENABLED", "false"), ("DW_WATERLINE_PATH", "bad")])), Ok(None));
+        let enabled = WaterlineSettings::from_lookup(lookup(&[("DW_WATERLINE_ENABLED", "true")])).unwrap().unwrap();
+        assert_eq!(enabled, WaterlineSettings { base_path: "/waterline".into(), cookie_secure: true,
+            session_ttl_seconds: 28_800, session_idle_seconds: 1_800, environment: None });
+        let custom = WaterlineSettings::from_lookup(lookup(&[("DW_WATERLINE_ENABLED", "1"), ("DW_WATERLINE_PATH", "/ops/ui"),
+            ("DW_WATERLINE_COOKIE_SECURE", "false"), ("DW_WATERLINE_SESSION_TTL_SECONDS", "3600"),
+            ("DW_WATERLINE_SESSION_IDLE_SECONDS", "600")])).unwrap().unwrap();
+        assert_eq!(custom, WaterlineSettings { base_path: "/ops/ui".into(), cookie_secure: false,
+            session_ttl_seconds: 3_600, session_idle_seconds: 600, environment: None });
+        // A short lifetime bounds the default idle timeout.
+        let short = WaterlineSettings::from_lookup(lookup(&[("DW_WATERLINE_ENABLED", "true"),
+            ("DW_WATERLINE_SESSION_TTL_SECONDS", "600")])).unwrap().unwrap();
+        assert_eq!(short.session_idle_seconds, 600);
+        for (name, value) in [
+            ("DW_WATERLINE_ENABLED", "yes"),
+            ("DW_WATERLINE_COOKIE_SECURE", "no"),
+            ("DW_WATERLINE_SESSION_TTL_SECONDS", "86401"),
+            ("DW_WATERLINE_SESSION_TTL_SECONDS", "299"),
+            ("DW_WATERLINE_SESSION_TTL_SECONDS", "1h"),
+            ("DW_WATERLINE_SESSION_IDLE_SECONDS", "59"),
+            ("DW_WATERLINE_SESSION_IDLE_SECONDS", "28801"),
+            ("DW_WATERLINE_ENV_COLOR", "red"),
+        ] {
+            let mut pairs = vec![("DW_WATERLINE_ENABLED", "true")];
+            pairs.retain(|(key, _)| *key != name);
+            pairs.push((name, value));
+            let refusal = WaterlineSettings::from_lookup(lookup(&pairs)).unwrap_err();
+            assert!(refusal.starts_with(name), "{refusal}");
+            assert!(!refusal.contains(value) || value.len() < 4, "{refusal}");
+        }
+    }
+
+    #[test]
+    fn the_environment_badge_has_a_name_and_a_known_color() {
+        let with = |pairs: &[(&str, &str)]| {
+            let mut all = vec![("DW_WATERLINE_ENABLED", "true")];
+            all.extend_from_slice(pairs);
+            WaterlineSettings::from_lookup(lookup(&all)).map(|settings| settings.unwrap().environment)
+        };
+        assert_eq!(with(&[]), Ok(None));
+        assert_eq!(with(&[("DW_WATERLINE_ENV_NAME", " production "), ("DW_WATERLINE_ENV_COLOR", "Red")]),
+            Ok(Some(WaterlineEnvironment { name: "production".into(), color: "red".into() })));
+        assert_eq!(with(&[("WATERLINE_ENV_NAME", "legacy"), ("WATERLINE_ENV_COLOR", "blue")]),
+            Ok(Some(WaterlineEnvironment { name: "legacy".into(), color: "blue".into() })));
+        assert_eq!(with(&[("WATERLINE_ENV_NAME", "legacy"), ("DW_WATERLINE_ENV_NAME", "staging")]),
+            Ok(Some(WaterlineEnvironment { name: "staging".into(), color: "neutral".into() })));
+        let long = "x".repeat(65);
+        for pairs in [
+            &[("DW_WATERLINE_ENV_NAME", "staging"), ("DW_WATERLINE_ENV_COLOR", "pink")][..],
+            &[("DW_WATERLINE_ENV_COLOR", "red")][..],
+            &[("DW_WATERLINE_ENV_NAME", "a\nb")][..],
+            &[("DW_WATERLINE_ENV_NAME", long.as_str())][..],
+        ] {
+            assert!(with(pairs).is_err(), "{pairs:?}");
+        }
+    }
+
+    #[test]
+    fn the_base_path_is_absolute_and_never_shadows_the_api() {
+        for path in ["/waterline", "/ops/waterline", "/w", "/ui-1.2_x~"] {
+            assert_eq!(base_path_setting(path).as_deref(), Ok(path));
+        }
+        for path in ["", "/", "waterline", "/waterline/", "//x", "/a//b", "/./x", "/x/..", "/api", "/API/ui", "/metrics",
+            "/with space", "/q?x", "/x#y", "/%2e"] {
+            assert!(base_path_setting(path).is_err(), "{path}");
+        }
+        assert!(base_path_setting(&format!("/{}", "a".repeat(128))).is_err());
+    }
+
+    #[test]
+    fn session_ids_are_random_and_only_issued_shapes_are_read() {
+        let (first, second) = (new_session_id(), new_session_id());
+        assert_eq!(first.len(), 43);
+        assert_ne!(first, second);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, HeaderValue::from_str(&format!("other=1; {COOKIE}={first}")).unwrap());
+        assert_eq!(session_id(&headers), Some(first.clone()));
+        headers.insert(header::COOKIE, HeaderValue::from_static("dw_waterline_session=short"));
+        assert_eq!(session_id(&headers), None);
+        // The CSRF token is bound to the id and is not the id.
+        assert_ne!(csrf_token(&first), csrf_token(&second));
+        assert_ne!(csrf_token(&first), first);
+        assert_eq!(csrf_token(&first), csrf_token(&first));
+    }
+
+    #[test]
+    fn the_limiter_refuses_a_client_after_repeated_failures() {
+        let limiter = SignInLimiter::default();
+        for _ in 0..SIGN_IN_FAILURES - 1 {
+            limiter.failed("192.0.2.1");
+        }
+        assert_eq!(limiter.retry_after("192.0.2.1"), None);
+        limiter.failed("192.0.2.1");
+        assert!(limiter.retry_after("192.0.2.1").is_some_and(|seconds| seconds <= SIGN_IN_WINDOW.as_secs()));
+        assert_eq!(limiter.retry_after("192.0.2.2"), None);
+        limiter.succeeded("192.0.2.1");
+        assert_eq!(limiter.retry_after("192.0.2.1"), None);
+    }
+}

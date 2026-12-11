@@ -52,6 +52,9 @@ pub struct Runtime {
     /// metrics credential it is not one of PHP's role tokens, so configuring
     /// it never changes the legacy token's access.
     pub(crate) viewer_token: Option<Arc<str>>,
+    /// `DW_WATERLINE_*` (server#1691): sessions and the cookie API mount,
+    /// or `None` while the UI is off.
+    pub(crate) waterline: Option<Arc<super::WaterlineSettings>>,
     /// `DW_AUTH_DRIVER=none` and `DW_RUNTIME_CREDENTIALS_ENABLED`.
     pub(crate) auth: AuthOptions,
     scheduler: Arc<TimerScheduler>,
@@ -145,6 +148,8 @@ impl TimerScheduler {
         let healthy = self.healthy.clone();
         let repair = self.repair.clone();
         let task = tokio::spawn(async move {
+            // Ended Waterline sessions (server#1691) are deleted once a minute.
+            let mut last_session_sweep = std::time::Instant::now();
             loop {
                 tokio::select! {
                     _ = stop.changed() => break,
@@ -166,6 +171,18 @@ impl TimerScheduler {
                             Storage::Postgres(store) => { let store = store.for_maintenance(); store.fire_due_timers().await?; store.fire_due_schedules().await?; if let Some(pass) = &pass { store.repair_pass(pass).await?; } Ok(()) },
                             Storage::MySql(store) => { let store = store.for_maintenance(); store.fire_due_timers().await?; store.fire_due_schedules().await?; if let Some(pass) = &pass { store.repair_pass(pass).await?; } Ok(()) },
                         }}.await;
+                        let result = match result {
+                            Ok(()) if last_session_sweep.elapsed() >= Duration::from_secs(super::waterline::SESSION_SWEEP_INTERVAL_SECONDS) => {
+                                last_session_sweep = std::time::Instant::now();
+                                let now = chrono::Utc::now().timestamp_millis();
+                                match &*storage {
+                                    Storage::Sqlite(store) => store.for_maintenance().sweep_waterline_sessions(now).await,
+                                    Storage::Postgres(store) => store.for_maintenance().sweep_waterline_sessions(now).await,
+                                    Storage::MySql(store) => store.for_maintenance().sweep_waterline_sessions(now).await,
+                                }.map(|_| ())
+                            }
+                            result => result,
+                        };
                         let success = result.is_ok();
                         if healthy.swap(success,Ordering::Relaxed) && !success {
                             eprintln!("runtime_scheduler_storage_unavailable");
@@ -482,6 +499,13 @@ impl Runtime {
         self
     }
 
+    /// Serves Waterline sessions and the cookie API mount (server#1691), or
+    /// none of `DW_WATERLINE_PATH` with `None`.
+    pub fn with_waterline(mut self, settings: Option<super::WaterlineSettings>) -> Self {
+        self.waterline = settings.map(Arc::new);
+        self
+    }
+
     /// Replaces the storage admission settings (Server #951) for this
     /// runtime's request guard, polls and maintenance loop.
     pub fn with_storage_admission(self, settings: super::storage_admission::Settings) -> Self {
@@ -680,6 +704,7 @@ impl Runtime {
             role_tokens: [None, None, None],
             metrics_token: None,
             viewer_token: None,
+            waterline: None,
             auth: AuthOptions::default(),
             scheduler: Arc::new(TimerScheduler::new()),
             signal_codec: Arc::new(Semaphore::new(1)),
@@ -792,6 +817,7 @@ impl Runtime {
             role_tokens: self.role_tokens.clone(),
             metrics_token: self.metrics_token.clone(),
             viewer_token: self.viewer_token.clone(),
+            waterline: self.waterline.clone(),
             auth: self.auth,
             scheduler: self.scheduler.clone(),
             signal_codec: self.signal_codec.clone(),
@@ -813,6 +839,22 @@ impl Runtime {
         }
     }
     delegate!(initialize_namespace_registry() -> Result<()>);
+    delegate!(create_waterline_session(session: &super::waterline_sessions::SessionRecord, replaces: Option<&str>) -> Result<()>);
+    delegate!(waterline_session(id_hash: &str, now: i64) -> Result<Option<super::waterline_sessions::SessionRecord>>);
+    delegate!(touch_waterline_session(id_hash: &str, now: i64, idle_expires_at: i64) -> Result<()>);
+    delegate!(delete_waterline_session(id_hash: &str) -> Result<()>);
+    /// Deletes every expired Waterline session now, as the maintenance loop
+    /// does once a minute. For tests.
+    #[doc(hidden)]
+    pub async fn sweep_waterline_sessions(&self) -> Result<u64> {
+        let now = chrono::Utc::now().timestamp_millis();
+        match &*self.storage {
+            Storage::Sqlite(store) => store.sweep_waterline_sessions(now).await,
+            Storage::Postgres(store) => store.sweep_waterline_sessions(now).await,
+            Storage::MySql(store) => store.sweep_waterline_sessions(now).await,
+        }
+    }
+    delegate!(runtime_credential_principal_for_hash(token_hash: &str) -> Result<Option<super::runtime_credentials::Principal>>);
     delegate!(namespace_exists(name: &str) -> Result<bool>);
     delegate!(list_staged_workflow_patches(queue: &str) -> Result<Value>);
     delegate!(update_staged_workflow_patch(queue: &str, change_id: &str, operation: super::staged_patch_rollouts::Operation, actor: Value) -> Result<Value>);

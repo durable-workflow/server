@@ -443,7 +443,7 @@ pub fn router(runtime: Runtime) -> Router {
     } else {
         app
     };
-    app
+    let api = app
         .fallback(route_fallback)
         .method_not_allowed_fallback(route_fallback)
         .layer(middleware::from_fn(super::waterline_import::read_only_guard))
@@ -463,7 +463,10 @@ pub fn router(runtime: Runtime) -> Router {
         .layer(middleware::from_fn(super::response_compression::compress))
         .layer(middleware::from_fn(http_request_metrics::observe))
         .layer(Extension(request_metrics))
-        .with_state(runtime)
+        .with_state(runtime.clone());
+    // DW_WATERLINE_ENABLED (server#1691): sessions and the cookie mount in
+    // front of the API, which is otherwise unchanged.
+    super::waterline::mount(api, runtime)
 }
 
 /// Laravel reads a JSON `[]` body as the same empty input as `{}`. Clients
@@ -498,6 +501,67 @@ async fn empty_list_body(request: Request, next: Next) -> Response {
     next.run(Request::from_parts(parts, body)).await
 }
 
+/// How a principal authenticated. A Waterline session (server#1691)
+/// re-checks its credential by this on every request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Credential {
+    /// A configured role token: worker, operator, admin or viewer.
+    Role(&'static str),
+    /// `DW_METRICS_TOKEN`.
+    Metrics,
+    /// `DW_AUTH_TOKEN`.
+    Legacy,
+    /// A database runtime credential.
+    Runtime,
+    /// `DW_AUTH_DRIVER=none`.
+    Anonymous,
+}
+
+/// `ConfiguredAuthProvider::authenticate` for a bearer token: the principal
+/// it authenticates, or `None`. An error is a runtime credential lookup that
+/// failed; the caller decides how to answer it.
+pub(super) async fn authenticate(runtime: &Runtime, provided: Option<&str>) -> Result<Option<(Principal, Credential)>> {
+    // The none driver admits every request as the anonymous administrator.
+    if runtime.auth.anonymous {
+        let mut principal = Principal::role("admin", "none", true);
+        principal.subject = "anonymous".into();
+        return Ok(Some((principal, Credential::Anonymous)));
+    }
+    let Some(provided) = provided else {
+        return Ok(None);
+    };
+    // Match configured roles before the legacy credential, matching PHP's
+    // collision precedence. Equal-length secret contents use constant-time
+    // comparison; secrets never enter response or diagnostic values.
+    let matches = |secret: Option<&str>| secret.is_some_and(|secret| bool::from(provided.as_bytes().ct_eq(secret.as_bytes())));
+    for (secret, role) in runtime.role_tokens.iter().zip(["worker", "operator", "admin"]) {
+        if matches(secret.as_deref()) {
+            return Ok(Some((Principal::role(role, "token", false), Credential::Role(role))));
+        }
+    }
+    // The read-only credential (server#1691). Startup refuses a value
+    // shared with any other token, so the order cannot widen it.
+    if matches(runtime.viewer_token.as_deref()) {
+        return Ok(Some((Principal::role("viewer", "token", false), Credential::Role("viewer"))));
+    }
+    // The scrape-only credential (Server #534). Startup refuses a value
+    // shared with any other token, so the order cannot widen it.
+    if matches(runtime.metrics_token.as_deref()) {
+        return Ok(Some((Principal::role("metrics", "token", false), Credential::Metrics)));
+    }
+    if matches(Some(&*runtime.token)) {
+        let mut principal = Principal::role("admin", "token", runtime.role_tokens.iter().all(Option::is_none));
+        principal.subject = "legacy-token".into();
+        principal.claims = json!({"legacy_credential": true});
+        return Ok(Some((principal, Credential::Legacy)));
+    }
+    // Database runtime credentials follow the configured tokens.
+    if runtime.auth.runtime_credentials {
+        return Ok(runtime.runtime_credential_principal(provided).await?.map(|principal| (principal, Credential::Runtime)));
+    }
+    Ok(None)
+}
+
 async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next) -> Response {
     request.extensions_mut().insert(runtime.clone());
     let path = request.uri().path().to_owned();
@@ -507,65 +571,19 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
     let worker = path == "/api/worker" || path.starts_with("/api/worker/");
     let payload =
         path == "/api/external-payloads/v1" || path.starts_with("/api/external-payloads/v1/");
-    let authorization = request
+    // A Waterline session (server#1691) authenticated this request already;
+    // only the Waterline front inserts its principal.
+    let session = request.extensions_mut().remove::<super::waterline::SessionPrincipal>();
+    let provided = request
         .headers()
         .get("authorization")
-        .and_then(|v| v.to_str().ok());
-    let provided = authorization.and_then(|v| v.strip_prefix("Bearer "));
-    let roles = ["worker", "operator", "admin"];
-    let configured = provided.and_then(|provided| {
-        // Match configured roles before the legacy credential, matching PHP's
-        // collision precedence. Equal-length secret contents use constant-time
-        // comparison; secrets never enter response or diagnostic values.
-        for (secret, role) in runtime.role_tokens.iter().zip(roles) {
-            if secret
-                .as_ref()
-                .is_some_and(|secret| bool::from(provided.as_bytes().ct_eq(secret.as_bytes())))
-            {
-                return Some((Principal::role(role, "token", false), false));
-            }
-        }
-        // The read-only credential (server#1691). Startup refuses a value
-        // shared with any other token, so the order cannot widen it.
-        if runtime
-            .viewer_token
-            .as_ref()
-            .is_some_and(|secret| bool::from(provided.as_bytes().ct_eq(secret.as_bytes())))
-        {
-            return Some((Principal::role("viewer", "token", false), false));
-        }
-        // The scrape-only credential (Server #534). Startup refuses a value
-        // shared with any other token, so the order cannot widen it.
-        if runtime
-            .metrics_token
-            .as_ref()
-            .is_some_and(|secret| bool::from(provided.as_bytes().ct_eq(secret.as_bytes())))
-        {
-            return Some((Principal::role("metrics", "token", false), false));
-        }
-        bool::from(provided.as_bytes().ct_eq(runtime.token.as_bytes())).then(|| {
-            let mut principal = Principal::role(
-                "admin",
-                "token",
-                runtime.role_tokens.iter().all(Option::is_none),
-            );
-            principal.subject = "legacy-token".into();
-            principal.claims = json!({"legacy_credential": true});
-            (principal, true)
-        })
-    });
-    // `ConfiguredAuthProvider::authenticate`: the none driver admits every
-    // request as the anonymous administrator; otherwise database runtime
-    // credentials follow the configured tokens.
-    let authenticated = if runtime.auth.anonymous {
-        let mut principal = Principal::role("admin", "none", true);
-        principal.subject = "anonymous".into();
-        Some((principal, false))
-    } else if configured.is_some() {
-        configured
-    } else if let (true, Some(provided)) = (runtime.auth.runtime_credentials, provided) {
-        match runtime.runtime_credential_principal(provided).await {
-            Ok(principal) => principal.map(|principal| (principal, false)),
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_owned);
+    let authenticated = match session {
+        Some(super::waterline::SessionPrincipal(principal)) => Some((principal, false)),
+        None => match authenticate(&runtime, provided.as_deref()).await {
+            Ok(authenticated) => authenticated.map(|(principal, credential)| (principal, credential == Credential::Legacy)),
             // A database that cannot be reached for now, as during a failover,
             // is retryable: the same 503 shape and Retry-After as other
             // transient storage refusals. Only bounded driver codes reach the
@@ -586,9 +604,7 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
                     json!({"reason":"server_error",
                         "message":"Database runtime credential authentication is enabled but unavailable."})).await;
             }
-        }
-    } else {
-        None
+        },
     };
     let Some((principal, _legacy_credential)) = authenticated else {
         if payload {
