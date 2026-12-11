@@ -159,11 +159,19 @@ async fn a_malformed_tail_request_is_refused_before_any_write() {
     refused.push(ahead);
 
     // Each case counts every table, which is slow on a loaded PostgreSQL or
-    // MariaDB runner. Keep the worker's registration fresh so every case
-    // reaches the tail check rather than the registration fence.
+    // MariaDB runner: the cases together can outlast both the 30 second
+    // registration freshness window and the 60 second workflow task lease.
+    // Like a worker that holds a task while it works, renew both before each
+    // case, so every case reaches the tail check rather than the registration
+    // fence or the lease guard.
     let heartbeat = || async {
         let (status, beat) = request(&app, "POST", "/api/worker/heartbeat", json!({"worker_id":"refused-a"})).await;
         assert_eq!(status, StatusCode::OK, "{beat}");
+        let path = format!("/api/worker/workflow-tasks/{}/heartbeat", task["task_id"].as_str().unwrap());
+        let (status, renewed) = request(&app, "POST", &path,
+            json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"]})).await;
+        assert_eq!(status, StatusCode::OK, "{renewed}");
+        assert_eq!(renewed["renewed"], true, "{renewed}");
     };
     heartbeat().await;
     let before = table_counts(&database).await;
