@@ -12,6 +12,7 @@
 //! whose first heartbeat lacks `details`, while a later entry has it reaches
 //! the normalizer reordered and is refused as unordered. Native does not
 //! reproduce that defect; the record-local-activity fixture bounds it.
+use super::external_resolution::PreparedCommands;
 use super::laravel_validation::failure_messages;
 use super::store::{id, now};
 use super::transaction::Transaction;
@@ -615,9 +616,11 @@ fn attempts(command: &Value, outcome: &str, terminal_non_retryable: Option<bool>
 }
 
 /// A payload field after `PayloadEnvelopeResolver`: its blob and codec.
-/// External references are resolved before the normalizer in PHP; native
-/// does not resolve them for local activities yet and refuses them.
-fn payload(command: &Value, field: &str, index: usize, errors: &mut Errors) -> Result<(Option<String>, Option<String>)> {
+/// A runtime external reference was verified with the batch's other command
+/// references, before the normalizer; the record keeps that reference, as
+/// remote activity payloads do (Server #1684).
+fn payload(command: &Value, field: &'static str, index: usize, external: &PreparedCommands, errors: &mut Errors)
+    -> Result<(Option<String>, Option<String>)> {
     let not_payload = |errors: &mut Errors| errors.set(format!("commands.{index}.{field}"),
         format!("Workflow task command field [{field}] must be a string or a payload envelope when provided."));
     match command.get(field) {
@@ -628,7 +631,8 @@ fn payload(command: &Value, field: &str, index: usize, errors: &mut Errors) -> R
             let envelope = value.as_object().filter(|fields| {
                 let mut keys: Vec<&str> = fields.keys().map(String::as_str).collect();
                 keys.sort_unstable();
-                fields.contains_key("codec") && (keys == ["blob", "codec"] || keys == ["codec", "external_storage"])
+                fields.contains_key("codec")
+                    && (keys == ["blob", "codec"] || keys == ["codec", "external_payload"] || keys == ["codec", "external_storage"])
             });
             let Some(envelope) = envelope else {
                 // A plain value is no payload for arguments and refused as a result.
@@ -647,7 +651,14 @@ fn payload(command: &Value, field: &str, index: usize, errors: &mut Errors) -> R
                 return Ok((None, None));
             }
             if envelope.contains_key("external_storage") {
-                return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "local_activity_external_payload_unsupported"));
+                return Err(super::external_transport::provider_reference());
+            }
+            if envelope.contains_key("external_payload") {
+                // Never read as a plain value: a reference the batch did not
+                // verify is refused, not dropped.
+                let prepared = external.get(&(index, field))
+                    .ok_or_else(|| refuse(StatusCode::SERVICE_UNAVAILABLE, "external_payload_unavailable"))?;
+                return Ok((Some(prepared.stored()), Some("avro".to_owned())));
             }
             let Some(blob) = envelope["blob"].as_str() else {
                 errors.set(format!("{path}.blob"), "The payload envelope blob must be a string.");
@@ -757,7 +768,7 @@ impl Record {
 /// `WorkflowCommandNormalizer::normalize` for each record in the batch, at
 /// the request's protocol version (1.20 without one), with its field scopes
 /// and messages, collected across the batch.
-pub(super) fn normalize(commands: &[Value], protocol: Option<&str>) -> Result<BTreeMap<usize, Record>> {
+pub(super) fn normalize(commands: &[Value], protocol: Option<&str>, external: &PreparedCommands) -> Result<BTreeMap<usize, Record>> {
     let protocol = protocol.unwrap_or(super::WORKER_PROTOCOL_VERSION);
     let mut errors = Errors::default();
     let mut records = BTreeMap::new();
@@ -831,8 +842,8 @@ pub(super) fn normalize(commands: &[Value], protocol: Option<&str>) -> Result<BT
         if outcome != "timed_out" && timeout_kind.is_some() {
             errors.set(format!("commands.{index}.timeout_kind"), "Only timed out local activities may declare timeout_kind.");
         }
-        let (arguments, arguments_codec) = payload(command, "arguments", index, &mut errors)?;
-        let (result, result_codec) = payload(command, "result", index, &mut errors)?;
+        let (arguments, arguments_codec) = payload(command, "arguments", index, external, &mut errors)?;
+        let (result, result_codec) = payload(command, "result", index, external, &mut errors)?;
         let codec = if arguments.is_some() {
             payload_codec(command, arguments_codec.as_deref(), "arguments", index, &mut errors)
         } else {
@@ -1173,7 +1184,9 @@ store_methods! {
             started_at, at, last_heartbeat_at: latest_heartbeat,
         });
         // `ActivitySnapshot::fromExecution`.
-        let wire = |blob: &Option<String>| blob.as_deref().map_or(Value::Null, |blob| json!({"codec": codec, "blob": blob}));
+        let wire = |blob: &Option<String>| blob.as_deref().map_or(Value::Null, |blob| {
+            super::external_resolution::stored_envelope(blob).unwrap_or_else(|| json!({"codec": codec, "blob": blob}))
+        });
         let terminal_activity = filtered(&[
             ("id", json!(execution_id)), ("idempotency_key", json!(execution_id)), ("sequence", json!(sequence)),
             ("type", json!(record.activity_type)), ("class", json!(record.activity_type)), ("execution_mode", json!("local")),
@@ -1548,8 +1561,13 @@ fn insert_rows<DB: sqlx::Database>(head: &str, row: &str, rows: usize) -> String
 mod tests {
     use super::*;
 
+    /// The normalizer for a batch that carries no external reference.
+    fn normalize_inline(commands: &[Value], protocol: Option<&str>) -> Result<BTreeMap<usize, Record>> {
+        normalize(commands, protocol, &PreparedCommands::new())
+    }
+
     fn refusal(commands: Value, protocol: &str) -> Value {
-        match normalize(commands.as_array().unwrap(), Some(protocol)) {
+        match normalize_inline(commands.as_array().unwrap(), Some(protocol)) {
             Err(RuntimeError::Protocol { response, .. }) => response,
             other => panic!("{other:?}"),
         }
@@ -1577,7 +1595,7 @@ mod tests {
                 {"attempt_number": 1, "outcome": "failed", "message": "retry", "retry_reason": "failure",
                     "duration_ms": duration, "backoff_seconds": backoff, "heartbeats": [{"elapsed_ms": elapsed}]},
                 {"attempt_number": 2, "outcome": "completed", "duration_ms": 25}]}));
-        assert!(normalize(&[report(MAX_DURATION_MS, MAX_DURATION_MS, MAX_BACKOFF_SECONDS)], Some("1.20")).is_ok());
+        assert!(normalize_inline(&[report(MAX_DURATION_MS, MAX_DURATION_MS, MAX_BACKOFF_SECONDS)], Some("1.20")).is_ok());
         for over in [1, i64::MAX] {
             for (index, (field, message)) in cases.iter().enumerate() {
                 let bump = |value: i64, own: usize| if index == own { value.saturating_add(over) } else { value };
@@ -1658,13 +1676,13 @@ mod tests {
     fn protocol_1_18_synthesizes_one_terminal_attempt_and_ignores_unknown_fields() {
         let mut command = record(json!({"outcome": "failed", "result": null, "message": " no attempts ", "exception_type": "E"}));
         command.as_object_mut().unwrap().remove("attempts");
-        let records = normalize(&[command.clone()], Some("1.18")).unwrap();
+        let records = normalize_inline(&[command.clone()], Some("1.18")).unwrap();
         assert_eq!(records[&0].attempts, vec![json!({"attempt_number": 1, "outcome": "failed", "message": "no attempts",
             "exception_type": "E", "heartbeats": []})]);
         assert_eq!(refusal(json!([command]), "1.19")["message"], "Local activity attempts must be a non-empty ordered list.");
         let lenient = record(json!({"retry_policy": {"max_attempts": 1, "jitter": 1},
             "attempts": [{"attempt_number": 1, "outcome": "completed", "shard": "x", "heartbeats": [{"elapsed_ms": 5, "note": "x"}]}]}));
-        let records = normalize(&[lenient.clone()], Some("1.18")).unwrap();
+        let records = normalize_inline(&[lenient.clone()], Some("1.18")).unwrap();
         assert_eq!(records[&0].attempts[0]["heartbeats"], json!([{"elapsed_ms": 5}]));
         assert_eq!(records[&0].retry_policy, Some(json!({"max_attempts": 1}).as_object().unwrap().clone()));
         let strict = refusal(json!([lenient]), "1.20");
@@ -1681,7 +1699,7 @@ mod tests {
             "commands.0.attempts.1.heartbeats.1.elapsed_ms": ["Local activity heartbeat elapsed_ms values must be ordered monotonically."],
             "commands.0.attempts.1.heartbeats.2": ["Each local activity heartbeat must be an object."]}));
         // Empty heartbeat details are PHP's empty array.
-        let records = normalize(&[record(json!({"attempts": [{"attempt_number": 1, "outcome": "completed",
+        let records = normalize_inline(&[record(json!({"attempts": [{"attempt_number": 1, "outcome": "completed",
             "heartbeats": [{"elapsed_ms": 1, "details": {}}, {"elapsed_ms": 2, "details": {"a": {}}}]}]}))], Some("1.20")).unwrap();
         assert_eq!(records[&0].attempts[0]["heartbeats"], json!([{"elapsed_ms": 1, "details": []}, {"elapsed_ms": 2, "details": {"a": []}}]));
     }
@@ -1706,21 +1724,41 @@ mod tests {
 
     #[test]
     fn payloads_follow_the_resolver() {
-        let records = normalize(&[record(json!({"arguments": "wwHioz3/VYAiNwwA", "payload_codec": "avro"}))], None).unwrap();
+        let records = normalize_inline(&[record(json!({"arguments": "wwHioz3/VYAiNwwA", "payload_codec": "avro"}))], None).unwrap();
         assert_eq!(records[&0].arguments.as_deref(), Some("wwHioz3/VYAiNwwA"));
         assert_eq!(records[&0].payload_codec.as_deref(), Some("avro"));
         // Plain arguments are no payload; a plain result is refused. For a
         // completed record PHP then replaces the resolver's message with the
         // missing-result one under the same key.
-        let records = normalize(&[record(json!({"arguments": {"a": 1}}))], None).unwrap();
+        let records = normalize_inline(&[record(json!({"arguments": {"a": 1}}))], None).unwrap();
         assert_eq!(records[&0].arguments, None);
         assert_eq!(refusal(json!([record(json!({"result": [1]}))]), "1.20")["errors"]["commands.0.result"],
             json!(["Completed local activities require a result payload envelope."]));
         assert_eq!(refusal(json!([record(json!({"result": [1], "outcome": "failed", "message": "no",
             "attempts": [{"attempt_number": 1, "outcome": "failed", "message": "no"}]}))]), "1.20")["errors"]["commands.0.result"],
             json!(["Workflow task command field [result] must be a string or a payload envelope when provided."]));
-        let records = normalize(&[record(json!({"outcome": "cancelled", "result": null, "message": "stop",
+        let records = normalize_inline(&[record(json!({"outcome": "cancelled", "result": null, "message": "stop",
             "attempts": [{"attempt_number": 1, "outcome": "cancelled", "message": "stop"}]}))], None).unwrap();
         assert_eq!(records[&0].exception_message().as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn an_unverified_external_reference_is_refused_and_never_dropped() {
+        // Server #1684: an external envelope was read as a plain value, so
+        // its arguments became no payload and its result the wrong refusal.
+        let reference = json!({"codec": "avro", "external_payload": {"reference_id": "missing"}});
+        for field in ["arguments", "result"] {
+            match normalize_inline(&[record(json!({field: reference}))], Some("1.20")) {
+                Err(RuntimeError::Refused { status, reason }) => {
+                    assert_eq!((status, reason), (StatusCode::SERVICE_UNAVAILABLE, "external_payload_unavailable"), "{field}");
+                }
+                other => panic!("{field}: {other:?}"),
+            }
+        }
+        let provider = json!({"codec": "avro", "external_storage": {"uri": "s3://bucket/key"}});
+        match normalize_inline(&[record(json!({"arguments": provider}))], Some("1.20")) {
+            Err(RuntimeError::Protocol { response, .. }) => assert_eq!(response["reason"], "external_payload_unsupported"),
+            other => panic!("{other:?}"),
+        }
     }
 }

@@ -2489,7 +2489,7 @@ impl Runtime {
                 .enumerate()
                 .filter(|(_, command)| command["type"] == "continue_as_new")
             {
-                if external.get(&index).is_some_and(|payload| payload.protected) {
+                if external.get(&(index, "arguments")).is_some_and(|payload| payload.protected) {
                     continue;
                 }
                 if command
@@ -2508,7 +2508,7 @@ impl Runtime {
                 .iter().enumerate()
                 .filter(|(_, command)| command["type"] == "complete_update")
             {
-                if let Some(prepared) = external.get(&index).filter(|prepared| prepared.protected) {
+                if let Some(prepared) = external.get(&(index, "result")).filter(|prepared| prepared.protected) {
                     if prepared.reference.size_bytes > super::queries::RESULT_BYTES as i64 {
                         return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "update_result_exceeds_budget"));
                     }
