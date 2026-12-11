@@ -69,6 +69,19 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 5.10.3 / Server 3.51.2 (native)
+
+Chart 5.10.3 selects [native Server 3.51.2](../../../../docs/releases/3.51.2.md).
+It uses the same database schema as 3.51.1, so an upgrade from any chart 5.10.x
+needs no schema step, and the chart's values are unchanged.
+
+- A local activity whose result or arguments use runtime external payload
+  references is accepted instead of refused (#1684).
+- `POST /api/workflows/{id}/repair` recovers a replay-blocked run that has a
+  pending signal or accepted update (#1685).
+- A signal that arrives after a completed update, while the run waits on a
+  condition, no longer leaves the run `waiting` (#1688).
+
 ### Chart 5.10.2 / Server 3.51.1 (native)
 
 Chart 5.10.2 selects [native Server 3.51.1](../../../../docs/releases/3.51.1.md).
