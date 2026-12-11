@@ -733,7 +733,8 @@ grep -q '^        run: scripts/ci/select-published-compose-image.sh$' .github/wo
 rm -rf "$dispatch_scratch"
 # Each job's own condition, exactly: plan has none, so a wrong ref fails in
 # its verifier rather than skipping every job; every publishing job is gated
-# on the release tag's ref.
+# on the release tag's ref, and so is ui, the Waterline UI checks both image
+# builds wait for (server#1691).
 job_conditions=$(awk '
   /^jobs:/ { jobs = 1; next }
   jobs && /^  [a-z0-9-]+:$/ { if (job != "") print job "=" cond; job = substr($1, 1, length($1) - 1); cond = "none"; next }
@@ -742,6 +743,7 @@ job_conditions=$(awk '
 ' .github/workflows/native-release.yml)
 tag_gate="github.ref == format('refs/tags/{0}', inputs.tag)"
 expected_conditions="plan=none
+ui=$tag_gate
 build-amd64=$tag_gate
 build-arm64=$tag_gate
 publish=$tag_gate
