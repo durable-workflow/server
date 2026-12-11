@@ -95,7 +95,7 @@ helm install durable-workflow ./k8s/helm/durable-workflow \
 
 ```yaml
 image:
-  tag: "3.52.0"
+  tag: "3.52.1"
   # Pin a digest in production:
   # digest: "sha256:abc123..."
 
@@ -136,7 +136,7 @@ The two referenced Secrets must contain:
 * **app credentials**: `DW_AUTH_TOKEN` (required, and native accepts it for every
   role, so use a strong random value), `DW_WORKER_TOKEN`, `DW_OPERATOR_TOKEN`,
   `DW_ADMIN_TOKEN` for narrower role-scoped tokens, `DW_VIEWER_TOKEN` for the
-  read-only `viewer` role (Server 3.52.0 and later), and `DW_SERVER_KEY`. Do not
+  read-only `viewer` role (Server 3.52.1 and later), and `DW_SERVER_KEY`. Do not
   put `DW_PRINCIPAL_TOKENS` in this Secret: the native Server refuses to start
   with it.
 
@@ -266,7 +266,7 @@ supported setting.
 
 ## Operator UI (Waterline)
 
-Server 3.52.0 and later, which chart 5.11.0 and later select, serve
+Server 3.52.1 and later, which chart 5.11.0 and later select, serve
 Waterline, the operator UI, from the Server's own port. It is off by default.
 The chart needs no Waterline values of its own: `config.extraEnv` reaches every
 native Server pod through the shared ConfigMap, and `auth.extra` adds entries

@@ -69,13 +69,13 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
-### Chart 5.11.0 / Server 3.52.0 (native)
+### Chart 5.11.0 / Server 3.52.1 (native)
 
 **Run an explicit native schema upgrade.** Chart 5.11.0 selects
-[native Server 3.52.0](../../../../docs/releases/3.52.0.md). The chart's values
+[native Server 3.52.1](../../../../docs/releases/3.52.1.md). The chart's values
 are unchanged, so chart 5.10.x values files work as they are.
 
-Server 3.52.0 builds in Waterline, the operator UI, off by default, and adds
+Server 3.52.1 builds in Waterline, the operator UI, off by default, and adds
 a read-only `viewer` role and paged list reads. To turn the UI on, see
 [Operator UI (Waterline)](../README.md#operator-ui-waterline). Its schema
 adds one table, `dw_waterline_sessions`, and changes no existing table:
@@ -87,18 +87,18 @@ adds one table, `dw_waterline_sessions`, and changes no existing table:
 | MySQL | 31 to 32 |
 | MariaDB | 30 to 31 |
 
-3.51.x and 3.52.0 Servers cannot share a database across this step. A 3.52.0
+3.51.x and 3.52.1 Servers cannot share a database across this step. A 3.52.1
 pod refuses the old schema with `native_schema_upgrade_required`, and a 3.51.x
 pod refuses the upgraded one with `native_schema_newer_than_binary`.
 
 1. Stop every Server replica sharing the database, including replicas outside
    this Helm release, with autoscaling off. Keep the database running.
 2. Back up the database and every external payload root.
-3. Run the 3.52.0 image's `schema-upgrade` once through the opt-in
+3. Run the 3.52.1 image's `schema-upgrade` once through the opt-in
    `native.schemaUpgrade.enabled` hook or the manual Job in
    [Native schema upgrades](../README.md#native-schema-upgrades).
 4. Restart every replica on the new image and verify readiness and reported
-   version 3.52.0. Turn `native.schemaUpgrade.enabled` off again afterwards.
+   version 3.52.1. Turn `native.schemaUpgrade.enabled` off again afterwards.
 
 To roll back, restore the backup taken in step 2 and run chart 5.10.3.
 
