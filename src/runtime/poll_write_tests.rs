@@ -461,6 +461,28 @@ store_methods! {
             tx.rollback().await.unwrap();
         }
     }
+    /// Re-projecting a stored summary updates its row in place (Server #1683).
+    /// The checkpoint triggers watch every summary write, so a checkpoint row
+    /// counts them: an update fires one trigger, where MySQL's former
+    /// `REPLACE` deleted the row and inserted it again and fired two.
+    async fn qualify_summary_projection_in_place(&self, run_id: &str) {
+        let mut tx = self.begin().await.unwrap();
+        Self::project_run_summary(&mut tx, run_id).await.unwrap();
+        assert!(Self::projection_snapshot(&mut tx, run_id).await.unwrap().is_some(), "seed a stored summary first");
+        Self::query("DELETE FROM dw_child_summary_checkpoints WHERE run_id=$1")
+            .bind(run_id).execute(&mut *tx).await.unwrap();
+        Self::query("INSERT INTO dw_child_summary_checkpoints(run_id,generation,verified_generation,history_sequence,group_id) VALUES ($1,0,0,0,'in-place')")
+            .bind(run_id).execute(&mut *tx).await.unwrap();
+        let before = Self::projection_snapshot(&mut tx, run_id).await.unwrap();
+        let (projected, counts) = super::sql_counts::measure(Self::project_run_summary(&mut tx, run_id)).await;
+        projected.unwrap();
+        assert_eq!(counts.count(DB::SUMMARY_UPSERT_SQL), 1);
+        assert_eq!(Self::projection_snapshot(&mut tx, run_id).await.unwrap(), before, "an unchanged run keeps its stored row");
+        let generation = Self::scalar("SELECT generation FROM dw_child_summary_checkpoints WHERE run_id=$1")
+            .bind(run_id).fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(generation, 1, "one in-place update, not a delete and an insert ({})", DB::NAME);
+        tx.rollback().await.unwrap();
+    }
     pub(super) async fn qualify_summary_projection_bytes(&self) {
         let input = crate::codec::ValueCodec::new().unwrap()
             .encode(&crate::codec::Value::Array(vec![])).unwrap();
@@ -491,6 +513,7 @@ store_methods! {
             tx.rollback().await.unwrap();
         }
         self.qualify_summary_projection_absence(run_id,run["workflow_id"].as_str().unwrap()).await;
+        self.qualify_summary_projection_in_place(run_id).await;
         // Every column is compared on the same database/transaction. These
         // are stored-row classifier controls, not producer/admission claims.
         for sql in [
