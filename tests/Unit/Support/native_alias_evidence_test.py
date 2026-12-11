@@ -371,6 +371,44 @@ class EvidenceTests(unittest.TestCase):
     def test_complete_exact_tuple_reaches_write_ledger(self):
         provider = FakeProvider();provider.promote();self.assertEqual([INDEX], provider.writes)
 
+    @staticmethod
+    def add_skipped_release_job(p, **changes):
+        job = {"id": 301999, "run_id": 301, "run_attempt": 1, "head_sha": SOURCE,
+               "name": next(iter(E.RELEASE_SKIPPED_JOBS)), "status": "completed",
+               "conclusion": "skipped", "completed_at": "2026-11-05T00:00:59Z", "steps": []}
+        job.update(changes)
+        p.job_sets[301].append(job)
+        return job
+
+    def test_release_requires_the_waterline_ui_checks(self):
+        ui = "Check and build the Waterline UI / Check and build the Waterline UI"
+        self.assertIn(ui, E.RELEASE_JOBS)
+        def drop(p):
+            p.job_sets[301] = [j for j in p.job_sets[301] if j["name"] != ui]
+        def skip(p):
+            next(j for j in p.job_sets[301] if j["name"] == ui).update(conclusion="skipped")
+        def no_checks(p):
+            next(j for j in p.job_sets[301] if j["name"] == ui)["steps"] = []
+        for change in [drop, skip, no_checks]:
+            with self.subTest(change=change.__name__):self.refused(change)
+
+    def test_release_admits_the_skipped_embed_job_only_as_skipped(self):
+        provider = FakeProvider();self.add_skipped_release_job(provider)
+        provider.promote();self.assertEqual([INDEX], provider.writes)
+        for change in [lambda p:self.add_skipped_release_job(p, conclusion="success"),
+                       lambda p:self.add_skipped_release_job(p, conclusion="failure"),
+                       lambda p:self.add_skipped_release_job(p, head_sha="f" * 40),
+                       lambda p:(self.add_skipped_release_job(p),
+                                 self.add_skipped_release_job(p, id=301998)),
+                       lambda p:self.add_skipped_release_job(p, name="Some other job",
+                                                             conclusion="skipped")]:
+            with self.subTest(change=change):self.refused(change)
+        # Only the release run admits it; a qualifier with the job refuses.
+        def on_corpus(p):
+            job = self.add_skipped_release_job(p, run_id=302, id=302999)
+            p.job_sets[301].remove(job);p.job_sets[302].append(job)
+        self.refused(on_corpus)
+
     def test_run_authority_refusals_leave_zero_writes(self):
         mutations = [
             lambda p: p.runs[302].update(event="pull_request"),
