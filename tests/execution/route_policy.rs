@@ -148,6 +148,9 @@ async fn tenant_bound_principals_keep_system_reads_admin_only() {
     // The tenant's own reads outside /api/system are unchanged.
     let (status, body) = call("dwr_fixture_tenant_viewer_0123456789", "GET", "/api/workflows".into(), Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    runtime.close().await;
+    database.remove().await;
+}
 
 /// Each `waterline_routes` row answers as declared: how it authenticates,
 /// whether it needs the session's CSRF token, and whose roles apply.

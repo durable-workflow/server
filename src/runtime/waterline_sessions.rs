@@ -12,8 +12,11 @@ use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 
 use super::{Result, backend::Backend, store::Store};
 
-/// The most sessions one credential holds at once. Signing in again past it
-/// ends that credential's oldest sessions.
+/// The most sessions one credential holds at once, counted per token: every
+/// holder of a shared role token shares the cap. Signing in past it ends
+/// that token's oldest sessions first. Each client address may also sign in
+/// only so often (`waterline::SIGN_INS`), so one holder cannot keep evicting
+/// the others.
 pub(super) const SESSIONS_PER_CREDENTIAL: i64 = 50;
 
 /// A session as stored.
@@ -88,17 +91,20 @@ where
             .bind(session.expires_at)
             .execute(&mut *tx)
             .await?;
-        // The newest session past the cap; it and every older one end.
-        let oldest_kept = Self::query("SELECT created_at FROM dw_waterline_sessions WHERE token_fingerprint=$1 ORDER BY created_at DESC,id_hash DESC LIMIT 1 OFFSET $2")
+        // The newest session past the cap, in (created_at, id_hash) order;
+        // it and every one before it end, oldest first.
+        let first_ended = Self::query("SELECT created_at,id_hash FROM dw_waterline_sessions WHERE token_fingerprint=$1 ORDER BY created_at DESC,id_hash DESC LIMIT 1 OFFSET $2")
             .bind(session.token_fingerprint.as_str())
             .bind(SESSIONS_PER_CREDENTIAL)
             .fetch_optional(&mut *tx)
             .await?;
-        if let Some(row) = oldest_kept {
-            let cutoff = DB::number(&row, "created_at")?;
-            Self::query("DELETE FROM dw_waterline_sessions WHERE token_fingerprint=$1 AND created_at<=$2 AND id_hash<>$3")
+        if let Some(row) = first_ended {
+            let (created_at, id_hash) = (DB::number(&row, "created_at")?, DB::string(&row, "id_hash")?);
+            Self::query("DELETE FROM dw_waterline_sessions WHERE token_fingerprint=$1 AND (created_at<$2 OR (created_at=$3 AND id_hash<=$4)) AND id_hash<>$5")
                 .bind(session.token_fingerprint.as_str())
-                .bind(cutoff)
+                .bind(created_at)
+                .bind(created_at)
+                .bind(id_hash.as_str())
                 .bind(session.id_hash.as_str())
                 .execute(&mut *tx)
                 .await?;

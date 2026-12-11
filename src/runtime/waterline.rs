@@ -41,12 +41,16 @@ use tower::ServiceExt;
 
 use super::{
     Runtime,
-    http::{Credential, authenticate, route_roles},
+    http::{Credential, authenticate, principal_route_roles},
     runtime_credentials::Principal,
     waterline_sessions::SessionRecord,
 };
 
-/// The session cookie's name.
+/// The session cookie's name with `DW_WATERLINE_COOKIE_SECURE`: the
+/// `__Secure-` prefix makes browsers refuse it unless it was set over HTTPS
+/// with `Secure`, so a sibling origin cannot plant one.
+pub const SECURE_COOKIE: &str = "__Secure-dw_waterline_session";
+/// The session cookie's name when it is not `Secure` (plain-HTTP development).
 pub const COOKIE: &str = "dw_waterline_session";
 /// The header that carries the session's CSRF token on every mutating request.
 pub const CSRF_HEADER: &str = "x-dw-csrf-token";
@@ -56,9 +60,15 @@ pub const MAX_SESSION_TTL_SECONDS: i64 = 86_400;
 pub const MIN_SESSION_TTL_SECONDS: i64 = 300;
 pub const DEFAULT_SESSION_IDLE_SECONDS: i64 = 1_800;
 pub const MIN_SESSION_IDLE_SECONDS: i64 = 60;
-/// Failed sign-ins one client may make in `SIGN_IN_WINDOW` before every
+/// Failed sign-ins one client may make in `SIGN_IN_WINDOW` before its
+/// further failed attempts are answered `429`. A valid token always signs in.
 /// attempt from it is refused until the window ends.
 const SIGN_IN_FAILURES: u32 = 10;
+/// Successful sign-ins one client may make in `SIGN_IN_WINDOW`, so a loop
+/// cannot keep pushing a shared token's other sessions out of its cap.
+const SIGN_INS: u32 = 20;
+/// How long a limited client's failed attempt waits before its `429`.
+const LIMITED_FAILURE_DELAY: Duration = Duration::from_secs(1);
 const SIGN_IN_WINDOW: Duration = Duration::from_secs(300);
 /// Clients the sign-in limiter tracks; past it, untracked clients share one
 /// entry, which still bounds attempts.
@@ -189,36 +199,42 @@ fn base_path_setting(path: &str) -> Result<String, String> {
     Ok(path.to_owned())
 }
 
-/// Failed sign-ins per client address, in fixed windows.
-#[derive(Default)]
+/// Sign-in attempts of one kind per client address, counted in fixed
+/// windows of `SIGN_IN_WINDOW` from a client's first attempt; a success never
+/// resets the failure count. Past `SIGN_IN_CLIENTS` tracked addresses, new
+/// ones share one `overflow` entry, which they are also checked against, so
+/// the count stays bounded in memory and in attempts.
 struct SignInLimiter {
+    limit: u32,
     clients: Mutex<HashMap<String, (Instant, u32)>>,
 }
 
+const OVERFLOW: &str = "overflow";
+
 impl SignInLimiter {
-    /// Seconds until `client` may try again, while it is limited.
-    fn retry_after(&self, client: &str) -> Option<u64> {
-        let clients = self.clients.lock().unwrap();
-        let (started, failures) = clients.get(client)?;
-        let remaining = SIGN_IN_WINDOW.checked_sub(started.elapsed())?;
-        (*failures >= SIGN_IN_FAILURES).then(|| remaining.as_secs().max(1))
+    fn new(limit: u32) -> Self {
+        Self { limit, clients: Mutex::default() }
     }
 
-    fn failed(&self, client: &str) {
+    /// Seconds until `client`'s window ends, while it has used its limit.
+    fn retry_after(&self, client: &str) -> Option<u64> {
+        let clients = self.clients.lock().unwrap();
+        let (started, attempts) = clients.get(client).or_else(|| clients.get(OVERFLOW))?;
+        let remaining = SIGN_IN_WINDOW.checked_sub(started.elapsed())?;
+        (*attempts >= self.limit).then(|| remaining.as_secs().max(1))
+    }
+
+    fn record(&self, client: &str) {
         let mut clients = self.clients.lock().unwrap();
         if clients.len() >= SIGN_IN_CLIENTS && !clients.contains_key(client) {
             clients.retain(|_, (started, _)| started.elapsed() < SIGN_IN_WINDOW);
         }
-        let key = if clients.len() >= SIGN_IN_CLIENTS && !clients.contains_key(client) { "overflow" } else { client };
+        let key = if clients.len() >= SIGN_IN_CLIENTS && !clients.contains_key(client) { OVERFLOW } else { client };
         let entry = clients.entry(key.to_owned()).or_insert((Instant::now(), 0));
         if entry.0.elapsed() >= SIGN_IN_WINDOW {
             *entry = (Instant::now(), 0);
         }
         entry.1 = entry.1.saturating_add(1);
-    }
-
-    fn succeeded(&self, client: &str) {
-        self.clients.lock().unwrap().remove(client);
     }
 }
 
@@ -226,7 +242,10 @@ struct Front {
     runtime: Runtime,
     settings: WaterlineSettings,
     api: Router,
-    limiter: SignInLimiter,
+    /// Failed sign-ins per client.
+    failures: SignInLimiter,
+    /// Successful sign-ins per client.
+    sign_ins: SignInLimiter,
 }
 
 /// The API router behind the Waterline front when it is enabled; else the
@@ -235,7 +254,8 @@ pub(super) fn mount(api: Router, runtime: Runtime) -> Router {
     let Some(settings) = runtime.waterline.clone() else {
         return api;
     };
-    let front = Arc::new(Front { runtime, settings: (*settings).clone(), api, limiter: SignInLimiter::default() });
+    let front = Arc::new(Front { runtime, settings: (*settings).clone(), api,
+        failures: SignInLimiter::new(SIGN_IN_FAILURES), sign_ins: SignInLimiter::new(SIGN_INS) });
     Router::new().fallback(move |request: Request| {
         let front = front.clone();
         async move { front.serve(request).await }
@@ -289,13 +309,10 @@ impl Front {
         }
         let client = request.extensions().get::<ConnectInfo<SocketAddr>>()
             .map_or_else(|| "unknown".to_owned(), |ConnectInfo(address)| address.ip().to_string());
-        if let Some(seconds) = self.limiter.retry_after(&client) {
-            let mut response = (StatusCode::TOO_MANY_REQUESTS, Json(json!({"reason":"too_many_sign_in_attempts",
-                "message":"Too many failed sign-in attempts. Wait, then sign in again.","retry_after_seconds":seconds}))).into_response();
-            response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(seconds));
-            return response;
-        }
-        let previous = session_id(request.headers()).map(|id| hash(&id));
+        let previous = match self.session_id(request.headers()) {
+            Ok(id) => id.map(|id| hash(&id)),
+            Err(response) => return response,
+        };
         let Ok(bytes) = axum::body::to_bytes(request.into_body(), SIGN_IN_BODY_BYTES).await else {
             return refusal(StatusCode::PAYLOAD_TOO_LARGE, "sign_in_request_too_large", "The sign-in request is too large.");
         };
@@ -318,16 +335,17 @@ impl Front {
             Ok(authenticated) => authenticated,
             Err(error) => return storage_failure(error),
         };
+        // Authentication comes first, so clients behind one proxy address
+        // never lock each other out: a valid token always signs in, and only
+        // failed attempts are limited.
         let Some((principal, credential)) = authenticated else {
-            self.limiter.failed(&client);
-            return refusal(StatusCode::UNAUTHORIZED, "unauthorized", "The token is not valid.");
+            return self.failed_sign_in(&client, StatusCode::UNAUTHORIZED, "unauthorized", "The token is not valid.").await;
         };
         // A worker or metrics token is real, and /api/* already tells its
         // holder so; it still counts as a failed sign-in.
         if !may_sign_in(&principal) {
-            self.limiter.failed(&client);
-            return refusal(StatusCode::FORBIDDEN, "role_not_permitted_for_ui",
-                "This token's role cannot sign in to Waterline. Sign in with a viewer, operator or admin token.");
+            return self.failed_sign_in(&client, StatusCode::FORBIDDEN, "role_not_permitted_for_ui",
+                "This token's role cannot sign in to Waterline. Sign in with a viewer, operator or admin token.").await;
         }
         // The namespace the session acts in when a request names none: the
         // requested one, else the credential's tenant, else `default`.
@@ -344,7 +362,10 @@ impl Front {
                 Err(error) => return storage_failure(error),
             }
         }
-        self.limiter.succeeded(&client);
+        if let Some(seconds) = self.sign_ins.retry_after(&client) {
+            return too_many(seconds, "too_many_sign_ins", "Too many sign-ins from this address. Wait, then sign in again.");
+        }
+        self.sign_ins.record(&client);
         let id = new_session_id();
         let now = Utc::now().timestamp_millis();
         let (credential_kind, credential_ref) = match credential {
@@ -377,6 +398,29 @@ impl Front {
         response
     }
 
+    /// A failed sign-in: counted, and answered `429` after a short delay
+    /// while the client has used its failures for the window.
+    async fn failed_sign_in(&self, client: &str, status: StatusCode, reason: &str, message: &str) -> Response {
+        if let Some(seconds) = self.failures.retry_after(client) {
+            tokio::time::sleep(LIMITED_FAILURE_DELAY).await;
+            return too_many(seconds, "too_many_sign_in_attempts", "Too many failed sign-in attempts. Wait, then try again.");
+        }
+        self.failures.record(client);
+        refusal(status, reason, message)
+    }
+
+    /// The session id from the request's cookie, when it has the shape this
+    /// Server issues. A request with more than one session cookie is
+    /// refused, so a cookie planted beside the real one is never chosen.
+    fn session_id(&self, headers: &HeaderMap) -> Result<Option<String>, Response> {
+        session_cookie(headers, self.cookie_name()).map_err(|()| refusal(StatusCode::BAD_REQUEST, "multiple_session_cookies",
+            "The request carries more than one Waterline session cookie. Clear this site's cookies, then sign in again."))
+    }
+
+    fn cookie_name(&self) -> &'static str {
+        if self.settings.cookie_secure { SECURE_COOKIE } else { COOKIE }
+    }
+
     /// `GET {base}/session`: who the session is and what it may do.
     async fn show(&self, request: Request) -> Response {
         match self.session(request.headers()).await {
@@ -389,8 +433,10 @@ impl Front {
     /// `DELETE {base}/session`: signs out. Signing out of a session that has
     /// already ended succeeds too.
     async fn sign_out(&self, request: Request) -> Response {
-        let Some(id) = session_id(request.headers()) else {
-            return self.signed_out();
+        let id = match self.session_id(request.headers()) {
+            Ok(Some(id)) => id,
+            Ok(None) => return self.signed_out(),
+            Err(response) => return response,
         };
         let found = match self.runtime.waterline_session(&hash(&id), Utc::now().timestamp_millis()).await {
             Ok(found) => found,
@@ -451,7 +497,7 @@ impl Front {
     /// The live session the request's cookie names, with the principal it
     /// may act as now. `Ok(None)` when there is none.
     async fn session(&self, headers: &HeaderMap) -> Result<Option<(String, SessionRecord, Principal)>, Response> {
-        let Some(id) = session_id(headers) else {
+        let Some(id) = self.session_id(headers)? else {
             return Ok(None);
         };
         let now = Utc::now().timestamp_millis();
@@ -528,7 +574,7 @@ impl Front {
         let tenant = principal.visible_tenant();
         let namespace = record.namespace.as_str();
         let can = |method: Method, path: &str| {
-            principal.allows(route_roles(&method, path, false), namespace, None, false)
+            principal.allows(principal_route_roles(principal, &method, path, false), namespace, None, false)
         };
         let base = &self.settings.base_path;
         json!({
@@ -568,13 +614,13 @@ impl Front {
 
     fn cookie(&self, id: &str) -> HeaderValue {
         let secure = if self.settings.cookie_secure { "; Secure" } else { "" };
-        HeaderValue::from_str(&format!("{COOKIE}={id}; Path={}; Max-Age={}; HttpOnly; SameSite=Strict{secure}",
-            self.settings.base_path, self.settings.session_ttl_seconds)).expect("validated cookie value")
+        HeaderValue::from_str(&format!("{}={id}; Path={}; Max-Age={}; HttpOnly; SameSite=Strict{secure}",
+            self.cookie_name(), self.settings.base_path, self.settings.session_ttl_seconds)).expect("validated cookie value")
     }
 
     fn cleared_cookie(&self) -> HeaderValue {
         let secure = if self.settings.cookie_secure { "; Secure" } else { "" };
-        HeaderValue::from_str(&format!("{COOKIE}=; Path={}; Max-Age=0; HttpOnly; SameSite=Strict{secure}", self.settings.base_path))
+        HeaderValue::from_str(&format!("{}=; Path={}; Max-Age=0; HttpOnly; SameSite=Strict{secure}", self.cookie_name(), self.settings.base_path))
             .expect("validated cookie value")
     }
 
@@ -607,16 +653,22 @@ fn scoped(mut principal: Principal, access: &str) -> Principal {
     principal
 }
 
-/// The session id from the request's cookie, when it has the shape this
-/// Server issues.
-fn session_id(headers: &HeaderMap) -> Option<String> {
-    headers.get_all(header::COOKIE).iter()
+/// The `name` cookie's value when it has the shape this Server issues, or
+/// `Err` when the request carries the cookie more than once.
+fn session_cookie(headers: &HeaderMap, name: &str) -> Result<Option<String>, ()> {
+    let values: Vec<&str> = headers.get_all(header::COOKIE).iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(name, _)| *name == COOKIE)
-        .map(|(_, value)| value.trim().to_owned())
-        .filter(|value| value.len() == 43 && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'))
+        .filter(|(key, _)| *key == name)
+        .map(|(_, value)| value.trim())
+        .collect();
+    match values.as_slice() {
+        [] => Ok(None),
+        [value] => Ok(Some((*value).to_owned()).filter(|value| value.len() == 43
+            && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'))),
+        _ => Err(()),
+    }
 }
 
 /// 256 random bits, base64url without padding.
@@ -663,6 +715,13 @@ fn same_site(headers: &HeaderMap) -> bool {
 
 fn cross_site() -> Response {
     refusal(StatusCode::FORBIDDEN, "cross_site_request", "Waterline accepts this request only from its own pages.")
+}
+
+fn too_many(seconds: u64, reason: &str, message: &str) -> Response {
+    let mut response = (StatusCode::TOO_MANY_REQUESTS,
+        Json(json!({"reason": reason, "message": message, "retry_after_seconds": seconds}))).into_response();
+    response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+    response
 }
 
 fn refusal(status: StatusCode, reason: &str, message: &str) -> Response {
@@ -780,10 +839,18 @@ mod tests {
         assert_eq!(first.len(), 43);
         assert_ne!(first, second);
         let mut headers = HeaderMap::new();
-        headers.insert(header::COOKIE, HeaderValue::from_str(&format!("other=1; {COOKIE}={first}")).unwrap());
-        assert_eq!(session_id(&headers), Some(first.clone()));
+        headers.insert(header::COOKIE, HeaderValue::from_str(&format!("other=1; {SECURE_COOKIE}={first}; {COOKIE}={second}")).unwrap());
+        assert_eq!(session_cookie(&headers, SECURE_COOKIE), Ok(Some(first.clone())));
+        assert_eq!(session_cookie(&headers, COOKIE), Ok(Some(second.clone())));
         headers.insert(header::COOKIE, HeaderValue::from_static("dw_waterline_session=short"));
-        assert_eq!(session_id(&headers), None);
+        assert_eq!(session_cookie(&headers, COOKIE), Ok(None));
+        // A second cookie of the same name, in one header or another, is
+        // refused rather than guessed between.
+        headers.insert(header::COOKIE, HeaderValue::from_str(&format!("{COOKIE}={first}; {COOKIE}={second}")).unwrap());
+        assert_eq!(session_cookie(&headers, COOKIE), Err(()));
+        headers.insert(header::COOKIE, HeaderValue::from_str(&format!("{COOKIE}={first}")).unwrap());
+        headers.append(header::COOKIE, HeaderValue::from_str(&format!("{COOKIE}={first}")).unwrap());
+        assert_eq!(session_cookie(&headers, COOKIE), Err(()));
         // The CSRF token is bound to the id and is not the id.
         assert_ne!(csrf_token(&first), csrf_token(&second));
         assert_ne!(csrf_token(&first), first);
@@ -791,16 +858,42 @@ mod tests {
     }
 
     #[test]
-    fn the_limiter_refuses_a_client_after_repeated_failures() {
-        let limiter = SignInLimiter::default();
+    fn the_limiter_counts_attempts_per_window_and_never_resets_on_success() {
+        let limiter = SignInLimiter::new(SIGN_IN_FAILURES);
         for _ in 0..SIGN_IN_FAILURES - 1 {
-            limiter.failed("192.0.2.1");
+            limiter.record("192.0.2.1");
         }
         assert_eq!(limiter.retry_after("192.0.2.1"), None);
-        limiter.failed("192.0.2.1");
+        limiter.record("192.0.2.1");
         assert!(limiter.retry_after("192.0.2.1").is_some_and(|seconds| seconds <= SIGN_IN_WINDOW.as_secs()));
         assert_eq!(limiter.retry_after("192.0.2.2"), None);
-        limiter.succeeded("192.0.2.1");
+        // An old window ends; the next attempt starts a new one.
+        let Some(expired) = Instant::now().checked_sub(SIGN_IN_WINDOW) else {
+            return;
+        };
+        limiter.clients.lock().unwrap().get_mut("192.0.2.1").unwrap().0 = expired;
         assert_eq!(limiter.retry_after("192.0.2.1"), None);
+        limiter.record("192.0.2.1");
+        assert_eq!(limiter.clients.lock().unwrap()["192.0.2.1"].1, 1);
+    }
+
+    #[test]
+    fn untracked_clients_past_the_cap_share_the_overflow_limit() {
+        let limiter = SignInLimiter::new(2);
+        {
+            let mut clients = limiter.clients.lock().unwrap();
+            for client in 0..SIGN_IN_CLIENTS {
+                clients.insert(format!("client-{client}"), (Instant::now(), 0));
+            }
+        }
+        limiter.record("198.51.100.1");
+        assert_eq!(limiter.retry_after("198.51.100.1"), None);
+        limiter.record("198.51.100.2");
+        // Both landed in the shared entry, which now limits every untracked
+        // client, but not a tracked one under its own limit.
+        assert!(limiter.clients.lock().unwrap().get("198.51.100.1").is_none());
+        assert!(limiter.retry_after("198.51.100.1").is_some());
+        assert!(limiter.retry_after("203.0.113.9").is_some());
+        assert_eq!(limiter.retry_after("client-7"), None);
     }
 }

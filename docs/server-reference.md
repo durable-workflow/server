@@ -2611,6 +2611,12 @@ DW_WATERLINE_ENABLED=true
 DW_WATERLINE_PATH=/waterline
 ```
 
+Serve Waterline on an origin (scheme, host and port) of its own, such as
+`https://waterline.example.com`, not beside other web applications. The
+session cookie is `HttpOnly` and the API needs the CSRF token, but any page
+served from the same origin can call `{path}/session` with the browser's
+cookie and read the session document, including that token.
+
 While `DW_WATERLINE_ENABLED` is off, nothing under the path exists: those
 requests are ordinary unknown `/api`-style routes. With it on:
 
@@ -2626,10 +2632,21 @@ Sign in with a `viewer`, `operator` or `admin` token, a runtime credential with
 one of those roles, or `DW_AUTH_TOKEN`. Worker and metrics credentials cannot
 sign in. An unknown token gets `401` with `reason: "unauthorized"`. A worker
 or metrics token gets `403` with `reason: "role_not_permitted_for_ui"`; it
-counts as a failed sign-in too. After 10 failed sign-ins from one
-client address within 5 minutes, every sign-in from that address is refused
-with `429`, `reason: "too_many_sign_in_attempts"` and `Retry-After`, until the
-window ends. The limit is kept in memory on each node. The token is never
+counts as a failed sign-in too.
+
+Sign-ins are limited per node and per client IP address, in 5-minute windows
+kept in memory; a success does not reset the count of failures. The Server
+sees the address that connected to it, so every browser behind one reverse
+proxy shares a limit.
+
+- After 10 failed sign-ins in a window, each further failed attempt waits a
+  second and gets `429` with `reason: "too_many_sign_in_attempts"` and
+  `Retry-After`. A valid token still signs in, so a client cannot lock out
+  others behind the same address.
+- After 20 successful sign-ins in a window, further sign-ins get `429` with
+  `reason: "too_many_sign_ins"` until the window ends.
+
+The token is never
 logged, stored or returned. `"access":"read"` signs in as a `viewer` whatever
 the token's own role is.
 
@@ -2668,9 +2685,14 @@ or `neutral`, the default), or `null`. Waterline's own `WATERLINE_ENV_NAME`
 and `WATERLINE_ENV_COLOR` are still read when the `DW_` names are unset, with
 a deprecation warning.
 
-The cookie is `dw_waterline_session`, with `HttpOnly`, `SameSite=Strict`,
-`Path={path}` and `Secure`. Set `DW_WATERLINE_COOKIE_SECURE=false` only when
-browsers reach the Server over plain HTTP, such as on a development machine.
+The cookie is `__Secure-dw_waterline_session`, with `HttpOnly`,
+`SameSite=Strict`, `Path={path}` and `Secure`. Browsers accept a `__Secure-`
+cookie only when it was set over HTTPS with `Secure`, so a sibling site
+cannot plant one. Set `DW_WATERLINE_COOKIE_SECURE=false` only when browsers
+reach the Server over plain HTTP, such as on a development machine; the
+cookie is then `dw_waterline_session`, without `Secure`. A request that
+carries the session cookie more than once is refused with `400` and
+`reason: "multiple_session_cookies"`.
 Its value is 256 random bits. The database stores only the value's SHA-256
 hash in `dw_waterline_sessions`, with the role, the subject and the session's
 times, so a copy of the database cannot be used to sign in. Signing in again
@@ -2688,7 +2710,10 @@ A session ends at whichever comes first:
   which ends every session.
 
 The maintenance loop deletes ended sessions once a minute. At most 50 sessions
-are kept for one credential; signing in past that ends the oldest.
+are kept per token: everyone who signs in with the same shared role token
+shares that cap, and signing in past it ends that token's oldest sessions
+first. Give each person their own runtime credential when sessions should not
+compete.
 
 Requests on `{path}/api/*` pass the same role, tenant, namespace,
 control-plane version and admission checks as `/api/*`, using the session's

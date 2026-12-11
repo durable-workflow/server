@@ -106,7 +106,20 @@ async fn a_session_signs_in_reads_writes_with_csrf_and_signs_out() {
     let operator = signed_in(&app, "operator-token").await;
     let cookie = operator.cookie();
     let id = operator.session();
-    assert!(id.starts_with("dw_waterline_session=") && id.len() == "dw_waterline_session=".len() + 43, "{cookie}");
+    // A Secure cookie carries the __Secure- prefix, so a sibling origin
+    // cannot plant one over plain HTTP.
+    assert!(id.starts_with("__Secure-dw_waterline_session=") && id.len() == "__Secure-dw_waterline_session=".len() + 43, "{cookie}");
+    // A request with two session cookies is refused, not guessed between.
+    let doubled = format!("{id}; {id}");
+    for (method, path) in [("GET", "/waterline/session"), ("GET", "/waterline/api/workflows"), ("DELETE", "/waterline/session")] {
+        let reply = send(&app, method, path, &[("cookie", &doubled)], None).await;
+        assert_eq!((reply.status, &reply.body["reason"]), (StatusCode::BAD_REQUEST, &json!("multiple_session_cookies")), "{method} {path}");
+    }
+    let reply = send(&app, "POST", "/waterline/session", &[("cookie", &doubled)], Some(json!({"token": "operator-token"}))).await;
+    assert_eq!(reply.body["reason"], "multiple_session_cookies");
+    // The unprefixed name is not this Server's cookie while Secure is on.
+    let plain = id.replacen("__Secure-", "", 1);
+    assert_eq!(send(&app, "GET", "/waterline/session", &[("cookie", &plain)], None).await.status, StatusCode::UNAUTHORIZED);
     let attributes: Vec<&str> = cookie.split("; ").skip(1).collect();
     assert_eq!(attributes, ["Path=/waterline", "Max-Age=28800", "HttpOnly", "SameSite=Strict", "Secure"], "{cookie}");
     assert_eq!(operator.headers["cache-control"], "no-store");
@@ -273,17 +286,62 @@ async fn failed_sign_ins_are_uniform_and_bounded() {
     assert_eq!(sign_in(&app, json!({"token": VIEWER, "access": "all"})).await.status, StatusCode::UNPROCESSABLE_ENTITY);
     let reply = send(&app, "POST", "/waterline/session", &[("sec-fetch-site", "cross-site")], Some(json!({"token": VIEWER}))).await;
     assert_eq!((reply.status, &reply.body["reason"]), (StatusCode::FORBIDDEN, &json!("cross_site_request")));
-    // Ten failures in the window, then every attempt waits, a right token too.
-    for _ in 3..10 {
+    // A success between failures does not reset their count.
+    for _ in 3..9 {
         assert_eq!(sign_in(&app, json!({"token": "not-a-token"})).await.status, StatusCode::UNAUTHORIZED);
     }
-    for token in ["not-a-token", VIEWER] {
-        let reply = sign_in(&app, json!({"token": token})).await;
-        assert_eq!((reply.status, &reply.body["reason"]), (StatusCode::TOO_MANY_REQUESTS, &json!("too_many_sign_in_attempts")), "{}", reply.body);
-        let retry: u64 = reply.headers["retry-after"].to_str().unwrap().parse().unwrap();
-        assert!((1..=300).contains(&retry), "{retry}");
+    signed_in(&app, VIEWER).await;
+    assert_eq!(sign_in(&app, json!({"token": "not-a-token"})).await.status, StatusCode::UNAUTHORIZED);
+    // Ten failures in the window: further failed attempts wait and get 429.
+    let started = std::time::Instant::now();
+    let reply = sign_in(&app, json!({"token": "not-a-token"})).await;
+    assert_eq!((reply.status, &reply.body["reason"]), (StatusCode::TOO_MANY_REQUESTS, &json!("too_many_sign_in_attempts")), "{}", reply.body);
+    assert!(started.elapsed() >= std::time::Duration::from_millis(900));
+    let retry: u64 = reply.headers["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((1..=300).contains(&retry), "{retry}");
+    assert_eq!(sign_in(&app, json!({"token": "worker-token"})).await.status, StatusCode::TOO_MANY_REQUESTS);
+    // Clients behind one proxy address share the limit, so a valid token
+    // still signs in while it lasts.
+    signed_in(&app, "operator-token").await;
+    assert_eq!(session_rows(&database).await, 2);
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn successful_sign_ins_are_bounded_per_client() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(configured(runtime.clone()));
+    // Twenty in the window; the next waits, so a loop cannot keep pushing a
+    // shared token's other sessions out of its cap.
+    for _ in 0..20 {
+        signed_in(&app, VIEWER).await;
     }
-    assert_eq!(session_rows(&database).await, 0);
+    let reply = sign_in(&app, json!({"token": VIEWER})).await;
+    assert_eq!((reply.status, &reply.body["reason"]), (StatusCode::TOO_MANY_REQUESTS, &json!("too_many_sign_ins")), "{}", reply.body);
+    assert!(reply.headers.get("retry-after").is_some() && reply.headers.get("set-cookie").is_none());
+    assert_eq!(session_rows(&database).await, 20);
+    // Each token keeps at most 50 sessions; past that the oldest end first.
+    // (Other nodes, or other clients, keep signing in.)
+    let first = {
+        let other = router(configured(runtime.clone()));
+        database.execute(sqlx::AssertSqlSafe("UPDATE dw_waterline_sessions SET created_at=created_at-60000".to_owned())).await;
+        let mut first = None;
+        for round in 0..2 {
+            let node = if round == 0 { other.clone() } else { router(configured(runtime.clone())) };
+            for _ in 0..20 {
+                let session = signed_in(&node, VIEWER).await;
+                first.get_or_insert(session.session());
+            }
+        }
+        first.unwrap()
+    };
+    assert_eq!(session_rows(&database).await, 50);
+    // The forty newest sessions all live; ten of the twenty oldest ended.
+    let old = task_retry::rows(&database, "SELECT COUNT(*) FROM dw_waterline_sessions WHERE created_at < (SELECT MAX(created_at) FROM dw_waterline_sessions) - 30000").await;
+    assert_eq!(old, 10);
+    assert_eq!(send(&router(configured(runtime.clone())), "GET", "/waterline/session", &[("cookie", &first)], None).await.status, StatusCode::OK);
     runtime.close().await;
     database.remove().await;
 }
@@ -381,6 +439,8 @@ async fn the_base_path_and_cookie_settings_shape_the_cookie() {
     assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
     let attributes: Vec<String> = reply.cookie().split("; ").skip(1).map(str::to_owned).collect();
     assert_eq!(attributes, ["Path=/ops/ui", "Max-Age=600", "HttpOnly", "SameSite=Strict"]);
+    // Without Secure the cookie cannot take the __Secure- prefix.
+    assert!(reply.cookie().starts_with("dw_waterline_session="), "{}", reply.cookie());
     assert_eq!(reply.body["session"]["idle_timeout_seconds"], 120);
     assert_eq!(reply.body["ui"]["environment"], json!({"name": "staging", "color": "orange"}));
     let reply = send(&app, "GET", "/ops/ui/api/workflows", &[("cookie", &reply.session())], None).await;
