@@ -64,6 +64,27 @@ curl -fsSL https://durable-workflow.com/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
+## Operator UI
+
+Server 3.52.0 and later include Waterline, the operator UI. It is off by
+default. Turn it on with one setting:
+
+```bash
+export DW_WATERLINE_ENABLED=true
+```
+
+Then open `https://<server>/waterline/` and sign in with a viewer, operator or
+admin token (`DW_VIEWER_TOKEN`, `DW_OPERATOR_TOKEN` or `DW_ADMIN_TOKEN`).
+`DW_WATERLINE_PATH` moves it to another path. The UI is English only, loads
+nothing from other hosts and sends no telemetry. Serve it on an origin of its
+own, behind HTTPS. See
+[Operator UI (Waterline)](docs/server-reference.md#operator-ui-waterline) for
+sessions, reverse proxies and every setting.
+
+The separate `durableworkflow/waterline` service image is deprecated and gets
+security fixes until 2027-06-30. To move from it, follow
+[Moving to the Server's built-in Waterline](https://durable-workflow.com/docs/waterline-migration/).
+
 ## Deploy
 
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/durable-workflow/server)
