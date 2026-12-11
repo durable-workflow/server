@@ -735,6 +735,7 @@ class ServerPerfHarnessContractTest extends TestCase
 
         $paths = [
             '.github/workflows/server-perf.yml',
+            'Dockerfile.native',
             'docker-compose.php.yml',
             'tests/Fixtures/ServerParityBaselines/php-2.11.8.json',
             'scripts/ci/published-php-server-reference.sh',
