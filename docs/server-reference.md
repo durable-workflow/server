@@ -2642,6 +2642,12 @@ host and port), such as `https://waterline.example.com`, not beside other web
 applications. Any page served from the same origin can call
 `{path}/session` with the browser's cookie and read the session's CSRF token.
 
+**Moving from the Waterline image.** The standalone `durableworkflow/waterline`
+service image is deprecated as of 3.52.0 and gets security fixes until
+2027-06-30. [Moving to the Server's built-in Waterline](https://durable-workflow.com/docs/waterline-migration/)
+maps every `WATERLINE_*` setting to its replacement and lists what was
+dropped. The embedded Waterline Composer package is not deprecated.
+
 **What the UI is.** A Vue single-page app in `ui/`, compiled into the Server
 binary. It is English only. It loads nothing from a CDN or any other host, so
 it works on an air-gapped network, and it sends no telemetry. Saved views and
