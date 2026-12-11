@@ -267,10 +267,21 @@ store_methods! {
                 "the claim must reuse the completion's run status: {name}");
             assert_eq!(sticky.count_prefix("SELECT process_metrics FROM workflow_worker_registrations"),0,
                 "the claim must reuse the guard's registration read: {name}");
-            assert_eq!(sticky.count_prefix("SELECT capabilities,capability_manifest,build_id,sdk_version,process_metrics FROM workflow_worker_registrations"),1);
             assert_eq!(sticky.count("UPDATE workflow_runs SET sticky_worker_id=$1,sticky_until=$2 WHERE id=$3"),1);
             assert_eq!(sticky.count("UPDATE workflow_worker_registrations SET process_metrics=$1 WHERE namespace=$2 AND worker_id=$3"),1);
-            assert_eq!(sticky.total(),plain.total()+3,"a claim costs its guard read and two writes: {name}");
+            const GUARD: &str = "SELECT capabilities,capability_manifest,build_id,sdk_version,process_metrics FROM workflow_worker_registrations";
+            // Server #1683: the run snapshot answers the guard with the
+            // transaction's registration row unless a write dropped it.
+            let guard = if super::run_snapshot::configured() {
+                assert_eq!(sticky.count_prefix(GUARD),0,"{name}");
+                let fence = |counts: &super::sql_counts::Counts| counts.count(super::worker_poll_fence::FENCE_REGISTRATION);
+                assert!(fence(sticky) <= fence(plain) + 1,"{name}");
+                fence(sticky) - fence(plain)
+            } else {
+                assert_eq!(sticky.count_prefix(GUARD),1);
+                1
+            };
+            assert_eq!(sticky.total(),plain.total()+2+guard,"a claim costs at most its guard read and two writes: {name}");
             let row = Self::query("SELECT process_metrics FROM workflow_worker_registrations WHERE worker_id=$1")
                 .bind(worker).fetch_one(&self.pool).await.unwrap();
             let stored = DB::optional_document_row(&row,"process_metrics").unwrap().unwrap();

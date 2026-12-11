@@ -4,6 +4,13 @@ use super::{continuation_v2, store::Store};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
+/// Server #1683: the full run reads a v2 step still makes with the run
+/// snapshot on, each after the step's history or a write made the previous
+/// one stale.
+const RUN_ROWS: usize = 4;
+/// And its registration reads, incarnation token included.
+const REGISTRATIONS: usize = 1;
+
 store_methods! {
     /// One v2 step after `prior` side-effect events, measured. The worker
     /// and its queue are named after the workflow, so each step's carried
@@ -91,10 +98,35 @@ store_methods! {
             assert_eq!(counts.count("INSERT INTO dw_task_completions(task_id,receipt) VALUES ($1,$2)"), 2);
             assert_eq!(counts.count_prefix("UPDATE dw_task_completions SET receipt="), 0);
         }
+        for counts in [&short, &long] {
+            Self::assert_run_snapshot_reads(counts, false);
+        }
         let (short, long) = (entries(&short), entries(&long));
         let differing: Vec<_> = short.iter().filter(|entry| !long.contains(entry))
             .chain(long.iter().filter(|entry| !short.contains(entry))).collect();
         assert!(differing.is_empty(), "the same statements whatever the history length: {differing:#?}");
+    }
+
+    /// Server #1683: with the run snapshot on, the step reads each run row,
+    /// registration and activation probe it already read only after a write
+    /// dropped them. `replay`: the store reads SDK behavior flags.
+    pub(super) fn assert_run_snapshot_reads(counts: &super::sql_counts::Counts, replay: bool) {
+        let all = counts.entries().into_iter().map(|(sql, count)| format!("{count} {}", &sql[..sql.len().min(120)])).collect::<Vec<_>>();
+        if !super::run_snapshot::configured() {
+            return;
+        }
+        // Answered by a cached row: every narrow run and registration read.
+        for narrow in ["SELECT status FROM workflow_runs WHERE id=$1", "SELECT workflow_type,workflow_class FROM workflow_runs WHERE id=$1",
+            "SELECT workflow_instance_id FROM workflow_runs WHERE id=$1", "SELECT last_history_sequence FROM workflow_runs WHERE id=$1",
+            super::run_snapshot::CURRENT_TOKEN_SQL, "SELECT capabilities FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2",
+            "SELECT build_id,sdk_version FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2",
+            "SELECT capabilities,capability_manifest,build_id,sdk_version,process_metrics FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2"] {
+            assert_eq!(counts.count(narrow), 0, "{narrow}: {all:#?}");
+        }
+        assert_eq!(counts.count(super::run_snapshot::RUN_ROW_SQL), RUN_ROWS, "{all:#?}");
+        assert_eq!(counts.count(super::worker_poll_fence::FENCE_REGISTRATION), REGISTRATIONS, "{all:#?}");
+        let probes = counts.count_prefix("SELECT 1 FROM dw_sdk_behavior_flag_activations");
+        assert_eq!(probes, if replay { 1 } else { 0 }, "{all:#?}");
     }
 
     /// Every history write updates the remembered sequence, a remembering
@@ -161,5 +193,17 @@ async fn sqlite_v2_statements_do_not_depend_on_history_length() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::<sqlx::Sqlite>::new(super::sqlite::open(directory.path().join("v2-counts.sqlite").to_str().unwrap()).await.unwrap());
     store.qualify_v2_statement_counts().await;
+    store.close().await;
+}
+
+/// Server #1683: the activation probes of a store that reads SDK behavior
+/// flags, as every production store does, are answered once per step.
+#[tokio::test]
+async fn sqlite_v2_step_probes_activations_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::<sqlx::Sqlite>::new(super::sqlite::open(directory.path().join("v2-probes.sqlite").to_str().unwrap()).await.unwrap());
+    store.workflow_turn_mode = super::workflow_turns::Mode::Replay;
+    let (_, counts) = store.measured_v2_step("v2-probes", 0).await;
+    Store::<sqlx::Sqlite>::assert_run_snapshot_reads(&counts, true);
     store.close().await;
 }

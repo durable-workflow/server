@@ -320,6 +320,7 @@ fn query<DB: Backend>(sql: &'static str) -> sqlx::query::Query<'static, DB, DB::
 where
     DB::Arguments: IntoArguments<DB>,
 {
+    crate::runtime::run_snapshot::observe::<DB>(sql);
     sqlx::query(AssertSqlSafe(DB::statement(sql)))
 }
 

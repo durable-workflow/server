@@ -36,7 +36,6 @@ pub(crate) fn capability() -> serde_json::Value {
         "required_for_every_worker": LeaseCredentialPolicy::configured() == LeaseCredentialPolicy::Required})
 }
 
-const CURRENT_TOKEN: &str = "SELECT token FROM dw_worker_registration_incarnations WHERE namespace=$1 AND worker_id=$2 AND status='active' ORDER BY created_at DESC LIMIT 1";
 const REGISTRATION_CAPABILITIES: &str = "SELECT capabilities FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2";
 
 pub(crate) use crate::config_audit::WorkerLeaseCredential as LeaseCredentialPolicy;
@@ -137,10 +136,7 @@ where
         if policy == LeaseCredentialPolicy::Required {
             return Ok(true);
         }
-        Ok(Self::query(REGISTRATION_CAPABILITIES)
-            .bind(namespace)
-            .bind(worker_id)
-            .fetch_optional(&mut **tx)
+        Ok(Self::registration_columns(tx, namespace, worker_id, REGISTRATION_CAPABILITIES)
             .await?
             .map(|row| DB::optional_document_row(&row, "capabilities"))
             .transpose()?
@@ -166,13 +162,7 @@ where
                 Ok(())
             };
         };
-        let current = Self::query(CURRENT_TOKEN)
-            .bind(namespace)
-            .bind(lease_owner)
-            .fetch_optional(&mut **tx)
-            .await?
-            .map(|row| DB::string(&row, "token"))
-            .transpose()?;
+        let current = Self::current_incarnation_token(tx, namespace, lease_owner).await?;
         if current.is_some_and(|current| same_token(&current, presented)) {
             Ok(())
         } else {

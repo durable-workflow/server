@@ -181,8 +181,8 @@ store_methods! {
     ) -> Result<Option<&'static str>> {
         let run_id = DB::string(run, "id")?;
         let owner = DB::optional_string(task, "lease_owner")?.unwrap_or_default();
-        let registration = Self::query("SELECT build_id,sdk_version FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
-            .bind(self.namespace.as_ref()).bind(owner.as_str()).fetch_optional(&mut **tx).await?;
+        let registration = Self::registration_columns(tx, self.namespace.as_ref(), owner.as_str(),
+            "SELECT build_id,sdk_version FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2").await?;
         let build = match &registration {
             Some(row) => DB::optional_string(row, "build_id")?.or(DB::optional_string(row, "sdk_version")?),
             None => None,
@@ -211,7 +211,7 @@ store_methods! {
         }
         let last = DB::number(run, "last_history_sequence")?;
         if self.workflow_turn_mode.reads_sdk_behavior_flags()
-            && Self::has_sdk_behavior_activation_through(&mut **tx, &run_id, last).await?
+            && Self::transition_activation_through(tx, &run_id, last).await?
         {
             return Ok(Some(super::sdk_behavior_flags::ORDINARY_CLAIM_REQUIRED));
         }

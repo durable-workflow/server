@@ -269,7 +269,7 @@ store_methods! {
         else { panic!("the registered fixture worker must be fenced"); };
         self.count_reset();
         assert!(self.task_eligibility(
-            &mut connection, candidate, &payload, &run, &worker, &types, "workflow", "counted", "1.20",
+            &mut connection, candidate, &payload, &run, &worker, &types, "workflow", "counted", "1.20", false,
         ).await.unwrap().is_some());
         let offer = self.peek_execution_offer("count-worker", "counted", "workflow", "1.20", &fence).await.unwrap().unwrap();
         assert_eq!((offer.task_id.as_str(), offer.kind, offer.observed_attempt), (task_id.as_str(), "workflow", Some(0)));

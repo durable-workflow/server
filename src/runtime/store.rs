@@ -397,6 +397,7 @@ where
     pub(super) fn query(sql: &'static str) -> sqlx::query::Query<'static, DB, DB::Arguments> {
         #[cfg(test)]
         super::sql_counts::record(sql);
+        super::run_snapshot::observe::<DB>(sql);
         // Dialect conversion starts from a compiled static template. Runtime
         // values are always encoded by bind(), never interpolated into SQL.
         sqlx::query(sqlx::AssertSqlSafe(DB::statement(sql)))
@@ -406,6 +407,7 @@ where
     ) -> sqlx::query::QueryScalar<'static, DB, i64, DB::Arguments> {
         #[cfg(test)]
         super::sql_counts::record(sql);
+        super::run_snapshot::observe::<DB>(sql);
         sqlx::query_scalar(sqlx::AssertSqlSafe(DB::statement(sql)))
     }
     pub(super) fn new(pool: Pool<DB>) -> Self {
@@ -2243,11 +2245,7 @@ where
     }
 
     async fn read_run_status(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<String> {
-        let run = Self::query("SELECT status FROM workflow_runs WHERE id=$1")
-            .bind(run_id)
-            .fetch_one(&mut **tx)
-            .await?;
-        DB::string(&run, "status")
+        Self::transition_run_status(tx, run_id, false).await
     }
 
     fn open_run_status(status: &str) -> bool {
@@ -3570,7 +3568,7 @@ where
             }
             let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1").bind(&run_id).fetch_one(&mut *read).await?;
             let payload = DB::document_row(&task, "payload")?;
-            let Some(eligibility) = self.task_eligibility(&mut *read, &task, &payload, &run, &worker, &types, kind, queue, protocol_version).await?
+            let Some(eligibility) = self.task_eligibility(&mut *read, &task, &payload, &run, &worker, &types, kind, queue, protocol_version, false).await?
             else { continue; };
             if let Some(session) = eligibility.session.as_ref() {
                 let connection = match eligibility.activity.as_ref() {
@@ -3614,6 +3612,7 @@ where
         kind: &str,
         queue: &str,
         protocol_version: &str,
+        activation_free: bool,
     ) -> Result<Option<TaskEligibility<DB::Row>>> {
         let run_id = DB::string(task, "workflow_run_id")?;
         // A closed run offers only an activity that keeps its abandon
@@ -3654,8 +3653,15 @@ where
             {
                 return Ok(None);
             }
+            // `activation_free`: the claim's transaction already proved the
+            // run has no activation (Server #1683).
             if self.workflow_turn_mode.reads_sdk_behavior_flags()
-                && Self::has_sdk_behavior_activation_through(connection, &run_id, DB::number(run, "last_history_sequence")?).await?
+                && if activation_free {
+                    Self::assert_no_activation(connection, &run_id, DB::number(run, "last_history_sequence")?).await?;
+                    false
+                } else {
+                    Self::has_sdk_behavior_activation_through(connection, &run_id, DB::number(run, "last_history_sequence")?).await?
+                }
                 && (!super::sdk_behavior_flags::reader_supported(&manifest)
                     || !self.flag_reader_may_claim(connection, task_payload, &DB::string(worker, "worker_id")?).await?)
             {
@@ -3790,7 +3796,7 @@ where
         protocol_version: &str,
         page: Option<i64>,
         poll_request: Option<&super::workflow_poll_requests::WorkflowPollRequest>,
-        registration: Option<DB::Row>,
+        registration: Option<Arc<DB::Row>>,
     ) -> Result<Option<Value>> {
         let worker_id = text(body, "worker_id")?;
         let queue = text(body, "task_queue")?;
@@ -3806,6 +3812,7 @@ where
             .bind(self.namespace.as_ref())
             .fetch_optional(&mut **tx)
             .await?
+            .map(Arc::new)
             .ok_or_else(|| refuse(StatusCode::CONFLICT, "worker_not_registered"))?,
         };
         if DB::string(&worker, "task_queue")? != queue {
@@ -3955,15 +3962,13 @@ where
                 }
                 continue;
             }
-            let mut run = Self::query("SELECT * FROM workflow_runs WHERE id=$1")
-                .bind(&run_id)
-                .fetch_one(&mut **tx)
-                .await?;
+            let mut run = Self::run_row(tx, &run_id).await?;
             let claim_time = now();
             let mut verified = None;
             if let Some(expected) = tx.claim_only.as_ref().and_then(|target| target.eligibility_digest) {
+                let activation_free = Self::activation_known_free(tx, &run_id);
                 let Some(eligibility) = self.task_eligibility(
-                    &mut **tx, &task, &task_payload, &run, &worker, &types, kind, queue, protocol_version,
+                    &mut **tx, &task, &task_payload, &run, &worker, &types, kind, queue, protocol_version, activation_free,
                 ).await? else { return Ok(None); };
                 let timeout = if kind == "workflow" {
                     Self::timeout_cleanup_due(tx, &run, claim_time).await?
@@ -3978,15 +3983,16 @@ where
             // Server #1201: a workflow claim past the work deadline enters
             // timeout cleanup first, so this claim carries the interruption.
             if kind == "workflow" && self.enter_timeout_cleanup(tx, &run, claim_time).await? {
-                run = Self::query("SELECT * FROM workflow_runs WHERE id=$1").bind(&run_id).fetch_one(&mut **tx).await?;
+                run = Self::run_row(tx, &run_id).await?;
                 verified = None;
             }
             tx.remember_run_tags(&run_id,&run);
             let eligibility = match verified {
                 Some(eligibility) => eligibility,
                 None => {
+                    let activation_free = Self::activation_known_free(tx, &run_id);
                     let Some(eligibility) = self.task_eligibility(
-                        &mut **tx, &task, &task_payload, &run, &worker, &types, kind, queue, protocol_version,
+                        &mut **tx, &task, &task_payload, &run, &worker, &types, kind, queue, protocol_version, activation_free,
                     ).await? else { continue; };
                     eligibility
                 }
@@ -5250,10 +5256,8 @@ where
         self.guard_parallel_group_policies(&mut tx, &task, commands).await?;
         // `MessageStreamService::validateCompletion`, before anything changes.
         let streams = super::message_streams::Completion::of(&body);
-        let stream_instance = Self::query("SELECT workflow_instance_id FROM workflow_runs WHERE id=$1")
-            .bind(DB::string(&task, "workflow_run_id")?)
-            .fetch_one(&mut *tx)
-            .await?;
+        let stream_instance = Self::run_columns(&mut tx, &DB::string(&task, "workflow_run_id")?,
+            "SELECT workflow_instance_id FROM workflow_runs WHERE id=$1").await?;
         let stream_instance = DB::string(&stream_instance, "workflow_instance_id")?;
         if !streams.is_empty() {
             self.validate_stream_completion(&mut tx, &stream_instance, &DB::string(&task, "workflow_run_id")?, &streams)
@@ -5354,7 +5358,7 @@ where
         // enters timeout cleanup before its commands apply, so the outcome
         // does not depend on whether the idle wake ran first.
         let run = if !deferred && self.enter_timeout_cleanup(&mut tx, &run, now()).await? {
-            Self::query("SELECT * FROM workflow_runs WHERE id=$1").bind(&run_id).fetch_one(&mut *tx).await?
+            Self::run_row(&mut tx, &run_id).await?
         } else {
             run
         };
@@ -5494,7 +5498,7 @@ where
         let start_turn = std::sync::Mutex::new(None);
         let apply = Apply {
             codec: &codec,
-            run: &run,
+            run: &*run,
             task: &task,
             task_id,
             run_id: &run_id,
@@ -5522,7 +5526,7 @@ where
                 if Self::cancellation_request(&run)?.is_none()
                     && Self::deliverable_signal(&mut tx, &run_id, task_payload["workflow_signal_id"].as_str()).await?
                 {
-                    Self::query("UPDATE workflow_runs SET status='waiting' WHERE id=$1").bind(&run_id).execute(&mut *tx).await?;
+                    Self::mark_run_waiting(&mut tx, &run_id).await?;
                 } else {
                     let build = continued_build.as_ref().expect("resolved continue-as-new build");
                     let prepared = external.get(&(index, "arguments")).filter(|payload| payload.protected);
@@ -5539,10 +5543,7 @@ where
                     command["type"].as_str(),
                     Some("schedule_activity" | "start_timer" | "open_condition_wait" | "open_signal_wait")
                 ) {
-                    Self::query("UPDATE workflow_runs SET status='waiting' WHERE id=$1")
-                        .bind(&run_id)
-                        .execute(&mut *tx)
-                        .await?;
+                    Self::mark_run_waiting(&mut tx, &run_id).await?;
                 }
             } else {
                 if Self::cancellation_request(&run)?.is_some() {
@@ -5550,7 +5551,7 @@ where
                 } else if Self::deliverable_signal(&mut tx, &run_id, task_payload["workflow_signal_id"].as_str()).await? {
                     // A signal committed after the worker read history: give
                     // it a turn before the close (Server 2.10.0).
-                    Self::query("UPDATE workflow_runs SET status='waiting' WHERE id=$1").bind(&run_id).execute(&mut *tx).await?;
+                    Self::mark_run_waiting(&mut tx, &run_id).await?;
                 } else {
                     // Core settles the run's open activities and timers before
                     // the terminal event (Server #1193, workflow#1117); open
@@ -6919,11 +6920,9 @@ where
         {
             return Ok(());
         }
-        let run = Self::query("SELECT status FROM workflow_runs WHERE id=$1")
-            .bind(DB::string(task, "workflow_run_id")?)
-            .fetch_one(&mut **tx)
-            .await?;
-        if !matches!(DB::string(&run, "status")?.as_str(), "completed" | "failed") {
+        // The whole row: `activity_run` reads it next (Server #1683).
+        let status = Self::transition_run_status(tx, &DB::string(task, "workflow_run_id")?, true).await?;
+        if !matches!(status.as_str(), "completed" | "failed") {
             return Ok(());
         }
         Err(super::RuntimeError::Protocol {
@@ -6933,11 +6932,8 @@ where
         })
     }
 
-    pub(super) async fn active_run(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<DB::Row> {
-        let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1")
-            .bind(run_id)
-            .fetch_one(&mut **tx)
-            .await?;
+    pub(super) async fn active_run(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Arc<DB::Row>> {
+        let run = Self::run_row(tx, run_id).await?;
         if !matches!(
             DB::string(&run, "status")?.as_str(),
             "pending" | "running" | "waiting"

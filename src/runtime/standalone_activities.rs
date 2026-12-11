@@ -401,10 +401,7 @@ where
         run_id: &str,
         close: HostClose<'_>,
     ) -> Result<bool> {
-        let run = Self::query("SELECT workflow_type,workflow_class FROM workflow_runs WHERE id=$1")
-            .bind(run_id)
-            .fetch_one(&mut **tx)
-            .await?;
+        let run = Self::run_columns(tx, run_id, "SELECT workflow_type,workflow_class FROM workflow_runs WHERE id=$1").await?;
         if DB::string(&run, "workflow_type")? != HOST_TYPE && DB::string(&run, "workflow_class")? != HOST_TYPE {
             return Ok(false);
         }

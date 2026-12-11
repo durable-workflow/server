@@ -972,7 +972,7 @@ where
             }
             let metrics = DB::optional_document_row(&worker, "process_metrics")?.unwrap_or(Value::Null);
             let protocol = metrics[PROTOCOL_METRIC].as_str().unwrap_or_default();
-            let Some(eligible) = self.task_eligibility(&mut **tx, task, &payload, run, &worker, &types, &kind, &queue, protocol).await?
+            let Some(eligible) = self.task_eligibility(&mut **tx, task, &payload, run, &worker, &types, &kind, &queue, protocol, false).await?
             else { continue };
             if activity && eligible.activity.is_none() {
                 continue;
