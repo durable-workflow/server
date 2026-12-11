@@ -70,8 +70,13 @@ for (const file of files) {
   const text = readFileSync(file, 'utf8');
 
   if (ext === '.html' || ext === '.svg') {
-    for (const match of text.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
-      if (!/\bsrc\s*=/.test(match[1] ?? '') || (match[2] ?? '').trim() !== '') report(file, 'inline <script>');
+    // Every opening tag must load a file, and nothing may sit before its end
+    // tag. End tags may carry whitespace or junk before ">" (</script >).
+    for (const match of text.matchAll(/<script\b([^>]*)>/gi)) {
+      const start = (match.index ?? 0) + match[0].length;
+      const end = text.slice(start).search(/<\/script\b[^>]*>/i);
+      const body = end === -1 ? text.slice(start) : text.slice(start, start + end);
+      if (!/\bsrc\s*=/i.test(match[1] ?? '') || body.trim() !== '') report(file, 'inline <script>');
     }
     if (/<style\b/i.test(text)) report(file, 'inline <style> element');
     if (/\sstyle\s*=/i.test(text)) report(file, 'style= attribute');
