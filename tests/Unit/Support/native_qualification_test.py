@@ -1025,10 +1025,23 @@ class WorkflowContracts(unittest.TestCase):
         self.assertNotIn("contents: write", promotion)
         self.assertIn("native_alias_promote.py verify", readonly)
         self.assertIn("native_alias_promote.py promote", protected)
-        for name, steps in E.RELEASE_JOBS.items():
-            self.assertIn("name: " + name, publisher)
+        # A job from a called workflow is reported as "<caller> / <called>";
+        # the caller job lives in the publisher, the called job and its steps
+        # in waterline-ui.yml, which the publisher calls with build_only at
+        # its default, so the embed job is always skipped there.
+        called = (ROOT / ".github/workflows/waterline-ui.yml").read_text()
+        self.assertIn("uses: ./.github/workflows/waterline-ui.yml", publisher)
+        self.assertNotIn("build_only:", publisher)
+        self.assertIn("if: ${{ !inputs.build_only", called)
+        for name, steps in [*E.RELEASE_JOBS.items(), *((n, ()) for n in E.RELEASE_SKIPPED_JOBS)]:
+            source = publisher
+            if " / " in name:
+                caller, name = name.split(" / ", 1)
+                self.assertIn("name: " + caller, publisher)
+                source = called
+            self.assertIn("name: " + name, source)
             for step in steps:
-                self.assertIn("name: " + step, publisher)
+                self.assertIn("name: " + step, source)
 
     def test_receipt_authority_follows_body_and_cleanup_in_existing_jobs(self):
         for role in ("corpus", "compose"):

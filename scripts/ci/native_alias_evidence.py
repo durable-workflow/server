@@ -69,7 +69,20 @@ RELEASE_JOBS = {
         "Scan published " + platform: ("Scan the published " + platform + " digest",)
         for platform in PLATFORMS
     },
+    # Server #1691: both architecture builds wait for the tag's Waterline UI
+    # checks, called from waterline-ui.yml, so its job is named
+    # "<caller job> / <called job>".
+    "Check and build the Waterline UI / Check and build the Waterline UI": (
+        "Typecheck, lint, license check, build, CSP scan and unit tests",
+    ),
 }
+# Jobs the release run reports that never run in a release: the called
+# Waterline UI workflow's embedded-Server smoke runs only when build_only is
+# false, and the release calls it with the default, true. Each is admitted
+# only as skipped; any other conclusion refuses.
+RELEASE_SKIPPED_JOBS = frozenset({
+    "Check and build the Waterline UI / Embed the Waterline UI in a release Server",
+})
 QUALIFICATION_STEPS = {
     "corpus": (
         "Record and compare the corpus against the native image",
@@ -350,12 +363,13 @@ def workflow_run(provider: Provider, selected: dict[str, Any], role: str,
     return run
 
 
-def jobs(provider: Provider, run: dict[str, Any], required: dict[str, tuple[str, ...]]) -> dict[str, Any]:
+def jobs(provider: Provider, run: dict[str, Any], required: dict[str, tuple[str, ...]],
+         skipped: frozenset[str] = frozenset()) -> dict[str, Any]:
     page = provider.api(f"repos/{REPOSITORY}/actions/runs/{run['id']}/jobs?filter=all&per_page=100")
     require(type(page) is dict and type(page.get("jobs")) is list
             and type(page.get("total_count")) is int
             and len(page["jobs"]) == page["total_count"] <= 100, "provider_jobs_incomplete")
-    selected, ids = {}, set()
+    selected, ids, seen_skipped = {}, set(), set()
     for job in page["jobs"]:
         require(type(job) is dict and positive(job.get("id"))
                 and job["id"] not in ids and literal(job.get("run_id"), run["id"])
@@ -365,6 +379,12 @@ def jobs(provider: Provider, run: dict[str, Any], required: dict[str, tuple[str,
         if job["run_attempt"] != run["run_attempt"]:
             continue
         name = job.get("name")
+        if type(name) is str and name in skipped and name not in required:
+            require(name not in seen_skipped and job.get("head_sha") == run["head_sha"]
+                    and job.get("status") == "completed" and job.get("conclusion") == "skipped",
+                    "provider_job_set")
+            seen_skipped.add(name)
+            continue
         require(type(name) is str and name in required and name not in selected,
                 "provider_job_set")
         require(job.get("head_sha") == run["head_sha"] and job.get("status") == "completed"
@@ -551,7 +571,7 @@ def verify(value: dict[str, Any], provider: Provider) -> dict[str, Any]:
     release = value["release"]
     runner, binding = release_subject(provider, release)
     publication = workflow_run(provider, release, "release", release)
-    publication_jobs = jobs(provider, publication, RELEASE_JOBS)
+    publication_jobs = jobs(provider, publication, RELEASE_JOBS, RELEASE_SKIPPED_JOBS)
     completed = max([timestamp(publication["updated_at"])] +
                     [timestamp(job["completed_at"]) for job in publication_jobs.values()])
     subjects = provider.publication_subjects(release)
