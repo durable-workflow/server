@@ -64,7 +64,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 ## Operator UI
 
-Server 3.52.0 and later include Waterline, the operator UI. It is off by
+Server 3.52.1 and later include Waterline, the operator UI. It is off by
 default. Turn it on with one setting:
 
 ```bash
