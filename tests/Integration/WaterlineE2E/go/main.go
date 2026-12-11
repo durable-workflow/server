@@ -38,7 +38,7 @@ type itemInput struct {
 
 // The query takes an argument: Go SDK v0.33.0 cannot decode a query with no
 // arguments into dw.Unit, which is what a query from the UI with an empty
-// argument list sends.
+// argument list sends (durable-workflow/sdk-go#238).
 type itemsQuery struct {
 	Separator string
 }

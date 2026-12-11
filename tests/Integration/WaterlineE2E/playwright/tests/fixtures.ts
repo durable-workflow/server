@@ -110,7 +110,7 @@ export async function sessionDocument(page: Page): Promise<{ csrf_token: string;
 /**
  * The text inside a query or update response's Avro result envelope. A Go
  * worker returns only the envelope, and the Server does not yet project it to
- * a JSON `result`, so the UI shows null for it (server#1691 follow-up).
+ * a JSON `result`, so the UI shows null for it (#1701).
  */
 export async function envelopeText(response: Response): Promise<string> {
   const body = await response.json();
