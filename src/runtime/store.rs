@@ -2265,7 +2265,15 @@ where
     ) -> Result<Option<String>> {
         let open = Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
             .bind(run_id).fetch_one(&mut **tx).await?;
-        if open != 0 {
+        // Server #1688: the one open task may be the turn a completed update
+        // queued for its open condition (#1446), not yet claimed. A signal
+        // takes that turn as its own task below.
+        let evaluation = if open == 1 {
+            Self::unclaimed_update_evaluation(tx, run_id).await?
+        } else {
+            None
+        };
+        if open != 0 && evaluation.is_none() {
             return Ok(None);
         }
         // `nextReadyUpdate`: the earliest accepted update, unless an earlier
@@ -2284,6 +2292,11 @@ where
             .await?
             .is_none()
         {
+            // An accepted update goes before any later signal. It keeps the
+            // evaluation's turn ahead of it, as before.
+            if evaluation.is_some() {
+                return Ok(None);
+            }
             let task_id = Self::create_update_task(
                 tx,
                 run_id,
@@ -2311,7 +2324,13 @@ where
             if let Some(signal_wait_id) = signal_wait_id {
                 payload["signal_wait_id"] = json!(signal_wait_id);
             }
-            let task_id = Self::create_condition_input_task(tx, run_id, queue, payload).await?;
+            let task_id = match evaluation {
+                Some(task_id) => {
+                    Self::retarget_condition_input_task(tx, run_id, &task_id, payload).await?;
+                    task_id
+                }
+                None => Self::create_condition_input_task(tx, run_id, queue, payload).await?,
+            };
             Ok(Some(task_id))
         }
     }
@@ -7003,6 +7022,25 @@ where
         payload[super::condition_resolution_clock::CLOCK] =
             super::condition_resolution_clock::candidate(now());
         Self::create_task(tx, run_id, queue, "workflow", payload).await
+    }
+
+    /// Server #1688: give a ready task that no worker has claimed a new
+    /// resume source. Its row, routing and ready time stay. The payload is
+    /// replaced along with its clock candidate, which no claim has offered.
+    /// A candidate from before the new input could precede it.
+    pub(super) async fn retarget_condition_input_task(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        task_id: &str,
+        mut payload: Value,
+    ) -> Result<()> {
+        let at = now();
+        payload[super::condition_resolution_clock::CLOCK] = super::condition_resolution_clock::candidate(at);
+        tx.summary_changed(run_id);
+        Self::query("UPDATE workflow_tasks SET payload=$1,updated_at=$2 WHERE id=$3 AND workflow_run_id=$4 AND task_type='workflow' AND status='ready' AND leased_at IS NULL")
+            .bind(DB::document(&payload)).bind(DB::bind_time(at)).bind(task_id).bind(run_id)
+            .execute(&mut **tx).await?;
+        Ok(())
     }
 
     /// Read the latest checkpoint on the logical activity across its previous
