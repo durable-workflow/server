@@ -6,6 +6,7 @@ on:
     paths:
       - ".github/workflows/server-perf.yml"
       - ".github/workflows/capacity-schema-publication.yml"
+      - "Dockerfile.native"
       - "docker-compose.php.yml"
       - "tests/Fixtures/ServerParityBaselines/php-2.11.8.json"
       - "benchmarks/capacity/**"
@@ -29,6 +30,7 @@ on:
     paths:
       - ".github/workflows/server-perf.yml"
       - ".github/workflows/capacity-schema-publication.yml"
+      - "Dockerfile.native"
       - "docker-compose.php.yml"
       - "tests/Fixtures/ServerParityBaselines/php-2.11.8.json"
       - "benchmarks/capacity/**"

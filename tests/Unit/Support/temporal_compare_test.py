@@ -42,7 +42,7 @@ def slot(race: str, index: int, system: str, seconds: list[float], ok: bool = Tr
 class PinsTest(unittest.TestCase):
     def test_every_locked_image_is_a_digest(self):
         images = tc.load_images_lock()
-        for name in ("temporal", "roadrunner", "php", "mysql", "postgres", "rust-builder", "uv"):
+        for name in ("temporal", "roadrunner", "php", "mysql", "postgres", "node-ui", "rust-builder", "uv"):
             self.assertIn(name, images)
             self.assertRegex(images[name]["ref"], r"@sha256:[0-9a-f]{64}$")
 

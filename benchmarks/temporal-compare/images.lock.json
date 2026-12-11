@@ -25,6 +25,10 @@
       "ref": "mirror.gcr.io/library/postgres:16.16@sha256:07abc3f43c9395b0bdbbab36bc25ddb0e8d83cd4fcafb5fb7d6abe14ff156dd8",
       "use": "PostgreSQL 16 for the native Server"
     },
+    "node-ui": {
+      "ref": "mirror.gcr.io/library/node:26.15.0-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f",
+      "use": "Builds the embedded Waterline UI (Dockerfile.native ui stage)"
+    },
     "rust-builder": {
       "ref": "mirror.gcr.io/library/rust:1.99.0-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6",
       "use": "Builds the native Server (Dockerfile.native build stage)"
