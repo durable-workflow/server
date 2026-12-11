@@ -48,6 +48,10 @@ pub struct Runtime {
     /// (Server #534). It is not a role token, so it never changes the legacy
     /// token's access.
     pub(crate) metrics_token: Option<Arc<str>>,
+    /// `DW_VIEWER_TOKEN`: the read-only `viewer` role (server#1691). Like the
+    /// metrics credential it is not one of PHP's role tokens, so configuring
+    /// it never changes the legacy token's access.
+    pub(crate) viewer_token: Option<Arc<str>>,
     /// `DW_AUTH_DRIVER=none` and `DW_RUNTIME_CREDENTIALS_ENABLED`.
     pub(crate) auth: AuthOptions,
     scheduler: Arc<TimerScheduler>,
@@ -472,6 +476,12 @@ impl Runtime {
         self
     }
 
+    /// The read-only `viewer` credential (`DW_VIEWER_TOKEN`, server#1691).
+    pub fn with_viewer_token(mut self, token: Option<String>) -> Self {
+        self.viewer_token = token.filter(|value| !value.is_empty()).map(Arc::from);
+        self
+    }
+
     /// Replaces the storage admission settings (Server #951) for this
     /// runtime's request guard, polls and maintenance loop.
     pub fn with_storage_admission(self, settings: super::storage_admission::Settings) -> Self {
@@ -669,6 +679,7 @@ impl Runtime {
             token: token.into(),
             role_tokens: [None, None, None],
             metrics_token: None,
+            viewer_token: None,
             auth: AuthOptions::default(),
             scheduler: Arc::new(TimerScheduler::new()),
             signal_codec: Arc::new(Semaphore::new(1)),
@@ -780,6 +791,7 @@ impl Runtime {
             token: self.token.clone(),
             role_tokens: self.role_tokens.clone(),
             metrics_token: self.metrics_token.clone(),
+            viewer_token: self.viewer_token.clone(),
             auth: self.auth,
             scheduler: self.scheduler.clone(),
             signal_codec: self.signal_codec.clone(),

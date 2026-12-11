@@ -525,6 +525,15 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
                 return Some((Principal::role(role, "token", false), false));
             }
         }
+        // The read-only credential (server#1691). Startup refuses a value
+        // shared with any other token, so the order cannot widen it.
+        if runtime
+            .viewer_token
+            .as_ref()
+            .is_some_and(|secret| bool::from(provided.as_bytes().ct_eq(secret.as_bytes())))
+        {
+            return Some((Principal::role("viewer", "token", false), false));
+        }
         // The scrape-only credential (Server #534). Startup refuses a value
         // shared with any other token, so the order cannot widen it.
         if runtime
@@ -1187,6 +1196,7 @@ async fn apply_retention_plan(
 pub fn route_roles(method: &Method, path: &str, payload_completion: bool) -> &'static [&'static str] {
     let worker = path == "/api/worker" || path.starts_with("/api/worker/");
     let payload = path == "/api/external-payloads/v1" || path.starts_with("/api/external-payloads/v1/");
+    let read = matches!(*method, Method::GET | Method::HEAD);
     if path == "/api/external-payloads/v1"
         && *method == Method::POST
         && payload_completion
@@ -1196,10 +1206,17 @@ pub fn route_roles(method: &Method, path: &str, payload_completion: bool) -> &'s
         // The `metrics` role reaches no other route. A tenant-bound scrape
         // reads only the namespace's aggregates.
         &["metrics", "admin"]
-    } else if payload || path == "/api/worker/register" || path == "/api/cluster/info" {
+    } else if path == "/api/cluster/info" {
+        // The Waterline UI reads discovery as well as SDKs and workers.
+        &["worker", "viewer", "operator", "admin"]
+    } else if payload || path == "/api/worker/register" {
         &["worker", "operator", "admin"]
     } else if worker {
         &["worker"]
+    } else if read && path.starts_with("/api/system/") {
+        // Diagnostic and dashboard reads (server#1691). Every system pass,
+        // hold change and POST stays admin-only.
+        &["viewer", "operator", "admin"]
     } else if path.starts_with("/api/workers/") && *method != Method::GET
         || path == "/api/namespaces" && *method == Method::POST
         || path == "/api/storage/test"
@@ -1207,7 +1224,7 @@ pub fn route_roles(method: &Method, path: &str, payload_completion: bool) -> &'s
         || path.starts_with("/api/namespaces/") && matches!(*method, Method::PUT | Method::DELETE)
         // Planning or applying a retention change needs an admin.
         || retention_plan_route(path)
-        // PHP's system routes are admin-only.
+        // PHP's system routes are admin-only; native admits the reads above.
         || path.starts_with("/api/system/")
         || path == "/api/runtime-credentials"
         || path.starts_with("/api/runtime-credentials/")
@@ -1217,9 +1234,22 @@ pub fn route_roles(method: &Method, path: &str, payload_completion: bool) -> &'s
         || catalog_admin_route(path)
     {
         &["admin"]
+    } else if read || *method == Method::POST && workflow_query_route(path) {
+        // The read-only `viewer` role (server#1691): every read an operator
+        // may make, and workflow queries, which are reads by contract.
+        &["viewer", "operator", "admin"]
     } else {
         &["operator", "admin"]
     }
+}
+
+/// `POST /api/workflows/{id}/query/{name}` and its selected-run form.
+fn workflow_query_route(path: &str) -> bool {
+    path.strip_prefix("/api/workflows/").is_some_and(|rest| {
+        matches!(rest.split('/').collect::<Vec<_>>().as_slice(),
+            [workflow, "query", name] | [workflow, "runs", _, "query", name]
+                if !workflow.is_empty() && !name.is_empty())
+    })
 }
 
 fn retention_plan_route(path: &str) -> bool {

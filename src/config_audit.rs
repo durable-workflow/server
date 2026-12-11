@@ -634,6 +634,8 @@ pub const NATIVE_HONORED: &[Setting] = &[
     Setting { name: "DW_WORKER_LEASE_CREDENTIAL", legacy: None, disposition: Honored },
     // Server #534: the scrape-only credential for `GET /metrics`.
     Setting { name: "DW_METRICS_TOKEN", legacy: None, disposition: Honored },
+    // Server #1691: the read-only `viewer` credential.
+    Setting { name: "DW_VIEWER_TOKEN", legacy: None, disposition: Honored },
     Setting { name: "DW_V2_LIMIT_HISTORY_TRANSACTION_ROWS", legacy: Some("WORKFLOW_V2_LIMIT_HISTORY_TRANSACTION_ROWS"), disposition: Honored },
 ];
 

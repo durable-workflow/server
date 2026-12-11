@@ -205,19 +205,36 @@ fn token_setting(primary: &str, legacy: &str) -> Result<Option<String>, Box<dyn 
     Ok(value)
 }
 
-/// `DW_METRICS_TOKEN` (Server #534), native's scrape-only credential. It has
-/// no legacy name; an empty value leaves it unset.
+/// `DW_METRICS_TOKEN` (Server #534), native's scrape-only credential.
 fn metrics_token_setting() -> Result<Option<String>, Box<dyn Error>> {
-    auth_value("DW_METRICS_TOKEN")?;
-    let value = config_audit::effective(|key| env::var(key).ok(), "DW_METRICS_TOKEN", None)
+    native_token_setting("DW_METRICS_TOKEN")
+}
+
+/// A native-only credential such as `DW_METRICS_TOKEN` or `DW_VIEWER_TOKEN`.
+/// It has no legacy name; an empty value leaves it unset.
+fn native_token_setting(name: &str) -> Result<Option<String>, Box<dyn Error>> {
+    auth_value(name)?;
+    let value = config_audit::effective(|key| env::var(key).ok(), name, None)
         .map(|value| value.string().to_owned())
         .filter(|value| !value.is_empty());
     if let Some(token) = &value
         && (token.trim() != token || token.chars().any(char::is_control))
     {
-        return Err("DW_METRICS_TOKEN has leading or trailing whitespace or a control character, such as a trailing newline from a Secret file; remove it".into());
+        return Err(format!("{name} has leading or trailing whitespace or a control character, such as a trailing newline from a Secret file; remove it").into());
     }
     Ok(value)
+}
+
+/// The read-only credential (`DW_VIEWER_TOKEN`, server#1691) must be its own
+/// secret: one shared with another token would make the viewer that token's
+/// role, or make that token read-only.
+fn distinct_viewer_token(viewer: Option<&str>, others: &[Option<&str>]) -> Result<(), &'static str> {
+    match viewer {
+        Some(viewer) if others.iter().flatten().any(|other| *other == viewer) => Err(
+            "DW_VIEWER_TOKEN must differ from DW_AUTH_TOKEN, DW_METRICS_TOKEN and every role token; a shared value would give the read-only credential another role",
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// The scrape credential must be its own secret: one shared with another
@@ -776,6 +793,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let operator_token = token_setting("DW_OPERATOR_TOKEN", "WORKFLOW_SERVER_OPERATOR_TOKEN")?;
     let admin_token = token_setting("DW_ADMIN_TOKEN", "WORKFLOW_SERVER_ADMIN_TOKEN")?;
     let metrics_token = metrics_token_setting()?;
+    let viewer_token = native_token_setting("DW_VIEWER_TOKEN")?;
     let token = auth_setting("DW_AUTH_TOKEN", "WORKFLOW_SERVER_AUTH_TOKEN")?
         .ok_or("DW_AUTH_TOKEN (or WORKFLOW_SERVER_AUTH_TOKEN) is required")?;
     if token.trim().is_empty() {
@@ -785,6 +803,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
     distinct_metrics_token(
         metrics_token.as_deref(),
         &[Some(token.as_str()), worker_token.as_deref(), operator_token.as_deref(), admin_token.as_deref()],
+    )?;
+    distinct_viewer_token(
+        viewer_token.as_deref(),
+        &[Some(token.as_str()), worker_token.as_deref(), operator_token.as_deref(), admin_token.as_deref(), metrics_token.as_deref()],
     )?;
     let address: SocketAddr = env::var("DW_BIND_ADDRESS")
         .unwrap_or_else(|_| "127.0.0.1:8080".into())
@@ -830,6 +852,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let runtime = runtime
         .with_role_tokens(worker_token, operator_token, admin_token)
         .with_metrics_token(metrics_token)
+        .with_viewer_token(viewer_token)
         .with_auth_options(anonymous, runtime_credentials)
         .with_avro_json_activity_poll(avro_json_activity_arguments)
         .with_observability_context(matches!(env::var("DW_OBSERVABILITY_CONTEXT_ENABLED").as_deref(), Ok("1" | "true")));
@@ -927,6 +950,16 @@ mod startup_tests {
             let refusal = distinct_metrics_token(Some("scrape"), &others).unwrap_err();
             assert!(refusal.starts_with("DW_METRICS_TOKEN must differ"), "{refusal}");
             assert!(!refusal.contains("scrape\""), "{refusal}");
+        }
+    }
+
+    #[test]
+    fn the_viewer_token_must_be_its_own_secret() {
+        assert_eq!(distinct_viewer_token(None, &[Some("auth"), None]), Ok(()));
+        assert_eq!(distinct_viewer_token(Some("read"), &[Some("auth"), Some("operator"), None, Some("scrape")]), Ok(()));
+        for others in [[Some("read"), None], [Some("auth"), Some("read")]] {
+            let refusal = distinct_viewer_token(Some("read"), &others).unwrap_err();
+            assert!(refusal.starts_with("DW_VIEWER_TOKEN must differ"), "{refusal}");
         }
     }
 
