@@ -318,7 +318,7 @@ async fn operator_metrics_and_health_count_a_waiting_run_as_published_php_does()
 }
 
 #[tokio::test]
-async fn operator_routes_are_admin_only_and_namespace_scoped() {
+async fn operator_routes_are_viewer_readable_and_namespace_scoped() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let legacy = router(runtime.clone());
@@ -338,10 +338,12 @@ async fn operator_routes_are_admin_only_and_namespace_scoped() {
         Some("worker-token".into()),
         Some("operator-token".into()),
         Some("admin-token".into()),
-    ));
+    ).with_viewer_token(Some("viewer-token".into())));
+    // Every `GET /api/system/*` is a viewer read (server#1691).
     for path in [METRICS, HEALTH] {
         for (token, allowed) in [
-            ("operator-token", false),
+            ("viewer-token", true),
+            ("operator-token", true),
             ("worker-token", false),
             ("admin-token", true),
         ] {

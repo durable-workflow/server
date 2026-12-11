@@ -4,14 +4,17 @@
   "notes": [
     "Every route the Native Server registers, with the roles route_roles admits and the lease proof its handler verifies.",
     "roles [] means the route is served before authentication (health and readiness only).",
+    "viewer is the read-only role (server#1691): every GET an operator may call, every /api/system/* GET, cluster discovery and workflow queries.",
     "registration_token: the lease owner's current registration token, required from every worker by default; DW_WORKER_LEASE_CREDENTIAL=declared is an explicit compatibility opt-down for declaring workers only.",
-    "Adding a route requires a reviewed row here; route_policy_tests fails otherwise."
+    "Adding a route requires a reviewed row here; route_policy_tests fails otherwise.",
+    "A principal bound to a tenant (a runtime credential) keeps every /api/system/* route admin-only, reads included, because some system reads span every namespace. The roles listed here are for unbound principals."
   ],
   "routes": [
     {
       "method": "GET",
       "path": "/api/activities",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -30,6 +33,7 @@
       "method": "GET",
       "path": "/api/activities/{activity_id}",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -49,6 +53,7 @@
       "path": "/api/cluster/info",
       "roles": [
         "worker",
+        "viewer",
         "operator",
         "admin"
       ],
@@ -58,6 +63,7 @@
       "method": "GET",
       "path": "/api/deployments",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -67,6 +73,7 @@
       "method": "GET",
       "path": "/api/deployments/{*name}",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -111,6 +118,7 @@
       "method": "GET",
       "path": "/api/namespaces",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -136,6 +144,7 @@
       "method": "GET",
       "path": "/api/namespaces/{namespace}",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -223,6 +232,7 @@
       "method": "GET",
       "path": "/api/schedules",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -250,6 +260,7 @@
       "method": "GET",
       "path": "/api/schedules/{schedule_id}",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -277,6 +288,7 @@
       "method": "GET",
       "path": "/api/schedules/{schedule_id}/history",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -313,6 +325,7 @@
       "method": "GET",
       "path": "/api/search-attributes",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -340,6 +353,7 @@
       "method": "GET",
       "path": "/api/service-catalog/{catalog}",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -349,6 +363,7 @@
       "method": "GET",
       "path": "/api/service-catalog/{catalog}/{id}",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -487,6 +502,7 @@
       "method": "GET",
       "path": "/api/service-endpoints/{endpoint}/services/{service}/operations/{operation}/service-calls/{call}",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -513,6 +529,8 @@
       "method": "GET",
       "path": "/api/system/activity-timeouts",
       "roles": [
+        "viewer",
+        "operator",
         "admin"
       ],
       "lease_proof": "none"
@@ -529,6 +547,8 @@
       "method": "GET",
       "path": "/api/system/external-payload-backup-hold",
       "roles": [
+        "viewer",
+        "operator",
         "admin"
       ],
       "lease_proof": "none"
@@ -561,6 +581,8 @@
       "method": "GET",
       "path": "/api/system/external-payload-cleanup",
       "roles": [
+        "viewer",
+        "operator",
         "admin"
       ],
       "lease_proof": "none"
@@ -577,6 +599,8 @@
       "method": "GET",
       "path": "/api/system/health",
       "roles": [
+        "viewer",
+        "operator",
         "admin"
       ],
       "lease_proof": "none"
@@ -585,6 +609,8 @@
       "method": "GET",
       "path": "/api/system/metrics",
       "roles": [
+        "viewer",
+        "operator",
         "admin"
       ],
       "lease_proof": "none"
@@ -601,6 +627,8 @@
       "method": "GET",
       "path": "/api/system/operator-dashboard",
       "roles": [
+        "viewer",
+        "operator",
         "admin"
       ],
       "lease_proof": "none"
@@ -609,6 +637,8 @@
       "method": "GET",
       "path": "/api/system/operator-dashboard/bounded",
       "roles": [
+        "viewer",
+        "operator",
         "admin"
       ],
       "lease_proof": "none"
@@ -617,6 +647,8 @@
       "method": "GET",
       "path": "/api/system/operator-dashboard/bounded/workflow-types",
       "roles": [
+        "viewer",
+        "operator",
         "admin"
       ],
       "lease_proof": "none"
@@ -625,6 +657,8 @@
       "method": "GET",
       "path": "/api/system/operator-metrics",
       "roles": [
+        "viewer",
+        "operator",
         "admin"
       ],
       "lease_proof": "none"
@@ -633,6 +667,8 @@
       "method": "GET",
       "path": "/api/system/prometheus-metrics",
       "roles": [
+        "viewer",
+        "operator",
         "admin"
       ],
       "lease_proof": "none"
@@ -641,6 +677,8 @@
       "method": "GET",
       "path": "/api/system/repair",
       "roles": [
+        "viewer",
+        "operator",
         "admin"
       ],
       "lease_proof": "none"
@@ -657,6 +695,8 @@
       "method": "GET",
       "path": "/api/system/retention",
       "roles": [
+        "viewer",
+        "operator",
         "admin"
       ],
       "lease_proof": "none"
@@ -673,6 +713,7 @@
       "method": "GET",
       "path": "/api/task-queues",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -682,6 +723,7 @@
       "method": "GET",
       "path": "/api/task-queues/{task_queue}",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -691,6 +733,7 @@
       "method": "GET",
       "path": "/api/task-queues/{task_queue}/activity-dispatch",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -718,6 +761,7 @@
       "method": "GET",
       "path": "/api/task-queues/{task_queue}/build-ids",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -754,6 +798,7 @@
       "method": "GET",
       "path": "/api/task-queues/{task_queue}/priority-fairness",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -772,6 +817,7 @@
       "method": "GET",
       "path": "/api/task-queues/{task_queue}/retirement",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -781,6 +827,7 @@
       "method": "GET",
       "path": "/api/task-queues/{task_queue}/staged-workflow-patches",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -808,6 +855,7 @@
       "method": "GET",
       "path": "/api/worker-sessions",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -817,6 +865,7 @@
       "method": "GET",
       "path": "/api/worker-sessions/{session_id}",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1204,6 +1253,7 @@
       "method": "GET",
       "path": "/api/workers",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1221,6 +1271,7 @@
       "method": "GET",
       "path": "/api/workers/{worker_id}",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1230,6 +1281,7 @@
       "method": "GET",
       "path": "/api/workflow-version-usage",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1239,6 +1291,7 @@
       "method": "GET",
       "path": "/api/workflows",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1281,6 +1334,7 @@
       "method": "GET",
       "path": "/api/workflows/{workflow_id}",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1308,6 +1362,7 @@
       "method": "GET",
       "path": "/api/workflows/{workflow_id}/debug",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1317,6 +1372,7 @@
       "method": "GET",
       "path": "/api/workflows/{workflow_id}/message-streams",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1326,6 +1382,7 @@
       "method": "GET",
       "path": "/api/workflows/{workflow_id}/message-streams/{stream_name}",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1344,6 +1401,7 @@
       "method": "GET",
       "path": "/api/workflows/{workflow_id}/nexus-operations",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1353,6 +1411,7 @@
       "method": "GET",
       "path": "/api/workflows/{workflow_id}/observation",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1362,6 +1421,7 @@
       "method": "POST",
       "path": "/api/workflows/{workflow_id}/query/{query_name}",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1389,6 +1449,7 @@
       "method": "GET",
       "path": "/api/workflows/{workflow_id}/runs",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1398,6 +1459,7 @@
       "method": "GET",
       "path": "/api/workflows/{workflow_id}/runs/{run_id}",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1407,6 +1469,7 @@
       "method": "GET",
       "path": "/api/workflows/{workflow_id}/runs/{run_id}/activities",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1416,6 +1479,7 @@
       "method": "GET",
       "path": "/api/workflows/{workflow_id}/runs/{run_id}/activities/{activity_id}/result",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1443,6 +1507,7 @@
       "method": "GET",
       "path": "/api/workflows/{workflow_id}/runs/{run_id}/debug",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1452,6 +1517,7 @@
       "method": "GET",
       "path": "/api/workflows/{workflow_id}/runs/{run_id}/history",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1461,6 +1527,7 @@
       "method": "GET",
       "path": "/api/workflows/{workflow_id}/runs/{run_id}/history/export",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1470,6 +1537,7 @@
       "method": "GET",
       "path": "/api/workflows/{workflow_id}/runs/{run_id}/nexus-operations",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1479,6 +1547,7 @@
       "method": "GET",
       "path": "/api/workflows/{workflow_id}/runs/{run_id}/observation",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1488,6 +1557,7 @@
       "method": "POST",
       "path": "/api/workflows/{workflow_id}/runs/{run_id}/query/{query_name}",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1533,6 +1603,7 @@
       "method": "GET",
       "path": "/api/workflows/{workflow_id}/runs/{run_id}/streams",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1542,6 +1613,7 @@
       "method": "GET",
       "path": "/api/workflows/{workflow_id}/runs/{run_id}/streams/{stream_name}",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1560,6 +1632,7 @@
       "method": "GET",
       "path": "/api/workflows/{workflow_id}/runs/{run_id}/streams/{stream_name}/items",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1632,6 +1705,7 @@
       "method": "GET",
       "path": "/api/workflows/{workflow_id}/updates/{update_id}",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],
@@ -1641,6 +1715,7 @@
       "method": "GET",
       "path": "/api/workflows/{workflow_id}/runs/{run_id}/updates/{update_id}",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],

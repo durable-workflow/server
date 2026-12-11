@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import {nativeDivergence} from './native-divergences.mjs';
 
-export function checkAdmission(fixture, observation, workflowId) {
+export function checkAdmission(fixture, observation, workflowId, target) {
   const state = observation.admission;
   const definition = fixture.admission;
   const embedded = observation.mode === 'embedded';
@@ -128,7 +129,9 @@ export function checkAdmission(fixture, observation, workflowId) {
       } else if (expected.status === 403) {
         assert.equal(body.message, 'Authenticated role is not allowed to access this endpoint.', 'canonical role refusal');
         assert.equal(body.role, expected.role, 'original authenticated exact role');
-        assert.deepStrictEqual(body.allowed_roles, expected.allowed_roles, 'original endpoint allowed roles');
+        // Native's read-only viewer role is allowed on every operator read.
+        const viewer = read && nativeDivergence(target, 'viewer-role-reads');
+        assert.deepStrictEqual(body.allowed_roles, viewer ? ['viewer', ...expected.allowed_roles] : expected.allowed_roles, 'original endpoint allowed roles');
         for (const field of ['namespace', 'supported_version', 'requested_version']) assert.equal(body[field], undefined, 'role rejection precedes protocol and namespace disclosure');
       } else if (expected.status === 400) {
         assert.equal(body.supported_version, worker ? '1.20' : '2', 'original supported protocol');

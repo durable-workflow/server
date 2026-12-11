@@ -188,7 +188,7 @@ export function checkObservation(fixture, observation, workflowId, artifacts, ta
   const projectedChildren = [];
   const schedule = fixture.schedule ? checkSchedule(fixture, observation, identities, projectedEvents, instantNanoseconds) : null;
   const visibility = fixture.visibility ? checkVisibility(fixture, observation, workflowId, instantNanoseconds) : null;
-  const admission = fixture.admission ? checkAdmission(fixture, observation, workflowId) : null;
+  const admission = fixture.admission ? checkAdmission(fixture, observation, workflowId, target) : null;
   const namespaces = fixture.namespace_isolation ? checkNamespaces(fixture, observation, workflowId, checkObservation) : null;
   const workerDeregistration = fixture.worker_deregistration ? checkWorkerDeregistration(fixture, observation, workflowId) : null;
   const lateWorkflowCompletion = fixture.late_workflow_completion ? checkLateWorkflowCompletion(fixture, observation, workflowId) : null;

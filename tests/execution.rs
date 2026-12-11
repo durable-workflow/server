@@ -49,6 +49,8 @@ mod admission;
 
 #[path = "execution/role_tokens.rs"]
 mod role_tokens;
+#[path = "execution/viewer_role.rs"]
+mod viewer_role;
 #[path = "execution/operator_metrics.rs"]
 mod operator_metrics;
 

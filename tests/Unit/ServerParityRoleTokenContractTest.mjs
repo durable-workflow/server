@@ -37,3 +37,14 @@ for (const expected of fixture.admission.requests) test(`${expected.id} missing 
   raw.admission.requests = raw.admission.requests.filter(receipt => receipt.id !== expected.id);
   assert.throws(() => check(raw));
 });
+
+test('native lists the viewer role on a refused read only', () => {
+  const raw = structuredClone(http);
+  const nativeCheck = observed => checkObservation(fixture, observed, 'admission-reference-auth-namespace', undefined, 'rust');
+  assert.throws(() => nativeCheck(raw));
+  request(raw, 'worker_read_forbidden').response.allowed_roles = ['viewer', 'operator', 'admin'];
+  assert.doesNotThrow(() => nativeCheck(raw));
+  assert.throws(() => check(raw));
+  request(raw, 'worker_control_before_version_namespace').response.allowed_roles = ['viewer', 'operator', 'admin'];
+  assert.throws(() => nativeCheck(raw));
+});

@@ -696,11 +696,10 @@ HTTP signals that use it are refused with `422 request_id_reserved`. See the
 - `GET /api/health` — Health check plus a machine-readable topology summary for the current node
 - `GET /api/ready` — Bounded readiness check for migrations, configured queue storage, default namespace, cache, auth config, fail-closed backend/fleet admission, and the current node topology summary
 - `GET /api/cluster/info` — Bounded server compatibility and capability discovery used by SDK and CLI preflight
-- `GET /api/cluster/info?include=diagnostics` — Compatibility discovery plus explicit coordination health, fleet detail, task-repair diagnostics, and operator metrics
 - `GET /api/system/health` — Full rollout-safety health snapshot for the requested namespace, including check status, categories, routing-drain state, operator metrics, and structural limits
 - `GET /api/system/metrics` — Server metrics including bounded stuck workflow-task diagnostics
 - `GET /api/system/operator-metrics` — Full operator metrics snapshot (runs, tasks, backlog, repair, workers/fleet, backend, structural limits) for namespace-scoped rollout-safety coordination health
-- `GET /api/system/operator-dashboard/bounded` returns dashboard aggregates without decoding fleet-wide histories. History-audit counts are `null` and `operator_metrics.history_audit_evaluation` is `not_requested`. Use `/api/system/operator-dashboard` or `/api/system/operator-metrics` when a full history audit is needed. Both dashboard routes require operator authentication, the control-plane version header and a namespace.
+- `GET /api/system/operator-dashboard/bounded` returns dashboard aggregates without decoding fleet-wide histories. History-audit counts are `null` and `operator_metrics.history_audit_evaluation` is `not_requested`. Use `/api/system/operator-dashboard` or `/api/system/operator-metrics` when a full history audit is needed. Both dashboard routes need a `viewer`, `operator` or `admin` token, the control-plane version header and a namespace.
 - `GET /api/system/operator-dashboard/bounded/workflow-types?workflow_types=<JSON array>` restricts workflow counts, trends, failures, waits and workflow alerts to the specified exact workflow types in the authenticated namespace. URL-encode the JSON array. An empty array selects no workflow types. Worker, queue and storage metrics retain their namespace scope. The response identifies both scopes and the aggregation windows in `workflow_scope`, `operator_metrics_scope` and `time_windows`.
 - `GET /api/system/repair` — Task repair diagnostics
 - `POST /api/system/repair/pass` — Run task repair sweep
@@ -708,6 +707,13 @@ HTTP signals that use it are refused with `422 request_id_reserved`. See the
 - `POST /api/system/activity-timeouts/pass` — Enforce activity timeouts
 - `GET /api/system/external-payload-cleanup` — External-payload cleanup backlog, outcomes, and storage-failure diagnostics
 - `POST /api/system/external-payload-cleanup/pass` — Retry one bounded namespace cleanup pass
+
+Every `GET /api/system/*` route accepts a `viewer`, `operator` or `admin`
+token. A runtime credential bound to a tenant still needs `admin` for every
+`/api/system/*` route, reads included, because some system reads (repair
+status, expired activity ids) cover every namespace; database credentials
+cannot hold `admin`. Every `POST /api/system/*` route, including the passes, the backup hold
+changes and the `POST` form of `/api/system/metrics`, needs an `admin` token.
 
 - `GET /metrics` — Native only (Server #534). Prometheus text exposition of the requested namespace's task queue backlog, admission, retry pressure, schedule state and run and activity series, for Prometheus, KEDA and HPA adapters. See [Prometheus scrape and autoscaling](#prometheus-scrape-and-autoscaling).
 
@@ -1741,27 +1747,11 @@ worker-protocol traffic return `503` with `reason: "workflow_v2_blocked"` plus
 incomplete rollout state. Run-scoped debug and history diagnostics stay
 available so operators can inspect the broken node.
 
-The explicit `GET /api/cluster/info?include=diagnostics` response includes a versioned
-`coordination_health` manifest for rollout-safety coordination risk. It
-summarizes the current server-wide workflow v2 health status, warning and error
-check names, category counts, the normalized check list that already powers the
-bounded readiness gate, and a `routing_drains` summary that lists namespaces and task
-queues with draining build-id cohorts. The manifest is intentionally
-`all_namespaces` scoped so it describes the server's fleet-wide coordination
-posture; use `GET /api/system/health` for the namespace-scoped
-`routing_drains` view.
-
-Explicit diagnostic discovery also publishes the full operator metrics snapshot at
-`operator_metrics`, scoped to the requested namespace (or
-`server.default_namespace` when no `X-Namespace` header is supplied). The
-snapshot mirrors the shape served by `GET /api/system/operator-metrics` —
-`runs`, `tasks`, `backlog`, `repair`, `workers` (including the live `fleet`
-detail), `backend`, `structural_limits`, and `repair_policy` — so the
-standalone server's diagnostic discovery surface carries namespace-specific backlog,
-worker, and repair detail alongside the fleet-wide `coordination_health`
-manifest. Use the dedicated `GET /api/system/operator-metrics` endpoint when
-operators need an admin-gated, control-plane-versioned read of the same
-snapshot.
+Native serves one cluster discovery document. It has no
+`include=diagnostics` view: the parameter is ignored, and `discovery.mode` is
+always `compatibility`. Read the namespace-scoped rollout-safety snapshot,
+including `routing_drains`, from `GET /api/system/health`, and the full
+operator metrics snapshot from `GET /api/system/operator-metrics`.
 
 Default cluster discovery, liveness, readiness, and runtime bootstrap admission
 never build this full snapshot. Their database and CPU work stays fixed as
@@ -1769,9 +1759,9 @@ workflow history and ready-task cardinality grow. Default discovery retains the
 compatibility, capability, control-plane, worker-protocol, auth-composition,
 limits, static contract manifests, and full topology fields required by public
 SDK and CLI preflight. Use
-`GET /api/system/health`, `GET /api/system/operator-metrics`, or
-`GET /api/cluster/info?include=diagnostics` when detailed backlog, projection,
-history, command-contract, and fleet diagnostics are required.
+`GET /api/system/health` or `GET /api/system/operator-metrics` when detailed
+backlog, projection, history, command-contract, and fleet diagnostics are
+required.
 
 The activity-grade external execution surface is published from
 `GET /api/cluster/info` at
@@ -2483,14 +2473,29 @@ DW_AUTH_DRIVER=token
 DW_WORKER_TOKEN=worker-secret
 DW_OPERATOR_TOKEN=operator-secret
 DW_ADMIN_TOKEN=admin-secret
+DW_VIEWER_TOKEN=viewer-secret
 ```
 
 `worker` tokens can call `/api/worker/*` and `/api/cluster/info`. `operator`
 tokens can call workflow, history, schedule, search-attribute, task-queue,
-worker-read, namespace-read, and diagnostic `/api/worker/register` endpoints.
-`admin` tokens can call admin operations such as `/api/system/*`, namespace
-create/update/delete, worker deletion, diagnostic `/api/worker/register`, and
-can also use operator endpoints.
+worker-read, namespace-read, `GET /api/system/*` and diagnostic
+`/api/worker/register` endpoints. `admin` tokens can also call admin
+operations such as `POST /api/system/*`, namespace create/update/delete,
+runtime credentials, worker deletion and history import.
+
+The native Server also has a read-only `viewer` role (`DW_VIEWER_TOKEN`, or a
+runtime credential with `"roles":["viewer"]`). A viewer can make every `GET`
+request an operator can make, including workflow, run, history, schedule,
+task-queue, worker and namespace reads, every `GET /api/system/*` diagnostic
+and dashboard read (unless it is a runtime credential bound to a tenant), and
+`GET /api/cluster/info`. It can also run workflow
+queries (`POST /api/workflows/{id}/query/{name}` and the selected-run form),
+because a query is a read by contract. Every other request is refused with
+`403` and `reason: "forbidden"`: starting, signalling, updating, cancelling,
+terminating, repairing, redriving or archiving a workflow, and every schedule,
+task-queue, search-attribute and system change. `DW_VIEWER_TOKEN` must differ
+from every other token, and setting it does not change the access of
+`DW_AUTH_TOKEN`.
 
 The native Server also accepts a scrape-only `metrics` role
 (`DW_METRICS_TOKEN`, or a runtime credential with `"roles":["metrics"]`). It
@@ -2509,24 +2514,10 @@ configured, the legacy token is treated as an admin token and no longer grants
 worker-plane access. Set `DW_AUTH_BACKWARD_COMPATIBLE=false` to
 require role-scoped credentials only.
 
-For audit trails that need stable actor names rather than role labels, set
-`DW_PRINCIPAL_TOKENS` to a JSON object or array. Each entry maps one bearer
-token to a server-derived principal subject and role set; clients cannot
-override these values with request payloads or headers.
-
-```env
-DW_AUTH_DRIVER=token
-DW_AUTH_BACKWARD_COMPATIBLE=false
-DW_PRINCIPAL_TOKENS='[{"token":"alice-v1","subject":"alice","roles":["operator"],"label":"Alice"},{"token":"alice-v2","subject":"alice","roles":["operator"],"label":"Alice"},{"token":"bob-token","subject":"bob","roles":["operator"],"label":"Bob"},{"token":"worker-token","subject":"worker:principal-conformance","roles":["worker"]}]'
-```
-
-The same subject may appear on more than one token, which lets operators
-rotate credentials without changing the recorded principal identity.
-
-When a principal token defines `tenant`, the built-in provider binds that
-principal to the matching namespace. Requests for another namespace are
-denied before namespace lookup, and a tenant-bound principal cannot use the
-namespace-list endpoint.
+The native Server does not read named principal tokens. It refuses to start
+when `DW_PRINCIPAL_TOKENS` (or `WORKFLOW_SERVER_PRINCIPAL_TOKENS`) is set to
+anything but an empty value. For stable actor names, issue each actor its own
+runtime credential with its own `subject`, as described next.
 
 Hosts that need to provision and revoke namespace credentials without a
 Server restart can enable the database-backed credential store:
@@ -2538,8 +2529,8 @@ DW_RUNTIME_CREDENTIALS_ENABLED=true
 Use an existing static admin token with the versioned
 `/api/runtime-credentials` endpoints. `PUT /api/runtime-credentials/{id}`
 accepts a caller-generated bearer token, subject, `operator` or `worker` role
-(native also accepts the scrape-only `metrics` role), and required tenant
-namespace. Repeating an identical `PUT` is idempotent;
+(native also accepts the read-only `viewer` and the scrape-only `metrics`
+roles), and required tenant namespace. Repeating an identical `PUT` is idempotent;
 different attributes return `409`. The Server stores only the SHA-256 token
 hash and a non-secret prefix. Rotation and revocation take effect without a
 restart:
@@ -3127,7 +3118,8 @@ compatibility checks. The Native startup audit classifies each setting.
 | `DW_METRICS_TOKEN` | (unset) | Native only. Scrape-only bearer token for `GET /metrics` in any namespace; reaches no other route and must differ from every other token. |
 | `DW_HTTP_ACCESS_LOG` | `false` | Native only. Set to `true` or `1` to write request timing JSON to stderr. |
 | `DW_HTTP_BODY_READ_TIMEOUT_SECONDS` | `60` | Native only. Seconds a request body may take to arrive in full. A slower body is refused with `408 request_body_timeout` and the connection is closed. External payload uploads keep their own transfer deadline. |
-| `DW_PRINCIPAL_TOKENS` | (unset) | JSON token map for named bearer-token principals used by audit attribution. |
+| `DW_VIEWER_TOKEN` | (unset) | Native only. Bearer token for the read-only `viewer` role: operator reads, `GET /api/system/*`, cluster discovery and workflow queries. Must differ from every other token. |
+| `DW_PRINCIPAL_TOKENS` | (unset) | Not supported by native. Native refuses to start unless it is unset or empty; use runtime credentials for named principals. |
 | `DW_RUNTIME_CREDENTIALS_ENABLED` | `false` | Enable durable, namespace-bound operator and worker credentials managed through the admin API. |
 | `DW_WORKER_SIGNATURE_KEY` | (unset) | Role-scoped HMAC key for worker registration, deregistration, polling, heartbeat, and completion. |
 | `DW_OPERATOR_SIGNATURE_KEY` | (unset) | Role-scoped HMAC key for the operator control plane and diagnostic worker registration; polling remains worker-only. |
