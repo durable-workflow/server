@@ -886,7 +886,8 @@ async fn unsafe_poll(app: &Router, kind: &str) -> Value {
 async fn replay_blocked_repair_with_a_pending_signal_still_refuses_unsafe_work() {
     for case in ["running_activity", "cancellation_request"] {
         let database = TestDatabase::new().await;
-        let app = router(database.open().await.unwrap());
+        let runtime = database.open().await.unwrap();
+        let app = router(runtime.clone());
         // A cooperative worker, so the cancellation request's task is offered.
         let (status, body) = request_protocol(&app, "POST", "/api/worker/register", json!({
             "worker_id":"unsafe-worker","task_queue":"test","runtime":"php","capabilities":["cooperative_cancellation"],
@@ -934,6 +935,8 @@ async fn replay_blocked_repair_with_a_pending_signal_still_refuses_unsafe_work()
         }
         assert_eq!(run_history(&app, &started["workflow_id"], &started["run_id"]).await, before);
         assert_eq!(unsafe_poll(&app, "workflow").await, Value::Null);
+        drop(app);
+        runtime.close().await;
         database.remove().await;
     }
 }
