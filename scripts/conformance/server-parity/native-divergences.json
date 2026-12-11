@@ -195,6 +195,15 @@
       "published_php": "GET /api/workflows/{id}/runs returns every run of the chain, oldest first, with run_count and no paging fields.",
       "native": "GET /api/workflows/{id}/runs returns one page of at most 1,024 runs with order (asc or desc), page_size (1 to 1,024, default 1,024) and next_page_token, also projected as control_plane.next_page_token; null on the last page. A chain past 1,024 runs is paged instead of refused with 503.",
       "harness": "The workflow-import and waterline-import comparators require each native run list to carry next_page_token null at the top level and in control_plane, since every recorded chain fits one page, and then project both away so the rest compares exactly. Published PHP and embedded observations and frozen fixtures remain unchanged. The all-backend execution tests cover both orders, tokens, boundary pages and chains past 1,024 runs."
+    },
+    {
+      "id": "viewer-role-reads",
+      "issue": "https://github.com/durable-workflow/server/issues/1691",
+      "since": "native source (unreleased)",
+      "applies_to": ["admission-role-tokens"],
+      "published_php": "A role refusal on an operator read lists allowed_roles operator and admin.",
+      "native": "Native adds the read-only viewer role (DW_VIEWER_TOKEN or a viewer runtime credential), allowed on every operator read, so a refusal on a read lists viewer, operator and admin. Writes still list operator and admin.",
+      "harness": "The admission contract expects viewer before the published roles only on the read plane's role refusal, for the native target. Every other admission field, the PHP and embedded recordings and the frozen fixtures are unchanged."
     }
   ]
 }
