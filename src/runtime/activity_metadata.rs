@@ -606,6 +606,67 @@ fn order_key(value: &Value, number: &str, time: &str) -> (i64, i64, String) {
     )
 }
 
+/// An activity's place in `project`'s order: its sequence, its creation
+/// time in rounded milliseconds, then its id.
+pub(super) type OrderKey = (i64, i64, String);
+
+/// The order fields `project` gives each activity of a run, folded from the
+/// same history snapshots and rows, so a listing page is chosen before any
+/// activity is projected (Server #1691). Typed history decides an
+/// activity's sequence and creation time, as in `project`; a row counts
+/// only for an activity no history names.
+#[derive(Default)]
+pub(super) struct Identities {
+    history: BTreeMap<String, (Value, Value)>,
+    rows: BTreeMap<String, (Value, Value)>,
+}
+
+impl Identities {
+    /// Folds one activity history event, in sequence order.
+    pub(super) fn event(&mut self, event: &Value) {
+        if let Some(snapshot) = event_activity(event) {
+            let id = string(&snapshot["id"]).unwrap().to_owned();
+            let (sequence, created_at) = self.history.entry(id).or_insert((Value::Null, Value::Null));
+            // `merge`: a later non-null snapshot field replaces the earlier one.
+            if !snapshot["sequence"].is_null() {
+                *sequence = snapshot["sequence"].clone();
+            }
+            if !snapshot["created_at"].is_null() {
+                *created_at = snapshot["created_at"].clone();
+            }
+        }
+    }
+
+    /// One activity row's id, sequence and creation time, as the listing
+    /// reads them; `row_activity` takes both unchanged.
+    pub(super) fn row(&mut self, id: String, sequence: Value, created_at: &Value) {
+        self.rows.entry(id).or_insert_with(|| (sequence, timestamp(created_at)));
+    }
+
+    /// Every activity of the run, in `project`'s order.
+    pub(super) fn ordered(mut self) -> Vec<OrderKey> {
+        for (id, fields) in std::mem::take(&mut self.rows) {
+            self.history.entry(id).or_insert(fields);
+        }
+        let mut keys: Vec<OrderKey> = self
+            .history
+            .into_iter()
+            .map(|(id, (sequence, created_at))| {
+                order_key(&json!({"id":id,"sequence":sequence,"created_at":created_at}), "sequence", "created_at")
+            })
+            .collect();
+        keys.sort();
+        keys
+    }
+}
+
+/// Whether an activity history event carries data of one of `ids`: its
+/// activity snapshot or one of its attempts.
+pub(super) fn event_names_any(event: &Value, ids: &std::collections::BTreeSet<String>) -> bool {
+    event_activity(event).is_some_and(|snapshot| string(&snapshot["id"]).is_some_and(|id| ids.contains(id)))
+        || event_attempt(event).is_some_and(|(activity, _, _)| ids.contains(&activity))
+}
+
 pub(super) fn project(events: &[Value], executions: &[Value]) -> Value {
     let executions_by_id: BTreeMap<_, _> = executions
         .iter()

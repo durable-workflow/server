@@ -1313,7 +1313,7 @@ impl Runtime {
         } else {
             let workflow_id = host["workflow_instance_id"].as_str().unwrap_or_default();
             let run_id = host["id"].as_str().unwrap_or_default();
-            self.activities(workflow_id, run_id).await?["activities"].clone()
+            self.activities(workflow_id, run_id, &super::activity_metadata_read::ActivityPage::first()).await?["activities"].clone()
         };
         Ok(super::standalone_activities::attempt_fields(execution, &activities))
     }
@@ -1618,11 +1618,11 @@ impl Runtime {
         };
         super::previews::describe(self.signal_codec.clone(), description).await
     }
-    pub(crate) async fn list_runs(&self, workflow: &str) -> Result<Value> {
+    pub(crate) async fn list_runs(&self, workflow: &str, page: &super::continuations::RunPage) -> Result<Value> {
         match &*self.storage {
-            Storage::Sqlite(store) => store.list_runs(workflow).await,
-            Storage::Postgres(store) => store.list_runs(workflow).await,
-            Storage::MySql(store) => store.list_runs(workflow).await,
+            Storage::Sqlite(store) => store.list_runs(workflow, page).await,
+            Storage::Postgres(store) => store.list_runs(workflow, page).await,
+            Storage::MySql(store) => store.list_runs(workflow, page).await,
         }
     }
     pub(super) async fn list_workflows(
@@ -1654,12 +1654,12 @@ impl Runtime {
         self.update_command(workflow_id, run_id, name, body, context, None, trace_parent).await
     }
     /// A retained update's receipt by id; it never admits an update (#1131).
-    pub(crate) async fn read_update(&self, workflow_id: &str, update_id: &str, query: &Value) -> Result<(StatusCode, Value)> {
+    pub(crate) async fn read_update(&self, workflow_id: &str, run_id: Option<&str>, update_id: &str, query: &Value) -> Result<(StatusCode, Value)> {
         let codec = self.signal_codec.clone();
         match &*self.storage {
-            Storage::Sqlite(store) => store.read_update(workflow_id, update_id, query, codec).await,
-            Storage::Postgres(store) => store.read_update(workflow_id, update_id, query, codec).await,
-            Storage::MySql(store) => store.read_update(workflow_id, update_id, query, codec).await,
+            Storage::Sqlite(store) => store.read_update(workflow_id, run_id, update_id, query, codec).await,
+            Storage::Postgres(store) => store.read_update(workflow_id, run_id, update_id, query, codec).await,
+            Storage::MySql(store) => store.read_update(workflow_id, run_id, update_id, query, codec).await,
         }
     }
     /// A bridge adapter's update, whose request id is its bridge identity.
@@ -2170,7 +2170,8 @@ impl Runtime {
         activity_metadata_input(
             workflow_id: &str,
             run_id: &str,
-        ) -> Result<(Vec<Value>, Vec<Value>)>
+            page: &super::activity_metadata_read::ActivityPage,
+        ) -> Result<super::activity_metadata_read::ActivityPageInput>
     );
     /// `HistoryController::export`: one run's replay bundle.
     pub(crate) async fn history_export(&self, workflow_id: &str, run_id: &str, revision: Option<&str>) -> Result<Value> {
@@ -2206,10 +2207,16 @@ impl Runtime {
             .await
             .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "history_export_unavailable"))
     }
-    pub(crate) async fn activities(&self, workflow_id: &str, run_id: &str) -> Result<Value> {
+    /// One page of a run's activity metadata (Server #1691).
+    pub(crate) async fn activities(
+        &self,
+        workflow_id: &str,
+        run_id: &str,
+        page: &super::activity_metadata_read::ActivityPage,
+    ) -> Result<Value> {
         // Finish every read before taking the codec permit, so a listing never
         // holds codec capacity while it waits on the database.
-        let (events, executions) = self.activity_metadata_input(workflow_id, run_id).await?;
+        let input = self.activity_metadata_input(workflow_id, run_id, page).await?;
         let permit = self
             .signal_codec
             .clone()
@@ -2225,8 +2232,14 @@ impl Runtime {
         let run_id = run_id.to_owned();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            json!({"workflow_id":workflow_id,"run_id":run_id,
-                "activities":super::activity_metadata::project(&events,&executions)})
+            let mut activities = super::activity_metadata::project(&input.events, &input.executions);
+            // An attempt event can name another activity than its snapshot;
+            // only the page's activities are listed.
+            if let Some(listed) = activities.as_array_mut() {
+                listed.retain(|activity| activity["id"].as_str().is_some_and(|id| input.ids.contains(id)));
+            }
+            let next_page_token = input.next.as_ref().map(super::activity_metadata_read::ActivityPage::token);
+            json!({"workflow_id":workflow_id,"run_id":run_id,"activities":activities,"next_page_token":next_page_token})
         })
         .await
         .map_err(|_| {
@@ -2273,11 +2286,11 @@ impl Runtime {
             Storage::MySql(store) => store.list_workers(filter, &self.queries).await,
         }
     }
-    pub(crate) async fn list_task_queues(&self) -> Result<Value> {
+    pub(crate) async fn list_task_queues(&self, page: &super::list_pages::Page) -> Result<Value> {
         match &*self.storage {
-            Storage::Sqlite(store) => store.list_task_queues(&self.queries).await,
-            Storage::Postgres(store) => store.list_task_queues(&self.queries).await,
-            Storage::MySql(store) => store.list_task_queues(&self.queries).await,
+            Storage::Sqlite(store) => store.list_task_queues(&self.queries, page).await,
+            Storage::Postgres(store) => store.list_task_queues(&self.queries, page).await,
+            Storage::MySql(store) => store.list_task_queues(&self.queries, page).await,
         }
     }
     pub(crate) async fn describe_task_queue(&self, queue: &str) -> Result<Value> {

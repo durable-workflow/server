@@ -19,6 +19,7 @@ pub(super) struct VisibilityQuery {
     task_attention: Option<String>,
     page_size: Option<String>,
     next_page_token: Option<String>,
+    count: Option<String>,
 }
 
 pub(super) struct VisibilityFilter {
@@ -30,12 +31,21 @@ pub(super) struct VisibilityFilter {
     task_attention: Option<bool>,
     limit: i64,
     offset: i64,
+    /// `count=bounded`: report a count of matching runs up to [`COUNT_LIMIT`].
+    count: bool,
 }
+
+/// The most matching runs a bounded count reports exactly (Server #1691).
+pub(super) const COUNT_LIMIT: i64 = 10_000;
+/// The most candidate runs a bounded count of a structured query reads.
+/// The database applies the query's narrowing; a query it cannot narrow
+/// stops here with an inexact count rather than reading the namespace.
+const COUNT_SCAN_LIMIT: i64 = 5 * COUNT_LIMIT;
 
 impl VisibilityFilter {
     /// The run list for one workflow type, as a status bucket and page.
     pub(super) fn of_type(workflow_type: &str, status: Option<String>, limit: i64, offset: i64) -> Self {
-        Self { workflow_type: Some(workflow_type.to_owned()), status, pattern: None, visibility: None, task_attention: None, limit, offset }
+        Self { workflow_type: Some(workflow_type.to_owned()), status, pattern: None, visibility: None, task_attention: None, limit, offset, count: false }
     }
 }
 
@@ -72,6 +82,11 @@ impl VisibilityQuery {
             Some("false" | "0") => Some(false),
             Some(_) => return Err(validation("task_attention", "The task attention filter must be true or false.")),
         };
+        let count = match self.count.as_deref().map(str::trim) {
+            None | Some("") => false,
+            Some("bounded") => true,
+            Some(_) => return Err(validation("count", "The count must be bounded.")),
+        };
         // `WorkflowVisibilityQuery::apply`; a plain term keeps the free-text
         // workflow ID and business key search.
         let term = self.query.as_deref().unwrap_or("").trim_matches([' ', '\t', '\n', '\r', '\0', '\x0b']);
@@ -95,6 +110,7 @@ impl VisibilityQuery {
             task_attention,
             limit,
             offset,
+            count,
         })
     }
 }
@@ -345,6 +361,24 @@ where
         if sqlite {
             statement.push(",replace(replace(replace(COALESCE(s.sort_timestamp,r.started_at),'T',' '),'Z',''),'+00:00','') AS _dw_started_utc");
         }
+        self.candidate_scope(&mut statement, filter, narrowing);
+        if sqlite {
+            statement.push(") SELECT *,rtrim(rtrim(CASE WHEN length(_dw_started_utc)=19 THEN _dw_started_utc||'.0' ELSE _dw_started_utc END,'0'),'.') AS _dw_started_order FROM runs ORDER BY _dw_started_order DESC,id DESC");
+        } else {
+            statement.push(" ORDER BY COALESCE(s.sort_timestamp,r.started_at) DESC,r.id DESC");
+        }
+        statement.push(" LIMIT ").int(limit).push(" OFFSET ").int(offset);
+        self.fetch_statement(statement).await
+    }
+
+    /// The candidate runs' tables and conditions, as `candidate_page` and a
+    /// bounded count read them.
+    fn candidate_scope(
+        &self,
+        statement: &mut Statement,
+        filter: &VisibilityFilter,
+        narrowing: Option<&[Vec<super::visibility_query::Narrowing>]>,
+    ) {
         statement.push(" FROM workflow_runs r JOIN workflow_instances i ON i.id=r.workflow_instance_id LEFT JOIN workflow_run_summaries s ON s.id=r.id AND r.import_source='waterline_v1_projection' WHERE r.namespace=");
         statement.text(self.namespace.as_ref()).push(" AND i.namespace=").text(self.namespace.as_ref());
         if let Some(workflow_type) = filter.workflow_type.as_deref() {
@@ -365,13 +399,32 @@ where
         if let Some(groups) = narrowing {
             statement.narrowing(groups);
         }
-        if sqlite {
-            statement.push(") SELECT *,rtrim(rtrim(CASE WHEN length(_dw_started_utc)=19 THEN _dw_started_utc||'.0' ELSE _dw_started_utc END,'0'),'.') AS _dw_started_order FROM runs ORDER BY _dw_started_order DESC,id DESC");
-        } else {
-            statement.push(" ORDER BY COALESCE(s.sort_timestamp,r.started_at) DESC,r.id DESC");
-        }
-        statement.push(" LIMIT ").int(limit).push(" OFFSET ").int(offset);
-        self.fetch_statement(statement).await
+    }
+
+    /// `count=bounded` (Server #1691): how many runs the list's filters
+    /// select, counted up to [`COUNT_LIMIT`]. `exact: false` means the count
+    /// stopped there, or at [`COUNT_SCAN_LIMIT`] candidates of a structured
+    /// query, and `value` is a lower bound.
+    async fn bounded_count(&self, filter: &VisibilityFilter) -> Result<Value> {
+        let (counted, exact) = match &filter.visibility {
+            Some(parsed) => {
+                let (matches, _, exhausted) = self
+                    .query_matches_bounded(filter, parsed, COUNT_LIMIT as usize + 1, Some(COUNT_SCAN_LIMIT))
+                    .await?;
+                let counted = matches.len() as i64;
+                (counted, exhausted && counted <= COUNT_LIMIT)
+            }
+            None => {
+                let mut statement = Statement::new(DB::NAME == "MySQL");
+                statement.push("SELECT COUNT(*) AS n FROM (SELECT r.id");
+                self.candidate_scope(&mut statement, filter, None);
+                statement.push(" LIMIT ").int(COUNT_LIMIT + 1).push(") counted");
+                let rows = self.fetch_statement(statement).await?;
+                let counted = rows.first().map(|row| DB::number(row, "n")).transpose()?.unwrap_or(0);
+                (counted, counted <= COUNT_LIMIT)
+            }
+        };
+        Ok(json!({"value":counted.min(COUNT_LIMIT),"exact":exact,"limit":COUNT_LIMIT}))
     }
 
     async fn fetch_statement(&self, statement: Statement) -> Result<Vec<DB::Row>> {
@@ -445,6 +498,20 @@ where
         filter: &VisibilityFilter,
         parsed: &super::visibility_query::Parsed,
     ) -> Result<(Vec<DB::Row>, i64)> {
+        let wanted = (filter.offset.saturating_add(filter.limit).saturating_add(1)) as usize;
+        let (matches, scanned, _) = self.query_matches_bounded(filter, parsed, wanted, None).await?;
+        Ok((matches, scanned))
+    }
+
+    /// `query_matches` until `wanted` runs match, the candidates run out, or
+    /// `scan_limit` candidates were read; also whether the candidates ran out.
+    async fn query_matches_bounded(
+        &self,
+        filter: &VisibilityFilter,
+        parsed: &super::visibility_query::Parsed,
+        wanted: usize,
+        scan_limit: Option<i64>,
+    ) -> Result<(Vec<DB::Row>, i64, bool)> {
         let definitions = Self::query("SELECT name,type FROM search_attribute_definitions WHERE namespace=$1")
             .bind(self.namespace.as_ref())
             .fetch_all(&self.pool)
@@ -459,7 +526,6 @@ where
         // Text compares under the backend's collation (`collation_keys`).
         let mut keys = HashMap::new();
         self.collation_keys(compiled.text_literals(), &mut keys).await?;
-        let wanted = (filter.offset.saturating_add(filter.limit).saturating_add(1)) as usize;
         let none = BTreeMap::new();
         let mut matches = Vec::new();
         let mut scanned = 0;
@@ -500,12 +566,15 @@ where
                 if compiled.matches(&fields, attributes.get(&run_id).unwrap_or(&none), &key) {
                     matches.push(row);
                     if matches.len() >= wanted {
-                        return Ok((matches, scanned));
+                        return Ok((matches, scanned, false));
                     }
                 }
             }
             if exhausted {
-                return Ok((matches, scanned));
+                return Ok((matches, scanned, true));
+            }
+            if scan_limit.is_some_and(|limit| scanned >= limit) {
+                return Ok((matches, scanned, false));
             }
         }
     }
@@ -571,6 +640,9 @@ where
         let mut body = json!({"workflow_count":workflows.len(), "workflows":workflows, "next_page_token":next});
         if let Some(task_attention) = filter.task_attention {
             body["task_attention_filter"] = json!(task_attention);
+        }
+        if filter.count {
+            body["count"] = self.bounded_count(filter).await?;
         }
         Ok(response(body))
     }

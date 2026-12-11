@@ -21,6 +21,47 @@ pub(super) const TARGET_BUILD_CAPABILITY: &str = "continue_as_new_target_build";
 pub(super) const PROMOTED_BUILD_UNAVAILABLE: &str = "promoted_build_unavailable";
 pub(super) const REFUSAL_FIELD: &str = "continue_as_new_refusal";
 
+/// The default and largest run list page: the 1,024 runs the list answered
+/// whole before it was paged (Server #1691).
+pub(super) const RUN_PAGE_SIZE: usize = 1024;
+
+/// One requested page of a workflow's runs.
+pub(crate) struct RunPage {
+    pub(crate) size: usize,
+    /// Newest run first (`order=desc`) rather than oldest first.
+    pub(crate) descending: bool,
+    /// The page continues after this run number.
+    pub(crate) after: Option<i64>,
+}
+
+impl RunPage {
+    /// `page_size`, `order` (`asc`, the default, or `desc`) and
+    /// `next_page_token`. A token continues only the order that issued it.
+    pub(super) fn requested(query: &std::collections::HashMap<String, String>) -> Result<Self> {
+        let page = super::list_pages::Page::requested(query, RUN_PAGE_SIZE)?;
+        let descending = match query.get("order").map(|order| order.trim()).filter(|order| !order.is_empty()) {
+            None | Some("asc") => false,
+            Some("desc") => true,
+            Some(_) => return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_order")),
+        };
+        let after = match page.after {
+            None => None,
+            Some(token) => Some(
+                token
+                    .strip_prefix(if descending { "desc:" } else { "asc:" })
+                    .and_then(|number| number.parse::<u32>().ok())
+                    .map(i64::from)
+                    .ok_or_else(super::list_pages::invalid_token)?,
+            ),
+        };
+        Ok(Self { size: page.size, descending, after })
+    }
+
+    fn token(&self, run_number: i64) -> String {
+        super::list_pages::token(&format!("{}:{run_number}", if self.descending { "desc" } else { "asc" }))
+    }
+}
+
 #[derive(Clone, Copy)]
 enum TargetBuild {
     Inherited,
@@ -241,22 +282,36 @@ where
         Ok(json!({"from_predecessor":from_predecessor,"to_successor":to_successor}))
     }
 
-    /// `WorkflowController::runs`: every run in run-number order, as PHP's
-    /// `formatRunListEntry` renders it. The current run is the highest
-    /// numbered one.
-    pub(super) async fn list_runs(&self, workflow: &str) -> Result<Value> {
-        let rows=Self::query("SELECT r.id,r.workflow_type,r.business_key,r.status,r.run_number,r.queue,r.compatibility,r.started_at,r.closed_at,r.import_source FROM workflow_runs r JOIN workflow_instances i ON i.id=r.workflow_instance_id WHERE i.id=$1 AND i.namespace=$2 AND r.namespace=$3 ORDER BY r.run_number LIMIT 1025")
-            .bind(workflow).bind(self.namespace.as_ref()).bind(self.namespace.as_ref()).fetch_all(&self.pool).await?;
-        if rows.is_empty() {
-            return Err(refuse(StatusCode::NOT_FOUND, "instance_not_found"));
+    /// `WorkflowController::runs`: one page of runs in run-number order, as
+    /// PHP's `formatRunListEntry` renders them (Server #1691: paged instead
+    /// of refusing chains over 1,024 runs). The current run is the highest
+    /// numbered one, whichever page lists it.
+    pub(super) async fn list_runs(&self, workflow: &str, page: &RunPage) -> Result<Value> {
+        let current = Self::query("SELECT r.id FROM workflow_runs r JOIN workflow_instances i ON i.id=r.workflow_instance_id WHERE i.id=$1 AND i.namespace=$2 AND r.namespace=$3 ORDER BY r.run_number DESC LIMIT 1")
+            .bind(workflow).bind(self.namespace.as_ref()).bind(self.namespace.as_ref()).fetch_optional(&self.pool).await?
+            .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "instance_not_found"))?;
+        let current = DB::string(&current, "id")?;
+        macro_rules! runs_page {
+            ($tail:literal) => {
+                concat!("SELECT r.id,r.workflow_type,r.business_key,r.status,r.run_number,r.queue,r.compatibility,r.started_at,r.closed_at,r.import_source FROM workflow_runs r JOIN workflow_instances i ON i.id=r.workflow_instance_id WHERE i.id=$1 AND i.namespace=$2 AND r.namespace=$3", $tail)
+            };
         }
-        if rows.len() > 1024 {
-            return Err(refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "workflow_runs_exceed_read_budget",
-            ));
+        let limit = i64::try_from(page.size).unwrap_or(i64::MAX).saturating_add(1);
+        let query = |sql| Self::query(sql).bind(workflow).bind(self.namespace.as_ref()).bind(self.namespace.as_ref());
+        let mut rows = match (page.descending, page.after) {
+            (false, None) => query(runs_page!(" ORDER BY r.run_number LIMIT $4")).bind(limit),
+            (true, None) => query(runs_page!(" ORDER BY r.run_number DESC LIMIT $4")).bind(limit),
+            (false, Some(after)) => query(runs_page!(" AND r.run_number>$4 ORDER BY r.run_number LIMIT $5")).bind(after).bind(limit),
+            (true, Some(after)) => query(runs_page!(" AND r.run_number<$4 ORDER BY r.run_number DESC LIMIT $5")).bind(after).bind(limit),
         }
-        let current = DB::string(rows.last().expect("one run"), "id")?;
+        .fetch_all(&self.pool)
+        .await?;
+        let more = rows.len() > page.size;
+        rows.truncate(page.size);
+        let next_page_token = match rows.last().filter(|_| more) {
+            Some(last) => Some(page.token(DB::number(last, "run_number")?)),
+            None => None,
+        };
         let fleet = self.fleet_snapshots(super::store::now()).await?;
         let run_ids = rows.iter().map(|row| DB::string(row, "id")).collect::<Result<Vec<_>>>()?;
         let mut connection = self.pool.acquire().await?;
@@ -295,7 +350,7 @@ where
             }
             runs.push(entry);
         }
-        Ok(json!({"workflow_id":workflow,"run_count":runs.len(),"runs":runs}))
+        Ok(json!({"workflow_id":workflow,"run_count":runs.len(),"runs":runs,"next_page_token":next_page_token}))
     }
 
     /// The memos `MemoUpsertService::inheritFromParent` copies from a run:

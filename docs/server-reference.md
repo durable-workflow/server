@@ -927,12 +927,15 @@ typed failure outcomes.
 - `GET /api/workflows/{id}` — Describe a workflow
 - `GET /api/workflows/{id}/runs` — List runs (continue-as-new chain)
 - `GET /api/workflows/{id}/runs/{runId}` — Describe a specific run
+- `GET /api/workflows/{id}/runs/{runId}/activities` — List a run's activity metadata
 - `GET /api/workflows/{id}/debug` — Bounded support diagnostic for the current run
 - `GET /api/workflows/{id}/runs/{runId}/debug` — Bounded support diagnostic for a specific run
 - `POST /api/workflows/{id}/signal/{name}` — Send a signal
 - `POST /api/workflows/{id}/signal-with-start/{name}` — Start or reuse the run and send a signal atomically (native only)
 - `POST /api/workflows/{id}/query/{name}` — Execute a query
 - `POST /api/workflows/{id}/update/{name}` — Execute an update
+- `GET /api/workflows/{id}/updates/{updateId}` — Read an update's status and outcome
+- `GET /api/workflows/{id}/runs/{runId}/updates/{updateId}` — Read an update of a specific run
 - `POST /api/workflows/{id}/cancel` — Request cancellation
 - `POST /api/workflows/{id}/terminate` — Terminate immediately
 - `POST /api/workflows/{id}/repair` — Request repair for retryable stuck state
@@ -944,6 +947,46 @@ variants under `/api/workflows/{id}/runs/{runId}/...` are available for
 signal, query, update, cancel, terminate, repair, and archive; they only forward
 when `{runId}` is the current run and reject historical-run commands with `409`
 and `reason: "historical_run_command_rejected"`.
+
+#### Paged workflow reads
+
+On the native Rust server, `GET /api/workflows/{id}/runs` returns one page of
+at most 1,024 runs. `order` is `asc` (oldest first, the default) or `desc`
+(newest first). `page_size` (1 to 1,024, default 1,024) sets the page length,
+and the response's `next_page_token` (null on the last page, also projected as
+`control_plane.next_page_token`) is passed back with the same `order` to read
+the next page. `run_count` is the length of the page. `is_current_run` marks
+the highest numbered run, on whichever page it appears. A chain longer than
+1,024 runs used to be refused with `503`; it is now paged. An out-of-range
+`page_size` is refused with `422 invalid_page_size`, an unknown `order` with
+`422 invalid_order`, and a token the server did not issue for that order with
+`400 invalid_page_token`.
+
+`GET /api/workflows/{id}/runs/{runId}/activities` pages the same way, in the
+listing's activity order. `page_size` is 1 to 10,000 with a default of 10,000,
+so a request without paging parameters answers as before. The 8 MiB history
+budget applies to each page. See
+[the activity metadata listing contract](contracts/activity-metadata-listing.md).
+
+`GET /api/workflows` accepts `count=bounded`. The response then carries
+`count: {"value", "exact", "limit"}` for every run its filters and visibility
+query select, independent of the page. Counting stops at `limit` (10,000).
+`exact: false` means at least `limit` runs match and `value` is `limit`. Any
+other `count` value is refused with `422 validation_failed`. Without `count`
+the response is unchanged.
+
+Describe responses report `actions.can_update: true` only where the update
+route would admit an update for some declared name. That is the current run,
+when it is pending, running or waiting and has no cancellation fence. Its
+workflow contract must also be captured or bound, and must declare at least
+one update. Worker availability is not part of the decision; an admitted
+update waits for a worker.
+
+`GET /api/workflows/{id}/runs/{runId}/updates/{updateId}` answers like the
+instance update read, with the same `wait_for` and `wait_timeout_seconds`
+options. An update that belongs to another run of the workflow, or to none,
+returns `404 update_not_found` with the requested `run_id`. The route is
+authorized like the other workflow reads.
 
 #### Advancing an ordinary retry
 
@@ -1432,6 +1475,12 @@ History export responses are the exception inside the workflow route group:
 `GET /api/workflows/{id}/runs/{runId}/history/export` returns the replay bundle
 as-is so its integrity checksum and optional signature cover the exact artifact
 the client receives.
+On the native Rust server, add `download=1` (or `download=true`) to receive the
+same bytes with
+`Content-Disposition: attachment; filename="{id}-{runId}-history.json"` and an
+RFC 8187 `filename*` for names outside printable ASCII. `download=0`, `false`
+or no value keeps the plain response. Other values are refused with
+`422 invalid_download`.
 The bundle keeps each external payload as a reference envelope and copies no
 bytes. For an archive that outlives retention cleanup and the payload store,
 copy the referenced objects under the backup hold into a
@@ -2107,6 +2156,14 @@ and public history and export keep the original event payloads for replay.
 ### Task Queues
 - `GET /api/task-queues` — List task queues
 - `GET /api/task-queues/{name}` — Task queue details, pollers, and recent add/dispatch flow
+
+On the native Rust server, `GET /api/task-queues` returns one page of at most
+100 queues, ordered by the bytes of their names. `page_size` (1 to 100, default
+100) sets the page length. The response's `next_page_token` (null on the last
+page) is passed back as `next_page_token` to read the next page. A queue is
+listed if it has workflow tasks, a worker registration or a dispatch pause. An
+out-of-range `page_size` is refused with `422 invalid_page_size`, and a token
+the server did not issue with `400 invalid_page_token`.
 
 Native Server reports `stats.type_coverage` on both task queue responses and
 `operator_metrics.backlog.type_coverage` on `GET /api/system/operator-metrics`.
