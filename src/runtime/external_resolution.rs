@@ -15,7 +15,8 @@ pub(crate) struct PreparedExternal {
     // Keep verified bytes and bounded transfer capacity until state commits.
     snapshot: Option<Snapshot>,
 }
-pub(super) type PreparedCommands = BTreeMap<usize, PreparedExternal>;
+/// A batch's verified command references, by command index and payload field.
+pub(super) type PreparedCommands = BTreeMap<(usize, &'static str), PreparedExternal>;
 
 impl PreparedExternal {
     /// The verified payload: the Avro blob the reference stands for, read
@@ -87,17 +88,24 @@ impl Runtime {
         {
             return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_commands"));
         }
+        // Local activity payloads admit no protected frame, inline or by
+        // reference (Server #1684).
         let selected: Vec<_> = commands
             .iter()
             .enumerate()
-            .filter_map(|(index, command)| {
-                let value = match command["type"].as_str() {
-                    Some("complete_workflow" | "complete_update" | "record_side_effect") => &command["result"],
-                    Some("schedule_activity" | "start_child_workflow" | "continue_as_new") => &command["arguments"],
-                    _ => return None,
+            .flat_map(|(index, command)| {
+                let fields: &[&'static str] = match command["type"].as_str() {
+                    Some("complete_workflow" | "complete_update" | "record_side_effect") => &["result"],
+                    Some("schedule_activity" | "start_child_workflow" | "continue_as_new") => &["arguments"],
+                    Some(super::local_activities::COMMAND) => &["arguments", "result"],
+                    _ => &[],
                 };
-                (value.get("external_payload").is_some() || value.get("external_storage").is_some())
-                    .then_some((index, value))
+                let allow_protected = command["type"] != super::local_activities::COMMAND;
+                fields.iter().filter_map(move |field| {
+                    let value = &command[*field];
+                    (value.get("external_payload").is_some() || value.get("external_storage").is_some())
+                        .then_some(((index, *field), value, allow_protected))
+                })
             })
             .collect();
         if selected.is_empty() {
@@ -118,12 +126,12 @@ impl Runtime {
                     })?,
             );
             let mut prepared = BTreeMap::new();
-            for (index, value) in selected {
+            for (slot, value, allow_protected) in selected {
                 let payload = self
-                    .prepare_external_with_permit(value, Some(permit.clone()), true)
+                    .prepare_external_with_permit(value, Some(permit.clone()), allow_protected)
                     .await?
                     .expect("selected external envelope");
-                prepared.insert(index, payload);
+                prepared.insert(slot, payload);
             }
             Ok(prepared)
         };

@@ -9,6 +9,8 @@ mod cleanup;
 mod claim_prune_race;
 #[path = "external_payloads/commands.rs"]
 mod commands;
+#[path = "external_payloads/local_activities.rs"]
+mod local_activities;
 #[path = "external_payloads/signal_apply.rs"]
 mod signal_apply;
 #[path = "external_payloads/completion_uploads.rs"]

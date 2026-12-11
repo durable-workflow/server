@@ -5040,12 +5040,12 @@ where
                 }
                 "complete_workflow" => {
                     reject_fields(command, &["type", "result"])?;
-                    if !external.contains_key(&index) {
+                    if !external.contains_key(&(index, "result")) {
                         envelope(command, "result")?;
                     }
                 }
                 "continue_as_new" => {
-                    let protected = external.get(&index).is_some_and(|payload| payload.protected);
+                    let protected = external.get(&(index, "arguments")).is_some_and(|payload| payload.protected);
                     super::continuations::validate(command, protocol, protected)?;
                 }
                 "schedule_activity" => {
@@ -5067,13 +5067,13 @@ where
                         ],
                     )?;
                     text(command, "activity_type")?;
-                    if !external.contains_key(&index) {
+                    if !external.contains_key(&(index, "arguments")) {
                         envelope(command, "arguments")?;
                     }
                     super::activity_failures::retry_policy(command)?;
                 }
                 "start_child_workflow" => {
-                    let protected = external.get(&index).is_some_and(|payload| payload.protected);
+                    let protected = external.get(&(index, "arguments")).is_some_and(|payload| payload.protected);
                     super::children::validate_child(command, protected)?;
                 }
                 "start_timer" => {
@@ -5088,7 +5088,7 @@ where
                 }
                 "record_side_effect" => {
                     reject_fields(command, &["type", "result", "payload_codec"])?;
-                    side_effect_result(command, external.get(&index))?;
+                    side_effect_result(command, external.get(&(index, "result")))?;
                 }
                 "upsert_search_attributes" => {
                     reject_fields(command, &["type", "attributes", "attribute_types"])?;
@@ -5149,7 +5149,7 @@ where
                 "complete_update" => {
                     reject_fields(command, &["type", "update_id", "result"])?;
                     text(command, "update_id")?;
-                    if !external.get(&index).is_some_and(|prepared| prepared.protected) {
+                    if !external.get(&(index, "result")).is_some_and(|prepared| prepared.protected) {
                         envelope(command, "result")?;
                     }
                 }
@@ -5286,7 +5286,7 @@ where
         let mut exceptions = std::collections::BTreeMap::new();
         if commands.iter().any(|command| command["type"] == super::local_activities::COMMAND) {
             Self::guard_local_activities(&mut tx, self.namespace.as_ref(), &task, &body, protocol).await?;
-            local = super::local_activities::normalize(commands, protocol)?;
+            local = super::local_activities::normalize(commands, protocol, &external)?;
             exceptions = super::local_activities::exceptions(&local, transition_codec.clone()).await?;
         }
         let sticky_metrics = if body.get("sticky_cache").is_some_and(|claim| !claim.is_null()) {
@@ -5513,7 +5513,7 @@ where
                     Self::query("UPDATE workflow_runs SET status='waiting' WHERE id=$1").bind(&run_id).execute(&mut *tx).await?;
                 } else {
                     let build = continued_build.as_ref().expect("resolved continue-as-new build");
-                    let prepared = external.get(&index).filter(|payload| payload.protected);
+                    let prepared = external.get(&(index, "arguments")).filter(|payload| payload.protected);
                     created.push(self.continue_run(&mut tx, &run, &task, command, sequence, build, prepared).await?);
                 }
             } else if command["type"] != "complete_workflow" {
@@ -5543,12 +5543,12 @@ where
                     // Core settles the run's open activities and timers before
                     // the terminal event (Server #1193, workflow#1117); open
                     // children follow their parent-close policies.
-                    let output = match external.get(&index) {
+                    let output = match external.get(&(index, "result")) {
                         Some(prepared) => prepared.stored(),
                         None => envelope(command, "result")?,
                     };
                     let closed_at = now();
-                    if let Some(prepared) = external.get(&index) {
+                    if let Some(prepared) = external.get(&(index, "result")) {
                         self.claim_external_in(&mut tx, &prepared.reference, &prepared.uri)
                             .await?;
                     }
@@ -5758,7 +5758,7 @@ where
             // command in the batch takes the following sequence. History
             // does not count update events toward the next turn's sequence.
             sequence += 1;
-            Self::apply_update(tx, &run, &task, command, sequence, external.get(&index)).await?;
+            Self::apply_update(tx, &run, &task, command, sequence, external.get(&(index, "result"))).await?;
         } else if command["type"] == super::wait_timeouts::RESOLVE_CONDITION_WAIT {
             let decision = super::wait_timeouts::ConditionDecision::parse(command)?;
             if let Some(next) = Self::record_condition_decision(tx, run_id, &DB::string(run, "queue")?, task_id, task, decision).await? {
@@ -5769,7 +5769,7 @@ where
         } else if command["type"] == "start_child_workflow" {
             Self::guard_pending(tx, &run_id, super::memo_limits::Pending::Children, &limits, task_id, attempt).await?;
             sequence += 1;
-            let prepared = external.get(&index).filter(|payload| payload.protected);
+            let prepared = external.get(&(index, "arguments")).filter(|payload| payload.protected);
             let started = Self::start_child(tx, &run, &task, command, sequence, self.worker_stale_after_seconds, prepared).await?;
             created.push(started.task);
             if command["await"] == super::children::AWAIT_STARTED {
@@ -5787,11 +5787,18 @@ where
             // `applyRecordLocalActivity`: one authored sequence.
             sequence += 1;
             let record = local.get(&index).expect("a normalized local activity record");
+            // The record keeps each verified reference, so the objects are
+            // retained with it (Server #1684).
+            for field in ["arguments", "result"] {
+                if let Some(prepared) = external.get(&(index, field)) {
+                    self.claim_external_in(tx, &prepared.reference, &prepared.uri).await?;
+                }
+            }
             Self::record_local_activity(tx, &run, &task, record, exceptions.get(&index).map(String::as_str), sequence).await?;
         } else if command["type"] == "record_side_effect" {
             // `applyRecordSideEffect`: one authored sequence and its result.
             sequence += 1;
-            let prepared = external.get(&index);
+            let prepared = external.get(&(index, "result"));
             let result = side_effect_result(command, prepared)?;
             if let Some(prepared) = prepared {
                 self.claim_external_in(tx, &prepared.reference, &prepared.uri).await?;
@@ -5838,7 +5845,7 @@ where
                 .or_else(|| session.as_ref().and_then(|session| session.connection.clone()));
             let activity_options = session.as_ref().map(|session| json!({"worker_session": session.snapshot()}));
             let activity_type = text(command, "activity_type")?;
-            let arguments = match external.get(&index) {
+            let arguments = match external.get(&(index, "arguments")) {
                 Some(prepared) => {
                     self.claim_external_in(tx, &prepared.reference, &prepared.uri)
                         .await?;
