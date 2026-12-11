@@ -95,7 +95,7 @@ helm install durable-workflow ./k8s/helm/durable-workflow \
 
 ```yaml
 image:
-  tag: "3.51.2"
+  tag: "3.52.0"
   # Pin a digest in production:
   # digest: "sha256:abc123..."
 
@@ -135,7 +135,8 @@ The two referenced Secrets must contain:
 * **db credentials**: `DB_USERNAME`, `DB_PASSWORD`
 * **app credentials**: `DW_AUTH_TOKEN` (required, and native accepts it for every
   role, so use a strong random value), `DW_WORKER_TOKEN`, `DW_OPERATOR_TOKEN`,
-  `DW_ADMIN_TOKEN` for narrower role-scoped tokens, and `DW_SERVER_KEY`. Do not
+  `DW_ADMIN_TOKEN` for narrower role-scoped tokens, `DW_VIEWER_TOKEN` for the
+  read-only `viewer` role (Server 3.52.0 and later), and `DW_SERVER_KEY`. Do not
   put `DW_PRINCIPAL_TOKENS` in this Secret: the native Server refuses to start
   with it.
 
@@ -262,6 +263,54 @@ These explicit settings also work with existing published Server images. Overrid
 own storage and collection. Restart persistent roles after changing logging
 settings because configuration is cached at startup. `DW_LOG_FORMAT` is not a
 supported setting.
+
+## Operator UI (Waterline)
+
+Server 3.52.0 and later, which chart 5.11.0 and later select, serve
+Waterline, the operator UI, from the Server's own port. It is off by default.
+The chart needs no Waterline values of its own: `config.extraEnv` reaches every
+native Server pod through the shared ConfigMap, and `auth.extra` adds entries
+to the chart's Secret. With `auth.existingSecret`, add a `DW_VIEWER_TOKEN` key
+to your own Secret instead.
+
+```yaml
+config:
+  extraEnv:
+    DW_WATERLINE_ENABLED: "true"
+    DW_WATERLINE_ENV_NAME: production
+    DW_WATERLINE_ENV_COLOR: red
+auth:
+  extra:
+    DW_VIEWER_TOKEN: replace-with-a-long-random-token
+server:
+  ingress:
+    enabled: true
+    hosts:
+      # Keep your existing API host entries next to this one.
+      - host: waterline.example.com
+        paths:
+          - path: /waterline
+            pathType: Prefix
+    tls:
+      - secretName: waterline-tls
+        hosts:
+          - waterline.example.com
+```
+
+* People sign in with their own `viewer`, `operator` or `admin` token.
+  `DW_VIEWER_TOKEN` must differ from every other token. Worker tokens cannot
+  sign in.
+* Sessions live in the Server's database, so every replica accepts a session
+  another replica created.
+* The session cookie is `Secure` by default, so serve the UI over HTTPS, on an
+  origin of its own. If the ingress or a proxy serves it under another prefix,
+  set `DW_WATERLINE_PATH` and preserve the prefix rather than strip it.
+* Probes stay on `/api/ready` and the listener; the UI changes neither.
+
+The Server reference lists every `DW_WATERLINE_*` setting:
+[Operator UI (Waterline)](https://github.com/durable-workflow/server/blob/main/docs/server-reference.md#operator-ui-waterline).
+Moving from the standalone Waterline image is covered in
+[Moving to the Server's built-in Waterline](https://durable-workflow.com/docs/waterline-migration/).
 
 ## Database TLS
 
