@@ -76,7 +76,8 @@ test.describe('operator commands', () => {
     await page.getByRole('group', { name: 'Run commands' }).getByRole('button', { name: 'Query', exact: true }).click();
     const query = page.getByRole('dialog', { name: 'Query run' });
     await query.getByLabel('Query name').fill('items');
-    await query.getByLabel('Arguments (JSON array)').fill('[{"Separator": " + "}]');
+    // items takes dw.Unit, so the dialog sends its empty argument list.
+    await expect(query.getByLabel('Arguments (JSON array)')).toHaveValue('[]');
     const answer = page.waitForResponse((response) => response.url().endsWith('/query/items'));
     await query.getByRole('button', { name: 'Run query' }).click();
     const response = await answer;
