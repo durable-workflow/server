@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue';
-import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router';
+import { computed, nextTick, onBeforeUnmount, ref } from 'vue';
+import { RouterLink, RouterView, START_LOCATION, useRoute, useRouter } from 'vue-router';
 import { ENVIRONMENT_COLORS } from '@/api/session-types';
 import { STATUS_BUCKETS } from '@/api/types';
 import { useApp } from '@/lib/context';
@@ -80,15 +80,15 @@ function toggleAutoRefresh(): void {
 }
 
 // Move focus to the page on navigation so keyboard and screen-reader users
-// start at the new content, as a full page load would.
-watch(
-  () => route.fullPath,
-  async (_path, previous) => {
-    if (previous === undefined) return;
-    await nextTick();
-    main.value?.focus({ preventScroll: true });
-  },
-);
+// start at the new content, as a full page load would. The first navigation
+// is the page load itself: focus stays at the top, so Tab reaches the skip
+// link first.
+const stopFocusing = router.afterEach(async (to, from, failure) => {
+  if (failure || from === START_LOCATION || to.fullPath === from.fullPath) return;
+  await nextTick();
+  main.value?.focus({ preventScroll: true });
+});
+onBeforeUnmount(stopFocusing);
 </script>
 
 <template>

@@ -91,5 +91,13 @@ jq -e --arg name "$name" --arg version "$version" --arg arch "$arch" --arg tool 
                    and (.referenceLocator | test("[?&]arch=" + $arch + "($|&)"))))
     and ([.packages[] | select(.primaryPackagePurpose != "CONTAINER")] | length) > 0' \
   "$work/sbom.json" >/dev/null || fail "Syft did not produce the expected SPDX 2.3 document for $platform."
+# The binary embeds the Waterline UI; the image carries its production npm
+# packages' manifests so the document lists them (server#1691).
+lock="$(dirname "${BASH_SOURCE[0]}")/../../ui/package-lock.json"
+while IFS=$'\t' read -r package package_version; do
+  jq -e --arg purl "pkg:npm/$package@$package_version" \
+      'any(.packages[].externalRefs[]?; .referenceType == "purl" and .referenceLocator == $purl)' \
+      "$work/sbom.json" >/dev/null || fail "the SBOM does not list the Waterline UI's $package $package_version."
+done < <(jq -er '.packages as $all | $all[""].dependencies | keys[] | [., $all["node_modules/" + .].version] | @tsv' "$lock")
 mv "$work/sbom.json" "$document"
 printf '%s: %s packages from %s\n' "$document" "$(jq '.packages | length' "$document")" "$image"

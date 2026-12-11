@@ -3169,9 +3169,14 @@ referrers of the index, so `--bundle-from-oci` reads them from the registry
 instead of from GitHub. Download the same documents from the Release with
 `gh release download "$SERVER_VERSION" --repo durable-workflow/server --pattern '*.spdx.json'`.
 
-The SBOM lists the operating-system packages in the image. The Server binary's
-Rust dependencies are not listed yet, because the binary does not embed its
-dependency metadata.
+The SBOM lists the operating-system packages in the image, the Server
+binary's Rust crates, which the build records in the binary with
+cargo-auditable, and the production npm packages of the embedded Waterline UI,
+such as vue and vue-router. The binary embeds the built UI, so the image also
+carries those packages' `package.json` and license files from
+`ui/package-lock.json` under `/usr/share/doc/durable-workflow-server/waterline-ui/`,
+where Syft and other image scanners read them. The release checks that the
+document lists the UI's direct dependencies at their locked versions.
 
 ### Kubernetes
 

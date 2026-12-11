@@ -45,7 +45,8 @@ const interactive = ref<Interactive | null>(null);
 const targetName = ref('');
 const argsText = ref('[]');
 const waitFor = ref<'accepted' | 'completed'>('completed');
-const waitTimeout = ref('');
+// v-model on a number input yields a number once the field holds one.
+const waitTimeout = ref<string | number>('');
 const requestId = ref('');
 const busy = ref(false);
 const formError = ref('');
@@ -109,7 +110,7 @@ async function submitInteractive(): Promise<void> {
   const input = parseArgs();
   if (!input) return;
   let timeout: number | null = null;
-  if (kind === 'update' && waitTimeout.value.trim() !== '') {
+  if (kind === 'update' && String(waitTimeout.value).trim() !== '') {
     timeout = Number(waitTimeout.value);
     if (!Number.isInteger(timeout) || timeout < 1) {
       formError.value = 'The wait timeout must be a whole number of seconds.';

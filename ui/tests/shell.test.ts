@@ -52,6 +52,16 @@ describe('app shell', () => {
     wrapper.unmount();
   });
 
+  it('leaves focus at the top on load and moves it to the page on navigation', async () => {
+    const { wrapper, router } = await mountAt('/workflows');
+    // The page load keeps focus at the top, so Tab reaches the skip link first.
+    expect(document.activeElement?.id).not.toBe('main-content');
+    await router.push('/failed');
+    await flushPromises();
+    expect(document.activeElement?.id).toBe('main-content');
+    wrapper.unmount();
+  });
+
   it('hides navigation the session cannot use', async () => {
     const { wrapper } = await mountAt('/workflows', { read_dashboard: false, read_workers: false, read_service_catalog: false });
     const nav = wrapper.get('nav[aria-label="Waterline"]').text();

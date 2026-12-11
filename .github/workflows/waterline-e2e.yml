@@ -1,0 +1,93 @@
+name: Waterline end-to-end
+
+# Drives the embedded Waterline UI in a browser against a real Server
+# (server#1691). The job builds the native image from this commit once, then
+# runs tests/Integration/WaterlineE2E: the Server serves the UI under
+# /ops/waterline behind nginx, Python and Go workers on the published SDKs
+# run the seeded workflows, and Playwright signs in as each role, runs every
+# operator command, checks the security headers and refusals, and runs axe.
+# The Playwright report, traces and service logs are kept when it fails.
+
+on:
+  pull_request:
+    paths:
+      - "ui/**"
+      - "src/runtime/waterline*.rs"
+      - "Dockerfile.native"
+      - "Dockerfile.native.dockerignore"
+      - "tests/Integration/WaterlineE2E/**"
+      - "scripts/ci/waterline-e2e.sh"
+      - ".github/workflows/waterline-e2e.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "ui/**"
+      - "src/runtime/waterline*.rs"
+      - "Dockerfile.native"
+      - "Dockerfile.native.dockerignore"
+      - "tests/Integration/WaterlineE2E/**"
+      - "scripts/ci/waterline-e2e.sh"
+      - ".github/workflows/waterline-e2e.yml"
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: waterline-e2e-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  e2e:
+    name: Waterline end-to-end tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RESOURCE_SCOPE: dw-waterline-e2e-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+      # The proxy publishes on a free host port; the browser reaches it
+      # through the proxy's own network namespace.
+      WATERLINE_E2E_PROXY_PORT: "0"
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c  # v4
+
+      - name: Build the Server image into the local daemon
+        timeout-minutes: 30
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a  # v7
+        with:
+          context: .
+          file: Dockerfile.native
+          platforms: linux/amd64
+          pull: true
+          provenance: false
+          load: true
+          push: false
+          tags: ${{ env.RESOURCE_SCOPE }}:server
+
+      - name: Run the end-to-end tests
+        timeout-minutes: 20
+        run: bash scripts/ci/waterline-e2e.sh "$RESOURCE_SCOPE:server" waterline-e2e-results
+
+      - name: Keep the Playwright report, traces and service logs
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+        with:
+          name: waterline-e2e-results
+          path: waterline-e2e-results
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Remove this job's Compose project
+        if: always()
+        env:
+          SERVER_IMAGE: ${{ env.RESOURCE_SCOPE }}:server
+          WATERLINE_E2E_RESULTS: waterline-e2e-results
+        run: docker compose -p "$RESOURCE_SCOPE" -f tests/Integration/WaterlineE2E/compose.yml --profile run down --volumes --remove-orphans --rmi local || true
