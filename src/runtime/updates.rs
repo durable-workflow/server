@@ -948,6 +948,11 @@ where
                 && tokio::time::Instant::now() >= deadline;
             if completed || failed || wait_for == "accepted" || timed_out {
                 let mut response = Self::update_result(&update, wait_for, timed_out, reported)?;
+                // Published PHP returns a completed update's decoded result;
+                // native projects it from the stored envelope (#1701).
+                if completed {
+                    super::previews::answer_result(codec.clone(), &mut response).await;
+                }
                 if failed
                     && let Some(kind) = self.retained_protected_update_failure_type(&update).await?
                 {

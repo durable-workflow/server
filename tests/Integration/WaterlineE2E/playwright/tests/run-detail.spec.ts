@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { authFile, envelopeText, expect, openRun, tableRegion, test } from './fixtures';
+import { authFile, envelopeResult, expect, openRun, tableRegion, test } from './fixtures';
 
 // Parity rows 22 to 45: the run summary, history and timeline with paging,
 // activities with their attempts and retry policy, failures, queries and the
@@ -91,8 +91,12 @@ test.describe('run detail', () => {
     await dialog.getByRole('button', { name: 'Run query' }).click();
     const response = await answer;
     expect(response.status()).toBe(200);
-    await expect(dialog.getByRole('status')).toContainText('Result of items');
-    expect(await envelopeText(response)).toContain('no items');
+    // The Go worker answers with only the Avro envelope; the Server projects
+    // it to JSON, so the dialog shows the decoded value (#1701).
+    expect(await envelopeResult(response)).toBe('no items');
+    const result = dialog.getByRole('status');
+    await expect(result).toContainText('Result of items');
+    await expect(result).toContainText('"no items"');
   });
 
   test('the history export downloads the run as JSON', async ({ page }) => {

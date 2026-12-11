@@ -1135,6 +1135,23 @@ refused instead of being queried against an empty history. That covers runs
 whose details retention pruned (`history_state: "pruned"`) and runs whose
 `WorkflowStarted` event is missing (`history_state: "missing"`).
 
+A query answer carries the value in `result` and its Avro frame in
+`result_envelope`. A worker that sends a plain JSON `result` beside the
+envelope, as the PHP, Python and Rust SDKs do, gets that `result` returned as
+sent. A worker that sends only `result_envelope`, as the Go SDK does, gets the
+envelope projected into `result` with the run description's preview rules:
+int64 values stay exact JSON integers, bytes become
+`{"$type":"bytes","base64":"…"}`, and an empty map or one with integer-like
+keys becomes `{"$type":"map","entries":[…]}`. A protected frame becomes
+`{"$type":"protected","version":1}` and is never opened. `result` stays `null`
+for an external payload reference, a frame that does not decode, or a blob or
+projection larger than the 256 KiB query result budget. Read `result_envelope`
+in those cases. A completed update's `result` is projected the same way on the
+update route, `GET /api/workflows/{id}/updates/{updateId}` and
+`GET /api/workflows/{id}/runs/{runId}/updates/{updateId}`. `result_envelope`
+is always returned unchanged and remains the authoritative value. Before
+3.52.0, these query answers and every update response had `result: null`.
+
 Every query failure has the query response shape (`workflow_id`, `run_id`,
 `target_scope`, `query_name`, `result: null`, `reason`, `message`, and the
 `control_plane` envelope). The reasons:

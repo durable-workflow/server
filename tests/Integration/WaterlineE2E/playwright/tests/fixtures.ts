@@ -108,14 +108,16 @@ export async function sessionDocument(page: Page): Promise<{ csrf_token: string;
 
 /** Sends one request from the page with the session cookie. */
 /**
- * The text inside a query or update response's Avro result envelope. A Go
- * worker returns only the envelope, and the Server does not yet project it to
- * a JSON `result`, so the UI shows null for it (#1701).
+ * The JSON `result` of a query or update response that a Go worker answered
+ * with only its Avro `result_envelope`. The Server projects the envelope into
+ * `result` and returns the envelope unchanged beside it (#1701).
  */
-export async function envelopeText(response: Response): Promise<string> {
+export async function envelopeResult(response: Response): Promise<unknown> {
+  expect(response.status()).toBe(200);
   const body = await response.json();
   expect(body.result_envelope?.codec, JSON.stringify(body)).toBe('avro');
-  return Buffer.from(body.result_envelope.blob, 'base64').toString('latin1');
+  expect(body.control_plane?.result, JSON.stringify(body)).toEqual(body.result);
+  return body.result;
 }
 
 export async function pageFetch(

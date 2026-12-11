@@ -313,7 +313,7 @@ async fn protected_query_releases_the_input_transfer_slot_before_waiting_for_a_r
     let (status, answer) = asked.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["result_envelope"], fixture["query_result"]);
-    assert!(answer["result"].is_null());
+    assert_eq!(answer["result"], json!({"$type":"protected","version":1}), "labelled, never opened (#1701)");
     assert_eq!(unclaimed(&database).await, 2, "query bytes are retained inline until the task expires");
     runtime.close().await;
     database.remove().await;
