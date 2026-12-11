@@ -206,6 +206,8 @@ mod postgres_candidate_tests;
 #[cfg(test)]
 mod poll_transaction_tests;
 #[cfg(test)]
+mod signal_resume_task_tests;
+#[cfg(test)]
 mod transition_queue_tests;
 #[cfg(test)]
 mod commit_handoff_tests;

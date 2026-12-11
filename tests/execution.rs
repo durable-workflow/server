@@ -474,6 +474,8 @@ mod signal_with_start;
 mod update_deadlocks;
 #[path = "execution/same_run_workflow_claims.rs"]
 mod same_run_workflow_claims;
+#[path = "execution/condition_update_signals.rs"]
+mod condition_update_signals;
 
 enum TestDatabase {
     Sqlite(tempfile::TempDir),

@@ -234,6 +234,39 @@ where
         Self::create_condition_input_task(tx, run_id, queue, payload).await.map(Some)
     }
 
+    /// Server #1688: the run's only open workflow task, when it is the
+    /// evaluation `enqueue_condition_evaluation` queued after a completed
+    /// update for a wait without receipt order, and no worker has leased it.
+    ///
+    /// A signal received meanwhile gets no task of its own while this one is
+    /// open. The evaluation's worker would then read that signal in history
+    /// without the turn applying it, so its close waits for the signal's turn
+    /// (`deliverable_signal`) and the run needs a second task. Published PHP
+    /// closes such a run in the signal's one task. A signal task also gives
+    /// the predicate its turn over the update's committed history.
+    pub(super) async fn unclaimed_update_evaluation(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+    ) -> Result<Option<String>> {
+        let Some(task) = Self::query(
+            "SELECT id,payload FROM workflow_tasks
+             WHERE workflow_run_id=$1 AND task_type='workflow' AND status='ready'
+               AND leased_at IS NULL AND COALESCE(attempt_count,0)=0",
+        ).bind(run_id).fetch_optional(&mut **tx).await? else {
+            return Ok(None);
+        };
+        let payload = DB::document_row(&task, "payload")?;
+        // Only an update's evaluation is sourced from `UpdateApplied`. With
+        // receipt order the evaluation names a later event and stays.
+        if payload["resume_source_kind"] != "condition_input"
+            || payload["workflow_event_type"] != "UpdateApplied"
+            || uses_condition_input_order(&payload)
+        {
+            return Ok(None);
+        }
+        DB::string(&task, "id").map(Some)
+    }
+
     /// The next available workflow lease will see the confirmed settlement.
     /// If none is queued, add a replay task for the newly committed history.
     pub(super) async fn enqueue_confirmed_condition_replay(
