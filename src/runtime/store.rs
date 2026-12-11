@@ -2324,14 +2324,7 @@ where
             if let Some(signal_wait_id) = signal_wait_id {
                 payload["signal_wait_id"] = json!(signal_wait_id);
             }
-            let task_id = match evaluation {
-                Some(task_id) => {
-                    Self::retarget_condition_input_task(tx, run_id, &task_id, payload).await?;
-                    task_id
-                }
-                None => Self::create_condition_input_task(tx, run_id, queue, payload).await?,
-            };
-            Ok(Some(task_id))
+            Self::signal_resume_task(tx, run_id, queue, evaluation.as_deref(), payload).await.map(Some)
         }
     }
 
@@ -7024,23 +7017,57 @@ where
         Self::create_task(tx, run_id, queue, "workflow", payload).await
     }
 
+    /// The task that delivers a signal: the run's unclaimed update evaluation
+    /// when `next_message_task` found one, or a new task.
+    ///
+    /// Claims and this transition share the transition lock, so the
+    /// evaluation is still unclaimed here. If the retarget changes no row
+    /// anyway, the signal gets its own task, as it does after a worker has
+    /// claimed the evaluation (#1688 would otherwise return).
+    pub(super) async fn signal_resume_task(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        queue: &str,
+        evaluation: Option<&str>,
+        payload: Value,
+    ) -> Result<String> {
+        if let Some(task_id) = evaluation
+            && Self::retarget_condition_input_task(tx, run_id, task_id, payload.clone()).await?
+        {
+            return Ok(task_id.to_owned());
+        }
+        Self::create_condition_input_task(tx, run_id, queue, payload).await
+    }
+
     /// Server #1688: give a ready task that no worker has claimed a new
     /// resume source. Its row, routing and ready time stay. The payload is
     /// replaced along with its clock candidate, which no claim has offered.
     /// A candidate from before the new input could precede it.
+    ///
+    /// The caller holds the transition lock that every claim also takes
+    /// (`Store::begin`/`begin_on`): the in-process transition queue, then
+    /// `BEGIN IMMEDIATE` on SQLite, the transaction advisory lock on
+    /// PostgreSQL and the `dw_server_schema` row lock on MySQL. A worker
+    /// cannot lease the task between the caller's read and this write. The
+    /// guard re-checks it anyway, and this returns whether exactly one
+    /// ready, never-leased row changed. The payload always changes (a new
+    /// clock), so MySQL's changed-row count agrees with the matched row.
     pub(super) async fn retarget_condition_input_task(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
         task_id: &str,
         mut payload: Value,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let at = now();
         payload[super::condition_resolution_clock::CLOCK] = super::condition_resolution_clock::candidate(at);
-        tx.summary_changed(run_id);
-        Self::query("UPDATE workflow_tasks SET payload=$1,updated_at=$2 WHERE id=$3 AND workflow_run_id=$4 AND task_type='workflow' AND status='ready' AND leased_at IS NULL")
+        let result = Self::query("UPDATE workflow_tasks SET payload=$1,updated_at=$2 WHERE id=$3 AND workflow_run_id=$4 AND task_type='workflow' AND status='ready' AND leased_at IS NULL")
             .bind(DB::document(&payload)).bind(DB::bind_time(at)).bind(task_id).bind(run_id)
             .execute(&mut **tx).await?;
-        Ok(())
+        let retargeted = DB::affected(result) == 1;
+        if retargeted {
+            tx.summary_changed(run_id);
+        }
+        Ok(retargeted)
     }
 
     /// Read the latest checkpoint on the logical activity across its previous
