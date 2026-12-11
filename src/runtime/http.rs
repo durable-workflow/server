@@ -611,7 +611,8 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
         )
         .await;
     };
-    let allowed_roles = route_roles(
+    let allowed_roles = principal_route_roles(
+        &principal,
         request.method(),
         &path,
         request.headers().contains_key("x-durable-workflow-payload-completion"),
@@ -1188,6 +1189,23 @@ async fn apply_retention_plan(
 }
 
 /// The retention plan and its guarded apply.
+
+/// The roles `principal` must hold for this request. A principal bound to a
+/// tenant keeps `/api/system/*` admin-only, reads included: several system
+/// reads (repair status, expired activity ids) span every namespace, so only
+/// an unbound viewer or operator may make them (server#1691).
+pub(super) fn principal_route_roles(
+    principal: &Principal,
+    method: &Method,
+    path: &str,
+    payload_completion: bool,
+) -> &'static [&'static str] {
+    if path.starts_with("/api/system/") && principal.visible_tenant().is_some() {
+        &["admin"]
+    } else {
+        route_roles(method, path, payload_completion)
+    }
+}
 
 /// The roles a request may hold, from its method and path alone. Every
 /// route's row in `route-authorization.v1.json` must agree with this

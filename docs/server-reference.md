@@ -709,7 +709,10 @@ HTTP signals that use it are refused with `422 request_id_reserved`. See the
 - `POST /api/system/external-payload-cleanup/pass` — Retry one bounded namespace cleanup pass
 
 Every `GET /api/system/*` route accepts a `viewer`, `operator` or `admin`
-token. Every `POST /api/system/*` route, including the passes, the backup hold
+token. A runtime credential bound to a tenant still needs `admin` for every
+`/api/system/*` route, reads included, because some system reads (repair
+status, expired activity ids) cover every namespace; database credentials
+cannot hold `admin`. Every `POST /api/system/*` route, including the passes, the backup hold
 changes and the `POST` form of `/api/system/metrics`, needs an `admin` token.
 
 - `GET /metrics` — Native only (Server #534). Prometheus text exposition of the requested namespace's task queue backlog, admission, retry pressure, schedule state and run and activity series, for Prometheus, KEDA and HPA adapters. See [Prometheus scrape and autoscaling](#prometheus-scrape-and-autoscaling).
@@ -2484,7 +2487,8 @@ The native Server also has a read-only `viewer` role (`DW_VIEWER_TOKEN`, or a
 runtime credential with `"roles":["viewer"]`). A viewer can make every `GET`
 request an operator can make, including workflow, run, history, schedule,
 task-queue, worker and namespace reads, every `GET /api/system/*` diagnostic
-and dashboard read, and `GET /api/cluster/info`. It can also run workflow
+and dashboard read (unless it is a runtime credential bound to a tenant), and
+`GET /api/cluster/info`. It can also run workflow
 queries (`POST /api/workflows/{id}/query/{name}` and the selected-run form),
 because a query is a read by contract. Every other request is refused with
 `403` and `reason: "forbidden"`: starting, signalling, updating, cancelling,

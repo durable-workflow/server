@@ -6,7 +6,8 @@
     "roles [] means the route is served before authentication (health and readiness only).",
     "viewer is the read-only role (server#1691): every GET an operator may call, every /api/system/* GET, cluster discovery and workflow queries.",
     "registration_token: the lease owner's current registration token, required from every worker by default; DW_WORKER_LEASE_CREDENTIAL=declared is an explicit compatibility opt-down for declaring workers only.",
-    "Adding a route requires a reviewed row here; route_policy_tests fails otherwise."
+    "Adding a route requires a reviewed row here; route_policy_tests fails otherwise.",
+    "A principal bound to a tenant (a runtime credential) keeps every /api/system/* route admin-only, reads included, because some system reads span every namespace. The roles listed here are for unbound principals."
   ],
   "routes": [
     {
@@ -1714,6 +1715,7 @@
       "method": "GET",
       "path": "/api/workflows/{workflow_id}/runs/{run_id}/updates/{update_id}",
       "roles": [
+        "viewer",
         "operator",
         "admin"
       ],

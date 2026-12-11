@@ -139,8 +139,10 @@ async fn a_viewer_runtime_credential_reads_only_its_tenant() {
     assert_eq!(created["roles"], json!(["viewer"]));
     let (status, body) = call(&app, VIEWER_CREDENTIAL, "GET", "/api/workflows", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // System reads can span namespaces, so a tenant-bound credential keeps
+    // them admin-only.
     let (status, body) = call(&app, VIEWER_CREDENTIAL, "GET", "/api/system/health", Value::Null).await;
-    assert!(status.is_success(), "{status} {body}");
+    assert_eq!((status, &body["allowed_roles"]), (StatusCode::FORBIDDEN, &json!(["admin"])), "{body}");
     let (status, body) = call(&app, VIEWER_CREDENTIAL, "POST", "/api/workflows/missing/terminate", json!({})).await;
     assert_eq!((status, &body["role"]), (StatusCode::FORBIDDEN, &json!("viewer")), "{body}");
     // Bound to its tenant like every runtime credential.

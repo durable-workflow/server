@@ -102,3 +102,50 @@ fn lease_proofs_are_declared_only_on_worker_routes() {
     }
     assert_eq!(proven, 27, "reviewed lease-proof route count changed");
 }
+
+/// A principal bound to a tenant keeps every `/api/system/*` read
+/// admin-only: some of them (repair status, expired activity ids) span every
+/// namespace. An unbound viewer reads them all (server#1691).
+#[tokio::test]
+async fn tenant_bound_principals_keep_system_reads_admin_only() {
+    use axum::http::StatusCode;
+    use serde_json::json;
+    let database = super::TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = super::router(runtime.clone().with_auth_options(false, true).with_viewer_token(Some("viewer-token".into())));
+    let call = |token: &'static str, method: &'static str, path: String, body: Value| {
+        let app = app.clone();
+        async move {
+            let (status, _, body) = super::admission::admission_http(&app, method, &path, false, Some(token), Some("2"), Some("default"), body).await;
+            (status, body)
+        }
+    };
+    for (id, token, role) in [("tenant-viewer", "dwr_fixture_tenant_viewer_0123456789", "viewer"),
+        ("tenant-operator", "dwr_fixture_tenant_operator_0123456789", "operator")] {
+        let (status, body) = call("test-token", "PUT", format!("/api/runtime-credentials/{id}"),
+            json!({"token": token, "subject": format!("tenant:{role}"), "roles": [role], "tenant": "default"})).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let mut checked = 0;
+    for row in inventory() {
+        let path = row["path"].as_str().unwrap();
+        if row["method"] != "GET" || !path.starts_with("/api/system/") {
+            continue;
+        }
+        let path = concrete(path);
+        for (token, role) in [("dwr_fixture_tenant_viewer_0123456789", "viewer"), ("dwr_fixture_tenant_operator_0123456789", "operator")] {
+            let (status, body) = call(token, "GET", path.clone(), Value::Null).await;
+            assert_eq!((status, &body["reason"], &body["role"], &body["allowed_roles"]),
+                (StatusCode::FORBIDDEN, &json!("forbidden"), &json!(role), &json!(["admin"])), "tenant {role} GET {path}: {body}");
+        }
+        let (status, body) = call("viewer-token", "GET", path.clone(), Value::Null).await;
+        assert_ne!((status, &body["reason"]), (StatusCode::FORBIDDEN, &json!("forbidden")), "viewer GET {path}: {body}");
+        checked += 1;
+    }
+    assert!(checked >= 10, "only {checked} system reads inventoried");
+    // The tenant's own reads outside /api/system are unchanged.
+    let (status, body) = call("dwr_fixture_tenant_viewer_0123456789", "GET", "/api/workflows".into(), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    runtime.close().await;
+    database.remove().await;
+}
