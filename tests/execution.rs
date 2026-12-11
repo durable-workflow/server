@@ -485,6 +485,96 @@ mod same_run_workflow_claims;
 #[path = "execution/condition_update_signals.rs"]
 mod condition_update_signals;
 
+/// The Server's wall-clock windows that a test can outlast on a slow runner,
+/// with the value this binary opens its runtimes with. A registration counts
+/// as fresh for 30 seconds after its last heartbeat, and a workflow task is
+/// leased for 60 seconds. A test that registers once and holds its task while
+/// it sweeps tables or waits on timers can run past either window when the
+/// machine is oversubscribed, and the Server then correctly answers
+/// `stale_worker_registration` or `lease_expired`. Those answers are not what
+/// such a test is about, so the binary gives both windows ten minutes.
+///
+/// A test whose outcome depends on the Server's own windows runs inside
+/// [`server_windows`] instead. Tests that age a heartbeat or a lease to a
+/// fixed past instant (`2000-01-01`) or an hour back, or that delete or
+/// replace a registration, see the same outcome with either value.
+const WIDENED_SERVER_WINDOWS: [(&str, &str); 2] = [
+    ("DW_WORKER_STALE_AFTER_SECONDS", "600"),
+    ("DW_WORKFLOW_TASK_TIMEOUT", "600"),
+];
+
+/// Set by [`server_windows`] for its child process, which keeps the Server's
+/// default windows.
+const SERVER_WINDOWS_CHILD: &str = "DW_EXECUTION_SERVER_WINDOWS";
+
+/// Widens the windows before `main`, while the process still has one thread:
+/// setting the environment later would race the test threads that read it.
+/// Every runtime the binary opens, its `Store` and scheduler included, reads
+/// the same values. A window already set in the environment is kept, so
+/// `DW_WORKER_STALE_AFTER_SECONDS=30 execution` runs the suite with the
+/// Server's own windows. Other platforms run with the Server's defaults.
+#[used]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+#[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,__mod_init_func"))]
+static WIDEN_SERVER_WINDOWS: extern "C" fn() = {
+    extern "C" fn widen() {
+        if std::env::var_os(SERVER_WINDOWS_CHILD).is_some() {
+            return;
+        }
+        for (name, seconds) in WIDENED_SERVER_WINDOWS {
+            if std::env::var_os(name).is_none() {
+                // SAFETY: this runs from the loader's initializer list, before
+                // `main` and before any other thread exists.
+                unsafe { std::env::set_var(name, seconds) };
+            }
+        }
+    }
+    widen
+};
+
+/// Runs `test` (its path in this binary, as `module::name`) again in a child
+/// process that opens its runtimes with the Server's default windows, whatever
+/// the parent's environment sets them to, and returns `false` once the child
+/// passed. In the child it returns `true`, so the test body runs there. A test
+/// whose outcome depends on how long a registration stays fresh or a task
+/// stays leased starts with `if !server_windows("module::name") { return; }`.
+///
+/// The child is this binary, filtered to the one test, so it sees the same
+/// backend configuration (`DW_EXECUTION_POSTGRES_URL` and the like).
+fn server_windows(test: &str) -> bool {
+    if std::env::var_os(SERVER_WINDOWS_CHILD).is_some() {
+        return true;
+    }
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", test, "--nocapture", "--test-threads=1"]).env(SERVER_WINDOWS_CHILD, "1");
+    for (name, _) in WIDENED_SERVER_WINDOWS {
+        command.env_remove(name);
+    }
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "{test} with the Server's windows\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+#[test]
+fn the_suite_widens_the_server_windows_and_a_child_keeps_the_defaults() {
+    if !server_windows("the_suite_widens_the_server_windows_and_a_child_keeps_the_defaults") {
+        if cfg!(any(target_os = "linux", target_vendor = "apple")) {
+            for (name, seconds) in WIDENED_SERVER_WINDOWS {
+                assert!(std::env::var_os(name).is_some(), "{name} is {seconds} unless the caller set it");
+            }
+        }
+        return;
+    }
+    for (name, _) in WIDENED_SERVER_WINDOWS {
+        assert_eq!(std::env::var_os(name), None, "{name}");
+    }
+}
+
 enum TestDatabase {
     Sqlite(tempfile::TempDir),
     Postgres {
@@ -1843,6 +1933,9 @@ async fn sequential_children_commit_original_links_results_and_one_parent_resump
 
 #[tokio::test]
 async fn child_lease_expiry_and_fresh_pool_recovery_preserve_original_parent_resolution() {
+    if !server_windows("child_lease_expiry_and_fresh_pool_recovery_preserve_original_parent_resolution") {
+        return;
+    }
     let started_at = std::time::Instant::now();
     let database = TestDatabase::new().await;
     let old_node = database.open().await.unwrap();

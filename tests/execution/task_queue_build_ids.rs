@@ -172,6 +172,9 @@ async fn build_ids_group_workers_and_pending_tasks_as_php_does() {
 // A queue without workers or pending workflow tasks reports no build ids.
 #[tokio::test]
 async fn an_empty_queue_has_no_build_ids() {
+    if !server_windows("task_queue_build_ids::an_empty_queue_has_no_build_ids") {
+        return;
+    }
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
