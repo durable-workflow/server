@@ -753,3 +753,190 @@ async fn every_replay_blocking_failure_is_recorded_without_a_retry_like_php() {
         assert_eq!(summary["liveness_state"], "workflow_replay_blocked", "{summary}");
     }
 }
+
+// Server #1685: a correct worker opens a condition wait, a signal or an
+// accepted update arrives, and a drifted deployment (changed condition key or
+// predicate) reports that message's task as replay-blocked. Repair restores
+// the same task on the same run with its message, as published PHP did, and
+// the replacement worker consumes it.
+fn condition_wait() -> Value {
+    json!({"type":"open_condition_wait","condition_key":"approved",
+        "condition_definition_fingerprint":format!("sha256:{}", "a".repeat(64))})
+}
+
+fn drifted_replay(task: &Value, reason: &str) -> Value {
+    json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
+        "failure":{"type":"NonDeterministicReplayError","message":format!("replay failed: {reason} at sequence 1"),
+            "reason":reason,"sequence":1}})
+}
+
+/// Admits the message that wakes the run's open condition wait and returns
+/// its update id, if any.
+async fn send_message(app: &Router, workflow: &str, consumer: &str) -> Value {
+    let (path, wait_for) = if consumer == "update" {
+        (format!("/api/workflows/{workflow}/update/set"), json!("accepted"))
+    } else {
+        (format!("/api/workflows/{workflow}/signal/finish"), Value::Null)
+    };
+    let (status, receipt) = request(app, "POST", &path,
+        json!({"input":envelope(Payload::Array(vec![Payload::Long(7)])),"wait_for":wait_for})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+    receipt["update_id"].clone()
+}
+
+fn event_count(history: &Value, kind: &str) -> usize {
+    history.as_array().unwrap().iter().filter(|event| event["event_type"] == kind).count()
+}
+
+#[tokio::test]
+async fn replay_blocked_message_task_repairs_on_the_same_run_and_delivers_its_message() {
+    for (index, (consumer, reason)) in [
+        ("signal", "condition_wait_key_mismatch"),
+        ("signal", "condition_wait_predicate_mismatch"),
+        ("update", "condition_wait_key_mismatch"),
+        ("update", "condition_wait_predicate_mismatch"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let database = TestDatabase::new().await;
+        let first = database.open().await.unwrap();
+        let app = router(first.clone());
+        update_worker(&app, "message-worker").await;
+        let workflow = format!("blocked-message-{index}");
+        let started = start(&app, &workflow).await;
+        let opener = poll(&app, "message-worker", "workflow").await;
+        let opened = finish_task(&app, &opener, json!([condition_wait()])).await;
+        assert_eq!(opened.0, StatusCode::OK, "{}", opened.1);
+        let prefix = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+        let update_id = send_message(&app, &workflow, consumer).await;
+
+        let task = poll(&app, "message-worker", "workflow").await;
+        assert_eq!(task["run_id"], started["run_id"]);
+        if consumer == "update" {
+            assert!(update_id.is_string());
+            assert_eq!(task["workflow_update_id"], update_id, "{task}");
+        } else {
+            assert_eq!(task["resume_source_kind"], "workflow_signal", "{task}");
+        }
+        let blocked = report(&app, &task, drifted_replay(&task, reason)).await;
+        assert_eq!(blocked.0, StatusCode::OK, "{}", blocked.1);
+        assert_eq!((blocked.1["recorded"].clone(), blocked.1["next_task_id"].clone()), (json!(true), Value::Null), "{}", blocked.1);
+        assert_eq!(poll(&app, "message-worker", "workflow").await, Value::Null, "no task while blocked");
+        let after_block = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+        assert_eq!(&after_block.as_array().unwrap()[..prefix.as_array().unwrap().len()], prefix.as_array().unwrap());
+        assert_eq!(event_count(&after_block, "WorkflowFailed") + event_count(&after_block, "UpdateFailed"), 0);
+        assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_signal_records WHERE status='received'").await
+            + rows(&database, "SELECT COUNT(*) FROM workflow_updates WHERE status='accepted'").await, 1);
+        // A fresh process holds the same block.
+        drop(app);
+        first.close().await;
+        let second = database.open().await.unwrap();
+        let app = router(second.clone());
+        update_worker(&app, "replacement-worker").await;
+        assert_eq!(poll(&app, "replacement-worker", "workflow").await, Value::Null);
+
+        let repaired = request(&app, "POST", &format!("/api/workflows/{workflow}/repair"), json!({})).await;
+        assert_eq!(repaired.0, StatusCode::OK, "{}", repaired.1);
+        assert_eq!(repaired.1["outcome"], "repair_dispatched", "{}", repaired.1);
+        assert_eq!(repaired.1["run_id"], started["run_id"]);
+        let resumed = poll(&app, "replacement-worker", "workflow").await;
+        assert_eq!(resumed["task_id"], task["task_id"], "{resumed}");
+        assert_eq!(resumed["run_id"], started["run_id"]);
+        assert_eq!(resumed["workflow_task_attempt"], 2);
+        assert_eq!(resumed["workflow_update_id"], task["workflow_update_id"]);
+        assert_eq!(resumed["resume_source_kind"], task["resume_source_kind"]);
+        assert_eq!(report(&app, &task, drifted_replay(&task, reason)).await.0, StatusCode::CONFLICT, "stale lease");
+        let commands = if consumer == "update" {
+            json!([{"type":"complete_update","update_id":update_id,"result":envelope(Payload::String("acknowledged".into()))}])
+        } else {
+            json!([{"type":"complete_workflow","result":envelope(Payload::String("approved".into()))}])
+        };
+        let consumed = finish_task(&app, &resumed, commands).await;
+        assert_eq!(consumed.0, StatusCode::OK, "{}", consumed.1);
+        assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_signal_records WHERE status='received'").await, 0);
+        assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_updates WHERE status='accepted'").await, 0);
+        let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+        assert_eq!(&history.as_array().unwrap()[..after_block.as_array().unwrap().len()], after_block.as_array().unwrap());
+        assert_eq!(event_count(&history, "RepairRequested"), 1);
+        assert_eq!(event_count(&history, "WorkflowFailed") + event_count(&history, "UpdateFailed"), 0);
+        if consumer == "update" {
+            assert_eq!(event_count(&history, "UpdateCompleted"), 1, "{history}");
+            assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_runs WHERE status IN ('pending','running','waiting')").await, 1);
+        } else {
+            assert_eq!(event_count(&history, "WorkflowCompleted"), 1, "{history}");
+        }
+        assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_tasks WHERE status='failed'").await, 0);
+        second.close().await;
+        database.remove().await;
+    }
+}
+
+async fn unsafe_poll(app: &Router, kind: &str) -> Value {
+    let (status, body) = request_protocol(app, "POST", &format!("/api/worker/{kind}-tasks/poll"),
+        json!({"worker_id":"unsafe-worker","task_queue":"test","timeout_seconds":0}), "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["task"].clone()
+}
+
+// Repair still never readies the blocked task beside running work or a
+// cancellation request it cannot deliver, whatever messages are pending. The
+// refusal changes nothing.
+#[tokio::test]
+async fn replay_blocked_repair_with_a_pending_signal_still_refuses_unsafe_work() {
+    for case in ["running_activity", "cancellation_request"] {
+        let database = TestDatabase::new().await;
+        let runtime = database.open().await.unwrap();
+        let app = router(runtime.clone());
+        // A cooperative worker, so the cancellation request's task is offered.
+        let (status, body) = request_protocol(&app, "POST", "/api/worker/register", json!({
+            "worker_id":"unsafe-worker","task_queue":"test","runtime":"php","capabilities":["cooperative_cancellation"],
+            "supported_workflow_types":["echo"],"supported_activity_types":["activity-echo"],
+            "workflow_command_contracts":{"echo":{"signals":["finish"],"signal_contracts":[{"name":"finish","parameters":[
+                {"name":"value","type":"int","required":true,"variadic":false,"default_available":false,"allows_null":false}]}],
+                "updates":[],"update_validators":[],"update_contracts":[]}}}), "1.20").await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let workflow = format!("unsafe-repair-{case}");
+        let started = start(&app, &workflow).await;
+        let opener = unsafe_poll(&app, "workflow").await;
+        let commands = if case == "running_activity" {
+            json!([{"type":"schedule_activity","activity_type":"activity-echo","arguments":envelope(Payload::Array(vec![]))}, condition_wait()])
+        } else {
+            json!([condition_wait()])
+        };
+        let opened = finish_task(&app, &opener, commands).await;
+        assert_eq!(opened.0, StatusCode::OK, "{}", opened.1);
+        if case == "running_activity" {
+            let activity = unsafe_poll(&app, "activity").await;
+            assert!(activity["task_id"].is_string(), "{activity}");
+        }
+        send_message(&app, &workflow, "signal").await;
+        if case == "cancellation_request" {
+            let requested = request(&app, "POST", &format!("/api/workflows/{workflow}/request-cancellation"),
+                json!({"reason":"stop","cleanup_timeout_seconds":60})).await;
+            assert_eq!(requested.0, StatusCode::ACCEPTED, "{}", requested.1);
+        }
+        let task = unsafe_poll(&app, "workflow").await;
+        assert_eq!(task["run_id"], started["run_id"], "{case}: {task}");
+        let blocked = report(&app, &task, drifted_replay(&task, "condition_wait_key_mismatch")).await;
+        assert_eq!((blocked.0, blocked.1["recorded"].clone()), (StatusCode::OK, json!(true)), "{}", blocked.1);
+        let before = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+
+        let refused = request(&app, "POST", &format!("/api/workflows/{workflow}/repair"), json!({})).await;
+        assert_eq!(refused.0, StatusCode::UNPROCESSABLE_ENTITY, "{case}: {}", refused.1);
+        assert_eq!(refused.1["reason"], "development_workflow_task_repair_active_work_unqualified", "{}", refused.1);
+        assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_tasks WHERE task_type='workflow' AND status='failed' AND repair_count=0").await, 1);
+        assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_tasks WHERE task_type='workflow' AND status IN ('ready','leased')").await, 0);
+        assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_signal_records WHERE status='received'").await, 1);
+        assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_commands WHERE command_type='repair'").await, 0);
+        if case == "running_activity" {
+            assert_eq!(rows(&database, "SELECT COUNT(*) FROM activity_executions WHERE status='running'").await, 1);
+            assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_tasks WHERE task_type='activity' AND status='leased'").await, 1);
+        }
+        assert_eq!(run_history(&app, &started["workflow_id"], &started["run_id"]).await, before);
+        assert_eq!(unsafe_poll(&app, "workflow").await, Value::Null);
+        drop(app);
+        runtime.close().await;
+        database.remove().await;
+    }
+}
