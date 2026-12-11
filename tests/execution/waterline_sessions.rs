@@ -481,3 +481,24 @@ async fn a_session_acts_in_the_namespace_it_signed_in_to() {
     runtime.close().await;
     database.remove().await;
 }
+
+#[tokio::test]
+async fn the_history_export_link_works_without_the_control_plane_header() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(configured(runtime.clone()));
+    let session = signed_in(&app, VIEWER).await.session();
+    // A browser follows the UI's download link without custom headers.
+    let bare = |uri: &str| {
+        Request::builder().method("GET").uri(uri).header("cookie", session.as_str()).body(Body::empty()).unwrap()
+    };
+    let export = app.clone().oneshot(bare("/waterline/api/workflows/missing/runs/01ABC/history/export?download=1")).await.unwrap();
+    let status = export.status();
+    let body: Value = serde_json::from_slice(&to_bytes(export.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    // Every other request on the mount still sends the header.
+    let list = app.clone().oneshot(bare("/waterline/api/workflows")).await.unwrap();
+    let status = list.status();
+    let body: Value = serde_json::from_slice(&to_bytes(list.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!((status, &body["reason"]), (StatusCode::BAD_REQUEST, &json!("missing_control_plane_version")), "{body}");
+}

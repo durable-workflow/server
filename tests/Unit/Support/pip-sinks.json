@@ -560,6 +560,19 @@
           "distance": 1
         }
       ]
+    },
+    {
+      "path": "tests/Integration/WaterlineE2E/python/Dockerfile",
+      "line": "&& /e2e/venv/bin/python -I -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r /e2e/requirements.txt",
+      "count": 1,
+      "confinement": "Runs only after scripts/ci/bootstrap-patched-pip.sh succeeded on the same venv interpreter /e2e/venv (RUN && chain), and installs hash-pinned wheels only.",
+      "guards": [
+        {
+          "type": "bootstrap",
+          "line": "&& sh /e2e/ci/bootstrap-patched-pip.sh /e2e/venv/bin/python \\",
+          "distance": 1
+        }
+      ]
     }
   ],
   "isolation_exceptions": []

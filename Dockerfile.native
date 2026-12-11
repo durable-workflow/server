@@ -15,13 +15,15 @@
 # the index, server#803 comment 6434047541).
 # The Waterline UI (server#1691), built from ui/ with its lockfile and the
 # Node version in ui/.node-version, as a multi-architecture index. No
-# dependency needs an install script. Only ui/dist leaves this stage.
+# dependency needs an install script. Only ui/dist and the production
+# packages' manifests leave this stage.
 FROM mirror.gcr.io/library/node:26.15.0-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS ui
 WORKDIR /ui
 COPY ui/package.json ui/package-lock.json /ui/
 RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY ui/ /ui/
-RUN npm run build
+RUN npm run build \
+    && node scripts/sbom-manifests.mjs /ui/sbom
 
 FROM mirror.gcr.io/library/rust@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6 AS build
 ARG CARGO_BUILD_JOBS=2
@@ -77,6 +79,10 @@ RUN printf 'Acquire::Retries "0";\n' > /etc/apt/apt.conf.d/99-no-retries \
         zlib1g=1:1.2.13.dfsg-1+deb12u1 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /durable-workflow-server /usr/local/bin/durable-workflow-server
+# The binary embeds the Waterline UI, whose npm packages no scanner can see
+# there. Their package.json and license files, from ui/package-lock.json, let
+# the release SBOM and image scanners list them.
+COPY --from=ui /ui/sbom/ /usr/share/doc/durable-workflow-server/waterline-ui/
 # The PHP image's paths, so a taken-over installation keeps its volumes:
 # SQLite in /app/database, and external payload objects under /app/storage,
 # whose absolute file:// paths PHP records in the database. Native's default

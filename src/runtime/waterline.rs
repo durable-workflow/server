@@ -499,6 +499,14 @@ impl Front {
             return refusal(StatusCode::BAD_REQUEST, "invalid_request_target", "The request target is not valid.");
         };
         *request.uri_mut() = uri;
+        // The UI downloads a history export through a plain link, and a
+        // browser navigation cannot send the control-plane header.
+        if matches!(*request.method(), Method::GET | Method::HEAD)
+            && is_history_export(request.uri().path())
+            && !request.headers().contains_key(CONTROL_PLANE_VERSION_HEADER)
+        {
+            request.headers_mut().insert(CONTROL_PLANE_VERSION_HEADER, HeaderValue::from_static("2"));
+        }
         // A request that names no namespace acts in the session's.
         let names_namespace = request.headers().contains_key("x-namespace")
             || request.uri().query().is_some_and(|query| query.split('&').any(|pair| pair.split('=').next() == Some("namespace")));
@@ -770,6 +778,14 @@ fn iso(milliseconds: i64) -> Value {
         .map_or(Value::Null, |time| json!(time.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()))
 }
 
+const CONTROL_PLANE_VERSION_HEADER: &str = "x-durable-workflow-control-plane-version";
+
+/// Whether `path` is `/api/workflows/{id}/runs/{run}/history/export`.
+fn is_history_export(path: &str) -> bool {
+    let segments: Vec<&str> = path.split('/').collect();
+    matches!(segments.as_slice(), ["", "api", "workflows", id, "runs", run, "history", "export"] if !id.is_empty() && !run.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -777,6 +793,16 @@ mod tests {
     fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let pairs: Vec<(String, String)> = pairs.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
         move |name| pairs.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone())
+    }
+
+    #[test]
+    fn only_the_history_export_link_gets_the_control_plane_version() {
+        assert!(is_history_export("/api/workflows/order-1/runs/01ABC/history/export"));
+        for path in ["/api/workflows/order-1/runs/01ABC/history", "/api/workflows/order-1/runs//history/export",
+            "/api/workflows/order-1/runs/01ABC/history/export/more", "/api/workflows//runs/01ABC/history/export",
+            "/api/schedules/order-1/runs/01ABC/history/export"] {
+            assert!(!is_history_export(path), "{path}");
+        }
     }
 
     #[test]
