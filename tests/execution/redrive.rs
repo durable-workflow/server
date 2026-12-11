@@ -80,7 +80,11 @@ async fn redrive_preserves_tracked_history_and_its_staged_worker_routing() {
     complete_activity(&app, &poll(&app, "worker", "activity").await).await;
     let next = claim("worker", "1.24", 0).await;
     finish(&next, json!([{"type":"start_timer","delay_seconds":1}])).await;
-    let after_timer = claim("worker", "1.24", 3).await;
+    // The long poll answers as soon as the fired timer's task is ready; the
+    // deadline only bounds a timer that never fires on a loaded runner. The
+    // registration stays fresh for the whole hold.
+    heartbeat(&app).await;
+    let after_timer = claim("worker", "1.24", 20).await;
     assert_eq!(after_timer["workflow_task_turn"]["turn_sequence"], 3);
     finish(&after_timer, schedule("b")).await;
     fail_activity().await;
@@ -166,6 +170,7 @@ async fn redrive_reuses_fired_timer_identity_and_original_clock_without_timer_wo
         assert!(tokio::time::Instant::now() < deadline, "timer did not fire: {history}");
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    heartbeat(&app).await;
     let task = poll(&app, "worker", "workflow").await;
     assert_eq!(finish_task(&app, &task, json!([{"type":"schedule_activity","activity_type":"b",
         "arguments":envelope(Payload::Array(vec![]))}])).await.0, StatusCode::OK);
@@ -201,6 +206,7 @@ async fn redrive_reuses_fired_timer_identity_and_original_clock_without_timer_wo
     // A second redrive changes the immediate predecessor, while retaining the
     // first execution's time. Each new run gets one fresh shared timer ID.
     for _ in 0..2 {
+        heartbeat(&app).await;
         let (_, described) = request(&app, "GET", &format!("/api/workflows/rd-timer/runs/{predecessor}"), Value::Null).await;
         assert_eq!(redrive_report(&described), (json!(true), Value::Null));
         let (status, accepted) = request(&app, "POST", &format!("/api/workflows/rd-timer/runs/{predecessor}/redrive"), json!({})).await;
@@ -243,6 +249,7 @@ async fn redrive_reuses_fired_timer_identity_and_original_clock_without_timer_wo
             assert_eq!(task_retry::rows(&database, Box::leak(sql.into_boxed_str())).await, 0);
         }
         assert_eq!(run_history(&app, &source["workflow_id"], &source["run_id"]).await, original);
+        heartbeat(&app).await;
         let task = poll(&app, "worker", "workflow").await;
         assert_eq!(task["run_id"], accepted["run_id"]);
         assert_eq!(clock(&task["replay_clock"]["started_at"]), original_start);
@@ -254,6 +261,16 @@ async fn redrive_reuses_fired_timer_identity_and_original_clock_without_timer_wo
     }
     runtime.close().await;
     database.remove().await;
+}
+
+/// Keeps the worker's registration fresh. A poll from a registration that
+/// has not heartbeated within the 30 second stale window is answered empty
+/// at once, and redrive compares the definition fingerprint of the queue's
+/// fresh workers. A loaded runner can spend longer than that window in the
+/// timer wait and the table sweeps, so beat as a live worker would.
+async fn heartbeat(app: &Router) {
+    let (status, beat) = request(app, "POST", "/api/worker/heartbeat", json!({"worker_id":"worker"})).await;
+    assert_eq!(status, StatusCode::OK, "{beat}");
 }
 
 async fn fail_redrive_activity(app: &Router, sequence: i64) {

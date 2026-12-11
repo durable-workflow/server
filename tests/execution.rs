@@ -665,12 +665,22 @@ async fn table_counts(database: &TestDatabase) -> Vec<(String, i64)> {
         "SELECT name, name FROM sqlite_master WHERE type='table' ORDER BY name",
         "SELECT table_name::text, table_name::text FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE' ORDER BY 1",
         "SELECT CAST(table_name AS CHAR), CAST(table_name AS CHAR) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_type='BASE TABLE' ORDER BY 1").await;
-    let mut counts = Vec::with_capacity(tables.len());
-    for (table, _) in tables {
-        let sql: &'static str = Box::leak(format!("SELECT COUNT(*) FROM {table}").into_boxed_str());
-        counts.push((table, task_retry::rows(database, sql).await));
+    if tables.is_empty() {
+        return Vec::new();
     }
-    counts
+    // One statement on one connection. A connection per table made each
+    // sweep take seconds on PostgreSQL, long enough for tests that sweep
+    // between a claim and its completion to outlast their leases.
+    let union = |cast: &str| tables.iter()
+        .map(|(table, _)| format!("SELECT '{table}', CAST(COUNT(*) AS {cast}) FROM {table}"))
+        .collect::<Vec<_>>().join(" UNION ALL ");
+    let counted: std::collections::HashMap<String, String> =
+        text_rows(database, &union("TEXT"), &union("TEXT"), &union("CHAR")).await.into_iter().collect();
+    assert_eq!(counted.len(), tables.len(), "every table counted once");
+    tables.into_iter().map(|(table, _)| {
+        let count = counted[&table].parse().unwrap();
+        (table, count)
+    }).collect()
 }
 
 impl TestDatabase {
