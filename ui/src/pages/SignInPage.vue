@@ -2,6 +2,7 @@
 import { ref, useId } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { ApiError } from '@/api/client';
+import { sessionRefusalText } from '@/api/refusals';
 import { useApp } from '@/lib/context';
 import { errorText } from '@/lib/composables';
 
@@ -30,7 +31,13 @@ function signInError(caught: unknown): string {
     if (caught.status === 403 && caught.reason === 'namespace_not_permitted') {
       return 'This token cannot use that namespace. Leave the namespace empty to use its default.';
     }
+    if (caught.status === 404 && caught.reason === 'namespace_not_found') {
+      return 'That namespace is not registered on this Server. Check the name, or leave it empty to use the default.';
+    }
     if (caught.status === 404) return 'This Server does not offer Waterline sign-in. Check that the UI is enabled on the Server.';
+    if (caught.status === 415 || caught.status === 422) return caught.message;
+    const refusal = sessionRefusalText(caught);
+    if (refusal !== null) return refusal;
   }
   return errorText(caught);
 }

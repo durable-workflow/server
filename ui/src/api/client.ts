@@ -28,6 +28,7 @@ export type QueryParams = Record<string, QueryValue>;
 interface ErrorBody {
   reason?: unknown;
   message?: unknown;
+  retry_after_seconds?: unknown;
   errors?: unknown;
   validation_errors?: unknown;
 }
@@ -39,6 +40,8 @@ export class ApiError extends Error {
   readonly body: unknown;
   readonly method: HttpMethod;
   readonly path: string;
+  /** Seconds to wait before retrying, from a 429's `Retry-After`. */
+  readonly retryAfterSeconds: number | null;
 
   constructor(init: {
     kind: ErrorKind;
@@ -47,6 +50,7 @@ export class ApiError extends Error {
     status?: number | null;
     body?: unknown;
     message?: string;
+    retryAfter?: string | null;
   }) {
     const body = (init.body ?? null) as ErrorBody | null;
     const serverMessage = body && typeof body.message === 'string' ? body.message : null;
@@ -58,6 +62,7 @@ export class ApiError extends Error {
     this.reason = body && typeof body.reason === 'string' ? body.reason : null;
     this.method = init.method;
     this.path = init.path;
+    this.retryAfterSeconds = retryAfterSeconds(init.retryAfter ?? null, body?.retry_after_seconds);
   }
 
   get mutating(): boolean {
@@ -83,6 +88,13 @@ export class ApiError extends Error {
       .flatMap((messages) => (Array.isArray(messages) ? messages : [messages]))
       .filter((message): message is string => typeof message === 'string');
   }
+}
+
+/** `Retry-After` as delta seconds, else the body's `retry_after_seconds`. */
+function retryAfterSeconds(header: string | null, fromBody: unknown): number | null {
+  const parsed = header !== null && /^\d+$/.test(header.trim()) ? Number(header.trim()) : null;
+  if (parsed !== null) return parsed;
+  return typeof fromBody === 'number' && Number.isFinite(fromBody) && fromBody >= 0 ? Math.ceil(fromBody) : null;
 }
 
 function defaultMessage(kind: ErrorKind, status: number | null): string {
@@ -136,6 +148,7 @@ export class ApiClient {
   private readonly fetchImpl: typeof fetch;
   private readonly onUnauthorized: ((error: ApiError) => void) | undefined;
   private csrfToken: string | null = null;
+  private csrfHeader: string = CSRF_HEADER;
   private namespace: string | null = null;
 
   constructor(options: ApiClientOptions) {
@@ -216,6 +229,10 @@ export class ApiClient {
 
   private acceptSession(document: SessionDocument): void {
     this.csrfToken = typeof document?.csrf_token === 'string' ? document.csrf_token : null;
+    // The Server names its CSRF header in the document; accept only a plain
+    // header name, and keep the documented one otherwise.
+    const header = document?.ui?.csrf_header;
+    this.csrfHeader = typeof header === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(header) ? header : CSRF_HEADER;
   }
 
   private async send<T>(
@@ -233,7 +250,7 @@ export class ApiClient {
       if (this.namespace) headers[NAMESPACE_HEADER] = this.namespace;
     }
     if (method !== 'GET' && !flags.signIn && this.csrfToken) {
-      headers[CSRF_HEADER] = this.csrfToken;
+      headers[this.csrfHeader] = this.csrfToken;
     }
 
     const controller = new AbortController();
@@ -274,7 +291,14 @@ export class ApiClient {
       return payload as T;
     }
 
-    const error = new ApiError({ kind: 'http', method, path, status: response.status, body: payload });
+    const error = new ApiError({
+      kind: 'http',
+      method,
+      path,
+      status: response.status,
+      body: payload,
+      retryAfter: response.headers.get('Retry-After'),
+    });
 
     if (response.status === 401 && !flags.signIn) {
       this.csrfToken = null;

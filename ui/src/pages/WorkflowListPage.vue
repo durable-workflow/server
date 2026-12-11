@@ -10,7 +10,7 @@ import TimeText from '@/components/TimeText.vue';
 import type { SearchAttributes, WorkflowList } from '@/api/types';
 import { useApp } from '@/lib/context';
 import { usePolling, useResource } from '@/lib/composables';
-import { durationBetween, humanize } from '@/lib/format';
+import { durationBetween, formatNumber, humanize } from '@/lib/format';
 import {
   type SavedView,
   defaultViewFor,
@@ -79,6 +79,14 @@ const list = useResource<WorkflowList>((signal) => {
     },
     { signal },
   );
+});
+
+/** The Server's bounded count of every run the filters select. */
+const matchCount = computed(() => {
+  const count = list.data.value?.count;
+  if (!count) return '';
+  if (!count.exact) return `At least ${formatNumber(count.limit)} runs match.`;
+  return count.value === 1 ? '1 run matches.' : `${formatNumber(count.value)} runs match.`;
 });
 
 const attributes = useResource<SearchAttributes>((signal) => api.searchAttributes({ signal }));
@@ -409,8 +417,8 @@ async function copyLink(): Promise<void> {
           </tbody>
         </table>
       </TableRegion>
-      <p v-if="list.data.value?.count" class="muted">
-        {{ list.data.value.count.exact ? '' : 'At least ' }}{{ list.data.value.count.value }} runs match.
+      <p v-if="matchCount" class="muted">
+        {{ matchCount }}
       </p>
     </LoadState>
     <CursorPager

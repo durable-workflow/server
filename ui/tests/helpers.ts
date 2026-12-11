@@ -48,13 +48,13 @@ export function mockFetch(respond: Responder) {
 export function sessionDocument(overrides: Partial<SessionDocument> = {}): SessionDocument {
   const capabilities = Object.fromEntries(CAPABILITY_NAMES.map((name) => [name, true])) as SessionDocument['capabilities'];
   return {
-    principal: { subject: 'operator token', roles: ['operator'], tenant: null, method: 'role_token' },
-    session: { created_at: '2026-12-11T10:00:00Z', expires_at: '2026-12-11T18:00:00Z', idle_expires_at: '2026-12-11T10:30:00Z', access: 'write' },
+    principal: { subject: 'role:operator', roles: ['operator'], tenant: null, method: 'token' },
+    session: { created_at: '2026-12-11T10:00:00Z', expires_at: '2026-12-11T18:00:00Z', idle_expires_at: '2026-12-11T10:30:00Z', idle_timeout_seconds: 1800, access: 'write' },
     csrf_token: 'csrf-1',
     namespace: { current: 'default', fixed: false },
     capabilities,
-    server: { version: '0.0.0-test', build: 'test' },
-    ui: { base_path: '/waterline/', environment: null },
+    server: { version: '0.0.0-test', build: 'source' },
+    ui: { base_path: '/waterline', api_base_path: '/waterline/api', csrf_header: 'X-DW-CSRF-Token', environment: null },
     ...overrides,
   };
 }

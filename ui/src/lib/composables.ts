@@ -1,5 +1,6 @@
 import { type Ref, computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
 import { ApiError } from '@/api/client';
+import { sessionRefusalText } from '@/api/refusals';
 import { useApp } from './context';
 
 /**
@@ -93,6 +94,8 @@ export function errorText(error: unknown): string {
   if (error instanceof ApiError) {
     const validation = error.validationMessages();
     if (validation.length > 0) return validation.join(' ');
+    const refusal = sessionRefusalText(error);
+    if (refusal !== null) return refusal;
     if (error.status === 403) {
       return error.reason === 'csrf_token_mismatch'
         ? 'The session security check failed. Reload the page and try again.'

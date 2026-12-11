@@ -3,6 +3,7 @@ import { ApiError } from '@/api/client';
 import type { Api } from '@/api/endpoints';
 import type { CapabilityName, SessionDocument } from '@/api/session-types';
 import type { ClusterInfo } from '@/api/types';
+import { sessionRefusalText } from '@/api/refusals';
 import { readPref, writePref } from './storage';
 
 export type SessionStatus = 'unknown' | 'loading' | 'signed-out' | 'signed-in' | 'unavailable';
@@ -79,7 +80,8 @@ export function createSessionStore(api: Api) {
         state.status = 'signed-out';
       } else {
         state.status = 'unavailable';
-        state.error = error instanceof Error ? error.message : 'The session could not be read.';
+        state.error = error instanceof ApiError ? (sessionRefusalText(error) ?? error.message)
+          : error instanceof Error ? error.message : 'The session could not be read.';
       }
     }
   }

@@ -95,6 +95,9 @@ export function createApi(client: ApiClient) {
           task_attention: query.task_attention ? 'true' : null,
           page_size: clampPageSize(query.page_size ?? PAGE_SIZE.workflows, PAGE_SIZE_MAX.workflows),
           next_page_token: query.next_page_token,
+          // `{value, exact, limit}` for every run the filters select; the
+          // Server stops counting at `limit`.
+          count: 'bounded',
         },
         options,
       ),

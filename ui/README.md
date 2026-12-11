@@ -85,11 +85,16 @@ DW_WATERLINE_DEV_TOKEN=dev-token npm run dev
 
 The API client lives in `src/api/client.ts`, its endpoint wrappers in `src/api/endpoints.ts`, and the session types in `src/api/session-types.ts`.
 
-**Session**
-- `POST {base}/session` with `{token, namespace?, access?: "read" | "write"}` returns the session document and sets the session cookie. It answers 401 for a token the Server rejects. It answers 403 with `reason: "role_not_permitted_for_ui"` or `reason: "namespace_not_permitted"`.
-- `GET {base}/session` returns the session document, or 401 when there is no session.
+**Session.** The Server side is `src/runtime/waterline.rs`, documented under "Waterline sessions" in `docs/server-reference.md`.
+- `POST {base}/session` with `{token, namespace?, access?: "read" | "write"}` returns 201, the session document and the session cookie. The UI words each refusal:
+  - 401 `unauthorized` for a token the Server rejects.
+  - 403 `role_not_permitted_for_ui` for a worker or metrics token, and 403 `namespace_not_permitted` for a namespace outside a tenant-bound credential.
+  - 404 `namespace_not_found` for a namespace that isn't registered.
+  - 429 `too_many_sign_in_attempts` or `too_many_sign_ins`, with `Retry-After`. The UI says how long to wait.
+- `GET {base}/session` returns the session document, or 401 `session_required` when there is no session.
 - `DELETE {base}/session` with the CSRF header signs out and returns 204.
-- The session document has these fields: `principal {subject, roles, tenant, method}`, `session {created_at, expires_at, idle_expires_at, access}`, `csrf_token`, `namespace {current, fixed}`, `capabilities`, `server {version, build}` and `ui {base_path, environment: {name, color} | null}`.
+- Any session or API request can be refused with 400 `multiple_session_cookies` (clear the site's cookies) or 400 `authorization_header_not_accepted` (something added a bearer token), or 403 `cross_site_request`.
+- The session document has these fields: `principal {subject, roles, tenant, method}`, `session {created_at, expires_at, idle_expires_at, idle_timeout_seconds, access}`, `csrf_token`, `namespace {current, fixed}`, `capabilities`, `server {version, build}` and `ui {base_path, api_base_path, csrf_header, environment: {name, color} | null}`. The UI sends the CSRF token in the header `ui.csrf_header` names.
 - The capability names are `read_workflows`, `query`, `write_workflows`, `read_system_health`, `read_dashboard`, `read_workers`, `manage_schedules`, `pause_activity_dispatch`, `read_service_catalog`, `read_version_usage` and `admin`. The UI hides every control the session can't use. The Server still authorizes every request.
 
 **Requests**
@@ -98,17 +103,16 @@ The API client lives in `src/api/client.ts`, its endpoint wrappers in `src/api/e
 - A 401 from any other request returns the UI to sign-in. After sign-in, the UI goes back to the page the operator was on.
 - Every `{base}/api/*` request sends `X-Durable-Workflow-Control-Plane-Version: 2` and `X-Namespace`.
 
-**Bounded lists.** Every list is fetched with a bounded page size and paged with the Server's cursor, or with page numbers for the service catalog. The UI already sends these parameters to routes that don't page yet:
+**Bounded lists.** Every list is fetched with a bounded page size and paged with the Server's cursor, or with page numbers for the service catalog. That includes:
 - `GET /api/task-queues?page_size&next_page_token`
 - `GET /api/workflows/{id}/runs?page_size&order=desc&next_page_token`
 - `GET /api/workflows/{id}/runs/{runId}/activities?page_size&next_page_token`
 
-Until those routes page, the UI shows only the first page and says when more exist.
+Workflow lists send `count=bounded`. The Server answers `count: {value, exact, limit}`, and the UI says "At least {limit} runs match" when `exact` is false.
 
-**Other parameters the UI already sends.** The UI also uses these, and it degrades gracefully when the Server ignores them:
-- `activities/{a}/result?preview=1` returns `result_preview`, `result_preview_truncated` and `result_preview_unavailable_reason`.
+**Parameters the Server may not honor yet.** The UI degrades gracefully when the Server ignores them:
+- `activities/{a}/result?preview=1` returns `result_preview`, `result_preview_truncated` and `result_preview_unavailable_reason` (gap G10).
 - `history/export?download=1`
-- An optional `count` on workflow lists.
 
 ## Accessibility
 

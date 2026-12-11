@@ -1,8 +1,8 @@
 /**
- * Session document shapes from the server#1691 inventory, gaps G1 to G4.
- * `GET {base}/session` returns `SessionDocument`; `POST {base}/session`
- * returns the same document. Keep every field the UI reads listed here so a
- * change in the Server contract is one edit.
+ * The session document the Server returns from `GET {base}/session` and
+ * `POST {base}/session` (`src/runtime/waterline.rs`, documented under
+ * "Waterline sessions" in `docs/server-reference.md`). Keep every field the
+ * UI reads listed here so a change in the Server contract is one edit.
  */
 
 export type CapabilityName =
@@ -55,6 +55,8 @@ export interface SessionTimes {
   created_at: string;
   expires_at: string;
   idle_expires_at: string;
+  /** `DW_WATERLINE_SESSION_IDLE_SECONDS`: how long the session may go unused. */
+  idle_timeout_seconds: number;
   access: 'read' | 'write';
 }
 
@@ -66,7 +68,12 @@ export interface SessionDocument {
   capabilities: Partial<Record<CapabilityName, boolean>>;
   server: { version: string; build: string };
   ui: {
+    /** The configured base path, without a trailing slash, such as `/waterline`. */
     base_path: string;
+    /** `{base_path}/api`, the cookie-authenticated API mount. */
+    api_base_path: string;
+    /** The header that carries `csrf_token`, `X-DW-CSRF-Token`. */
+    csrf_header: string;
     environment: { name: string; color: string } | null;
   };
 }

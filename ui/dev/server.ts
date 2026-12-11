@@ -67,6 +67,7 @@ export function waterlineDevServer(options: DevServerOptions): Plugin {
         created_at: session.createdAt,
         expires_at: new Date(Date.now() + 8 * 3600_000).toISOString(),
         idle_expires_at: new Date(Date.now() + 1800_000).toISOString(),
+        idle_timeout_seconds: 1800,
         access: 'write',
       },
       csrf_token: session.csrf,
@@ -87,7 +88,12 @@ export function waterlineDevServer(options: DevServerOptions): Plugin {
         ].map((name) => [name, true]),
       ),
       server: { version: 'dev-bridge', build: 'development' },
-      ui: { base_path: `${root}/`, environment: { name: 'development bridge', color: 'purple' } },
+      ui: {
+        base_path: root,
+        api_base_path: `${root}/api`,
+        csrf_header: 'X-DW-CSRF-Token',
+        environment: { name: 'development bridge', color: 'purple' },
+      },
     };
   }
 

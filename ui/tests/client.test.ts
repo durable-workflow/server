@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ApiClient, ApiError, CONTROL_PLANE_HEADER, CSRF_HEADER, NAMESPACE_HEADER } from '@/api/client';
 import { createApi } from '@/api/endpoints';
+import { sessionRefusalText } from '@/api/refusals';
 import { json, mockFetch, sessionDocument } from './helpers';
 
 const csrf = CSRF_HEADER.toLowerCase();
@@ -93,6 +94,52 @@ describe('ApiClient', () => {
     expect(onUnauthorized).not.toHaveBeenCalled();
   });
 
+  it('reads Retry-After from a sign-in 429 and words each Server refusal', async () => {
+    const answers = [
+      json(429, { reason: 'too_many_sign_in_attempts', message: 'Too many.', retry_after_seconds: 120 }, { 'Retry-After': '120' }),
+      json(429, { reason: 'too_many_sign_ins', message: 'Too many.', retry_after_seconds: 7 }),
+      json(404, { reason: 'namespace_not_found', message: 'That namespace is not registered.' }),
+      json(400, { reason: 'multiple_session_cookies', message: 'Clear cookies.' }),
+      json(400, { reason: 'authorization_header_not_accepted', message: 'No bearer here.' }),
+    ];
+    const { fetch } = mockFetch(() => answers.shift() ?? json(500, {}));
+    const client = new ApiClient({ basePath: '/waterline/', fetch });
+    const errors: ApiError[] = [];
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const caught: unknown = await client.signIn({ token: 'wrong' }).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      if (!(caught instanceof ApiError)) throw new Error('expected an ApiError');
+      errors.push(caught);
+    }
+    expect(errors.map((error) => [error.status, error.reason, error.retryAfterSeconds])).toEqual([
+      [429, 'too_many_sign_in_attempts', 120],
+      [429, 'too_many_sign_ins', 7],
+      [404, 'namespace_not_found', null],
+      [400, 'multiple_session_cookies', null],
+      [400, 'authorization_header_not_accepted', null],
+    ]);
+    expect(sessionRefusalText(errors[0]!)).toBe('Too many failed sign-in attempts from this address. Try again in 2 minutes.');
+    expect(sessionRefusalText(errors[1]!)).toBe('Too many sign-ins from this address. Try again in 7 seconds.');
+    expect(sessionRefusalText(errors[2]!)).toBeNull();
+    expect(sessionRefusalText(errors[3]!)).toContain('Clear the cookies for this site');
+    expect(sessionRefusalText(errors[4]!)).toContain('Authorization header');
+  });
+
+  it('sends the CSRF token in the header the session document names', async () => {
+    const { fetch, requests } = mockFetch((request) =>
+      request.method === 'POST' && request.url.endsWith('/session')
+        ? json(201, sessionDocument({ ui: { ...sessionDocument().ui, csrf_header: 'X-Other-Csrf' } }))
+        : json(200, {}),
+    );
+    const client = new ApiClient({ basePath: '/waterline/', fetch });
+    await client.signIn({ token: TOKEN });
+    await client.post('/workflows/a/cancel', {});
+    expect(requests[1]?.headers['x-other-csrf']).toBe('csrf-1');
+    expect(requests[1]?.headers[csrf]).toBeUndefined();
+  });
+
   it('refreshes the CSRF token and retries a mutation once after csrf_token_mismatch', async () => {
     let posts = 0;
     const { client, requests } = signedInClient((request) => {
@@ -159,6 +206,16 @@ describe('createApi', () => {
     expect(urls[1]?.searchParams.get('page_size')).toBe('100');
     expect(urls[2]?.searchParams.get('page_size')).toBe('50');
     expect(urls[3]?.searchParams.get('page_size')).toBe('100');
+  });
+
+  it('asks for a bounded workflow count', async () => {
+    const { fetch, requests } = mockFetch(() => json(200, { workflows: [], next_page_token: null, count: { value: 10000, exact: false, limit: 10000 } }));
+    const api = createApi(new ApiClient({ basePath: '/waterline/', fetch }));
+    const list = await api.workflows({ status: 'running' });
+    const url = new URL(requests[0]!.url, 'https://ui.test');
+    expect(url.searchParams.get('count')).toBe('bounded');
+    expect(url.searchParams.get('page_size')).toBe('50');
+    expect(list.count).toEqual({ value: 10000, exact: false, limit: 10000 });
   });
 
   it('builds the history export link with download=1', () => {
