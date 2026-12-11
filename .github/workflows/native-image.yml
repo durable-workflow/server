@@ -4,7 +4,9 @@ name: Native image
 # same smoke test the native release runs (Server #325). Only changes to the
 # image's own files run it: the release workflow is dispatch-only, so this is
 # where a pull request finds out that the Dockerfile, its ignore file or the
-# smoke, SBOM and publish scripts no longer work. Nothing is pushed.
+# smoke, SBOM and publish scripts no longer work. Nothing is pushed. The image
+# embeds the Waterline UI, which Dockerfile.native builds from ui/ (server#1691),
+# and the smoke checks that it is served.
 
 on:
   pull_request:
@@ -89,7 +91,7 @@ jobs:
       - name: Remove this job's smoke and SBOM containers and network
         if: always()
         run: |
-          docker rm -f "$RESOURCE_SCOPE-native-sqlite" "$RESOURCE_SCOPE-native-pgsql" "$RESOURCE_SCOPE-native-mysql" "$RESOURCE_SCOPE-postgres" "$RESOURCE_SCOPE-mysql" "$RESOURCE_SCOPE-syft" || true
+          docker rm -f "$RESOURCE_SCOPE-native-sqlite" "$RESOURCE_SCOPE-native-waterline" "$RESOURCE_SCOPE-native-pgsql" "$RESOURCE_SCOPE-native-mysql" "$RESOURCE_SCOPE-postgres" "$RESOURCE_SCOPE-mysql" "$RESOURCE_SCOPE-syft" || true
           docker network rm "$RESOURCE_SCOPE" || true
 
       - name: Keep the smoke receipt and SBOM

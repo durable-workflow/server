@@ -12,8 +12,11 @@
 //!   control-plane version and storage admission checks. A request that sends
 //!   an `Authorization` header there is refused, so one request never carries
 //!   two credentials. `/api/*` itself never reads the cookie.
-//! - Every other request under the base path is answered by the UI, which
-//!   this build does not embed yet (`503`).
+//! - Every other request under the base path is answered by the UI
+//!   (`waterline_ui.rs`): its pages, its assets and their 404s. A runtime
+//!   without a UI answers those `503`; the binary refuses to start that way.
+//! - Every answer under the base path carries the UI's Content-Security-Policy
+//!   and the other headers `waterline_ui::secure` sets.
 //!
 //! A session never stores or logs the token. Each request through the mount
 //! re-checks the credential behind the session: a changed role token, or a
@@ -44,6 +47,7 @@ use super::{
     http::{Credential, authenticate, principal_route_roles},
     runtime_credentials::Principal,
     waterline_sessions::SessionRecord,
+    waterline_ui::{MountedUi, secure},
 };
 
 /// The session cookie's name with `DW_WATERLINE_COOKIE_SECURE`: the
@@ -246,6 +250,8 @@ struct Front {
     failures: SignInLimiter,
     /// Successful sign-ins per client.
     sign_ins: SignInLimiter,
+    /// The UI with its `index.html` rewritten for the base path, or `None`.
+    ui: Option<MountedUi>,
 }
 
 /// The API router behind the Waterline front when it is enabled; else the
@@ -254,8 +260,10 @@ pub(super) fn mount(api: Router, runtime: Runtime) -> Router {
     let Some(settings) = runtime.waterline.clone() else {
         return api;
     };
+    // The base path goes into index.html once, here, when the Server starts.
+    let ui = runtime.waterline_ui.clone().map(|ui| MountedUi::new(ui, &settings.base_path));
     let front = Arc::new(Front { runtime, settings: (*settings).clone(), api,
-        failures: SignInLimiter::new(SIGN_IN_FAILURES), sign_ins: SignInLimiter::new(SIGN_INS) });
+        failures: SignInLimiter::new(SIGN_IN_FAILURES), sign_ins: SignInLimiter::new(SIGN_INS), ui });
     Router::new().fallback(move |request: Request| {
         let front = front.clone();
         async move { front.serve(request).await }
@@ -288,12 +296,21 @@ impl Front {
         } else if rest.starts_with("/api/") {
             let suffix = rest.to_owned();
             self.through_mount(request, &suffix).await
+        } else if rest == "/api" {
+            refusal(StatusCode::NOT_FOUND, "not_found", "No Waterline API route matches this request.")
+        } else if let Some(ui) = &self.ui {
+            // UI files choose their own caching; secure() makes the rest no-store.
+            let mut response = ui.respond(request.method(), rest, request.uri().query(), request.headers());
+            secure(&mut response);
+            return response;
         } else if matches!(*request.method(), Method::GET | Method::HEAD) {
             no_ui()
         } else {
             refusal(StatusCode::NOT_FOUND, "not_found", "No Waterline route matches this request.")
         };
+        // Session and API answers are never cached, whatever the handler set.
         response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        secure(&mut response);
         response
     }
 
@@ -739,7 +756,8 @@ fn storage_failure(error: super::RuntimeError) -> Response {
     response
 }
 
-/// Every other request under the base path, until a build embeds the UI.
+/// A UI page from a runtime given no UI. The binary never serves this: it
+/// refuses to enable Waterline without one (`WaterlineUi::for_startup`).
 fn no_ui() -> Response {
     let mut response = (StatusCode::SERVICE_UNAVAILABLE,
         "Waterline is enabled, but this Server build has no UI. Its session and API routes are available.\n").into_response();

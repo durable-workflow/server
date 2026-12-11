@@ -14,6 +14,13 @@ name: Native release candidate
 # tag. It refuses tags that already exist, gives both smoked digests
 # the release tag in both registries as one index, verifies it, and attests
 # its build provenance and both platform SBOMs to it. The PHP image and its Release workflow are unchanged.
+# Both architectures' builds wait for the tag's Waterline UI checks
+# (waterline-ui.yml: typecheck, lint, licenses, CSP scan, unit tests), then
+# Dockerfile.native builds that UI from the same lockfile with the pinned Node
+# image and embeds it (server#1691); the smoke requires each image to serve it.
+# The UI is not handed over as an artifact, because the central policy admits
+# artifacts into these privileged jobs only as one digest-checked file on
+# ubuntu-latest, and linux/arm64 builds on its own runner.
 #
 # It publishes to the same repositories as the PHP release,
 # durableworkflow/server and ghcr.io/durable-workflow/server (operator
@@ -107,9 +114,17 @@ jobs:
           if [[ "$RELEASE_TAG" == native-* ]]; then prefix=native-; else prefix=; fi
           echo "tag_prefix=$prefix" >> "$GITHUB_OUTPUT"
 
+  ui:
+    name: Check and build the Waterline UI
+    needs: plan
+    if: github.ref == format('refs/tags/{0}', inputs.tag)
+    uses: ./.github/workflows/waterline-ui.yml  # local
+    permissions:
+      contents: read
+
   build-amd64:
     name: Build and smoke linux/amd64
-    needs: plan
+    needs: [plan, ui]
     if: github.ref == format('refs/tags/{0}', inputs.tag)
     runs-on: ubuntu-latest
     timeout-minutes: 75
@@ -188,7 +203,7 @@ jobs:
       - name: Remove this job's smoke containers and network
         if: always()
         run: |
-          docker rm -f "$RESOURCE_SCOPE-native-sqlite" "$RESOURCE_SCOPE-native-pgsql" "$RESOURCE_SCOPE-native-mysql" "$RESOURCE_SCOPE-postgres" "$RESOURCE_SCOPE-mysql" || true
+          docker rm -f "$RESOURCE_SCOPE-native-sqlite" "$RESOURCE_SCOPE-native-waterline" "$RESOURCE_SCOPE-native-pgsql" "$RESOURCE_SCOPE-native-mysql" "$RESOURCE_SCOPE-postgres" "$RESOURCE_SCOPE-mysql" || true
           docker network rm "$RESOURCE_SCOPE" || true
 
       - name: Keep the linux/amd64 smoke receipt
@@ -202,7 +217,7 @@ jobs:
 
   build-arm64:
     name: Build and smoke linux/arm64
-    needs: plan
+    needs: [plan, ui]
     if: github.ref == format('refs/tags/{0}', inputs.tag)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 75
@@ -281,7 +296,7 @@ jobs:
       - name: Remove this job's smoke containers and network
         if: always()
         run: |
-          docker rm -f "$RESOURCE_SCOPE-native-sqlite" "$RESOURCE_SCOPE-native-pgsql" "$RESOURCE_SCOPE-native-mysql" "$RESOURCE_SCOPE-postgres" "$RESOURCE_SCOPE-mysql" || true
+          docker rm -f "$RESOURCE_SCOPE-native-sqlite" "$RESOURCE_SCOPE-native-waterline" "$RESOURCE_SCOPE-native-pgsql" "$RESOURCE_SCOPE-native-mysql" "$RESOURCE_SCOPE-postgres" "$RESOURCE_SCOPE-mysql" || true
           docker network rm "$RESOURCE_SCOPE" || true
 
       - name: Keep the linux/arm64 smoke receipt

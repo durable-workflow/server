@@ -78,6 +78,23 @@ pub(super) async fn compress(request: Request, next: Next) -> Response {
 
 /// `CompressResponse::preferredEncoding` over every `Accept-Encoding` value.
 fn preferred(headers: &HeaderMap) -> Option<&'static str> {
+    let (gzip, deflate) = weights(headers);
+    if gzip > 0.0 && gzip >= deflate {
+        Some("gzip")
+    } else if deflate > 0.0 {
+        Some("deflate")
+    } else {
+        None
+    }
+}
+
+/// Whether `Accept-Encoding` admits gzip, for the Waterline UI's assets.
+pub(super) fn accepts_gzip(headers: &HeaderMap) -> bool {
+    weights(headers).0 > 0.0
+}
+
+/// The gzip and deflate weights `Accept-Encoding` gives, `*` included.
+fn weights(headers: &HeaderMap) -> (f64, f64) {
     let mut accept = String::new();
     for value in headers.get_all(header::ACCEPT_ENCODING) {
         if let Ok(value) = value.to_str() {
@@ -107,15 +124,7 @@ fn preferred(headers: &HeaderMap) -> Option<&'static str> {
             _ => {}
         }
     }
-    let gzip = gzip.or(wildcard).unwrap_or(0.0);
-    let deflate = deflate.or(wildcard).unwrap_or(0.0);
-    if gzip > 0.0 && gzip >= deflate {
-        Some("gzip")
-    } else if deflate > 0.0 {
-        Some("deflate")
-    } else {
-        None
-    }
+    (gzip.or(wildcard).unwrap_or(0.0), deflate.or(wildcard).unwrap_or(0.0))
 }
 
 fn json(headers: &HeaderMap) -> bool {

@@ -810,6 +810,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
     )?;
     // DW_WATERLINE_* (server#1691), refused before storage opens.
     let waterline = durable_workflow_server::runtime::WaterlineSettings::from_lookup(|key| env::var(key).ok())?;
+    // A build without the UI refuses DW_WATERLINE_ENABLED=true, also before
+    // storage opens, rather than serving a Waterline without pages.
+    let waterline_ui = durable_workflow_server::runtime::WaterlineUi::for_startup(
+        waterline.is_some(),
+        durable_workflow_server::runtime::WaterlineUi::embedded(),
+    )?;
+    let waterline_ui_size = waterline_ui.as_ref().map(durable_workflow_server::runtime::WaterlineUi::size);
     let address: SocketAddr = env::var("DW_BIND_ADDRESS")
         .unwrap_or_else(|_| "127.0.0.1:8080".into())
         .parse()?;
@@ -856,6 +863,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .with_metrics_token(metrics_token)
         .with_viewer_token(viewer_token)
         .with_waterline(waterline.clone())
+        .with_waterline_ui(waterline_ui)
         .with_auth_options(anonymous, runtime_credentials)
         .with_avro_json_activity_poll(avro_json_activity_arguments)
         .with_observability_context(matches!(env::var("DW_OBSERVABILITY_CONTEXT_ENABLED").as_deref(), Ok("1" | "true")));
@@ -878,10 +886,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
             listener.local_addr()?
         ),
     }
-    if let Some(waterline) = &waterline {
+    if let (Some(waterline), Some((files, bytes))) = (&waterline, waterline_ui_size) {
         eprintln!(
-            "Waterline sessions and API mount enabled at {}; this build has no UI",
-            waterline.base_path
+            "Waterline UI at {}/ ({files} files, {} KiB)",
+            waterline.base_path,
+            bytes.div_ceil(1024)
         );
     }
     axum::serve(

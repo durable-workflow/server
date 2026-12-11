@@ -9,6 +9,10 @@
 # - a cold start on SQLite, PostgreSQL 17 and MySQL 8.0, with /api/ready and
 #   an authenticated /api/cluster/info;
 # - a graceful SIGTERM stop with exit code 0;
+# - the embedded Waterline UI (server#1691): with DW_WATERLINE_ENABLED the
+#   page for a client-side route, its base rewritten, the strict policy and
+#   no caching, the script it names as an immutable asset, and a 404 for a
+#   missing asset;
 # - that the takeover commands answer, refusing a missing source rather
 #   than creating one.
 set -euo pipefail
@@ -130,8 +134,46 @@ serve() {
       sigterm_exit:0, stop_seconds:$seconds}'
 }
 
+# Prints the receipt's waterline object.
+waterline() {
+  docker run -d --platform "$platform" --name "$RESOURCE_SCOPE-native-waterline" --network "$RESOURCE_SCOPE" \
+    "${optin[@]}" -e DW_AUTH_TOKEN=$token -e DW_WATERLINE_ENABLED=true \
+    -e DB_DATABASE=/app/database/waterline.sqlite -v "$state:/app/database" "$image" >/dev/null
+  wait_ready "$RESOURCE_SCOPE-native-waterline"
+  local policy="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+  local receipt
+  receipt=$(docker run --rm --network "$RESOURCE_SCOPE" --entrypoint python "$probe" -I -c '
+import json, re, sys, http.client
+host, policy = sys.argv[1], sys.argv[2]
+def get(path):
+    connection = http.client.HTTPConnection(host, 8080, timeout=5)
+    connection.request("GET", path)
+    response = connection.getresponse()
+    return response.status, response.headers, response.read().decode(errors="replace")
+status, headers, page = get("/waterline/workflows")
+if status != 200 or not headers.get("Content-Type", "").startswith("text/html"):
+    sys.exit("Waterline page: HTTP %d %s" % (status, headers.get("Content-Type")))
+if headers.get("Content-Security-Policy") != policy or headers.get("Cache-Control") != "no-store":
+    sys.exit("Waterline page headers: %s" % dict(headers))
+if "content=\"/waterline/\"" not in page or "=\"./" in page:
+    sys.exit("Waterline page base not rewritten")
+script = re.search(r"src=\"/waterline/(assets/[^\"]+\.js)\"", page).group(1)
+status, headers, _ = get("/waterline/" + script)
+if status != 200 or headers.get("Cache-Control") != "public, max-age=31536000, immutable" \
+        or not headers.get("Content-Type", "").startswith("text/javascript"):
+    sys.exit("Waterline asset %s: HTTP %d %s" % (script, status, dict(headers)))
+status, _, _ = get("/waterline/assets/index-missing.js")
+if status != 404:
+    sys.exit("missing Waterline asset: HTTP %d" % status)
+print(json.dumps({"base_path": "/waterline", "page": "served", "csp": True, "script": script}))
+' "$RESOURCE_SCOPE-native-waterline" "$policy")
+  docker stop --time 20 "$RESOURCE_SCOPE-native-waterline" >/dev/null
+  echo "$receipt"
+}
+
 results=()
 results+=("$(serve sqlite -v "$state:/app/database")")
+waterline_receipt=$(waterline)
 
 docker run -d --name "$RESOURCE_SCOPE-postgres" --network "$RESOURCE_SCOPE" \
   -e POSTGRES_USER=native -e POSTGRES_PASSWORD=$password -e POSTGRES_DB=native "$postgres" >/dev/null
@@ -157,9 +199,9 @@ grep -qx 'upgrade_inspection_unavailable' <<<"$missing"
 
 digest=$(docker image inspect --format '{{.Id}}' "$image")
 printf '%s\n' "${results[@]}" | jq -s --arg image "$image" --arg platform "$platform" --arg id "$digest" \
-  --arg tag "$release_tag" --arg version "$release_version" \
+  --arg tag "$release_tag" --arg version "$release_version" --argjson waterline "$waterline_receipt" \
   '{schema:"durable-workflow.native-image-smoke.v1", image:$image, platform:$platform, image_id:$id,
     release:(if $version == "" then null else {tag:$tag, version:$version, no_auth_refused:true} end),
     config:{user:"1000:1000", stop_signal:"SIGTERM", port:8080, opt_in_required:($version == "")},
-    backends:., takeover_commands:"present"}' > "$receipt"
+    backends:., waterline:$waterline, takeover_commands:"present"}' > "$receipt"
 cat "$receipt"

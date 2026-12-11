@@ -53,6 +53,8 @@ mod role_tokens;
 mod viewer_role;
 #[path = "execution/waterline_sessions.rs"]
 mod waterline_sessions;
+#[path = "execution/waterline_ui.rs"]
+mod waterline_ui;
 #[path = "execution/operator_metrics.rs"]
 mod operator_metrics;
 

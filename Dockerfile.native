@@ -13,6 +13,16 @@
 # as its multi-architecture index so each architecture builds natively:
 # linux/amd64 b36c246742b4…, linux/arm64 e393e07b3c3c… (Security verified
 # the index, server#803 comment 6434047541).
+# The Waterline UI (server#1691), built from ui/ with its lockfile and the
+# Node version in ui/.node-version, as a multi-architecture index. No
+# dependency needs an install script. Only ui/dist leaves this stage.
+FROM mirror.gcr.io/library/node:26.15.0-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS ui
+WORKDIR /ui
+COPY ui/package.json ui/package-lock.json /ui/
+RUN npm ci --ignore-scripts --no-audit --no-fund
+COPY ui/ /ui/
+RUN npm run build
+
 FROM mirror.gcr.io/library/rust@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6 AS build
 ARG CARGO_BUILD_JOBS=2
 # The release version cluster info reports (the native- tag without its
@@ -21,9 +31,12 @@ ARG DW_SERVER_VERSION=
 ENV DW_SERVER_VERSION=${DW_SERVER_VERSION} \
     CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} \
     CARGO_INCREMENTAL=0 \
-    CARGO_PROFILE_RELEASE_DEBUG=0
+    CARGO_PROFILE_RELEASE_DEBUG=0 \
+    DW_WATERLINE_UI_DIST=ui/dist
 WORKDIR /source
 COPY . /source/
+# build.rs embeds this UI in the binary.
+COPY --from=ui /ui/dist /source/ui/dist
 # cargo-auditable embeds the crate dependency list in the binary, so the
 # release SBOM lists the Rust crates as well as the Debian packages
 # (Server #1012). It is installed at an exact version with its own lock file

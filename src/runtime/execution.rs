@@ -55,6 +55,10 @@ pub struct Runtime {
     /// `DW_WATERLINE_*` (server#1691): sessions and the cookie API mount,
     /// or `None` while the UI is off.
     pub(crate) waterline: Option<Arc<super::WaterlineSettings>>,
+    /// The Waterline UI served under the base path (server#1691); `None`
+    /// answers its pages `503`. The binary refuses to enable Waterline
+    /// without one.
+    pub(crate) waterline_ui: Option<Arc<super::WaterlineUi>>,
     /// `DW_AUTH_DRIVER=none` and `DW_RUNTIME_CREDENTIALS_ENABLED`.
     pub(crate) auth: AuthOptions,
     scheduler: Arc<TimerScheduler>,
@@ -506,6 +510,12 @@ impl Runtime {
         self
     }
 
+    /// Serves `ui` under the Waterline base path (server#1691).
+    pub fn with_waterline_ui(mut self, ui: Option<super::WaterlineUi>) -> Self {
+        self.waterline_ui = ui.map(Arc::new);
+        self
+    }
+
     /// Replaces the storage admission settings (Server #951) for this
     /// runtime's request guard, polls and maintenance loop.
     pub fn with_storage_admission(self, settings: super::storage_admission::Settings) -> Self {
@@ -705,6 +715,7 @@ impl Runtime {
             metrics_token: None,
             viewer_token: None,
             waterline: None,
+            waterline_ui: None,
             auth: AuthOptions::default(),
             scheduler: Arc::new(TimerScheduler::new()),
             signal_codec: Arc::new(Semaphore::new(1)),
@@ -818,6 +829,7 @@ impl Runtime {
             metrics_token: self.metrics_token.clone(),
             viewer_token: self.viewer_token.clone(),
             waterline: self.waterline.clone(),
+            waterline_ui: self.waterline_ui.clone(),
             auth: self.auth,
             scheduler: self.scheduler.clone(),
             signal_codec: self.signal_codec.clone(),
