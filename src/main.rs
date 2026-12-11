@@ -808,6 +808,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
         viewer_token.as_deref(),
         &[Some(token.as_str()), worker_token.as_deref(), operator_token.as_deref(), admin_token.as_deref(), metrics_token.as_deref()],
     )?;
+    // DW_WATERLINE_* (server#1691), refused before storage opens.
+    let waterline = durable_workflow_server::runtime::WaterlineSettings::from_lookup(|key| env::var(key).ok())?;
     let address: SocketAddr = env::var("DW_BIND_ADDRESS")
         .unwrap_or_else(|_| "127.0.0.1:8080".into())
         .parse()?;
@@ -853,6 +855,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .with_role_tokens(worker_token, operator_token, admin_token)
         .with_metrics_token(metrics_token)
         .with_viewer_token(viewer_token)
+        .with_waterline(waterline.clone())
         .with_auth_options(anonymous, runtime_credentials)
         .with_avro_json_activity_poll(avro_json_activity_arguments)
         .with_observability_context(matches!(env::var("DW_OBSERVABILITY_CONTEXT_ENABLED").as_deref(), Ok("1" | "true")));
@@ -874,6 +877,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
             "Rust development runtime listening on {}",
             listener.local_addr()?
         ),
+    }
+    if let Some(waterline) = &waterline {
+        eprintln!(
+            "Waterline sessions and API mount enabled at {}; this build has no UI",
+            waterline.base_path
+        );
     }
     axum::serve(
         listener,

@@ -1,6 +1,8 @@
 //! Every route the router registers has a reviewed row in
 //! `route-authorization.v1.json`, and `route_roles` admits exactly the roles
-//! that row declares. A new route without a row fails here.
+//! that row declares. A new route without a row fails here. The Waterline
+//! routes under `DW_WATERLINE_PATH` (server#1691) have their own rows, which
+//! are checked against a live router.
 use durable_workflow_server::runtime::route_roles;
 use axum::http::Method;
 use serde_json::Value;
@@ -146,6 +148,101 @@ async fn tenant_bound_principals_keep_system_reads_admin_only() {
     // The tenant's own reads outside /api/system are unchanged.
     let (status, body) = call("dwr_fixture_tenant_viewer_0123456789", "GET", "/api/workflows".into(), Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// Each `waterline_routes` row answers as declared: how it authenticates,
+/// whether it needs the session's CSRF token, and whose roles apply.
+#[tokio::test]
+async fn each_waterline_row_matches_how_the_front_answers() {
+    use super::waterline_sessions::{VIEWER, configured, send, signed_in};
+    use axum::http::StatusCode;
+    let document: Value = serde_json::from_str(INVENTORY).unwrap();
+    let rows = document["waterline_routes"].as_array().expect("waterline routes");
+    let database = super::TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = super::router(configured(runtime.clone()));
+    let session = signed_in(&app, VIEWER).await;
+    let (mut cookie, mut csrf) = (session.session(), session.csrf());
+    for row in rows {
+        let declared = row["method"].as_str().unwrap();
+        let path = row["path"].as_str().unwrap();
+        let concrete = match (declared, path) {
+            ("GET" | "HEAD" | "OPTIONS", "/api/{route}") => "/waterline/api/workflows".to_owned(),
+            (_, "/api/{route}") => "/waterline/api/workflows/probe/cancel".to_owned(),
+            (_, "/api/worker/{route}") => "/waterline/api/worker/workflow-tasks/poll".to_owned(),
+            (_, "/{ui}") => "/waterline/workflows/probe".to_owned(),
+            _ => format!("/waterline{path}"),
+        };
+        let methods = if declared == "*" { vec!["GET", "POST"] } else { vec![declared] };
+        for method in methods {
+            let body = (!matches!(method, "GET" | "HEAD" | "OPTIONS")).then(|| serde_json::json!({}));
+            let anonymous = send(&app, method, &concrete, &[], body.clone()).await;
+            let signed = send(&app, method, &concrete, &[("cookie", &cookie)], body.clone()).await;
+            let with_csrf = send(&app, method, &concrete, &[("cookie", &cookie), ("x-dw-csrf-token", &csrf)], body.clone()).await;
+            let context = format!("{method} {path}");
+            match row["authentication"].as_str().unwrap() {
+                "session" if path == "/session" && method == "DELETE" => {
+                    // Signing out succeeds without a session, needs the CSRF
+                    // token of a live one, and ends it.
+                    assert_eq!(anonymous.status, StatusCode::NO_CONTENT, "{context}");
+                    assert_eq!(signed.body["reason"], "csrf_token_mismatch", "{context}");
+                    assert_eq!(with_csrf.status, StatusCode::NO_CONTENT, "{context}");
+                    let ended = send(&app, "GET", &concrete, &[("cookie", &cookie)], None).await;
+                    assert_eq!(ended.status, StatusCode::UNAUTHORIZED, "{context}");
+                    let session = signed_in(&app, VIEWER).await;
+                    (cookie, csrf) = (session.session(), session.csrf());
+                }
+                "session" => {
+                    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED, "{context}");
+                    if method != "HEAD" {
+                        assert_eq!(anonymous.body["reason"], "session_required", "{context}");
+                    }
+                    let csrf_refused = signed.body["reason"] == "csrf_token_mismatch";
+                    assert_eq!(csrf_refused, row["csrf"].as_bool().unwrap(), "{context}: {}", signed.body);
+                    assert_ne!(with_csrf.body["reason"], "csrf_token_mismatch", "{context}");
+                    if let Some(source) = row["roles_from"].as_str() {
+                        assert_eq!(source, "/api/{route}", "{context}");
+                        // The viewer's own roles decide: reads pass, writes
+                        // are refused exactly as on /api/*.
+                        let api = concrete.strip_prefix("/waterline").unwrap();
+                        let allowed = route_roles(&Method::from_bytes(method.as_bytes()).unwrap(), api, false);
+                        if allowed.contains(&"viewer") {
+                            assert_ne!(with_csrf.status, StatusCode::FORBIDDEN, "{context}: {}", with_csrf.body);
+                        } else {
+                            assert_eq!((with_csrf.status, &with_csrf.body["reason"]), (StatusCode::FORBIDDEN, &serde_json::json!("forbidden")),
+                                "{context}: {}", with_csrf.body);
+                        }
+                    } else {
+                        assert_eq!(row["roles"], serde_json::json!(["viewer", "operator", "admin"]), "{context}");
+                        assert!(with_csrf.status.is_success(), "{context}: {}", with_csrf.body);
+                    }
+                }
+                "token" => {
+                    assert_eq!(row["roles"], serde_json::json!(["viewer", "operator", "admin"]), "{context}");
+                    assert_eq!(anonymous.status, StatusCode::UNPROCESSABLE_ENTITY, "{context}: {}", anonymous.body);
+                    let worker = send(&app, method, &concrete, &[], Some(serde_json::json!({"token": "worker-token"}))).await;
+                    assert_eq!((worker.status, &worker.body["reason"]), (StatusCode::FORBIDDEN, &serde_json::json!("role_not_permitted_for_ui")),
+                        "{context}");
+                    let viewer = send(&app, method, &concrete, &[], Some(serde_json::json!({"token": VIEWER}))).await;
+                    assert_eq!(viewer.status, StatusCode::CREATED, "{context}");
+                }
+                "not_served" => {
+                    for reply in [&anonymous, &signed, &with_csrf] {
+                        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{context}");
+                    }
+                }
+                "none" => {
+                    for reply in [&anonymous, &signed] {
+                        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{context}");
+                    }
+                }
+                other => panic!("unknown Waterline authentication {other}"),
+            }
+        }
+    }
+    assert_eq!(rows.len(), 14, "reviewed Waterline route count changed");
     runtime.close().await;
     database.remove().await;
 }

@@ -86,6 +86,10 @@ impl Principal {
 }
 
 /// `RuntimeCredential::hashToken`.
+pub(crate) fn token_hash(token: &str) -> String {
+    hash_token(token)
+}
+
 fn hash_token(token: &str) -> String {
     Sha256::digest(token.as_bytes())
         .iter()
@@ -231,8 +235,14 @@ where
 
     /// `RuntimeCredential::activeForToken` and its `principal`.
     pub(crate) async fn runtime_credential_principal(&self, token: &str) -> Result<Option<Principal>> {
+        self.runtime_credential_principal_for_hash(&hash_token(token)).await
+    }
+
+    /// The active credential whose stored token hash is `token_hash`, as a
+    /// Waterline session re-checks it (server#1691).
+    pub(crate) async fn runtime_credential_principal_for_hash(&self, token_hash: &str) -> Result<Option<Principal>> {
         let Some(row) = Self::query("SELECT * FROM runtime_credentials WHERE token_hash=$1")
-            .bind(hash_token(token))
+            .bind(token_hash)
             .fetch_optional(&self.pool)
             .await?
         else {

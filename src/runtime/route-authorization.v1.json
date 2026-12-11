@@ -7,7 +7,8 @@
     "viewer is the read-only role (server#1691): every GET an operator may call, every /api/system/* GET, cluster discovery and workflow queries.",
     "registration_token: the lease owner's current registration token, required from every worker by default; DW_WORKER_LEASE_CREDENTIAL=declared is an explicit compatibility opt-down for declaring workers only.",
     "Adding a route requires a reviewed row here; route_policy_tests fails otherwise.",
-    "A principal bound to a tenant (a runtime credential) keeps every /api/system/* route admin-only, reads included, because some system reads span every namespace. The roles listed here are for unbound principals."
+    "A principal bound to a tenant (a runtime credential) keeps every /api/system/* route admin-only, reads included, because some system reads span every namespace. The roles listed here are for unbound principals.",
+    "waterline_routes (server#1691) are served under DW_WATERLINE_PATH only while DW_WATERLINE_ENABLED is on; paths are relative to that base. session routes authenticate with the session cookie and never accept an Authorization header on /api/*. roles_from names the /api/* route whose roles apply. csrf means the request must carry the session's X-DW-CSRF-Token."
   ],
   "routes": [
     {
@@ -1729,6 +1730,122 @@
         "admin"
       ],
       "lease_proof": "none"
+    }
+  ],
+  "waterline_routes": [
+    {
+      "method": "POST",
+      "path": "/session",
+      "authentication": "token",
+      "roles": [
+        "viewer",
+        "operator",
+        "admin"
+      ],
+      "csrf": false
+    },
+    {
+      "method": "GET",
+      "path": "/session",
+      "authentication": "session",
+      "roles": [
+        "viewer",
+        "operator",
+        "admin"
+      ],
+      "csrf": false
+    },
+    {
+      "method": "HEAD",
+      "path": "/session",
+      "authentication": "session",
+      "roles": [
+        "viewer",
+        "operator",
+        "admin"
+      ],
+      "csrf": false
+    },
+    {
+      "method": "DELETE",
+      "path": "/session",
+      "authentication": "session",
+      "roles": [
+        "viewer",
+        "operator",
+        "admin"
+      ],
+      "csrf": true
+    },
+    {
+      "method": "GET",
+      "path": "/api/{route}",
+      "authentication": "session",
+      "roles_from": "/api/{route}",
+      "csrf": false
+    },
+    {
+      "method": "HEAD",
+      "path": "/api/{route}",
+      "authentication": "session",
+      "roles_from": "/api/{route}",
+      "csrf": false
+    },
+    {
+      "method": "OPTIONS",
+      "path": "/api/{route}",
+      "authentication": "session",
+      "roles_from": "/api/{route}",
+      "csrf": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/{route}",
+      "authentication": "session",
+      "roles_from": "/api/{route}",
+      "csrf": true
+    },
+    {
+      "method": "PUT",
+      "path": "/api/{route}",
+      "authentication": "session",
+      "roles_from": "/api/{route}",
+      "csrf": true
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/{route}",
+      "authentication": "session",
+      "roles_from": "/api/{route}",
+      "csrf": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/{route}",
+      "authentication": "session",
+      "roles_from": "/api/{route}",
+      "csrf": true
+    },
+    {
+      "method": "*",
+      "path": "/api/worker/{route}",
+      "authentication": "not_served",
+      "roles": [],
+      "csrf": false
+    },
+    {
+      "method": "GET",
+      "path": "/{ui}",
+      "authentication": "none",
+      "roles": [],
+      "csrf": false
+    },
+    {
+      "method": "HEAD",
+      "path": "/{ui}",
+      "authentication": "none",
+      "roles": [],
+      "csrf": false
     }
   ]
 }

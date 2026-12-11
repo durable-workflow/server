@@ -39,12 +39,12 @@ jiff = { version = "0.2.38", default-features = false, features = ["std", "tzdb-
 # format whole values in `log` messages. Compiling every `log` macro out
 # keeps payloads out of any logger a later change might install.
 log = { version = "0.4", features = ["max_level_off", "release_max_level_off"] }
+# Forwards a Waterline cookie-mount request to the API router (server#1691).
+# Already in the lock through axum.
+tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-[dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
 
 [profile.dev]
 debug = 0

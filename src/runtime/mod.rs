@@ -161,6 +161,8 @@ mod retention;
 mod retention_payloads;
 mod retention_plan;
 mod runtime_credentials;
+mod waterline;
+mod waterline_sessions;
 mod run_observation;
 mod run_observation_store;
 mod run_observation_waits;
@@ -282,6 +284,7 @@ pub use execution::Runtime;
 pub use external_config::ExternalPayloadConfig;
 pub use memo_limits::StructuralLimits;
 pub use http::router;
+pub use waterline::{WaterlineEnvironment, WaterlineSettings};
 #[doc(hidden)]
 pub use http::route_roles;
 

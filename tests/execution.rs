@@ -51,6 +51,8 @@ mod admission;
 mod role_tokens;
 #[path = "execution/viewer_role.rs"]
 mod viewer_role;
+#[path = "execution/waterline_sessions.rs"]
+mod waterline_sessions;
 #[path = "execution/operator_metrics.rs"]
 mod operator_metrics;
 
@@ -712,11 +714,16 @@ impl TestDatabase {
     }
 
     async fn open(&self) -> Result<Runtime, durable_workflow_server::runtime::RuntimeError> {
+        self.open_with_token("test-token").await
+    }
+
+    /// Opens the runtime with another `DW_AUTH_TOKEN`.
+    async fn open_with_token(&self, token: &str) -> Result<Runtime, durable_workflow_server::runtime::RuntimeError> {
         match self {
             Self::Sqlite(dir) => {
                 Runtime::open_with_worker_lease_credential(
                     dir.path().join("runtime.sqlite").to_str().unwrap(),
-                    "test-token".into(),
+                    token.into(),
                     WorkerLeaseCredential::Declared,
                 )
                 .await
@@ -731,7 +738,7 @@ impl TestDatabase {
                 }
                 Runtime::open_postgres_with_worker_lease_credential(
                     options,
-                    "test-token".into(),
+                    token.into(),
                     WorkerLeaseCredential::Declared,
                 )
                 .await
@@ -739,7 +746,7 @@ impl TestDatabase {
             Self::MySql { options, .. } => {
                 Runtime::open_mysql_with_worker_lease_credential(
                     options.as_ref().clone(),
-                    "test-token".into(),
+                    token.into(),
                     WorkerLeaseCredential::Declared,
                 )
                 .await
