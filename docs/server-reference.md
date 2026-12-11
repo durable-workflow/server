@@ -243,7 +243,7 @@ For the PHP 2.x stack (`docker-compose.php.yml`): the release that introduces
 Older Core readers cannot decode this persisted history event. After pulling
 the new image, pause admission, drain external workers and stop the existing
 `server`, `worker` and `scheduler` services before starting their replacements.
-Stop any additional matching processes and embedded or direct-database readers,
+Stop any additional matching processes and direct-database readers,
 including Waterline when it shares the database. Upgrade those readers before
 resuming writes. Keep database, Redis and external-payload storage intact.
 Do not roll an old reader back onto a database containing the new event; repair
@@ -397,7 +397,7 @@ curl -X POST $SERVER/api/namespaces \
 Caller-supplied workflow IDs can use periods within an ID. Native refuses `.`
 and `..` as complete workflow IDs because HTTP treats them as path segments
 with special meaning. This applies to starts, explicit child IDs, standalone
-activity IDs that identify a host workflow, and new embedded history imports.
+activity IDs that identify a host workflow, and new history imports.
 
 ```bash
 curl -X POST $SERVER/api/workflows \
@@ -1042,8 +1042,8 @@ reuses its open run and admits one signal on that run in one transaction
 (native Server, advertised as `capabilities.signal_with_start`; published PHP
 Server 2.x has no such route). Use it for an entity workflow that must
 receive every event even if its run closes between a separate start and
-signal. It is modeled on embedded `WorkflowStub::signalWithStart` but
-deliberately differs from Workflow 2.33.0 in three ways (see below).
+signal. Closed runs, duplicate starts and request keys follow the rules
+below.
 
 The body is a start request (`workflow_type`, `task_queue`, `input`,
 timeouts, `memo`, `search_attributes`, `business_key`, priority and fairness)
@@ -1101,19 +1101,17 @@ each request is its own intake. One admitted intake is one admitted start and
 signal; it is not a once-only external effect, so activities the signal
 triggers still need their own idempotency.
 
-Deliberate differences from embedded `WorkflowStub::signalWithStart`
-(Workflow 2.33.0), registered as native divergence `signal-with-start-intake`:
+Signal-with-start rules (registered as native divergence
+`signal-with-start-intake`):
 
-- **Closed runs.** Embedded always starts a new run when the current run is
-  closed. Native refuses with `409 run_not_active` unless the request sets
+- **Closed runs.** When the current run is closed, the Server refuses with
+  `409 run_not_active` unless the request sets
   `closed_run_policy: "start_new_run"`, so a closed execution is never
   reopened silently.
-- **Duplicate policy.** Embedded throws unless the start uses
-  return-existing-active. Native also accepts `duplicate_policy: "fail"`,
-  which refuses an open run with `409 instance_already_started` and starts
-  only a new one.
-- **Legacy keys.** Embedded returns the stored receipt of a key that has no
-  recorded intent as unverified. Native refuses a key without a recorded
+- **Duplicate policy.** Besides return-existing-active, the Server accepts
+  `duplicate_policy: "fail"`, which refuses an open run with
+  `409 instance_already_started` and starts only a new one.
+- **Legacy keys.** The Server refuses a key without a recorded
   signal-with-start intent, including a legacy key, with
   `409 request_id_conflict`.
 
@@ -1122,9 +1120,8 @@ Deliberate differences from embedded `WorkflowStub::signalWithStart`
 A query is answered by a query-capable worker that replays the run's history.
 It never changes the run: no history event, status change or workflow task is
 written. The native Server queries any retained run, whatever its status:
-pending, running, waiting, completed, failed, cancelled or terminated. That is
-the embedded-mode rule (`WorkflowStub::queryWithArguments` in Workflow 2.29
-replays any run), and a failed run is where a query helps most with debugging.
+pending, running, waiting, completed, failed, cancelled or terminated. A failed
+run is where a query helps most with debugging.
 The query binds the run it was admitted for, through the same route, lease and
 deadline fences as an open run, so the worker receives that run's id, status
 and complete history up to its terminal event. Published PHP Server 2.x
@@ -1700,13 +1697,9 @@ policy in `config/dw-bounded-growth.php`; the human-readable inventory lives in
 
 Default cluster discovery publishes the full bounded `topology` manifest. It
 freezes the server's role vocabulary (`api_ingress`, `control_plane`, `matching`,
-`history_projection`, `scheduler`, `execution_plane`), the product's supported
-deployment shapes (`embedded`, `standalone_server`,
-`split_control_execution`), the roles currently hosted by this node's
-configured process class, and the current execution mode. `execution_mode` is
-`remote_worker_protocol` in the default service-mode deployment and switches to
-`local_queue_worker` when `DW_MODE=embedded` routes workflow and activity task
-execution through local Laravel queue workers. Set
+`history_projection`, `scheduler`, `execution_plane`), the roles currently
+hosted by this node's configured process class, and the current execution
+mode, `remote_worker_protocol`. Set
 `DW_SERVER_TOPOLOGY_SHAPE` and `DW_SERVER_PROCESS_CLASS` when a deployment
 splits control-plane, scheduler, matching, or execution work away from the
 default `server_http_node` so discovery reports the live node identity instead
@@ -2054,8 +2047,7 @@ Published PHP 2.x applies no policy to a child whose parent continued as new.
 - `POST /api/schedules/{id}/backfill` — Backfill missed runs
 
 A scheduled, backfilled or drained buffered occurrence starts its run under a
-deterministic workflow ID, the same one embedded mode has used since Workflow 2.15.15,
-so an application can derive the run for an occurrence
+deterministic workflow ID, so an application can derive the run for an occurrence
 ([#599](https://github.com/durable-workflow/server/issues/599)):
 
 ```text
@@ -2069,7 +2061,7 @@ characters, or that uses a character outside `A-Z a-z 0-9 . _ : -`, is replaced
 by `h:{SHA-256 of the schedule ID, 64 hex}`. For example, schedule `nightly` in
 namespace `default` at `2026-11-18T09:00:00Z` starts
 `schedule.ns:37a8eec1ce19687d132fe29051dca629:7:nightly:backfill:1794992400`.
-The suffix reads `backfill` for every occurrence, as in embedded mode. If the
+The suffix reads `backfill` for every occurrence. If the
 run for an occurrence already exists, a repeated fire of it records the skip
 `already_fired_occurrence` and starts nothing. A manual trigger has no
 occurrence, so its run gets a generated ULID. Runs started before this change
@@ -2646,7 +2638,7 @@ applications. Any page served from the same origin can call
 service image is deprecated as of 3.52.0 and gets security fixes until
 2027-06-30. [Moving to the Server's built-in Waterline](https://durable-workflow.com/docs/waterline-migration/)
 maps every `WATERLINE_*` setting to its replacement and lists what was
-dropped. The embedded Waterline Composer package is not deprecated.
+dropped.
 
 **What the UI is.** A Vue single-page app in `ui/`, compiled into the Server
 binary. It is English only. It loads nothing from a CDN or any other host, so
@@ -3366,7 +3358,7 @@ compatibility checks. The Native startup audit classifies each setting.
 
 | `DW_*` name | Default | Description |
 | --- | --- | --- |
-| `DW_MODE` | `service` | Server mode: "service" (external workers poll) or "embedded" (local queue). |
+| `DW_MODE` | `service` | Server mode. Only `service` (external workers poll) is accepted; the Server refuses to start with any other value. |
 | `DW_OBSERVABILITY_CONTEXT_ENABLED` | `false` | Enable optional trace context persistence, poll delivery and capability discovery when the application-owned API and nullable schema are installed. See [trace context preparation](observability-context.md). |
 | `DW_OBSERVABILITY_BAGGAGE_ALLOWLIST` | `[]` | JSON list of baggage keys permitted on run origins. Dispatch and secondary links never carry baggage. |
 | `DW_EXTERNAL_PAYLOAD_COMPLETION_MAX_BYTES` | (unset) | Distinct bytes permitted across immutable upload slots in one leased completion; defaults to `DW_EXTERNAL_PAYLOAD_MAX_BYTES`. |
