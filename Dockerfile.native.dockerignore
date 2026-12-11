@@ -1,8 +1,14 @@
-# The native build reads only the Rust crate: its manifest, sources,
-# migrations, recorded upgrade layouts, schema, examples, vendored patches,
-# integration tests and the test fixtures the crate embeds.
+# The native build reads only the Rust crate: its manifest, build script,
+# sources, migrations, recorded upgrade layouts, schema, examples, vendored
+# patches, integration tests and the test fixtures the crate embeds, plus the
+# Waterline UI's sources, which its ui stage builds (not a local build or
+# node_modules).
 *
 !Cargo.toml
+!build.rs
+!ui
+ui/node_modules
+ui/dist
 !Cargo.lock
 !rust-toolchain.toml
 !src
@@ -26,4 +32,5 @@
 !tests/Fixtures/redrive-core-2.33.0.json
 !tests/Fixtures/unserved-php-routes.v2.11.1.txt
 !tests/Fixtures/workflow-task-fault-backoff-v1.json
+!tests/Fixtures/waterline-ui-dist
 target

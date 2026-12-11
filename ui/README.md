@@ -67,10 +67,10 @@ DW_WATERLINE_DEV_TOKEN=dev-token npm run dev
 
 ## How the Server serves the build
 
-`npm run build` writes static files to `dist/`. Asset URLs are relative, so the Server can mount the build at any path. The Server serves it as follows.
+`npm run build` writes static files to `dist/`. The Server embeds them when it is built with `DW_WATERLINE_UI_DIST=ui/dist` (see "Operator UI (Waterline)" in `docs/server-reference.md`); `Dockerfile.native` does that for every image. Asset URLs are relative, so the Server can mount the build at any path. The Server serves it as follows.
 
 1. **Base path.** The policy sets `base-uri 'none'`, so `<base href>` doesn't work. `index.html` carries `<meta name="dw-waterline-base" content="./">`, and its asset references start with `./`. Whenever the Server returns `index.html`, it replaces every `="./` with `="{base}/`. For example, `content="./"` becomes `content="/waterline/"` and `src="./assets/index-….js"` becomes `src="/waterline/assets/index-….js"`. The app reads its base from that meta tag at runtime. It accepts only a same-origin base.
-2. **SPA routes.** The Server returns the rewritten `index.html` for `{base}/` and for every path under `{base}/` that isn't a file in `dist/`, `{base}/session` or `{base}/api/*`. Routes use history mode, for example `{base}/flows/instances/{id}/runs/{runId}`.
+2. **SPA routes.** The Server returns the rewritten `index.html` for `{base}/` and for every path under `{base}/` that isn't a file in `dist/`, `{base}/assets/*`, `{base}/session` or `{base}/api/*`. A name under `{base}/assets/` that the build doesn't have is `404`. Routes use history mode, for example `{base}/flows/instances/{id}/runs/{runId}`.
 3. **Content-Security-Policy.** The build works under this policy, and `npm run check:csp` enforces it:
 
    ```text

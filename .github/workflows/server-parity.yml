@@ -145,6 +145,7 @@ on:
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
+      - build.rs
       - src/**
       - migrations/**
       - schema/**
@@ -164,6 +165,7 @@ on:
       - tests/Fixtures/redrive-core-2.33.0.json
       - tests/Fixtures/unserved-php-routes.v2.11.1.txt
       - tests/Fixtures/workflow-task-fault-backoff-v1.json
+      - tests/Fixtures/waterline-ui-dist/**
       - tests/Fixtures/ActivityResultInspection/**
       - tests/Fixtures/ServerParityReaders/**
       - tests/Conformance/ServerParity*.mjs

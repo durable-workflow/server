@@ -2599,11 +2599,10 @@ and non-secret claims supplied by the provider. When `DW_AUTH_PROVIDER` is set,
 `/api/ready` verifies that the class resolves and implements `AuthProvider`;
 built-in token or signature credentials are not required for readiness.
 
-### Waterline sessions
+### Operator UI (Waterline)
 
-The native Server can serve Waterline, the operator UI, from its own port.
-This build has the sign-in sessions and the cookie-authenticated API that the
-UI uses; it does not embed the UI itself yet. Waterline is off by default:
+The native Server serves Waterline, the operator UI, from its own port. It is
+off by default. Turn it on with one setting:
 
 ```env
 DW_WATERLINE_ENABLED=true
@@ -2611,11 +2610,140 @@ DW_WATERLINE_ENABLED=true
 DW_WATERLINE_PATH=/waterline
 ```
 
-Serve Waterline on an origin (scheme, host and port) of its own, such as
-`https://waterline.example.com`, not beside other web applications. The
-session cookie is `HttpOnly` and the API needs the CSRF token, but any page
-served from the same origin can call `{path}/session` with the browser's
-cookie and read the session document, including that token.
+Then open `https://<server>/waterline/` and sign in with a Server token. The
+published `durableworkflow/server` images include the UI. A
+Server built from source without it refuses to start when
+`DW_WATERLINE_ENABLED` is `true`, and says that the build has no UI (see
+[Building the UI into the Server](#building-the-ui-into-the-server)).
+
+**Who can sign in.** Paste a `viewer`, `operator` or `admin` token, a runtime
+credential with one of those roles, or `DW_AUTH_TOKEN`. Worker and metrics
+credentials cannot sign in. A viewer session reads pages and runs workflow
+queries. Repair, retry, cancel, terminate, signal, update and schedule changes
+need an operator or admin role, and system writes need admin. The UI hides
+controls the session cannot use, and the Server checks every request against
+the same route authorization as `/api/*`. Choose "Read only for this session"
+at sign-in to act as a viewer whatever the token's role. The Server exchanges the token for an
+`HttpOnly` session cookie and never stores it; the browser never keeps it
+either.
+
+**Sessions.** These settings shape them. [Waterline sessions](#waterline-sessions)
+describes the cookie, the session document and the API behind the UI.
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `DW_WATERLINE_SESSION_TTL_SECONDS` | `28800` (8 hours) | A session's absolute lifetime, from 300 to 86400. |
+| `DW_WATERLINE_SESSION_IDLE_SECONDS` | `1800` (30 minutes) | How long a session may go unused, from 60 up to the lifetime. |
+| `DW_WATERLINE_COOKIE_SECURE` | `true` | Mark the cookie `Secure`. Set `false` only when browsers reach Waterline over plain HTTP, such as on a development machine. |
+| `DW_WATERLINE_ENV_NAME`, `DW_WATERLINE_ENV_COLOR` | (unset) | An environment badge, such as a red `production`. |
+
+**Use an origin of its own.** Serve Waterline on a dedicated origin (scheme,
+host and port), such as `https://waterline.example.com`, not beside other web
+applications. Any page served from the same origin can call
+`{path}/session` with the browser's cookie and read the session's CSRF token.
+
+**What the UI is.** A Vue single-page app in `ui/`, compiled into the Server
+binary. It is English only. It loads nothing from a CDN or any other host, so
+it works on an air-gapped network, and it sends no telemetry. Saved views and
+preferences stay in the browser's local storage and never hold a token.
+
+#### What the Server serves under the path
+
+| Request | Answer |
+|---------|--------|
+| `{path}` | `308` to `{path}/`. |
+| `{path}/assets/*` | The build's content-hashed scripts, styles and images, with `Cache-Control: public, max-age=31536000, immutable`. A name the build does not have is `404`, never the page. |
+| Other files of the build, such as `{path}/favicon.svg` | The file, with `Cache-Control: no-cache`. |
+| `{path}/session`, `{path}/api/*` | [Waterline sessions](#waterline-sessions) and the cookie-authenticated API. |
+| Every other `GET` or `HEAD` under `{path}/` | `index.html`, with `Cache-Control: no-store`, so the UI's own router shows the page, for example `{path}/flows/instances/{id}/runs/{runId}`. Other methods get `405`. |
+
+When the Server starts, it rewrites every `="./` in `index.html` to
+`="{path}/`. That sets the page's `dw-waterline-base` meta tag, which the UI
+reads its base path from, and the script and style URLs. Scripts, styles and
+SVG files of 1 KiB or more are compressed with gzip at startup and sent
+compressed to browsers that accept it.
+
+Every response under the path carries these headers, the session and API
+answers included:
+
+```text
+Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
+X-Content-Type-Options: nosniff
+Referrer-Policy: no-referrer
+Cross-Origin-Opener-Policy: same-origin
+```
+
+The UI has no inline script or style and works under that policy. A reverse
+proxy may add headers, such as `Strict-Transport-Security`, but should not
+loosen the policy.
+
+#### Behind a reverse proxy
+
+Proxy the path through unchanged. The Server matches requests by their path
+and writes `DW_WATERLINE_PATH` into the page, the asset URLs and the cookie's
+`Path`, so the proxy must not strip the prefix. To serve Waterline under a
+prefix, set `DW_WATERLINE_PATH` to the full public path and forward that path
+as is. For example, for `https://ops.example.com/ops/waterline/`:
+
+```env
+DW_WATERLINE_ENABLED=true
+DW_WATERLINE_PATH=/ops/waterline
+```
+
+```nginx
+location /ops/waterline/ {
+    # No URI after the address, so nginx forwards the path unchanged.
+    proxy_pass http://durable-workflow-server:8080;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+location = /ops/waterline {
+    proxy_pass http://durable-workflow-server:8080;
+}
+```
+
+With Traefik or another proxy, route the `PathPrefix(/ops/waterline)` to the
+Server without a strip-prefix middleware. A rewrite such as
+`proxy_pass http://server:8080/;` (with a trailing `/`) or a strip-prefix rule
+breaks the UI: the browser would ask for `/ops/waterline/assets/...`, and the
+Server would see `/assets/...`. Keep TLS on the proxy and leave
+`DW_WATERLINE_COOKIE_SECURE` at `true`. The proxy does not need to forward
+anything under `/api` for the UI, which calls only `{path}/session` and
+`{path}/api/*`.
+
+#### Building the UI into the Server
+
+The UI is compiled into the binary when `DW_WATERLINE_UI_DIST` names a built
+`ui/dist` while Cargo builds the Server. A plain `cargo build` needs no Node
+and embeds no UI.
+
+```bash
+(cd ui && npm ci --ignore-scripts && npm run build)
+DW_WATERLINE_UI_DIST=ui/dist cargo build --release --locked
+```
+
+A relative path is read from the repository root. The build fails if the
+directory has no Waterline `index.html`. `Dockerfile.native` builds the UI in a
+Node stage pinned to the version in `ui/.node-version` and embeds it, so
+`docker build -f Dockerfile.native .` always produces a Server with the UI.
+The native release runs the UI's checks (typecheck, lint, license allowlist,
+CSP scan and unit tests) on the release tag before either architecture's image
+builds, and its image smoke test requires each image to serve the UI.
+
+Embedding the UI adds about 283 KiB (289,840 bytes, 0.3%) to the linux/amd64
+release binary: 101,080,112 bytes with it and 100,790,272 bytes without it.
+That is the 267 KiB of `ui/dist` plus its file table. The gzip copies made at
+startup take about 96 KiB of memory while Waterline is enabled. The Waterline
+UI workflow reports both sizes for every change to the UI or its embedding.
+
+### Waterline sessions
+
+These are the sign-in sessions and the cookie-authenticated API that the
+[operator UI](#operator-ui-waterline) uses, under `DW_WATERLINE_PATH`. As
+that section says, serve Waterline on an origin of its own: the session cookie
+is `HttpOnly` and the API needs the CSRF token, but any page served from the
+same origin can call `{path}/session` with the browser's cookie and read the
+session document, including that token.
 
 While `DW_WATERLINE_ENABLED` is off, nothing under the path exists: those
 requests are ordinary unknown `/api`-style routes. With it on:
@@ -2626,7 +2754,7 @@ requests are ordinary unknown `/api`-style routes. With it on:
 | `GET {path}/session` | The session document, or `401` with `reason: "session_required"`. |
 | `DELETE {path}/session` | Signs out. Returns `204` and clears the cookie, also when there is no live session. |
 | `{path}/api/*` | The same handler as `/api/*`, authenticated by the session cookie. |
-| `GET {path}/` and other UI paths | `503` with a plain-text "this build has no UI" body. |
+| `GET {path}/` and other UI paths | The UI; see [what the Server serves under the path](#what-the-server-serves-under-the-path). |
 
 Sign in with a `viewer`, `operator` or `admin` token, a runtime credential with
 one of those roles, or `DW_AUTH_TOKEN`. Worker and metrics credentials cannot
@@ -3253,7 +3381,7 @@ compatibility checks. The Native startup audit classifies each setting.
 | `DW_HTTP_ACCESS_LOG` | `false` | Native only. Set to `true` or `1` to write request timing JSON to stderr. |
 | `DW_HTTP_BODY_READ_TIMEOUT_SECONDS` | `60` | Native only. Seconds a request body may take to arrive in full. A slower body is refused with `408 request_body_timeout` and the connection is closed. External payload uploads keep their own transfer deadline. |
 | `DW_VIEWER_TOKEN` | (unset) | Native only. Bearer token for the read-only `viewer` role: operator reads, `GET /api/system/*`, cluster discovery and workflow queries. Must differ from every other token. |
-| `DW_WATERLINE_ENABLED` | `false` | Native only. Serve [Waterline sessions](#waterline-sessions) and the cookie-authenticated API under `DW_WATERLINE_PATH`. This build has no UI. |
+| `DW_WATERLINE_ENABLED` | `false` | Native only. Serve the [operator UI (Waterline)](#operator-ui-waterline), its sessions and its cookie-authenticated API under `DW_WATERLINE_PATH`. A Server built without the UI refuses to start with this on. |
 | `DW_WATERLINE_PATH` | `/waterline` | Native only. Absolute base path for Waterline, with no trailing slash, not under `/api` or `/metrics`. |
 | `DW_WATERLINE_COOKIE_SECURE` | `true` | Native only. Set `false` to drop `Secure` from the session cookie when browsers use plain HTTP. |
 | `DW_WATERLINE_SESSION_TTL_SECONDS` | `28800` | Native only. Absolute session lifetime, from 300 to 86400 seconds. |

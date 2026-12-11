@@ -1,9 +1,22 @@
 name: Waterline UI
 
+# Checks and builds the Waterline UI in ui/ with the pinned Node and lockfile,
+# and keeps ui/dist as this run's waterline-ui-dist artifact (server#1691).
+# The native release calls this workflow as the gate its image builds wait
+# for; Dockerfile.native then builds the same UI with the same Node version.
+# On its own triggers it also builds release Servers with and without the
+# artifact embedded, checks that the one without refuses to enable Waterline,
+# serves the other under a non-default base path, checks the pages, assets
+# and headers, and reports the binary-size cost.
+
 on:
   pull_request:
     paths:
       - "ui/**"
+      - "build.rs"
+      - "src/runtime/waterline*.rs"
+      - "scripts/ci/waterline-ui-smoke.sh"
+      - "Dockerfile.native"
       - ".github/workflows/waterline-ui.yml"
   merge_group:
   push:
@@ -11,14 +24,26 @@ on:
       - main
     paths:
       - "ui/**"
+      - "build.rs"
+      - "src/runtime/waterline*.rs"
+      - "scripts/ci/waterline-ui-smoke.sh"
+      - "Dockerfile.native"
       - ".github/workflows/waterline-ui.yml"
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      build_only:
+        description: Only check and build the UI; skip the embedded Server smoke.
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: waterline-ui-${{ github.ref }}
+  # A caller's run of this workflow shares the caller's github.workflow, so
+  # it never cancels the workflow's own run on the same ref.
+  group: waterline-ui-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -46,8 +71,46 @@ jobs:
       - name: Install locked dependencies
         run: npm ci --no-audit --no-fund --ignore-scripts
 
-      - name: Typecheck, lint, license check, CSP scan and unit tests
+      - name: Typecheck, lint, license check, build, CSP scan and unit tests
         run: npm run check
 
-      - name: Build
-        run: npm run build
+      - name: Keep the built UI for the Server build
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+        with:
+          name: waterline-ui-dist
+          path: ui/dist
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+
+  embed:
+    name: Embed the Waterline UI in a release Server
+    needs: check
+    if: ${{ !inputs.build_only && github.event_name != 'merge_group' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RESOURCE_SCOPE: dw-waterline-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+    steps:
+      - name: Checkout server
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
+
+      - name: Fetch the built UI
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8
+        with:
+          name: waterline-ui-dist
+          path: ui/dist
+          digest-mismatch: error
+
+      - name: Build release Servers with and without the UI and report the size cost
+        timeout-minutes: 45
+        run: bash scripts/ci/waterline-ui-embed.sh waterline-embed
+
+      - name: Refuse Waterline without a UI, then serve it under /ops/waterline
+        run: bash scripts/ci/waterline-ui-smoke.sh waterline-embed
+
+      - name: Remove this job's build container
+        if: always()
+        run: docker rm -f "$RESOURCE_SCOPE-build" || true
