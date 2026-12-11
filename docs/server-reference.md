@@ -2652,7 +2652,7 @@ applications. Any page served from the same origin can call
 `{path}/session` with the browser's cookie and read the session's CSRF token.
 
 **Moving from the Waterline image.** The standalone `durableworkflow/waterline`
-service image is deprecated as of 3.52.0 and gets security fixes until
+service image is deprecated as of 3.52.1 and gets security fixes until
 2027-06-30. [Moving to the Server's built-in Waterline](https://durable-workflow.com/docs/waterline-migration/)
 maps every `WATERLINE_*` setting to its replacement and lists what was
 dropped.
@@ -2813,7 +2813,7 @@ The session document has this shape:
                    "read_system_health": true, "read_dashboard": true, "read_workers": true,
                    "manage_schedules": true, "pause_activity_dispatch": true,
                    "read_service_catalog": true, "read_version_usage": true, "admin": false},
-  "server": {"version": "3.52.0", "build": "release"},
+  "server": {"version": "3.52.1", "build": "release"},
   "ui": {"base_path": "/waterline", "api_base_path": "/waterline/api", "csrf_header": "X-DW-CSRF-Token",
          "environment": {"name": "production", "color": "red"}}
 }
