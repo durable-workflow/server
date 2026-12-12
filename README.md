@@ -6,6 +6,12 @@
 [![Docker Pulls](https://img.shields.io/docker/pulls/durableworkflow/server)](https://hub.docker.com/r/durableworkflow/server)
 [![License](https://img.shields.io/github/license/durable-workflow/server)](LICENSE)
 
+Durable Workflow gives you workflow semantics without a cluster, a
+gRPC/Protobuf toolchain, or FFI-wrapped SDKs. You can
+[self-host the Server in minutes](#run-server) and write a
+[protocol-compliant worker](resources/platform-protocol-specs/worker-protocol-api.openapi.yaml)
+in any language over plain HTTP.
+
 Durable Workflow Server is the self-hosted, language-neutral runtime for
 durable workflows. It records workflow state and history, matches tasks to
 workers, fires timers and schedules, manages namespaces, and resumes execution
