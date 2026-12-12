@@ -44,6 +44,8 @@ else
 fi
 mkdir -p "$result_arg"
 result_dir="$(cd "$result_arg" && pwd)"
+# The probe runs as uid 1000, which need not be the caller's uid.
+chmod a+rwx "$result_dir"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 run_id="${DW_JOB_RESOURCE_PREFIX:-${GITHUB_RUN_ID:-$(date -u +%s)}-${GITHUB_RUN_ATTEMPT:-$$}-${GITHUB_JOB:-native-sdk}}"
 resource="dw-native-sdk-${run_id}"
@@ -137,6 +139,18 @@ start_postgres() {
   done
   return 1
 }
+# schema-bootstrap refuses with storage_unavailable while PostgreSQL is still
+# settling after pg_isready; the command is idempotent, so retry it.
+bootstrap_schema() {
+  local output="$1"; shift
+  for attempt in $(seq 1 10); do
+    docker run --rm --network "$resource" "${postgres[@]}" "$@" schema-bootstrap > "$output" 2>> "$output.err" && return 0
+    echo "schema-bootstrap attempt $attempt failed; retrying" >&2
+    sleep 3
+  done
+  cat "$output.err" >&2
+  return 1
+}
 postgres=(-e DB_CONNECTION=pgsql -e DB_HOST="$resource-postgres" -e DB_PORT=5432 -e DB_DATABASE=durable_workflow
           -e DB_USERNAME=workflow -e DB_PASSWORD=workflow)
 
@@ -144,7 +158,7 @@ if [[ "$scope" != migration ]]; then
   # PostgreSQL: SQLite serializes every writer, and the concurrent long polls
   # of four workers are not what these scopes measure.
   start_postgres
-  docker run --rm --network "$resource" "${postgres[@]}" "$DW_SERVER_IMAGE" schema-bootstrap > "$result_dir/schema-bootstrap.json"
+  bootstrap_schema "$result_dir/schema-bootstrap.json" "$DW_SERVER_IMAGE"
   docker run -d --init --name "$resource-server" --network "$resource" "${postgres[@]}" "${native_env[@]}" \
     "$DW_SERVER_IMAGE" >/dev/null
   ready "$resource-server"
@@ -220,8 +234,7 @@ docker volume rm "$resource-database" "$resource-backup" >/dev/null 2>&1 || true
 docker pull -q "$DW_SCHEMA_SOURCE_IMAGE" >/dev/null
 schema_release="$(release_of "$DW_SCHEMA_SOURCE_IMAGE")"
 start_postgres
-docker run --rm --network "$resource" "${postgres[@]}" -e DW_RUST_EXPERIMENTAL=1 "$DW_SCHEMA_SOURCE_IMAGE" schema-bootstrap \
-  > "$result_dir/schema-source-bootstrap.json"
+bootstrap_schema "$result_dir/schema-source-bootstrap.json" -e DW_RUST_EXPERIMENTAL=1 "$DW_SCHEMA_SOURCE_IMAGE"
 docker run -d --init --name "$resource-source" --network "$resource" "${postgres[@]}" "${native_env[@]}" \
   "$DW_SCHEMA_SOURCE_IMAGE" >/dev/null
 ready "$resource-source"
