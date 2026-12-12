@@ -48,8 +48,11 @@ The authoritative machine-readable contract is published from
   must exercise before Nexus can count as passing product evidence.
 - `host_runner_contract` — the source-free handoff at
   `scripts/conformance/nexus-published-artifacts.sh`, which started the PHP
-  2.x Server stack and was retired with it in Server #1727; no native
-  published-artifact Nexus runner replaces it yet. If a host reaches
+  2.x Server stack and was retired with it in Server #1727. On native,
+  `scripts/conformance/native-sdk-published-artifacts.sh --scope nexus`
+  drives the service-call surface through the published PHP and Python
+  SDK clients and checks native's current refusals. Native does not publish
+  `nexus_contract` or run authored caller workflows yet (Server #1746). If a host reaches
   this handoff but leaves required cells uncovered, the handoff records
   focused `not_covered` findings with `runnerBlocked=false` rather than
   another runner-blocked ledger row.

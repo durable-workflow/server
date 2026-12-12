@@ -29,7 +29,7 @@ categories and runtime contracts:
 | --- | --- | --- |
 | `worker_task_lifecycle` (server side) | `tests/Fixtures/` plus the per-route examples in `docs/contracts/external-task-input.md` and `docs/contracts/external-task-result.md` | stable |
 | `activity_runtime_contract` (server side handoff) | `GET /api/cluster/info`'s `activity_runtime_contract` manifest, the public scenario manifest at `static/platform-conformance/activity-runtime-scenarios.json`, `scripts/conformance/activities-published-artifacts.sh`, the standalone activity routes, worker activity-task poll/complete/fail/heartbeat routes, timeout enforcement routes, and Waterline operator attempt-state evidence | stable |
-| `signal_query_runtime_contract` (server side) | `GET /api/cluster/info`'s `signal_query_runtime_contract` manifest, the public scenario manifest at `static/platform-conformance/signal-query-runtime-scenarios.json`, `scripts/conformance/signals-queries-published-artifacts.sh`, plus the signal/query control-plane routes documented in the protocol catalog | stable |
+| `signal_query_runtime_contract` (server side) | `GET /api/cluster/info`'s `signal_query_runtime_contract` manifest, the public scenario manifest at `static/platform-conformance/signal-query-runtime-scenarios.json`, `scripts/conformance/native-sdk-published-artifacts.sh --scope signals-queries` (see [Native published SDK runner](#native-published-sdk-runner)), plus the signal/query control-plane routes documented in the protocol catalog | stable |
 | `search_attribute_runtime_contract` (server side) | `GET /api/cluster/info`'s `search_attribute_runtime_contract` manifest, the search-attribute control-plane routes, workflow start metadata, workflow-task upsert command, workflow list query parser, and operator visibility surfaces | stable |
 | `schedules_runtime_contract` (server side) | `GET /api/cluster/info`'s `schedules_runtime_contract` manifest, the schedule control-plane routes, scheduler tick entrypoint, schedule history, CLI/SDK/PHP client surfaces, and cross-language dispatch behavior | stable |
 | `timer_runtime_contract` (server side handoff) | `GET /api/cluster/info`'s `timer_runtime_contract` manifest, the public scenario manifest at `static/platform-conformance/timer-runtime-scenarios.json`, and `scripts/conformance/timers-published-artifacts.sh`, which proves normal sleep completion, worker restart while sleeping, server restart while sleeping, replay after timer fire, concurrent timers with distinct deadlines, cancellation while waiting, and operator-visible waiting state from the published server image | stable |
@@ -42,10 +42,10 @@ categories and runtime contracts:
 | `worker_versioning_runtime_contract` (server side) | `GET /api/cluster/info`'s `worker_versioning_runtime_contract` manifest, the public scenario manifest at `static/platform-conformance/worker-versioning-runtime-scenarios.json`, `scripts/conformance/worker-versioning-published-artifacts.sh`, worker registration/build-id rollout APIs, workflow start pinning, compatible polling, history/visibility pin surfaces, and CLI/Waterline operator visibility | stable |
 | `workflow_lifecycle_contract` (server side handoff) | `GET /api/cluster/info`'s `workflow_lifecycle_contract` manifest and the public scenario manifest at `static/platform-conformance/workflow-lifecycle-scenarios.json`, which require published-artifact provenance, lifecycle cell outcomes, findings, explicit source policy, and explicit refusal of local product source checkout pass evidence | stable |
 | `workflow_update_runtime_contract` (server side handoff) | `GET /api/cluster/info`'s `workflow_update_runtime_contract` manifest, the public scenario manifest at `static/platform-conformance/workflow-update-runtime-scenarios.json`, and `scripts/conformance/workflow-updates-published-artifacts.sh`, which executes focused published-server workflow update cells, PHP and Python SDK shards, and the official CLI plus Waterline operator diagnostics shard | stable |
-| `migration_runtime_contract` (server side) | `GET /api/cluster/info`'s `migration_runtime_contract` manifest, the public scenario manifest at `static/platform-conformance/migration-runtime-scenarios.json`, and the host-runner handoff requirements for full published-artifact v1-to-v2 upgrade evidence | stable |
+| `migration_runtime_contract` (server side) | `GET /api/cluster/info`'s `migration_runtime_contract` manifest, the public scenario manifest at `static/platform-conformance/migration-runtime-scenarios.json`, the host-runner handoff requirements for full published-artifact v1-to-v2 upgrade evidence, and `scripts/conformance/native-sdk-published-artifacts.sh --scope migration` for the two paths onto native (PHP 2.x takeover and native schema-upgrade) | stable |
 | `prerelease_readiness_contract` (server side handoff) | `GET /api/cluster/info`'s `prerelease_readiness_contract` manifest and the public scenario manifest at `static/platform-conformance/prerelease-readiness-scenarios.json`, which define the full published-artifact 2.0 readiness matrix for installability, Workflow and Waterline feature completeness, migration, API stability, configuration, documentation, quickstart completion, and cross-component coupling | stable |
 | `namespace_runtime_contract` (server side) | the public scenario manifest at `static/platform-conformance/namespace-runtime-scenarios.json`, `GET /api/cluster/info`'s `namespace_runtime_contract` manifest, `scripts/conformance/namespaces-published-artifacts.sh`, plus namespace, workflow, worker, schedule, search-attribute, Nexus, and operator routes documented in the protocol catalog | stable |
-| `nexus_runtime_contract` (server side handoff) | `GET /api/cluster/info`'s `nexus_contract.host_runner_contract`, `docs/contracts/nexus.md`, and `scripts/conformance/nexus-published-artifacts.sh`, which is the host-runner handoff for published-artifact Nexus retry, replay, cancellation, cross-language, authorization, and history evidence | stable |
+| `nexus_runtime_contract` (server side handoff) | `GET /api/cluster/info`'s `nexus_contract.host_runner_contract`, `docs/contracts/nexus.md`, and `scripts/conformance/native-sdk-published-artifacts.sh --scope nexus`, which drives the native service-call surface through the published PHP and Python SDK clients. The PHP-stack `nexus-published-artifacts.sh` handoff was retired in Server #1727 | stable |
 | `single_region_failover_contract` (server side handoff) | `docker-compose.failover-rehearsal.yml` and `scripts/conformance/single-region-failover-published-artifacts.sh`, which produce exact-image Native single-region recovery evidence without local product runtime. Native publishes no `single_region_failover_contract` in cluster info; the runner owns the run-status table and verifies the configured lease from a claim | stable |
 | `failure_repair_actionability` | `docs/contracts/external-task-result.md`, `docs/contracts/replay-verification.md`, plus the artifact objects published from `GET /api/cluster/info`'s `worker_protocol.external_task_result_contract.fixtures` | stable |
 
@@ -72,7 +72,64 @@ mixed-cohort runner, `skew-published-artifacts.sh` (which now requires
 fixture worker's heartbeat and leases with the registration token its
 registration returned),
 `single-region-failover-published-artifacts.sh`,
-`timeout-cleanup/` and the PHP SDK runners against a native Server.
+`timeout-cleanup/`, `native-sdk-published-artifacts.sh` (below) and the PHP SDK
+runners against a native Server.
+
+### Native published SDK runner
+
+`scripts/conformance/native-sdk-published-artifacts.sh --scope SCOPE
+--result-dir DIR` replaces the retired signals/queries, Nexus SDK caller and
+migration runners on a native Server (Server #1741). It starts the published
+native image by digest and drives it only through the published PHP SDK
+(Packagist) and Python SDK (PyPI). Raw HTTP is used only for catalog setup,
+history reads and malformed-body requests. The `Published native SDK coverage`
+workflow (`.github/workflows/published-native-sdk.yml`) runs every scope. Each
+scope writes `<scope>-result.json` (schema
+`durable-workflow.server.native-sdk-published-artifacts.result`), with one
+record per check and the exact artifact versions, and exits non-zero on any
+failed check.
+
+- `signals-queries`: PHP and Python SDK workers, each driven by both SDK
+  clients. It covers ordered delivery from two clients, cross-client queries,
+  signals accepted while no worker runs, and a cold replacement worker that
+  replays history and answers the query. Undeclared signals, mistyped signal
+  arguments, undeclared queries and an unparseable body are all refused and
+  leave no history. It then completes the original run, refuses a signal to
+  the completed run, and checks that queries on the completed run return the
+  final state. The Rust worker and client directions, and queries after
+  SIGKILL in all nine PHP/Python/Rust directions, are covered by
+  durable-workflow/.github `conformance/polyglot/scripts/sdk-updates.sh` on a
+  native Server.
+- `nexus`: the PHP and Python SDK service-call clients against the native
+  catalog. It covers catalog reads, admission, idempotent replay of one call
+  from the other SDK, describe, durable cancellation, and a call that fails
+  `timed_out` past its operation deadline. Native's current boundary is
+  checked explicitly. Workflow-bound handlers are refused 501
+  `rust_capability_not_implemented`. Authored caller workflows get no service
+  call: the PHP SDK refuses locally (`service_operations_unavailable`), and
+  native refuses the Python SDK's command (`unsupported_workflow_command`).
+  Native authored Nexus support is Server #1746. Rust-involving Nexus
+  directions are covered by the Rust SDK's `tests/nexus/run.sh`.
+- `migration`: in-flight runs written through both SDKs before an upgrade.
+  Each run has a signal applied, a signal accepted while no worker ran, and a
+  completed run beside it. The scope takes two paths. The first is
+  `upgrade-takeover` of a published PHP 2.11.8 SQLite database, run through
+  prepare, inspect, queue-inspect, fingerprint, a byte-copy backup with a
+  matching fingerprint, and takeover. The second is `schema-upgrade` of a
+  published native 3.3.2 PostgreSQL database (schema 11), after the current
+  release has refused it with `native_schema_upgrade_required`. An upgrade
+  from 3.0.x or 3.1.x blocks workflow polls for up to an hour (Server #1749),
+  so the source moves back to 3.0.5 when that is fixed. After each upgrade, the
+  current SDK workers replay the original runs, apply the pre-upgrade signal,
+  accept more signals and complete each run once. The runner applies the extra
+  signal before it sends `finish`, because a migrated PHP SDK run that gets
+  both in one task fails replay (Server #1750). The completed run's result
+  and history read back unchanged, and a new run completes. After takeover,
+  PHP 2.11.8 refuses the converted database. The v1-to-v2 Workflow package
+  migration cells in `migration-runtime-scenarios.json` belong to the
+  embedded package and are not part of this runner.
+
+Waterline operator visibility of these runs is not part of this runner.
 
 Until Server #1727, the server repo shipped a source-free activity runner at
 `scripts/conformance/activities-published-artifacts.sh`. Host conformance

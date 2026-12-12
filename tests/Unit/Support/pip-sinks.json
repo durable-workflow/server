@@ -287,6 +287,19 @@
       ]
     },
     {
+      "path": "scripts/conformance/native-sdk-published-artifacts.Dockerfile",
+      "line": "&& pip install --no-cache-dir --report /opt/python/install-report.json \"durable-workflow==${PYTHON_SDK_VERSION}\"",
+      "count": 1,
+      "confinement": "Same RUN && chain bootstraps /opt/python (first on PATH) before this install.",
+      "guards": [
+        {
+          "type": "bootstrap",
+          "line": "&& sh /opt/dw-ci/bootstrap-patched-pip.sh /opt/python/venv/bin/python \\",
+          "distance": 1
+        }
+      ]
+    },
+    {
       "path": "tests/Fixtures/UpdateRequestKeyConsumer/compose.yml",
       "line": "/opt/venv/bin/pip install --index-url https://pypi.org/simple --no-cache-dir --quiet durable-workflow==2.6.1",
       "count": 1,
