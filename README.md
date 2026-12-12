@@ -11,7 +11,8 @@ durable workflows. It records workflow state and history, matches tasks to
 workers, fires timers and schedules, manages namespaces, and resumes execution
 after process or infrastructure restarts.
 
-Applications connect through first-party PHP, Python, and Rust SDKs. Workers
+Applications connect through first-party Go (preview), PHP, Python, and Rust
+SDKs. Workers
 run in your application environment and can scale independently from Server.
 
 [Documentation](https://durable-workflow.com/docs/2.0/) | [Sample App](https://github.com/durable-workflow/sample-app) | [CLI](https://github.com/durable-workflow/cli) | [Waterline](https://github.com/durable-workflow/waterline)
