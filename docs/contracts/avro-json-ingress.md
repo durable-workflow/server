@@ -43,7 +43,8 @@ When enabled, the route accepts this body:
   history row.
 - The response is the ordinary signal response. It contains no payload.
 
-Every other route, including selected-run signals, signal-with-start,
+This switch admits no other route. The selected-run signal route has its own
+switch, described below. Every other route, including signal-with-start,
 updates, stream appends and worker completions, keeps its existing parser,
 which refuses the `avro-json` codec.
 
@@ -78,6 +79,7 @@ widens to cover them.
 
 A client treats an absent or malformed member, a `supported` value other than
 literal `true`, or an unknown version as unavailable, and sends binary Avro.
+This applies to every Avro JSON ingress member below.
 Discovery describes the instance that answered. During a rollout or rollback,
 another instance can still refuse with `422 unsupported_payload_codec`. That
 refusal writes nothing, so the client can resend the same signal as binary
@@ -88,3 +90,70 @@ receipt.
 The member describes a request format only. Discovery does not grant
 authority: the signal route still requires an operator or admin credential,
 and the namespace and the `request_id` rules above apply unchanged.
+
+## Selected-run signal admission
+
+`DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED` is a separate Native startup
+setting. It defaults off and accepts the same values as the keyed switch.
+Explicit `true` or `1` admits Avro JSON on one route only:
+`POST /api/workflows/{workflow_id}/runs/{run_id}/signal/{signal_name}`.
+Native refuses invalid values at startup. The two signal switches are
+independent: neither one admits Avro JSON on the other's route.
+
+The body, ordering and refusals are the keyed current-run rules above:
+
+- The caller must authenticate as an operator or admin through the existing
+  route guard. The `none` auth driver gets `403 avro_json_requires_identity`
+  before any conversion.
+- `request_id` is required.
+- `input` must be exactly `codec` and `value`, and the datum is checked
+  against the fixed Value schema and the depth, count and byte limits.
+- Conversion completes before the signal transition, so a refusal writes no
+  receipt, command, signal or history row.
+- The response is the ordinary signal response. It contains no payload.
+
+The existing run gate is unchanged. When `{run_id}` is not the instance's
+current run, the converted request is refused with
+`409 historical_run_command_rejected` and writes nothing.
+
+The typed intent for this route also names the selected run, as it does for
+binary input. A retry on the same route with an equal typed value, whether
+Avro JSON in another member order or the canonical binary, returns the
+original receipt. A changed typed value under the same `request_id` is
+`409 request_id_conflict`. Reusing that `request_id` on the keyed current-run
+route is also `409 request_id_conflict`, because that request names no run.
+Once the key is retained, the receipt is returned before the run gate, so a
+retry after the run continues as new still returns it.
+
+Restart with the switch off to roll back. Stored signals are already binary,
+so no data changes, and a binary retry under the same `request_id` returns
+the original receipt.
+
+### Discovery
+
+With the switch on and authentication enforced, `GET /api/cluster/info`
+publishes this member under `capabilities`:
+
+```json
+{
+  "avro_json_selected_run_signal_input_v1": {
+    "supported": true,
+    "version": 1
+  }
+}
+```
+
+With the switch off, or with the `none` auth driver, the member is absent and
+nothing else in discovery changes. Like the keyed member, it is not part of
+`worker_protocol.server_capabilities` and does not change the worker
+capabilities digest.
+
+Version 1 covers only the selected-run route above, and it never widens.
+`avro_json_signal_input_v1` does not cover this route, and this member does
+not cover the keyed current-run route. A client that wants either route checks
+that route's own member.
+
+The rollout and authority rules of the keyed member apply unchanged. An
+instance without the switch refuses with `422 unsupported_payload_codec` and
+writes nothing, so the client can resend as binary Avro under the same
+`request_id`. Discovery grants no authority.

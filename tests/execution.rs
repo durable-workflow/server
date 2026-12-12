@@ -223,6 +223,8 @@ mod activity_deadlines;
 mod avro_json_activity_poll;
 #[path = "execution/avro_json_signal_input.rs"]
 mod avro_json_signal_input;
+#[path = "execution/avro_json_selected_run_signal_input.rs"]
+mod avro_json_selected_run_signal_input;
 
 #[path = "execution/lock_free_waiting.rs"]
 mod lock_free_waiting;
