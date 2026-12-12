@@ -66,6 +66,16 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.1.1 / Server 3.54.1 (native)
+
+Chart 6.1.1 selects [native Server 3.54.1](../../../../docs/releases/3.54.1.md).
+It uses the same database schema as 3.54.0, so an upgrade from chart 6.1.0
+needs no schema step, and the chart's values are unchanged.
+
+- `schema-upgrade` deletes the workflow poll receipts that Native 3.0.x and
+  3.1.x kept for an hour. Before, every workflow poll after an upgrade from
+  those releases was refused until the last receipt expired (#1749).
+
 ### Chart 6.1.0 / Server 3.54.0 (native)
 
 Chart 6.1.0 selects [native Server 3.54.0](../../../../docs/releases/3.54.0.md).
