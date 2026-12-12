@@ -29,12 +29,11 @@ rust_image="${DW_WV_RUST_IMAGE:-rust@sha256:300ec56abce8cc9448ddea2172747d048ed9
 cleanup() {
   local status=$?
   if [[ "$mode" != --cleanup ]]; then
-    for role in server mysql redis; do
-      docker logs "$resource-$role" > "$result_dir/$role.log" 2>&1 || true
-    done
+    docker logs "$resource-server" > "$result_dir/server.log" 2>&1 || true
   fi
-  docker rm -f -v "$resource-mixed" "$resource-runner" "$resource-server" "$resource-mysql" "$resource-redis" "$resource-node" >/dev/null 2>&1 || true
+  docker rm -f -v "$resource-mixed" "$resource-runner" "$resource-server" "$resource-node" >/dev/null 2>&1 || true
   docker image rm "$resource-mixed:qualification" >/dev/null 2>&1 || true
+  docker volume rm "$resource-database" >/dev/null 2>&1 || true
   docker network rm "$resource" >/dev/null 2>&1 || true
   exit "$status"
 }
@@ -46,28 +45,27 @@ trap 'exit 143' TERM
 docker pull "$DW_SERVER_IMAGE"
 docker inspect "$DW_SERVER_IMAGE" > "$result_dir/server-image.json"
 docker network create "$resource" >/dev/null
-docker run -d --name "$resource-mysql" --network "$resource" \
-  -e MYSQL_DATABASE=durable_workflow -e MYSQL_USER=workflow \
-  -e MYSQL_PASSWORD=workflow -e MYSQL_ROOT_PASSWORD=root \
-  mysql@sha256:679e7e924f38a3cbb62a3d7df32924b83f7321a602d3f9f967c01b3df18495d6 >/dev/null
-docker run -d --name "$resource-redis" --network "$resource" \
-  redis@sha256:0637954999d01b7c9ce9167db2da50656e2590d3b884f1c600c5f63bb6e6773c >/dev/null
+# The native Server on its default SQLite database, which it initializes on
+# first start.
+release_tag="$(docker inspect --format '{{ index .Config.Labels "dev.durable-workflow.release.tag" }}' "$DW_SERVER_IMAGE")"
+if [[ "$release_tag" != "$DW_SERVER_VERSION" || "$release_tag" != 3.* ]]; then
+  printf 'DW_SERVER_IMAGE is release %s, not the native release %s.\n' "${release_tag:-unlabelled}" "$DW_SERVER_VERSION" >&2
+  exit 1
+fi
+printf '{"server":{"version":"%s","image":"%s"}}\n' "$release_tag" "$DW_SERVER_IMAGE" > "$result_dir/server-source-release.json"
+docker volume create "$resource-database" >/dev/null
+docker run -d --init --name "$resource-server" --network "$resource" --volume "$resource-database:/app/database" \
+  -e DW_AUTH_DRIVER=token -e DW_AUTH_TOKEN=dev-token "$DW_SERVER_IMAGE" >/dev/null
+# The image has no curl or python; bash reads /api/ready.
+ready_probe='exec 3<>/dev/tcp/127.0.0.1/8080 && printf "GET /api/ready HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3 && cat <&3'
 for attempt in $(seq 1 60); do
-  if docker exec "$resource-mysql" mysqladmin ping -h 127.0.0.1 -uroot -proot --silent >/dev/null 2>&1; then break; fi
-  if [[ "$attempt" == 60 ]]; then printf '%s\n' 'MySQL readiness deadline expired' >&2; exit 1; fi
+  if response="$(docker exec "$resource-server" bash -c "$ready_probe" 2>/dev/null)" && [[ "$response" == "HTTP/1."?" 200"* ]]; then
+    printf '%s\n' "${response#*$'\r\n\r\n'}" > "$result_dir/readiness.json"
+    break
+  fi
+  if [[ "$attempt" == 60 ]]; then printf '%s\n' 'Native Server readiness deadline expired' >&2; exit 1; fi
   sleep 1
 done
-docker run -d --init --name "$resource-server" --network "$resource" \
-  -e APP_ENV=production -e APP_DEBUG=false -e LOG_CHANNEL=stderr \
-  -e APP_KEY=base64:ZHVyYWJsZS13b3JrZmxvdy1saWZlY3ljbGUta2V5ISE= \
-  -e DB_CONNECTION=mysql -e DB_HOST="$resource-mysql" \
-  -e DB_DATABASE=durable_workflow -e DB_USERNAME=workflow -e DB_PASSWORD=workflow \
-  -e REDIS_HOST="$resource-redis" -e QUEUE_CONNECTION=redis -e CACHE_STORE=redis \
-  -e DW_AUTH_DRIVER=token -e DW_AUTH_TOKEN=dev-token \
-  -e DW_TASK_DISPATCH_MODE=poll -e DW_V2_TASK_DISPATCH_MODE=poll "$DW_SERVER_IMAGE" >/dev/null
-docker cp "$resource-server:/app/resources/release/source-release.json" "$result_dir/server-source-release.json"
-docker exec --user 1000:1000 "$resource-server" server-bootstrap > "$result_dir/bootstrap.log" 2>&1
-docker exec "$resource-server" curl -fsS http://127.0.0.1:8080/api/ready > "$result_dir/readiness.json"
 
 docker create --name "$resource-node" node:22-slim >/dev/null
 docker cp "$resource-node:/usr/local/bin/node" "$result_dir/node"

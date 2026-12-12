@@ -47,7 +47,9 @@ The authoritative machine-readable contract is published from
   published-artifact conformance cells and pass evidence a host runner
   must exercise before Nexus can count as passing product evidence.
 - `host_runner_contract` — the source-free handoff at
-  `scripts/conformance/nexus-published-artifacts.sh`. If a host reaches
+  `scripts/conformance/nexus-published-artifacts.sh`, which started the PHP
+  2.x Server stack and was retired with it in Server #1727; no native
+  published-artifact Nexus runner replaces it yet. If a host reaches
   this handoff but leaves required cells uncovered, the handoff records
   focused `not_covered` findings with `runnerBlocked=false` rather than
   another runner-blocked ledger row.

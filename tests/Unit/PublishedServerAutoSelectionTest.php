@@ -5,19 +5,14 @@ namespace Tests\Unit;
 use PHPUnit\Framework\TestCase;
 
 /**
- * Native releases publish to durableworkflow/server as major version 3
- * (Server #325). A published-artifact runner that picks a server tag on its
- * own must stay on the PHP 2.x line, so a native release never silently
- * becomes the server those runners qualify.
+ * The PHP 2.x Server is retired (Server #1727): a published-artifact runner
+ * that picks a server tag on its own must pick a native 3.x release, so a
+ * retired PHP release never silently becomes the server it qualifies.
  */
 class PublishedServerAutoSelectionTest extends TestCase
 {
     private const RUNNERS = [
-        'scripts/conformance/namespaces-published-artifacts.sh',
-        'scripts/conformance/principal-attribution-published-artifacts.sh',
-        'scripts/conformance/python-published-artifacts.sh',
         'scripts/conformance/replay-published-artifacts.sh',
-        'scripts/conformance/sagas-published-artifacts.sh',
     ];
 
     public function test_every_tag_listing_runner_is_known(): void
@@ -36,29 +31,23 @@ class PublishedServerAutoSelectionTest extends TestCase
         $known = self::RUNNERS;
         sort($known);
 
-        $this->assertSame($known, $listing, 'a runner that lists durableworkflow/server tags must restrict its choice to the PHP line');
+        $this->assertSame($known, $listing, 'a runner that lists durableworkflow/server tags must restrict its choice to the native line');
     }
 
-    public function test_python_runners_choose_only_php_2_tags(): void
+    public function test_python_runners_choose_only_native_3_tags(): void
     {
         foreach (self::RUNNERS as $runner) {
             $source = (string) file_get_contents($this->root().'/'.$runner);
             $this->assertMatchesRegularExpression(
-                '/(?:is_exact_server_patch_tag|exact_server_tag)\([^\n]*\)\s+and\s+[^\n]*\.startswith\("2\."\)/',
+                '/(?:is_exact_server_patch_tag|exact_server_tag)\([^\n]*\)\s+and\s+[^\n]*\.startswith\("3\."\)/',
                 $source,
-                "$runner must restrict automatic server selection to 2.x",
+                "$runner must restrict automatic server selection to 3.x",
             );
-        }
-    }
-
-    public function test_migration_runner_pins_each_server_line_below_native(): void
-    {
-        $source = (string) file_get_contents($this->root().'/scripts/conformance/migration-published-artifacts.mjs');
-        preg_match_all("/latestDockerHubTag\\('durableworkflow\\/server',\\s*([^)]*)\\)/", $source, $calls);
-
-        $this->assertNotEmpty($calls[1]);
-        foreach ($calls[1] as $pattern) {
-            $this->assertMatchesRegularExpression('/^\/\^v\?[12]\\\\\.\/$/', trim($pattern));
+            $this->assertDoesNotMatchRegularExpression(
+                '/\.startswith\("2\."\)/',
+                $source,
+                "$runner must not select a PHP 2.x server",
+            );
         }
     }
 

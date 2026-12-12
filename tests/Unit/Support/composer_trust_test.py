@@ -69,8 +69,6 @@ GUARDS = {
     "pinned-stage": sink_guards.GuardType(re.compile(r"^\s*FROM\s"), -1, contains=PINNED_COMPOSER),
     # COMPOSER_CAFILE (with an empty COMPOSER_CAPATH) set before the request.
     "checked-ca": sink_guards.GuardType(re.compile(r"COMPOSER_CAFILE"), -1),
-    # composer-trust-guard.sh refuses an affected store first.
-    "trust-guard": sink_guards.GuardType(re.compile(r"composer-trust-guard\.sh"), -1),
     # This repository's Server image, whose stores server-verify-trust checks.
     "server-verify": sink_guards.GuardType(re.compile(r"server-verify-trust"), -1),
     "server-base-build": sink_guards.GuardType(re.compile(r"docker build --target base "), -1),
@@ -122,9 +120,9 @@ class ComposerInventoryTest(unittest.TestCase):
     def test_removing_a_guard_fails_although_the_sink_is_unchanged(self) -> None:
         work = Path(tempfile.mkdtemp(prefix="dw-composer-guards-"))
         self.addCleanup(shutil.rmtree, work, ignore_errors=True)
-        relative = "scripts/conformance/activities-published-artifacts.sh"
+        relative = "scripts/conformance/worker-versioning-mixed.Dockerfile"
         source = (ROOT / relative).read_text().split("\n")
-        guard = next(i for i, line in enumerate(source) if GUARDS["trust-guard"].pattern.search(line))
+        guard = next(i for i, line in enumerate(source) if GUARDS["checked-ca"].pattern.search(line))
         (work / relative).parent.mkdir(parents=True)
         (work / relative).write_text("\n".join(source))
 
@@ -134,7 +132,7 @@ class ComposerInventoryTest(unittest.TestCase):
 
         self.assertEqual([], unreviewed_sinks(work, self.entries)[0])
         problems = self.guard_problems(work, [relative])
-        self.assertTrue(any("composer install" in problem for problem in problems), problems)
+        self.assertTrue(any("composer require" in problem for problem in problems), problems)
 
     def test_a_pinned_stage_guard_must_name_the_pinned_image(self) -> None:
         work = Path(tempfile.mkdtemp(prefix="dw-composer-stage-"))

@@ -54,7 +54,23 @@ runtime, observer, and documentation behavior in the `cli`, `sdk-python`,
 `workflow`, and `durable-workflow.github.io` repositories. The harness
 loads those companion fixtures alongside the server-owned manifests.
 
-The server repo ships a source-free activity runner at
+### Retired PHP-stack host runners
+
+Server #1727 retired the PHP 2.x Server, and with it the host runners that
+started that stack: activities, child workflows, heartbeats, migration,
+namespaces, Nexus, principal attribution, the Python SDK parity runner, sagas,
+schedules, signals/queries, skew, timers, workflow updates, worker versioning
+(PHP stack) and the workflow lifecycle host runner. Their scripts are no longer
+in `scripts/conformance/`. The native Server does not publish the matching
+`/api/cluster/info` manifests (it reports them as `false` capabilities), and the
+public scenario manifests under `static/platform-conformance/` remain as the
+scenario definitions, with their historical runner paths. The paragraphs below
+describe those handoffs as they were. Native published-artifact evidence comes
+from `replay-published-artifacts.sh`, the `worker-versioning-rust-*` Rust and
+mixed-cohort runner, `single-region-failover-published-artifacts.sh`,
+`timeout-cleanup/` and the PHP SDK runners against a native Server.
+
+Until Server #1727, the server repo shipped a source-free activity runner at
 `scripts/conformance/activities-published-artifacts.sh`. Host conformance
 runners can discover that handoff from `GET /api/cluster/info` under
 `activity_runtime_contract.host_runner_contract` and invoke it against the
@@ -71,7 +87,7 @@ has not executed a required cell, the result records `not_covered` with a
 failures, stale artifact tuples, runner gaps, and pipeline churn use their own
 classifications instead of being collapsed into a generic non-pass row.
 
-The server repo also ships a source-free signals/queries runner at
+Until Server #1727, the server repo also shipped a source-free signals/queries runner at
 `scripts/conformance/signals-queries-published-artifacts.sh`. Host
 conformance runners can discover that handoff from `GET /api/cluster/info`
 under `signal_query_runtime_contract.host_runner_contract` and invoke it
@@ -97,7 +113,7 @@ failures route to the owning surface through the manifest's `finding_policy`;
 coverage gaps route to the conformance harness instead of being counted as
 product passes.
 
-The server repo ships a source-free timer handoff at
+Until Server #1727, the server repo shipped a source-free timer handoff at
 `scripts/conformance/timers-published-artifacts.sh`. Host conformance runners
 can discover that handoff from `GET /api/cluster/info` under
 `timer_runtime_contract.host_runner_contract` and invoke it from the pinned
@@ -128,7 +144,7 @@ post-cancel. The operator-visible shard records `status=waiting`,
 deadline observed before wake-up. The record names the exact public artifact
 sources and states that a local product source checkout is not pass evidence.
 
-The server image also ships a source-free host workflow lifecycle runner at
+Until Server #1727, the server image also shipped a source-free host workflow lifecycle runner at
 `scripts/conformance/workflow-lifecycle-host-published-artifacts.sh`. Host
 conformance runners can discover that runner from `GET /api/cluster/info`
 under `workflow_lifecycle_contract.host_runner_contract`, extract it from the
@@ -183,7 +199,7 @@ documented typed refusal evidence. A pass is recorded only when every required
 published-artifact cell passes and no local product source checkout is used as
 pass evidence.
 
-The server repo also ships the workflow updates handoff at
+Until Server #1727, the server repo also shipped the workflow updates handoff at
 `scripts/conformance/workflow-updates-published-artifacts.sh`. Host conformance
 runners can discover the contract from `GET /api/cluster/info` under
 `workflow_update_runtime_contract`. The current handoff includes a focused
@@ -204,7 +220,7 @@ acceptance criteria. Local product source
 checkouts, branch source, and local vendor trees cannot count as passing
 workflow-update evidence.
 
-The server repo also ships a source-free saga runner at
+Until Server #1727, the server repo also shipped a source-free saga runner at
 `scripts/conformance/sagas-published-artifacts.sh`. Host conformance
 runners can discover that handoff from `GET /api/cluster/info` under
 `saga_runtime_contract.host_runner_contract` and invoke it to exercise
@@ -235,7 +251,7 @@ focused product finding routing. If a host reaches the handoff but omits a
 required cell, the result is `not_covered` with a conformance-runner finding and
 `runnerBlocked=false` instead of a smoke-only pass.
 
-The server repo also ships a source-free principal-attribution runner at
+Until Server #1727, the server repo also shipped a source-free principal-attribution runner at
 `scripts/conformance/principal-attribution-published-artifacts.sh`. Host
 conformance runners can discover that handoff from `GET /api/cluster/info`
 under `principal_attribution_contract.host_runner_contract` and invoke it
@@ -250,7 +266,7 @@ authenticated operations through the published Python client and the published
 principal samples with equivalent raw HTTP operations. Any missing public
 surface is non-passing unless it links a focused root-cause finding.
 
-The server repo also ships a source-free namespace runner at
+Until Server #1727, the server repo also shipped a source-free namespace runner at
 `scripts/conformance/namespaces-published-artifacts.sh`. Host conformance
 runners can discover that handoff from `GET /api/cluster/info` under
 `namespace_runtime_contract.host_runner_contract` and invoke it against the
@@ -273,7 +289,7 @@ required or expected shard is absent or cannot be executed, the result remains
 non-passing and carries a focused surface finding instead of silently treating
 the cell as covered.
 
-The server repo also ships a source-free Nexus runner at
+Until Server #1727, the server repo also shipped a source-free Nexus runner at
 `scripts/conformance/nexus-published-artifacts.sh`. Host conformance
 runners can discover that handoff from `GET /api/cluster/info` under
 `nexus_contract.host_runner_contract` and invoke it against the current
@@ -301,7 +317,7 @@ per-artifact host resolution evidence showing that each exact source under
 test was downloadable from the public release channel before the scenario can
 count as passing published-artifact evidence.
 
-The server repo also ships a source-free Python SDK parity runner at
+Until Server #1727, the server repo also shipped a source-free Python SDK parity runner at
 `scripts/conformance/python-published-artifacts.sh`. Host conformance
 runners can discover that handoff from `GET /api/cluster/info` under
 `python_sdk_parity_contract.host_runner_contract` and invoke it against the
