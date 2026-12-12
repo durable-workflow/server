@@ -16,7 +16,7 @@ Six PHP workers and the client each have one CPU. Budget roughly 45 minutes
 for the full cohort on a comparable machine.
 
 ```sh
-bash benchmarks/server-port/continuation-v2/run.sh /path/to/new/results
+bash benchmarks/continuation-v2/run.sh /path/to/new/results
 ```
 
 Add `--smoke` to exercise every combination once with six batch workflows and
@@ -37,9 +37,9 @@ and host runtime. In `cohort/`, each case retains the wall interval between the
 first recorded create and last recorded close, per-workflow latencies, CPU
 deltas, SQL and COMMIT deltas from the Server's MySQL account and its `statement/sql` counters,
 and continuation receipt counts. `summary.md` reports medians and ranges and evaluates the
-criteria in the [continuation contract](../../../docs/contracts/activity-workflow-continuation-v2.md#benchmark).
+criteria in the [continuation contract](../../docs/contracts/activity-workflow-continuation-v2.md#benchmark).
 An analysis with overlapping loaded wall-time ranges or a slower sequential
 median reports that result alongside the evidence.
 
 Recreate the report from retained cell files with
-`python3 benchmarks/server-port/continuation-v2/summarize.py /path/to/results/cohort`.
+`python3 benchmarks/continuation-v2/summarize.py /path/to/results/cohort`.

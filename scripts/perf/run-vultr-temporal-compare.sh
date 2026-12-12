@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # docker-workflow-isolation: transitive-scripts-run-remotely
 #
-# Controller for the Temporal comparison race (Server #1081), following
-# run-vultr-soak.sh: it creates a private VPC and a disposable target/driver
-# VM pair, runs scripts/perf/temporal_compare.py on the driver, copies the
+# Controller for the Temporal comparison race (Server #1081): it creates a
+# private VPC and a disposable target/driver VM pair, runs scripts/perf/temporal_compare.py on the driver, copies the
 # results to build/temporal-compare and deletes everything in its exit trap,
 # verifying absence through the API.
 #

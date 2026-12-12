@@ -1028,7 +1028,7 @@ class ControllerTest(unittest.TestCase):
             root = Path(directory)
             scripts = root / "scripts/perf"
             scripts.mkdir(parents=True)
-            for name in (CONTROLLER.name, "temporal_compare.py", "server_soak.py"):
+            for name in (CONTROLLER.name, "temporal_compare.py", "perf_common.py"):
                 shutil.copyfile(CONTROLLER.parent / name, scripts / name)
             mistaken_worker = root / "benchmarks/temporal-compare/workers/sdk-php-v2"
             mistaken_worker.mkdir(parents=True)

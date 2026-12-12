@@ -7,8 +7,6 @@ on:
       - ".github/workflows/server-perf.yml"
       - ".github/workflows/capacity-schema-publication.yml"
       - "Dockerfile.native"
-      - "docker-compose.php.yml"
-      - "tests/Fixtures/ServerParityBaselines/php-2.11.8.json"
       - "benchmarks/capacity/**"
       - "benchmarks/temporal-compare/**"
       - ".github/workflows/temporal-compare.yml"
@@ -16,14 +14,11 @@ on:
       - "src/runtime/http_request_metrics.rs"
       - "scripts/perf/**"
       - "scripts/ci/pull-images.sh"
-      - "scripts/ci/published-php-server-reference.sh"
       - "scripts/benchmark/**"
-      - "tests/Unit/ServerPerfHarnessContractTest.php"
-      - "tests/Unit/Support/server_soak_test.py"
-      - "tests/Unit/Support/vultr_soak_cleanup_test.py"
       - "tests/Unit/Support/capacity_benchmark_test.py"
-      - "tests/Unit/Support/matched_port_identity_test.py"
-      - "tests/Unit/Support/small_host_summary_test.py"
+      - "tests/Unit/Support/native_perf_smoke_test.py"
+      - "docker-compose.published.yml"
+      - "scripts/ci/select-published-compose-image.sh"
       - "tests/Unit/Support/temporal_compare_test.py"
   push:
     branches: [main]
@@ -31,8 +26,6 @@ on:
       - ".github/workflows/server-perf.yml"
       - ".github/workflows/capacity-schema-publication.yml"
       - "Dockerfile.native"
-      - "docker-compose.php.yml"
-      - "tests/Fixtures/ServerParityBaselines/php-2.11.8.json"
       - "benchmarks/capacity/**"
       - "benchmarks/temporal-compare/**"
       - ".github/workflows/temporal-compare.yml"
@@ -40,16 +33,17 @@ on:
       - "src/runtime/http_request_metrics.rs"
       - "scripts/perf/**"
       - "scripts/ci/pull-images.sh"
-      - "scripts/ci/published-php-server-reference.sh"
       - "scripts/benchmark/**"
-      - "tests/Unit/ServerPerfHarnessContractTest.php"
-      - "tests/Unit/Support/server_soak_test.py"
-      - "tests/Unit/Support/vultr_soak_cleanup_test.py"
       - "tests/Unit/Support/capacity_benchmark_test.py"
-      - "tests/Unit/Support/matched_port_identity_test.py"
-      - "tests/Unit/Support/small_host_summary_test.py"
+      - "tests/Unit/Support/native_perf_smoke_test.py"
+      - "scripts/ci/select-published-compose-image.sh"
       - "tests/Unit/Support/temporal_compare_test.py"
   workflow_dispatch:
+    inputs:
+      server_image:
+        description: "Native image for the bounded-growth smoke instead of docker-compose.published.yml's default"
+        required: false
+        default: ""
 permissions:
   contents: read
 
@@ -91,10 +85,8 @@ jobs:
 
       - name: Run perf harness result-gate tests
         run: |
-          python3 -m py_compile scripts/perf/server_soak.py scripts/perf/temporal_compare.py tests/Unit/Support/temporal_compare_test.py scripts/benchmark/capacity_suite.py scripts/benchmark/capacity_schema_publication.py scripts/benchmark/capacity_matrix.py tests/Unit/Support/server_soak_test.py tests/Unit/Support/capacity_benchmark_test.py benchmarks/capacity/v1/bindings/python/capacity_adapter.py benchmarks/capacity/v1/collectors/local-docker/local_docker_collector.py
-          python3 -m unittest tests/Unit/Support/server_soak_test.py
-          python3 -m unittest tests/Unit/Support/vultr_soak_cleanup_test.py
-          python3 -m unittest tests/Unit/Support/small_host_summary_test.py
+          python3 -m py_compile scripts/perf/perf_common.py scripts/perf/native_perf_smoke.py scripts/perf/temporal_compare.py tests/Unit/Support/temporal_compare_test.py scripts/benchmark/capacity_suite.py scripts/benchmark/capacity_schema_publication.py scripts/benchmark/capacity_matrix.py tests/Unit/Support/native_perf_smoke_test.py tests/Unit/Support/capacity_benchmark_test.py benchmarks/capacity/v1/bindings/python/capacity_adapter.py benchmarks/capacity/v1/collectors/local-docker/local_docker_collector.py
+          python3 -m unittest tests/Unit/Support/native_perf_smoke_test.py
 
       - name: Compile exact first-party capacity adapters
         run: |
@@ -125,7 +117,6 @@ jobs:
 
       - name: Qualify capacity benchmark contract and bounded reference cell
         run: |
-          python3 -m unittest tests/Unit/Support/matched_port_identity_test.py
           python3 -m unittest tests/Unit/Support/capacity_benchmark_test.py
           python3 scripts/benchmark/capacity_suite.py validate
           python3 scripts/benchmark/capacity_matrix.py dry-run \
@@ -144,65 +135,52 @@ jobs:
             down --volumes --remove-orphans >/dev/null 2>&1 || true
 
   smoke:
-    name: Polling cache bounded-growth smoke
+    name: Native bounded-growth smoke
     runs-on: ubuntu-latest
     if: ${{ github.server_url == 'https://github.com' }}
-    timeout-minutes: 45
+    timeout-minutes: 30
+    env:
+      DW_PERF_COMPOSE_PROJECT: server-perf-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+      # run-native-perf-smoke.sh publishes the server on a Docker-assigned loopback port.
+      SERVER_PORT: "0"
 
     steps:
       - name: Checkout server
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c  # v4
-
-      - name: Run short perf smoke
+      - name: Select the Native image
         env:
-          DW_PERF_DURATION_SECONDS: "120"
-          DW_PERF_CONCURRENCY: "8"
-          DW_PERF_NAMESPACES: "4"
-          DW_PERF_TASK_QUEUES: "8"
-          DW_PERF_WORKFLOW_RUNS: "1000"
-          DW_PERF_START_CONCURRENCY: "8"
-          # Spread the 1,000 synthetic starts over 100 seconds. This keeps the
-          # cache-growth coverage while leaving CPU headroom for readiness.
-          DW_PERF_WORKFLOW_START_INTERVAL_MS: "100"
-          DW_PERF_MIN_WORKFLOW_COMPLETION_RATIO: "0.98"
-          DW_PERF_HEALTH_INTERVAL_SECONDS: "0.5"
-          DW_PERF_MAX_HEALTH_LATENCY_SECONDS: "3"
-          DW_PERF_READINESS_DIAGNOSTICS: "1"
-          DW_PERF_CONTROL_PLANE_INTERVAL_SECONDS: "5"
-          DW_PERF_MYSQL_LOCK_DIAGNOSTICS: "1"
-          DW_PERF_MAX_CONTROL_PLANE_LATENCY_SECONDS: "5"
-          DW_PERF_MAX_SERVER_MEMORY_MB: "768"
-          # 1,000 leased starts retain 2,000 binding/result keys. Leave 1,072
-          # keys for empty/in-flight polls and the independent SDK canary.
-          # The total-cache ceiling and zero-after-expiry checks remain below.
-          DW_PERF_MAX_POLLING_KEYS: "3072"
-          DW_PERF_MAX_FINAL_POLLING_KEYS: "0"
-          DW_PERF_MAX_SERVER_CACHE_KEYS: "4096"
-          # Recovery keys are per task ID, not bounded by the five-task scan
-          # limit per poll. Allow the 1,000 synthetic starts plus SDK canary;
-          # total keys and zero-after-drain remain independently enforced.
-          DW_PERF_MIN_SAMPLE_COVERAGE: "0.75"
-          DW_PERF_MAX_SERVER_CACHE_KEYS_BY_POLICY: '{"worker_poll_diagnostics":0,"polling_cache_availability_probe":0,"workflow_task_poll_requests":3072,"activity_task_poll_requests":512,"query_task_poll_requests":512,"sqlite_worker_poll_claim_gate":1,"long_poll_signals":2048,"workflow_query_tasks":64,"task_queue_admission_locks":128,"task_queue_dispatch_counters":128,"namespace_request_admission":128,"shared_service_boundary_admission":128,"namespace_durable_state_quota_rejections":128,"runtime_external_payload_quota_rejections":128,"workflow_task_expired_lease_recovery":1536,"history_retention_inline":64,"stream_retention_inline":64,"worker_compatibility_heartbeat":64,"readiness_probe":16}'
-          DW_PERF_MAX_FINAL_SERVER_CACHE_KEYS_BY_POLICY: '{"worker_poll_diagnostics":0,"polling_cache_availability_probe":0,"workflow_task_poll_requests":0,"activity_task_poll_requests":0,"query_task_poll_requests":0,"sqlite_worker_poll_claim_gate":0,"long_poll_signals":0,"workflow_query_tasks":0,"task_queue_admission_locks":0,"task_queue_dispatch_counters":0,"namespace_request_admission":0,"shared_service_boundary_admission":0,"namespace_durable_state_quota_rejections":0,"runtime_external_payload_quota_rejections":0,"workflow_task_expired_lease_recovery":0,"history_retention_inline":0,"stream_retention_inline":0,"worker_compatibility_heartbeat":0,"readiness_probe":0}'
-          DW_PERF_COMPOSE_PROJECT: server-perf-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
-          RUNNER_ENVIRONMENT: "github-hosted"
-        if: ${{ always() && success() }}
-        run: scripts/perf/run-server-soak.sh
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_SERVER_IMAGE: ${{ inputs.server_image }}
+        run: scripts/ci/select-published-compose-image.sh
+
+      # 1,000 workflows over 8 task queues in 4 namespaces, one long-polling
+      # worker per queue. The server must complete 98% of them, answer
+      # /api/health within 3 s, and stay under 128 MiB, including after the
+      # workload drains.
+      - name: Run the bounded-growth smoke
+        run: >-
+          scripts/perf/run-native-perf-smoke.sh
+          --workflows 1000 --namespaces 4 --task-queues 8 --start-concurrency 8
+          --min-completion-ratio 0.98 --max-health-latency-seconds 3 --max-server-memory-mb 128
+
+      - name: Summarize the smoke
+        if: always()
+        run: |
+          if [ -f build/perf/summary.md ]; then
+            cat build/perf/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Clean up perf Docker resources
         if: always()
-        env:
-          DW_PERF_COMPOSE_PROJECT: server-perf-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
         run: |
-          docker rm -f "${DW_PERF_COMPOSE_PROJECT}-prometheus" "${DW_PERF_COMPOSE_PROJECT}-php-metadata" >/dev/null 2>&1 || true
-          docker compose -p "$DW_PERF_COMPOSE_PROJECT" -f docker-compose.php.yml \
-            down -v --remove-orphans >/dev/null 2>&1 || true
+          DW_SERVER_IMAGE=unused DW_AUTH_TOKEN=unused docker compose -p "$DW_PERF_COMPOSE_PROJECT" \
+            -f docker-compose.published.yml down -v --remove-orphans >/dev/null 2>&1 || true
 
       - name: Upload perf artifacts
-        if: always() && github.server_url == 'https://github.com'
+        if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
         with:
           name: server-perf-smoke
@@ -227,7 +205,7 @@ jobs:
           test "$CONTRACT_RESULT" = success
           if [[ "$ACTIONS_SERVER_URL" == "https://github.com" ]]; then
             test "$SMOKE_RESULT" = success
-            echo "Complete GitHub polling-cache qualification succeeded."
+            echo "Complete GitHub bounded-growth qualification succeeded."
           else
             test "$SMOKE_RESULT" = skipped
             echo "Focused bounded-growth contract qualification succeeded."
