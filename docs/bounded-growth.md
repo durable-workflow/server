@@ -6,8 +6,7 @@ last-observation value per namespace and task queue. Each value expires after
 task indexes, and the observation is not task authority.
 
 The server owns a few cache-backed coordination surfaces, SQL recovery scans,
-JSON metric surfaces, conformance evidence fields, and the perf harness metrics
-that can be remote-written during soaks.
+JSON metric surfaces and conformance evidence fields.
 Each surface must declare a bounded-growth policy in
 `config/dw-bounded-growth.php` before it ships. The policy is intentionally
 machine-readable so tests can fail when new cache prefixes or `dw_*` metrics are
@@ -169,16 +168,6 @@ retention bound.
 | `dw_task_queue_runtime_state` | `GET /api/system/prometheus-metrics` | `namespace` is request-scoped rather than a label. `task_queue` series are limited by `server.metrics.prometheus_task_queue_series_limit`, default 100 and hard-clamped to 500. Scrape-time discovery reads at most `limit + 1` queue label sets, aggregation scans only active or last-minute task rows for reported queues, and `cardinality.series_limits.task_queues` reports exact counts until the cap is exceeded, then lower bounds. |
 | `dw_http_request_duration_seconds` | `GET /metrics` with an instance-wide credential and the default namespace | Process-local histogram with at most 512 exact route, status and kind combinations and one overflow per kind. Route values come from the router's templates. Unmatched requests use a fixed label. |
 | `dw_server_image` | Activities conformance `published_artifact_worker_execution` evidence | No labels; single evidence field per published server artifact execution entry. The value stays scoped to the conformance evidence payload and is matched against the pinned server image source. |
-| `dw_perf_requests_total` | Perf harness `/metrics`; optional remote_write | The only label is `status`, produced from HTTP response codes and load-generator exception buckets, so the series set is finite. |
-| `dw_perf_errors_total` | Perf harness `/metrics`; optional remote_write | No labels; single counter series per soak run. |
-| `dw_perf_latency_seconds_average` | Perf harness `/metrics`; optional remote_write | No labels; single gauge series per soak run. |
-| `dw_perf_server_memory_bytes` | Perf harness `/metrics`; optional remote_write | No labels; single gauge series per soak run. |
-| `dw_perf_redis_memory_bytes` | Perf harness `/metrics`; optional remote_write | No labels; single gauge series per soak run. |
-| `dw_perf_redis_polling_keys` | Perf harness `/metrics`; optional remote_write | No labels; single gauge series per soak run. |
-| `dw_perf_redis_server_keys` | Perf harness `/metrics`; optional remote_write | No labels; single gauge series per soak run. Counts all Redis keys in the server-owned `server:*` cache namespace, not only the workflow-task polling subset. |
-| `dw_perf_redis_server_keys_by_policy` | Perf harness `/metrics`; optional remote_write | The only label is `policy`, fixed to the reviewed `cache_keys` inventory in `config/dw-bounded-growth.php`. |
-| `dw_perf_redis_db_keys` | Perf harness `/metrics`; optional remote_write | No labels; single gauge series per soak run. |
-| `dw_perf_assertion_failed` | Perf harness `/metrics`; optional remote_write | No labels; single gauge series per soak run. |
 
 ## Enforcement
 
@@ -201,72 +190,13 @@ retention bound.
 - policy owners must resolve to an autoloadable class or repo-relative file;
 - this document must mention every declared policy ID, cache prefix, and metric.
 
-This is not a replacement for long-running soak evidence. It is the repository
+This is not a replacement for measured evidence. It is the repository
 gate that keeps future cache and metric additions reviewable before they can
 become an operator memory or cardinality problem.
 
-## Soak Evidence
+## Perf Evidence
 
-The perf harness writes `summary.json`, `samples.jsonl`, `metrics.prom`, and
-service logs under `build/perf/`. A trusted bounded-growth run must include:
-
-- enough periodic samples to cover at least `DW_PERF_MIN_SAMPLE_COVERAGE`
-  (default 80%) of the configured duration/sample-interval window; the final
-  post-drain sample is reported separately and does not count toward coverage;
-- the maximum server memory, Redis key counts, server-owned `server:*` cache
-  key counts, per-policy server cache key counts, final drain counts, and, for
-  runs of at least 10 minutes, the post-warmup memory slope when a slope limit
-  is configured;
-- `sampling_health` showing every compose-backed Docker, Redis, and MySQL
-  sample was collected successfully; missing resource samples fail the run
-  instead of being recorded as zero-count evidence;
-- GitHub/runner provenance in `summary.json` (`GITHUB_SHA`, `GITHUB_RUN_ID`,
-  `GITHUB_EVENT_NAME`, runner name/OS/arch/environment, Compose project, and
-  the tested base URL when present);
-- a checked-out git SHA that matches `GITHUB_SHA`, so a trusted artifact cannot
-  claim evidence for one commit while running another checkout;
-- the SHA-256 digest of `config/dw-bounded-growth.php` so the artifact can be
-  tied back to the policy that was active for the run;
-- a clean tracked working tree, recorded as `tracked_working_tree_clean`, so a
-  trusted artifact cannot come from uncommitted source or policy edits that were
-  never reviewed in git.
-
-If `periodic_sample_count` falls below `minimum_trusted_samples`, the harness
-marks the run failed instead of uploading an incomplete artifact as passing
-evidence.
-
-`summary.json` includes both aggregate server cache keys and
-`max_server_cache_keys_by_policy` / `final_server_cache_keys_by_policy`. Those
-per-policy maps mirror the `cache_keys` inventory so a long soak can show which
-bounded cache family produced growth instead of only reporting a total
-`server:*` count. The same finite per-policy inventory is exposed as
-`dw_perf_redis_server_keys_by_policy{policy="..."}` for optional remote-write
-alerting.
-
-`summary.json` also includes `evidence.trust` with the
-`trusted_long_soak_v1` profile. Short CI smokes remain ineligible for trusted
-evidence. The scheduled and manually dispatched long soak qualifies only when
-it runs for at least one hour, uses compose-backed resource sampling, executes
-on the disposable long-soak host with
-`RUNNER_ENVIRONMENT=self-hosted` provenance, include GitHub Actions provenance
-(`GITHUB_REPOSITORY`, `GITHUB_REF`, `GITHUB_SHA`, `GITHUB_WORKFLOW`,
-`GITHUB_EVENT_NAME`, `GITHUB_RUN_ID`, and `GITHUB_RUN_ATTEMPT`), come from the
-`Server Perf Soak` workflow in `durable-workflow/server` on `refs/heads/main`, use a
-scheduled or manual dispatch event, have a clean tracked working tree, have
-`GITHUB_SHA` match the checked-out source commit, meet sample coverage, include
-complete per-policy maximum and final cache threshold maps for every declared
-cache policy, and have no bounded-growth assertion failures. A local run,
-pull-request smoke, unrelated workflow, or feature-branch workflow can still
-produce useful artifacts, but it cannot satisfy the
-trusted long-soak evidence profile just by setting runner environment metadata.
-The CI smoke sets `RUNNER_ENVIRONMENT=github-hosted`; the long-soak controller
-sets `RUNNER_ENVIRONMENT=self-hosted` only for execution on its disposable host.
-
-Per-policy limits can be enforced with JSON maps keyed by policy ID:
-`DW_PERF_MAX_SERVER_CACHE_KEYS_BY_POLICY` for maximum observed keys and
-`DW_PERF_MAX_FINAL_SERVER_CACHE_KEYS_BY_POLICY` for post-drain keys. Unknown
-policy IDs, non-integer values, and negative limits fail before the soak starts
-so evidence cannot silently drift away from the inventory in
-`config/dw-bounded-growth.php`. Trusted long-soak evidence is also marked
-ineligible when either per-policy threshold map is omitted or incomplete, even
-if the aggregate cache-key ceilings pass.
+The Native bounded-growth smoke and the Temporal comparison race are described
+in [`perf-runner.md`](perf-runner.md). The smoke records its workload, health
+latency and server memory, with GitHub and runner provenance, in
+`build/perf/summary.json`.

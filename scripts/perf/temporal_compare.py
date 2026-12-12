@@ -44,7 +44,7 @@ from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from server_soak import (  # noqa: E402  (sibling module, stdlib only)
+from perf_common import (  # noqa: E402  (sibling module, stdlib only)
     auth_headers,
     command_output,
     file_sha256,
@@ -1847,7 +1847,7 @@ def race_result(system: str, race: str, workflows: list[dict[str, Any]], errors:
 def native_race(args: argparse.Namespace) -> dict[str, Any]:
     # Plain HTTP by design: the target publishes this port only on its private
     # VPC address, which holds only the target and the driver, and the payloads
-    # are synthetic (as in benchmarks/server-port/small-host).
+    # are synthetic.
     base = f"http://{args.address}"  # NOSONAR
     headers = auth_headers(NATIVE_TOKEN, "default")
     workflow_type = RACES[args.race]

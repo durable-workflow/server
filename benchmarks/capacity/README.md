@@ -46,6 +46,3 @@ point rules, schemas, validation commands, and result contract.
 
 The [native 1,000-child cell](v1.10.0/README.md) measures a single parallel
 barrier on MySQL, with separate PHP, Python, and Rust runs.
-
-For current native releases, use the [matched native image comparison](../server-port/v3/README.md#against-the-published-native-image)
-with its locked PHP SDK.

@@ -1,131 +1,106 @@
 # Small Cluster Validation
 
-This note records the Phase 0 decision and CI harness shape for non-Kubernetes
-clustered Durable Workflow Server deployments. The harness is intentionally
-narrow: it validates the first boring topology without broad HA, rolling
-upgrade, Kubernetes, or provider-failover promises.
+This note records the support boundary and CI harness for clustered Native
+Server deployments without Kubernetes. The contract is deliberately narrow: a
+few replicas on one external database, without broad HA, multi-region or
+provider-failover promises. On Kubernetes, use the
+[Helm chart](../k8s/helm/durable-workflow/README.md).
 
-## Decision
+## Supported Shape
 
-Proceed with a narrow small-cluster contract.
-
-The first public clustered shape should be:
-
-- 2 or 3 API server containers behind a stateless L4 or L7 load balancer.
-- External MySQL or external PostgreSQL as the durable database. SQLite is not
-  a clustered persistence backend.
-- Shared Redis for cache, long-poll wake signals, query-task queue locks,
-  task-queue admission locks, and Laravel queue state.
-- At least one queue worker consuming the configured Redis queue for
-  server-dispatched work such as durable timers.
-- One scheduler or maintenance process for `schedule:evaluate`,
-  `activity:timeout-enforce`, and `history:prune`.
-- External SDK workers scaled independently from API nodes.
-- Stop-the-world upgrades for the first supported contract.
-
-Do not document duplicate schedulers, rolling upgrades, or Redis-less
-multi-node mode as supported until those paths have dedicated tests.
+- 2 or 3 Native Server replicas behind a stateless L4 or L7 load balancer.
+- External MySQL or external PostgreSQL as the one shared durable database.
+  SQLite is not a clustered persistence backend.
+- Each replica runs the API and the maintenance loop in one process. There is
+  no Redis, queue worker, scheduler or separate maintenance runner.
+- The schema is prepared once, before any replica starts, with the image's
+  `schema-bootstrap` command. On MySQL, a scoped Server account that cannot
+  create the checkpoint triggers gets the staged DDL from
+  `schema-checkpoint-ddl`, which a database administrator applies first, as in
+  [`docker-compose.published.yml`](../docker-compose.published.yml).
+- External SDK workers scale independently of the replicas.
 
 ## Rationale
 
-The API surface is mostly stateless. Worker registration, workflow history,
-task rows, task leases, namespaces, and search attributes are stored in the
-database. Workflow and activity task polling uses durable task rows for the
-lease source of truth, so a load balancer does not need sticky sessions for
-poll, heartbeat, complete, or fail requests.
+Worker registration, workflow history, task rows, task leases, namespaces and
+search attributes all live in the database. Workflow, activity and query task
+polling use durable task rows as the lease source of truth, so a load balancer
+needs no sticky sessions for poll, heartbeat, complete or fail requests. A
+task leased through one replica can be completed through another.
 
-The first cluster harness should prove worker traffic works without sticky sessions.
+Native never upgrades its schema on start. A replica whose binary expects a
+newer schema refuses with `native_schema_upgrade_required` and stays unready,
+so a load balancer that routes on `/api/ready` keeps traffic on replicas that
+match the database.
 
-Redis remains required for the first cluster contract because several
-cross-node coordination paths use the configured cache store:
+## Upgrades
 
-- Long-poll wake signals are cache keys. Without a shared cache, correctness
-  still comes from periodic database reprobes, but wake latency regresses and
-  node behavior becomes harder to reason about.
-- Query tasks use cache-backed queues and require an atomic cache lock.
-- Server-side task-queue admission budgets use cache locks when configured.
-- The published Compose recipe already uses Redis for queue and cache state.
-
-The scheduler and maintenance shape is the main boundary. The current server
-entrypoints run `schedule:evaluate`, `activity:timeout-enforce`, and
-`history:prune` in one loop. Those passes are intended to be bounded and
-idempotent where possible, but they are not yet documented or tested as safe to
-run concurrently on every API node. The initial cluster contract should
-therefore keep exactly one scheduler or maintenance runner.
-
-Rolling upgrades should be explicitly deferred. The current server has
-readiness checks, role-scoped auth, protocol manifests, and package provenance,
-but there is no CI proof that mixed image versions can safely process the same
-database and Redis state during a rolling deploy. The first contract should
-require draining workers, stopping scheduler/maintenance, replacing API nodes,
-running bootstrap or migrations, then starting workers and scheduler again.
+- **Patch releases within one Native minor line** keep the schema. Replace the
+  replicas one at a time; mixed patch versions serve the same database during
+  the roll.
+- **A release whose notes announce a schema change** is a stop-the-world
+  upgrade. Stop every replica, back up the database, run the new image's
+  `schema-upgrade`, then start the replicas on the new image.
+- To move a PHP 2.x deployment to Native, follow the
+  [Native takeover runbook](rust-server-upgrade-takeover.md).
 
 ## CI Harness
 
-`docker-compose.small-cluster.yml` and `scripts/smoke-small-cluster.sh` exercise
-the historical PHP 2.11.8 topology with the shared published reference digest.
-The smoke runs once with MySQL and once with PostgreSQL. Each run starts:
+[`docker-compose.small-cluster.yml`](../docker-compose.small-cluster.yml) and
+`scripts/smoke-small-cluster.sh` run the shape above in the
+[Small Cluster Smoke](../.github/workflows/small-cluster.yml) workflow, once on
+MySQL and once on PostgreSQL. Each run starts:
 
-- 2 API nodes behind an nginx load balancer;
-- one bootstrap or migration job;
-- one Redis queue worker;
-- one scheduler or maintenance runner;
-- shared Redis for cache and queue state;
-- either MySQL or PostgreSQL as the shared durable database.
+- `schema-plan`, plus `schema-install` on MySQL, which prepare the schema once;
+- two Native replicas, `server-a` and `server-b`;
+- an nginx load balancer in front of them;
+- MySQL or PostgreSQL as the shared database.
 
-The smoke checks `/api/health`, `/api/ready`, and `/api/cluster/info` through
-the load balancer, registers an external worker through the load balancer,
-starts a workflow through the load balancer, polls the workflow task from
-`server-a`, completes the leased task through `server-b`, and verifies the run
-through the load balancer. That direct node split is deliberate: it proves
-worker lease and completion state survives API-node crossing without sticky
-sessions.
+The `smoke` job runs the image that `docker-compose.published.yml` defaults to
+(or a dispatched image). It checks `/api/health`, `/api/ready` and
+`/api/cluster/info` through the load balancer, registers an external worker,
+and starts workflows through the load balancer. It polls one workflow task on
+`server-a` and completes it on `server-b`, then the reverse. A malformed
+message-stream append through one replica is read back as a diagnostic through
+the other. The node split is deliberate: it proves lease and completion state
+survives crossing replicas without sticky sessions.
 
-The harness remains boring Docker Compose. It avoids provider-specific
-orchestration and does not prove the separately documented Helm or raw-manifest
-Kubernetes contracts, nor imply multi-region, automated database failover,
-rolling upgrades, or SLA-grade HA.
+The `rolling` job starts both replicas on the older release of a published
+patch pair (by default `3.52.0` to `3.52.1`, or the dispatched
+`predecessor_image` and `successor_image`). It replaces `server-a`, runs tasks
+in both directions across the mixed pair, then replaces `server-b` and runs a
+final task. `/api/cluster/info` must report the predecessor's version before
+each replacement and the successor's after it.
+
+The harness stays plain Docker Compose. It does not prove the Helm chart's
+Kubernetes contract, multi-region, automated database failover or SLA-grade HA.
+The [Single-Region Failover rehearsal](ha-failover-validation.md)
+(`docker-compose.failover-rehearsal.yml`) adds replica loss and recovery on
+the same two-replica MySQL shape.
 
 ## Unsupported Until Proven
 
-These remain outside the public support boundary:
-
 - SQLite clustered mode.
-- Duplicate scheduler or maintenance runners.
-- Redis-less multi-node mode.
-- Rolling upgrades.
+- Rolling across a schema change. Those releases are stop-the-world upgrades.
 - Active/active multi-region deployments. Active/passive multi-region with
-  operator-driven regional failover is documented separately in
-  [`docs/multi-region-validation.md`](multi-region-validation.md); it
-  extends the small-cluster contract per region and does not weaken any of
-  these boundaries.
+  operator-driven regional failover is documented in
+  [`multi-region-validation.md`](multi-region-validation.md).
 - Arbitrary process supervisors or orchestrators.
-- Self-serve Helm charts and provider-specific managed-Kubernetes validation.
-  Those Kubernetes deployment contracts are documented separately and are not
-  proven by this Compose harness.
-- Strong "five-nines" or "zero-downtime" SLA claims. Single-region HA
-  failover behavior — managed-database failover, managed-Redis failover,
-  API-node loss, worker loss, and scheduler-runner restart — is its own
-  self-serve contract layered on top of this one and is documented in
-  [`docs/ha-failover-validation.md`](ha-failover-validation.md). Marketing
-  uptime claims beyond the bounded recovery times in that contract remain
-  outside this support boundary.
+- Strong "five-nines" or "zero-downtime" SLA claims. Single-region failover
+  behaviour has its own bounded contract in
+  [`ha-failover-validation.md`](ha-failover-validation.md).
 
-## Operator Contract Draft
+## Operator Contract
 
-When the next phase publishes the harness, the corresponding docs should state:
-
-- set a unique `DW_SERVER_ID` for each API node;
-- use the same auth tokens or signature keys on every node;
-- use the same `APP_VERSION`, workflow package version, and payload codec
-  configuration on every node;
-- set `CACHE_STORE=redis`, `QUEUE_CONNECTION=redis`, and the same Redis
-  connection settings on every node;
-- set `DB_CONNECTION=mysql` or `DB_CONNECTION=pgsql` with one external
-  database shared by all nodes;
-- route only HTTP traffic through the load balancer;
-- keep database and Redis services private to the deployment;
-- run at least one `php artisan queue:work redis` process with the same
-  database, Redis, and server configuration as the API nodes;
-- run exactly one scheduler or maintenance loop;
-- use stop-the-world upgrades until a rolling-upgrade contract lands.
+- Set a unique `DW_SERVER_ID` on each replica.
+- Use the same `DW_AUTH_TOKEN` (and any role tokens) and `DW_SERVER_KEY` on
+  every replica.
+- Run the same image on every replica, except during a patch-level roll
+  within one minor line.
+- Set `DB_CONNECTION=mysql` or `DB_CONNECTION=pgsql` with one external
+  database shared by every replica.
+- Route only HTTP traffic through the load balancer, and route on
+  `/api/ready`.
+- Keep the database private to the deployment.
+- Prepare or upgrade the schema with `schema-bootstrap` or `schema-upgrade`
+  while no replica runs a different schema, never from a replica's start-up.

@@ -1,7 +1,7 @@
 # Locked Python environment for the Temporal comparison race driver
 # (temporal_compare.py, Server #1081). The load generator image installs
-# exactly uv.lock; the orchestrator and server_soak.py use only the standard
-# library and also run with the host's python3.
+# exactly uv.lock; the orchestrator, perf_common.py and native_perf_smoke.py use
+# only the standard library and also run with the host's python3.
 [project]
 name = "durable-workflow-perf"
 version = "0"

@@ -1,7 +1,27 @@
 name: Small Cluster Smoke
 
 on:
+  pull_request:
+    paths:
+      - docker-compose.small-cluster.yml
+      - docker-compose.published.yml
+      - scripts/smoke-small-cluster.sh
+      - scripts/ci/select-published-compose-image.sh
+      - .github/workflows/small-cluster.yml
   workflow_dispatch:
+    inputs:
+      server_image:
+        description: "Native image to smoke instead of docker-compose.published.yml's default"
+        required: false
+        default: ""
+      predecessor_image:
+        description: "Rolling job: the image both replicas start on (same Native minor line as successor_image)"
+        required: false
+        default: ""
+      successor_image:
+        description: "Rolling job: the image that replaces each replica in turn"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -12,39 +32,83 @@ concurrency:
 
 jobs:
   smoke:
-    name: MySQL/PostgreSQL small cluster
+    name: Native small cluster (${{ matrix.database }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [mysql, pgsql]
+    env:
+      DW_SMALL_CLUSTER_COMPOSE_PROJECT: small-cluster-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.database }}
 
     steps:
       - name: Checkout server
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
 
-      - name: Pull the published PHP reference
-        run: |
-          image=$(bash scripts/ci/published-php-server-reference.sh linux/amd64)
-          bash scripts/ci/pull-images.sh "$image"
-          echo "DW_SMALL_CLUSTER_IMAGE=$image" >> "$GITHUB_ENV"
+      - name: Select the Native image
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_SERVER_IMAGE: ${{ inputs.server_image }}
+        run: scripts/ci/select-published-compose-image.sh
 
       - name: Run small cluster smoke
         env:
-          DW_SMALL_CLUSTER_DATABASES: ${{ github.event_name == 'workflow_dispatch' && inputs.databases || 'mysql,pgsql' }}
-          DW_SMALL_CLUSTER_COMPOSE_PROJECT: small-cluster-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          DW_SMALL_CLUSTER_DATABASES: ${{ matrix.database }}
+          DW_SMALL_CLUSTER_LB_PORT: "0"
+          DW_SMALL_CLUSTER_SERVER_A_PORT: "0"
+          DW_SMALL_CLUSTER_SERVER_B_PORT: "0"
+        # The selector sets DW_SERVER_IMAGE only for a manual or fallback image;
+        # otherwise the smoke runs the published Compose default.
+        run: DW_SMALL_CLUSTER_IMAGE="${DW_SERVER_IMAGE:-}" scripts/smoke-small-cluster.sh
+
+      - name: Clean up small cluster stack
+        if: always()
+        env:
+          DATABASE: ${{ matrix.database }}
+        run: |
+          project="$(printf '%s-%s' "$DW_SMALL_CLUSTER_COMPOSE_PROJECT" "$DATABASE" | tr -c '[:alnum:]_-' '-')"
+          DW_SMALL_CLUSTER_IMAGE=unused docker compose -p "$project" --profile "$DATABASE" \
+            -f docker-compose.small-cluster.yml down -v --remove-orphans \
+            >/dev/null 2>&1 || true
+
+  rolling:
+    name: Native rolling replacement (${{ matrix.database }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [mysql, pgsql]
+    env:
+      DW_SMALL_CLUSTER_COMPOSE_PROJECT: small-cluster-rolling-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.database }}
+      # The newest published patch pair within one Native minor line. Patch
+      # releases share a schema, so replicas are replaced one at a time.
+      DW_SMALL_CLUSTER_PREDECESSOR_IMAGE: ${{ inputs.predecessor_image || 'durableworkflow/server:3.52.0@sha256:634738962ae7e75148a8d069e94cdac36cc25689e2ffffee5252cffa42c790dc' }}
+      DW_SMALL_CLUSTER_IMAGE: ${{ inputs.successor_image || 'durableworkflow/server:3.52.1@sha256:a933ee93807c941d1c353c574f8000cfac68ca24a934fe08a7d313e878a8d7e4' }}
+
+    steps:
+      - name: Checkout server
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
+
+      - name: Replace each replica in turn
+        env:
+          DW_SMALL_CLUSTER_DATABASES: ${{ matrix.database }}
           DW_SMALL_CLUSTER_LB_PORT: "0"
           DW_SMALL_CLUSTER_SERVER_A_PORT: "0"
           DW_SMALL_CLUSTER_SERVER_B_PORT: "0"
         run: scripts/smoke-small-cluster.sh
 
-      - name: Clean up small cluster stacks
+      - name: Clean up small cluster stack
         if: always()
         env:
-          DW_SMALL_CLUSTER_DATABASES: ${{ github.event_name == 'workflow_dispatch' && inputs.databases || 'mysql,pgsql' }}
-          DW_SMALL_CLUSTER_COMPOSE_PROJECT: small-cluster-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          DATABASE: ${{ matrix.database }}
         run: |
-          IFS=',' read -ra databases <<< "$DW_SMALL_CLUSTER_DATABASES"
-          for database in "${databases[@]}"; do
-            project="$(printf '%s-%s' "$DW_SMALL_CLUSTER_COMPOSE_PROJECT" "$database" | tr -c '[:alnum:]_-' '-')"
-            docker compose -p "$project" --profile "$database" \
-              -f docker-compose.small-cluster.yml down -v --remove-orphans \
-              >/dev/null 2>&1 || true
-          done
+          project="$(printf '%s-%s' "$DW_SMALL_CLUSTER_COMPOSE_PROJECT" "$DATABASE" | tr -c '[:alnum:]_-' '-')"
+          docker compose -p "$project" --profile "$DATABASE" \
+            -f docker-compose.small-cluster.yml down -v --remove-orphans \
+            >/dev/null 2>&1 || true

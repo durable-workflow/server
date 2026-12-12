@@ -139,7 +139,7 @@ class ComposerInventoryTest(unittest.TestCase):
     def test_a_pinned_stage_guard_must_name_the_pinned_image(self) -> None:
         work = Path(tempfile.mkdtemp(prefix="dw-composer-stage-"))
         self.addCleanup(shutil.rmtree, work, ignore_errors=True)
-        relative = "scripts/perf/Dockerfile.sdk"
+        relative = "benchmarks/temporal-compare/workers/sdk-php/Dockerfile"
         (work / relative).parent.mkdir(parents=True)
         (work / relative).write_text((ROOT / relative).read_text().replace(PINNED_COMPOSER, "composer:2"))
 
