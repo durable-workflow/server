@@ -23,7 +23,7 @@ REPOSITORY = "durable-workflow/server"
 REPOSITORY_ID = 1208272134
 GHCR_IMAGE = "ghcr.io/durable-workflow/server"
 DOCKERHUB_IMAGE = "durableworkflow/server"
-MANIFEST_SCHEMA = "durable-workflow.native-alias-promotion-evidence.v1"
+MANIFEST_SCHEMA = "durable-workflow.native-alias-promotion-evidence.v2"
 RECEIPT_SCHEMA = "durable-workflow.native-qualification-receipt.v2"
 SUBJECT_SCHEMA = "durable-workflow.native-qualification-subject.v2"
 LOCAL_IMAGE_KEYS = {"local_image_id", "local_manifest_digest", "config_digest_source"}
@@ -41,12 +41,13 @@ FINAL_TAG = re.compile(r"(?:native-\d+|[3-9]|[1-9]\d+)\.\d+\.\d+\Z", re.ASCII)
 AMD64 = "linux/amd64"
 PLATFORMS = (AMD64, "linux/arm64")
 PROFILES = ("local", "production")
+# Server #1721 retired the PHP-comparison corpus qualifier. The published
+# Compose matrix is the one image qualifier; v1 manifests that still select a
+# corpus run are refused by shape.
 WORKFLOWS = {
     "release": ".github/workflows/native-release.yml",
-    "corpus": ".github/workflows/native-image-parity.yml",
     "compose": ".github/workflows/published-compose.yml",
 }
-CORPUS_JOB = "Compare the native image over the shared fixture corpus (SQLite)"
 RELEASE_JOBS = {
     "Choose the registries for this tag": (
         "Require a dispatch from the release tag, at its commit, on main",
@@ -84,12 +85,6 @@ RELEASE_SKIPPED_JOBS = frozenset({
     "Check and build the Waterline UI / Embed the Waterline UI in a release Server",
 })
 QUALIFICATION_STEPS = {
-    "corpus": (
-        "Record and compare the corpus against the native image",
-        "Verify owned qualification cleanup",
-        "Finalize promotion receipt",
-        "Keep promotion receipt",
-    ),
     "compose": (
         "Smoke published Compose stack",
         "Verify owned qualification cleanup",
@@ -214,7 +209,7 @@ def release_runner(release: dict[str, Any], subject_blob: Any) -> dict[str, str]
 
 
 def manifest(data: bytes) -> dict[str, Any]:
-    value = closed(strict_json(data, MANIFEST_LIMIT), {"schema", "release", "corpus", "compose"}, "manifest_shape")
+    value = closed(strict_json(data, MANIFEST_LIMIT), {"schema", "release", "compose"}, "manifest_shape")
     require(value["schema"] == MANIFEST_SCHEMA, "manifest_schema")
     release = closed(value["release"],
                      {"tag", "source_commit", "index_digest", "run_id", "run_attempt"},
@@ -223,23 +218,16 @@ def manifest(data: bytes) -> dict[str, Any]:
     require(matching(release["source_commit"], SHA), "release_source")
     require(matching(release["index_digest"], DIGEST), "release_index")
     require(positive(release["run_id"]) and positive(release["run_attempt"]), "release_run")
-    corpus = closed(value["corpus"],
-                    {"run_id", "run_attempt", "runner_commit", "workflow_blob",
-                     "artifact_id", "artifact_digest"}, "corpus_shape")
     compose = closed(value["compose"],
                      {"run_id", "run_attempt", "runner_commit", "workflow_blob", "cells"},
                      "compose_shape")
-    for role, selected in (("corpus", corpus), ("compose", compose)):
-        require(positive(selected["run_id"]) and positive(selected["run_attempt"]), role + "_run")
-        require(selected["runner_commit"] == release["source_commit"], role + "_runner_source")
-        require(matching(selected["workflow_blob"], SHA), role + "_workflow_blob")
-    require(len({release["run_id"], corpus["run_id"], compose["run_id"]}) == 3,
-            "distinct_workflow_runs_required")
-    require(positive(corpus["artifact_id"]) and matching(corpus["artifact_digest"], DIGEST),
-            "corpus_artifact")
+    require(positive(compose["run_id"]) and positive(compose["run_attempt"]), "compose_run")
+    require(compose["runner_commit"] == release["source_commit"], "compose_runner_source")
+    require(matching(compose["workflow_blob"], SHA), "compose_workflow_blob")
+    require(release["run_id"] != compose["run_id"], "distinct_workflow_runs_required")
     cells = compose["cells"]
     require(type(cells) is list and len(cells) == 4, "four_compose_cells_required")
-    keys, jobs, artifacts = set(), set(), {corpus["artifact_id"]}
+    keys, jobs, artifacts = set(), set(), set()
     for cell in cells:
         cell = closed(cell, {"platform", "profile", "job_id", "artifact_id", "artifact_digest"},
                       "compose_cell_shape")
@@ -342,7 +330,7 @@ def workflow_run(provider: Provider, selected: dict[str, Any], role: str,
     require(literal(run.get("run_attempt"), selected["run_attempt"]), "provider_current_attempt")
     require(run.get("status") == "completed" and run.get("conclusion") == "success",
             "provider_run_not_successful")
-    # Publication and both qualifiers are dispatched from the release tag.
+    # Publication and the qualifier are dispatched from the release tag.
     require(run.get("event") == "workflow_dispatch"
             and run.get("head_sha") == release["source_commit"]
             and run.get("head_branch") == release["tag"]
@@ -355,8 +343,7 @@ def workflow_run(provider: Provider, selected: dict[str, Any], role: str,
     if role == "release":
         title = f"Native {release['tag']} at {release['source_commit']}"
     else:
-        prefix = "Native image parity " if role == "corpus" else "Published Compose "
-        title = prefix + image
+        title = "Published Compose " + image
     require(run.get("display_title") == title, "provider_dispatch_input_binding")
     timestamp(run.get("run_started_at"))
     timestamp(run.get("updated_at"))
@@ -437,9 +424,6 @@ RECEIPT_KEYS = {
     "image_source_commit", "image_release_tag", "observations", "cleanup",
     "runner_ref", "subject_blob", "resource_scope", "dependencies",
 } | LOCAL_IMAGE_KEYS
-# Exactly the status object native-image-corpus.sh writes (Server #325).
-CORPUS_OBSERVATIONS = {"reference_records", "native_record", "compare", "service_calls",
-                       "schedule_catalog", "namespace_delete_payloads", "retention_payloads"}
 COMPOSE_OBSERVATIONS = {"health_serving", "ready", "cluster_version_matches_release",
                         "worker_registered", "loopback_binding", "unset_token_refused",
                         "production_default_token_refused"}
@@ -480,21 +464,16 @@ def bind_receipt(value: dict[str, Any], role: str, selected: dict[str, Any],
     require(cleanup["api_ok"] is True and cleanup["verified_absent"] is True
             and all(literal(cleanup[key], 0) for key in ("container_count", "network_count", "volume_count")),
             "receipt_cleanup_unqualified")
-    observations = closed(value["observations"],
-                          CORPUS_OBSERVATIONS if role == "corpus" else COMPOSE_OBSERVATIONS,
-                          "receipt_observation_shape")
-    if role == "corpus":
-        require(all(literal(result, 0) for result in observations.values()), "receipt_corpus_failed")
-    else:
-        require(all(result is True for key, result in observations.items()
-                    if key != "production_default_token_refused")
-                and literal(observations["production_default_token_refused"],
-                            True if profile == "production" else None), "receipt_compose_failed")
+    observations = closed(value["observations"], COMPOSE_OBSERVATIONS, "receipt_observation_shape")
+    require(all(result is True for key, result in observations.items()
+                if key != "production_default_token_refused")
+            and literal(observations["production_default_token_refused"],
+                        True if profile == "production" else None), "receipt_compose_failed")
 
 
 def resource_scope(role: str, run: int, attempt: int, platform: str, profile: str | None) -> str:
-    return (f"dw-parity-{run}-{attempt}-corpus" if role == "corpus" else
-            f"published-compose-{run}-{attempt}-smoke-{platform.split('/')[1]}-{profile}")
+    require(role == "compose", "qualification_role")
+    return f"published-compose-{run}-{attempt}-smoke-{platform.split('/')[1]}-{profile}"
 
 
 def bind_local_image(value: dict[str, Any], subject: dict[str, Any], root_digest: str) -> None:
@@ -510,9 +489,7 @@ def bind_local_image(value: dict[str, Any], subject: dict[str, Any], root_digest
 
 
 def bind_dependencies(value: Any, role: str, platform: str, subject: dict[str,Any]) -> None:
-    if role == "corpus":
-        closed(value, set(), "receipt_dependency_shape")
-        return
+    require(role == "compose", "qualification_role")
     value = closed(value, {"mysql", "qemu"}, "receipt_dependency_shape")
     for name in ("mysql", "qemu"):
         if name == "qemu" and platform == AMD64:
@@ -532,8 +509,8 @@ def bind_dependencies(value: Any, role: str, platform: str, subject: dict[str,An
 
 
 def qualification_jobs(role: str) -> dict[str, tuple[str, ...]]:
-    names = ([CORPUS_JOB] if role == "corpus" else
-             [platform + " " + profile + " published image" for platform in PLATFORMS for profile in PROFILES])
+    require(role == "compose", "qualification_role")
+    names = [platform + " " + profile + " published image" for platform in PLATFORMS for profile in PROFILES]
     return {name: ("Admit published qualification subject",) + QUALIFICATION_STEPS[role]
             + (("Set up QEMU",) if name.startswith("linux/arm64") else ()) for name in names}
 
@@ -544,14 +521,6 @@ def qualification_receipts(provider: Provider, role: str, selected: dict[str, An
                            binding: dict[str, Any]) -> list[tuple[Any, ...]]:
     current_jobs = jobs(provider, run, qualification_jobs(role))
     checks = []
-    if role == "corpus":
-        job = current_jobs[CORPUS_JOB]
-        checks.append((selected["artifact_id"], selected["artifact_digest"],
-                       "native-corpus-promotion-receipt", run, job))
-        record = receipt(provider, *checks[-1])
-        bind_receipt(record, role, selected, run, job, release, AMD64, None,
-                     subjects[AMD64], runner, binding)
-        return checks
     for cell in selected["cells"]:
         platform, profile = cell["platform"], cell["profile"]
         job = current_jobs[platform + " " + profile + " published image"]
@@ -586,7 +555,7 @@ def verify(value: dict[str, Any], provider: Provider) -> dict[str, Any]:
             and len({subject["image_config_digest"] for subject in subjects.values()}) == 2,
             "publication_duplicate_platform_subject")
     snapshots, artifact_ids, artifact_checks = [("release", release)], [], []
-    for role in ("corpus", "compose"):
+    for role in ("compose",):
         selected = value[role]
         require(provider.workflow_blob(selected["runner_commit"], WORKFLOWS[role]) == selected["workflow_blob"],
                 "qualifier_workflow_source")

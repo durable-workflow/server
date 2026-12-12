@@ -21,24 +21,24 @@ class DockerWorkflowIsolationPolicyTest(unittest.TestCase):
         condition = "if: always()" if always else "if: success()"
         return """
             jobs:
-              corpus:
+              smoke:
                 env:
-                  RESOURCE_SCOPE: dw-parity-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+                  RESOURCE_SCOPE: compose-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+                  SERVER_PORT: "0"
                 steps:
-                  - run: docker network create "$RESOURCE_SCOPE"
-                  - run: docker run -d --name "$RESOURCE_SCOPE-rust" image
+                  - run: docker compose -p "$RESOURCE_SCOPE" up -d
                   - CONDITION
                     run: INVOCATION
         """.replace("CONDITION", condition).replace("INVOCATION", invocation)
 
     def test_accepts_exact_reviewed_strict_qualification_cleanup(self) -> None:
-        invocation = ('python3 scripts/ci/native_qualification.py cleanup --kind corpus '
+        invocation = ('python3 scripts/ci/native_qualification.py cleanup --kind compose '
                       '--scope "$RESOURCE_SCOPE" --output qualification-state/cleanup.json')
         result = self.run_policy(self.qualification_workflow(invocation), self.qualification_cleanup_sources())
         self.assertEqual(0, result.returncode, result.stderr)
 
     def test_strict_qualification_cleanup_refuses_helper_and_import_byte_changes(self) -> None:
-        invocation = ('python3 scripts/ci/native_qualification.py cleanup --kind corpus '
+        invocation = ('python3 scripts/ci/native_qualification.py cleanup --kind compose '
                       '--scope "$RESOURCE_SCOPE" --output qualification-state/cleanup.json')
         for changed in self.qualification_cleanup_sources():
             sources = self.qualification_cleanup_sources()
@@ -48,9 +48,11 @@ class DockerWorkflowIsolationPolicyTest(unittest.TestCase):
             self.assertIn("strict qualification cleanup requires reviewed bytes", result.stderr)
 
     def test_strict_qualification_cleanup_refuses_open_argv_scope_or_non_always(self) -> None:
-        invocation = ('python3 scripts/ci/native_qualification.py cleanup --kind corpus '
+        invocation = ('python3 scripts/ci/native_qualification.py cleanup --kind compose '
                       '--scope "$RESOURCE_SCOPE" --output qualification-state/cleanup.json')
-        for invalid in (invocation + " --extra value", invocation.replace("corpus", "unknown"),
+        # The retired corpus kind (Server #1721) is refused like any unknown kind.
+        for invalid in (invocation + " --extra value", invocation.replace("compose", "unknown"),
+                        invocation.replace("compose", "corpus"),
                         invocation.replace('"$RESOURCE_SCOPE"', "shared-name"),
                         invocation.replace("qualification-state/cleanup.json", "another.json"),
                         invocation.replace("cleanup --kind", "observe-image --kind")):

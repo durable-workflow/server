@@ -11,7 +11,7 @@ on:
         required: true
         type: string
       evidence:
-        description: 'Closed native-alias-promotion-evidence.v1 JSON manifest with exact current run attempts and artifact IDs/digests'
+        description: 'Closed native-alias-promotion-evidence.v2 JSON manifest with exact current run attempts and artifact IDs/digests'
         required: true
         type: string
 

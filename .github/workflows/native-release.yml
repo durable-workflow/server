@@ -28,8 +28,8 @@ name: Native release candidate
 # native version is a major version above every PHP release, and the
 # publish job refuses a tag either registry already has, so it never
 # replaces a PHP image. Future final aliases move only in the separate
-# protected native-alias-promotion.yml phase after exact-index corpus and
-# four-cell Compose qualification (Server #1020); a candidate moves none, and the PHP Release workflow leaves latest to a newer native
+# protected native-alias-promotion.yml phase after exact-index four-cell
+# Compose qualification (Server #1020, #1721); a candidate moves none, and the PHP Release workflow leaves latest to a newer native
 # release. It is dispatched from the release tag's own ref
 # (refs/tags/native-<version>), at the tag's commit, which protected main must
 # contain; its build-provenance attestation then names the release commit as

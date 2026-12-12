@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Build the native alias promotion evidence manifest from three run IDs.
+"""Build the native alias promotion evidence manifest from two run IDs.
 
-It reads the publication run and both qualifier runs, which must all be
-dispatched from the release tag. Each qualifier's own receipt artifacts are
-selected by exact name. The output is the closed v1 manifest. This is
+It reads the publication run and the published-Compose qualifier run, which
+must both be dispatched from the release tag. The qualifier's own receipt
+artifacts are selected by exact name. The output is the closed v2 manifest. This is
 selection, not proof: alias promotion and GitHub Release creation verify it.
 """
 from __future__ import annotations
@@ -23,7 +23,7 @@ from native_alias_evidence import (DIGEST, FINAL_TAG, GHCR_IMAGE, MANIFEST_SCHEM
                                    qualification_jobs, require)
 from native_alias_transport import GitHubRegistryProvider
 
-TITLES = {"corpus": "Native image parity ", "compose": "Published Compose "}
+TITLES = {"compose": "Published Compose "}
 
 
 def tag_run(provider: Any, run_id: int, role: str, tag: str) -> dict[str, Any]:
@@ -50,14 +50,13 @@ def receipt_artifact(provider: Any, run: dict[str, Any], name: str) -> dict[str,
     return {"artifact_id": artifact["id"], "artifact_digest": artifact["digest"]}
 
 
-def build(provider: Any, tag: str, release_run: int, corpus_run: int, compose_run: int) -> dict[str, Any]:
+def build(provider: Any, tag: str, release_run: int, compose_run: int) -> dict[str, Any]:
     require(matching(tag, FINAL_TAG), "final_release_required")
-    require(all(positive(run) for run in (release_run, corpus_run, compose_run)), "selection_run_ids")
+    require(all(positive(run) for run in (release_run, compose_run)), "selection_run_ids")
     publication = tag_run(provider, release_run, "release", tag)
     source = publication["head_sha"]
     require(publication.get("display_title") == f"Native {tag} at {source}", "selection_release_run")
-    runs = {"corpus": tag_run(provider, corpus_run, "corpus", tag),
-            "compose": tag_run(provider, compose_run, "compose", tag)}
+    runs = {"compose": tag_run(provider, compose_run, "compose", tag)}
     images = set()
     for role, run in runs.items():
         title = run.get("display_title")
@@ -72,9 +71,6 @@ def build(provider: Any, tag: str, release_run: int, corpus_run: int, compose_ru
         current = jobs(provider, run, qualification_jobs(role))
         selected[role] = {"run_id": run["id"], "run_attempt": run["run_attempt"], "runner_commit": source,
                           "workflow_blob": provider.workflow_blob(source, WORKFLOWS[role])}
-        if role == "corpus":
-            selected[role].update(receipt_artifact(provider, run, "native-corpus-promotion-receipt"))
-            continue
         selected[role]["cells"] = [
             {"platform": platform, "profile": profile,
              "job_id": current[platform + " " + profile + " published image"]["id"],
@@ -92,10 +88,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", required=True)
     parser.add_argument("--release-run", type=int, required=True)
-    parser.add_argument("--corpus-run", type=int, required=True)
     parser.add_argument("--compose-run", type=int, required=True)
     args = parser.parse_args()
-    value = build(GitHubRegistryProvider(), args.tag, args.release_run, args.corpus_run, args.compose_run)
+    value = build(GitHubRegistryProvider(), args.tag, args.release_run, args.compose_run)
     sys.stdout.buffer.write(canonical(value))
 
 

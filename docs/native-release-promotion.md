@@ -18,13 +18,13 @@ moves `X.Y`, `X` or `latest`. A final release follows this order:
    so that finding holds promotion. Unfixed rows are inventory in the
    `native-scan-*` receipts for Security's disposition on server#802.
    `native-image-rescan.yml` rescans `latest` weekly.
-2. Run the existing native-image corpus on that exact GHCR index from the release
-   tag, then the existing published-Compose four-cell matrix on that same index
-   from that tag. These are separately admitted invocations, not automatic
-   promotion workflow dispatches.
-3. Build the data-only selection manifest from the three run IDs with
+2. Run the existing published-Compose four-cell matrix on that exact GHCR index
+   from the release tag. It is a separately admitted invocation, not an
+   automatic promotion workflow dispatch. The PHP-comparison corpus qualifier
+   (`native-image-parity.yml`) was retired in Server #1721.
+3. Build the data-only selection manifest from the two run IDs with
    `scripts/ci/native_alias_manifest.py`, then review its exact current run
-   attempts, job identities and five canonical receipt artifacts. Dispatch
+   attempts, job identities and four canonical receipt artifacts. Dispatch
    `native-alias-promotion.yml` from the exact release tag, a matching `tag`
    input and that manifest.
 4. An unconditional, unprivileged plan first binds ref, tag, manifest source and
@@ -93,25 +93,22 @@ use the tag's workflow files. Run the commands with `gh` signed in.
    release_run=<native-release run ID>
    ```
 
-3. Dispatch both qualifiers from the tag with the published index. The run
+3. Dispatch the qualifier from the tag with the published index. The run
    summary of the release run shows the same index.
 
    ```sh
    index=$(docker buildx imagetools inspect --format '{{printf "%s" .Manifest.Digest}}' \
      "ghcr.io/durable-workflow/server:$tag")
-   gh workflow run native-image-parity.yml --ref "$tag" \
-     -f native_image="ghcr.io/durable-workflow/server@$index"
    gh workflow run published-compose.yml --ref "$tag" \
      -f server_image="ghcr.io/durable-workflow/server@$index"
-   corpus_run=<native-image-parity run ID>
    compose_run=<published-compose run ID>
    ```
 
-4. After both qualifiers succeed, build the evidence manifest.
+4. After the qualifier succeeds, build the evidence manifest.
 
    ```sh
    evidence=$(python3 -I scripts/ci/native_alias_manifest.py --tag "$tag" \
-     --release-run "$release_run" --corpus-run "$corpus_run" --compose-run "$compose_run")
+     --release-run "$release_run" --compose-run "$compose_run")
    ```
 
 5. Promote the aliases from the tag. The `dockerhub-native` Environment asks
@@ -139,25 +136,25 @@ again.
 ## Evidence selection and authority
 
 The input is at most 8,192 UTF-8 bytes of JSON with the closed schema
-`durable-workflow.native-alias-promotion-evidence.v1`. Unknown/duplicate keys,
+`durable-workflow.native-alias-promotion-evidence.v2`. Unknown/duplicate keys,
 coerced IDs, extra/missing/duplicate cells and nonfinal tags refuse.
 
 | Object | Required fields |
 | --- | --- |
-| Root | `schema`, `release`, `corpus`, `compose` |
+| Root | `schema`, `release`, `compose` |
 | `release` | `tag`, `source_commit`, `index_digest`, `run_id`, `run_attempt` |
-| `corpus` | `run_id`, `run_attempt`, `runner_commit`, `workflow_blob`, `artifact_id`, `artifact_digest` |
 | `compose` | `run_id`, `run_attempt`, `runner_commit`, `workflow_blob`, `cells` |
 | Each Compose cell | `platform`, `profile`, `job_id`, `artifact_id`, `artifact_digest` |
 
 IDs/attempts are positive actual integers no greater than 2^53−1. Commits and Git
 blob identities are lowercase full SHA-1; digests are `sha256:` plus 64 lowercase
-hex digits. The three run IDs and five artifact IDs are distinct. Compose cells
+hex digits. The two run IDs and four artifact IDs are distinct. Compose cells
 are exactly `linux/amd64` and `linux/arm64`, each with `local` and `production`.
-Both qualifier runner commits equal the release source commit, with workflow
-blobs read at that exact commit; being another ancestor of main is insufficient.
-No alternative runner allowlist exists in this version. The earlier v2 manifest
-and its separate runner branch are gone.
+The qualifier runner commit equals the release source commit, with its workflow
+blob read at that exact commit; being another ancestor of main is insufficient.
+No alternative runner allowlist exists in this version. The v1 manifest, which
+also selected a PHP-comparison corpus run, is refused by schema and shape
+(Server #1721); the earlier runner-branch manifest is gone.
 
 The qualification subject is derived, not edited per release. Its release part
 is the tag the qualifier was dispatched from, that tag's commit and the
@@ -191,8 +188,7 @@ are read again before verification returns; unavailable APIs are failures.
 
 ## Producer receipts and cleanup
 
-The existing corpus job retains its broad comparison artifact and adds
-`native-corpus-promotion-receipt`. Each existing Compose job adds
+Each existing Compose job adds
 `native-compose-promotion-receipt-<architecture>-<profile>`. Each promotion artifact
 contains only the canonical JSON receipt. PR/default/local image contexts emit a
 separate diagnostic schema with `eligible=false`, never positive evidence.
@@ -207,8 +203,7 @@ image the job actually ran.
 The index, child manifest and config are separate identities. Registry membership
 and both registries' source labels are checked independently by the consumer.
 
-Corpus observations require all six existing partition/status values to be
-integer zero. Compose observations require serving health, readiness, exact
+Compose observations require serving health, readiness, exact
 reported release version, worker registration, loopback binding, unset-token
 refusal and, for production, default-token refusal. No token, registration body,
 raw environment or host configuration enters a promotion receipt. Compose HTTP
@@ -226,11 +221,10 @@ reaper refuse before process creation. Unknown child authority refuses without
 a numeric PID signal; signal/reap failure cannot return a successful read.
 
 Cleanup retains the original body result. It removes only exact owned Compose
-project resources or containers carrying the exact corpus scope OWNER label,
-owned network and observed owned volumes, including labelled standalone helper
-containers. Names and network attachment discover candidates but never authorize
-removal. Every discovered corpus container must have the exact OWNER label
-before any removal; a foreign collision stops with zero removals. Successful independent Docker inventory reads must then show zero
+project resources and observed owned volumes. Names and network attachment
+discover candidates but never authorize removal. Every discovered container must
+carry the exact Compose project label before any removal; a foreign collision
+stops with zero removals. Successful independent Docker inventory reads must then show zero
 owned containers, networks and volumes. API failure is unknown, never absence.
 An anonymous volume must be mounted by an inspected owned container and have
 either no labels or only the exact Engine anonymous marker. Foreign labels

@@ -88,7 +88,7 @@ test('only the publication subject is excluded from CI-helper fixture inputs', (
     'scripts/ci/check-docker-workflow-isolation.py', 'scripts/ci/native_alias_evidence.py',
     'scripts/ci/native_qualification.py', 'scripts/ci/new-helper.sh',
     'scripts/ci/nested/native-qualification-subject.json',
-    'scripts/conformance/server-parity/native-image-corpus.sh'];
+    'scripts/conformance/server-parity/update-validation-sqlite.sh'];
   for (const file of selected) {
     assert.deepEqual(matchingFiles(patterns, [file]), [file], `${file} must re-run the fixtures`);
     assert.deepEqual(matchingFiles(patterns, [subject, file]), [file], `a subject change must not hide ${file}`);

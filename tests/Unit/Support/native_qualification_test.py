@@ -185,7 +185,6 @@ class ResourceCommands:
         self.containers, self.networks, self.volumes = {CID}, {NID}, {VOLUME}
         self.removed, self.reads = [], []
         self.owner = SCOPE
-        self.corpus_owner = SCOPE
         self.container_name = "/" + SCOPE + "-server"
         self.volume_owner = None
         self.network_owner = SCOPE
@@ -205,8 +204,6 @@ class ResourceCommands:
         if operation == "inspect":
             if resource == "container":
                 labels = {"com.docker.compose.project": self.owner}
-                if self.corpus_owner is not None:
-                    labels[Q.OWNER] = self.corpus_owner
                 value = {"Id": CID, "Name": self.container_name, "Image": CONFIG,
                          "Config": {"Labels": labels},
                          "NetworkSettings": {"Networks": {SCOPE: {}}},
@@ -215,7 +212,7 @@ class ResourceCommands:
                 value = {"Name": VOLUME, "Labels": self.volume_owner}
             elif resource == "network":
                 value = {"Id": NID, "Name": SCOPE, "Containers": {CID: {}},
-                         "Labels": {Q.OWNER: self.network_owner, Q.COMPOSE_OWNER: self.network_owner}}
+                         "Labels": {Q.COMPOSE_OWNER: self.network_owner}}
             else:
                 value = {"Id": CONFIG, "Architecture": "amd64", "Os": "linux",
                          "Config": {"Labels": {"org.opencontainers.image.revision": SOURCE,
@@ -430,10 +427,6 @@ class TagProducerTests(unittest.TestCase):
                         Q.admit(provider,"compose",image)
 
     def test_qualifiers_have_no_builder_and_admit_before_dependency_steps(self):
-        corpus=(ROOT/E.WORKFLOWS["corpus"]).read_text()
-        builder=corpus.split("      - name: Set up Docker Buildx\n",1)[1].split("      - name:",1)[0]
-        self.assertIn("if: github.event_name == 'pull_request'",builder)
-        self.assertLess(corpus.index("name: Admit published qualification subject"),corpus.index("name: Pull the pinned images"))
         compose=(ROOT/E.WORKFLOWS["compose"]).read_text()
         self.assertNotIn("docker/setup-buildx-action@",compose)
         self.assertLess(compose.index("name: Admit published qualification subject"),compose.index("name: Set up QEMU"))
@@ -540,7 +533,7 @@ class ProducerTests(unittest.TestCase):
         self.assertGreaterEqual(sum(args[2] == "ls" for args in commands.reads), 8)
 
     def test_engine_anonymous_marker_requires_owned_mount_and_no_foreign_labels(self):
-        for role in ("compose", "corpus"):
+        for role in ("compose",):
             commands = ResourceCommands()
             commands.volume_owner = {"com.docker.volume.anonymous": ""}
             self.assertIs(Q.cleanup(commands, role, SCOPE)["verified_absent"], True)
@@ -553,7 +546,7 @@ class ProducerTests(unittest.TestCase):
                 self.assertEqual(commands.removed, [])
 
     def test_foreign_network_never_authorizes_any_removal(self):
-        for role in ("compose", "corpus"):
+        for role in ("compose",):
             commands = ResourceCommands()
             commands.network_owner = "foreign"
             with self.subTest(role=role), self.assertRaisesRegex(E.Refusal, "cleanup_network_ownership"):
@@ -586,37 +579,26 @@ class ProducerTests(unittest.TestCase):
             self.assertEqual(commands.removed, [])
 
     def test_cleanup_remaining_resource_is_failure(self):
-        for role in ("corpus", "compose"):
+        for role in ("compose",):
             commands = ResourceCommands()
             commands.leak = True
             with self.subTest(role=role), self.assertRaisesRegex(E.Refusal, "cleanup_not_absent"):
                 Q.cleanup(commands, role, SCOPE)
 
-    def test_corpus_unavailable_inventory_is_unknown_with_zero_removals(self):
+    def test_retired_corpus_role_refuses_before_any_docker_read(self):
+        # Server #1721 retired the PHP-comparison corpus qualifier.
         commands = ResourceCommands()
-        commands.fail_list = True
-        with self.assertRaisesRegex(E.Refusal, "fake_api_unavailable"):
+        with self.assertRaisesRegex(E.Refusal, "cleanup_scope"):
             Q.cleanup(commands, "corpus", SCOPE)
-        self.assertEqual(commands.removed, [])
-
-    def test_corpus_prefix_attachment_and_missing_label_never_authorize_removal(self):
-        for name, owner in (("/foreign-owner", "foreign"), ("/" + SCOPE + "-rust", "foreign"),
-                             ("/" + SCOPE + "-rust", None)):
-            commands = ResourceCommands()
-            commands.container_name, commands.corpus_owner = name, owner
-            with self.subTest(name=name, owner=owner), self.assertRaisesRegex(E.Refusal, "cleanup_container_owner"):
-                Q.cleanup(commands, "corpus", SCOPE)
-            self.assertEqual(commands.removed, [])
-
-    def test_corpus_labelled_attached_or_standalone_helpers_are_owned(self):
-        for attached in (True, False):
-            commands = ResourceCommands()
-            commands.container_name = "/anonymous-helper"
-            if not attached:
-                commands.networks.clear()
-            result = Q.cleanup(commands, "corpus", SCOPE)
-            self.assertIs(result["verified_absent"], True)
-            self.assertIn(("container", {CID}), commands.removed)
+        self.assertEqual((commands.reads, commands.removed), ([], []))
+        with self.assertRaisesRegex(E.Refusal, "qualification_role"):
+            Q.qualification_observations("corpus", None, {})
+        self.assertNotIn("corpus", E.WORKFLOWS)
+        self.assertNotIn("corpus", E.QUALIFICATION_STEPS)
+        result = subprocess.run([sys.executable, str(ROOT / "scripts/ci/native_qualification.py"), "cleanup",
+                                 "--kind", "corpus", "--scope", SCOPE, "--output", "qualification-state/cleanup.json"],
+                                capture_output=True, timeout=10, check=False)
+        self.assertEqual(result.returncode, 2)
 
     def test_diagnostic_context_does_not_query_provider_or_docker(self):
         provider = ProducerProvider()
@@ -630,33 +612,10 @@ class ProducerTests(unittest.TestCase):
 
     def test_closed_observation_sets_equal_the_producer_scripts_output(self):
         # The receipt sets must match what the frozen producers actually write.
-        corpus = (ROOT / "scripts/conformance/server-parity/native-image-corpus.sh").read_text()
-        status = re.findall(r"status:\{([^}]*)\}", corpus)
-        self.assertEqual(len(status), 1)
-        self.assertEqual({item.split(":")[0].strip() for item in status[0].split(",")}, E.CORPUS_OBSERVATIONS)
         compose = (ROOT / "scripts/smoke-published-compose.sh").read_text()
         results = re.findall(r"results = \{(.*?)\n    \}", compose, re.S)
         self.assertEqual(len(results), 1)
         self.assertEqual(set(re.findall(r'^\s*"([a-z_]+)":', results[0], re.M)), E.COMPOSE_OBSERVATIONS)
-
-    def test_corpus_observations_accept_every_written_status_and_refuse_a_missing_one(self):
-        # Exact status object of qualifier run 42407065494's native-image-corpus.json.
-        real = json.loads('{"reference_records":0,"native_record":0,"compare":0,"service_calls":0,'
-                          '"schedule_catalog":0,"namespace_delete_payloads":0,"retention_payloads":0}')
-        self.assertEqual(Q.qualification_observations("corpus", None, dict(real)), real)
-        old_six = E.CORPUS_OBSERVATIONS - {"retention_payloads"}
-        with self.assertRaisesRegex(E.Refusal, "qualification_observation_shape"):
-            E.closed(dict(real), old_six, "qualification_observation_shape")
-        with self.assertRaisesRegex(E.Refusal, "qualification_observation_shape"):
-            Q.qualification_observations("corpus", None, {**real, "unexpected": 0})
-        written = {key: 0 for key in E.CORPUS_OBSERVATIONS}
-        self.assertEqual(Q.qualification_observations("corpus", None, dict(written)), written)
-        for missing in sorted(E.CORPUS_OBSERVATIONS):
-            partial = {key: 0 for key in E.CORPUS_OBSERVATIONS - {missing}}
-            with self.assertRaisesRegex(E.Refusal, "qualification_observation_shape"):
-                Q.qualification_observations("corpus", None, partial)
-        with self.assertRaisesRegex(E.Refusal, "qualification_corpus_failed"):
-            Q.qualification_observations("corpus", None, {**written, "retention_payloads": 1})
 
     def test_observed_image_and_finalized_receipt_bind_to_consumer(self):
         provider = tag_provider()
@@ -1000,11 +959,11 @@ class TransportTests(unittest.TestCase):
             provider = FakeProvider()
             provider.release_exists = lambda tag: fault == "legacy_release"
             if fault == "attempt":
-                provider.runs[302]["run_attempt"] = 2
+                provider.runs[303]["run_attempt"] = 2
             elif fault == "workflow_blob":
-                provider.selected["corpus"]["workflow_blob"] = "f" * 40
+                provider.selected["compose"]["workflow_blob"] = "f" * 40
             elif fault == "archive":
-                provider.archives[501] += b"extra"
+                provider.archives[502] += b"extra"
             with patch.dict(os.environ, context, clear=True), self.subTest(fault=fault):
                 with self.assertRaises(E.Refusal):
                     P.qualify(provider.selected, provider, "promote")
@@ -1044,7 +1003,8 @@ class WorkflowContracts(unittest.TestCase):
                 self.assertIn("name: " + step, source)
 
     def test_receipt_authority_follows_body_and_cleanup_in_existing_jobs(self):
-        for role in ("corpus", "compose"):
+        self.assertFalse((ROOT / ".github/workflows/native-image-parity.yml").exists())
+        for role in ("compose",):
             source = (ROOT / E.WORKFLOWS[role]).read_text()
             steps = E.QUALIFICATION_STEPS[role]
             positions = [source.index("name: " + step) for step in steps]
@@ -1088,7 +1048,7 @@ class WorkflowContracts(unittest.TestCase):
                     raise SystemExit(71)
             '''))
             docker.chmod(0o755)
-            for role in ("corpus", "compose"):
+            for role in ("compose",):
                 source = (ROOT / E.WORKFLOWS[role]).read_text()
                 block = source.split("      - name: Verify owned qualification cleanup\n", 1)[1]
                 block = block.split("      - name:", 1)[0]

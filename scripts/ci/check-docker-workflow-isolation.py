@@ -16,8 +16,8 @@ from pathlib import Path
 # checks/CLI transport is bound to reviewed bytes. A source change requires an
 # explicit model update and countercontrol review before gaining coverage.
 QUALIFICATION_CLEANUP_SOURCES = {
-    "scripts/ci/native_qualification.py": "775655e8d60ecd9a468970cdc28ea40860e0b1549b75343786837f2a35f37eac",
-    "scripts/ci/native_alias_evidence.py": "c005c5f361396e7ec286f4a9f0b6e048e7980083e7f06b79032bdc19028ed982",
+    "scripts/ci/native_qualification.py": "d611b62656b81a876dd0b5fb4ce3db7c06951804d3a823e1c74db81bad994a6c",
+    "scripts/ci/native_alias_evidence.py": "2c135f76ef145a7efd38a12c36561e1c4068db68060a9e7f97a72ada49f38098",
     "scripts/ci/native_alias_transport.py": "95198492b661cda0b8cd8032c86b74ffbda7988b1d3b8dfadd253cb3a09c111a",
 }
 
@@ -929,7 +929,7 @@ def qualification_cleanup_resources(
         return set(), []
     reason = "strict qualification cleanup requires reviewed bytes, closed argv and job-scoped scope"
     if (root is None or len(tokens) != 9 or tokens[3] != "--kind"
-            or tokens[4] not in {"corpus", "compose"} or tokens[5] != "--scope"
+            or tokens[4] != "compose" or tokens[5] != "--scope"
             or tokens[7:] != ["--output", "qualification-state/cleanup.json"]
             or re.fullmatch(r"\$(?:[A-Z][A-Z0-9_]*|\{[A-Z][A-Z0-9_]*\})", tokens[6]) is None
             or not value_is_job_scoped(resolution_source, tokens[6])):
@@ -946,12 +946,8 @@ def qualification_cleanup_resources(
                 return set(), [reason]
     except OSError:
         return set(), [reason]
-    scope = tokens[6]
-    if tokens[4] == "compose":
-        return {OwnedResource("compose", scope)}, []
-    return {OwnedResource("network", scope), *(
-        OwnedResource("container", scope + "-" + suffix)
-        for suffix in ("rust", "server", "php-maintenance"))}, []
+    # Server #1721 retired the corpus kind with the PHP-comparison qualifier.
+    return {OwnedResource("compose", tokens[6])}, []
 
 
 def cleanup_resources(
