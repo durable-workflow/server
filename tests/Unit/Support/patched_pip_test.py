@@ -455,8 +455,8 @@ class PatchedPipInventoryTest(unittest.TestCase):
     def test_removing_a_guard_fails_although_the_sink_is_unchanged(self) -> None:
         work = Path(tempfile.mkdtemp(prefix="dw-pip-guards-"))
         self.addCleanup(shutil.rmtree, work, ignore_errors=True)
-        relative = "scripts/conformance/sagas-published-artifacts.sh"
-        sink = 'python -I -m pip install "durable-workflow==$python_version" httpx'
+        relative = "scripts/conformance/replay-published-artifacts.sh"
+        sink = 'python -I -m pip install "$python_distribution" > "$result_dir/python-install.log" 2>&1'
         source = (ROOT / relative).read_text().split("\n")
         index = next(i for i, line in enumerate(source) if line.strip() == sink)
         guard = next(i for i in range(index - 1, -1, -1) if GUARDS["bootstrap"].pattern.search(source[i]))
@@ -473,9 +473,9 @@ class PatchedPipInventoryTest(unittest.TestCase):
 
     def test_a_guard_type_must_match_its_sink(self) -> None:
         entries = [dict(entry, guards=[dict(guard, type="comment", line=None, distance=None) for guard in entry["guards"]])
-                   if entry["path"] == "scripts/conformance/sagas-published-artifacts.sh" else entry
+                   if entry["path"] == "scripts/conformance/replay-published-artifacts.sh" else entry
                    for entry in self.entries]
-        found = sink_guards.occurrences(ROOT, [ROOT / "scripts/conformance/sagas-published-artifacts.sh"], PIP_SINK)
+        found = sink_guards.occurrences(ROOT, [ROOT / "scripts/conformance/replay-published-artifacts.sh"], PIP_SINK)
 
         self.assertTrue(sink_guards.guard_problems(ROOT, found, entries, GUARDS, SELF_CHECKS))
 
@@ -541,7 +541,7 @@ class PatchedPipInventoryTest(unittest.TestCase):
             (work / relative).parent.mkdir(parents=True, exist_ok=True)
             (work / relative).write_text(text)
         # A second sink added to a reviewed file fails as well.
-        reviewed = "scripts/conformance/sagas-published-artifacts.sh"
+        reviewed = "scripts/conformance/replay-published-artifacts.sh"
         (work / reviewed).parent.mkdir(parents=True, exist_ok=True)
         (work / reviewed).write_text((ROOT / reviewed).read_text() + '\npython -m pip install "durable-workflow==$python_version" httpx\n')
 

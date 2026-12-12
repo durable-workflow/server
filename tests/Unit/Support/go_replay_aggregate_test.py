@@ -71,10 +71,10 @@ class GoReplayAggregateTest(unittest.TestCase):
 
 
 class ReplayDiscoveryTest(unittest.TestCase):
-    def observe(self, payload, native):
+    def observe(self, payload):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "cluster.json"
-            argv = ["-", "http://127.0.0.1:8080", "fixture-token", str(output), "3.42.0", str(native)]
+            argv = ["-", "http://127.0.0.1:8080", "fixture-token", str(output), "3.42.0"]
             with patch.object(sys, "argv", argv), patch("urllib.request.urlopen", return_value=BytesIO(json.dumps(payload).encode())):
                 exec(compile(DISCOVERY, str(RUNNER), "exec"), {})
             return json.loads(output.read_text())
@@ -82,16 +82,16 @@ class ReplayDiscoveryTest(unittest.TestCase):
     def test_published_native_does_not_need_the_php_replay_manifest(self):
         payload = {"implementation": "rust", "version": "3.42.0", "development": False,
                    "capabilities": dict.fromkeys(("history_export", "workflow_tasks", "activity_tasks"), True)}
-        self.assertEqual(payload, self.observe(payload, 1))
+        self.assertEqual(payload, self.observe(payload))
         for override in ({"version": "3.41.0"}, {"development": True}, {"implementation": "php"}, {"capabilities": {}}):
             with self.subTest(override=override), self.assertRaisesRegex(SystemExit, "pinned Native replay runtime"):
-                self.observe({**payload, **override}, 1)
+                self.observe({**payload, **override})
 
-    def test_legacy_php_replay_still_requires_its_contract(self):
-        payload = {"replay_verification_contract": {"schema_version": 1}}
-        self.assertEqual(payload, self.observe(payload, 0))
-        with self.assertRaisesRegex(SystemExit, "replay_verification_contract"):
-            self.observe({}, 0)
+    def test_a_php_server_is_refused_even_with_its_replay_contract(self):
+        payload = {"implementation": "php", "version": "2.11.8",
+                   "replay_verification_contract": {"schema_version": 1}}
+        with self.assertRaisesRegex(SystemExit, "pinned Native replay runtime"):
+            self.observe(payload)
 
 
 if __name__ == "__main__":

@@ -1,18 +1,16 @@
 # Published worker versioning
 
-The existing `worker-versioning-published-artifacts.sh` command covers Server
-routing, PHP/Python protocol clients, CLI controls and Waterline visibility.
-Set `DW_RUST_SDK_VERSION` to add the managed Rust worker cases. Cargo and Rust
-1.86 or newer are required in the runner environment. The selected Rust result
-must pass for the aggregate result to pass.
-
-For a focused Rust check, use the **Published Rust worker versioning** Action.
-Select an exact Server version, its immutable image digest and exact PHP, Python
-and Rust SDK versions. It starts an isolated MySQL/Redis/Server stack, verifies
-the image's release metadata and runs both the Rust cases and four mixed build
-cohorts. It removes the stack and consumer image even on failure. Results,
-service logs, worker observations and package provenance are retained for 30 days.
-The Action also selects an exact previous Rust SDK for the crate-upgrade case.
+The **Published Rust worker versioning** Action is the published-artifact
+worker-versioning check. (The PHP-stack `worker-versioning-published-artifacts.sh`
+runner was retired with the PHP 2.x Server in Server #1727.) Select an exact
+native Server 3.x version, its immutable image digest and exact PHP, Python and
+Rust SDK versions; pull-request checks use the native 3.53.0 release with Rust
+SDK 5.12.1 (upgrade origin 5.11.1), PHP SDK 3.52.0 and Python SDK 2.44.1. It
+starts the native Server on its default SQLite database, verifies the image's
+release label and runs both the Rust cases and four mixed build cohorts. It
+removes the Server, its database volume and the consumer image even on failure.
+Results, the Server log, worker observations and package provenance are retained
+for 30 days. Cargo and Rust 1.86 or newer are required in the runner environment.
 
 The same disposable topology can run on a Docker host with
 `bash scripts/conformance/worker-versioning-rust-host-published-artifacts.sh --result-dir DIR`.

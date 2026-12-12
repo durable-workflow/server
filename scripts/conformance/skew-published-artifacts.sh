@@ -18,8 +18,8 @@ Environment overrides:
   DW_SKEW_RUN_ROOT             Scratch directory. Defaults to mktemp.
   DW_SKEW_RESULT_DIR           Result directory. Defaults to run root.
   DW_SKEW_KEEP_RUN_ROOT=1      Keep scratch directory after success.
-  DW_SKEW_SERVER_URL           Existing published server URL to probe; disables compose startup.
-  DW_SERVER_IMAGE              Exact server image/tag/digest to test.
+  DW_SKEW_SERVER_URL           Required: the running published native Server 3.x to probe.
+                               (The PHP 2.x Server compose startup was retired in Server #1727.)
   DW_SERVER_VERSION            Exact published server version under test.
   DW_CLI_VERSION               Published CLI version under test.
   DW_PYTHON_SDK_VERSION        Published PyPI durable-workflow version under test.
@@ -46,7 +46,6 @@ Environment overrides:
   DW_SKEW_DOCKER_HOST_GATEWAY_NAME
                                Host name Dockerized PHP probes use to reach the recording proxy.
                                Defaults to host.docker.internal with a host-gateway mapping.
-  DW_SKEW_SERVER_PORT          Host port for the published server. Defaults to a free port.
   DW_SKEW_AUTH_TOKEN           Token used against the published server. Defaults to dev-token.
   DW_SKEW_NAMESPACE            Namespace used for probes. Defaults to default.
 USAGE
@@ -121,33 +120,6 @@ server.listen(0, '127.0.0.1', () => {
   console.log(address.port);
   server.close();
 });
-NODE
-}
-
-wait_for_server() {
-  local url="$1"
-
-node - <<'NODE' "$url"
-const baseUrl = process.argv[2].replace(/\/+$/, '');
-const readyUrl = `${baseUrl}/api/ready`;
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-(async () => {
-  for (let attempt = 0; attempt < 120; attempt += 1) {
-    try {
-      const response = await fetch(readyUrl);
-      if (response.ok) {
-        process.exit(0);
-      }
-    } catch {
-    }
-
-    await sleep(1000);
-  }
-
-  console.error(`published server did not become ready at ${readyUrl}`);
-  process.exit(1);
-})();
 NODE
 }
 
@@ -261,10 +233,7 @@ fi
 mkdir -p "$result_dir"
 
 run_label="$(printf '%s' "$(basename "$run_root")" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '-')"
-compose_project="dw-skew-${run_label}"
 server_url="${DW_SKEW_SERVER_URL:-}"
-server_started=0
-compose_cleanup_needed=0
 server_artifact_source="published_server_url"
 waterline_container=""
 
@@ -274,10 +243,6 @@ cleanup() {
   if [[ -n "$waterline_container" ]]; then
     docker logs "$waterline_container" >"$result_dir/waterline-serve-container.log" 2>&1 || true
     docker rm -f "$waterline_container" >/dev/null 2>&1 || true
-  fi
-
-  if [[ "$server_started" == "1" || "$compose_cleanup_needed" == "1" ]]; then
-    docker compose -p "$compose_project" -f "$repo_root/docker-compose.php.yml" down -v >/dev/null 2>&1 || true
   fi
 
   if [[ "$keep_run_root" != "1" && "$code" -eq 0 && "$result_dir" != "$run_root" ]]; then
@@ -347,87 +312,11 @@ if ! require_command node; then
   exit 127
 fi
 
+# Server #1727 retired the PHP 2.x Server compose topology this runner used to
+# start. Point it at a running native Server instead.
 if [[ -z "$server_url" ]]; then
-  if ! require_command docker; then
-    write_blocked_result 'skew conformance runner requires docker unless DW_SKEW_SERVER_URL points at an already running published server'
-    exit 1
-  fi
-
-  if ! docker compose version >/dev/null 2>&1; then
-    write_blocked_result 'skew conformance runner requires docker compose to start the published server topology'
-    exit 1
-  fi
-
-  server_port="${DW_SKEW_SERVER_PORT:-$(free_port)}"
-  server_url="http://127.0.0.1:${server_port}"
-  server_image="${DW_SERVER_IMAGE:-}"
-  if [[ -z "$server_image" ]]; then
-    if [[ -z "${DW_SERVER_VERSION:-}" ]]; then
-      write_blocked_result 'DW_SERVER_VERSION or DW_SERVER_IMAGE is required so skew conformance can run an exact published server artifact'
-      exit 1
-    fi
-    server_image="durableworkflow/server:${DW_SERVER_VERSION}"
-  fi
-
-  if [[ "$server_image" == *@sha256:* && -z "${DW_SERVER_VERSION:-}" ]]; then
-    write_blocked_result 'DW_SERVER_VERSION is required when DW_SERVER_IMAGE is digest-pinned so the run record carries a concrete server artifact version'
-    exit 1
-  fi
-
-  if [[ "$server_image" != *@sha256:* ]]; then
-    image_tag="${server_image##*:}"
-    if [[ "$image_tag" == "$server_image" ]] || ! is_exact_semver "$image_tag"; then
-      write_blocked_result "DW_SERVER_IMAGE must use an exact SemVer tag or an image digest; got ${server_image}"
-      exit 1
-    fi
-    if [[ -n "${DW_SERVER_VERSION:-}" && "${DW_SERVER_VERSION}" != "$image_tag" ]]; then
-      write_blocked_result "DW_SERVER_VERSION ${DW_SERVER_VERSION} does not match DW_SERVER_IMAGE tag ${image_tag}"
-      exit 1
-    fi
-    export DW_SERVER_VERSION="${DW_SERVER_VERSION:-$image_tag}"
-  fi
-  server_artifact_source="docker"
-  compose_cleanup_needed=1
-
-  if ! docker image pull "$server_image" >"$result_dir/docker-image-pull.log" 2>&1; then
-    write_blocked_result "published server image pull failed for ${server_image}; see docker-image-pull.log"
-    exit 1
-  fi
-
-  docker image inspect "$server_image" >"$result_dir/docker-image-inspect.json" 2>&1 || true
-
-  if ! SERVER_PORT="$server_port" \
-    DW_SERVER_IMAGE="$server_image" \
-    DW_SERVER_TAG="${DW_SERVER_VERSION:-}" \
-    DW_AUTH_TOKEN="${DW_SKEW_AUTH_TOKEN:-dev-token}" \
-    docker compose -p "$compose_project" -f "$repo_root/docker-compose.php.yml" up -d server worker >"$result_dir/docker-compose-up.log" 2>&1; then
-    write_blocked_result "published server failed to start from ${server_image}; see docker-compose-up.log"
-    exit 1
-  fi
-  server_started=1
-
-  if ! wait_for_server "$server_url"; then
-    write_blocked_result "published server did not become ready at ${server_url}/api/ready"
-    exit 1
-  fi
-
-  server_queue_worker_id=""
-  for _ in {1..30}; do
-    server_queue_worker_id="$(docker compose -p "$compose_project" -f "$repo_root/docker-compose.php.yml" ps -q worker 2>/dev/null || true)"
-    if [[ -n "$server_queue_worker_id" ]] \
-      && [[ "$(docker inspect -f '{{.State.Running}}' "$server_queue_worker_id" 2>/dev/null || true)" == "true" ]]; then
-      break
-    fi
-
-    server_queue_worker_id=""
-    sleep 1
-  done
-
-  if [[ -z "$server_queue_worker_id" ]]; then
-    docker compose -p "$compose_project" -f "$repo_root/docker-compose.php.yml" logs worker >"$result_dir/server-queue-worker.log" 2>&1 || true
-    write_blocked_result "published server queue worker failed to start; sdk-php compatible skew evidence requires queue-backed workflow task fixture polling; see server-queue-worker.log"
-    exit 1
-  fi
+  write_blocked_result 'DW_SKEW_SERVER_URL is required: start an exact published native Server 3.x and point the runner at it'
+  exit 1
 fi
 
 artifact_manifest="$run_root/published-artifacts.json"
@@ -562,7 +451,8 @@ if [[ -n "${DW_WATERLINE_VERSION:-}" ]]; then
 
     if [[ "$waterline_create_status" -eq 0 ]]; then
       mkdir -p "$run_root/waterline/database"
-      : > "$run_root/waterline/database/database.sqlite"
+      # Laravel's create-project may already have created it as the container user.
+      [[ -e "$run_root/waterline/database/database.sqlite" ]] || : > "$run_root/waterline/database/database.sqlite"
 
       if docker run --rm -v "$run_root/waterline:/app" -w /app composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee \
         composer require --no-interaction --no-progress \
