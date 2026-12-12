@@ -938,17 +938,18 @@ Native Server 3.53.0 and later can accept a signal argument list as an Avro
 JSON envelope on `POST /api/workflows/{id}/signal/{name}` only. This option is
 off by default. Set `DW_AVRO_JSON_SIGNAL_INPUT_ENABLED=true` to turn it on. The
 caller must authenticate as an operator or admin and send a `request_id`.
-The server stores the arguments as binary Avro. Releases after 3.53.0
-advertise the enabled option as `capabilities.avro_json_signal_input_v1`,
+The server stores the arguments as binary Avro. Native Server 3.54.0 and
+later advertise the enabled option as `capabilities.avro_json_signal_input_v1`,
 `{"supported": true, "version": 1}`, in `GET /api/cluster/info`. With the
 option off, or with `DW_AUTH_DRIVER=none`, the member is absent. 3.53.0 does
 not advertise the option. Clients send binary Avro when the member is absent. The
 [Avro JSON ingress contract](contracts/avro-json-ingress.md) defines the
 request, retry and rollout rules.
 
-The run-targeted signal route, `POST /api/workflows/{id}/runs/{runId}/signal/{name}`,
-has its own switch, `DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED`, also off
-by default, with the same identity and `request_id` requirements. When it is
+From Native Server 3.54.0, the run-targeted signal route,
+`POST /api/workflows/{id}/runs/{runId}/signal/{name}`, has its own switch,
+`DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED`, also off by default, with
+the same identity and `request_id` requirements. When it is
 on and authentication is enforced, discovery publishes
 `capabilities.avro_json_selected_run_signal_input_v1`,
 `{"supported": true, "version": 1}`. Each member covers only its own route,
@@ -956,7 +957,7 @@ and neither switch turns on the other route. A non-current `{runId}` is still
 `409 historical_run_command_rejected`, and the selected run is part of the
 `request_id` intent.
 
-Signal-with-start has a third switch,
+Native Server 3.54.0 and later give signal-with-start a third switch,
 `DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED`, also off by default. It
 admits Avro JSON in `signal_input` only. The start `input` stays binary Avro,
 and an Avro JSON start `input` is refused with a `422` validation failure
@@ -2800,7 +2801,7 @@ The session document has this shape:
                    "read_system_health": true, "read_dashboard": true, "read_workers": true,
                    "manage_schedules": true, "pause_activity_dispatch": true,
                    "read_service_catalog": true, "read_version_usage": true, "admin": false},
-  "server": {"version": "3.53.0", "build": "release"},
+  "server": {"version": "3.54.0", "build": "release"},
   "ui": {"base_path": "/waterline", "api_base_path": "/waterline/api", "csrf_header": "X-DW-CSRF-Token",
          "environment": {"name": "production", "color": "red"}}
 }

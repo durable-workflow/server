@@ -54,7 +54,7 @@ same `request_id` returns the original receipt.
 
 ### Discovery
 
-Native 3.53.0 admits the route but does not advertise it. In later releases,
+Native 3.53.0 admits the route but does not advertise it. From 3.54.0,
 an instance with the switch on and authentication enforced publishes this
 member under `capabilities` in `GET /api/cluster/info`:
 
