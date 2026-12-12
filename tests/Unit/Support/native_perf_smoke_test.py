@@ -76,15 +76,5 @@ class NativePerfSmokeTest(unittest.TestCase):
                     self.assertIsNone(smoke.container_memory(value))
                     run.assert_not_called()
 
-    def test_the_output_stays_inside_the_working_directory(self):
-        base = Path.cwd().resolve()
-        self.assertEqual(base / "build" / "perf", smoke.output_directory("build/perf"))
-        self.assertEqual(base / "build", smoke.output_directory(str(base / "build")))
-        for value in ("..", "../elsewhere", "/tmp", "build/../../x"):
-            with self.subTest(value):
-                with self.assertRaises(smoke.argparse.ArgumentTypeError):
-                    smoke.output_directory(value)
-
-
 if __name__ == "__main__":
     unittest.main()

@@ -11,8 +11,8 @@ that it stays inside fixed bounds:
 
 The run fails unless enough workflows complete, no start fails, health stays
 fast, and the server's memory stays under its ceiling, including after the
-workload drains. It writes summary.json and summary.md to the output
-directory. Standard library only.
+workload drains. It writes summary.json and summary.md to the
+checkout's build/perf. Standard library only.
 
 Usage: native_perf_smoke.py --base-url URL --token TOKEN --container ID
 """
@@ -57,13 +57,8 @@ def container_reference(value: str) -> str:
     return value
 
 
-def output_directory(value: str) -> Path:
-    """Accepts only a directory inside the working directory, such as build/perf."""
-    base = Path.cwd().resolve()
-    path = (base / value).resolve()
-    if path != base and not path.is_relative_to(base):
-        raise argparse.ArgumentTypeError(f"--output must stay inside {base}")
-    return path
+# The smoke always writes to the checkout's build/perf.
+OUTPUT_DIRECTORY = Path(__file__).resolve().parents[2] / "build" / "perf"
 
 
 def container_memory(container: str) -> int | None:
@@ -277,7 +272,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--token", required=True)
     parser.add_argument("--container", required=True, type=container_reference, help="server container ID or name for docker stats")
-    parser.add_argument("--output", type=output_directory, default="build/perf")
     parser.add_argument("--workflows", type=int, default=1000)
     parser.add_argument("--namespaces", type=int, default=4)
     parser.add_argument("--task-queues", type=int, default=8)
@@ -350,7 +344,7 @@ def main(argv: list[str] | None = None) -> int:
         "start_concurrency": args.start_concurrency, "start_seconds": round(started_seconds, 3),
         "workload_seconds": round(workload_seconds, 3),
     }, counters, start_latencies, start_errors, health, memory, final_memory)
-    write_report(args.output, summary, args.workflows, args.max_server_memory_mb)
+    write_report(OUTPUT_DIRECTORY, summary, args.workflows, args.max_server_memory_mb)
     return 0 if not summary["failures"] else 1
 
 
