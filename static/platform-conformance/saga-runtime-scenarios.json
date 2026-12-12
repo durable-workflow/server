@@ -560,9 +560,9 @@
   ],
   "host_runner_contract": {
     "status": "required_for_passing_sagas_conformance",
-    "runner_repository": "server",
-    "runner_path": "scripts/conformance/sagas-published-artifacts.sh",
-    "runner_command": "scripts/conformance/sagas-published-artifacts.sh --result-dir <result-dir>",
+    "runner_repository": "durable-workflow/.github",
+    "runner_path": "conformance/polyglot/scripts/sdk-saga-effect-recovery.sh",
+    "runner_command": "conformance/polyglot/scripts/sdk-saga-effect-recovery.sh",
     "must_execute_against_published_artifacts": true,
     "pass_record_requires_zero_exit_status": true,
     "nonzero_runner_exit_record_outcome": "error",
@@ -607,7 +607,21 @@
         "scenario_status": "fail",
         "finding_source": "saga_runtime_contract.finding_policy"
       }
-    }
+    },
+    "retired_runner": {
+      "repository": "durable-workflow/server",
+      "runner_path": "scripts/conformance/sagas-published-artifacts.sh",
+      "runner_command": "scripts/conformance/sagas-published-artifacts.sh --result-dir <result-dir>",
+      "retired_by": "durable-workflow/server#1727"
+    },
+    "native_runners": [
+      {
+        "repository": "durable-workflow/.github",
+        "path": "conformance/polyglot/scripts/sdk-saga-effect-recovery.sh",
+        "command": "conformance/polyglot/scripts/sdk-saga-effect-recovery.sh",
+        "covers": "reverse compensation, typed failure, replay before compensation and worker loss after a committed compensation effect in all nine directions"
+      }
+    ]
   },
   "finding_policy": {
     "root_cause_owners": {

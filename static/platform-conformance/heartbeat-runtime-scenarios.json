@@ -342,7 +342,7 @@
   },
   "host_runner_contract": {
     "status": "required_for_passing_heartbeats_conformance",
-    "runner_repository": "platform_conformance_host",
+    "runner_repository": "durable-workflow/.github",
     "runner_id": "heartbeats",
     "result_schema": "durable-workflow.v2.heartbeat-runtime.result",
     "result_files": [
@@ -377,11 +377,8 @@
       "per-cell-timeout-and-peer-evidence-retention"
     ],
     "shared_server_wave": {
-      "status": "host_executable_published_artifact_runner",
+      "status": "retired_with_php_server",
       "runner_repository": "server",
-      "runner_path": "scripts/conformance/heartbeats-wave-published-artifacts.sh",
-      "runner_command": "scripts/conformance/heartbeats-wave-published-artifacts.sh --result-dir <result-dir>",
-      "server_lifecycle_path": "scripts/conformance/heartbeats-shared-server.sh",
       "result_schema": "durable-workflow.v2.heartbeat-runtime.shared-wave-result",
       "result_file": "heartbeat-shared-wave-result.json",
       "maximum_wall_time_seconds": 540,
@@ -438,7 +435,14 @@
         "verify_stable_empty_owned_resource_inventory_before_pass",
         "classify_cleanup_failure_as_runner_evidence"
       ],
-      "standalone_clean_bootstrap_path_preserved": true
+      "standalone_clean_bootstrap_path_preserved": true,
+      "retired_runner": {
+        "repository": "durable-workflow/server",
+        "runner_path": "scripts/conformance/heartbeats-wave-published-artifacts.sh",
+        "runner_command": "scripts/conformance/heartbeats-wave-published-artifacts.sh --result-dir <result-dir>",
+        "server_lifecycle_path": "scripts/conformance/heartbeats-shared-server.sh",
+        "retired_by": "durable-workflow/server#1727"
+      }
     },
     "runtime_shards": {
       "sdk-php": {
@@ -489,10 +493,8 @@
     },
     "focused_runners": {
       "sdk-php-heartbeat-loop": {
-        "status": "host_executable_published_artifact_runner",
+        "status": "retired_with_php_server",
         "runner_repository": "server",
-        "runner_path": "scripts/conformance/heartbeats-published-artifacts.sh",
-        "runner_command": "scripts/conformance/heartbeats-published-artifacts.sh --result-dir <result-dir>",
         "scenario_id": "php_sdk_heartbeat_loop",
         "result_schema": "durable-workflow.v2.heartbeat-runtime.php-sdk-loop-evidence",
         "result_file": "php-sdk-heartbeat-loop-evidence.json",
@@ -526,13 +528,17 @@
           "python_sdk_heartbeat_loop",
           "rust_sdk_heartbeat_loop",
           "waterline_worker_status_visibility"
-        ]
+        ],
+        "retired_runner": {
+          "repository": "durable-workflow/server",
+          "runner_path": "scripts/conformance/heartbeats-published-artifacts.sh",
+          "runner_command": "scripts/conformance/heartbeats-published-artifacts.sh --result-dir <result-dir>",
+          "retired_by": "durable-workflow/server#1727"
+        }
       },
       "sdk-python-heartbeat-loop": {
-        "status": "host_executable_published_artifact_runner",
+        "status": "retired_with_php_server",
         "runner_repository": "server",
-        "runner_path": "scripts/conformance/heartbeats-python-published-artifacts.sh",
-        "runner_command": "scripts/conformance/heartbeats-python-published-artifacts.sh --result-dir <result-dir>",
         "scenario_id": "python_sdk_heartbeat_loop",
         "result_schema": "durable-workflow.v2.heartbeat-runtime.python-sdk-loop-evidence",
         "result_file": "python-sdk-heartbeat-loop-evidence.json",
@@ -565,13 +571,17 @@
           "php_sdk_heartbeat_loop",
           "rust_sdk_heartbeat_loop",
           "waterline_worker_status_visibility"
-        ]
+        ],
+        "retired_runner": {
+          "repository": "durable-workflow/server",
+          "runner_path": "scripts/conformance/heartbeats-python-published-artifacts.sh",
+          "runner_command": "scripts/conformance/heartbeats-python-published-artifacts.sh --result-dir <result-dir>",
+          "retired_by": "durable-workflow/server#1727"
+        }
       },
       "sdk-rust-heartbeat-loop": {
-        "status": "host_executable_published_artifact_runner",
+        "status": "retired_with_php_server",
         "runner_repository": "server",
-        "runner_path": "scripts/conformance/heartbeats-rust-published-artifacts.sh",
-        "runner_command": "scripts/conformance/heartbeats-rust-published-artifacts.sh --result-dir <result-dir>",
         "scenario_id": "rust_sdk_heartbeat_loop",
         "result_schema": "durable-workflow.v2.heartbeat-runtime.rust-sdk-loop-evidence",
         "result_file": "rust-sdk-heartbeat-loop-evidence.json",
@@ -606,7 +616,13 @@
           "php_sdk_heartbeat_loop",
           "python_sdk_heartbeat_loop",
           "waterline_worker_status_visibility"
-        ]
+        ],
+        "retired_runner": {
+          "repository": "durable-workflow/server",
+          "runner_path": "scripts/conformance/heartbeats-rust-published-artifacts.sh",
+          "runner_command": "scripts/conformance/heartbeats-rust-published-artifacts.sh --result-dir <result-dir>",
+          "retired_by": "durable-workflow/server#1727"
+        }
       }
     },
     "routing_policy": {
@@ -634,6 +650,24 @@
         "finding_source": "heartbeat_runtime_contract.finding_policy",
         "owner": "sdk-rust"
       }
-    }
+    },
+    "runner_path": "conformance/polyglot/scripts/sdk-worker-presence.sh",
+    "runner_command": "conformance/polyglot/scripts/sdk-worker-presence.sh",
+    "native_runners": [
+      {
+        "repository": "durable-workflow/.github",
+        "path": "conformance/polyglot/scripts/sdk-worker-presence.sh",
+        "command": "conformance/polyglot/scripts/sdk-worker-presence.sh",
+        "covers": "managed worker heartbeats, staleness after process loss and replacement in PHP, Python and Rust"
+      },
+      {
+        "repository": "durable-workflow/.github",
+        "path": "conformance/polyglot/scripts/sdk-activity-recovery.sh",
+        "command": "conformance/polyglot/scripts/sdk-activity-recovery.sh",
+        "workflow": ".github/workflows/sdk-activity-recovery.yml",
+        "covers": "application progress heartbeat and missing-progress retry in all nine workflow/activity directions"
+      }
+    ],
+    "result_files_describe": "retired_runner"
   }
 }

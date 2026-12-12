@@ -361,9 +361,9 @@
   "host_runner_contract": {
     "status": "published_handoff_proves_all_timer_runtime_cells_including_operator_visible_waiting_state",
     "result_schema": "durable-workflow.v2.timer-runtime.result",
-    "runner_repository": "server",
-    "runner_path": "scripts/conformance/timers-published-artifacts.sh",
-    "runner_command": "scripts/conformance/timers-published-artifacts.sh --result-dir <result-dir>",
+    "runner_repository": "durable-workflow/.github",
+    "runner_path": "conformance/polyglot/scripts/sdk-timers.sh",
+    "runner_command": "conformance/polyglot/scripts/sdk-timers.sh",
     "result_files": [
       "pins.json",
       "run-metadata.json",
@@ -416,6 +416,22 @@
         "scenario_status": "fail",
         "finding_source": "timer_runtime_contract.finding_policy"
       }
-    }
+    },
+    "retired_runner": {
+      "repository": "durable-workflow/server",
+      "runner_path": "scripts/conformance/timers-published-artifacts.sh",
+      "runner_command": "scripts/conformance/timers-published-artifacts.sh --result-dir <result-dir>",
+      "retired_by": "durable-workflow/server#1727"
+    },
+    "native_runners": [
+      {
+        "repository": "durable-workflow/.github",
+        "path": "conformance/polyglot/scripts/sdk-timers.sh",
+        "command": "conformance/polyglot/scripts/sdk-timers.sh",
+        "workflow": ".github/workflows/sdk-timers.yml",
+        "covers": "timer completion, worker SIGKILL and cold replay, Server restart and cancellation in PHP, Python and Rust"
+      }
+    ],
+    "result_files_describe": "retired_runner"
   }
 }

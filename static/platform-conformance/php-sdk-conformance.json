@@ -119,9 +119,7 @@
   },
   "host_runner_contract": {
     "runner_id": "workflow-lifecycle",
-    "host_runner_path": "scripts/conformance/workflow-lifecycle-host-published-artifacts.sh",
     "scenario_runner_path": "scripts/conformance/php-sdk-published-artifacts.sh",
-    "scenario_runner_image_path": "/app/scripts/conformance/php-sdk-published-artifacts.sh",
     "result_file": "php-sdk-conformance-result.json",
     "lifecycle_sidecar_file": "php-sdk-lifecycle-evidence.json",
     "required_environment": [
@@ -158,6 +156,23 @@
           "bounded_failure_attribution"
         ]
       }
-    }
+    },
+    "retired_runner": {
+      "repository": "durable-workflow/server",
+      "host_runner_path": "scripts/conformance/workflow-lifecycle-host-published-artifacts.sh",
+      "scenario_runner_image_path": "/app/scripts/conformance/php-sdk-published-artifacts.sh",
+      "retired_by": "durable-workflow/server#1727"
+    },
+    "runner_repository": "durable-workflow/server",
+    "runner_path": "scripts/conformance/php-sdk-published-artifacts.sh",
+    "runner_command": "scripts/conformance/php-sdk-published-artifacts.sh --result-dir <result-dir>",
+    "native_runners": [
+      {
+        "repository": "durable-workflow/server",
+        "path": "scripts/conformance/php-sdk-published-artifacts.sh",
+        "command": "scripts/conformance/php-sdk-published-artifacts.sh --result-dir <result-dir>",
+        "covers": "the installed PHP SDK client and managed Worker against an already-running native Server (DW_PHP_SDK_CONFORMANCE_SERVER_URL)"
+      }
+    ]
   }
 }

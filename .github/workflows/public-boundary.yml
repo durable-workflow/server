@@ -51,3 +51,6 @@ jobs:
           python3 scripts/ci/check-docker-workflow-isolation.py
           python3 -m unittest tests/Unit/Support/docker_workflow_isolation_policy_test.py
           python3 -m unittest tests/Unit/Support/apt_no_retries_test.py
+
+      - name: Check platform-conformance runner paths
+        run: python3 -m unittest tests/Unit/Support/platform_conformance_runners_test.py

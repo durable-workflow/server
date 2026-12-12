@@ -330,9 +330,9 @@
   },
   "host_runner_contract": {
     "status": "required_for_passing_principal_attribution_conformance",
-    "runner_repository": "server",
-    "runner_path": "scripts/conformance/principal-attribution-published-artifacts.sh",
-    "runner_command": "scripts/conformance/principal-attribution-published-artifacts.sh --result-dir <result-dir>",
+    "runner_repository": "durable-workflow/.github",
+    "runner_path": "conformance/polyglot/scripts/sdk-namespaces.sh",
+    "runner_command": "conformance/polyglot/scripts/sdk-namespaces.sh",
     "result_schema": "durable-workflow.v2.principal-attribution-conformance.result",
     "result_files": [
       "pins.json",
@@ -383,7 +383,30 @@
         "finding_type": "runner_gap",
         "owner": "conformance_harness"
       }
-    }
+    },
+    "retired_runner": {
+      "repository": "durable-workflow/server",
+      "runner_path": "scripts/conformance/principal-attribution-published-artifacts.sh",
+      "runner_command": "scripts/conformance/principal-attribution-published-artifacts.sh --result-dir <result-dir>",
+      "retired_by": "durable-workflow/server#1727"
+    },
+    "native_runners": [
+      {
+        "repository": "durable-workflow/.github",
+        "path": "conformance/polyglot/scripts/sdk-namespaces.sh",
+        "command": "conformance/polyglot/scripts/sdk-namespaces.sh",
+        "workflow": ".github/workflows/sdk-namespaces.yml",
+        "covers": "forged body fields and headers, credential rotation, start/signal/query/completion/failure/cancellation actors, CLI and Waterline visibility"
+      },
+      {
+        "repository": "durable-workflow/.github",
+        "path": "conformance/polyglot/scripts/sdk-children.sh",
+        "command": "conformance/polyglot/scripts/sdk-children.sh",
+        "workflow": ".github/workflows/sdk-children.yml",
+        "covers": "cancellation requester attribution through PHP, Python and Rust clients, worker-role 403 and unauthenticated 401 refusals"
+      }
+    ],
+    "result_files_describe": "retired_runner"
   },
   "finding_policy": {
     "root_cause_owners": {

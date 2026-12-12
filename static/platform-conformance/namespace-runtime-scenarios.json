@@ -289,9 +289,9 @@
   ],
   "host_runner_contract": {
     "status": "required_for_passing_namespace_conformance",
-    "runner_repository": "server",
-    "runner_path": "scripts/conformance/namespaces-published-artifacts.sh",
-    "runner_command": "scripts/conformance/namespaces-published-artifacts.sh --result-dir <result-dir>",
+    "runner_repository": "durable-workflow/.github",
+    "runner_path": "conformance/polyglot/scripts/sdk-namespaces.sh",
+    "runner_command": "conformance/polyglot/scripts/sdk-namespaces.sh",
     "result_schema": "durable-workflow.v2.namespace-runtime.result",
     "must_execute_against_published_artifacts": true,
     "must_emit_result_for_every_required_scenario": true,
@@ -305,6 +305,22 @@
       "artifact-install-evidence.json",
       "namespaces-result.json",
       "namespaces-record.json"
-    ]
+    ],
+    "retired_runner": {
+      "repository": "durable-workflow/server",
+      "runner_path": "scripts/conformance/namespaces-published-artifacts.sh",
+      "runner_command": "scripts/conformance/namespaces-published-artifacts.sh --result-dir <result-dir>",
+      "retired_by": "durable-workflow/server#1727"
+    },
+    "native_runners": [
+      {
+        "repository": "durable-workflow/.github",
+        "path": "conformance/polyglot/scripts/sdk-namespaces.sh",
+        "command": "conformance/polyglot/scripts/sdk-namespaces.sh",
+        "workflow": ".github/workflows/sdk-namespaces.yml",
+        "covers": "namespace-bound credentials, cross-namespace refusal and isolation through Rust SDK clients and workers"
+      }
+    ],
+    "result_files_describe": "retired_runner"
   }
 }

@@ -62,10 +62,31 @@ namespaces, Nexus, principal attribution, the Python SDK parity runner, sagas,
 schedules, signals/queries, timers, workflow updates, worker versioning
 (PHP stack) and the workflow lifecycle host runner. Their scripts are no longer
 in `scripts/conformance/`. The native Server does not publish the matching
-`/api/cluster/info` manifests (it reports them as `false` capabilities), and the
+`/api/cluster/info` manifests (it reports them as `false` capabilities). The
 public scenario manifests under `static/platform-conformance/` remain as the
-scenario definitions, with their historical runner paths. The paragraphs below
-describe those handoffs as they were. Native published-artifact evidence comes
+scenario definitions. Each `host_runner_contract` now names the current native
+runner in `runner_repository`, `runner_path` and `runner_command`, lists every
+native runner that covers the category in `native_runners`, and keeps the
+retired script under `retired_runner`. A `result_files_describe` value of
+`retired_runner` means the listed result files are the retired runner's, not
+the native runner's. `tests/Unit/Support/platform_conformance_runners_test.py`
+fails if a manifest names a Server path that does not exist.
+
+| Manifest | Native runners |
+| --- | --- |
+| `activity-runtime-scenarios.json` | .github `conformance/polyglot/scripts/sdk-activity-recovery.sh`, `polyglot.sh` |
+| `heartbeat-runtime-scenarios.json` | .github `sdk-worker-presence.sh`, `sdk-activity-recovery.sh` |
+| `namespace-runtime-scenarios.json` | .github `sdk-namespaces.sh` |
+| `principal-attribution-scenarios.json` and the served `principal_attribution_contract` | .github `sdk-namespaces.sh`, `sdk-children.sh` |
+| `saga-runtime-scenarios.json` | .github `sdk-saga-effect-recovery.sh` |
+| `signal-query-runtime-scenarios.json` | `scripts/conformance/native-sdk-published-artifacts.sh --scope signals-queries` |
+| `timer-runtime-scenarios.json` | .github `sdk-timers.sh` |
+| `worker-versioning-runtime-scenarios.json` | `scripts/conformance/worker-versioning-rust-host-published-artifacts.sh` |
+| `php-sdk-conformance.json` | `scripts/conformance/php-sdk-published-artifacts.sh` against a running native Server |
+
+The .github runners live in `durable-workflow/.github` under
+`conformance/polyglot/scripts/`. The paragraphs below describe the retired
+handoffs as they were. Native published-artifact evidence comes
 from `replay-published-artifacts.sh`, the `worker-versioning-rust-*` Rust and
 mixed-cohort runner, `skew-published-artifacts.sh` (which now requires
 `DW_SKEW_SERVER_URL` pointing at a running native Server, and proves each

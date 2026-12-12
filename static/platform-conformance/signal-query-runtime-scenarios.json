@@ -119,9 +119,7 @@
   ],
   "host_runner_contract": {
     "runner_id": "signals-queries",
-    "runner_path": "scripts/conformance/signals-queries-published-artifacts.sh",
-    "php_worker_fixture": "scripts/conformance/fixtures/php-sdk/signals-queries-worker.php",
-    "php_client_fixture": "scripts/conformance/fixtures/php-sdk/signals-queries-client.php",
+    "runner_path": "scripts/conformance/native-sdk-published-artifacts.sh",
     "source_free_php_sdk_project_required": true,
     "portable_result_contract": {
       "schema": "durable-workflow.v1.portable-native-evidence",
@@ -151,6 +149,24 @@
       "product_assertions": "fail_closed_before_projection",
       "sensitive_values": "omitted",
       "unbounded_payloads": "sha256_summary_without_payload_bytes"
-    }
+    },
+    "retired_runner": {
+      "repository": "durable-workflow/server",
+      "runner_path": "scripts/conformance/signals-queries-published-artifacts.sh",
+      "php_worker_fixture": "scripts/conformance/fixtures/php-sdk/signals-queries-worker.php",
+      "php_client_fixture": "scripts/conformance/fixtures/php-sdk/signals-queries-client.php",
+      "retired_by": "durable-workflow/server#1727"
+    },
+    "runner_repository": "durable-workflow/server",
+    "runner_command": "scripts/conformance/native-sdk-published-artifacts.sh --scope signals-queries --result-dir <result-dir>",
+    "native_runners": [
+      {
+        "repository": "durable-workflow/server",
+        "path": "scripts/conformance/native-sdk-published-artifacts.sh",
+        "command": "scripts/conformance/native-sdk-published-artifacts.sh --scope signals-queries --result-dir <result-dir>",
+        "workflow": ".github/workflows/published-native-sdk.yml",
+        "covers": "ordered signals from two clients, signals while no worker runs, cold-replacement replay, undeclared and mistyped requests across PHP and Python SDK workers and clients"
+      }
+    ]
   }
 }
