@@ -369,6 +369,12 @@ paths:
     post:
       tags: [workflows]
       operationId: signalWorkflow
+      description: >-
+        When GET /api/cluster/info advertises
+        capabilities.avro_json_signal_input_v1, an authenticated operator or
+        admin can send input as an Avro JSON envelope, codec avro-json with a
+        value member holding a Value datum, together with a request_id. The
+        server stores binary Avro. Without the advertisement, send binary Avro.
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/WorkflowIdPath"

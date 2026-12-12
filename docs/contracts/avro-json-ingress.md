@@ -45,9 +45,46 @@ When enabled, the route accepts this body:
 
 Every other route, including selected-run signals, signal-with-start,
 updates, stream appends and worker completions, keeps its existing parser,
-which refuses the `avro-json` codec. Cluster discovery does not advertise this
-setting.
+which refuses the `avro-json` codec.
 
 Restart with the switch off to roll back. Stored signals are already binary,
 so no data changes. A binary retry with the same typed arguments under the
 same `request_id` returns the original receipt.
+
+### Discovery
+
+Native 3.53.0 admits the route but does not advertise it. In later releases,
+an instance with the switch on and authentication enforced publishes this
+member under `capabilities` in `GET /api/cluster/info`:
+
+```json
+{
+  "avro_json_signal_input_v1": {
+    "supported": true,
+    "version": 1
+  }
+}
+```
+
+With the switch off, or with the `none` auth driver, the member is absent and
+nothing else in discovery changes. The member is not part of
+`worker_protocol.server_capabilities`, so it does not change worker
+registration replies or the worker capabilities digest.
+
+Version 1 covers only the keyed current-run route above. It does not cover
+selected-run signals, signal-with-start or any other route. Those routes need
+their own reviewed admission and their own discovery member. This member never
+widens to cover them.
+
+A client treats an absent or malformed member, a `supported` value other than
+literal `true`, or an unknown version as unavailable, and sends binary Avro.
+Discovery describes the instance that answered. During a rollout or rollback,
+another instance can still refuse with `422 unsupported_payload_codec`. That
+refusal writes nothing, so the client can resend the same signal as binary
+Avro under the same `request_id`. If an earlier Avro JSON attempt was
+admitted, the binary retry with the same typed arguments returns its original
+receipt.
+
+The member describes a request format only. Discovery does not grant
+authority: the signal route still requires an operator or admin credential,
+and the namespace and the `request_id` rules above apply unchanged.

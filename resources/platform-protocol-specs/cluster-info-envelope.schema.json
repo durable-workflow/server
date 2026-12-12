@@ -106,6 +106,15 @@
         "activity_tasks": {"type": "boolean"},
         "workflow_activity_result_inspection": {"type": "boolean", "description": "Targeted canonical result inspection for a remote activity in one explicit run. Missing or false means unsupported; local activities remain explicitly unqualified."},
         "signals": {"type": "boolean"},
+        "avro_json_signal_input_v1": {
+          "type": "object",
+          "description": "Optional. The instance accepts an Avro JSON input envelope on the keyed current-run signal route, POST /api/workflows/{workflow_id}/signal/{signal_name}, from an authenticated operator or admin with a request_id. Version 1 covers no other route. Absent, malformed, a supported value other than true, or an unknown version means unavailable: send binary Avro.",
+          "required": ["supported", "version"],
+          "properties": {
+            "supported": {"type": "boolean", "const": true},
+            "version": {"type": "integer", "const": 1}
+          }
+        },
         "queries": {"type": "boolean"},
         "updates": {"type": "boolean"},
         "schedules": {"type": "boolean"},

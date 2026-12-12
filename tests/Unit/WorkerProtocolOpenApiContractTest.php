@@ -53,6 +53,32 @@ class WorkerProtocolOpenApiContractTest extends TestCase
         }
     }
 
+    public function test_avro_json_signal_input_descriptor_is_optional_and_exact(): void
+    {
+        $root = dirname(__DIR__, 2).'/resources/platform-protocol-specs/';
+        $document = json_decode(file_get_contents($root.'cluster-info-envelope.schema.json'), true, flags: JSON_THROW_ON_ERROR);
+        $schema = OpenApiSchema::fromFile($root.'cluster-info-envelope.schema.json');
+        $field = 'avro_json_signal_input_v1';
+        $this->assertNotContains($field, $document['properties']['capabilities']['required'], 'A disabled instance omits the member.');
+        $pointer = '#/properties/capabilities/properties/'.$field;
+        $schema->assertReferenceMatches($pointer, (object) ['supported' => true, 'version' => 1]);
+        $invalid = [
+            'unsupported' => (object) ['supported' => false, 'version' => 1],
+            'unknown version' => (object) ['supported' => true, 'version' => 2],
+            'string version' => (object) ['supported' => true, 'version' => '1'],
+            'missing version' => (object) ['supported' => true],
+            'boolean flag' => true,
+        ];
+        foreach ($invalid as $case => $descriptor) {
+            try {
+                $schema->assertReferenceMatches($pointer, $descriptor);
+                $this->fail('Invalid signal input descriptor accepted: '.$case);
+            } catch (AssertionFailedError $error) {
+                $this->assertStringNotContainsString('Invalid signal input descriptor accepted:', $error->getMessage());
+            }
+        }
+    }
+
     public function test_registration_accepts_workflow_command_declarations_and_legacy_omission(): void
     {
         $schema = OpenApiSchema::fromFile(dirname(__DIR__, 2).'/resources/platform-protocol-specs/worker-protocol-api.openapi.yaml');

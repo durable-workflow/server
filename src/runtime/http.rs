@@ -1498,6 +1498,8 @@ async fn cluster(
     let structural_limits = runtime.cluster_structural_limits(&metrics_config(&runtime)).await?;
     let request_contract = super::visibility::request_contract();
     let client_compatibility = super::cluster_info::client_compatibility(&auth_composition, &request_contract);
+    let mut control_capabilities = super::cluster_info::capabilities();
+    super::avro_json_ingress::advertise(&runtime, &mut control_capabilities);
     let mut worker_capabilities = capabilities();
     if runtime.avro_json_activity_poll_enabled() {
         super::avro_json_egress::advertise(&mut worker_capabilities);
@@ -1516,7 +1518,7 @@ async fn cluster(
     }
     Ok(Json(
         json!({"version": super::cluster_info::version(), "implementation": "rust", "development": super::cluster_info::build_identity().0,
-        "capabilities": super::cluster_info::capabilities(), "structural_limits": structural_limits,
+        "capabilities": control_capabilities, "structural_limits": structural_limits,
         "discovery": super::cluster_info::discovery(), "native_unqualified": super::cluster_info::unqualified(),
         "server_id": super::payload_discovery::server_id(), "default_namespace": "default",
         "namespace": namespace, "limits": limits,
