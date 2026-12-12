@@ -5,11 +5,11 @@ type: application
 # The chart's own semver version. Bumped on every chart release; treated as
 # independent of the server image version (appVersion). Breaking-change rules
 # for this version live in docs/UPGRADING.md alongside the chart.
-version: 5.11.0
+version: 5.12.0
 # The immutable native Durable Workflow Server this chart release packages.
 # The onboarding default in values.yaml and appVersion are generated from the
 # checked-in source release record (helm_chart.app_version).
-appVersion: "3.52.1"
+appVersion: "3.53.0"
 kubeVersion: ">=1.27.0-0"
 home: https://durable-workflow.github.io/docs/2.0/deployment
 sources:
@@ -30,10 +30,10 @@ annotations:
   # exact commit that most recently changed the packaged chart.
   org.opencontainers.image.source: https://github.com/durable-workflow/server
   dev.durable-workflow.source-revision: "unreleased"
-  dev.durable-workflow.image-reference: "docker.io/durableworkflow/server:3.52.1"
+  dev.durable-workflow.image-reference: "docker.io/durableworkflow/server:3.53.0"
   artifacthub.io/license: MIT
   artifacthub.io/category: integration-delivery
   # Free-form changelog for the current chart release shown by Artifact Hub.
   artifacthub.io/changes: |
-    - kind: added
-      description: "Selects native Server 3.52.1, the first promoted release that builds in Waterline, the operator UI (off by default), and adds a read-only viewer role. Upgrades from 3.51.x need a stopped-node schema upgrade. Values are unchanged; the README shows how to enable the UI. See docs/UPGRADING.md."
+    - kind: changed
+      description: "Selects native Server 3.53.0: fewer database reads and writes per workflow transition, and an opt-in DW_AVRO_JSON_SIGNAL_INPUT_ENABLED switch for Avro JSON keyed signal input. Same schema as 3.52.1, so upgrades from chart 5.11.0 need no schema step; values are unchanged. See docs/UPGRADING.md."

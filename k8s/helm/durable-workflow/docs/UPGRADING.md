@@ -69,6 +69,25 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 5.12.0 / Server 3.53.0 (native)
+
+Chart 5.12.0 selects [native Server 3.53.0](../../../../docs/releases/3.53.0.md).
+It uses the same database schema as 3.52.1, so an upgrade from chart 5.11.0
+needs no schema step, and the chart's values are unchanged. An upgrade from
+chart 5.10.x still needs the 5.11.0 schema step below.
+
+This is a minor chart bump because Server 3.53.0 adds two settings. Both
+are read from the environment, so set them with `config.extraEnv` if needed:
+
+- `DW_TRANSITION_RUN_SNAPSHOT`, on by default, serves repeated reads of the
+  same run within one write transaction from the first read (#1714). Set
+  `"false"` to read every time.
+- `DW_AVRO_JSON_SIGNAL_INPUT_ENABLED`, off by default, admits Avro JSON input
+  on keyed signals (#1716).
+
+On MySQL and MariaDB the run summary is now updated in place instead of
+replaced (#1712).
+
 ### Chart 5.11.0 / Server 3.52.1 (native)
 
 **Run an explicit native schema upgrade.** Chart 5.11.0 selects
