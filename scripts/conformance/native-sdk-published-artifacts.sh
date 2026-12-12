@@ -1,0 +1,245 @@
+#!/usr/bin/env bash
+# Published-artifact checks of a native Server through published SDK packages.
+#
+#   native-sdk-published-artifacts.sh --scope SCOPE --result-dir DIR
+#   native-sdk-published-artifacts.sh --cleanup DIR
+#
+# SCOPE is one of:
+#   signals-queries  Signals and queries across PHP and Python SDK workers and
+#                    clients: ordered delivery from two clients, signals while
+#                    no worker runs, cold-replacement replay, undeclared and
+#                    mistyped requests, and the completed run.
+#   nexus            The PHP and Python SDK service-call clients against the
+#                    native service catalog: admission, idempotent replay,
+#                    describe, cancel, deadline expiry, and the explicit
+#                    refusals of workflow-bound handlers and of authored caller
+#                    workflows (native does not run them yet).
+#   migration        The two ways onto the native release: upgrade-takeover of a
+#                    PHP 2.x SQLite database and schema-upgrade of an earlier
+#                    native release's PostgreSQL database. In-flight runs written through
+#                    the SDKs before the upgrade resume, are signalled, queried
+#                    and complete afterwards.
+#
+# Every artifact is a published one at an exact version: the native image by
+# digest, durable-workflow/sdk from Packagist and durable-workflow from PyPI.
+# Required environment: DW_SERVER_VERSION, DW_SERVER_IMAGE, DW_PHP_SDK_VERSION,
+# DW_PYTHON_SDK_VERSION. The migration scope also needs DW_TAKEOVER_SOURCE_IMAGE
+# (a published PHP 2.x image by digest) and DW_SCHEMA_SOURCE_IMAGE (an earlier
+# native release by digest).
+#
+# The result is <DIR>/<scope>-result.json. The command exits non-zero when any
+# check fails.
+set -euo pipefail
+
+usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+[[ $# == 4 && "$1" == --scope && "$3" == --result-dir ]] || [[ $# == 2 && "$1" == --cleanup ]] || usage
+mode="$1"
+if [[ "$mode" == --scope ]]; then
+  scope="$2"
+  case "$scope" in signals-queries|nexus|migration) ;; *) usage ;; esac
+  result_arg="$4"
+else
+  scope=""
+  result_arg="$2"
+fi
+mkdir -p "$result_arg"
+result_dir="$(cd "$result_arg" && pwd)"
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+run_id="${DW_JOB_RESOURCE_PREFIX:-${GITHUB_RUN_ID:-$(date -u +%s)}-${GITHUB_RUN_ATTEMPT:-$$}-${GITHUB_JOB:-native-sdk}}"
+resource="dw-native-sdk-${run_id}"
+postgres_image="${DW_NATIVE_SDK_POSTGRES_IMAGE:-postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826}"
+digest='@sha256:[0-9a-f]{64}$'
+
+cleanup() {
+  local status=$?
+  if [[ "$mode" != --cleanup ]]; then
+    for name in server source source-queue postgres; do
+      docker logs "$resource-$name" > "$result_dir/$name.log" 2>&1 || true
+    done
+  fi
+  docker rm -f -v "$resource-probe" "$resource-server" "$resource-source" "$resource-source-queue" \
+    "$resource-postgres" >/dev/null 2>&1 || true
+  docker image rm "$resource-probe:qualification" >/dev/null 2>&1 || true
+  docker volume rm "$resource-database" "$resource-backup" >/dev/null 2>&1 || true
+  docker network rm "$resource" >/dev/null 2>&1 || true
+  exit "$status"
+}
+if [[ "$mode" == --cleanup ]]; then cleanup; fi
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+for variable in DW_SERVER_VERSION DW_PHP_SDK_VERSION DW_PYTHON_SDK_VERSION; do
+  [[ "${!variable:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf '%s must be an exact version.\n' "$variable" >&2; exit 2; }
+done
+[[ "${DW_SERVER_IMAGE:-}" =~ ^(docker.io/)?durableworkflow/server$digest ]] \
+  || { printf '%s\n' 'DW_SERVER_IMAGE must be durableworkflow/server@sha256:<digest>.' >&2; exit 2; }
+if [[ "$scope" == migration ]]; then
+  for variable in DW_TAKEOVER_SOURCE_IMAGE DW_SCHEMA_SOURCE_IMAGE; do
+    [[ "${!variable:-}" =~ ^(docker.io/)?durableworkflow/server$digest ]] \
+      || { printf '%s must be durableworkflow/server@sha256:<digest>.\n' "$variable" >&2; exit 2; }
+  done
+fi
+
+release_of() { docker inspect --format '{{ index .Config.Labels "dev.durable-workflow.release.tag" }}' "$1" 2>/dev/null || true; }
+docker pull -q "$DW_SERVER_IMAGE" >/dev/null
+release="$(release_of "$DW_SERVER_IMAGE")"
+if [[ "$release" != "$DW_SERVER_VERSION" || "$release" != 3.* ]]; then
+  printf 'DW_SERVER_IMAGE is release %s, not the native release %s.\n' "${release:-unlabelled}" "$DW_SERVER_VERSION" >&2
+  exit 1
+fi
+
+context="$(mktemp -d)"
+cp "$repo_root/scripts/ci/bootstrap-patched-pip.sh" "$repo_root/scripts/ci/blocked_roots.py" \
+  "$repo_root"/scripts/conformance/native-sdk-* "$context/"
+docker build --quiet --tag "$resource-probe:qualification" \
+  --file "$context/native-sdk-published-artifacts.Dockerfile" \
+  --build-arg PHP_SDK_VERSION="$DW_PHP_SDK_VERSION" --build-arg PYTHON_SDK_VERSION="$DW_PYTHON_SDK_VERSION" \
+  "$context" >/dev/null
+rm -rf "$context"
+docker network create "$resource" >/dev/null
+
+# Wait for GET /api/ready on a server container. The native image has no curl;
+# bash reads the port directly.
+ready() {
+  local container="$1" probe
+  probe='exec 3<>/dev/tcp/127.0.0.1/8080 && printf "GET /api/ready HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3 && cat <&3'
+  for _ in $(seq 1 90); do
+    if response="$(docker exec "$container" bash -c "$probe" 2>/dev/null)" && [[ "$response" == "HTTP/1."?" 200"* ]]; then
+      return 0
+    fi
+    sleep 1
+  done
+  printf '%s did not become ready.\n' "$container" >&2
+  docker logs "$container" 2>&1 | tail -40 >&2
+  return 1
+}
+
+# Run one probe scope against a server URL.
+probe() {
+  docker run --rm --init --name "$resource-probe" --network "$resource" --cpus=2 --memory=2g \
+    --volume "$result_dir:/result" \
+    -e DW_NATIVE_SERVER_URL="$1" -e DW_NATIVE_AUTH_TOKEN=dev-token -e DW_NATIVE_RESULT_DIR=/result \
+    -e DW_SERVER_VERSION -e DW_SERVER_IMAGE -e DW_TAKEOVER_SOURCE_IMAGE -e DW_SCHEMA_SOURCE_IMAGE \
+    -e PYTHONUNBUFFERED=1 \
+    "$resource-probe:qualification" python3 /fixtures/native-sdk-published-artifacts.py "${@:2}"
+}
+
+native_env=(-e DW_AUTH_DRIVER=token -e DW_AUTH_TOKEN=dev-token -e DW_SERVER_KEY="base64:$(head -c 32 /dev/urandom | base64)")
+
+start_postgres() {
+  docker rm -f -v "$resource-postgres" >/dev/null 2>&1 || true
+  docker run -d --name "$resource-postgres" --network "$resource" -e POSTGRES_USER=workflow \
+    -e POSTGRES_PASSWORD=workflow -e POSTGRES_DB=durable_workflow "$postgres_image" >/dev/null
+  for _ in $(seq 1 60); do
+    docker exec "$resource-postgres" pg_isready -U workflow -d durable_workflow >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  return 1
+}
+postgres=(-e DB_CONNECTION=pgsql -e DB_HOST="$resource-postgres" -e DB_PORT=5432 -e DB_DATABASE=durable_workflow
+          -e DB_USERNAME=workflow -e DB_PASSWORD=workflow)
+
+if [[ "$scope" != migration ]]; then
+  # PostgreSQL: SQLite serializes every writer, and the concurrent long polls
+  # of four workers are not what these scopes measure.
+  start_postgres
+  docker run --rm --network "$resource" "${postgres[@]}" "$DW_SERVER_IMAGE" schema-bootstrap > "$result_dir/schema-bootstrap.json"
+  docker run -d --init --name "$resource-server" --network "$resource" "${postgres[@]}" "${native_env[@]}" \
+    "$DW_SERVER_IMAGE" >/dev/null
+  ready "$resource-server"
+  probe "http://$resource-server:8080" "$scope"
+  exit $?
+fi
+
+# Migration. Each leg ends with the native release serving the database that
+# an earlier server wrote, through the documented command.
+status=0
+volume=(-v "$resource-database:/app/database")
+sqlite=(-e DB_CONNECTION=sqlite -e DB_DATABASE=/app/database/database.sqlite)
+
+# Leg 1: PHP 2.x SQLite database -> upgrade-takeover (docs/rust-server-upgrade-takeover.md).
+docker pull -q "$DW_TAKEOVER_SOURCE_IMAGE" >/dev/null
+source_release="$(release_of "$DW_TAKEOVER_SOURCE_IMAGE")"
+docker volume create "$resource-database" >/dev/null
+source_env=("${native_env[@]}" -e DW_TASK_DISPATCH_MODE=poll -e APP_ENV=local)
+docker run --rm --network "$resource" "${volume[@]}" "${source_env[@]}" "$DW_TAKEOVER_SOURCE_IMAGE" server-bootstrap \
+  > "$result_dir/takeover-source-bootstrap.log" 2>&1
+docker run -d --name "$resource-source" --network "$resource" "${volume[@]}" "${source_env[@]}" \
+  "$DW_TAKEOVER_SOURCE_IMAGE" >/dev/null
+docker run -d --name "$resource-source-queue" --network "$resource" "${volume[@]}" "${source_env[@]}" \
+  "$DW_TAKEOVER_SOURCE_IMAGE" php artisan queue:work --sleep=1 --tries=3 >/dev/null
+ready "$resource-source"
+probe "http://$resource-source:8080" migration-seed takeover "$source_release" || status=1
+docker stop -t 30 "$resource-source" "$resource-source-queue" >/dev/null
+docker logs "$resource-source" > "$result_dir/takeover-source.log" 2>&1 || true
+docker rm -f "$resource-source" "$resource-source-queue" >/dev/null
+upgrade() { docker run --rm --network "$resource" "$@"; }
+queues=(-e DW_RUST_UPGRADE_QUEUE_CONNECTION=database -e DW_RUST_UPGRADE_QUEUE_DEFAULT_CONNECTION=database
+        -e DW_RUST_UPGRADE_QUEUE_DEFAULT_QUEUE=default)
+readonly_volume=(-v "$resource-database:/app/database:ro")
+if [[ "$status" == 0 ]]; then
+  upgrade "${volume[@]}" "${sqlite[@]}" "$DW_SERVER_IMAGE" upgrade-prepare-sqlite > "$result_dir/takeover-prepare.json"
+  upgrade "${readonly_volume[@]}" "${sqlite[@]}" "$DW_SERVER_IMAGE" upgrade-inspect > "$result_dir/takeover-inspect.json"
+  upgrade "${readonly_volume[@]}" "${sqlite[@]}" "${queues[@]}" "$DW_SERVER_IMAGE" upgrade-queue-inspect \
+    > "$result_dir/takeover-queue-inspect.json"
+  upgrade "${readonly_volume[@]}" "${sqlite[@]}" "$DW_SERVER_IMAGE" upgrade-fingerprint > "$result_dir/takeover-fingerprint.json"
+  # The backup: a byte copy of the prepared file, fingerprinted on its own.
+  docker volume create "$resource-backup" >/dev/null
+  upgrade -v "$resource-database:/src:ro" -v "$resource-backup:/app/database" --entrypoint cp "$DW_SERVER_IMAGE" \
+    /src/database.sqlite /app/database/database.sqlite
+  upgrade -v "$resource-backup:/app/database:ro" "${sqlite[@]}" "$DW_SERVER_IMAGE" upgrade-fingerprint \
+    > "$result_dir/takeover-backup-fingerprint.json"
+  fingerprint="$(grep -o 'sha256:[0-9a-f]\{64\}' "$result_dir/takeover-backup-fingerprint.json" | head -n 1)"
+  if [[ -z "$fingerprint" || "$fingerprint" != "$(grep -o 'sha256:[0-9a-f]\{64\}' "$result_dir/takeover-fingerprint.json" | head -n 1)" ]]; then
+    printf '%s\n' 'The backup fingerprint does not match the source.' >&2
+    exit 1
+  fi
+  upgrade "${volume[@]}" "${sqlite[@]}" "${queues[@]}" -e DW_UPGRADE_BACKUP_FINGERPRINT="$fingerprint" \
+    "$DW_SERVER_IMAGE" upgrade-takeover > "$result_dir/takeover.json"
+  docker run -d --init --name "$resource-server" --network "$resource" "${volume[@]}" "${sqlite[@]}" "${native_env[@]}" \
+    "$DW_SERVER_IMAGE" >/dev/null
+  ready "$resource-server"
+  probe "http://$resource-server:8080" migration-verify takeover "$source_release" || status=1
+  docker stop -t 30 "$resource-server" >/dev/null
+  docker logs "$resource-server" > "$result_dir/takeover-native.log" 2>&1 || true
+  docker rm -f "$resource-server" >/dev/null
+  # The ownership fence: the PHP release refuses the database native now owns.
+  if docker run --rm --network "$resource" "${volume[@]}" "${source_env[@]}" --entrypoint php \
+       "$DW_TAKEOVER_SOURCE_IMAGE" artisan server:assert-php-database > "$result_dir/takeover-php-refusal.log" 2>&1; then
+    printf '%s\n' '{"php_refused_converted_database": false}' > "$result_dir/takeover-php-refusal.json"
+    status=1
+  else
+    printf '%s\n' '{"php_refused_converted_database": true}' > "$result_dir/takeover-php-refusal.json"
+  fi
+fi
+docker volume rm "$resource-database" "$resource-backup" >/dev/null 2>&1 || true
+
+# Leg 2: earlier native release -> schema-upgrade (docs/native-crate.md#native-schema-upgrades),
+# on PostgreSQL.
+docker pull -q "$DW_SCHEMA_SOURCE_IMAGE" >/dev/null
+schema_release="$(release_of "$DW_SCHEMA_SOURCE_IMAGE")"
+start_postgres
+docker run --rm --network "$resource" "${postgres[@]}" -e DW_RUST_EXPERIMENTAL=1 "$DW_SCHEMA_SOURCE_IMAGE" schema-bootstrap \
+  > "$result_dir/schema-source-bootstrap.json"
+docker run -d --init --name "$resource-source" --network "$resource" "${postgres[@]}" "${native_env[@]}" \
+  "$DW_SCHEMA_SOURCE_IMAGE" >/dev/null
+ready "$resource-source"
+probe "http://$resource-source:8080" migration-seed schema-upgrade "$schema_release" || status=1
+docker stop -t 30 "$resource-source" >/dev/null
+docker logs "$resource-source" > "$result_dir/schema-source.log" 2>&1 || true
+docker rm -f "$resource-source" >/dev/null
+# The current release refuses the earlier schema until it is upgraded.
+docker run -d --init --name "$resource-server" --network "$resource" "${postgres[@]}" "${native_env[@]}" "$DW_SERVER_IMAGE" >/dev/null
+for _ in $(seq 1 30); do [[ "$(docker inspect --format '{{.State.Running}}' "$resource-server")" == false ]] && break; sleep 1; done
+docker logs "$resource-server" > "$result_dir/schema-refusal.log" 2>&1 || true
+docker rm -f "$resource-server" >/dev/null
+if ! grep -q native_schema_upgrade_required "$result_dir/schema-refusal.log"; then
+  printf '%s\n' 'The current release did not refuse the earlier schema with native_schema_upgrade_required.' >&2
+  status=1
+fi
+upgrade "${postgres[@]}" -e DW_RUST_EXPERIMENTAL=1 "$DW_SERVER_IMAGE" schema-upgrade > "$result_dir/schema-upgrade.json"
+docker run -d --init --name "$resource-server" --network "$resource" "${postgres[@]}" "${native_env[@]}" "$DW_SERVER_IMAGE" >/dev/null
+ready "$resource-server"
+probe "http://$resource-server:8080" migration-verify schema-upgrade "$schema_release" || status=1
+exit "$status"

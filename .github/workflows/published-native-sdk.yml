@@ -1,0 +1,107 @@
+name: Published native SDK coverage
+
+# A published native Server driven through the published PHP and Python SDK
+# packages: signals and queries, the Nexus service-call clients, and the two
+# migration paths onto native (PHP 2.x takeover and native schema-upgrade).
+# It replaces the PHP-stack signals/queries, Nexus SDK caller and migration
+# runners that Server #1727 retired (Server #1741).
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/published-native-sdk.yml
+      - scripts/conformance/native-sdk-*
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/published-native-sdk.yml
+      - scripts/conformance/native-sdk-*
+  workflow_dispatch:
+    inputs:
+      server_version:
+        description: Exact published native Server version (3.x)
+        required: true
+        type: string
+      server_image:
+        description: Exact published native Server image digest
+        required: true
+        type: string
+      php_sdk_version:
+        description: Exact published PHP SDK version
+        default: '3.52.1'
+        type: string
+      python_sdk_version:
+        description: Exact published Python SDK version
+        default: '2.44.1'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: published-native-sdk-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  published-native-sdk:
+    name: ${{ matrix.scope }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        scope: [signals-queries, nexus, migration]
+    env:
+      # One default artifact tuple for pull-request checks: the native Server
+      # 3.53.0 release index. Dispatch selects its own native release.
+      DW_SERVER_VERSION: ${{ inputs.server_version || '3.53.0' }}
+      DW_SERVER_IMAGE: ${{ inputs.server_image || 'durableworkflow/server@sha256:99ade010fea78b0d7110270597c0546fd6b257d8e315f0aa684114c27c1925c8' }}
+      DW_PHP_SDK_VERSION: ${{ inputs.php_sdk_version || '3.52.1' }}
+      DW_PYTHON_SDK_VERSION: ${{ inputs.python_sdk_version || '2.44.1' }}
+      # Migration sources: the last PHP Server release (2.11.8), used only as
+      # a takeover source, and native 3.3.2 (schema 11, the chart 1.1.0
+      # default). The schema source returns to 3.0.5 once Server #1749 lets
+      # workers poll right after an upgrade from 3.0.x/3.1.x.
+      DW_TAKEOVER_SOURCE_IMAGE: durableworkflow/server@sha256:3848d5d5cd1b23bd2881e3fdecea64cc44b72e6fb812e577c2db6d0872d065dd
+      DW_SCHEMA_SOURCE_IMAGE: durableworkflow/server@sha256:4aeceb423ee4c8931f00ec2936149ac6b2a75479243b3930f9c6336ccdebf912
+      DW_JOB_RESOURCE_PREFIX: ${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.scope }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Check the fixtures compile
+        id: validate
+        run: |
+          python3 -m py_compile scripts/conformance/native-sdk-published-artifacts.py scripts/conformance/native-sdk-python.py
+          php -l scripts/conformance/native-sdk-php.php
+
+      - name: Run ${{ matrix.scope }} against the published artifacts
+        if: ${{ always() && steps.validate.outcome == 'success' }}
+        run: |
+          bash scripts/conformance/native-sdk-published-artifacts.sh \
+            --scope "${{ matrix.scope }}" --result-dir "$RUNNER_TEMP/native-sdk"
+
+      - name: Remove job resources
+        if: always()
+        run: |
+          docker rm -f -v "dw-native-sdk-${DW_JOB_RESOURCE_PREFIX}-probe" \
+            "dw-native-sdk-${DW_JOB_RESOURCE_PREFIX}-server" \
+            "dw-native-sdk-${DW_JOB_RESOURCE_PREFIX}-source" \
+            "dw-native-sdk-${DW_JOB_RESOURCE_PREFIX}-source-queue" \
+            "dw-native-sdk-${DW_JOB_RESOURCE_PREFIX}-postgres" >/dev/null 2>&1 || true
+          docker volume rm "dw-native-sdk-${DW_JOB_RESOURCE_PREFIX}-database" \
+            "dw-native-sdk-${DW_JOB_RESOURCE_PREFIX}-backup" >/dev/null 2>&1 || true
+          docker network rm "dw-native-sdk-${DW_JOB_RESOURCE_PREFIX}" >/dev/null 2>&1 || true
+          bash scripts/conformance/native-sdk-published-artifacts.sh --cleanup "$RUNNER_TEMP/native-sdk"
+
+      - name: Retain observations
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: native-sdk-${{ matrix.scope }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/native-sdk/*.json
+            ${{ runner.temp }}/native-sdk/*.log
+          if-no-files-found: error
+          retention-days: 30
