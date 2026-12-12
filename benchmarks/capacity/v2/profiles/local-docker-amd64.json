@@ -49,7 +49,7 @@
       "DW_RUST_EXPERIMENTAL": "1",
       "DW_SERVER_KEY": "base64:ZHVyYWJsZS13b3JrZmxvdy1jYXBhY2l0eS12Mi1rZXk="
     },
-    "bootstrap_command": ["bash", "-ec", "umask 077\nplan=/plan/checkpoint.sql\nerrors=/plan/bootstrap.stderr\n: > \"$plan\"\nif durable-workflow-server schema-bootstrap 2>\"$errors\"; then\n  exit 0\nfi\nif grep -Fxq native_child_checkpoint_trigger_privilege_required \"$errors\"; then\n  durable-workflow-server schema-checkpoint-ddl >\"$plan\"\nelse\n  cat \"$errors\" >&2\n  exit 1\nfi\n"]
+    "bootstrap_command": ["bash", "-ec", "umask 077\n: > /app/storage/checkpoint.sql\nif durable-workflow-server schema-bootstrap 2>/app/storage/bootstrap.stderr; then\n  exit 0\nfi\nif grep -Fxq native_child_checkpoint_trigger_privilege_required /app/storage/bootstrap.stderr; then\n  durable-workflow-server schema-checkpoint-ddl >/app/storage/checkpoint.sql\nelse\n  cat /app/storage/bootstrap.stderr >&2\n  exit 1\nfi\n"]
   },
   "durable_storage": {
     "driver": "local-volume",

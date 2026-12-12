@@ -283,6 +283,9 @@ def _docker_environment() -> dict[str, str]:
     environment = os.environ.copy()
     output_root = ROOT / "build/capacity-v2"
     output_root.mkdir(parents=True, exist_ok=True)
+    # The PHP vendor volume mounts inside the read-only binding mount; with
+    # the containerd image store, runc cannot create that mountpoint itself.
+    (SUITE_ROOT / "bindings/php/vendor").mkdir(exist_ok=True)
     environment.update(
         {
             "CAPACITY_REPOSITORY_ROOT": str(ROOT.resolve()),

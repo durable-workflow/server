@@ -65,7 +65,7 @@
       "image": "docker.io/durableworkflow/server:3.53.0@sha256:99ade010fea78b0d7110270597c0546fd6b257d8e315f0aa684114c27c1925c8",
       "platform": "linux/amd64",
       "entrypoint": ["bash", "-ec"],
-      "command": ["umask 077\nplan=/plan/checkpoint.sql\nerrors=/plan/bootstrap.stderr\n: > \"$plan\"\nif durable-workflow-server schema-bootstrap 2>\"$errors\"; then\n  exit 0\nfi\nif grep -Fxq native_child_checkpoint_trigger_privilege_required \"$errors\"; then\n  durable-workflow-server schema-checkpoint-ddl >\"$plan\"\nelse\n  cat \"$errors\" >&2\n  exit 1\nfi\n"],
+      "command": ["umask 077\n: > /app/storage/checkpoint.sql\nif durable-workflow-server schema-bootstrap 2>/app/storage/bootstrap.stderr; then\n  exit 0\nfi\nif grep -Fxq native_child_checkpoint_trigger_privilege_required /app/storage/bootstrap.stderr; then\n  durable-workflow-server schema-checkpoint-ddl >/app/storage/checkpoint.sql\nelse\n  cat /app/storage/bootstrap.stderr >&2\n  exit 1\nfi\n"],
       "environment": {
         "DB_CONNECTION": "mysql",
         "DB_DATABASE": "durable_workflow",
@@ -80,13 +80,14 @@
         "DW_SERVER_KEY": "base64:ZHVyYWJsZS13b3JrZmxvdy1jYXBhY2l0eS12Mi1rZXk="
       },
       "depends_on": {"mysql": {"condition": "service_healthy"}},
-      "volumes": ["schema-plan:/plan"],
+      "volumes": ["schema-plan:/app/storage"],
       "networks": ["capacity"],
       "restart": "no"
     },
     "schema-install": {
       "image": "docker.io/library/mysql:8.0.39",
       "platform": "linux/amd64",
+      "user": "1000:1000",
       "network_mode": "service:mysql",
       "entrypoint": ["sh", "-ec"],
       "command": ["if [ -s /plan/checkpoint.sql ]; then mysql --protocol=TCP --host=127.0.0.1 --user=root --batch < /plan/checkpoint.sql; fi"],
@@ -195,7 +196,8 @@
         "test": ["CMD", "sh", "-ec", "test -f /tmp/capacity-adapter-ready && test -x /capacity-target/release/durable-workflow-capacity-v2-adapter"],
         "interval": "2s",
         "timeout": "3s",
-        "retries": 120
+        "retries": 120,
+        "start_period": "1800s"
       },
       "labels": {
         "dev.durable-workflow.capacity.component": "sdk-rust-worker",
