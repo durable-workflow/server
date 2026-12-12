@@ -111,10 +111,14 @@ The `Temporal Compare` workflow
 manual dispatch from `main`. For a bounded trial, set the repository variable
 `DW_TEMPORAL_COMPARE_ENABLED` to its exclusive UTC end date (`YYYY-MM-DD`).
 New scheduled comparisons stop at midnight UTC on that date. For ongoing
-scheduling, set the variable to `true`. The 22:43 UTC Monday–Saturday run uses
-`vhp-2c-4gb-amd` and skips a SHA with a successful earlier nightly race. At
-22:43 UTC on Sundays, the workflow runs both plans serially and uploads a
-separate `temporal-compare-<plan>` artifact for each. The race job runs in
+scheduling, set the variable to `true`. The schedule is weekly: at 22:43 UTC
+on Sundays, the workflow runs both plans serially and uploads a separate
+`temporal-compare-<plan>` artifact for each. The Monday–Saturday nightly ended
+on 2026-12-15 (#1081). Vultr hands the same plan different CPU generations
+from night to night, which moved absolute times by up to 3.4× while the
+Native-to-Temporal ratios stayed put, so a weekly ratio is enough. Use manual
+dispatch for experiments. Compare ratios, not absolute seconds, across runs,
+and check the host CPU in each summary's Hosts table. The race job runs in
 the `perf-soak` environment with `VULTR_PERF_API_KEY`.
 
 `scripts/perf/run-vultr-temporal-compare.sh` creates a
