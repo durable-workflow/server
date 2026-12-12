@@ -300,7 +300,6 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p mysql-tls fixture-evidence
-          chmod 0777 fixture-evidence
           openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
             -keyout mysql-tls/ca.key -out mysql-tls/ca.crt -subj /CN=development-ca \
             -addext basicConstraints=critical,CA:TRUE > fixture-evidence/tls-certificate-generation.txt 2>&1
@@ -351,7 +350,6 @@ jobs:
           }
           trap rust_test_failures ERR
           mkdir -p rust-target fixture-evidence
-          chmod 0777 fixture-evidence
           docker network create "$RESOURCE_SCOPE"
           docker run -d --name "$RESOURCE_SCOPE-db" --network "$RESOURCE_SCOPE" --network-alias=fixture-mysql \
             --user="$(id -u):$(id -g)" --cpus="$DB_CPUS" --memory="$DB_MEMORY" --memory-swap="$DB_MEMORY" \
@@ -614,7 +612,6 @@ jobs:
           }
           trap rust_test_failures ERR
           mkdir -p rust-target fixture-evidence pg-tls
-          chmod 0777 fixture-evidence
           docker network create "$RESOURCE_SCOPE"
           # PostgreSQL 18 images default PGDATA to /var/lib/postgresql/18/docker
           # and refuse a mount at the older path unless PGDATA names it.
@@ -868,7 +865,6 @@ jobs:
           }
           trap rust_test_failures ERR
           mkdir -p cargo-home rust-target fixture-evidence
-          chmod 0777 fixture-evidence
           # Keep the 8 GB limit. Rustc was killed compiling the test binary
           # with two Cargo jobs and incremental compilation (PRs #1287 and #1288).
           docker run --rm --user="$(id -u):$(id -g)" --cpus=2 --memory=8g --memory-swap=8g \

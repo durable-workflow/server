@@ -82,7 +82,7 @@ export function matchingFiles(patterns, files) {
 function classify({event, headSha, mergeBaseRef, mergeBaseSha, mergeHeadSha, workflowPath}) {
   if (!['pull_request', 'merge_group'].includes(event)) return {run: true, reason: `${event} runs every fixture job`};
   // Git runs without a shell, and its file list is read as bytes.
-  const git = (...args) => execFileSync('git', args);
+  const git = (...args) => execFileSync('/usr/bin/git', args);
   let files;
   let matched;
   try {
@@ -111,7 +111,7 @@ function classify({event, headSha, mergeBaseRef, mergeBaseSha, mergeHeadSha, wor
       // A moving/unavailable main or a shallow missing base runs everything.
       let currentMain;
       try {
-        currentMain = execFileSync('git', ['ls-remote', '--exit-code', 'origin', mergeBaseRef],
+        currentMain = execFileSync('/usr/bin/git', ['ls-remote', '--exit-code', 'origin', mergeBaseRef],
           {encoding: 'utf8', timeout: 30_000, stdio: ['ignore', 'pipe', 'pipe']}).trim().split(/\s+/);
       } catch {
         // Git errors may contain a remote URL. The decision only needs to
