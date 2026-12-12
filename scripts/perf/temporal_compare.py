@@ -309,6 +309,7 @@ def system_summary(reps: list[dict[str, Any]]) -> dict[str, Any]:
         "spread_fraction": round((max(race) - min(race)) / median, 6) if race and median else None,
         "median_p50_workflow_seconds": round(statistics.median([rep["workflow_seconds"]["p50"] for rep in clean]), 6) if clean else None,
         "median_p95_workflow_seconds": round(statistics.median([rep["workflow_seconds"]["p95"] for rep in clean]), 6) if clean else None,
+        "target_cpu": cpu_summary([rep.get("target_cpu") for rep in clean]),
     }
 
 
@@ -609,6 +610,85 @@ def _fmt(value: Any, suffix: str = "") -> str:
     return f"{value}{suffix}"
 
 
+def _pct(value: Any) -> str:
+    return "n/a" if value is None else f"{value * 100:.1f}%"
+
+
+def render_target_cpu(races: dict[str, Any]) -> list[str]:
+    lines = [
+        "",
+        "### Target CPU during the timed reps",
+        "",
+        "Sampled every second on the target, which runs the system under test and its database. "
+        "Percentages are of all target CPUs; p50 and p95 are over one-second intervals inside each rep's race window, "
+        "and the mean is weighted by time. The run queue is runnable tasks, excluding the sampler.",
+        "",
+        "| Race | Slot | System | Samples | Idle p50 | Idle p95 | Idle mean | iowait p50 | iowait p95 | User p50 | System p50 | Steal mean | Run queue p50 / p95 | CPU by container |",
+        "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+    ]
+    gates = []
+    for race, result in races.items():
+        for slot in result["slots"]:
+            cpu = slot.get("summary", {}).get("target_cpu")
+            if not cpu:
+                lines.append(f"| {race} | {slot['slot']} | {slot['system']} | 0 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | not sampled |")
+                continue
+            containers = ", ".join(f"{name} {_pct(share)}" for name, share in list(cpu["container_cpu_fraction"].items())[:4])
+            lines.append(
+                f"| {race} | {slot['slot']} | {slot['system']} | {cpu['samples']} | {_pct(cpu['idle']['p50'])} | {_pct(cpu['idle']['p95'])} | "
+                f"{_pct(cpu['idle']['mean'])} | {_pct(cpu['iowait']['p50'])} | {_pct(cpu['iowait']['p95'])} | {_pct(cpu['user']['p50'])} | "
+                f"{_pct(cpu['system']['p50'])} | {_pct(cpu['steal']['mean'])} | {_fmt(cpu['run_queue']['p50'])} / {_fmt(cpu['run_queue']['p95'])} | "
+                f"{containers or 'n/a'} |"
+            )
+            if race == "five-steps" and slot["system"] == "native-mysql":
+                verdict = "meets" if cpu["idle"]["p50"] >= INSTANCE_LOCKING_IDLE_GATE else "is below"
+                gates.append(
+                    f"**#1683 gate:** during Native MySQL five-steps the target was {_pct(cpu['idle']['p50'])} idle at the median "
+                    f"({_pct(cpu['idle']['mean'])} mean), which {verdict} the {INSTANCE_LOCKING_IDLE_GATE:.0%} idle CPU that per-instance "
+                    "locking needs to be worth prototyping (docs/design/writer-lock-narrowing.md). This is one run."
+                )
+    if gates:
+        lines.extend(["", *gates])
+    return lines
+
+
+def _digest_cell(text: Any, limit: int = 100) -> str:
+    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    text = text if len(text) <= limit else text[:limit - 1] + "…"
+    return "`" + text.replace("`", "'").replace("|", "\\|") + "`"
+
+
+def render_mysql_statements(races: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    for race, result in races.items():
+        for slot in result["slots"]:
+            digests = slot.get("mysql_statements")
+            if not digests:
+                continue
+            totals, delta = digests.get("totals", {}), digests.get("status_delta", {})
+            total_seconds = totals.get("total_seconds") or 0
+            lines.extend([
+                "",
+                f"### Native MySQL statements, {race} slot {slot['slot']} (timed reps)",
+                "",
+                f"{_fmt(None if totals.get('calls') is None else int(totals['calls']))} statements, {_fmt(totals.get('total_seconds'))} s total latency, "
+                f"{_fmt(totals.get('lock_seconds'))} s lock time. InnoDB row lock waits: {delta.get('Innodb_row_lock_waits', 'n/a')} "
+                f"({delta.get('Innodb_row_lock_time', 'n/a')} ms); "
+                f"redo log fsyncs {delta.get('Innodb_os_log_fsyncs', 'n/a')}; data fsyncs {delta.get('Innodb_data_fsyncs', 'n/a')}.",
+                "",
+                "| Statement digest | Calls | Total s | Share | Mean ms | Lock s | Rows examined |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ])
+            for row in digests.get("statements", [])[:10]:
+                calls, seconds = row.get("calls") or 0, row.get("total_seconds") or 0
+                lines.append(
+                    f"| {_digest_cell(row.get('digest'))} | {calls} | {_fmt(float(seconds))} | "
+                    f"{_pct(seconds / total_seconds if total_seconds else None)} | {_fmt(seconds * 1000 / calls if calls else None)} | "
+                    f"{_fmt(float(row.get('lock_seconds') or 0))} | {row.get('rows_examined', 'n/a')} |"
+                )
+    return lines
+
+
 def render_summary(summary: dict[str, Any]) -> str:
     config = summary["config"]
     provenance = summary["provenance"]
@@ -664,6 +744,8 @@ def render_summary(summary: dict[str, Any]) -> str:
                 f"{_fmt(row['max_race_seconds'])} | {_fmt(spread, '%')} | {_fmt(row['median_p50_workflow_seconds'])} | "
                 f"{_fmt(row['median_p95_workflow_seconds'])} | {row['clean_reps']}/{row['reps']} |"
             )
+    lines.extend(render_target_cpu(summary["races"]))
+    lines.extend(render_mysql_statements(summary["races"]))
     lines.extend(["", "### Hosts", "", "| Role | CPU | vCPUs | Memory GiB | OS | Kernel | Docker |", "| --- | --- | ---: | ---: | --- | --- | --- |"])
     for role, host in hosts.items():
         memory = host.get("memory_bytes")
@@ -912,6 +994,251 @@ def sqlite_file_state(compose: "Compose") -> dict[str, int] | None:
                 "wal_checkpoints": int(pairs.get("checkpoints") or 0)}
     except (KeyError, ValueError):
         return None
+
+
+# Target CPU during each rep (#1683): is the 2-vCPU target saturated, or is
+# there idle CPU that overlapping writers could use? One small container on
+# the target appends a line per second with the host's aggregate /proc/stat
+# CPU counters, the run queue and each container's cgroup CPU time. The
+# Docker daemon timestamps every line, so each rep's window is cut from the
+# same samples afterwards. The cost is three short processes a second; the
+# sampler's own cgroup time is reported with the other containers.
+CPU_SAMPLER_MAX_SAMPLES = 4 * 3600
+CPU_SAMPLER = r"""
+n=0
+while [ "$n" -lt {max_samples} ]; do
+  n=$((n + 1))
+  grep -E '^(cpu|procs_running|procs_blocked) ' /proc/stat | tr '\n' ' '
+  for f in /sys/fs/cgroup/system.slice/docker-*.scope/cpu.stat /sys/fs/cgroup/docker/*/cpu.stat; do
+    [ -r "$f" ] || continue
+    read -r key usec < "$f" || continue
+    [ "$key" = usage_usec ] || continue
+    id=${{f%/cpu.stat}}; id=${{id##*/}}; id=${{id#docker-}}; id=${{id%.scope}}
+    printf 'G %s %s ' "$id" "$usec"
+  done
+  printf '\n'
+  sleep 1
+done
+""".format(max_samples=CPU_SAMPLER_MAX_SAMPLES)
+# /proc/stat counts in USER_HZ (100 a second on Linux); cgroup v2 counts in
+# microseconds.
+USEC_PER_JIFFY = 10_000
+CPU_INTERVAL_FIELDS = ("seconds", "user", "system", "idle", "iowait", "steal", "run_queue", "blocked")
+# Per-instance transition locking (#1683, docs/design/writer-lock-narrowing.md)
+# is worth prototyping only with at least this much idle target CPU during the
+# Native MySQL five-step race.
+INSTANCE_LOCKING_IDLE_GATE = 0.30
+
+
+def start_cpu_sampler(target: DockerHost, image: str, name: str) -> bool:
+    """Start the target CPU sampler; a failure only loses the diagnostics."""
+    try:
+        target.run("run", "-d", "--init", "--name", name, "--network", "none", "--pull", "never",
+                   "--cgroupns", "host", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                   "--user", "65534:65534", "--cpus", "0.1", "--memory", "16m", "--pids-limit", "8",
+                   "--log-opt", "max-size=50m", "--entrypoint", "sh", image, "-c", CPU_SAMPLER, timeout=60)
+    except (RuntimeError, subprocess.SubprocessError, OSError) as error:
+        log(f"target CPU sampler did not start: {error}")
+        return False
+    return True
+
+
+def collect_cpu_sampler(target: DockerHost, name: str) -> tuple[str, dict[str, str]]:
+    """The sampler's timestamped lines and a container id to service name map, then remove it."""
+    text, names = "", {}
+    try:
+        text = target.run("logs", "--timestamps", name, timeout=120, check=False).stdout or ""
+        listing = target.run("ps", "--no-trunc", "--format", '{{.ID}}\t{{.Label "com.docker.compose.service"}}\t{{.Names}}',
+                             timeout=60, check=False).stdout or ""
+        for line in listing.splitlines():
+            container, _, rest = line.partition("\t")
+            service, _, container_name = rest.partition("\t")
+            names[container] = "sampler" if container_name == name else (service or container_name)
+    except (subprocess.SubprocessError, OSError) as error:
+        log(f"target CPU sampler could not be read: {error}")
+    finally:
+        try:
+            target.run("rm", "-f", name, timeout=60, check=False)
+        except (subprocess.SubprocessError, OSError):
+            pass
+    return text, names
+
+
+def docker_timestamp(value: str) -> float | None:
+    """Seconds since the epoch from a Docker RFC 3339 timestamp with nanoseconds."""
+    match = re.fullmatch(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?Z", value)
+    if not match:
+        return None
+    whole = datetime.strptime(match.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+    return whole + (float(match.group(2)) if match.group(2) else 0.0)
+
+
+def parse_cpu_samples(text: str) -> list[dict[str, Any]]:
+    """Samples from the sampler's `docker logs --timestamps` output; malformed lines are skipped."""
+    samples = []
+    for line in text.splitlines():
+        stamp, _, data = line.partition(" ")
+        at = docker_timestamp(stamp)
+        fields = data.split()
+        if at is None or len(fields) < 9 or fields[0] != "cpu":
+            continue
+        try:
+            cpu = [int(value) for value in fields[1:9]]
+            index = 9
+            while index < len(fields) and fields[index].isdecimal():
+                index += 1
+            rest = fields[index:]
+            counters = dict(zip(rest[0:4:2], rest[1:4:2]))
+            running, blocked = int(counters["procs_running"]), int(counters["procs_blocked"])
+            groups = {}
+            for position in range(4, len(rest) - 2, 3):
+                if rest[position] == "G":
+                    groups[rest[position + 1]] = int(rest[position + 2])
+        except (KeyError, ValueError):
+            continue
+        samples.append({"at": at, "cpu": cpu, "procs_running": running, "procs_blocked": blocked, "cgroups": groups})
+    samples.sort(key=lambda sample: sample["at"])
+    return samples
+
+
+def cpu_window(samples: list[dict[str, Any]], start: Any, end: Any, names: dict[str, str]) -> dict[str, Any] | None:
+    """Target CPU over the sampled intervals that lie wholly inside [start, end].
+
+    Fractions are of all target CPUs. The run queue is the kernel's count of
+    runnable tasks at each interval's end, less the sampler's own reader.
+    """
+    if not isinstance(start, (int, float)) or not isinstance(end, (int, float)) or end <= start:
+        return None
+    inside = [sample for sample in samples if start <= sample["at"] <= end]
+    intervals, jiffies, cgroup_usec = [], 0, {}
+    for before, after in zip(inside, inside[1:]):
+        delta = [b - a for a, b in zip(before["cpu"], after["cpu"])]
+        total = sum(delta)
+        if total <= 0 or any(value < 0 for value in delta):
+            continue
+        user, nice, system, idle, iowait, irq, softirq, steal = delta
+        intervals.append([round(after["at"] - before["at"], 3), round((user + nice) / total, 4),
+                          round((system + irq + softirq) / total, 4), round(idle / total, 4),
+                          round(iowait / total, 4), round(steal / total, 4),
+                          max(0, after["procs_running"] - 1), after["procs_blocked"]])
+        jiffies += total
+        for container, usage in after["cgroups"].items():
+            if container in before["cgroups"] and usage >= before["cgroups"][container]:
+                name = names.get(container, "other")
+                cgroup_usec[name] = cgroup_usec.get(name, 0) + usage - before["cgroups"][container]
+    if not intervals:
+        return None
+    return {"fields": list(CPU_INTERVAL_FIELDS), "intervals": intervals, "jiffies": jiffies, "cgroup_usec": cgroup_usec}
+
+
+def cpu_summary(windows: list[dict[str, Any] | None]) -> dict[str, Any] | None:
+    """Pool rep windows: median and p95 per interval, plus the jiffy-weighted mean."""
+    windows = [window for window in windows if window and window.get("intervals")]
+    if not windows:
+        return None
+    intervals = [interval for window in windows for interval in window["intervals"]]
+    column = {field: [row[index] for row in intervals] for index, field in enumerate(CPU_INTERVAL_FIELDS)}
+    weights = column["seconds"]
+    summary: dict[str, Any] = {"samples": len(intervals), "reps": len(windows), "seconds": round(sum(weights), 3)}
+    for field in ("user", "system", "idle", "iowait", "steal"):
+        summary[field] = {
+            "p50": percentile(column[field], 0.50),
+            "p95": percentile(column[field], 0.95),
+            "mean": round(sum(value * weight for value, weight in zip(column[field], weights)) / sum(weights), 4) if sum(weights) else None,
+        }
+    for field in ("run_queue", "blocked"):
+        summary[field] = {"p50": percentile(column[field], 0.50), "p95": percentile(column[field], 0.95),
+                          "max": max(column[field])}
+    jiffies = sum(window["jiffies"] for window in windows)
+    usage: dict[str, int] = {}
+    for window in windows:
+        for name, usec in window["cgroup_usec"].items():
+            usage[name] = usage.get(name, 0) + usec
+    summary["container_cpu_fraction"] = {
+        name: round(usec / (jiffies * USEC_PER_JIFFY), 4)
+        for name, usec in sorted(usage.items(), key=lambda item: (-item[1], item[0]))
+    } if jiffies else {}
+    return summary
+
+
+def attach_target_cpu(record: dict[str, Any], text: str, names: dict[str, str], output: Path, label: str) -> None:
+    """Cut each rep's window from the sampler's lines and keep the raw lines as an artifact."""
+    (output / "cpu").mkdir(exist_ok=True)
+    (output / "cpu" / f"{label}-target.log").write_text(text)
+    samples = parse_cpu_samples(text)
+    for result in record["reps"]:
+        result["target_cpu"] = cpu_window(samples, result.get("first_start_sent_at"), result.get("last_close_observed_at"), names)
+        (output / "reps" / f"{label}-{result['name']}.json").write_text(json.dumps(result, indent=2) + "\n")
+
+
+# Statement digests for the Native MySQL slots (#1683): the top statements by
+# total latency, with lock time, over the timed reps only. performance_schema
+# and its digest consumer are on by default in MySQL 8.0; resetting the
+# summary after the warmup changes no setting or schema.
+MYSQL_DIGEST_RESET = "TRUNCATE TABLE performance_schema.events_statements_summary_by_digest"
+# Com_* counters are not in performance_schema.global_status on MySQL 8.0;
+# the COMMIT digest counts commits instead.
+MYSQL_STATUS_NAMES = ("Innodb_row_lock_waits", "Innodb_row_lock_time", "Innodb_data_fsyncs",
+                      "Innodb_os_log_fsyncs", "Questions")
+MYSQL_STATUS = (
+    "SELECT JSON_OBJECT('status', JSON_OBJECTAGG(VARIABLE_NAME, VARIABLE_VALUE)) "
+    "FROM performance_schema.global_status WHERE VARIABLE_NAME IN ("
+    + ", ".join(f"'{name}'" for name in MYSQL_STATUS_NAMES) + ")"
+)
+MYSQL_DIGEST_LIMIT = 15
+MYSQL_DIGESTS = (
+    "SELECT JSON_OBJECT('digest', LEFT(DIGEST_TEXT, 400), 'calls', COUNT_STAR, "
+    "'total_seconds', SUM_TIMER_WAIT / 1e12, 'lock_seconds', SUM_LOCK_TIME / 1e12, "
+    "'max_seconds', MAX_TIMER_WAIT / 1e12, 'rows_examined', SUM_ROWS_EXAMINED, "
+    "'rows_affected', SUM_ROWS_AFFECTED, 'rows_sent', SUM_ROWS_SENT) "
+    "FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME = 'durable_workflow' "
+    f"ORDER BY SUM_TIMER_WAIT DESC LIMIT {MYSQL_DIGEST_LIMIT}; "
+    "SELECT JSON_OBJECT('totals', JSON_OBJECT('calls', SUM(COUNT_STAR), 'total_seconds', SUM(SUM_TIMER_WAIT) / 1e12, "
+    "'lock_seconds', SUM(SUM_LOCK_TIME) / 1e12)) "
+    "FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME = 'durable_workflow'"
+)
+
+
+def mysql_json_rows(compose: "Compose", sql: str) -> list[dict[str, Any]]:
+    """Run root SQL in the race's MySQL container; each output line is one JSON object."""
+    result = compose.run("exec", "-T", "mysql", "sh", "-c",
+                         'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot -N -B --raw -e "$1"', "sh", sql,
+                         timeout=60)
+    return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+
+
+def mysql_status(compose: "Compose") -> dict[str, int]:
+    status = mysql_json_rows(compose, MYSQL_STATUS)[0]["status"]
+    return {name: int(status[name]) for name in MYSQL_STATUS_NAMES if name in status}
+
+
+def reset_mysql_digests(compose: "Compose") -> dict[str, int] | None:
+    """Reset statement digests after the warmup and read the status counters; None if unavailable."""
+    try:
+        compose.run("exec", "-T", "mysql", "sh", "-c",
+                    'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot -N -B -e "$1"', "sh", MYSQL_DIGEST_RESET,
+                    timeout=60)
+        return mysql_status(compose)
+    except (RuntimeError, subprocess.SubprocessError, OSError, ValueError, KeyError, IndexError) as error:
+        log(f"MySQL statement digests unavailable: {error}")
+        return None
+
+
+def read_mysql_digests(compose: "Compose", before: dict[str, int]) -> dict[str, Any] | None:
+    """Top statements by total latency since the reset, and status counter deltas."""
+    try:
+        rows = mysql_json_rows(compose, MYSQL_DIGESTS)
+        after = mysql_status(compose)
+    except (RuntimeError, subprocess.SubprocessError, OSError, ValueError, KeyError, IndexError) as error:
+        log(f"MySQL statement digests could not be read: {error}")
+        return None
+    statements = [row for row in rows if "digest" in row]
+    totals = next((row["totals"] for row in rows if "totals" in row), {})
+    return {
+        "statements": statements,
+        "totals": {key: None if value is None else float(value) for key, value in totals.items()},
+        "status_delta": {name: after[name] - before[name] for name in after if name in before},
+    }
 
 
 def warm_image(docker: DockerHost, image: str, name: str) -> None:
@@ -1360,6 +1687,8 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
         (driver, compose_env["DW_RACE_LOADGEN_IMAGE"], f"{prefix}-idle-d{slot}-{race}"),
     ], args, label, provenance)
 
+    sampler = f"{prefix}-cpu-t{slot}-{race}"
+    sampling = False
     try:
         log(f"{label}: starting the target")
         target_compose.run("up", "-d", "--wait", "--wait-timeout", "300", timeout=600)
@@ -1385,7 +1714,10 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
                 raise RuntimeError("; ".join(errors))
         log(f"{label}: starting {config['workers']} {worker_service} workers")
         driver_compose.run("up", "-d", "--scale", f"{worker_service}={config['workers']}", worker_service, timeout=600)
-        time.sleep(5)
+        # The sampler starts within the workers' existing settle time.
+        settle_started = time.monotonic()
+        sampling = start_cpu_sampler(target, images["temporal"]["ref"], sampler)
+        time.sleep(max(0.0, 5 - (time.monotonic() - settle_started)))
         running = driver_compose.run("ps", "-q", "--status", "running", worker_service).stdout.split()
         if len(running) != config["workers"]:
             raise RuntimeError(f"{len(running)}/{config['workers']} {worker_service} containers are running; see the driver log")
@@ -1442,6 +1774,7 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
             before = read_group_counts(target, target_compose, variant, target_project)
         else:
             before = None
+        mysql_before = reset_mysql_digests(target_compose) if system == "native-mysql" else None
         for rep in range(1, config["reps"] + 1):
             result = batch(f"rep{rep}", config["workflows"])
             if system == "native-sqlite":
@@ -1452,6 +1785,8 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
             if not result.get("ok"):
                 # One failed rep fails the system; later reps would only spend VM time.
                 raise RuntimeError(f"rep {rep} failed: " + "; ".join(result.get("errors", [])[:3]))
+        if mysql_before is not None:
+            record["mysql_statements"] = read_mysql_digests(target_compose, mysql_before)
         if scoped_experiment:
             after = read_instance_counts(target, target_compose, variant, target_project)
             if before is not None and after is not None:
@@ -1462,6 +1797,12 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
             if before is not None and after is not None:
                 record["commits_by_members_1_to_4"] = group_counts_delta(before, after)
     finally:
+        if sampling:
+            try:
+                text, names = collect_cpu_sampler(target, sampler)
+                attach_target_cpu(record, text, names, output, label)
+            except Exception as error:  # noqa: BLE001 - diagnostics never fail or mask the slot
+                log(f"{label}: target CPU samples lost: {error}")
         for compose, side in ((driver_compose, "driver"), (target_compose, "target")):
             logs = compose.run("logs", "--no-color", "--timestamps", check=False, timeout=300)
             (output / "logs" / f"{label}-{side}.log").write_text((logs.stdout or "")[-5_000_000:])
@@ -1667,12 +2008,16 @@ def summarize_command(args: argparse.Namespace) -> int:
     grouped = previous["config"].get("group_commit_abba", False)
     scoped = previous["config"].get("instance_transition_abba", False)
     source_pair = previous["config"].get("native_source_abba", False)
+    original_slots = {
+        (race, slot["slot"]): slot
+        for race, result in previous["races"].items()
+        for slot in result["slots"]
+    }
+    for slot in slots:
+        original = original_slots.get((slot["race"], slot["slot"]), {})
+        if "mysql_statements" in original:
+            slot["mysql_statements"] = original["mysql_statements"]
     if grouped or scoped or source_pair:
-        original_slots = {
-            (race, slot["slot"]): slot
-            for race, result in previous["races"].items()
-            for slot in result["slots"]
-        }
         for slot in slots:
             order = SOURCE_ORDER if source_pair else (INSTANCE_TRANSITIONS_ORDER if scoped else GROUP_COMMIT_ORDER)
             slot["variant"] = order[slot["slot"]]

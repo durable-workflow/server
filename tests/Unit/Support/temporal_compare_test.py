@@ -296,6 +296,190 @@ class SqliteFileStateTest(unittest.TestCase):
         self.assertIsNone(tc.sqlite_file_state(compose))
 
 
+def sampler_log(start: float, seconds: int, busy: int = 100, iowait: int = 10, running: int = 3) -> str:
+    """Docker-timestamped sampler lines for a 2-CPU host (200 jiffies a second)."""
+    lines = []
+    for index in range(seconds + 1):
+        moment = tc.datetime.fromtimestamp(start + index, tc.timezone.utc)
+        stamp = moment.strftime("%Y-%m-%dT%H:%M:%S") + ".123456789Z"
+        idle = 200 - busy - iowait
+        user, system, softirq = busy * 6 // 10, busy * 2 // 10, busy * 2 // 10
+        cpu = f"cpu  {1000 + user * index} 0 {500 + system * index} {9000 + idle * index} {50 + iowait * index} 0 {10 + softirq * index} 0 0 0"
+        groups = f"G {'a' * 64} {5_000_000 + 600_000 * index} G {'b' * 64} {7_000_000 + 300_000 * index} G {'c' * 64} {1_000 * index} "
+        lines.append(f"{stamp} {cpu} procs_running {running} procs_blocked 1 {groups}")
+    return "\n".join(lines) + "\n"
+
+
+class TargetCpuTest(unittest.TestCase):
+    names = {"a" * 64: "native-mysql", "b" * 64: "mysql", "c" * 64: "sampler"}
+
+    def test_sampler_script_is_valid_and_reads_this_host(self):
+        script = tc.CPU_SAMPLER.replace(str(tc.CPU_SAMPLER_MAX_SAMPLES), "1")
+        self.assertNotEqual(script, tc.CPU_SAMPLER)
+        subprocess.run(["sh", "-n", "-c", tc.CPU_SAMPLER], check=True)
+        line = subprocess.run(["sh", "-c", script], check=True, capture_output=True, text=True, timeout=30).stdout.strip()
+        samples = tc.parse_cpu_samples(f"2026-12-12T00:00:00.5Z {line}\n")
+        self.assertEqual(1, len(samples), line)
+        self.assertEqual(8, len(samples[0]["cpu"]))
+        self.assertGreaterEqual(samples[0]["procs_running"], 1)
+
+    def test_parses_timestamped_lines_and_skips_malformed_ones(self):
+        text = sampler_log(1_000.0, 2) + "2026-12-12T00:00:00Z cpu 1 2\nnot a sample\n"
+        samples = tc.parse_cpu_samples(text)
+        self.assertEqual(3, len(samples))
+        self.assertAlmostEqual(1_000.123456789, samples[0]["at"], places=6)
+        self.assertEqual([1000, 0, 500, 9000, 50, 0, 10, 0], samples[0]["cpu"])
+        self.assertEqual((3, 1), (samples[0]["procs_running"], samples[0]["procs_blocked"]))
+        self.assertEqual(5_600_000, samples[1]["cgroups"]["a" * 64])
+
+    def test_window_keeps_only_intervals_inside_the_race(self):
+        samples = tc.parse_cpu_samples(sampler_log(1_000.0, 20))
+        window = tc.cpu_window(samples, 1_005.0, 1_015.0, self.names)
+        # Samples at 1005.12 .. 1014.12 lie inside, so nine whole intervals.
+        self.assertEqual(9, len(window["intervals"]))
+        seconds, user, system, idle, iowait, steal, run_queue, blocked = window["intervals"][0]
+        self.assertEqual((0.3, 0.2, 0.45, 0.05, 0.0, 2, 1), (user, system, idle, iowait, steal, run_queue, blocked))
+        self.assertEqual({"native-mysql": 9 * 600_000, "mysql": 9 * 300_000, "sampler": 9 * 1_000}, window["cgroup_usec"])
+        self.assertIsNone(tc.cpu_window(samples, None, 1_015.0, self.names))
+        self.assertIsNone(tc.cpu_window(samples, 2_000.0, 2_010.0, self.names))
+
+    def test_summary_pools_reps_and_attributes_container_cpu(self):
+        quiet = tc.cpu_window(tc.parse_cpu_samples(sampler_log(0.0, 10, busy=40)), 0.0, 11.0, self.names)
+        busy = tc.cpu_window(tc.parse_cpu_samples(sampler_log(100.0, 10, busy=180, iowait=0, running=5)), 100.0, 111.0, self.names)
+        summary = tc.cpu_summary([quiet, None, busy])
+        self.assertEqual((20, 2), (summary["samples"], summary["reps"]))
+        self.assertEqual(0.1, summary["idle"]["p50"])
+        self.assertEqual(0.75, summary["idle"]["p95"])
+        self.assertAlmostEqual(0.425, summary["idle"]["mean"], places=3)
+        self.assertEqual(4, summary["run_queue"]["p95"])
+        self.assertEqual(0.3, summary["container_cpu_fraction"]["native-mysql"])
+        self.assertEqual(["native-mysql", "mysql", "sampler"], list(summary["container_cpu_fraction"]))
+        self.assertIsNone(tc.cpu_summary([None]))
+
+    def test_slot_samples_the_target_and_rewrites_reps_with_their_windows(self):
+        config = {"local_stand_in": False, "workers": 1, "warmup_workflows": 0, "workflows": 20, "reps": 2,
+                  "start_concurrency": 1, "native_poll_interval_ms": 50}
+        args = Namespace(target_address="127.0.0.1", native_port=8080, rep_timeout=30)
+        record = {"race": "five-steps", "slot": 2, "system": "native-mysql", "reps": [], "warmup": None}
+        windows = iter([(1_000.0, 1_010.0), (1_020.0, 1_030.0)])
+        sql = []
+
+        def target_compose_run(command, *arguments, **options):
+            if command == "exec" and arguments[1] == "mysql":
+                sql.append(arguments[-1])
+                if arguments[-1] == tc.MYSQL_STATUS:
+                    waits = 1 if sql.count(tc.MYSQL_STATUS) == 1 else 3
+                    return Namespace(stdout=json.dumps({"status": {"Innodb_row_lock_waits": str(waits), "Questions": "10"}}) + "\n")
+                if arguments[-1] == tc.MYSQL_DIGESTS:
+                    return Namespace(stdout=json.dumps({"digest": "SELECT `engine` FROM ...", "calls": 4, "total_seconds": 2.0,
+                                                        "lock_seconds": 1.5, "rows_examined": 4}) + "\n"
+                                     + json.dumps({"totals": {"calls": 4, "total_seconds": "2.0", "lock_seconds": 1.5}}) + "\n")
+                return Namespace(stdout="1\t1\tON\n")
+            return Namespace(stdout="")
+
+        def driver_run(command, *arguments, **options):
+            if command == "run":
+                start, end = next(windows)
+                return Namespace(stdout=json.dumps(rep(end - start) | {"first_start_sent_at": start, "last_close_observed_at": end}), stderr="")
+            return Namespace(stdout="worker" if command == "ps" else "")
+
+        def target_run(command, *arguments, **options):
+            if command == "logs":
+                return Namespace(stdout=sampler_log(995.0, 40))
+            if command == "ps":
+                return Namespace(stdout="".join(f"{key}\t{'' if value == 'sampler' else value}\t{'test-cpu-t2-five-steps' if value == 'sampler' else 'x'}\n"
+                                                for key, value in self.names.items()))
+            return Namespace(stdout="")
+
+        target, target_compose, driver_compose = Mock(), Mock(), Mock()
+        target.run.side_effect = target_run
+        target_compose.volumes.return_value = []
+        target_compose.run.side_effect = target_compose_run
+        driver_compose.run.side_effect = driver_run
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(tc, "Compose", side_effect=[target_compose, driver_compose]),
+            patch.object(tc, "compose_image_errors", return_value=[]),
+            patch.object(tc, "durability_errors", return_value=[]),
+            patch.object(tc, "mysql_durability_errors", return_value=[]),
+            patch.object(tc, "wait_for_idle_hosts"),
+            patch.object(tc.time, "sleep"),
+        ):
+            output = Path(directory)
+            (output / "logs").mkdir()
+            (output / "reps").mkdir()
+            tc.run_slot(record, args, config, Mock(), target, {"temporal": {"ref": "temporal"}}, set(),
+                        {"DW_RACE_LOADGEN_IMAGE": "loadgen"}, "test", output, {})
+            commands = [call.args[0] for call in target.run.call_args_list]
+            self.assertEqual(["run", "logs", "ps", "rm"], commands)
+            started = target.run.call_args_list[0].args
+            for option in ("--read-only", "--cgroupns", "--network", "--user"):
+                self.assertIn(option, started)
+            self.assertEqual("test-cpu-t2-five-steps", started[started.index("--name") + 1])
+            first = json.loads((output / "reps" / "five-steps-2-native-mysql-rep1.json").read_text())
+            self.assertEqual(9, len(first["target_cpu"]["intervals"]))
+            self.assertIn(" procs_running ", (output / "cpu" / "five-steps-2-native-mysql-target.log").read_text())
+        self.assertEqual([tc.MYSQL_DIGEST_RESET, tc.MYSQL_STATUS, tc.MYSQL_DIGESTS, tc.MYSQL_STATUS], sql[-4:])
+        statements = record["mysql_statements"]
+        self.assertEqual({"Innodb_row_lock_waits": 2, "Questions": 0}, statements["status_delta"])
+        self.assertEqual(2.0, statements["totals"]["total_seconds"])
+        summary = tc.system_summary(record["reps"])
+        self.assertEqual(18, summary["target_cpu"]["samples"])
+        self.assertEqual(0.45, summary["target_cpu"]["idle"]["p50"])
+
+    def test_summary_reports_cpu_per_cell_the_locking_gate_and_mysql_statements(self):
+        config = {
+            "races": ["five-steps"], "backends": ["mysql"], "system_order": ["temporal", "native-mysql", "temporal"],
+            "workflows": 200, "reps": 2, "workers": 6, "step_milliseconds": 20, "warmup_workflows": 20,
+            "native_poll_interval_ms": 50, "drift_threshold": 0.10, "local_stand_in": False, "idle_preflight_enforced": True,
+            "target_plan": "vhp-2c-4gb-amd", "driver_plan": "vhp-4c-8gb-amd", "region": "ewr",
+        }
+        busy = tc.cpu_window(tc.parse_cpu_samples(sampler_log(0.0, 10, busy=180, iowait=4)), 0.0, 11.0, self.names)
+        slots = []
+        for index, system in enumerate(config["system_order"]):
+            reps = [rep(10.0) | {"name": f"rep{n}", "target_cpu": busy if system == "native-mysql" else None} for n in (1, 2)]
+            slots.append({"race": "five-steps", "slot": index, "system": system, "reps": reps, "warmup": None})
+        slots[1]["mysql_statements"] = {
+            "statements": [{"digest": "SELECT `engine` FROM `dw_server_schema` WHERE ... FOR UPDATE", "calls": 3000,
+                            "total_seconds": 30.0, "lock_seconds": 25.0, "rows_examined": 3000}],
+            "totals": {"calls": 90000.0, "total_seconds": 120.0, "lock_seconds": 26.0},
+            "status_delta": {"Innodb_row_lock_waits": 2900, "Innodb_row_lock_time": 24000, "Innodb_os_log_fsyncs": 3000},
+        }
+        summary = tc.build_summary(config, {"hosts": {}}, slots, [])
+        markdown = tc.render_summary(summary)
+        self.assertIn("### Target CPU during the timed reps", markdown)
+        self.assertIn("| five-steps | 1 | native-mysql | 20 | 8.0% | 8.0% | 8.0% | 2.0% | 2.0% | 54.0% |", markdown)
+        self.assertIn("native-mysql 30.0%, mysql 15.0%, sampler 0.1%", markdown)
+        self.assertIn("| five-steps | 0 | temporal | 0 | n/a |", markdown)
+        self.assertIn("**#1683 gate:** during Native MySQL five-steps the target was 8.0% idle at the median", markdown)
+        self.assertIn("which is below the 30% idle CPU", markdown)
+        self.assertIn("| `SELECT 'engine' FROM 'dw_server_schema' WHERE ... FOR UPDATE` | 3000 | 30.000 | 25.0% | 10.000 | 25.000 | 3000 |", markdown)
+        self.assertIn("90000 statements, 120.000 s total latency, 26.000 s lock time. InnoDB row lock waits: 2900 (24000 ms); redo log fsyncs 3000", markdown)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            (output / "summary.json").write_text(json.dumps(summary))
+            (output / "reps").mkdir()
+            for record in slots:
+                for entry in record["reps"]:
+                    (output / "reps" / f"five-steps-{record['slot']}-{record['system']}-{entry['name']}.json").write_text(json.dumps(entry))
+            self.assertEqual(0, tc.summarize_command(Namespace(output=directory)))
+            self.assertEqual(markdown.split("\n", 1)[1], (output / "summary.md").read_text().split("\n", 1)[1])
+
+    def test_a_missing_sampler_or_database_never_fails_the_slot(self):
+        target = Mock()
+        target.run.side_effect = RuntimeError("no such image")
+        self.assertFalse(tc.start_cpu_sampler(target, "temporal", "x"))
+        compose = Mock()
+        compose.run.side_effect = RuntimeError("exec failed")
+        self.assertIsNone(tc.reset_mysql_digests(compose))
+        self.assertIsNone(tc.read_mysql_digests(compose, {}))
+        record = {"reps": [{"name": "rep1", "first_start_sent_at": 1.0, "last_close_observed_at": 2.0}]}
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "reps").mkdir()
+            tc.attach_target_cpu(record, "", {}, Path(directory), "label")
+        self.assertIsNone(record["reps"][0]["target_cpu"])
+
+
 class HeadlineTest(unittest.TestCase):
     def slots(self, temporal=(10.0, 10.2), sqlite=8.0, mysql=11.0, pgsql=9.0):
         result = [slot("five-steps", 0, "temporal", [temporal[0]] * 3)]
@@ -561,7 +745,7 @@ class SourceComparisonTest(unittest.TestCase):
             tc.run_slot(record, args, config, Mock(), target, {"temporal": {"ref": "temporal"}}, set(),
                         {"DW_RACE_LOADGEN_IMAGE": "loadgen"}, "test", output, {})
         self.assertEqual(["idle", "warmup", "rep1", "rep2", "rep3"], batches)
-        self.assertEqual([rep(4) | {"name": name} for name in ("rep1", "rep2", "rep3")], record["reps"])
+        self.assertEqual([rep(4) | {"name": name, "target_cpu": None} for name in ("rep1", "rep2", "rep3")], record["reps"])
         self.assertEqual(image, record["observed_image_id"])
 
 
