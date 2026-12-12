@@ -52,8 +52,6 @@ For a tested recovery sequence, see the
 Readiness checks database connectivity and setup. A successful check does not
 verify database write capacity. See [database storage recovery](docs/database-storage-recovery.md)
 for full disks, tablespaces and temporary storage.
-For terminal summaries that undercount history bytes, follow the
-[selected-run summary repair guide](docs/terminal-summary-recovery.md).
 
 Install the current CLI for server administration and workflow inspection:
 
@@ -151,14 +149,16 @@ contract, so a workflow in one language can dispatch activities to another.
 | Deployment | Use it for | Guide |
 | --- | --- | --- |
 | SQLite containers | Local evaluation with minimal infrastructure | [Official image and SQLite](docs/server-reference.md#official-image--sqlite) |
-| Compose with MySQL and Redis | Development and single-host production | [Compose deployment](docs/server-reference.md#official-image--compose) |
+| Compose with MySQL | Development and single-host production | [Compose deployment](docs/server-reference.md#official-image--compose) |
 | Small cluster | Multiple API nodes with external persistence | [Small-cluster contract](docs/small-cluster-validation.md) |
 | Kubernetes | Native API replicas on Kubernetes | [Helm chart](k8s/helm/durable-workflow/README.md) |
 | Active/passive regions | Operator-controlled regional failover | [Multi-region contract](docs/multi-region-validation.md) |
 
 Server supports SQLite for a single-node runtime and MySQL or PostgreSQL for
-shared durable state. Multi-node deployments use shared Redis for queue and
-coordination state. The database remains authoritative for workflow history.
+shared durable state. Every API replica runs its maintenance in process and
+coordinates through the shared database, so multi-node deployments need no
+Redis, queue worker or scheduler process. The database remains authoritative
+for workflow history.
 Namespaces using external payloads in a multi-node deployment should use the
 built-in [S3-compatible shared storage](docs/contracts/external-payload-storage.md#self-hosted-backing-storage)
 instead of node-local files.

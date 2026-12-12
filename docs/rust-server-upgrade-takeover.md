@@ -168,8 +168,8 @@ start on a fresh native database and never take over a PHP one.
 - **A backup you can restore**, taken with PHP stopped as step 3 shows, and a
   second database (or file) to restore it into. On MySQL and MariaDB this
   backup is also the only way back from a refusal after the marker (see
-  [Refusals](#refusals)). Do not use the backup hold from the general
-  [backup procedure](self-hosted-backup-and-restore.md) here (see step 3).
+  [Refusals](#refusals)). Do not take an external-payload backup hold here
+  (see step 3).
 - **Database rights.** The inspections and fingerprints can use a read-only
   role. On PostgreSQL the takeover needs the role that owns the tables, because
   it locks every table `ACCESS EXCLUSIVE` and runs DDL. On MySQL and MariaDB it
@@ -359,8 +359,7 @@ copy.
    (`sha256:` and 64 hex digits) must be equal. That proves the backup
    restores to exactly the stopped source.
 
-   Do not take the backup hold from the general
-   [backup procedure](self-hosted-backup-and-restore.md). Its
+   Do not take an external-payload backup hold. PHP's
    `external-payloads:backup-hold` command needs a running PHP role, and its
    acquire and release write to the database, so the fingerprints would no
    longer match. The hold protects external payload objects, and the takeover
