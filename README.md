@@ -17,7 +17,7 @@ durable workflows. It records workflow state and history, matches tasks to
 workers, fires timers and schedules, manages namespaces, and resumes execution
 after process or infrastructure restarts.
 
-Applications connect through first-party Go (preview), PHP, Python, and Rust
+Applications connect through first-party Go, PHP, Python, and Rust
 SDKs. Workers
 run in your application environment and can scale independently from Server.
 
