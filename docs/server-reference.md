@@ -2813,7 +2813,7 @@ The session document has this shape:
                    "read_system_health": true, "read_dashboard": true, "read_workers": true,
                    "manage_schedules": true, "pause_activity_dispatch": true,
                    "read_service_catalog": true, "read_version_usage": true, "admin": false},
-  "server": {"version": "3.52.1", "build": "release"},
+  "server": {"version": "3.53.0", "build": "release"},
   "ui": {"base_path": "/waterline", "api_base_path": "/waterline/api", "csrf_header": "X-DW-CSRF-Token",
          "environment": {"name": "production", "color": "red"}}
 }
