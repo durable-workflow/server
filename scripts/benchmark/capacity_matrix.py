@@ -318,7 +318,7 @@ class ControlPlane:
     def get(self, path: str) -> dict[str, Any]:
         headers = {
             "Accept": "application/json",
-            "User-Agent": "Durable-Workflow-Capacity-Suite/1.9",
+            "User-Agent": "Durable-Workflow-Capacity-Suite/2.0",
             "X-Namespace": self.namespace,
             "X-Durable-Workflow-Control-Plane-Version": "2",
         }
@@ -383,21 +383,29 @@ class ControlPlane:
         bundle = self._history_bundle(workflow_id, run_id)
         child_bundles: list[dict[str, Any]] = []
         if history_contract.get("count_scope") == "workflow_tree":
-            links = bundle.get("links") if isinstance(bundle.get("links"), dict) else {}
-            children = (
-                links.get("children") if isinstance(links.get("children"), list) else []
+            # Native's export links list continued runs only, so child runs
+            # come from the parent's ChildRunStarted events.
+            events = (
+                bundle.get("history_events")
+                if isinstance(bundle.get("history_events"), list)
+                else []
             )
-            for child in children:
-                if not isinstance(child, dict):
+            seen: set[str] = set()
+            for event in events:
+                if not isinstance(event, dict) or event.get("type") != "ChildRunStarted":
                     continue
-                child_workflow_id = child.get("child_workflow_instance_id")
-                child_run_id = child.get("child_workflow_run_id")
+                payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+                child_workflow_id = payload.get("child_workflow_instance_id")
+                child_run_id = payload.get("child_workflow_run_id")
                 if not isinstance(child_workflow_id, str) or not isinstance(
                     child_run_id, str
                 ):
                     raise MatrixError(
-                        f"history export for {workflow_id} has an incomplete child link"
+                        f"history export for {workflow_id} has an incomplete child run"
                     )
+                if child_run_id in seen:
+                    continue
+                seen.add(child_run_id)
                 child_bundles.append(
                     self._history_bundle(child_workflow_id, child_run_id)
                 )
@@ -1046,7 +1054,7 @@ class CellRunner:
         cell = str(self.cell["id"]).replace("_", "-")
         step = capacity_suite.load_step_identifier(load_step)
         workflow_id = (
-            f"capacity-v1-{self.execution_scope}-{self.binding}-{cell}-{step}-"
+            f"capacity-v2-{self.execution_scope}-{self.binding}-{cell}-{step}-"
             f"{self.execution['deterministic_seed']}-{sequence}"
         )
         return workflow_id, sequence
@@ -1642,8 +1650,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--collector", type=Path, default=DEFAULT_COLLECTOR)
     parser.add_argument("--cell", action="append", dest="cells")
     parser.add_argument("--binding", action="append", dest="bindings")
-    parser.add_argument("--output-dir", type=Path, default=ROOT / "build/capacity-v1")
-    parser.add_argument("--task-queue-prefix", default="capacity-v1")
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "build/capacity-v2")
+    parser.add_argument("--task-queue-prefix", default="capacity-v2")
     parser.add_argument("--sample-interval-seconds", type=float, default=1.0)
     parser.add_argument("--source-revision")
     parser.add_argument("--run-timestamp")

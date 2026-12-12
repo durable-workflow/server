@@ -1,7 +1,7 @@
 # Server Perf Runner
 
 Two harnesses measure the Native Server's performance. Neither is a capacity
-claim: the capacity suite in [`benchmarks/capacity`](../benchmarks/capacity/v1)
+claim: the capacity suite in [`benchmarks/capacity`](../benchmarks/capacity/v2)
 defines the measurement protocol for published capacity numbers.
 
 ## Native bounded-growth smoke
