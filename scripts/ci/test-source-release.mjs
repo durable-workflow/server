@@ -2,6 +2,7 @@
 
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
+import {writeFileSync} from 'node:fs';
 import {copyFile, lstat, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
@@ -68,7 +69,7 @@ async function copyRepositoryFiles(destination) {
 test('only the Helm chart follows the source release', () => {
   // Server #1727 retired the PHP 2.x Compose files and raw Kubernetes
   // manifests that followed server.version.
-  assert.deepEqual([...generatedConsumerPaths].sort(), [
+  assert.deepEqual([...generatedConsumerPaths].sort((left, right) => left.localeCompare(right)), [
     'k8s/helm/durable-workflow/Chart.yaml',
     'k8s/helm/durable-workflow/README.md',
     'k8s/helm/durable-workflow/values.yaml',
@@ -91,7 +92,7 @@ test('a record that still carries the PHP server.version is refused', async () =
       [{...current, schema: 'durable-workflow.server.source-release/v3'}, /schema must be durable-workflow\.server\.source-release\/v2/],
     ];
     for (const [record, message] of cases) {
-      await writeFile(manifestPath, `${JSON.stringify(record, null, 2)}\n`);
+      writeFileSync(manifestPath, `${JSON.stringify(record, null, 2)}\n`);
       for (const mode of [['--check'], ['--write'], ['--print', 'chart-app-version']]) {
         const result = runGenerator(temporaryRoot, mode);
         assert.equal(result.status, 1, `${mode.join(' ')} accepted ${JSON.stringify(record)}`);

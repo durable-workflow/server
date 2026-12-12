@@ -13,7 +13,7 @@ const schema = 'durable-workflow.server.source-release/v2';
 const retiredSchema = 'durable-workflow.server.source-release/v1';
 const prerelease = String.raw`(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-(?:alpha|beta|rc)\.(?:0|[1-9]\d*)`;
 const stableVersion = String.raw`(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)`;
-const version = String.raw`(?:${prerelease}|${stableVersion})`;
+const version = `(?:${prerelease}|${stableVersion})`;
 const remediation = 'node scripts/ci/sync-source-release.mjs --write';
 
 function fail(message) {
@@ -80,7 +80,7 @@ const consumers = [
     render(source, release) {
       let rendered = replaceExactly(
         source,
-        new RegExp(`^(version:\\s*)${version}\\s*$`, 'm'),
+        new RegExp(String.raw`^(version:\s*)${version}\s*$`, 'm'),
         (_match, prefix) => `${prefix}${release.chartVersion}`,
         1,
         this.path,
@@ -88,7 +88,7 @@ const consumers = [
       );
       rendered = replaceExactly(
         rendered,
-        new RegExp(`^(appVersion:\\s*["'])${version}(["']\\s*)$`, 'm'),
+        new RegExp(String.raw`^(appVersion:\s*["'])${version}(["']\s*)$`, 'm'),
         (_match, prefix, suffix) => `${prefix}${release.chartAppVersion}${suffix}`,
         1,
         this.path,
@@ -96,7 +96,7 @@ const consumers = [
       );
       return replaceExactly(
         rendered,
-        new RegExp(`^(  dev\\.durable-workflow\\.image-reference:\\s*["']docker\\.io/durableworkflow/server:)${version}(["']\\s*)$`, 'm'),
+        new RegExp(String.raw`^(  dev\.durable-workflow\.image-reference:\s*["']docker\.io/durableworkflow/server:)${version}(["']\s*)$`, 'm'),
         (_match, prefix, suffix) => `${prefix}${release.chartAppVersion}${suffix}`,
         1,
         this.path,
