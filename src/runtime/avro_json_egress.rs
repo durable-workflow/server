@@ -551,7 +551,7 @@ mod tests {
     fn encodes_all_value_branches_with_the_existing_binary_type_semantics() {
         let codec = ValueCodec::new().unwrap();
         let fixture: Value = serde_json::from_str(include_str!(
-            "../../tests/Fixtures/ServerParity/Codec/avro-json-value-v1.json"
+            "../../tests/Fixtures/Codec/avro-json-value-v1.json"
         ))
         .unwrap();
         for case in fixture["valid"].as_array().unwrap() {

@@ -122,7 +122,7 @@ class ComposerInventoryTest(unittest.TestCase):
     def test_removing_a_guard_fails_although_the_sink_is_unchanged(self) -> None:
         work = Path(tempfile.mkdtemp(prefix="dw-composer-guards-"))
         self.addCleanup(shutil.rmtree, work, ignore_errors=True)
-        relative = "scripts/conformance/server-parity/corrected-marker-embedded-install.sh"
+        relative = "scripts/conformance/activities-published-artifacts.sh"
         source = (ROOT / relative).read_text().split("\n")
         guard = next(i for i, line in enumerate(source) if GUARDS["trust-guard"].pattern.search(line))
         (work / relative).parent.mkdir(parents=True)
@@ -177,11 +177,11 @@ class ComposerInventoryTest(unittest.TestCase):
             "scripts/conformance/runner.sh": "# runs in the pinned image\ncomposer require durable-workflow/sdk\n",
             "scripts/conformance/self-update.sh": "composer self-update --2\n",
             ".github/workflows/audit.yml": "jobs:\n  audit:\n    steps:\n      - run: composer audit --locked\n",
-            # The split form that escaped the inventory in server-parity.yml.
+            # The split form that once escaped the inventory in a workflow.
             ".github/workflows/split.yml": "jobs:\n  parity:\n    steps:\n      - run: |\n"
             "          docker run --rm --user=\"$(id -u):$(id -g)\" --entrypoint composer \\\n"
             "            -e COMPOSER_HOME=/tmp/composer -v \"$PWD:/source\" -w /source \"$image\" \\\n"
-            "            install --working-dir=scripts/conformance/server-parity --no-interaction --no-progress\n",
+            "            install --working-dir=scripts/conformance/fixtures --no-interaction --no-progress\n",
             "scripts/conformance/entrypoint-path.sh": "docker run --entrypoint=/usr/bin/composer \"$image\" update\n",
             "scripts/conformance/entrypoint-phar.sh": "docker run --entrypoint 'composer.phar' \"$image\"\n",
             "scripts/conformance/continued.sh": "composer \\\n  --no-interaction \\\n  install\n",

@@ -98,7 +98,7 @@ async fn a_child_resolution_reuses_the_parents_ready_task_like_php() {
 // resolution. Native gives the resolution its own resume task, so a lease
 // that completes without the child's result still leaves the parent a task.
 // Published PHP creates none and waits for repair (decision recorded in
-// docs/rust-server-port.md).
+// the retired Server #325 port log).
 #[tokio::test]
 async fn a_child_resolution_during_a_lease_keeps_its_own_resume_task() {
     let database = TestDatabase::new().await;

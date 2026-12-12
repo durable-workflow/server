@@ -35,8 +35,8 @@ block patches. `logging_tests::rejected_avro_values_never_reach_a_logger`
 exercises the logging patch.
 Frozen PHP 2.6.2 independently rejects the malformed block frames and accepts
 the exact negative block. With the unpatched library, the actual new negative
-block regression fails by accepting its invalid size. The PHP probe is
-`scripts/conformance/server-parity/external-payload-validation.php`.
+block regression fails by accepting its invalid size. The PHP probe that
+showed this was retired with the PHP comparison corpus in Server #1721.
 
 This patch currently affects the schema-aware external-validation path. Full
 inline ingress, provider, allocation/CPU/deep-nesting and all-database acceptance

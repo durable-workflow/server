@@ -7,7 +7,7 @@ not a full-server cost, performance qualification or cache-saving claim.
 The measured Rust sources and lockfile are at
 `4bc8c41d89f2c8931f390ebe3db3598f98a72f44`.
 The Linux amd64 toolchain uses the same pinned Rust image as
-[`server-parity.yml`](../.github/workflows/server-parity.yml): Rust 1.99.0,
+[`shared-server-fixtures.yml`](../../.github/workflows/shared-server-fixtures.yml): Rust 1.99.0,
 edition 2024, two CPUs, two GiB RAM without extra swap, two Cargo jobs and
 development/test debug information disabled. Formatting/Clippy components are
 installed in a disposable image. Dependencies are already downloaded; builds

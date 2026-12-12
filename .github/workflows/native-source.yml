@@ -94,15 +94,15 @@ jobs:
           DW_REQUIRE_COMPOSER_TRUST_TEST: "1"
         run: |
           node --test tests/Unit/MergeGroupTriggersTest.mjs tests/Unit/MergeQueueSonarTest.mjs \
-            tests/Unit/TestedMergeTest.mjs tests/Unit/ServerParityAggregateTest.mjs tests/Unit/ServerParityPartsTest.mjs
+            tests/Unit/TestedMergeTest.mjs tests/Unit/SharedServerFixturesResultTest.mjs tests/Unit/SharedServerFixturesPartsTest.mjs \
+            tests/Unit/SharedServerFixturesSummaryTest.mjs
           python -m unittest tests/Unit/Support/patched_pip_test.py \
             tests/Unit/Support/cargo_trust_test.py tests/Unit/Support/cargo_lock_trust_test.py
           python -m unittest tests/Unit/Support/composer_trust_test.py \
-            tests/Unit/Support/release_composer_audit_test.py tests/Unit/Support/sdk_composer_cache_test.py
+            tests/Unit/Support/release_composer_audit_test.py
 
       - name: Check published PHP compatibility and recovery fixtures
         run: |
-          node --test tests/Unit/PhpMaintenanceWindowTest.mjs tests/Unit/PatchCohortMaintenanceTest.mjs
           python scripts/ci/test_command_key_legacy_fixture.py
           python -I scripts/ci/test_command_key_upgrade_seed.py
           python -m unittest discover -s tests/Unit/Support -p 'single_region_failover*test.py'

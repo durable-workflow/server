@@ -3,8 +3,7 @@
 These deltas apply to the [PHP 2.9.7 layout](../php-2.9.7/README.md). They come
 from normal bootstrap of published Server 2.11.1, tag `2.11.1`, image
 `sha256:bf8bed13f5f809ee3425233180a581353eac4683adbee5c4ecbf63bb18bbd102`
-(amd64, the parity reference in
-[`php-2.11.1.json`](../../../tests/Fixtures/ServerParityBaselines/php-2.11.1.json)),
+(amd64, the reference image the retired PHP comparison corpus pinned),
 which pins Core (Workflow package) 2.10.2.
 
 The only physical change from 2.9.7 is Core's nullable trace carrier,

@@ -117,7 +117,7 @@ async fn an_unknown_workflow_task_is_answered_before_its_payloads_are_read() {
 // 2.11.5 answered it there (`server_capabilities` reduced to its presence).
 #[tokio::test]
 async fn the_fixture_requests_are_answered_as_published_php_answered_them() {
-    let fixture: Value = serde_json::from_str(include_str!("../Fixtures/ServerParity/worker-error-bodies.json")).unwrap();
+    let fixture: Value = serde_json::from_str(include_str!("../Fixtures/Execution/worker-error-bodies.json")).unwrap();
     let definition = &fixture["worker_error_bodies"];
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();

@@ -1,7 +1,7 @@
 # Timed condition waits
 
 This records the existing published service contract for native implementation.
-The [port log](../rust-server-port.md) owns implementation and qualification.
+[Server #325](https://github.com/durable-workflow/server/issues/325) owned implementation and qualification.
 It does not change the Workflow package, database catalog or frozen references.
 
 `open_condition_wait.timeout_seconds` is optional. Absence/null is untimed,

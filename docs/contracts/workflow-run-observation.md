@@ -1,11 +1,8 @@
 # Bounded workflow run observation
 
-Server #325 carries the existing PHP observation API into the native runtime.
+Server #325 carried the PHP observation API into the native runtime.
 Waterline uses this read for its initial run page, before requesting full details
-or an individual activity result. The PHP reference is
-[`WorkflowObservationTest`](../../tests/Feature/WorkflowObservationTest.php),
-with the published tuple in the
-[browser consumer profile](../../scripts/conformance/activity-result-browser/profile.json).
+or an individual activity result.
 
 The routes are `GET /api/workflows/{workflow_id}/observation` and
 `GET /api/workflows/{workflow_id}/runs/{run_id}/observation`. They use control-plane
@@ -184,55 +181,24 @@ remove the earlier summary in the committing transaction and expose unavailable
 measurements until their classifier is implemented. Independent wait projections
 retain their existing qualification.
 
-The execution controls can write synthetic reference input with
-`DW_TEST_SUMMARY_REFERENCE=/path/to/evidence.jsonl`. Run
-`scripts/conformance/server-parity/verify-native-history-budget.php` inside the
-published PHP image, passing its Composer autoloader and that file. It compares
-the actual installed `HistoryBudget::forRun` event, byte and fan-out counters
-without querying a reference database. This checks stored counters, separately
-from installed SDK/browser acceptance and shared differential qualification.
-
-`DW_TEST_BUDGET_REFERENCE=/path/to/budget.jsonl` collects the separate configured
-budget controls, including actual task payloads and stored summary fields.
-Pass that file to the same PHP verifier to compare pressure, recommendation and
-dimensions as well as counters. The fixture
-`tests/Fixtures/HistoryBudget/pressure.json` defines reviewed policy boundaries;
-`verify-history-pressure.php` runs them against the installed PHP package using
-its Composer autoloader and the fixture path as arguments. The profile control
-uses separate processes for startup settings, so tests never mutate another
-runtime's process environment.
-
-The same synthetic output includes all retained task metadata. Comparators
-select ready/leased tasks when they require an open task, while repair and
-replay diagnostics retain their original task evidence.
-`scripts/conformance/server-parity/verify-native-task-summary.php` invokes the
-installed PHP task-liveness classifier for ready and leased workflows, with
-the reference clock fixed to each observation. It compares state and reason
-without reference database queries. This is a classifier component check,
-separate from full published-PHP observation and installed native consumers.
-
-`scripts/conformance/server-parity/verify-native-external-summary.php` feeds the
-actual stored history, original timestamps and task metadata to the installed
-PHP condition/signal and liveness classifiers. It checks receipt and application
-as separate states without issuing reference database queries.
-
-`scripts/conformance/server-parity/verify-native-selection-summary.php` compares
-actual selection histories, physical event identities and retained tasks with
-the installed activity, timer, wait and liveness projectors. It checks liveness,
-task-problem state and open-wait count, identity, order, kind and reason.
-Ready/leased retry labels follow the published current-wait refinement.
-This component comparison does not compare current-wait deadline refinement or
-establish full published observation API equivalence.
+The execution controls can also write their observations as JSON lines:
+`DW_TEST_SUMMARY_REFERENCE=/path/to/evidence.jsonl` records stored counters and
+retained task metadata, and `DW_TEST_BUDGET_REFERENCE=/path/to/budget.jsonl`
+records the configured budget controls, including actual task payloads and
+stored summary fields. The fixture `tests/Fixtures/HistoryBudget/pressure.json`
+defines the reviewed policy boundaries. The profile control uses separate
+processes for startup settings, so tests never mutate another runtime's process
+environment. The published PHP verifiers that once compared these files were
+retired with the PHP comparison corpus in Server #1721.
 
 Exercise current and selected runs, default and named namespaces, invalid
 current pointers, absent summaries, typed selected context, growing histories,
 pruned details, and bounded relationship/wait/failure collections. Separate
 constructed stored-state controls from genuine workflow execution.
 
-Normally installed SDK readers must observe genuine workflows on independent
-published PHP and native databases, preserving history before and after reads.
+Normally installed SDK readers must observe genuine workflows on native
+databases, preserving history before and after reads.
 Then run the unchanged Waterline browser recipe through the canonical run page.
 SQLite, MariaDB/MySQL and PostgreSQL qualification is required. Source fixtures,
 an endpoint implementation or an explicit unavailable response alone do not
-establish complete operational parity, native browser acceptance or release
-readiness.
+establish native browser acceptance or release readiness.

@@ -35,14 +35,10 @@ if ! docker image inspect "$reference" >/dev/null 2>&1; then
 fi
 
 tests=(
-  NativeReadyOriginSchemaTest.php NativeStorageBindingSchemaTest.php NativeScopedDispatchSchemaTest.php
-  NativePostgresScopedDispatchSchemaTest.php WorkerProtocolOpenApiContractTest.php OpenApiDocumentEvolutionTest.php
+  WorkerProtocolOpenApiContractTest.php OpenApiDocumentEvolutionTest.php
   NativePublishedComposeContractTest.php PublishedServerAutoSelectionTest.php
   NexusContractTest.php NamespaceConformanceRunnerContractTest.php NamespaceRuntimeContractTest.php
   SchedulesConformanceRunnerContractTest.php
-  ServerParitySdkDirectionResponseSummaryTest.php ServerParitySdkQueryTransportTest.php
-  ServerParitySdkUpdateTransportTest.php ServerParityLockPressureRetryTest.php ServerParityManyUpdatesRetryTest.php
-  ServerParityReadyAgeRestartDiagnosticsTest.php ServerParityLargeCommandBatchesProbeTest.php
   ReleaseImageContinuationTest.php ReleaseImageImmutabilityGuardTest.php
   ServerPerfHarnessContractTest.php
 )

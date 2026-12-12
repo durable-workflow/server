@@ -1,8 +1,8 @@
 # Timed signal waits
 
 This specifies the existing portable `open_signal_wait` timeout contract for
-native implementation. Implementation and qualification status belong in the
-[port log](../rust-server-port.md).
+native implementation. [Server #325](https://github.com/durable-workflow/server/issues/325)
+owned its implementation and qualification.
 
 `timeout_seconds` is optional. Absence or null opens an ordinary untimed wait.
 Zero is an immediate timeout. A positive integer schedules a durable timer;

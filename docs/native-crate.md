@@ -28,8 +28,7 @@ access. Configuring any `DW_WORKER_TOKEN`, `DW_OPERATOR_TOKEN` or
 `DW_ADMIN_TOKEN` disables that bypass: the legacy credential becomes admin,
 and task polling/completion requires the worker role. Roles are exact membership;
 admin does not imply worker. Registration and cluster discovery allow all
-three roles. The [shared harness](../scripts/conformance/server-parity/README.md)
-documents the separate profile and independent databases.
+three roles.
 Principal/custom-provider, signature/no-auth, runtime-credential, historical
 role-token alias and disabled-backward-compatibility configurations refuse
 startup before storage opens while those profiles remain unqualified.
@@ -48,7 +47,7 @@ docker run --rm --user="$(id -u):$(id -g)" --cpus=2 --memory=2g --memory-swap=2g
 
 The pinned development image above is amd64. Supported release architectures,
 CPU-heavy async deadlines, the complete database/fixture matrix and safe upgrade
-remain acceptance gates in the [port log](../docs/rust-server-port.md).
+were the acceptance gates of [Server #325](https://github.com/durable-workflow/server/issues/325).
 The development update slice supports original declarations and primitive
 positional contracts, immutable request-ID receipts, routed SDK update tasks,
 normal lease/attempt and registration fences, and durable exact Avro results.
@@ -78,11 +77,7 @@ closure. Other child policies, active activities and open waits retain their
 request guards. This does not widen update admission,
 wider cooperative propagation or continuation transfer. For source controls,
 set `DW_TEST_TERMINAL_UPDATES_REFERENCE` when running `terminal_updates::` or
-`cooperative_updates::`.
-The [PHP comparator](tests/reference/terminal_updates.php) executes the published
-closer in its own migrated in-memory database using captured original inputs.
-It requires `DB_CONNECTION=sqlite` and `DB_DATABASE=:memory:` and checks the
-resolved application configuration before providers boot.
+`cooperative_updates::` to capture their original inputs.
 The development schema is version 4, with separate registration-incarnation
 authority and shutdown receipts. Fenced shutdown repairs original workflow tasks
 and commits their accepted repair history with the receipt. Re-registering the
@@ -228,27 +223,18 @@ Set `DW_TEST_MYSQL_URL` to a disposable create-database/create-user role and run
 `cargo test --locked --lib runtime::mysql::tests::qualification_ -- --ignored`.
 Set `DW_EXECUTION_MYSQL_URL` and run `cargo test --locked --test execution` for
 the common HTTP cases. Select one execution backend per run; without a backend
-variable the suite uses SQLite. The shared Action targets pinned MySQL 8.0,
-the existing PHP MySQL matrix image, and MariaDB 10.11. It includes real
-initialization kills, independent PHP/Rust/embedded fixtures, two native
-processes, activity lease recovery, unchanged PHP data on refusal and TLS checks.
-The [hosted qualification](https://github.com/durable-workflow/server/actions/runs/37953419450)
-passes on all three images: seven storage cases and nine common HTTP cases per
-backend, the three unchanged execution fixtures, actual node kill/replacement,
-PHP-data refusal and trusted/untrusted/wrong-hostname TLS checks. The HTTP
-suite's additional PHP-file refusal case remains SQLite-specific. These bounded
-cases do not establish full parity or authorize database takeover.
+variable the suite uses SQLite. The Shared Server fixtures workflow runs both
+suites, in two shards, on pinned MySQL 8.0, MySQL 8.4 and MariaDB 10.11, with
+trusted, untrusted and wrong-hostname TLS checks.
 
-The shared [codec values](../tests/Fixtures/ServerParity/Codec/v1.json) declare
+The shared [codec values](../tests/Fixtures/Codec/v1.json) declare
 logical expectations from the immutable schema: exact long boundaries, finite
 doubles (including negative zero), Unicode, binary values, nested arrays and
 string-keyed maps. The existing long-zero corpus supplies the reviewed golden
 wire. Map order is compared semantically; it is not a byte identity.
 `cargo run --locked --example codec-fixtures -- FIXTURE [OTHER_OBSERVATIONS]`
-checks Rust round trips and optionally decodes the other binding's bytes.
-`scripts/conformance/server-parity/codec.php` verifies those bytes with the
-published Workflow codec and emits PHP bytes for Rust to decode. The ordinary
-HTTP/embedded execution fixtures run separately; codec checks do not replace them.
+checks Rust round trips and optionally decodes another binding's bytes. The
+ordinary HTTP execution fixtures run separately; codec checks do not replace them.
 
 The framing tests reject truncated headers/datums, unknown fingerprints, trailing
 bytes and non-finite doubles. Strict ingress parity is still open: malformed
@@ -601,12 +587,9 @@ Buffered input does not skip condition-timer creation. The
 differences and physical reopen behavior.
 For the focused source reference, set `DW_TEST_TIMED_SIGNAL_REFERENCE` to a
 writable JSONL path when running `cargo test --test execution timed_signal_waits::`.
-The [PHP comparator](tests/reference/timed_external_waits.php) compares those
-captured waits with an explicitly selected published Workflow installation.
 Set `DW_TEST_TIMED_CONDITION_REFERENCE` when running the corresponding
 `timed_condition_waits::` source tests. Their snapshots retain real clock bounds
-around each read; the comparator requires the published current-wait DTO and
-liveness to agree at both bounds without changing product timestamps.
+around each read.
 Activity/timer `all()/parallel()` barriers retain flat or nested group paths
 through actual member completion, retry, failure, expiry and cancellation.
 Each represented barrier must arrive complete within the existing 100-command
@@ -616,9 +599,8 @@ winners. The [barrier contract](../docs/contracts/parallel-all-groups.md)
 records sequence and clock provenance. Child/signal/condition groups and
 installed-worker acceptance remain separate gates.
 Set `DW_TEST_PARALLEL_ALL_REFERENCE` when running the `parallel_all::`
-source tests. The [published PHP comparator](tests/reference/parallel_all.php)
-checks liveness, task problems and every field of the bounded current-wait
-members using original history and their retained metadata.
+source tests to capture the bounded current-wait members with their original
+history and retained metadata.
 The [workflow failure command](../docs/contracts/workflow-failure-command.md)
 closes a run and its originating task as failed with one durable terminal failure
 and a fenced completion receipt. Cooperative cancellation retains precedence.
@@ -627,10 +609,8 @@ failure ID to one parent resume, including when an earlier activity failed.
 The parent can catch that outcome and start another sequential child. Existing
 update-owned task guards and broader child policies remain separate limits.
 Set `DW_TEST_WORKFLOW_FAILURE_REFERENCE` when running the `workflow_failures::`
-source controls. The [pure PHP reference](tests/reference/workflow_failure.php)
-compares failure payloads with the published bridge and FailureFactory; existing
-history-budget, child and task helpers compare their captured projections.
-These source comparisons do not qualify an installed worker or retired consumer recipe.
+source controls to capture their failure payloads. These source controls do not
+qualify an installed worker.
 Queries admit a quiescent committed snapshot, including completed runs, through
 the published worker query protocol. An active/ready workflow task returns
 `query_snapshot_busy`; concurrent workflow/query routing remains unqualified.
@@ -681,26 +661,14 @@ supports the local driver. Version-1 activity-result completion uploads require
 the original task/attempt/owner and preserve a bounded allowance without renewing
 the lease. Workflow/query/prepared completion contexts remain refused. Full transport discovery
 stays unadvertised pending real workflow resolution/retention, cleanup/backup,
-restart, all database families and S3 qualification. The actual byte probe is
-`scripts/conformance/server-parity/external-payload-http.py`; run it only against
-an isolated runtime configured with its disposable fixture token, a default
-namespace, four MiB payload ceiling and one-object namespace quota. See the
-[port log](../docs/rust-server-port.md) for its precise acceptance scope.
+restart, all database families and S3 qualification.
 Registered local objects retain their original storage bindings across disabled
 or moved write policies. Preserve all retained roots through backup and recovery;
 see [local policy changes](../docs/contracts/external-payload-storage.md#native-local-storage-policy-changes).
 Workflow start, activity arguments, terminal workflow completion and activity completion accept
 verified opaque external payloads. Retention commits with the admitted input or fenced result; cold
 delivery, history and descriptions keep references for normal SDK hydration.
-The installed-worker input recipe is
-`scripts/conformance/server-parity/external-input-worker.php`. The explicit
-result-upload/public task-completion recipe and separate cold SDK reader are in
-`scripts/conformance/server-parity/external-result-client.php`. Its
-`activity-author` and `activity-reader` phases use explicit activity-result HTTP
-completion and a separate installed SDK workflow-history reader. These recipes
-do not establish automatic SDK upload discovery. The separate raw HTTP recipe
-`scripts/conformance/server-parity/activity-completion-upload-probe.php` covers
-the activity completion-upload context, including real UTF-8 JSON. Memo/query
+Automatic SDK upload discovery is not established. Memo/query
 ingress, broader completion contexts and automatic external result policy remain
 unqualified. Apache's schema-aware validation patch is recorded in
 `vendor/apache-avro/PATCHES.md`.
@@ -709,12 +677,6 @@ Activity argument batches share transfer admission and one preparation deadline.
 Verified snapshots remain alive until the whole transaction finishes, including
 rollback after a later command. Temporary storage must accommodate the combined
 encoded bytes for an admitted batch, within the existing 100-command bound.
-`scripts/conformance/server-parity/external-arguments-worker.php` exercises an
-explicit upload/scheduling author, an unchanged installed activity worker, and a
-separate cold SDK workflow reader that completes the same original workflow.
-Set `DW_PARITY_EXTERNAL_ACTIVITY_COUNT=2` for two distinct large arguments in
-one completion batch. The reader joins results by authored activity sequence
-and checks that a closed run delivers no further workflow task.
 
 The native development bootstrap creates the complete SQLite schema from the
 frozen published PHP image: 49 tables and 333 explicit indexes. Native completion

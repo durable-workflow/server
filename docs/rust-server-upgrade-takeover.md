@@ -91,7 +91,12 @@ installed run of the published image on every backend.
    ([41459209091](https://github.com/durable-workflow/server/actions/runs/41459209091))
    and the 3.0.2 source
    ([41562369513](https://github.com/durable-workflow/server/actions/runs/41562369513)).
-   These are source builds, not the published image.
+   These are source builds, not the published image. Server #1721 retired
+   these published-PHP-image cohorts with the rest of the PHP comparison
+   corpus. Every change still runs the native takeover tests over the frozen
+   layouts in `upgrade/` (`src/runtime/upgrade_tests.rs` on SQLite and the
+   backend qualification tests in `src/runtime/{postgres,mysql}.rs` on every
+   PostgreSQL, MySQL and MariaDB image the Shared Server fixtures pin).
 4. **Published Compose smoke: amd64 and arm64.** Run
    [41615283003](https://github.com/durable-workflow/server/actions/runs/41615283003)
    started the published `durableworkflow/server:3.0.4` Compose default on
@@ -101,7 +106,7 @@ installed run of the published image on every backend.
 
 | Covered | How |
 | --- | --- |
-| Databases created by published PHP 2.8.0, 2.9.7, 2.11.1, 2.11.3, 2.11.7 and 2.11.8 | Exact-source CI end to end on SQLite, two PostgreSQL images (one is PostgreSQL 17), two MySQL 8 images (one is 8.0) and MariaDB 10.11. Each run inspects, fingerprints, backs up and restores, and takes over. It then resumes a timer, an activity, a signal and an expired lease, refuses the stale attempt, and checks PHP's refusal afterwards (`scripts/conformance/server-parity/upgrade-source-profile.sh`). The installed published-image runs cover PHP 2.11.8 only: on SQLite, MySQL 8.0 and PostgreSQL 17, all on arm64 and all accepted by Security. |
+| Databases created by published PHP 2.8.0, 2.9.7, 2.11.1, 2.11.3, 2.11.7 and 2.11.8 | Exact-source CI end to end on SQLite, two PostgreSQL images (one is PostgreSQL 17), two MySQL 8 images (one is 8.0) and MariaDB 10.11. Each run inspects, fingerprints, backs up and restores, and takes over. It then resumes a timer, an activity, a signal and an expired lease, refuses the stale attempt, and checks PHP's refusal afterwards. These end-to-end cohorts ran through Server #1721, which retired them; the native takeover tests over the same frozen layouts still run on every change. The installed published-image runs cover PHP 2.11.8 only: on SQLite, MySQL 8.0 and PostgreSQL 17, all on arm64 and all accepted by Security. |
 | 2.11.4 and 2.11.5 | They add no migration, so their databases have the 2.11.3 layout that is tested above. |
 | 2.9.7 databases later migrated by 2.11.1, 2.11.3 or 2.11.8 (the `-from-2.9.7` layouts) | Catalogs captured from real migrated databases, plus backend qualification tests on PostgreSQL, MySQL and MariaDB (`src/runtime/{postgres,mysql}.rs`) and SQLite unit tests. No end-to-end cohort. |
 | The 2.5.14 layout (`source_layout: "frozen"`) | Backend qualification tests and SQLite unit tests on a database built from that layout. No end-to-end cohort from a real 2.5.14 installation. |
@@ -721,9 +726,7 @@ named. These are the ones a client moving from 2.x can observe:
   409 means the caller reused a key for different input: do not retry it
   unchanged. Use the original input to recover the receipt, or use a new key
   for a new command. Embedded Workflow releases with typed command intents
-  (workflow#877) behave like native. The parity harness records this as the
-  named divergence `request-id-reuse-conflict`
-  (`scripts/conformance/server-parity/native-divergences.json`).
+  (workflow#877) behave like native.
   Pre-upgrade receipts keep their raw keys and have no intent digest. A
   compatible retry reads back the original command with `retained: true` and
   `intent_verified: false`; its arguments are not asserted equal. A changed

@@ -141,7 +141,7 @@ mod tests {
 
     fn reviewed_reasons() -> Value {
         serde_json::from_str(include_str!(
-            "../../tests/Fixtures/ServerParityNormalization/cancellation-reasons.json"
+            "../../tests/Fixtures/Normalization/cancellation-reasons.json"
         ))
         .unwrap()
     }

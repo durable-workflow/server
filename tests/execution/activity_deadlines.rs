@@ -88,7 +88,7 @@ async fn running_deadlines(database: &TestDatabase) -> (String, String, String) 
 
 fn specification() -> Value {
     serde_json::from_str(include_str!(
-        "../Fixtures/ServerParityPending/activity-deadline-authority.json"
+        "../Fixtures/Execution/activity-deadline-authority.json"
     ))
     .unwrap()
 }

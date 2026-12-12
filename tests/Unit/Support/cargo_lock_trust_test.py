@@ -31,22 +31,15 @@ FLOORS = {
     "webpki-roots": (1, 0, 10),
 }
 
-# Archived evidence of a published Rust SDK run; it is never built again.
-IMMUTABLE_EVIDENCE = {
-    "docs/evidence/server-237-20260929-published-rust212/Cargo.lock":
-        "ed31eb89b3ce1cd5a25a3a4b1751870cdc0a07cea0877751c101bc0a103c5475",
-}
+# Archived evidence that is never built again, pinned to its recorded bytes.
+# Server #1721 removed the last such lock with the dated PHP Server evidence.
+IMMUTABLE_EVIDENCE: dict[str, str] = {}
 
 # Locks the walk must find, so a moved or renamed tree cannot empty the check.
 REQUIRED = {
     "Cargo.lock",
     "benchmarks/capacity/v1/bindings/rust/Cargo.lock",
     "tests/Fixtures/ActivityLeaseConsumers/rust/Cargo.lock",
-    "scripts/conformance/server-parity/corrected-markers/rust/Cargo.lock",
-    "scripts/conformance/server-parity/legacy-marker-aliases/rust/Cargo.lock",
-    "scripts/conformance/server-parity/published-sdk-patch/rust/Cargo.lock",
-    "scripts/conformance/server-parity/query-authority/rust/Cargo.lock",
-    "scripts/conformance/server-parity/sdk-directions/rust/Cargo.lock",
 }
 
 SKIPPED_DIRECTORIES = {".git", "node_modules", "target"}

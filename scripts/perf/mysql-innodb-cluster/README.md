@@ -4,7 +4,7 @@ A disposable harness that qualifies the native server on a highly available
 MySQL topology: a three-member single-primary MySQL 8.4 InnoDB Cluster behind MySQL
 Router, with native connected to Router's classic read-write port. Results and
 the settings they support are in
-[the November 1 checkpoint](../../../docs/rust-server-port-checkpoints/2026-11-01-mysql-innodb-cluster-router.md).
+[the November 1 qualification](../../../docs/mysql-innodb-cluster-validation.md).
 
 Everything runs in Docker on one host: three members at 1 GiB each, Router at
 256 MiB, native at 512 MiB. `up.sh` generates a random password into

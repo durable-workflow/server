@@ -4,10 +4,6 @@
 /public/storage
 /storage/*.key
 /vendor
-/scripts/conformance/server-parity/vendor/
-/scripts/conformance/server-parity/worker-fencing-sdk/vendor/
-/parity-fence-source/
-/parity-fence-state/
 /benchmarks/capacity/v1/bindings/php/vendor/
 /benchmarks/capacity/v1/bindings/python/.deps/
 /benchmarks/capacity/v1/bindings/rust/target/
@@ -35,9 +31,3 @@ yarn-error.log
 /durable_workflow
 /target/
 /corrected-marker-adapters/
-/parity-corrected-state/
-/parity-composer-cache-*
-/parity-external-consumers-state/
-/parity-upgrade-source-state/
-/scripts/conformance/server-parity/corrected-markers/php/vendor/
-/scripts/conformance/server-parity/corrected-markers/rust/target/
