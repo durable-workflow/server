@@ -59,7 +59,7 @@ loads those companion fixtures alongside the server-owned manifests.
 Server #1727 retired the PHP 2.x Server, and with it the host runners that
 started that stack: activities, child workflows, heartbeats, migration,
 namespaces, Nexus, principal attribution, the Python SDK parity runner, sagas,
-schedules, signals/queries, skew, timers, workflow updates, worker versioning
+schedules, signals/queries, timers, workflow updates, worker versioning
 (PHP stack) and the workflow lifecycle host runner. Their scripts are no longer
 in `scripts/conformance/`. The native Server does not publish the matching
 `/api/cluster/info` manifests (it reports them as `false` capabilities), and the
@@ -67,7 +67,9 @@ public scenario manifests under `static/platform-conformance/` remain as the
 scenario definitions, with their historical runner paths. The paragraphs below
 describe those handoffs as they were. Native published-artifact evidence comes
 from `replay-published-artifacts.sh`, the `worker-versioning-rust-*` Rust and
-mixed-cohort runner, `single-region-failover-published-artifacts.sh`,
+mixed-cohort runner, `skew-published-artifacts.sh` (which now requires
+`DW_SKEW_SERVER_URL` pointing at a running native Server),
+`single-region-failover-published-artifacts.sh`,
 `timeout-cleanup/` and the PHP SDK runners against a native Server.
 
 Until Server #1727, the server repo shipped a source-free activity runner at
