@@ -223,6 +223,9 @@ mod poll_write_tests;
 mod local_write_tests;
 #[cfg(test)]
 mod continuation_v2_tests;
+#[cfg(test)]
+mod run_snapshot_tests;
+mod run_snapshot;
 mod schema;
 pub mod schema_upgrade;
 mod search_attribute_upserts;

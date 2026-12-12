@@ -65,10 +65,7 @@ where
         run_id: &str,
         mode: ProjectionMode,
     ) -> Result<()> {
-        let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1")
-            .bind(run_id)
-            .fetch_optional(&mut **tx)
-            .await?;
+        let run = Self::optional_run_row(tx, run_id).await?;
         let Some(run) = run else {
             return Self::delete_run_summary(tx, run_id).await;
         };
@@ -285,7 +282,9 @@ where
         if fast_count.count(DB::SUMMARY_UPSERT_SQL) == 1 && expected.is_some() {
             assert_eq!(fast_count.count("DELETE FROM workflow_run_summaries WHERE id=$1"), 0);
             assert_eq!(replaced_count.count("DELETE FROM workflow_run_summaries WHERE id=$1"), 1);
-            assert_eq!(replaced_count.total(), fast_count.total() + 1,
+            // The second projection's run read is the run snapshot's (Server #1683).
+            let run = super::run_snapshot::RUN_ROW_SQL;
+            assert_eq!(replaced_count.total() - replaced_count.count(run), fast_count.total() - fast_count.count(run) + 1,
                 "the writer alone must save exactly one statement");
         }
         let (old, old_count) = super::sql_counts::measure(Self::project_run_summary_mode(tx, run_id, ProjectionMode::Reference)).await;

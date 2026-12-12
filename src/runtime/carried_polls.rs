@@ -240,7 +240,7 @@ store_methods! {
     /// take, is skipped.
     async fn claim_created_activity(
         &self, tx: &mut super::transaction::Transaction<'_, DB>, poll: &ActivityPoll, owner: &str, created: &[String],
-        registration: DB::Row,
+        registration: std::sync::Arc<DB::Row>,
     ) -> Result<Option<Value>> {
         let mut registration = Some(registration);
         for task_id in created {

@@ -1802,6 +1802,8 @@ mod tests {
             let db = Database::new().await;
             let store = super::super::store::Store::new(PostgresStorage::open(db.options.clone()).await.unwrap().into_pool());
             store.qualify_remembered_history().await;
+            // Server #1683: the run snapshot's invalidation rules.
+            store.qualify_run_snapshot().await;
             store.close().await;
             let runtime = super::super::Runtime::open_postgres(db.options.clone(), "test-token".into()).await.unwrap();
             super::super::execution::continuation_atomic_tests::qualify_registration_replaced_after_admission(&runtime).await;

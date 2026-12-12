@@ -645,6 +645,8 @@ pub const NATIVE_HONORED: &[Setting] = &[
     Setting { name: "DW_WATERLINE_ENV_NAME", legacy: Some("WATERLINE_ENV_NAME"), disposition: Honored },
     Setting { name: "DW_WATERLINE_ENV_COLOR", legacy: Some("WATERLINE_ENV_COLOR"), disposition: Honored },
     Setting { name: "DW_V2_LIMIT_HISTORY_TRANSACTION_ROWS", legacy: Some("WORKFLOW_V2_LIMIT_HISTORY_TRANSACTION_ROWS"), disposition: Honored },
+    // Server #1683: the per-transaction run snapshot, on unless `0`/`false`.
+    Setting { name: "DW_TRANSITION_RUN_SNAPSHOT", legacy: None, disposition: Honored },
 ];
 
 /// Every `vars` entry of `resources/server-environment-contract.json`, with its contract legacy name.

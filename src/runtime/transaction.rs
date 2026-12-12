@@ -52,7 +52,7 @@ pub(super) struct ClaimTarget {
 
 /// Every mutable transaction cache, taken before continuation speculation.
 /// The database rollback and this restoration are one fallible operation.
-pub(super) struct ContinuationSavepoint {
+pub(super) struct ContinuationSavepoint<DB: Backend> {
     run_tags: BTreeMap<String, RunTags>,
     summaries: BTreeMap<String, Option<ChildSummaryChange>>,
     workflow_poll_replayed: Option<String>,
@@ -63,6 +63,7 @@ pub(super) struct ContinuationSavepoint {
     claim_only: Option<ClaimTarget>,
     history_sequences: BTreeMap<String, i64>,
     remembered_events: Option<Vec<(String, serde_json::Value)>>,
+    snapshot: super::run_snapshot::Snapshot<DB>,
 }
 
 pub(super) struct Transaction<'a, DB: Backend> {
@@ -99,6 +100,9 @@ pub(super) struct Transaction<'a, DB: Backend> {
     /// Server #1181: a lease owner whose registration this transaction's
     /// carried claim fenced, under the same transition lock.
     pub(super) fresh_lease_owner: Option<String>,
+    /// Server #1683: the run, registration and activation reads this
+    /// transaction already made, while they are still current.
+    pub(super) snapshot: super::run_snapshot::Snapshot<DB>,
     history_wakes: Option<Arc<super::history_waits::HistoryWakes>>,
     // An implicit failure drops the database transaction before this guard.
     _queue_guard: Option<OwnedMutexGuard<()>>,
@@ -114,6 +118,8 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
         queue_guard: Option<OwnedMutexGuard<()>>,
         history_wakes: Option<Arc<super::history_waits::HistoryWakes>>,
     ) -> Self {
+        // Only a transition holding the transition lock keeps a snapshot.
+        let snapshot = super::run_snapshot::Snapshot::new(queue_guard.is_some() && super::run_snapshot::configured());
         Self {
             inner,
             run_tags: BTreeMap::new(),
@@ -132,6 +138,7 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
             history_sequences: BTreeMap::new(),
             remembered_events: None,
             fresh_lease_owner: None,
+            snapshot,
             history_wakes,
             _queue_guard: queue_guard,
             #[cfg(test)]
@@ -223,16 +230,17 @@ where
     for<'r> i64: Decode<'r, DB>,
     usize: ColumnIndex<DB::Row>,
 {
-    pub(super) async fn continuation_savepoint(&mut self) -> Result<ContinuationSavepoint> {
+    pub(super) async fn continuation_savepoint(&mut self) -> Result<ContinuationSavepoint<DB>> {
         (&mut **self).execute("SAVEPOINT dw_activity_continuation").await?;
         Ok(ContinuationSavepoint { run_tags: self.run_tags.clone(), summaries: self.summaries.clone(),
             workflow_poll_replayed: self.workflow_poll_replayed.clone(), history_budget: self.history_budget,
             meter: self.meter.clone(), scope_history: self.scope_history.clone(),
             local_writes: self.local_writes.clone(), claim_only: self.claim_only.clone(),
-            history_sequences: self.history_sequences.clone(), remembered_events: self.remembered_events.clone() })
+            history_sequences: self.history_sequences.clone(), remembered_events: self.remembered_events.clone(),
+            snapshot: self.snapshot.clone() })
     }
 
-    pub(super) async fn rollback_continuation(&mut self, saved: ContinuationSavepoint) -> Result<()> {
+    pub(super) async fn rollback_continuation(&mut self, saved: ContinuationSavepoint<DB>) -> Result<()> {
         (&mut **self).execute("ROLLBACK TO SAVEPOINT dw_activity_continuation").await?;
         self.run_tags = saved.run_tags;
         self.summaries = saved.summaries;
@@ -244,6 +252,7 @@ where
         self.claim_only = saved.claim_only;
         self.history_sequences = saved.history_sequences;
         self.remembered_events = saved.remembered_events;
+        self.snapshot = saved.snapshot;
         self.release_continuation().await
     }
 
@@ -275,6 +284,7 @@ where
         self.scope_history = None;
         self.local_writes = Default::default();
         self.run_tags.clear();
+        self.snapshot.clear();
         self.release_poll_claim().await
     }
 

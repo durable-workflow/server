@@ -88,11 +88,11 @@ store_methods! {
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
         activity: &DB::Row,
-    ) -> Result<(DB::Row, bool)> {
+    ) -> Result<(std::sync::Arc<DB::Row>, bool)> {
         match Self::active_run(tx, run_id).await {
             Ok(run) => Ok((run, false)),
             Err(refusal @ RuntimeError::Refused { reason: "run_closed", .. }) => {
-                let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1").bind(run_id).fetch_one(&mut **tx).await?;
+                let run = Self::run_row(tx, run_id).await?;
                 if !Self::abandoned_activity_allowed(&mut **tx, &run, activity).await? {
                     return Err(refusal);
                 }

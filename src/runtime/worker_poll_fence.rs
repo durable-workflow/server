@@ -296,10 +296,9 @@ store_methods! {
         tx: &mut super::transaction::Transaction<'_, DB>,
         fence: &WorkerPollFence,
         worker_id: &str,
-    ) -> Result<Option<DB::Row>> {
-        let row = Self::query(FENCE_REGISTRATION).bind(self.namespace.as_ref()).bind(worker_id)
-            .fetch_optional(&mut **tx).await?;
-        if fence.holds::<DB>(row.as_ref(),self.worker_stale_after_seconds)? { Ok(row) } else { Ok(None) }
+    ) -> Result<Option<std::sync::Arc<DB::Row>>> {
+        let row = Self::registration_row(tx, self.namespace.as_ref(), worker_id).await?;
+        if fence.holds::<DB>(row.as_deref(),self.worker_stale_after_seconds)? { Ok(row) } else { Ok(None) }
     }
 
     /// `isCurrentForUpdate` inside a claim transaction, which transitions

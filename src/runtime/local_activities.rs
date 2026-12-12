@@ -1050,8 +1050,8 @@ store_methods! {
             return Err(rejected("portable_worker_affinity_protocol_floor_unavailable"));
         }
         let owner = super::text(body, "lease_owner")?;
-        let worker = Self::query("SELECT capabilities,capability_manifest,build_id,sdk_version,process_metrics FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
-            .bind(namespace).bind(owner).fetch_optional(&mut **tx).await?;
+        let worker = Self::registration_columns(tx, namespace, owner,
+            "SELECT capabilities,capability_manifest,build_id,sdk_version,process_metrics FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2").await?;
         let Some(worker) = worker else {
             return Err(rejected("worker_capability_not_supported"));
         };

@@ -3400,6 +3400,7 @@ compatibility checks. The Native startup audit classifies each setting.
 | `DW_METRICS_TOKEN` | (unset) | Native only. Scrape-only bearer token for `GET /metrics` in any namespace; reaches no other route and must differ from every other token. |
 | `DW_HTTP_ACCESS_LOG` | `false` | Native only. Set to `true` or `1` to write request timing JSON to stderr. |
 | `DW_HTTP_BODY_READ_TIMEOUT_SECONDS` | `60` | Native only. Seconds a request body may take to arrive in full. A slower body is refused with `408 request_body_timeout` and the connection is closed. External payload uploads keep their own transfer deadline. |
+| `DW_TRANSITION_RUN_SNAPSHOT` | `true` | Native only. Within one write transaction, serve repeated reads of the same run row, worker registration and SDK behavior flag activation from the first read, until the transaction writes them. Responses and history are unchanged. Set `0` or `false` to read every time. |
 | `DW_VIEWER_TOKEN` | (unset) | Native only. Bearer token for the read-only `viewer` role: operator reads, `GET /api/system/*`, cluster discovery and workflow queries. Must differ from every other token. |
 | `DW_WATERLINE_ENABLED` | `false` | Native only. Serve the [operator UI (Waterline)](#operator-ui-waterline), its sessions and its cookie-authenticated API under `DW_WATERLINE_PATH`. A Server built without the UI refuses to start with this on. |
 | `DW_WATERLINE_PATH` | `/waterline` | Native only. Absolute base path for Waterline, with no trailing slash, not under `/api` or `/metrics`. |

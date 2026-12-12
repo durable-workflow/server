@@ -492,10 +492,7 @@ where
         Self::attach_workflow_contract(tx, &queue, workflow_type, None, &mut child_started).await?;
         Self::append(tx, &child_run, "WorkflowStarted", child_started, None, None).await?;
         let child_task = Self::create_initial_workflow_task(tx, &child_run, &queue).await?;
-        Self::query("UPDATE workflow_runs SET status='waiting' WHERE id=$1")
-            .bind(&parent_run)
-            .execute(&mut **tx)
-            .await?;
+        Self::mark_run_waiting(tx, &parent_run).await?;
         // What a start turn names: this call, frozen at its first run.
         let turn = json!({"workflow_wait_kind":"child_started","child_call_id":call,"child_workflow_run_id":child_run,
             "resume_source_kind":"child_workflow_run","resume_source_id":child_run,"workflow_sequence":sequence,

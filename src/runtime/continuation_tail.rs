@@ -70,11 +70,9 @@ store_methods! {
     pub(super) async fn continuation_tail(
         &self, tx: &mut super::transaction::Transaction<'_, DB>, run_id: &str, namespace: &str, after_sequence: i64,
     ) -> Result<Tail> {
-        let run = Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1")
-            .bind(run_id).fetch_one(&mut **tx).await?;
-        let last_sequence = DB::number(&run, "last_history_sequence")?;
+        let last_sequence = Self::run_last_history_sequence(tx, run_id).await?;
         if self.workflow_turn_mode.reads_sdk_behavior_flags()
-            && Self::has_sdk_behavior_activation_through(&mut **tx, run_id, last_sequence).await?
+            && Self::transition_activation_through(tx, run_id, last_sequence).await?
         {
             return Ok(Tail::Omitted { after_sequence, reason: UNAVAILABLE });
         }
