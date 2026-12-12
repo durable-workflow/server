@@ -135,6 +135,7 @@ URL in your provider manifest to your fork, and deploy from that fork.
 
 | Language | Guide and API reference | Package |
 | --- | --- | --- |
+| Go | [go.durable-workflow.com](https://go.durable-workflow.com/) | [`go.durable-workflow.com/sdk`](https://pkg.go.dev/go.durable-workflow.com/sdk) |
 | PHP | [php.durable-workflow.com](https://php.durable-workflow.com/) | [`durable-workflow/sdk`](https://packagist.org/packages/durable-workflow/sdk) |
 | Python | [python.durable-workflow.com](https://python.durable-workflow.com/) | [`durable-workflow`](https://pypi.org/project/durable-workflow/) |
 | Rust | [rust.durable-workflow.com](https://rust.durable-workflow.com/) | [`durable-workflow`](https://crates.io/crates/durable-workflow) |
