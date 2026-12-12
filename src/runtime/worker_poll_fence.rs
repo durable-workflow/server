@@ -154,6 +154,11 @@ impl WorkerPollFence {
             && self.incarnation.as_ref().is_some_and(|token| bool::from(token.as_bytes().ct_eq(supplied.as_bytes())))
     }
 
+    /// Whether the snapshot's registration lists a capability flag.
+    pub(super) fn has_capability(&self, flag: &str) -> bool {
+        self.routing["capabilities"].as_array().is_some_and(|values| values.iter().any(|value| value == flag))
+    }
+
     pub(super) fn owns_offer_registration(&self, supplied: &str) -> bool {
         self.owns_incarnation(supplied)
             && self.routing["capabilities"].as_array().is_some_and(|values| values.iter().any(|value| value == "task_delivery_offers"))

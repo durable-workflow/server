@@ -2,8 +2,8 @@
 //! Neither projection changes the stored poll receipt.
 
 use super::{
-    Result, activity_deliveries::Delivery, cooperative::CLAIM_KEY, observability_context,
-    store::now, worker_sessions::incarnation_digest,
+    Result, activity_deliveries::Delivery, avro_json_strict::{Decline, Reason}, cooperative::CLAIM_KEY,
+    observability_context, store::now, worker_sessions::incarnation_digest,
 };
 use crate::codec::{OrderedValue, ValueCodec};
 use chrono::{DateTime, Utc};
@@ -230,6 +230,72 @@ store_methods! {
         let parent = authority(None, true).await?.origin?;
         append_origin(&mut bytes, &parent, budget.response_bytes).then_some(bytes)
     }
+
+    /// Avro JSON arguments for a strict registration, or why none can be
+    /// sent. Every path that would fall back to binary for an ordinary
+    /// opted-in worker is a decline here.
+    pub(super) async fn project_strict_activity_response(
+        &self, answer: &Arc<Value>, token: &str, trace: bool, codec: Arc<Semaphore>, budget: Budget,
+    ) -> std::result::Result<Vec<u8>, Decline> {
+        if !valid_registration_token(token) { return Err(Decline::Transient); }
+        let claim = Claim::from_response(answer).ok_or(Decline::Transient)?;
+        if !claim.provisional { return Err(Decline::Transient); }
+        let blob = binary_arguments(answer, usize::MAX).ok_or(Decline::Deterministic(Reason::NotInline))?;
+        if blob.len() > budget.binary_bytes { return Err(Decline::Deterministic(Reason::OverBudget)); }
+        let claim = &claim;
+        let authority = |trace| async move {
+            tokio::time::timeout(AUTHORITY_TIMEOUT, self.activity_response_authority(claim, token, Some(blob), trace))
+                .await.ok()?.ok()?
+        };
+        if !authority(false).await.is_some_and(|active| active.avro) {
+            return Err(Decline::Transient);
+        }
+        let permit = codec.try_acquire_owned().map_err(|_| Decline::Transient)?;
+        let response = Arc::clone(answer);
+        let mut bytes = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let blob = binary_arguments(&response, usize::MAX).ok_or(Decline::Transient)?;
+            render_strict(&response, blob, budget, trace)
+        }).await.map_err(|_| Decline::Transient)??;
+        #[cfg(test)]
+        if let Ok((encoded, resume)) = AFTER_ENCODE.try_with(Clone::clone) {
+            encoded.notify_one();
+            resume.notified().await;
+        }
+        let active = authority(trace).await.filter(|active| active.avro).ok_or(Decline::Transient)?;
+        if let Some(parent) = active.origin {
+            append_origin(&mut bytes, &parent, budget.response_bytes);
+        }
+        Ok(bytes)
+    }
+}
+
+/// A strict worker's response: the same projection, authority reads and
+/// bounds, classified instead of falling back to binary (Server #1598).
+fn render_strict(answer: &Value, blob: &str, budget: Budget, trace: bool) -> std::result::Result<Vec<u8>, Decline> {
+    let codec = ValueCodec::new().map_err(|_| Decline::Transient)?;
+    codec.validate_inline_v1_structure(blob).map_err(|_| Decline::Deterministic(Reason::NotValue))?;
+    let datum = codec.decode_ordered(blob).map_err(|_| Decline::Deterministic(Reason::NotValue))?;
+    let envelope = bounded_json(
+        &Envelope {
+            codec: "avro-json",
+            value: Datum(&datum),
+        },
+        budget.envelope_bytes.min(budget.response_bytes),
+    )
+    .ok_or(Decline::Deterministic(Reason::OverBudget))?;
+    let envelope = String::from_utf8(envelope)
+        .ok()
+        .and_then(|text| RawValue::from_string(text).ok())
+        .ok_or(Decline::Transient)?;
+    let members = answer["task"].as_object().ok_or(Decline::Transient)?;
+    let task = Replace {
+        members,
+        field: "arguments",
+        value: &*envelope,
+        last: false,
+    };
+    render_response(answer, &task, budget.response_bytes, trace).ok_or(Decline::Deterministic(Reason::OverBudget))
 }
 
 fn render(answer: &Value, blob: &str, budget: Budget, trace: bool) -> Option<Vec<u8>> {
@@ -563,6 +629,64 @@ mod tests {
                 .unwrap();
             assert_eq!(canonical, wire, "{}", case["id"]);
         }
+    }
+
+    /// Server #1598: every path that falls back to binary for an ordinary
+    /// worker is a classified decline for a strict one, and a transient
+    /// decline leaves the task available to the next poll.
+    #[tokio::test]
+    async fn strict_projection_declines_instead_of_falling_back_to_binary() {
+        use super::super::avro_json_strict::{Limits, mark};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("strict.sqlite");
+        let store = TestStore::new(super::super::sqlite::open(path.to_str().unwrap()).await.unwrap());
+        let token = register(&store, true, true).await;
+        let codec = ValueCodec::new().unwrap();
+        let blob = codec.encode_ordered_value(&OrderedValue::Array(vec![OrderedValue::Bytes(vec![0xff; 64])])).unwrap();
+        schedule(&store, "strict", &blob).await;
+        let first = activity_poll(&store, "strict-poll").await;
+        let strict = |answer: Arc<Value>, permits: usize, budget: Budget| {
+            let store = &store;
+            let token = token.clone();
+            async move { store.project_strict_activity_response(&answer, &token, false, Arc::new(Semaphore::new(permits)), budget).await }
+        };
+        // Codec contention is transient.
+        assert_eq!(strict(Arc::clone(&first), 0, TEST_BUDGET).await, Err(Decline::Transient));
+        // A projection over any bound is deterministic.
+        for budget in [
+            Budget { binary_bytes: blob.len() - 1, ..TEST_BUDGET },
+            Budget { envelope_bytes: 64, ..TEST_BUDGET },
+            Budget { response_bytes: 512, ..TEST_BUDGET },
+        ] {
+            assert_eq!(strict(Arc::clone(&first), 1, budget).await, Err(Decline::Deterministic(Reason::OverBudget)));
+        }
+        // A non-inline envelope and a binary that is not a Value.
+        let mut external = (*first).clone();
+        external["task"]["arguments"] = serde_json::json!({"codec":"avro","external_payload":{"id":"x"}});
+        assert_eq!(strict(Arc::new(external), 1, TEST_BUDGET).await, Err(Decline::Deterministic(Reason::NotInline)));
+        let mut garbage = (*first).clone();
+        garbage["task"]["arguments"]["blob"] = serde_json::json!("AAAA");
+        assert_eq!(strict(Arc::new(garbage), 1, TEST_BUDGET).await, Err(Decline::Transient),
+            "a blob other than the stored arguments fails the authority read");
+        let projected = strict(Arc::clone(&first), 1, TEST_BUDGET).await.unwrap();
+        let projected: Value = serde_json::from_slice(&projected).unwrap();
+        assert_eq!(projected["task"]["arguments"]["codec"], "avro-json");
+
+        // A transient decline returns the delivery unmarked and forgets the
+        // poll receipt: the same request ID polls afresh and claims it again.
+        store.decline_strict_activity_delivery(&first["task"], &token, Some("strict-poll"), None).await.unwrap();
+        let again = activity_poll(&store, "strict-poll").await;
+        assert_eq!(again["task"]["task_id"], first["task"]["task_id"]);
+        assert_ne!(again["task"]["activity_attempt_id"], first["task"]["activity_attempt_id"]);
+        assert_eq!(again["task"]["attempt_number"], first["task"]["attempt_number"], "no attempt was spent");
+        // A deterministic decline marks the task it returns.
+        let limits = Limits::new(TEST_BUDGET.response_bytes, Some(TEST_BUDGET.binary_bytes));
+        store.decline_strict_activity_delivery(&again["task"], &token, Some("strict-poll"),
+            Some(mark(Reason::OverBudget, limits))).await.unwrap();
+        let marks = store.strict_marks(None, Some("egress")).await.unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].1[super::super::avro_json_strict::MARK_KEY]["reason"], "arguments_over_budget");
+        assert!(super::super::avro_json_strict::skips(&marks[0].1, limits));
     }
 
     #[tokio::test]

@@ -1,0 +1,333 @@
+//! Strict Avro JSON activity workers (Server #1598). A registration that
+//! carries `avro_json_strict_v1` is never sent binary Avro: each activity
+//! poll returns Avro JSON arguments or nothing. A transient projection failure
+//! releases the provisional delivery back to its queue. A deterministic one
+//! also marks the task, so later strict polls skip it before claiming while
+//! binary-capable workers still claim it. Strict mode never fails user work.
+//! See `docs/contracts/avro-json-strict-mode.md`.
+
+use super::{
+    Result, RuntimeError,
+    worker_poll_fence::WorkerPollFence,
+};
+use axum::http::StatusCode;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fmt::Write as _,
+    sync::{Arc, Mutex},
+};
+
+/// The flat registration capability that asks for strict mode.
+pub(super) const CAPABILITY: &str = "avro_json_strict_v1";
+/// The task payload member that marks a task strict-ineligible.
+pub(super) const MARK_KEY: &str = "_native_avro_json_strict";
+const METRIC: &str = "dw_avro_json_strict_declines_total";
+
+/// The argument bounds a strict decision is measured against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Limits {
+    /// The inline binary and envelope bound: the payload ceiling, lowered by
+    /// any structural payload limit.
+    pub(super) inline_bytes: usize,
+    /// The ordinary payload ceiling, which also bounds the whole response.
+    pub(super) payload_bytes: usize,
+}
+
+impl Limits {
+    pub(super) fn new(payload_bytes: usize, structural: Option<usize>) -> Self {
+        Self { inline_bytes: structural.map_or(payload_bytes, |limit| limit.min(payload_bytes)), payload_bytes }
+    }
+}
+
+/// What a poll may do beyond the ordinary claim. A strict registration is
+/// claimed only under `strict`; any other claim path refuses it.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PollGrants<'a> {
+    pub(super) trace_registration: Option<&'a str>,
+    pub(super) strict: Option<Limits>,
+}
+
+impl<'a> PollGrants<'a> {
+    pub(super) fn trace(trace_registration: Option<&'a str>) -> Self {
+        Self { trace_registration, strict: None }
+    }
+}
+
+/// Why a deterministic decline will not change on retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reason {
+    /// An external reference or any other envelope that is not inline binary.
+    NotInline,
+    /// Not one complete inline Value within the depth and count bounds.
+    NotValue,
+    /// The binary, the Avro JSON envelope or the response exceeds its bound.
+    OverBudget,
+}
+
+impl Reason {
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::NotInline => "arguments_not_inline",
+            Self::NotValue => "arguments_not_value",
+            Self::OverBudget => "arguments_over_budget",
+        }
+    }
+}
+
+/// Why a strict poll delivered nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Decline {
+    /// A later poll may succeed: the task returns to its queue unmarked.
+    Transient,
+    /// The task is marked and never offered to a strict worker again.
+    Deterministic(Reason),
+}
+
+impl Decline {
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Transient => "transient",
+            Self::Deterministic(reason) => reason.label(),
+        }
+    }
+}
+
+/// Whether a registration's capability flags ask for strict mode.
+pub(super) fn requested(flags: &Value) -> bool {
+    flags.as_array().is_some_and(|flags| flags.iter().any(|flag| flag == CAPABILITY))
+}
+
+/// The mark a deterministic decline records on its task.
+pub(super) fn mark(reason: Reason, limits: Limits) -> Value {
+    json!({"reason": reason.label(), "inline_bytes": limits.inline_bytes, "payload_bytes": limits.payload_bytes})
+}
+
+/// Whether a strict claim skips this task. A budget mark lapses once either
+/// bound is larger than the one it was measured against, so the task is
+/// offered again (and marked again if it still does not fit).
+pub(super) fn skips(payload: &Value, current: Limits) -> bool {
+    let Some(mark) = payload.get(MARK_KEY).filter(|mark| mark.is_object()) else {
+        return false;
+    };
+    if mark["reason"] != Reason::OverBudget.label() {
+        return true;
+    }
+    let within = |field: &str, current: usize| {
+        mark[field].as_u64().is_none_or(|recorded| u64::try_from(current).is_ok_and(|current| current <= recorded))
+    };
+    within("inline_bytes", current.inline_bytes) && within("payload_bytes", current.payload_bytes)
+}
+
+/// The describe view of a task's mark, while it still applies.
+pub(super) fn view(payload: &Value, current: Limits) -> Option<Value> {
+    skips(payload, current).then(|| json!({"eligible": false, "reason": payload[MARK_KEY]["reason"]}))
+}
+
+/// `409 avro_json_strict_unavailable`, naming the unmet condition.
+pub(super) fn unavailable(detail: &'static str) -> RuntimeError {
+    RuntimeError::Protocol {
+        status: StatusCode::CONFLICT,
+        response: json!({"reason": "avro_json_strict_unavailable", "detail": detail,
+            "message": "This server cannot serve this worker without binary Avro."}),
+    }
+}
+
+fn route_unsupported() -> RuntimeError {
+    RuntimeError::Protocol {
+        status: StatusCode::CONFLICT,
+        response: json!({"reason": "avro_json_strict_route_unsupported",
+            "message": "This route can deliver binary Avro, so a strict worker cannot use it."}),
+    }
+}
+
+/// The registration refusal for a strict request, if any. Checked before
+/// anything is written.
+pub(super) fn registration_refusal(enabled: bool, anonymous: bool, body: &Value, manifest: &Value) -> Option<RuntimeError> {
+    let has = |flag: &str| body["capabilities"].as_array().is_some_and(|flags| flags.iter().any(|value| value == flag));
+    let detail = if !enabled {
+        "strict_switch_off"
+    } else if anonymous {
+        "identity_required"
+    } else if body["supported_workflow_types"].as_array().is_some_and(|types| !types.is_empty()) {
+        "workflow_phase_reserved"
+    } else if !has(super::avro_json_egress::CAPABILITY) || !has(super::activity_deliveries::CAPABILITY) {
+        "missing_capability"
+    } else if has("task_delivery_offers") {
+        "task_delivery_offers_unsupported"
+    } else if manifest["worker_sessions"]["supported"] == true {
+        "worker_sessions_unsupported"
+    } else {
+        return None;
+    };
+    Some(unavailable(detail))
+}
+
+/// The registration reply's confirmation of strict mode.
+pub(super) fn confirmation() -> Value {
+    json!({"version": 1, "phase": "activity"})
+}
+
+/// A poll admitted under a strict registration: the switch must be on and
+/// the poll must carry the registration's active incarnation token. Checked
+/// before any replay or claim.
+pub(super) fn admit_poll(fence: &WorkerPollFence, body: &Value, strict: Option<Limits>) -> Result<()> {
+    if !fence.has_capability(CAPABILITY) {
+        return Ok(());
+    }
+    if strict.is_none() {
+        return Err(unavailable("strict_switch_off"));
+    }
+    let Some(token) = super::avro_json_egress::registration_token(body) else {
+        return Err(RuntimeError::Protocol {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            response: json!({"reason": "avro_json_strict_registration_token_required",
+                "message": "A strict worker's poll must carry its registration_token."}),
+        });
+    };
+    if !fence.owns_incarnation(token) {
+        return Err(super::refuse(StatusCode::CONFLICT, super::worker_poll_fence::STALE));
+    }
+    Ok(())
+}
+
+/// The claim's check of the registration it claims for: a strict
+/// registration is claimed only by a strict poll.
+pub(super) fn claim_registration(flags: Option<&Value>, strict: Option<Limits>) -> Result<Option<Limits>> {
+    if !flags.is_some_and(requested) {
+        return Ok(None);
+    }
+    strict.map(Some).ok_or_else(route_unsupported)
+}
+
+/// Process-local decline counters for `GET /metrics`.
+#[derive(Clone, Default)]
+pub(super) struct Declines(Arc<Mutex<BTreeMap<&'static str, u64>>>);
+
+impl Declines {
+    pub(super) fn record(&self, decline: Decline) {
+        let mut counts = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let count = counts.entry(decline.label()).or_default();
+        *count = count.saturating_add(1);
+    }
+
+    pub(super) fn append_exposition(&self, out: &mut String) {
+        let counts = self.0.lock().unwrap_or_else(|error| error.into_inner()).clone();
+        let _ = writeln!(out, "# HELP {METRIC} Activity polls from strict Avro JSON workers that delivered nothing, by reason.");
+        let _ = writeln!(out, "# TYPE {METRIC} counter");
+        for decline in [
+            Decline::Transient,
+            Decline::Deterministic(Reason::NotInline),
+            Decline::Deterministic(Reason::NotValue),
+            Decline::Deterministic(Reason::OverBudget),
+        ] {
+            let label = decline.label();
+            let _ = writeln!(out, "{METRIC}{{reason=\"{label}\"}} {}", counts.get(label).copied().unwrap_or(0));
+        }
+    }
+}
+
+store_methods! {
+    /// Whether a worker's registration asks for strict mode. Read before
+    /// the poll: a registration replaced in between either fails poll
+    /// admission or fails the projection's authority read, so an answer is
+    /// never sent binary on the strength of a stale read.
+    pub(super) async fn strict_registration(&self, worker_id: &str) -> Result<bool> {
+        let row = Self::query("SELECT capabilities FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
+            .bind(self.namespace.as_ref()).bind(worker_id).fetch_optional(&self.pool).await?;
+        Ok(match row {
+            Some(row) => DB::optional_document_row(&row, "capabilities")?.as_ref().is_some_and(requested),
+            None => false,
+        })
+    }
+
+    /// The marks on ready activity tasks of one run or one queue, as
+    /// `(activity_execution_id, payload)`. Bounded, like other diagnostics.
+    pub(super) async fn strict_marks(&self, run_id: Option<&str>, queue: Option<&str>) -> Result<Vec<(String, Value)>> {
+        let rows = match (run_id, queue) {
+            (Some(run_id), _) => Self::query("SELECT payload FROM workflow_tasks WHERE namespace=$1 AND workflow_run_id=$2 AND task_type='activity' AND status='ready' LIMIT 1000")
+                .bind(self.namespace.as_ref()).bind(run_id).fetch_all(&self.pool).await?,
+            (None, Some(queue)) => Self::query("SELECT payload FROM workflow_tasks WHERE namespace=$1 AND queue=$2 AND task_type='activity' AND status='ready' LIMIT 1000")
+                .bind(self.namespace.as_ref()).bind(queue).fetch_all(&self.pool).await?,
+            (None, None) => Vec::new(),
+        };
+        let mut marks = Vec::new();
+        for row in rows {
+            let payload = DB::optional_document_row(&row, "payload")?.unwrap_or(Value::Null);
+            if payload.get(MARK_KEY).is_some()
+                && let Some(activity) = payload["activity_execution_id"].as_str()
+            {
+                marks.push((activity.to_owned(), payload));
+            }
+        }
+        Ok(marks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_marks_lapse_when_either_bound_grows() {
+        let limits = Limits::new(2048, Some(1024));
+        assert_eq!(limits, Limits { inline_bytes: 1024, payload_bytes: 2048 });
+        let payload = json!({MARK_KEY: mark(Reason::OverBudget, limits)});
+        assert!(skips(&payload, limits));
+        assert!(skips(&payload, Limits::new(1024, None)));
+        assert!(!skips(&payload, Limits::new(4096, Some(1024))));
+        assert!(!skips(&payload, Limits::new(2048, Some(2048))));
+        assert!(!skips(&payload, Limits::new(4096, Some(2048))));
+        for reason in [Reason::NotInline, Reason::NotValue] {
+            assert!(skips(&json!({MARK_KEY: mark(reason, limits)}), Limits::new(1 << 30, None)));
+        }
+        assert!(!skips(&json!({}), limits));
+        assert_eq!(view(&payload, limits), Some(json!({"eligible": false, "reason": "arguments_over_budget"})));
+    }
+
+    #[test]
+    fn registration_names_the_first_unmet_condition() {
+        let flags = json!([super::super::avro_json_egress::CAPABILITY, super::super::activity_deliveries::CAPABILITY, CAPABILITY]);
+        let ok = json!({"capabilities": flags, "supported_workflow_types": []});
+        let detail = |error: Option<RuntimeError>| match error {
+            Some(RuntimeError::Protocol { response, .. }) => response["detail"].as_str().map(str::to_owned),
+            _ => None,
+        };
+        assert_eq!(detail(registration_refusal(true, false, &ok, &json!({}))), None);
+        assert_eq!(detail(registration_refusal(false, false, &ok, &json!({}))).as_deref(), Some("strict_switch_off"));
+        assert_eq!(detail(registration_refusal(true, true, &ok, &json!({}))).as_deref(), Some("identity_required"));
+        let workflows = json!({"capabilities": flags, "supported_workflow_types": ["echo"]});
+        assert_eq!(detail(registration_refusal(true, false, &workflows, &json!({}))).as_deref(), Some("workflow_phase_reserved"));
+        let missing = json!({"capabilities": [CAPABILITY], "supported_workflow_types": []});
+        assert_eq!(detail(registration_refusal(true, false, &missing, &json!({}))).as_deref(), Some("missing_capability"));
+        let offers = json!({"capabilities": [super::super::avro_json_egress::CAPABILITY,
+            super::super::activity_deliveries::CAPABILITY, CAPABILITY, "task_delivery_offers"], "supported_workflow_types": []});
+        assert_eq!(detail(registration_refusal(true, false, &offers, &json!({}))).as_deref(), Some("task_delivery_offers_unsupported"));
+        let sessions = json!({"worker_sessions": {"supported": true}});
+        assert_eq!(detail(registration_refusal(true, false, &ok, &sessions)).as_deref(), Some("worker_sessions_unsupported"));
+    }
+
+    #[test]
+    fn only_a_strict_poll_claims_for_a_strict_registration() {
+        let limits = Limits::new(2048, None);
+        let strict = json!([CAPABILITY]);
+        assert!(matches!(claim_registration(Some(&strict), None),
+            Err(RuntimeError::Protocol { response, .. }) if response["reason"] == "avro_json_strict_route_unsupported"));
+        assert_eq!(claim_registration(Some(&strict), Some(limits)).ok(), Some(Some(limits)));
+        assert_eq!(claim_registration(Some(&json!(["task_delivery_offers"])), Some(limits)).ok(), Some(None));
+        assert_eq!(claim_registration(None, None).ok(), Some(None));
+    }
+
+    #[test]
+    fn declines_are_counted_by_reason() {
+        let declines = Declines::default();
+        declines.record(Decline::Transient);
+        declines.record(Decline::Deterministic(Reason::OverBudget));
+        declines.record(Decline::Deterministic(Reason::OverBudget));
+        let mut text = String::new();
+        declines.append_exposition(&mut text);
+        assert!(text.contains("dw_avro_json_strict_declines_total{reason=\"transient\"} 1\n"), "{text}");
+        assert!(text.contains("dw_avro_json_strict_declines_total{reason=\"arguments_over_budget\"} 2\n"), "{text}");
+        assert!(text.contains("dw_avro_json_strict_declines_total{reason=\"arguments_not_value\"} 0\n"), "{text}");
+    }
+}

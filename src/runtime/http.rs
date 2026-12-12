@@ -2215,7 +2215,19 @@ async fn activities(
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<Value>> {
     let page = super::activity_metadata_read::ActivityPage::requested(&query)?;
-    runtime.activities(&workflow_id, &run_id, &page).await.map(Json)
+    let mut answer = runtime.activities(&workflow_id, &run_id, &page).await?;
+    // Server #1598: a pending activity no strict worker will be offered.
+    if let Some(limits) = runtime.strict_limits() {
+        let marks = runtime.strict_marks(Some(&run_id), None).await?;
+        for entry in answer["activities"].as_array_mut().into_iter().flatten() {
+            let view = marks.iter().find(|(id, _)| entry["id"] == id.as_str())
+                .and_then(|(_, payload)| super::avro_json_strict::view(payload, limits));
+            if let Some(view) = view {
+                entry["avro_json_strict"] = view;
+            }
+        }
+    }
+    Ok(Json(answer))
 }
 
 #[derive(Deserialize)]
@@ -2386,8 +2398,21 @@ async fn register(
     body["capabilities"] = json!(flags);
     let negotiate = protocol.trim() == "1.20"
         && body["capabilities"].as_array().is_some_and(|flags| flags.iter().any(|flag| flag == "task_delivery_offers"));
+    // Server #1598: a strict registration is refused, writing nothing,
+    // unless this server can serve that worker without binary Avro.
+    let strict = super::avro_json_strict::requested(&body["capabilities"]);
+    if strict
+        && let Some(refusal) = super::avro_json_strict::registration_refusal(
+            runtime.avro_json_strict_activity_workers_enabled(), runtime.auth.anonymous, &body, &raw["capability_manifest"],
+        )
+    {
+        return Err(worker_refusal(refusal));
+    }
     let registered = runtime.register(body, Some(protocol)).await.map_err(worker_refusal)?;
     let mut response = worker_response(registered);
+    if strict {
+        response["avro_json_strict"] = super::avro_json_strict::confirmation();
+    }
     if negotiate && response["registration_token"].is_string()
         && let Some(descriptor) = runtime.task_delivery_descriptor()
     {
@@ -2629,6 +2654,9 @@ async fn prometheus_exposition(
             // namespace-bound credential must never see other tenants' timing.
             if principal.tenant.is_none() && runtime.namespace() == "default" {
                 request_metrics.append_exposition(&mut text);
+                if runtime.avro_json_strict_activity_workers_enabled() {
+                    runtime.strict_declines().append_exposition(&mut text);
+                }
             }
             (
                 [
@@ -2746,7 +2774,21 @@ async fn describe_task_queue(
     Extension(runtime): Extension<Runtime>,
     Path(task_queue): Path<String>,
 ) -> Result<Json<Value>> {
-    runtime.describe_task_queue(&task_queue).await.map(Json)
+    let mut answer = runtime.describe_task_queue(&task_queue).await?;
+    // Server #1598: ready activity tasks no strict worker will be offered.
+    if let Some(limits) = runtime.strict_limits() {
+        let mut reasons = serde_json::Map::new();
+        let mut count = 0_u64;
+        for (_, payload) in runtime.strict_marks(None, Some(&task_queue)).await? {
+            if let Some(reason) = super::avro_json_strict::view(&payload, limits).and_then(|view| view["reason"].as_str().map(str::to_owned)) {
+                count += 1;
+                let entry = reasons.entry(reason).or_insert(json!(0));
+                *entry = json!(entry.as_u64().unwrap_or(0) + 1);
+            }
+        }
+        answer["avro_json_strict"] = json!({"ineligible_ready_activity_tasks": count, "reasons": reasons});
+    }
+    Ok(Json(answer))
 }
 /// `GET /api/task-queues/{name}/build-ids`.
 async fn task_queue_build_ids(
@@ -3139,7 +3181,22 @@ async fn poll_activity(
     let registration = trace.or(avro).map(str::to_owned);
     let wait = runtime.worker_poll_wait();
     let trace_registration = registration.as_deref().filter(|_| projection.trace);
-    let mut answer = runtime.poll_with_trace_registration(body, "activity", protocol, Default::default(), wait, trace_registration).await?;
+    let strict = runtime.strict_limits();
+    // Server #1598: a strict registration's poll is answered with Avro JSON
+    // arguments or nothing. The registration is read before the poll.
+    let strict_poller = match (strict, body["worker_id"].as_str()) {
+        (Some(_), Some(worker_id)) => runtime.strict_registration(worker_id).await?,
+        _ => false,
+    };
+    let poll_request_id = body["poll_request_id"].as_str().map(str::to_owned);
+    let strict_token = super::avro_json_egress::registration_token(&body).map(str::to_owned);
+    let grants = super::avro_json_strict::PollGrants { trace_registration, strict };
+    let mut answer = runtime.poll_with_trace_registration(body, "activity", protocol, Default::default(), wait, grants).await?;
+    if let Some(limits) = strict.filter(|_| strict_poller)
+        && answer["task"].is_object()
+    {
+        return Ok(strict_activity_poll(&runtime, &headers, answer, strict_token, poll_request_id, projection.trace, limits).await);
+    }
     let Some(token) = registration else {
         return Ok(Json(answer).into_response());
     };
@@ -3160,6 +3217,46 @@ async fn poll_activity(
         return Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response());
     }
     Ok(Json(answer.as_ref()).into_response())
+}
+
+/// A strict worker's activity poll answer: the leased task with Avro JSON
+/// arguments, or the ordinary empty answer after the delivery is returned to
+/// its queue (Server #1598). Nothing binary is ever sent.
+async fn strict_activity_poll(
+    runtime: &Runtime, headers: &HeaderMap, mut answer: Value, token: Option<String>,
+    poll_request_id: Option<String>, trace: bool, limits: super::avro_json_strict::Limits,
+) -> Response {
+    use super::avro_json_strict::{Decline, mark};
+    if answer["protocol_version"].is_null() {
+        answer["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
+    }
+    let mut worker_capabilities = capabilities();
+    super::avro_json_egress::advertise(&mut worker_capabilities);
+    answer["server_capabilities"] = worker_capabilities;
+    let answer = std::sync::Arc::new(answer);
+    let growth = super::capabilities_digest::activity_poll_response_growth(headers);
+    let decline = match token.as_deref() {
+        Some(token) => match runtime.project_strict_activity_poll(&answer, token, trace, growth).await {
+            Ok(bytes) => return ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
+            Err(decline) => decline,
+        },
+        None => Decline::Transient,
+    };
+    runtime.strict_declines().record(decline);
+    let mark = match decline {
+        Decline::Deterministic(reason) => Some(mark(reason, limits)),
+        Decline::Transient => None,
+    };
+    if let Some(token) = token.as_deref() {
+        // A delivery that cannot be returned now (for example after the
+        // registration was replaced) returns when its provisional lease
+        // expires. Either way the worker is sent nothing.
+        let _ = runtime.decline_strict_activity_delivery(&answer["task"], token, poll_request_id.as_deref(), mark).await;
+    }
+    let mut empty = super::store::activity_server_time("activity",
+        json!({"task": null, "poll_status": "empty", "server_capabilities": capabilities()}));
+    empty["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
+    Json(empty).into_response()
 }
 
 fn request_protocol(headers: &HeaderMap) -> Result<&str> {

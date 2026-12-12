@@ -25,6 +25,7 @@ macro_rules! store_methods {
 
 mod abandoned_activities;
 mod avro_json_egress;
+mod avro_json_strict;
 #[cfg(test)]
 mod avro_json_activity_poll_tests;
 mod active_summary;
