@@ -2099,6 +2099,10 @@ function refusalMutationProbeTarget(operationGroup, requestTemplate, state) {
         method: 'GET',
         path: '/api/task-queues/skew-conformance',
         resource: 'workflow_task_lease_state',
+        // The queue is shared by every pairing, and the Server reclaims their
+        // expired leases on its own schedule. A refused request could only
+        // change this worker's leases.
+        lease_owner: state.workerId,
       };
     }
 
@@ -2132,7 +2136,7 @@ async function captureRefusalMutationState(context, target) {
     return {
       observed: true,
       status: response.status,
-      body: refusalMutationStateBody(target.resource, response.body),
+      body: refusalMutationStateBody(target.resource, response.body, target.lease_owner),
     };
   } catch (error) {
     return {
@@ -2142,13 +2146,29 @@ async function captureRefusalMutationState(context, target) {
   }
 }
 
-export function refusalMutationStateBody(resource, body) {
+export function refusalMutationStateBody(resource, body, leaseOwner = undefined) {
   if (resource !== 'workflow_task_lease_state' || !body || typeof body !== 'object') {
     return body;
   }
 
   const workflowTaskStats = body?.stats?.workflow_tasks ?? {};
   const leases = Array.isArray(body.current_leases) ? body.current_leases : [];
+
+  if (typeof leaseOwner === 'string' && leaseOwner !== '') {
+    // Queue-wide counts move when the Server reclaims another pairing's
+    // expired lease, so compare only the probed worker's own leases.
+    return {
+      lease_owner: leaseOwner,
+      current_leases: leases
+        .filter((lease) => firstStringValue(lease?.lease_owner, lease?.leaseOwner) === leaseOwner)
+        .map((lease) => ({
+          task_id: firstStringValue(lease?.task_id, lease?.taskId, lease?.id),
+          workflow_id: firstStringValue(lease?.workflow_id, lease?.workflowId),
+          lease_owner: leaseOwner,
+          status: stringValue(lease?.status),
+        })),
+    };
+  }
 
   return {
     ready_count: integerValue(workflowTaskStats.ready_count) ?? 0,
@@ -2500,7 +2520,8 @@ async function invokeWorkflowWorkerOperation({
     env: {
       DW_SKEW_AUTH_TOKEN: process.env.DW_SKEW_AUTH_TOKEN ?? 'dev-token',
     },
-    timeoutMs: Number.parseInt(process.env.DW_SKEW_WORKFLOW_TIMEOUT_MS ?? '30000', 10),
+    // Each PHP probe starts a container; 30 seconds was too short on a loaded host.
+    timeoutMs: Number.parseInt(process.env.DW_SKEW_WORKFLOW_TIMEOUT_MS ?? '60000', 10),
   });
 }
 
