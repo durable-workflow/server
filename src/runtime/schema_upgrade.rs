@@ -32,6 +32,27 @@ pub(super) const UPGRADING_ENGINE: &str = "rust-upgrading";
 /// candidates `3.0.0-rc.1` and `3.0.0-rc.2` shipped version 7.
 pub(super) const UPGRADABLE: &[i64] = &[7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31];
 
+/// Server #1749: retire the workflow poll receipts that native 3.0.x and
+/// 3.1.x (schema 7 and 8) stored under the former `dw-native-workflow-poll:`
+/// prefix. Those releases kept every receipt that delivered a workflow task
+/// for a flat hour, whatever its lease, and later releases decline each new
+/// canonical claim while any such row is unexpired
+/// (`workflow_poll_normalization_pending`), to keep a rolling cutover from
+/// splitting a live lease. No release since 3.2.0 writes that prefix, and
+/// `schema-upgrade` runs with every node stopped, so nothing can be leasing
+/// under those receipts: kept, they only refused every workflow poll for up to
+/// an hour after the upgrade. A worker that outlived the outage and retries a
+/// poll it sent before it polls afresh, and the task it held is delivered
+/// again once that lease expires, as after any lost lease.
+pub(super) const RETIRE_LEGACY_WORKFLOW_POLLS: &str =
+    "DELETE FROM dw_query_cache WHERE \"key\" LIKE 'dw-native-workflow-poll:%'";
+/// [`RETIRE_LEGACY_WORKFLOW_POLLS`] in the PostgreSQL `public` schema.
+pub(super) const RETIRE_LEGACY_WORKFLOW_POLLS_POSTGRES: &str =
+    "DELETE FROM public.dw_query_cache WHERE \"key\" LIKE 'dw-native-workflow-poll:%'";
+/// [`RETIRE_LEGACY_WORKFLOW_POLLS`] in MySQL and MariaDB quoting.
+pub(super) const RETIRE_LEGACY_WORKFLOW_POLLS_MYSQL: &str =
+    "DELETE FROM dw_query_cache WHERE `key` LIKE 'dw-native-workflow-poll:%'";
+
 /// The refusal for a native marker this binary does not open as it is.
 pub(super) fn marker_refusal(engine: &str, version: i64, current: i64) -> RuntimeError {
     let reason = if engine == UPGRADING_ENGINE {

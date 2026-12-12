@@ -2979,6 +2979,7 @@ pub(super) async fn upgrade(connect_options: MySqlConnectOptions) -> Result<(&'s
         }
         let migration = flavor.migration();
         let mut tx = connection.begin().await?;
+        sqlx::query(super::schema_upgrade::RETIRE_LEGACY_WORKFLOW_POLLS_MYSQL).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM _sqlx_migrations WHERE version=?")
             .bind(from)
             .execute(&mut *tx)
@@ -6195,6 +6196,39 @@ INSERT INTO workflow_tasks(id,workflow_run_id,task_type,status,namespace,availab
             let mut connection=db.connection().await;
             let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM workflow_tasks WHERE id='legacy-task' AND status='ready' AND ready_origin_at IS NULL").fetch_one(&mut connection).await.unwrap();
             assert_eq!(count,1);
+            connection.close().await.unwrap();
+            db.remove().await;
+        }
+    }
+
+    /// Server #1749: the upgrade from native 3.0.x/3.1.x (schema 8) retires
+    /// their workflow poll receipts, which refused every workflow poll for up
+    /// to an hour after the upgrade, and keeps every other cached row. A
+    /// resumed upgrade retires them too.
+    #[tokio::test]
+    #[ignore = "requires disposable MySQL/MariaDB; run qualification_ explicitly"]
+    async fn qualification_version_8_upgrade_retires_former_workflow_poll_receipts() {
+        for resumed in [false, true] {
+            let db = Database::new().await;
+            let flavor = version_8_database(&db).await;
+            let mut connection = db.connection().await;
+            let hour = chrono::Utc::now().timestamp() + 3600;
+            for key in ["dw-native-workflow-poll:6f2a0c1d9e8b7a6f5e4d3c2b1a090807", "dw-native-workflow-poll:00112233445566778899aabbccddeeff",
+                "dw-native-workflow-poll-v2:kept", "dw-native-query-poll:kept", "unrelated:kept"] {
+                sqlx::query("INSERT INTO dw_query_cache(`key`,value,expiration) VALUES (?,'{}',?)")
+                    .bind(key).bind(hour).execute(&mut connection).await.unwrap();
+            }
+            if resumed {
+                connection.execute("UPDATE dw_server_schema SET engine='rust-upgrading'").await.unwrap();
+                connection.execute(flavor.step(8).unwrap()).await.unwrap();
+            }
+            connection.close().await.unwrap();
+            assert_eq!(upgrade(db.options.clone()).await.unwrap(), (flavor.name(), 8, flavor.version()));
+            MySqlStorage::check(db.options.clone()).await.unwrap();
+            let mut connection = db.connection().await;
+            let kept: Vec<String> = sqlx::query_scalar("SELECT `key` FROM dw_query_cache ORDER BY `key`")
+                .fetch_all(&mut connection).await.unwrap();
+            assert_eq!(kept, ["dw-native-query-poll:kept", "dw-native-workflow-poll-v2:kept", "unrelated:kept"], "resumed={resumed}");
             connection.close().await.unwrap();
             db.remove().await;
         }
