@@ -561,9 +561,16 @@ async def migration_verify(run, leg, source_release):
                           observed.get("value") == expected, {"expected": expected, "observed": observed})
                 more = await clients[starter]({"action": "signal", "workflow_id": original["workflow_id"],
                                                "signal": "increment", "arguments": [1, "after"]})
+                final = expected_state(increments + [(1, "after")], [], runtime)
+                # Finish only once the extra signal is applied (the query reads
+                # received signals, so wait on SignalApplied). A PHP run carried
+                # across the upgrade that gets both in one task fails replay
+                # with workflow_nondeterministic (Server #1750).
+                async def applied(w=original["workflow_id"], r=original["run_id"]):
+                    return history_events(w, r)[1].count("SignalApplied")
+                await until(applied, lambda count: count >= len(increments) + 1)
                 finish = await clients[starter]({"action": "signal", "workflow_id": original["workflow_id"],
                                                  "signal": "finish", "arguments": []})
-                final = expected_state(increments + [(1, "after")], [], runtime)
                 result = await clients[other_client(starter)]({"action": "result",
                                                                "workflow_id": original["workflow_id"], "timeout": 60})
                 run.check(f"{name}: the original run completes after the upgrade",

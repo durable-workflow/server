@@ -132,7 +132,7 @@ start_postgres() {
   docker run -d --name "$resource-postgres" --network "$resource" -e POSTGRES_USER=workflow \
     -e POSTGRES_PASSWORD=workflow -e POSTGRES_DB=durable_workflow "$postgres_image" >/dev/null
   for _ in $(seq 1 60); do
-    docker exec "$resource-postgres" pg_isready -U workflow -d durable_workflow >/dev/null 2>&1 && return 0
+    docker exec "$resource-postgres" pg_isready -h 127.0.0.1 -U workflow -d durable_workflow >/dev/null 2>&1 && return 0
     sleep 1
   done
   return 1

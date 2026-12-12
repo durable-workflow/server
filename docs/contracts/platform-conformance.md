@@ -121,7 +121,9 @@ failed check.
   from 3.0.x or 3.1.x blocks workflow polls for up to an hour (Server #1749),
   so the source moves back to 3.0.5 when that is fixed. After each upgrade, the
   current SDK workers replay the original runs, apply the pre-upgrade signal,
-  accept more signals and complete each run once. The completed run's result
+  accept more signals and complete each run once. The runner applies the extra
+  signal before it sends `finish`, because a migrated PHP SDK run that gets
+  both in one task fails replay (Server #1750). The completed run's result
   and history read back unchanged, and a new run completes. After takeover,
   PHP 2.11.8 refuses the converted database. The v1-to-v2 Workflow package
   migration cells in `migration-runtime-scenarios.json` belong to the
