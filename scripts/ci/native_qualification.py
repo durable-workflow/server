@@ -13,7 +13,7 @@ import re
 import sys
 from typing import Any
 
-from native_alias_evidence import (COMPOSE_OBSERVATIONS, CORPUS_JOB, CORPUS_OBSERVATIONS,
+from native_alias_evidence import (COMPOSE_OBSERVATIONS,
                                    DIGEST, FINAL_TAG, GHCR_IMAGE, JSON_LIMIT, PLATFORMS,
                                    RECEIPT_SCHEMA, REPOSITORY, REPOSITORY_ID, SHA, WORKFLOWS,
                                    SUBJECT_PATH, qualification_subject, release_subject,
@@ -22,6 +22,7 @@ from native_alias_evidence import (COMPOSE_OBSERVATIONS, CORPUS_JOB, CORPUS_OBSE
                                    require, strict_json)
 from native_alias_transport import Commands, GitHubRegistryProvider
 
+# The SBOM scanner (native_sbom_scan.py) labels the containers it owns.
 OWNER = "dev.durable-workflow.qualification.scope"
 COMPOSE_OWNER = "com.docker.compose.project"
 LABEL_FILTER = "label="
@@ -33,7 +34,7 @@ STATE_PATHS = (
     "qualification-state/admission.json",
     "qualification-state/image.json", "qualification-state/observations.json",
     "qualification-state/cleanup.json", "qualification-state/body-cleanup.json",
-    "parity-evidence/native-image-corpus.json", "promotion-receipt/receipt.json",
+    "promotion-receipt/receipt.json",
 )
 
 
@@ -91,6 +92,7 @@ def admit(provider: GitHubRegistryProvider, role: str, image: str) -> dict[str, 
     # The requested index must be the one the exact version tag publishes.
     require(provider.exact_tag_digest(GHCR_IMAGE, tag) == release["index_digest"],
             "qualification_requested_subject")
+    require(role == "compose", "qualification_role")
     if role == "compose":
         require("mysql:" + os.environ.get("MYSQL_VERSION", "") == subject["mysql"]["requested_image"]
                 and os.environ.get("QUALIFICATION_QEMU_IMAGE") == subject["qemu"]["requested_image"],
@@ -184,8 +186,7 @@ def dependency_image(provider: GitHubRegistryProvider, subject: dict[str,str], r
 
 
 def observe_dependencies(provider: GitHubRegistryProvider, role: str, platform: str, scope: str, subject: dict[str,Any]) -> dict[str,Any]:
-    if role == "corpus":
-        return {}
+    require(role == "compose", "qualification_role")
     commands = provider.commands
     containers = lines(commands, ["container", "ls", "-aq", "--no-trunc", "--filter",
         LABEL_FILTER + COMPOSE_OWNER + "=" + scope, "--filter", "label=com.docker.compose.service=mysql"], OBJECT_ID)
@@ -260,17 +261,15 @@ def lines(commands: Commands, args: list[str], expression: str) -> set[str]:
 
 
 def owned_networks(commands: Commands, role: str, scope: str) -> tuple[set[str], set[str]]:
-    selector = LABEL_FILTER + COMPOSE_OWNER + "=" + scope if role == "compose" else "name=^" + scope + "$"
+    require(role == "compose", "qualification_role")
+    selector = LABEL_FILTER + COMPOSE_OWNER + "=" + scope
     networks = lines(commands, ["network", "ls", "-q", "--no-trunc", "--filter", selector], OBJECT_ID)
     attached = set()
     for identity in networks:
         data = inspect(commands, "network", identity)
         labels = data.get("Labels")
-        owner = COMPOSE_OWNER if role == "compose" else OWNER
-        require(data.get("Id") == identity and type(labels) is dict and labels.get(owner) == scope
+        require(data.get("Id") == identity and type(labels) is dict and labels.get(COMPOSE_OWNER) == scope
                 and type(data.get("Containers")) is dict, "cleanup_network_ownership")
-        if role == "corpus":
-            require(data.get("Name") == scope, "cleanup_network_name")
         require(all(re.fullmatch(OBJECT_ID, item) for item in data["Containers"]), "cleanup_network_container")
         attached.update(data["Containers"])
     return networks, attached
@@ -297,19 +296,14 @@ def owned_mounts(commands: Commands, mounts: list, role: str, scope: str) -> set
 
 def owned_inventory(commands: Commands, role: str, scope: str) -> tuple[set[str], set[str], set[str]]:
     networks, containers = owned_networks(commands, role, scope)
-    owner = COMPOSE_OWNER if role == "compose" else OWNER
+    owner = COMPOSE_OWNER
     containers |= lines(commands, ["container", "ls", "-aq", "--no-trunc", "--filter",
                                   LABEL_FILTER + owner + "=" + scope], OBJECT_ID)
-    volumes = set()
-    if role == "corpus":
-        containers |= lines(commands, ["container", "ls", "-aq", "--no-trunc", "--filter",
-                                      "name=^/" + scope + "-"], OBJECT_ID)
-    else:
-        volumes = lines(commands, ["volume", "ls", "-q", "--filter", LABEL_FILTER + owner + "=" + scope], VOLUME_NAME)
-        for name in volumes:
-            data = inspect(commands, "volume", name)
-            require(data.get("Name") == name and type(data.get("Labels")) is dict
-                    and data["Labels"].get(owner) == scope, "cleanup_volume_owner")
+    volumes = lines(commands, ["volume", "ls", "-q", "--filter", LABEL_FILTER + owner + "=" + scope], VOLUME_NAME)
+    for name in volumes:
+        data = inspect(commands, "volume", name)
+        require(data.get("Name") == name and type(data.get("Labels")) is dict
+                and data["Labels"].get(owner) == scope, "cleanup_volume_owner")
     # Discovering a prefix or attached resource never grants ownership. Validate
     # the complete candidate set, including mounts, before the first removal.
     for identity in containers:
@@ -324,7 +318,7 @@ def owned_inventory(commands: Commands, role: str, scope: str) -> tuple[set[str]
 
 
 def cleanup(commands: Commands, role: str, scope: str) -> dict[str, Any]:
-    require(role in ("corpus", "compose") and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,150}", scope),
+    require(role == "compose" and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,150}", scope),
             "cleanup_scope")
     containers, networks, volumes = owned_inventory(commands, role, scope)
     if containers:
@@ -344,16 +338,13 @@ def cleanup(commands: Commands, role: str, scope: str) -> dict[str, Any]:
 
 
 def qualification_observations(role: str, profile: str | None, value: Any) -> dict:
-    keys = CORPUS_OBSERVATIONS if role == "corpus" else COMPOSE_OBSERVATIONS
-    observations = closed(value, keys, "qualification_observation_shape")
-    if role == "corpus":
-        require(all(literal(item, 0) for item in observations.values()), "qualification_corpus_failed")
-    else:
-        require(profile in ("local", "production")
-                and all(item is True for key, item in observations.items()
-                        if key != "production_default_token_refused")
-                and literal(observations["production_default_token_refused"], profile == "production" or None),
-                "qualification_compose_failed")
+    require(role == "compose", "qualification_role")
+    observations = closed(value, COMPOSE_OBSERVATIONS, "qualification_observation_shape")
+    require(profile in ("local", "production")
+            and all(item is True for key, item in observations.items()
+                    if key != "production_default_token_refused")
+            and literal(observations["production_default_token_refused"], profile == "production" or None),
+            "qualification_compose_failed")
     return observations
 
 
@@ -385,7 +376,7 @@ def finalize(provider: GitHubRegistryProvider, role: str, image: str, platform: 
         owner = run.get(field)
         require(type(owner) is dict and literal(owner.get("id"), REPOSITORY_ID)
                 and owner.get("full_name") == REPOSITORY, "qualification_provider_owner")
-    name = CORPUS_JOB if role == "corpus" else platform + " " + str(profile) + " published image"
+    name = platform + " " + str(profile) + " published image"
     page = provider.api(f"repos/{REPOSITORY}/actions/runs/{run_id}/jobs?filter=all&per_page=100")
     require(type(page) is dict and type(page.get("jobs")) is list
             and type(page.get("total_count")) is int
@@ -420,7 +411,7 @@ def finalize(provider: GitHubRegistryProvider, role: str, image: str, platform: 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=("admit", "observe-image", "cleanup", "finalize"))
-    parser.add_argument("--kind", choices=("corpus", "compose"), required=True)
+    parser.add_argument("--kind", choices=("compose",), required=True)
     parser.add_argument("--image", default="")
     parser.add_argument("--container", default="")
     parser.add_argument("--scope", default="")
@@ -447,8 +438,6 @@ def main() -> None:
         require(args.identity is not None and args.observations is not None and args.cleanup is not None,
                 "qualification_inputs_missing")
         observations = read(args.observations)
-        if args.kind == "corpus":
-            observations = observations.get("status") if type(observations) is dict else None
         value = finalize(provider, args.kind, args.image, args.platform, args.profile, read(args.identity),
                          observations, read(args.cleanup), os.environ.get("QUALIFICATION_BODY_OUTCOME", ""),
                          os.environ.get("QUALIFICATION_CLEANUP_OUTCOME", ""))

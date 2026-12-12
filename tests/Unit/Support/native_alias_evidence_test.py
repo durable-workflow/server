@@ -37,7 +37,7 @@ def packed(value, name="receipt.json", mode=stat.S_IFREG | 0o644, extra=None):
 
 
 class FakeProvider:
-    """A release whose publication and both qualifiers ran from tag 3.2.0."""
+    """A release whose publication and Compose qualifier ran from tag 3.2.0."""
 
     def __init__(self):
         self.runs, self.workflows, self.job_sets, self.metadata, self.archives = {}, {}, {}, {}, {}
@@ -58,23 +58,20 @@ class FakeProvider:
                             "image_config_digest": "sha256:" + "e" * 64},
         }
         self.selected = {
-            "schema": "durable-workflow.native-alias-promotion-evidence.v1",
+            "schema": "durable-workflow.native-alias-promotion-evidence.v2",
             "release": {"tag": "3.2.0", "source_commit": SOURCE, "index_digest": INDEX,
                         "run_id": 301, "run_attempt": 1},
-            "corpus": {"run_id": 302, "run_attempt": 1, "runner_commit": SOURCE,
-                       "workflow_blob": "2" * 40, "artifact_id": 501, "artifact_digest": None},
             "compose": {"run_id": 303, "run_attempt": 1, "runner_commit": SOURCE,
                         "workflow_blob": "3" * 40, "cells": []},
         }
         owner = {"id": E.REPOSITORY_ID, "full_name": E.REPOSITORY}
-        for n, role in enumerate(("release", "corpus", "compose"), 1):
+        for n, role in ((1, "release"), (3, "compose")):
             selection = self.selected[role]
             workflow_id = 10 + n
             self.workflows[E.WORKFLOWS[role].split("/")[-1]] = {
                 "id": workflow_id, "path": E.WORKFLOWS[role]}
             title = ("Native 3.2.0 at " + SOURCE if role == "release" else
-                     ("Native image parity " if role == "corpus" else "Published Compose ")
-                     + E.GHCR_IMAGE + "@" + INDEX)
+                     "Published Compose " + E.GHCR_IMAGE + "@" + INDEX)
             self.runs[selection["run_id"]] = {
                 "id": selection["run_id"], "repository": owner, "head_repository": owner,
                 "run_attempt": 1, "status": "completed", "conclusion": "success",
@@ -91,9 +88,6 @@ class FakeProvider:
                  "steps": [{"name": step, "status": "completed", "conclusion": "success"}
                            for step in critical]}
                 for i, (name, critical) in enumerate(names.items(), 1)]
-        corpus = self.make_receipt("corpus", "linux/amd64", None, 2001)
-        self.set_artifact(501, corpus, "native-corpus-promotion-receipt", 302)
-        self.selected["corpus"]["artifact_digest"] = self.metadata[501]["digest"]
         for i, (platform, profile) in enumerate(
                 ((p, r) for p in E.PLATFORMS for r in E.PROFILES), 1):
             artifact_id = 501 + i
@@ -106,17 +100,16 @@ class FakeProvider:
 
     def make_receipt(self, role, platform, profile, job_id):
         subject = self.subjects[platform]
-        observations = ({k: 0 for k in E.CORPUS_OBSERVATIONS} if role == "corpus" else
-                        {k: True for k in E.COMPOSE_OBSERVATIONS})
+        observations = {k: True for k in E.COMPOSE_OBSERVATIONS}
         if role == "compose" and profile == "local":
             observations["production_default_token_refused"] = None
-        run_id = 302 if role == "corpus" else 303
+        run_id = 303
         return {
             "schema": "durable-workflow.native-qualification-receipt.v2", "kind": role,
             "eligible": True, "repository": E.REPOSITORY, "repository_id": E.REPOSITORY_ID,
             "run_id": run_id, "run_attempt": 1, "job_id": job_id,
             "runner_commit": SOURCE, "workflow_path": E.WORKFLOWS[role],
-            "workflow_blob": "2" * 40 if role == "corpus" else "3" * 40,
+            "workflow_blob": "3" * 40,
             "requested_image": E.GHCR_IMAGE + "@" + INDEX, "index_digest": INDEX,
             "platform": platform, "profile": profile,
             "child_manifest_digest": subject["child_manifest_digest"],
@@ -135,8 +128,6 @@ class FakeProvider:
         }
 
     def dependencies(self, role, platform):
-        if role == "corpus":
-            return {}
         result = {}
         for name in ("mysql", "qemu"):
             result[name] = ({**self.binding[name],
@@ -161,12 +152,9 @@ class FakeProvider:
                              "head_repository_id": E.REPOSITORY_ID, "head_sha": self.runs[run]["head_sha"]},
             "created_at": "2026-11-05T00:03:00Z",
         }
-        if artifact_id == 501:
-            self.selected["corpus"]["artifact_digest"] = self.metadata[artifact_id]["digest"]
-        else:
-            for cell in self.selected["compose"]["cells"]:
-                if cell["artifact_id"] == artifact_id:
-                    cell["artifact_digest"] = self.metadata[artifact_id]["digest"]
+        for cell in self.selected["compose"]["cells"]:
+            if cell["artifact_id"] == artifact_id:
+                cell["artifact_digest"] = self.metadata[artifact_id]["digest"]
 
     def mutate_receipt(self, artifact_id, change):
         value = E.archive_receipt(self.archives[artifact_id])
@@ -221,7 +209,7 @@ class FakeProvider:
     def workflow_blob(self, commit, path):
         if commit != SOURCE:
             raise E.Refusal("unapproved_source")
-        return "2" * 40 if path.endswith("native-image-parity.yml") else "3" * 40
+        return "3" * 40
 
     def publication_subjects(self, release):
         if release["index_digest"] != INDEX:
@@ -251,8 +239,8 @@ class TagQualificationEvidenceTests(unittest.TestCase):
                                       config_digest_source="manifest_descriptor")
             provider.set_artifact(identity, record)
         proof = E.verify(provider.selected, provider)
-        self.assertEqual(5, len(proof["qualified_artifact_ids"]))
-        provider.mutate_receipt(501, lambda record: record.update(local_manifest_digest=INDEX))
+        self.assertEqual(4, len(proof["qualified_artifact_ids"]))
+        provider.mutate_receipt(502, lambda record: record.update(local_manifest_digest=INDEX))
         with self.assertRaisesRegex(E.Refusal, "receipt_local_image_identity"):
             E.verify(provider.selected, provider)
 
@@ -262,28 +250,42 @@ class TagQualificationEvidenceTests(unittest.TestCase):
         self.assertEqual(provider.selected["release"], proof["release"])
         self.assertEqual(provider.runner, proof["runner"])
         self.assertEqual(provider.binding, proof["qualification_subject"])
-        self.assertEqual([501, 502, 503, 504, 505], proof["qualified_artifact_ids"])
+        self.assertEqual([502, 503, 504, 505], proof["qualified_artifact_ids"])
         self.assertEqual(2, provider.subject_reads, "the committed subject is read again before returning")
 
     def test_runner_branch_evidence_and_receipts_refuse(self):
         provider = FakeProvider()
-        for role, run_id in (("corpus", 302), ("compose", 303)):
-            provider.selected[role]["runner_commit"] = RUNNER
-            provider.runs[run_id].update(head_sha=RUNNER, head_branch=RUNNER_REF.removeprefix("refs/heads/"))
-        with self.assertRaisesRegex(E.Refusal, "corpus_runner_source"):
+        provider.selected["compose"]["runner_commit"] = RUNNER
+        provider.runs[303].update(head_sha=RUNNER, head_branch=RUNNER_REF.removeprefix("refs/heads/"))
+        with self.assertRaisesRegex(E.Refusal, "compose_runner_source"):
             E.verify(provider.selected, provider)
         provider = FakeProvider()
-        provider.runs[302].update(head_branch=RUNNER_REF.removeprefix("refs/heads/"))
+        provider.runs[303].update(head_branch=RUNNER_REF.removeprefix("refs/heads/"))
         with self.assertRaisesRegex(E.Refusal, "provider_run_source"):
             E.verify(provider.selected, provider)
         provider = FakeProvider()
-        v2 = {**provider.selected, "schema": "durable-workflow.native-alias-promotion-evidence.v2",
-              "runner": {"source_commit": RUNNER, "ref": RUNNER_REF, "subject_blob": provider.binding_blob}}
+        runner = {**provider.selected,
+                  "runner": {"source_commit": RUNNER, "ref": RUNNER_REF, "subject_blob": provider.binding_blob}}
         with self.assertRaisesRegex(E.Refusal, "manifest_shape"):
-            E.verify(v2, provider)
-        provider.mutate_receipt(501, lambda record: record.update(runner_ref=RUNNER_REF))
+            E.verify(runner, provider)
+        provider.mutate_receipt(502, lambda record: record.update(runner_ref=RUNNER_REF))
         with self.assertRaisesRegex(E.Refusal, "receipt_runner_binding"):
             E.verify(provider.selected, provider)
+
+    def test_v1_manifests_that_select_a_corpus_run_refuse(self):
+        # Server #1721 retired the PHP-comparison corpus qualifier.
+        self.assertNotIn("corpus", E.WORKFLOWS)
+        provider = FakeProvider()
+        v1 = {**provider.selected, "schema": "durable-workflow.native-alias-promotion-evidence.v1",
+              "corpus": {"run_id": 302, "run_attempt": 1, "runner_commit": SOURCE,
+                         "workflow_blob": "2" * 40, "artifact_id": 501,
+                         "artifact_digest": "sha256:" + "2" * 64}}
+        with self.assertRaisesRegex(E.Refusal, "manifest_shape"):
+            E.verify(v1, provider)
+        v1.pop("corpus")
+        with self.assertRaisesRegex(E.Refusal, "manifest_schema"):
+            E.verify(v1, provider)
+        self.assertEqual([], provider.writes)
 
     def test_v1_receipts_without_dependency_and_scope_bindings_refuse(self):
         def legacy(record):
@@ -291,11 +293,11 @@ class TagQualificationEvidenceTests(unittest.TestCase):
                 record.pop(key)
             record.update(schema="durable-workflow.native-qualification-receipt.v1")
         provider = FakeProvider()
-        provider.mutate_receipt(501, legacy)
+        provider.mutate_receipt(502, legacy)
         with self.assertRaisesRegex(E.Refusal, "receipt_shape"):
             E.verify(provider.selected, provider)
         provider = FakeProvider()
-        provider.mutate_receipt(501, lambda record: record.update(schema="durable-workflow.native-qualification-receipt.v1"))
+        provider.mutate_receipt(502, lambda record: record.update(schema="durable-workflow.native-qualification-receipt.v1"))
         with self.assertRaisesRegex(E.Refusal, "receipt_not_eligible"):
             E.verify(provider.selected, provider)
 
@@ -334,19 +336,19 @@ class TagQualificationEvidenceTests(unittest.TestCase):
 
     def test_every_runner_and_dependency_field_is_authoritative(self):
         mutations = [
-            lambda p:p.runs[302].update(head_sha=RUNNER),
-            lambda p:p.mutate_receipt(501,lambda r:r.update(runner_ref="refs/tags/3.2.1")),
-            lambda p:p.mutate_receipt(501,lambda r:r.update(subject_blob="8"*40)),
-            lambda p:p.mutate_receipt(501,lambda r:r.update(runner_commit=RUNNER)),
-            lambda p:p.mutate_receipt(501,lambda r:r.update(image_source_commit=RUNNER)),
+            lambda p:p.runs[303].update(head_sha=RUNNER),
+            lambda p:p.mutate_receipt(502,lambda r:r.update(runner_ref="refs/tags/3.2.1")),
+            lambda p:p.mutate_receipt(502,lambda r:r.update(subject_blob="8"*40)),
+            lambda p:p.mutate_receipt(502,lambda r:r.update(runner_commit=RUNNER)),
+            lambda p:p.mutate_receipt(502,lambda r:r.update(image_source_commit=RUNNER)),
             lambda p:p.mutate_receipt(502,lambda r:r.update(resource_scope="foreign")),
             lambda p:p.mutate_receipt(502,lambda r:r["dependencies"].pop("mysql")),
             lambda p:p.mutate_receipt(502,lambda r:r["dependencies"]["mysql"].update(actual_image_config_digest=INDEX)),
             lambda p:p.mutate_receipt(504,lambda r:r["dependencies"].update(qemu=None)),
             lambda p:p.mutate_receipt(502,lambda r:r["dependencies"].update(qemu=p.dependencies("compose","linux/arm64")["qemu"])),
-            lambda p:p.job_sets[302][0]["steps"].pop(0),
+            lambda p:p.job_sets[303][0]["steps"].pop(0),
             lambda p:p.job_sets[303][2]["steps"].pop(),
-            lambda p:p.mutate_receipt(501,lambda r:r.update(local_image_id=[])),
+            lambda p:p.mutate_receipt(502,lambda r:r.update(local_image_id=[])),
             lambda p:p.mutate_receipt(502,lambda r:r["dependencies"]["mysql"].update(config_digest_source="unknown")),
         ]
         for i,change in enumerate(mutations):
@@ -404,36 +406,36 @@ class EvidenceTests(unittest.TestCase):
                                                              conclusion="skipped")]:
             with self.subTest(change=change):self.refused(change)
         # Only the release run admits it; a qualifier with the job refuses.
-        def on_corpus(p):
-            job = self.add_skipped_release_job(p, run_id=302, id=302999)
-            p.job_sets[301].remove(job);p.job_sets[302].append(job)
-        self.refused(on_corpus)
+        def on_compose(p):
+            job = self.add_skipped_release_job(p, run_id=303, id=303999)
+            p.job_sets[301].remove(job);p.job_sets[303].append(job)
+        self.refused(on_compose)
 
     def test_run_authority_refusals_leave_zero_writes(self):
         mutations = [
-            lambda p: p.runs[302].update(event="pull_request"),
-            lambda p: p.runs[302].update(head_sha="f" * 40),
-            lambda p: p.runs[302].update(head_branch="main"),
-            lambda p: p.runs[302].update(path=E.WORKFLOWS["compose"]),
-            lambda p: p.runs[302].update(workflow_id=999),
-            lambda p: p.runs[302].update(run_attempt=2),
-            lambda p: p.runs[302].update(conclusion="failure"),
-            lambda p: p.runs[302].update(status="in_progress"),
-            lambda p: p.runs[302].update(display_title="Native image parity ghcr.io/durable-workflow/server:3.2.0"),
-            lambda p: p.runs[302].update(run_started_at="2026-11-05T00:00:01Z"),
-            lambda p: p.runs[302].update(head_repository={"id":999,"full_name":"fork/server"}),
+            lambda p: p.runs[303].update(event="pull_request"),
+            lambda p: p.runs[303].update(head_sha="f" * 40),
+            lambda p: p.runs[303].update(head_branch="main"),
+            lambda p: p.runs[303].update(path=E.WORKFLOWS["release"]),
+            lambda p: p.runs[303].update(workflow_id=999),
+            lambda p: p.runs[303].update(run_attempt=2),
+            lambda p: p.runs[303].update(conclusion="failure"),
+            lambda p: p.runs[303].update(status="in_progress"),
+            lambda p: p.runs[303].update(display_title="Published Compose ghcr.io/durable-workflow/server:3.2.0"),
+            lambda p: p.runs[303].update(run_started_at="2026-11-05T00:00:01Z"),
+            lambda p: p.runs[303].update(head_repository={"id":999,"full_name":"fork/server"}),
         ]
         for i, change in enumerate(mutations):
             with self.subTest(i=i):self.refused(change)
 
     def test_required_job_and_step_refusals(self):
         def missing_record_step(p):
-            p.job_sets[302][0]["steps"] = [s for s in p.job_sets[302][0]["steps"]
-                                          if s["name"] != "Record and compare the corpus against the native image"]
+            p.job_sets[303][0]["steps"] = [s for s in p.job_sets[303][0]["steps"]
+                                          if s["name"] != "Smoke published Compose stack"]
         for change in [missing_record_step,
-                       lambda p: p.job_sets[302][0].update(run_attempt=2),
-                       lambda p: p.job_sets[302][0].update(conclusion="skipped"),
-                       lambda p: p.job_sets[302][0]["steps"][0].update(conclusion="skipped"),
+                       lambda p: p.job_sets[303][0].update(run_attempt=2),
+                       lambda p: p.job_sets[303][0].update(conclusion="skipped"),
+                       lambda p: p.job_sets[303][0]["steps"][0].update(conclusion="skipped"),
                        lambda p: p.job_sets[303].pop(),
                        lambda p: p.job_sets[303].append(copy.deepcopy(p.job_sets[303][0]))]:
             with self.subTest(change=change):self.refused(change)
@@ -444,16 +446,16 @@ class EvidenceTests(unittest.TestCase):
                        lambda p:p.selected.update(repository="other/repo"),
                        lambda p:p.selected["compose"]["cells"].pop(),
                        lambda p:p.selected["compose"]["cells"].__setitem__(1,copy.deepcopy(p.selected["compose"]["cells"][0])),
-                       lambda p:p.selected["corpus"].update(runner_commit="f" * 40),
-                       lambda p:p.selected["corpus"].update(workflow_blob="f" * 40)]:
+                       lambda p:p.selected["compose"].update(runner_commit="f" * 40),
+                       lambda p:p.selected["compose"].update(workflow_blob="f" * 40)]:
             with self.subTest(change=change):self.refused(change)
 
     def test_artifact_ownership_digest_expiry_and_attempt_window(self):
-        for change in [lambda p:p.metadata[501].update(expired=True),
-                       lambda p:p.metadata[501].update(name="another-artifact"),
-                       lambda p:p.metadata[501]["workflow_run"].update(id=303),
-                       lambda p:p.metadata[501].update(created_at="2026-11-05T00:00:01Z"),
-                       lambda p:p.archives.__setitem__(501,p.archives[501]+b"altered")]:
+        for change in [lambda p:p.metadata[502].update(expired=True),
+                       lambda p:p.metadata[502].update(name="another-artifact"),
+                       lambda p:p.metadata[502]["workflow_run"].update(id=301),
+                       lambda p:p.metadata[502].update(created_at="2026-11-05T00:00:01Z"),
+                       lambda p:p.archives.__setitem__(502,p.archives[502]+b"altered")]:
             with self.subTest(change=change):self.refused(change)
 
     def test_receipt_negative_controls_observe_zero_writes(self):
@@ -464,9 +466,9 @@ class EvidenceTests(unittest.TestCase):
                    lambda v:v.update(child_manifest_digest=INDEX),lambda v:v.update(actual_image_config_digest=INDEX),
                    lambda v:v.update(platform="linux/arm64"),lambda v:v.update(extra="refuse"),
                    lambda v:v["cleanup"].update(api_ok=False),lambda v:v["cleanup"].update(container_count=1),
-                   lambda v:v["cleanup"].update(volume_count=False),lambda v:v["observations"].update(compare=False)]
+                   lambda v:v["cleanup"].update(volume_count=False),lambda v:v["observations"].update(ready=False)]
         for i, change in enumerate(changes):
-            with self.subTest(i=i):self.refused(lambda p:p.mutate_receipt(501,change))
+            with self.subTest(i=i):self.refused(lambda p:p.mutate_receipt(502,change))
 
     def test_production_default_token_refusal_is_required(self):
         self.refused(lambda p:p.mutate_receipt(503,lambda v:v["observations"].update(production_default_token_refused=False)))
@@ -478,7 +480,7 @@ class EvidenceTests(unittest.TestCase):
         self.refused(lambda p:setattr(p,"on_final_artifact",lambda artifact:artifact["workflow_run"].update(id=999)))
 
     def test_hostile_archive_members_and_canonical_json(self):
-        record=FakeProvider().make_receipt("corpus","linux/amd64",None,2001)
+        record=FakeProvider().make_receipt("compose","linux/amd64","local",3001)
         invalid = [packed(record,"../receipt.json"),packed(record,mode=stat.S_IFLNK|0o777),
                    packed(record,extra="extra.json"),packed(b'{"x":1,"x":2}\n'),
                    packed(b'{"x":1.0}\n'),packed(b'{"x":"\\ud800"}\n'),packed(b' {"x":1}\n'),

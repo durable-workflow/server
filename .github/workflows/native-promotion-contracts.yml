@@ -10,7 +10,6 @@ on:
       - scripts/ci/check-native-release-tags.sh
       - scripts/ci/select-published-compose-image.sh
       - scripts/smoke-published-compose.sh
-      - scripts/conformance/server-parity/native-image-corpus.sh
       - tests/Unit/Support/native_alias_*test.py
       - tests/Unit/Support/native_qualification_test.py
       - scripts/ci/native-image-scan.sh

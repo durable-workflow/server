@@ -5,19 +5,6 @@
   "review": "composer_trust_test.py fails on any Composer sink not listed here with the same count.",
   "sinks": [
     {
-      "path": ".github/workflows/native-image-parity.yml",
-      "line": "composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee",
-      "count": 1,
-      "confinement": "Pinned Composer 2.10.3 image, pulled ahead with pull-images.sh's registry retries so a registry error cannot fail the job's first Composer run; PinnedComposerImageTest checks its CA store.",
-      "guards": [
-        {
-          "type": "pinned-reference",
-          "line": null,
-          "distance": null
-        }
-      ]
-    },
-    {
       "path": ".github/workflows/server-parity.yml",
       "line": "bash scripts/ci/run-composer.sh --rm -v \"$PWD:/source\" -w /source -- \\",
       "count": 12,
@@ -867,17 +854,6 @@
           "type": "trust-guard",
           "line": "sh \"$(dirname \"$0\")/../../ci/composer-trust-guard.sh\" >&2",
           "distance": 7
-        }
-      ]
-    },
-    {
-      "path": "scripts/conformance/server-parity/native-image-corpus.sh",
-      "line": "bash scripts/ci/run-composer.sh --rm --label \"dev.durable-workflow.qualification.scope=$RESOURCE_SCOPE\" -v \"$PWD:/source\" -w /source -- \\",
-      "count": 1,
-      "confinement": "scripts/ci/run-composer.sh runs Composer in the pinned image after Alpine's fixed Brotli decoder (brotli-safe-composer.sh), never in the image under test. It sets COMPOSER_CAFILE to the checked store and COMPOSER_CAPATH to an empty directory after the caller's options, which may not name either, an entrypoint, an env file, /checked-ca or --volumes-from.",
-      "guards": [
-        {
-          "type": "composer-wrapper"
         }
       ]
     },
