@@ -15,23 +15,24 @@
 #                    refusals of workflow-bound handlers and of authored caller
 #                    workflows (native does not run them yet).
 #   migration        The two ways onto the native release: upgrade-takeover of a
-#                    PHP 2.x SQLite database and schema-upgrade of an earlier
+#                    PHP 2.x SQLite database and schema-upgrade of each earlier
 #                    native release's PostgreSQL database. In-flight runs written through
 #                    the SDKs before the upgrade resume, are signalled, queried
-#                    and complete afterwards.
+#                    and complete afterwards. Workflow polls must claim again
+#                    within 30 s of the upgraded server becoming ready.
 #
 # Every artifact is a published one at an exact version: the native image by
 # digest, durable-workflow/sdk from Packagist and durable-workflow from PyPI.
 # Required environment: DW_SERVER_VERSION, DW_SERVER_IMAGE, DW_PHP_SDK_VERSION,
 # DW_PYTHON_SDK_VERSION. The migration scope also needs DW_TAKEOVER_SOURCE_IMAGE
-# (a published PHP 2.x image by digest) and DW_SCHEMA_SOURCE_IMAGE (an earlier
-# native release by digest).
+# (a published PHP 2.x image by digest) and DW_SCHEMA_SOURCE_IMAGE (one or more
+# earlier native releases by digest, separated by spaces).
 #
 # The result is <DIR>/<scope>-result.json. The command exits non-zero when any
 # check fails.
 set -euo pipefail
 
-usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 [[ $# == 4 && "$1" == --scope && "$3" == --result-dir ]] || [[ $# == 2 && "$1" == --cleanup ]] || usage
 mode="$1"
 if [[ "$mode" == --scope ]]; then
@@ -77,9 +78,13 @@ done
 [[ "${DW_SERVER_IMAGE:-}" =~ ^(docker.io/)?durableworkflow/server$digest ]] \
   || { printf '%s\n' 'DW_SERVER_IMAGE must be durableworkflow/server@sha256:<digest>.' >&2; exit 2; }
 if [[ "$scope" == migration ]]; then
-  for variable in DW_TAKEOVER_SOURCE_IMAGE DW_SCHEMA_SOURCE_IMAGE; do
-    [[ "${!variable:-}" =~ ^(docker.io/)?durableworkflow/server$digest ]] \
-      || { printf '%s must be durableworkflow/server@sha256:<digest>.\n' "$variable" >&2; exit 2; }
+  [[ "${DW_TAKEOVER_SOURCE_IMAGE:-}" =~ ^(docker.io/)?durableworkflow/server$digest ]] \
+    || { printf '%s\n' 'DW_TAKEOVER_SOURCE_IMAGE must be durableworkflow/server@sha256:<digest>.' >&2; exit 2; }
+  [[ -n "${DW_SCHEMA_SOURCE_IMAGE// /}" ]] \
+    || { printf '%s\n' 'DW_SCHEMA_SOURCE_IMAGE must name at least one earlier native image.' >&2; exit 2; }
+  for schema_source in $DW_SCHEMA_SOURCE_IMAGE; do
+    [[ "$schema_source" =~ ^(docker.io/)?durableworkflow/server$digest ]] \
+      || { printf '%s\n' 'Each DW_SCHEMA_SOURCE_IMAGE entry must be durableworkflow/server@sha256:<digest>.' >&2; exit 2; }
   done
 fi
 
@@ -231,30 +236,36 @@ if [[ "$status" == 0 ]]; then
 fi
 docker volume rm "$resource-database" "$resource-backup" >/dev/null 2>&1 || true
 
-# Leg 2: earlier native release -> schema-upgrade (docs/native-crate.md#native-schema-upgrades),
-# on PostgreSQL.
-docker pull -q "$DW_SCHEMA_SOURCE_IMAGE" >/dev/null
-schema_release="$(release_of "$DW_SCHEMA_SOURCE_IMAGE")"
-start_postgres
-bootstrap_schema "$result_dir/schema-source-bootstrap.json" -e DW_RUST_EXPERIMENTAL=1 "$DW_SCHEMA_SOURCE_IMAGE"
-docker run -d --init --name "$resource-source" --network "$resource" --network-alias source "${postgres[@]}" "${native_env[@]}" \
-  "$DW_SCHEMA_SOURCE_IMAGE" >/dev/null
-ready "$resource-source"
-probe "http://source:8080" migration-seed schema-upgrade "$schema_release" || status=1
-docker stop -t 30 "$resource-source" >/dev/null
-docker logs "$resource-source" > "$result_dir/schema-source.log" 2>&1 || true
-docker rm -f "$resource-source" >/dev/null
-# The current release refuses the earlier schema until it is upgraded.
-docker run -d --init --name "$resource-server" --network "$resource" --network-alias server "${postgres[@]}" "${native_env[@]}" "$DW_SERVER_IMAGE" >/dev/null
-for _ in $(seq 1 30); do [[ "$(docker inspect --format '{{.State.Running}}' "$resource-server")" == false ]] && break; sleep 1; done
-docker logs "$resource-server" > "$result_dir/schema-refusal.log" 2>&1 || true
-docker rm -f "$resource-server" >/dev/null
-if ! grep -q native_schema_upgrade_required "$result_dir/schema-refusal.log"; then
-  printf '%s\n' 'The current release did not refuse the earlier schema with native_schema_upgrade_required.' >&2
-  status=1
-fi
-upgrade "${postgres[@]}" -e DW_RUST_EXPERIMENTAL=1 "$DW_SERVER_IMAGE" schema-upgrade > "$result_dir/schema-upgrade.json"
-docker run -d --init --name "$resource-server" --network "$resource" --network-alias server "${postgres[@]}" "${native_env[@]}" "$DW_SERVER_IMAGE" >/dev/null
-ready "$resource-server"
-probe "http://server:8080" migration-verify schema-upgrade "$schema_release" || status=1
+# Leg 2: earlier native releases -> schema-upgrade (docs/native-crate.md#native-schema-upgrades),
+# on PostgreSQL, once for each image in DW_SCHEMA_SOURCE_IMAGE.
+for schema_source in $DW_SCHEMA_SOURCE_IMAGE; do
+  docker pull -q "$schema_source" >/dev/null
+  schema_release="$(release_of "$schema_source")"
+  leg="schema-upgrade-${schema_release//./-}"
+  docker rm -f "$resource-server" >/dev/null 2>&1 || true
+  start_postgres
+  bootstrap_schema "$result_dir/$leg-source-bootstrap.json" -e DW_RUST_EXPERIMENTAL=1 "$schema_source"
+  docker run -d --init --name "$resource-source" --network "$resource" --network-alias source "${postgres[@]}" "${native_env[@]}" \
+    "$schema_source" >/dev/null
+  ready "$resource-source"
+  probe "http://source:8080" migration-seed "$leg" "$schema_release" || status=1
+  docker stop -t 30 "$resource-source" >/dev/null
+  docker logs "$resource-source" > "$result_dir/$leg-source.log" 2>&1 || true
+  docker rm -f "$resource-source" >/dev/null
+  # The current release refuses the earlier schema until it is upgraded.
+  docker run -d --init --name "$resource-server" --network "$resource" --network-alias server "${postgres[@]}" "${native_env[@]}" "$DW_SERVER_IMAGE" >/dev/null
+  for _ in $(seq 1 30); do [[ "$(docker inspect --format '{{.State.Running}}' "$resource-server")" == false ]] && break; sleep 1; done
+  docker logs "$resource-server" > "$result_dir/$leg-refusal.log" 2>&1 || true
+  docker rm -f "$resource-server" >/dev/null
+  if ! grep -q native_schema_upgrade_required "$result_dir/$leg-refusal.log"; then
+    printf 'The current release did not refuse the %s schema with native_schema_upgrade_required.\n' "$schema_release" >&2
+    status=1
+  fi
+  upgrade "${postgres[@]}" -e DW_RUST_EXPERIMENTAL=1 "$DW_SERVER_IMAGE" schema-upgrade > "$result_dir/$leg.json"
+  docker run -d --init --name "$resource-server" --network "$resource" --network-alias server "${postgres[@]}" "${native_env[@]}" "$DW_SERVER_IMAGE" >/dev/null
+  ready "$resource-server"
+  probe "http://server:8080" migration-verify "$leg" "$schema_release" || status=1
+  docker logs "$resource-server" > "$result_dir/$leg-native.log" 2>&1 || true
+  docker rm -f "$resource-server" >/dev/null
+done
 exit "$status"

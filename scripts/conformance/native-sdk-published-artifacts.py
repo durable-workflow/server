@@ -454,6 +454,9 @@ async def nexus(run):
             run.check(f"{runtime} authored caller: the worker reports {marker}", marker in text, text[-1500:])
 
 
+# The longest a carried run may wait after the upgraded server is ready before
+# a worker claims it again (Server #1749).
+POLLS_RESUME_SECONDS = 30
 MIGRATION_QUEUES = {"sdk-python": "migration-python", "sdk-php": "migration-php"}
 # Runs left waiting before the upgrade: name, worker runtime, starting client,
 # signals applied before the upgrade, and the signal accepted with no worker.
@@ -536,6 +539,9 @@ async def migration_verify(run, leg, source_release):
     with open(os.path.join(RESULT_DIR, f"migration-{leg}-seed.json"), encoding="utf8") as source:
         seed = json.load(source)
     workers = Workers(run.scope)
+    # The server became ready just before this step. Server #1749: after an
+    # upgrade from 3.0.x/3.1.x, workflow polls were refused for up to an hour.
+    ready = time.monotonic()
     async with Client(URL, token=TOKEN, namespace="default") as api:
         clients = migration_clients(api)
         try:
@@ -559,16 +565,16 @@ async def migration_verify(run, leg, source_release):
                     lambda value: value.get("value") == expected)
                 run.check(f"{name}: the upgraded server replays the run, including the signal accepted before it",
                           observed.get("value") == expected, {"expected": expected, "observed": observed})
+                if "polls_resumed_seconds" not in run.observations:
+                    resumed = round(time.monotonic() - ready, 1)
+                    run.observations["polls_resumed_seconds"] = resumed
+                    run.check(f"workflow polls claim again within {POLLS_RESUME_SECONDS} s of the upgraded server "
+                              f"becoming ready ({resumed} s)", resumed <= POLLS_RESUME_SECONDS,
+                              {"seconds": resumed, "limit": POLLS_RESUME_SECONDS})
                 more = await clients[starter]({"action": "signal", "workflow_id": original["workflow_id"],
                                                "signal": "increment", "arguments": [1, "after"]})
                 final = expected_state(increments + [(1, "after")], [], runtime)
-                # Finish only once the extra signal is applied (the query reads
-                # received signals, so wait on SignalApplied). A PHP run carried
-                # across the upgrade that gets both in one task fails replay
-                # with workflow_nondeterministic (Server #1750).
-                async def applied(w=original["workflow_id"], r=original["run_id"]):
-                    return history_events(w, r)[1].count("SignalApplied")
-                await until(applied, lambda count: count >= len(increments) + 1)
+                # Back to back, so one workflow task can receive both (Server #1750).
                 finish = await clients[starter]({"action": "signal", "workflow_id": original["workflow_id"],
                                                  "signal": "finish", "arguments": []})
                 result = await clients[other_client(starter)]({"action": "result",
