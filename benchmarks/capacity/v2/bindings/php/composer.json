@@ -1,0 +1,17 @@
+{
+  "name": "durable-workflow/capacity-v2-php-adapter",
+  "description": "Executable PHP binding for the Durable Workflow capacity benchmark suite",
+  "type": "project",
+  "license": "MIT",
+  "require": {
+    "php": ">=8.1",
+    "durable-workflow/sdk": "3.52.1"
+  },
+  "config": {
+    "platform": {
+      "php": "8.3.30"
+    }
+  },
+  "minimum-stability": "RC",
+  "prefer-stable": true
+}

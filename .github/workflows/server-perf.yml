@@ -61,7 +61,7 @@ jobs:
       CAPACITY_DOCKER_PROJECT: capacity-contract-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
       CAPACITY_DOCKER_HOST_PORT: "0"
       CAPACITY_REPOSITORY_ROOT: ${{ github.workspace }}
-      CAPACITY_OUTPUT_ROOT: ${{ github.workspace }}/build/capacity-v1
+      CAPACITY_OUTPUT_ROOT: ${{ github.workspace }}/build/capacity-v2
 
     steps:
       - name: Checkout server
@@ -85,30 +85,30 @@ jobs:
 
       - name: Run perf harness result-gate tests
         run: |
-          python3 -m py_compile scripts/perf/perf_common.py scripts/perf/native_perf_smoke.py scripts/perf/temporal_compare.py tests/Unit/Support/temporal_compare_test.py scripts/benchmark/capacity_suite.py scripts/benchmark/capacity_schema_publication.py scripts/benchmark/capacity_matrix.py tests/Unit/Support/native_perf_smoke_test.py tests/Unit/Support/capacity_benchmark_test.py benchmarks/capacity/v1/bindings/python/capacity_adapter.py benchmarks/capacity/v1/collectors/local-docker/local_docker_collector.py
+          python3 -m py_compile scripts/perf/perf_common.py scripts/perf/native_perf_smoke.py scripts/perf/temporal_compare.py tests/Unit/Support/temporal_compare_test.py scripts/benchmark/capacity_suite.py scripts/benchmark/capacity_schema_publication.py scripts/benchmark/capacity_matrix.py tests/Unit/Support/native_perf_smoke_test.py tests/Unit/Support/capacity_benchmark_test.py benchmarks/capacity/v2/bindings/python/capacity_adapter.py benchmarks/capacity/v2/collectors/local-docker/local_docker_collector.py
           python3 -m unittest tests/Unit/Support/native_perf_smoke_test.py
 
       - name: Compile exact first-party capacity adapters
         run: |
-          php -l benchmarks/capacity/v1/bindings/php/capacity_adapter.php
+          php -l benchmarks/capacity/v2/bindings/php/capacity_adapter.php
           # The pinned Composer image's checked CA store, not the runner's.
           docker run --rm --user "$(id -u):$(id -g)" -e COMPOSER_HOME=/tmp/composer \
-            -v "$PWD:/app" -w /app/benchmarks/capacity/v1/bindings/php composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee \
+            -v "$PWD:/app" -w /app/benchmarks/capacity/v2/bindings/php composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee \
             install --no-dev --no-interaction --no-progress --prefer-dist --ignore-platform-reqs
           DURABLE_WORKFLOW_RUNTIME_URL=http://127.0.0.1 \
           DURABLE_WORKFLOW_TASK_QUEUE=capacity-check \
-            php benchmarks/capacity/v1/bindings/php/capacity_adapter.php check
-          rm -rf benchmarks/capacity/v1/bindings/php/vendor
+            php benchmarks/capacity/v2/bindings/php/capacity_adapter.php check
+          rm -rf benchmarks/capacity/v2/bindings/php/vendor
 
           python3 -I -m pip install --require-hashes --only-binary :all: --no-deps \
-            --requirement benchmarks/capacity/v1/bindings/python/requirements.lock \
+            --requirement benchmarks/capacity/v2/bindings/python/requirements.lock \
             --target build/capacity-python-adapter
           PYTHONPATH=build/capacity-python-adapter \
-            python3 benchmarks/capacity/v1/bindings/python/capacity_adapter.py check
+            python3 benchmarks/capacity/v2/bindings/python/capacity_adapter.py check
 
           CARGO_TARGET_DIR=build/capacity-rust-target \
             cargo check --locked \
-              --manifest-path benchmarks/capacity/v1/bindings/rust/Cargo.toml
+              --manifest-path benchmarks/capacity/v2/bindings/rust/Cargo.toml
 
       - name: Check the Temporal comparison race harness
         run: |
@@ -131,7 +131,7 @@ jobs:
         if: always()
         run: |
           docker compose -p "$CAPACITY_DOCKER_PROJECT" \
-            -f benchmarks/capacity/v1/topologies/local-docker/compose.json \
+            -f benchmarks/capacity/v2/topologies/local-docker/compose.json \
             down --volumes --remove-orphans >/dev/null 2>&1 || true
 
   smoke:

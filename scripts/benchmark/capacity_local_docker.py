@@ -168,37 +168,34 @@ def validate_topology() -> dict[str, Any]:
     server_environment = _object(
         server.get("environment"), "profile.server.environment"
     )
-    process_classes = _object(
-        server.get("process_classes"), "profile.server.process_classes"
-    )
-    for component in ("server", "server-worker", "scheduler"):
-        service = _object(
-            services[mapping[component]], f"services.{mapping[component]}"
-        )
-        expected_environment = {
-            **server_environment,
-            "DW_SERVER_PROCESS_CLASS": process_classes[component],
-        }
-        if _service_environment(service, mapping[component]) != expected_environment:
-            raise TopologyError(
-                f"{component} Server configuration differs from the profile"
-            )
-    if services[mapping["server-worker"]].get("command") != server["worker_command"]:
-        raise TopologyError("server-worker command differs from the profile")
-    if services[mapping["scheduler"]].get("command") != server["scheduler_command"]:
-        raise TopologyError("scheduler command differs from the profile")
-    bootstrap = _object(services.get("bootstrap"), "services.bootstrap")
-    expected_bootstrap_environment = {
-        **server_environment,
-        "DW_SERVER_PROCESS_CLASS": process_classes["server"],
-    }
+    server_service = _object(services[mapping["server"]], "services.server")
+    if _service_environment(server_service, mapping["server"]) != server_environment:
+        raise TopologyError("server Server configuration differs from the profile")
+    if server_service.get("command") is not None:
+        raise TopologyError("server must run the image's default serve command")
+    schema_plan = _object(services.get("schema-plan"), "services.schema-plan")
+    plan_command = [
+        *schema_plan.get("entrypoint", []),
+        *schema_plan.get("command", []),
+    ]
     if (
-        bootstrap.get("image") != components["server"]["image"]
-        or bootstrap.get("command") != ["server-bootstrap"]
-        or _service_environment(bootstrap, "bootstrap")
-        != expected_bootstrap_environment
+        schema_plan.get("image") != components["server"]["image"]
+        or plan_command != server["bootstrap_command"]
+        or _service_environment(schema_plan, "schema-plan") != server_environment
     ):
-        raise TopologyError("Server bootstrap configuration differs from the profile")
+        raise TopologyError("Server schema bootstrap differs from the profile")
+    schema_install = _object(services.get("schema-install"), "services.schema-install")
+    if (
+        schema_install.get("image") != components["mysql"]["image"]
+        or schema_install.get("network_mode") != f"service:{mapping['mysql']}"
+        or schema_install.get("depends_on")
+        != {"schema-plan": {"condition": "service_completed_successfully"}}
+    ):
+        raise TopologyError("checkpoint DDL installation differs from the profile")
+    if server_service.get("depends_on") != {
+        "schema-install": {"condition": "service_completed_successfully"}
+    }:
+        raise TopologyError("server must start after the schema bootstrap")
 
     database = _object(profile.get("database"), "profile.database")
     mysql_command = services[mapping["mysql"]].get("command")
@@ -210,24 +207,13 @@ def validate_topology() -> dict[str, Any]:
         set(mysql_command)
     ):
         raise TopologyError("MySQL command does not apply the profile configuration")
-    redis = _object(profile.get("redis"), "profile.redis")
-    redis_command = services[mapping["redis"]].get("command")
-    if not isinstance(redis_command, list):
-        raise TopologyError("Redis command must be an argument list")
-    redis_pairs = dict(zip(redis_command[1::2], redis_command[2::2]))
-    for name, value in redis["parameters"].items():
-        if redis_pairs.get(f"--{name}") != value:
-            raise TopologyError(f"Redis parameter {name} differs from the profile")
 
     storage = _object(profile.get("durable_storage"), "profile.durable_storage")
     mysql_mounts = _mount_destinations(services[mapping["mysql"]], mapping["mysql"])
-    redis_mounts = _mount_destinations(services[mapping["redis"]], mapping["redis"])
     if mysql_mounts.get(storage["database_destination"]) != "mysql-data":
         raise TopologyError("MySQL durable volume differs from the profile")
-    if redis_mounts.get(storage["redis_destination"]) != "redis-data":
-        raise TopologyError("Redis durable volume differs from the profile")
     volumes = _object(compose.get("volumes"), "compose.volumes")
-    for volume, role in (("mysql-data", "mysql"), ("redis-data", "redis")):
+    for volume, role in (("mysql-data", "mysql"),):
         definition = _object(volumes.get(volume), f"volumes.{volume}")
         labels = _object(definition.get("labels"), f"volumes.{volume}.labels")
         if definition.get("driver") != "local" or labels != {
@@ -295,7 +281,7 @@ def validate_topology() -> dict[str, Any]:
 
 def _docker_environment() -> dict[str, str]:
     environment = os.environ.copy()
-    output_root = ROOT / "build/capacity-v1"
+    output_root = ROOT / "build/capacity-v2"
     output_root.mkdir(parents=True, exist_ok=True)
     environment.update(
         {
@@ -545,7 +531,12 @@ def _up(context: dict[str, Any], *, portable: bool = False) -> dict[str, Any]:
 def _wait_for_topology(context: dict[str, Any]) -> None:
     topology = context["topology"]
     persistent = set(topology["component_services"].values())
-    completed = {"bootstrap", "composer-installer", "docker-cli-installer"}
+    completed = {
+        "schema-plan",
+        "schema-install",
+        "composer-installer",
+        "docker-cli-installer",
+    }
     deadline = time.monotonic() + 900
     last: dict[str, str] = {}
     while time.monotonic() < deadline:
@@ -642,7 +633,9 @@ def _execution_environment(context: dict[str, Any]) -> dict[str, str]:
         "CAPACITY_DOCKER_NETWORK": f"{project_name}_{topology['network_name']}",
         "CAPACITY_MYSQL_USER": "root",
         "CAPACITY_MYSQL_PASSWORD": "capacity-root",
-        "CAPACITY_REDIS_PASSWORD": "capacity-redis",
+        "DURABLE_WORKFLOW_TOKEN": str(
+            context["profile"]["server"]["environment"]["DW_AUTH_TOKEN"]
+        ),
         "DURABLE_WORKFLOW_RUNTIME_URL": "http://server:8080",
         "DURABLE_WORKFLOW_NAMESPACE": "default",
     }
@@ -685,7 +678,7 @@ def _execute_matrix(
             json.dump(observed_profile, profile_file, indent=2)
             profile_file.write("\n")
         matrix_arguments.extend([
-            "--profile", f"build/capacity-v1/{Path(profile_file.name).name}",
+            "--profile", f"build/capacity-v2/{Path(profile_file.name).name}",
         ])
     docker_exec = ["docker", "exec", "--interactive", "--workdir", "/workspace"]
     for name, value in sorted(environment.items()):

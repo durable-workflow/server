@@ -144,6 +144,19 @@
       ]
     },
     {
+      "path": "benchmarks/capacity/v2/README.md",
+      "line": "/tmp/capacity-venv/bin/python -I -m pip install --require-hashes --only-binary :all: --no-deps \\",
+      "count": 1,
+      "confinement": "Documentation; the instructions bootstrap /tmp/capacity-venv first. The lock hashes every pinned file; --require-hashes, --only-binary :all: and --no-deps install only those files. Runs as python -I, so a checked-out pip cannot shadow the client.",
+      "guards": [
+        {
+          "type": "bootstrap",
+          "line": "sh scripts/ci/bootstrap-patched-pip.sh /tmp/capacity-venv/bin/python",
+          "distance": 1
+        }
+      ]
+    },
+    {
       "path": "benchmarks/capacity/v1/topologies/local-docker/compose.json",
       "line": "\"command\": [\"sh\", \"-ec\", \"/usr/local/bin/python3 -m venv /tmp/capacity-venv; sh /dw-ci/bootstrap-patched-pip.sh /tmp/capacity-venv/bin/python; python3 -I -m pip install --disable-pip-version-check --no-cache-dir --require-hashes --only-binary :all: --no-deps -r requirements.lock; test \\\"$(python3 -c 'import importlib.metadata; print(importlib.metadata.version(\\\"durable-workflow\\\"))')\\\" = 2.0.1; touch /tmp/capacity-adapter-ready; exec tail -f /dev/null\"],",
       "count": 1,
@@ -152,6 +165,19 @@
         {
           "type": "bootstrap",
           "line": "\"command\": [\"sh\", \"-ec\", \"/usr/local/bin/python3 -m venv /tmp/capacity-venv; sh /dw-ci/bootstrap-patched-pip.sh /tmp/capacity-venv/bin/python; python3 -I -m pip install --disable-pip-version-check --no-cache-dir --require-hashes --only-binary :all: --no-deps -r requirements.lock; test \\\"$(python3 -c 'import importlib.metadata; print(importlib.metadata.version(\\\"durable-workflow\\\"))')\\\" = 2.0.1; touch /tmp/capacity-adapter-ready; exec tail -f /dev/null\"],",
+          "distance": 0
+        }
+      ]
+    },
+    {
+      "path": "benchmarks/capacity/v2/topologies/local-docker/compose.json",
+      "line": "\"command\": [\"sh\", \"-ec\", \"/usr/local/bin/python3 -m venv /tmp/capacity-venv; sh /dw-ci/bootstrap-patched-pip.sh /tmp/capacity-venv/bin/python; python3 -I -m pip install --disable-pip-version-check --no-cache-dir --require-hashes --only-binary :all: --no-deps -r requirements.lock; test \\\"$(python3 -c 'import importlib.metadata; print(importlib.metadata.version(\\\"durable-workflow\\\"))')\\\" = 2.44.1; touch /tmp/capacity-adapter-ready; exec tail -f /dev/null\"],",
+      "count": 1,
+      "confinement": "sh -e: bootstrap-patched-pip.sh on /tmp/capacity-venv, then that venv (first on PATH) installs. The lock hashes every pinned file; --require-hashes, --only-binary :all: and --no-deps install only those files. Runs as python -I, so a checked-out pip cannot shadow the client.",
+      "guards": [
+        {
+          "type": "bootstrap",
+          "line": "\"command\": [\"sh\", \"-ec\", \"/usr/local/bin/python3 -m venv /tmp/capacity-venv; sh /dw-ci/bootstrap-patched-pip.sh /tmp/capacity-venv/bin/python; python3 -I -m pip install --disable-pip-version-check --no-cache-dir --require-hashes --only-binary :all: --no-deps -r requirements.lock; test \\\"$(python3 -c 'import importlib.metadata; print(importlib.metadata.version(\\\"durable-workflow\\\"))')\\\" = 2.44.1; touch /tmp/capacity-adapter-ready; exec tail -f /dev/null\"],",
           "distance": 0
         }
       ]
