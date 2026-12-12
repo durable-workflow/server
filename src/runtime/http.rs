@@ -19,7 +19,7 @@ use super::http_request_metrics::{self, HttpRequestMetrics};
 use super::runtime_credentials::Principal;
 use super::{Result, Runtime, cancellation::TerminalCommand, refuse, store::capabilities};
 
-use super::avro_json_ingress::{CurrentRun, SelectedRun, SignalBody};
+use super::avro_json_ingress::{CurrentRun, SelectedRun, SignalBody, SignalWithStart};
 
 #[derive(Clone)]
 pub(super) struct AuthenticatedPrincipal {
@@ -2078,8 +2078,9 @@ async fn signal_with_start(
     Extension(runtime): Extension<Runtime>,
     request: CommandRequest,
     Path((workflow_id, name)): Path<(String, String)>,
-    Json(super::memo_json::StartBody(mut body)): Json<super::memo_json::StartBody>,
+    body: SignalBody<SignalWithStart>,
 ) -> Result<(StatusCode, Json<Value>)> {
+    let super::memo_json::StartBody(mut body) = body.0;
     super::observability_context::take(&mut body);
     let queue = body.get("task_queue").filter(|queue| !queue.is_null()).cloned().unwrap_or(json!("default"));
     let context = request.context(&body, &workflow_id, "signal_with_start", metadata(&[

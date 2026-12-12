@@ -59,7 +59,7 @@ class WorkerProtocolOpenApiContractTest extends TestCase
         $document = json_decode(file_get_contents($root.'cluster-info-envelope.schema.json'), true, flags: JSON_THROW_ON_ERROR);
         $schema = OpenApiSchema::fromFile($root.'cluster-info-envelope.schema.json');
         // Each admitted signal route has its own member; none covers another.
-        foreach (['avro_json_signal_input_v1', 'avro_json_selected_run_signal_input_v1'] as $field) {
+        foreach (['avro_json_signal_input_v1', 'avro_json_selected_run_signal_input_v1', 'avro_json_signal_with_start_input_v1'] as $field) {
             $this->assertArrayHasKey($field, $document['properties']['capabilities']['properties']);
             $this->assertNotContains($field, $document['properties']['capabilities']['required'], 'A disabled instance omits the member.');
             $pointer = '#/properties/capabilities/properties/'.$field;

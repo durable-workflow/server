@@ -225,6 +225,8 @@ mod avro_json_activity_poll;
 mod avro_json_signal_input;
 #[path = "execution/avro_json_selected_run_signal_input.rs"]
 mod avro_json_selected_run_signal_input;
+#[path = "execution/avro_json_signal_with_start_input.rs"]
+mod avro_json_signal_with_start_input;
 
 #[path = "execution/lock_free_waiting.rs"]
 mod lock_free_waiting;

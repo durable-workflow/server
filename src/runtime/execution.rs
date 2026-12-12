@@ -77,6 +77,7 @@ pub struct Runtime {
     avro_json_activity_poll: bool,
     avro_json_signal_input: bool,
     avro_json_selected_run_signal_input: bool,
+    avro_json_signal_with_start_input: bool,
 }
 
 struct TimerScheduler {
@@ -383,6 +384,18 @@ impl Runtime {
 
     pub(super) fn avro_json_selected_run_signal_input_enabled(&self) -> bool {
         self.avro_json_selected_run_signal_input
+    }
+
+    /// Admit Avro JSON `signal_input` on the signal-with-start route, under
+    /// its own switch. The start `input` keeps the ordinary parser, and the
+    /// route still refuses anonymous callers before any conversion.
+    pub fn with_avro_json_signal_with_start_input(mut self, enabled: bool) -> Self {
+        self.avro_json_signal_with_start_input = enabled;
+        self
+    }
+
+    pub(super) fn avro_json_signal_with_start_input_enabled(&self) -> bool {
+        self.avro_json_signal_with_start_input
     }
 
     pub(super) fn activity_poll_avro_json_token<'a>(&self, body: &'a Value) -> Option<&'a str> {
@@ -754,6 +767,7 @@ impl Runtime {
             avro_json_activity_poll: false,
             avro_json_signal_input: false,
             avro_json_selected_run_signal_input: false,
+            avro_json_signal_with_start_input: false,
         };
         runtime.verify_ready().await?;
         let ring = runtime.offer_keys.as_deref();
@@ -870,6 +884,7 @@ impl Runtime {
             avro_json_activity_poll: self.avro_json_activity_poll,
             avro_json_signal_input: self.avro_json_signal_input,
             avro_json_selected_run_signal_input: self.avro_json_selected_run_signal_input,
+            avro_json_signal_with_start_input: self.avro_json_signal_with_start_input,
         }
     }
     pub(super) fn namespace(&self) -> &str {
