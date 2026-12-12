@@ -1982,7 +1982,7 @@ impl Runtime {
         if task.get("history_events").is_some() && task.get("workflow_task_turns").is_none()
             && let (Some(workflow_id), Some(run_id)) = (task["workflow_id"].as_str(), task["run_id"].as_str())
         {
-            let export = self.history_bundle(workflow_id, run_id, false, super::history_export::Revision::Legacy).await?;
+            let export = self.history_bundle(workflow_id, run_id, false, super::history_export::Format::Bundle(super::history_export::Revision::Legacy)).await?;
             task["history_export"] = export;
         }
         Ok(task)
@@ -2303,13 +2303,27 @@ impl Runtime {
         ) -> Result<super::activity_metadata_read::ActivityPageInput>
     );
     /// `HistoryController::export`: one run's replay bundle.
-    pub(crate) async fn history_export(&self, workflow_id: &str, run_id: &str, revision: Option<&str>) -> Result<Value> {
-        let revision = super::history_export::Revision::requested(revision)?;
-        self.history_bundle(workflow_id, run_id, true, revision).await
+    pub(crate) async fn history_export(&self, workflow_id: &str, run_id: &str, schema: Option<&str>, revision: Option<&str>) -> Result<Value> {
+        let format = super::history_export::Format::requested(schema, revision)?;
+        let bundle = self.history_bundle(workflow_id, run_id, true, format).await?;
+        // server#1477: a retained cause chain leaves only inside the portable
+        // envelope, which bundle readers refuse; a bundle request is refused
+        // whole rather than stripped.
+        if format != super::history_export::Format::Portable
+            && bundle["history_events"].as_array().is_some_and(|events| super::failure_causes::events_require_reader(events))
+        {
+            return Err(refuse(StatusCode::CONFLICT, super::failure_causes::ENVELOPE_REQUIRED));
+        }
+        Ok(bundle)
     }
     /// One run's replay bundle, signed when asked and configured.
     /// `HistoryExport::forRun` itself, as replay tasks carry it, is unsigned.
-    async fn history_bundle(&self, workflow_id: &str, run_id: &str, signed: bool, revision: super::history_export::Revision) -> Result<Value> {
+    async fn history_bundle(&self, workflow_id: &str, run_id: &str, signed: bool, format: super::history_export::Format) -> Result<Value> {
+        use super::history_export::Format;
+        let revision = match format {
+            Format::Bundle(revision) => Some(revision),
+            Format::Portable => None,
+        };
         let (mut rows, memo) = match &*self.storage {
             Storage::Sqlite(store) => store.history_export_rows(workflow_id, run_id, revision).await?,
             Storage::Postgres(store) => store.history_export_rows(workflow_id, run_id, revision).await?,
@@ -2332,7 +2346,10 @@ impl Runtime {
         let exported_at = super::task_queues::json_time(Some(super::store::now()));
         let exported_at = exported_at.as_str().unwrap_or_default().to_owned();
         // Decoding payload frames and hashing the bundle stay off the async workers.
-        tokio::task::spawn_blocking(move || super::history_export::bundle(&rows, &exported_at, signing.as_ref()))
+        tokio::task::spawn_blocking(move || match format {
+            Format::Bundle(_) => super::history_export::bundle(&rows, &exported_at, signing.as_ref()),
+            Format::Portable => super::history_export::portable(super::history_export::bundle(&rows, &exported_at, None), signing.as_ref()),
+        })
             .await
             .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "history_export_unavailable"))
     }

@@ -21,9 +21,14 @@ async fn register_with(app: &Router, worker: &str, workflows: Value, activities:
 
 /// Sends `body` byte for byte, so a report can repeat an object member.
 async fn post_raw(app: &Router, path: &str, body: String) -> (StatusCode, Value) {
+    let (header, version) = if path.starts_with("/api/worker/") {
+        ("x-durable-workflow-protocol-version", "1.19")
+    } else {
+        ("x-durable-workflow-control-plane-version", "2")
+    };
     let req = Request::builder().method("POST").uri(path)
         .header("authorization", "Bearer test-token").header("content-type", "application/json")
-        .header("x-namespace", "default").header("x-durable-workflow-protocol-version", "1.19")
+        .header("x-namespace", "default").header(header, version)
         .body(Body::from(body)).unwrap();
     let response = app.clone().oneshot(req).await.unwrap();
     let status = response.status();
@@ -401,6 +406,194 @@ async fn update_validation_of_a_retained_chain_goes_only_to_a_reader() {
         "update_validation_attempt": task["update_validation_attempt"]})).await;
     assert_eq!(status, StatusCode::OK, "{approved}");
     assert_eq!(pending.await.unwrap().0, StatusCode::ACCEPTED);
+    runtime.close().await;
+    database.remove().await;
+}
+
+const PORTABLE: &str = "durable-workflow.portable.history-export";
+const IMPORT: &str = "/api/workflows/import/history";
+
+/// A completed run whose retry and terminal events retain the shared chain.
+async fn completed_cause_run(app: &Router, id: &str) -> Value {
+    register_with(app, "reader", json!(["echo"]), json!(["act"]), json!([READER])).await;
+    let (started, activity) = activity_claim(app, "reader", id).await;
+    let (status, body) = request(app, "POST", &failure_path(&activity), report(&activity, "reader", outer(Some(shared_causes())))).await;
+    assert_eq!((status, &body["recorded"]), (StatusCode::OK, &json!(true)), "{body}");
+    let second = poll(app, "reader", "activity").await;
+    let mut failure = outer(Some(shared_causes()));
+    failure["non_retryable"] = json!(true);
+    let (status, body) = request(app, "POST", &failure_path(&second), report(&second, "reader", failure)).await;
+    assert_eq!((status, &body["recorded"]), (StatusCode::OK, &json!(true)), "{body}");
+    let resumed = poll(app, "reader", "workflow").await;
+    let done = finish_task(app, &resumed, json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}])).await;
+    assert_eq!(done.0, StatusCode::OK, "{}", done.1);
+    started
+}
+
+fn export_path(started: &Value, query: &str) -> String {
+    format!("/api/workflows/{}/runs/{}/history/export{query}", started["workflow_id"].as_str().unwrap(),
+        started["run_id"].as_str().unwrap())
+}
+
+fn retained(events: &Value) -> Vec<&Value> {
+    events.as_array().unwrap().iter()
+        .filter(|event| matches!(event["type"].as_str(), Some("ActivityRetryScheduled" | "ActivityFailed")))
+        .map(|event| &event["payload"]["exception"]["causes"]).collect()
+}
+
+fn envelope_refused(query: &str, status: StatusCode, body: &Value) {
+    assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("history_export_portable_envelope_required")), "{query}: {body}");
+    assert!(!body.to_string().contains("ledger.storage_busy"), "{body}");
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_cause_bearing_run_exports_only_in_the_portable_envelope() {
+    // A run recording logical turns: its bundle revision is 3.
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_turn_recording().with_activity_failure_causes(true);
+    let app = router(runtime.clone());
+    let tracked = completed_cause_run(&app, "causes-export-tracked").await;
+    for query in ["?schema_version=3", "?schema=durable-workflow.v2.history-export&schema_version=3"] {
+        let (status, body) = request(&app, "GET", &export_path(&tracked, query), Value::Null).await;
+        envelope_refused(query, status, &body);
+    }
+    let (status, exported) = request(&app, "GET", &export_path(&tracked, &format!("?schema={PORTABLE}&schema_version=1")), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{exported}");
+    assert!(exported["replay_body"]["workflow_task_turns"].is_array(), "{exported}");
+    runtime.close().await;
+    database.remove().await;
+
+    // A run without logical turns: its bundle revision is 2.
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_activity_failure_causes(true);
+    let app = router(runtime.clone());
+    let started = completed_cause_run(&app, "causes-export").await;
+    // Bundle readers would read past the chain, so every bundle request is
+    // refused whole.
+    for query in ["", "?schema_version=2", "?schema=durable-workflow.v2.history-export"] {
+        let (status, body) = request(&app, "GET", &export_path(&started, query), Value::Null).await;
+        envelope_refused(query, status, &body);
+    }
+    for query in [&format!("?schema={PORTABLE}") as &str, &format!("?schema={PORTABLE}&schema_version=3"), "?schema=other&schema_version=1"] {
+        let (status, body) = request(&app, "GET", &export_path(&started, query), Value::Null).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}: {body}");
+    }
+    let (status, exported) = request(&app, "GET", &export_path(&started, &format!("?schema={PORTABLE}&schema_version=1")), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{exported}");
+    let mut members: Vec<&String> = exported.as_object().unwrap().keys().collect();
+    members.sort();
+    assert_eq!(members, ["integrity", "replay_body", "schema", "schema_version"]);
+    assert_eq!((&exported["schema"], &exported["schema_version"]), (&json!(PORTABLE), &json!(1)));
+    let body = &exported["replay_body"];
+    for member in ["schema", "schema_version", "integrity", "workflow_task_open_turn"] {
+        assert!(body.get(member).is_none(), "{member}");
+    }
+    assert_eq!(body["history_complete"], true);
+    assert_eq!(retained(&body["history_events"]), [&shared_causes(), &shared_causes()]);
+    assert_eq!(exported["integrity"]["canonicalization"], "json-recursive-ksort-v1");
+    assert!(exported["replay_body"].get("workflow_task_turns").is_none(), "{exported}");
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// The run's envelope, exported from a source database recording turns.
+#[cfg(debug_assertions)]
+async fn exported_envelope(id: &str) -> Value {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_turn_recording().with_activity_failure_causes(true);
+    let app = router(runtime.clone());
+    let started = completed_cause_run(&app, id).await;
+    let (status, exported) = request(&app, "GET", &export_path(&started, &format!("?schema={PORTABLE}&schema_version=1")), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{exported}");
+    runtime.close().await;
+    database.remove().await;
+    exported
+}
+
+#[cfg(debug_assertions)]
+fn first_failed(events: &mut Value) -> &mut Value {
+    events.as_array_mut().unwrap().iter_mut().find(|event| event["type"] == "ActivityFailed").unwrap()
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn the_portable_envelope_imports_only_with_admission_on() {
+    let exported = exported_envelope("causes-import").await;
+    let database = TestDatabase::new().await;
+    // Admission off: the envelope is an unknown schema, refused as before.
+    let runtime = database.open().await.unwrap().with_workflow_turn_replay();
+    let app = router(runtime.clone());
+    let (status, refused) = request(&app, "POST", IMPORT, json!({"bundle": exported})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    super::workflow_import_fences::refused(&refused, "bundle.integrity_failed", "integrity");
+    let findings = refused["integrity"]["findings"].as_array().unwrap();
+    assert!(findings.iter().any(|finding| finding["rule"] == "bundle.schema_unexpected"), "{refused}");
+    runtime.close().await;
+
+    let runtime = database.open().await.unwrap().with_workflow_turn_replay().with_activity_failure_causes(true);
+    let app = router(runtime.clone());
+    // Bundle framing still refuses a chain even with admission on.
+    let mut bundle = exported["replay_body"].clone();
+    bundle["schema"] = json!("durable-workflow.v2.history-export");
+    bundle["schema_version"] = json!(3);
+    bundle["integrity"] = exported["integrity"].clone();
+    let (status, refused) = request(&app, "POST", IMPORT, json!({"bundle": bundle})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    super::workflow_import_fences::refused(&refused, "failure_causes.unsupported", ".exception.causes");
+    // The cause strings are covered by the envelope's checksum.
+    let mut altered = exported.clone();
+    first_failed(&mut altered["replay_body"]["history_events"])["payload"]["exception"]["causes"][0]["message"] = json!("other");
+    let (status, refused) = request(&app, "POST", IMPORT, json!({"bundle": altered})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    super::workflow_import_fences::refused(&refused, "bundle.integrity_failed", "integrity");
+    // A list is admitted only where a report retains one, and only in v1 form.
+    let mut misplaced = exported.clone();
+    first_failed(&mut misplaced["replay_body"]["history_events"])["payload"]["activity"]["exception"]["causes"] = shared_causes();
+    let (_, refused) = request(&app, "POST", IMPORT, json!({"bundle": misplaced})).await;
+    super::workflow_import_fences::refused(&refused, "failure_causes.unexpected", ".activity.exception.causes");
+    let mut invalid = exported.clone();
+    first_failed(&mut invalid["replay_body"]["history_events"])["payload"]["exception"]["causes"][1]["message"] = json!(" ");
+    let (_, refused) = request(&app, "POST", IMPORT, json!({"bundle": invalid})).await;
+    super::workflow_import_fences::refused(&refused, "failure_causes.invalid", ".exception.causes.1.message");
+    assert!(!refused.to_string().contains("ledger.storage_busy"), "{refused}");
+    // The envelope's own shape and repeated members.
+    let mut extra = exported.clone();
+    extra["exported_by"] = json!("someone");
+    let mut stringly = exported.clone();
+    stringly["schema_version"] = json!("1");
+    let mut framed_body = exported.clone();
+    framed_body["replay_body"]["schema_version"] = json!(3);
+    for (envelope, rule) in [(extra, "envelope_members"), (stringly, "schema_version"), (framed_body, "replay_body")] {
+        let (status, refused) = request(&app, "POST", IMPORT, json!({"bundle": envelope})).await;
+        assert_eq!((status, &refused["reason"], &refused["rule"]),
+            (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid_portable_history_envelope"), &json!(rule)), "{refused}");
+    }
+    let text = json!({"bundle": exported}).to_string();
+    let repeated = format!("{}, \"dry_run\": true, \"dry_run\": true}}", &text[..text.len() - 1]);
+    let (status, refused) = post_raw(&app, IMPORT, repeated).await;
+    assert_eq!((status, &refused["rule"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("duplicate_member")), "{refused}");
+
+    let (status, dry) = request(&app, "POST", IMPORT, json!({"bundle": exported, "dry_run": true})).await;
+    assert_eq!((status, &dry["status"]), (StatusCode::OK, &json!("dry_run")), "{dry}");
+    assert_eq!(dry["integrity"]["bundle"]["schema"], PORTABLE, "{dry}");
+    assert_eq!(dry["integrity"]["integrity"]["checksum_matches"], true, "{dry}");
+    // The envelope may also be the whole request body.
+    let (status, imported) = request(&app, "POST", IMPORT, exported.clone()).await;
+    assert_eq!((status, &imported["status"]), (StatusCode::CREATED, &json!("imported")), "{imported}");
+    let workflow = &exported["replay_body"]["workflow"];
+    let history = run_history(&app, &workflow["instance_id"], &workflow["run_id"]).await;
+    let kept: Vec<&Value> = history.as_array().unwrap().iter()
+        .filter(|event| matches!(event["event_type"].as_str(), Some("ActivityRetryScheduled" | "ActivityFailed")))
+        .map(|event| &event["payload"]["exception"]["causes"]).collect();
+    assert_eq!(kept, [&shared_causes(), &shared_causes()], "{history}");
+    // Re-export carries the same chain in the same envelope.
+    let started = json!({"workflow_id": workflow["instance_id"], "run_id": workflow["run_id"]});
+    let (status, again) = request(&app, "GET", &export_path(&started, &format!("?schema={PORTABLE}&schema_version=1")), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(retained(&again["replay_body"]["history_events"]), [&shared_causes(), &shared_causes()]);
+    let (status, body) = request(&app, "GET", &export_path(&started, "?schema_version=3"), Value::Null).await;
+    envelope_refused("?schema_version=3", status, &body);
     runtime.close().await;
     database.remove().await;
 }

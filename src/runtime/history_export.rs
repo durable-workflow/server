@@ -21,6 +21,51 @@ pub(super) enum Revision {
     WorkflowTurns = 3,
 }
 
+/// The portable history envelope (server#1477): its own schema and
+/// revision around the unframed replay body, with one integrity block over
+/// the whole outer object, so a reader that only knows the bundle schemas
+/// refuses it instead of reading past a cause chain.
+pub(super) const PORTABLE_SCHEMA: &str = "durable-workflow.portable.history-export";
+pub(super) const PORTABLE_SCHEMA_VERSION: i64 = 1;
+/// The bundle members the envelope supplies, so the body never carries them.
+pub(super) const PORTABLE_FRAMING: [&str; 3] = ["schema", "schema_version", "integrity"];
+
+/// The export a request asks for: a bundle revision or the envelope.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Format {
+    Bundle(Revision),
+    /// The run's own bundle revision, framed by the portable envelope.
+    Portable,
+}
+
+impl Format {
+    /// `schema` absent or the bundle schema selects a bundle revision as
+    /// before. The envelope is selected only by its schema and revision
+    /// together.
+    pub(super) fn requested(schema: Option<&str>, revision: Option<&str>) -> super::Result<Self> {
+        let unsupported = |reason| Err(super::refuse(axum::http::StatusCode::UNPROCESSABLE_ENTITY, reason));
+        match schema {
+            None | Some(SCHEMA) => Ok(Self::Bundle(Revision::requested(revision)?)),
+            Some(PORTABLE_SCHEMA) if revision == Some("1") => Ok(Self::Portable),
+            Some(PORTABLE_SCHEMA) => unsupported("history_export_schema_version_unsupported"),
+            Some(_) => unsupported("history_export_schema_unsupported"),
+        }
+    }
+}
+
+/// The envelope around `bundle`, built unsigned. Its integrity covers the
+/// outer object without `integrity`.
+pub(super) fn portable(mut bundle: Value, signing: Option<&Signing>) -> Value {
+    if let Some(body) = bundle.as_object_mut() {
+        for member in PORTABLE_FRAMING {
+            body.remove(member);
+        }
+    }
+    let mut envelope = json!({"schema": PORTABLE_SCHEMA, "schema_version": PORTABLE_SCHEMA_VERSION, "replay_body": bundle});
+    envelope["integrity"] = integrity(&envelope, signing);
+    envelope
+}
+
 impl Revision {
     pub(super) fn requested(revision: Option<&str>) -> super::Result<Self> {
         match revision {
@@ -853,6 +898,35 @@ mod tests {
         assert_eq!(signed["integrity"]["key_id"], "v1");
         assert_eq!(signed["dedupe_key"], "r:2:t");
         assert_eq!(signed["history_complete"], true);
+    }
+
+    #[test]
+    fn the_portable_envelope_owns_the_framing_and_its_integrity() {
+        let rows = Rows { run: json!({"id":"r","status":"completed","last_history_sequence":2,"updated_at":"t"}), ..Default::default() };
+        let signing = Signing { key: "k".into(), key_id: Some("v1".into()) };
+        let envelope = portable(bundle(&rows, "now", None), Some(&signing));
+        let outer = envelope.as_object().unwrap();
+        let mut members: Vec<&str> = outer.keys().map(String::as_str).collect();
+        members.sort_unstable();
+        assert_eq!(members, ["integrity", "replay_body", "schema", "schema_version"]);
+        assert_eq!(envelope["schema"], PORTABLE_SCHEMA);
+        assert_eq!(envelope["schema_version"], 1);
+        for member in PORTABLE_FRAMING {
+            assert!(envelope["replay_body"].get(member).is_none(), "{member}");
+        }
+        assert_eq!(envelope["replay_body"]["history_complete"], true);
+        let mut unsigned = envelope.clone();
+        unsigned.as_object_mut().unwrap().remove("integrity");
+        let canonical = canonical_json(&unsigned);
+        assert_eq!(envelope["integrity"]["checksum"], hex(&Sha256::digest(canonical.as_bytes())));
+        assert_eq!(envelope["integrity"]["signature_algorithm"], "hmac-sha256");
+        let ok = |schema, revision| Format::requested(schema, revision).ok();
+        assert!(ok(None, None) == Some(Format::Bundle(Revision::Legacy)));
+        assert!(ok(Some(SCHEMA), Some("3")) == Some(Format::Bundle(Revision::WorkflowTurns)));
+        assert!(ok(Some(PORTABLE_SCHEMA), Some("1")) == Some(Format::Portable));
+        assert!(ok(Some(PORTABLE_SCHEMA), None).is_none());
+        assert!(ok(Some(PORTABLE_SCHEMA), Some("2")).is_none());
+        assert!(ok(Some("other"), Some("1")).is_none());
     }
 
     #[test]

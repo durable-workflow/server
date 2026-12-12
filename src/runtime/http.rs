@@ -2215,6 +2215,7 @@ async fn activities(
 
 #[derive(Deserialize)]
 struct HistoryExportQuery {
+    schema: Option<String>,
     schema_version: Option<String>,
     download: Option<String>,
 }
@@ -2232,7 +2233,7 @@ async fn history_export(
         Some("1" | "true") => true,
         Some(_) => return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_download")),
     };
-    let bundle = runtime.history_export(&workflow_id, &run_id, query.schema_version.as_deref()).await.map_err(|error| {
+    let bundle = runtime.history_export(&workflow_id, &run_id, query.schema.as_deref(), query.schema_version.as_deref()).await.map_err(|error| {
         super::control_plane::Operation::History.refusal(error, &workflow_id, Some(&run_id))
     })?;
     let mut response = Json(bundle).into_response();

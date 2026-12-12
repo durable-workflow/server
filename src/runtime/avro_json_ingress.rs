@@ -925,7 +925,7 @@ mod tests {
                 .unwrap();
         assert_eq!(outputs, [(SORTED.into(),)]);
         let bundle = runtime
-            .history_export("completion-identity", run_id, None)
+            .history_export("completion-identity", run_id, None, None)
             .await
             .unwrap()
             .to_string();

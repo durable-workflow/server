@@ -341,7 +341,7 @@ fn finding(rule: &str, message: &str) -> Value {
 }
 
 /// `eligibility`, in PHP's order.
-fn eligibility(bundle: &PhpArray, integrity: &str, signature_verified: bool, summary: &Summary, options: &Options, revision: Revision) -> Eligibility {
+fn eligibility(bundle: &PhpArray, integrity: &str, signature_verified: bool, summary: &Summary, options: &Options, revision: Revision, causes: CauseIntake) -> Eligibility {
     let root = Php::Array(bundle.clone());
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
@@ -379,7 +379,7 @@ fn eligibility(bundle: &PhpArray, integrity: &str, signature_verified: bool, sum
     if !list(root.at(&["redaction", "paths"])).is_empty() {
         errors.push(finding("bundle.redacted_payloads", "Redacted history bundles cannot be imported as server-managed state."));
     }
-    reject_unsupported_payload_codecs(&root, &mut errors);
+    reject_unsupported_payload_codecs(&root, causes, &mut errors);
     reject_open_leases(&root, &mut errors);
     if revision == Revision::Legacy && list(bundle.get("history_events")).iter().any(|event| {
         matches!(event.at(&["payload", "staged_workflow_patch"]), Some(Php::Bool(true)))
@@ -431,25 +431,47 @@ fn inspect_payload_row(row: &Php, path: &str, fields: &[&str], errors: &mut Vec<
     }
 }
 
-fn inspect_failure_details(value: Option<&Php>, path: &str, errors: &mut Vec<Value>) {
+/// How an import treats an activity failure cause chain (server#1477).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum CauseIntake {
+    /// Every cause chain is refused: cause admission is off, or the
+    /// history is not framed by the portable envelope.
+    Refused,
+    /// A portable envelope with cause admission on: a v1 list is admitted
+    /// where a report retains one, and refused everywhere else.
+    Admitted,
+}
+
+/// `retained` marks the one place a report keeps a chain: the `exception`
+/// of an `ActivityRetryScheduled` or `ActivityFailed` event.
+fn inspect_failure_details(value: Option<&Php>, path: &str, causes: CauseIntake, retained: bool, errors: &mut Vec<Value>) {
     let Some(details) = value.filter(|value| value.is_array()) else {
         return;
     };
     reject_payload_codec(details.get("details_payload_codec"), &format!("{path}.details_payload_codec"), errors);
     inspect_payload_envelope(details.get("details"), &format!("{path}.details"), errors);
-    // server#1477: Native does not admit activity failure cause chains yet.
-    // A run carrying one may only reach readers that preserve it, so the
-    // import is refused before any row is written rather than stripped. The
-    // finding names the path and rule and never echoes cause text.
-    if details.get("causes").is_some_and(|causes| !matches!(causes, Php::Null)) {
+    // server#1477: a run carrying a cause chain may only reach readers that
+    // preserve it, so an import that cannot carry it is refused before any
+    // row is written rather than stripped. Findings name the path and rule
+    // and never echo cause text.
+    let Some(list) = details.get("causes").filter(|causes| !matches!(causes, Php::Null)) else {
+        return;
+    };
+    if causes == CauseIntake::Refused {
         errors.push(finding("failure_causes.unsupported", &format!(
             "Bundle failure at [{path}.causes] carries an activity failure cause chain, which this Server cannot import yet.")));
+    } else if !retained {
+        errors.push(finding("failure_causes.unexpected", &format!(
+            "Bundle failure at [{path}.causes] carries an activity failure cause chain where no report retains one.")));
+    } else if let Err(refusal) = super::failure_causes::admit(&list.to_json(), &format!("{path}.causes")) {
+        errors.push(finding("failure_causes.invalid", &format!(
+            "Bundle failure at [{}] is not a valid activity failure cause chain ({}).", refusal.path, refusal.rule)));
     }
 }
 
 /// `rejectUnsupportedPayloadCodecs`, one finding per offending path in the
 /// importer's walk order.
-fn reject_unsupported_payload_codecs(bundle: &Php, errors: &mut Vec<Value>) {
+fn reject_unsupported_payload_codecs(bundle: &Php, causes: CauseIntake, errors: &mut Vec<Value>) {
     let empty = Php::Array(PhpArray::default());
     let payloads = bundle.get("payloads").filter(|value| value.is_array()).unwrap_or(&empty);
     let arguments = payloads.get("arguments").filter(|value| value.is_array()).unwrap_or(&empty);
@@ -477,10 +499,11 @@ fn reject_unsupported_payload_codecs(bundle: &Php, errors: &mut Vec<Value>) {
             && let Some(activity) = payload.get("activity").filter(|value| value.is_array())
         {
             inspect_payload_row(activity, &format!("{path}.activity"), &["arguments", "result", "exception"], errors);
-            inspect_failure_details(activity.get("exception"), &format!("{path}.activity.exception"), errors);
+            inspect_failure_details(activity.get("exception"), &format!("{path}.activity.exception"), causes, false, errors);
         }
         if FAILURE_PAYLOAD_EVENT_TYPES.contains(&kind) {
-            inspect_failure_details(payload.get("exception"), &format!("{path}.exception"), errors);
+            inspect_failure_details(payload.get("exception"), &format!("{path}.exception"), causes,
+                super::failure_causes::EVENTS.contains(&kind), errors);
         }
         if SERVICE_CALL_EVENT_TYPES.contains(&kind) {
             for surface in ["service_call", "response_or_failure_surface"] {
@@ -488,7 +511,7 @@ fn reject_unsupported_payload_codecs(bundle: &Php, errors: &mut Vec<Value>) {
                     continue;
                 };
                 inspect_payload_row(value, &format!("{path}.{surface}"), &["request_payload", "response_payload"], errors);
-                inspect_failure_details(value.get("exception"), &format!("{path}.{surface}.exception"), errors);
+                inspect_failure_details(value.get("exception"), &format!("{path}.{surface}.exception"), causes, false, errors);
             }
         }
     }
@@ -802,12 +825,46 @@ fn configured_signing_key() -> Option<String> {
 }
 
 /// Summary, verification, eligibility and the report's base fields.
-fn prepare(bundle: PhpArray, options: Options, namespace: &str, revision: Revision, body: &[u8], mode: super::workflow_turns::Mode) -> Prepared {
+/// The replay body of a portable envelope (server#1477), as an array and as
+/// JSON, or the rule it breaks. `outer` is the request's bundle and `body`
+/// the exact request. The envelope's schema was matched by the caller.
+fn unwrap_envelope(outer: &PhpArray, body: &[u8]) -> std::result::Result<(PhpArray, Vec<u8>), &'static str> {
+    use super::history_export::{PORTABLE_FRAMING, PORTABLE_SCHEMA_VERSION};
+    // A repeated member would let two readers see different histories.
+    if super::failure_causes::has_duplicate_member(body) {
+        return Err("duplicate_member");
+    }
+    let members: HashSet<String> = outer.0.iter().map(|(key, _)| key.text()).collect();
+    if members.len() != 4 || !["schema", "schema_version", "replay_body", "integrity"].iter().all(|member| members.contains(*member)) {
+        return Err("envelope_members");
+    }
+    if !matches!(outer.get("schema_version"), Some(Php::Int(PORTABLE_SCHEMA_VERSION))) {
+        return Err("schema_version");
+    }
+    if !matches!(outer.get("integrity"), Some(Php::Array(integrity)) if !integrity.is_list() || integrity.is_empty()) {
+        return Err("integrity");
+    }
+    let Some(Php::Array(inner)) = outer.get("replay_body") else {
+        return Err("replay_body");
+    };
+    if inner.is_empty() || inner.is_list() || PORTABLE_FRAMING.iter().any(|member| inner.contains(member)) {
+        return Err("replay_body");
+    }
+    let raw: Value = super::json_body::from_slice(body).map_err(|_| "replay_body")?;
+    let document = raw.get("bundle").filter(|bundle| bundle.is_object()).unwrap_or(&raw);
+    let replay_body = serde_json::to_vec(&document["replay_body"]).map_err(|_| "replay_body")?;
+    Ok((inner.clone(), replay_body))
+}
+
+/// `envelope` is the portable envelope `bundle` was unwrapped from, and
+/// `body` is then the replay body's JSON.
+fn prepare(bundle: PhpArray, options: Options, namespace: &str, revision: Revision, body: &[u8], mode: super::workflow_turns::Mode, envelope: Option<&PhpArray>) -> Prepared {
     let summary = Summary::of(&bundle, namespace);
     let configured = configured_signing_key();
-    let verification = bundle_verifier::verify(&bundle, options.signing_key.as_deref(), configured.as_deref(), revision);
+    let verification = bundle_verifier::verify(&bundle, options.signing_key.as_deref(), configured.as_deref(), revision, envelope);
     let verified = verification.report["integrity"]["signature_verified"] == json!(true);
-    let mut eligibility = eligibility(&bundle, verification.status, verified, &summary, &options, revision);
+    let causes = if envelope.is_some() { CauseIntake::Admitted } else { CauseIntake::Refused };
+    let mut eligibility = eligibility(&bundle, verification.status, verified, &summary, &options, revision, causes);
     let projection = if revision == Revision::WorkflowTurns && eligibility.errors.is_empty() {
         match Projection::parse(body, mode) {
             Ok(projection) => Some(projection),
@@ -1257,10 +1314,30 @@ impl Runtime {
         };
         let namespace = self.namespace_name();
         let mode = self.workflow_turn_mode();
+        // server#1477: with cause admission off, an envelope meets the bundle
+        // checks and is refused as an unknown schema, as before.
+        let framed = revision == Revision::WorkflowTurns
+            && self.activity_failure_causes_enabled()
+            && text(bundle.get("schema")) == Some(super::history_export::PORTABLE_SCHEMA);
         // Canonical JSON, hashing and Avro decoding stay off the async workers.
-        let prepared = tokio::task::spawn_blocking(move || prepare(bundle, options, &namespace, revision, &body, mode))
-            .await
-            .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "history_import_unavailable"))?;
+        let prepared = tokio::task::spawn_blocking(move || -> std::result::Result<Prepared, &'static str> {
+            if !framed {
+                return Ok(prepare(bundle, options, &namespace, revision, &body, mode, None));
+            }
+            let (inner, replay_body) = unwrap_envelope(&bundle, &body)?;
+            Ok(prepare(inner, options, &namespace, revision, &replay_body, mode, Some(&bundle)))
+        })
+        .await
+        .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "history_import_unavailable"))?;
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(rule) => {
+                return Ok((StatusCode::UNPROCESSABLE_ENTITY, operation().response(json!({
+                    "message": "The portable history envelope must have exactly schema, schema_version 1, an object replay_body without framing members, and an integrity object, with no repeated JSON member.",
+                    "reason": "invalid_portable_history_envelope",
+                    "rule": rule}))));
+            }
+        };
         let empty = [0; 15];
         let answer = |status: &str, eligibility: Option<Value>, rows: &Rows, imported: Option<(&str, &str)>| {
             let code = match status {
@@ -2195,12 +2272,12 @@ mod tests {
             "payloads":{"codec":"json","output":{"codec":5}},"tasks":[{"status":"leased"}],"activities":[{"attempts":[{"status":"running"}]}]}"#);
         let summary = Summary::of(&body, "ns");
         let options = Options { dry_run: false, import_id: None, require_signature: true, signing_key: None };
-        let rules: Vec<String> = eligibility(&body, "warning", false, &summary, &options, Revision::Legacy).errors.iter()
+        let rules: Vec<String> = eligibility(&body, "warning", false, &summary, &options, Revision::Legacy, CauseIntake::Refused).errors.iter()
             .map(|error| error["rule"].as_str().unwrap().to_owned()).collect();
         assert_eq!(rules, ["bundle.signature_required", "workflow.instance_id_missing", "workflow.run_id_missing",
             "workflow.terminal_history_incomplete", "workflow.source_runtime_unsupported", "payload_codec.unsupported",
             "payload_codec.unsupported", "tasks.leased_task_present"]);
-        let messages = eligibility(&body, "ok", true, &summary, &options, Revision::Legacy).errors;
+        let messages = eligibility(&body, "ok", true, &summary, &options, Revision::Legacy, CauseIntake::Refused).errors;
         assert!(messages[5]["message"].as_str().unwrap().contains("at [payloads.output.codec] must be \"avro\"; found int."));
         assert_eq!(estimated_rows(&Php::Array(body))[row("workflow_tasks")], 1);
     }
@@ -2211,7 +2288,7 @@ mod tests {
             "causes":[{"type":"ledger.storage_busy","message":"secret cause text"}]}}},
             {"type":"ActivityFailed","payload":{"exception":{"type":"legacy","message":"m","causes":null}}}]}"#);
         let mut errors = Vec::new();
-        reject_unsupported_payload_codecs(&Php::Array(body), &mut errors);
+        reject_unsupported_payload_codecs(&Php::Array(body), CauseIntake::Refused, &mut errors);
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(errors[0]["rule"], "failure_causes.unsupported");
         let message = errors[0]["message"].as_str().unwrap();
