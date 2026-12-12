@@ -55,9 +55,8 @@ covers the published fields and cross-SDK classification.
 ## Native admission
 
 Native admits the v1 list only on `POST /api/worker/activity-tasks/{task_id}/fail`
-and only when cause admission is enabled. It is off by default. Discovery and
-the operator setting are published separately, after retention, reader
-restrictions and the portable export exist. With admission off, Native keeps
+and only when cause admission is enabled. It is off by default. See
+[Discovery and rollout](#discovery-and-rollout) for the setting. With admission off, Native keeps
 the published behavior above: it accepts the report and ignores the list.
 
 With admission on, Native checks the report in this order before it reads or
@@ -192,6 +191,40 @@ A bundle that is not framed by the envelope still refuses any list with
 is stored exactly as exported, and the reader restrictions above apply to the
 imported run from its first claim. The import does not need a live reader,
 because a run that retains a list is never handed to any other worker.
+
+### Discovery and rollout
+
+`DW_ACTIVITY_FAILURE_CAUSES_ENABLED` turns cause admission on. It is off by
+default and accepts `true`, `false`, `1` or `0`. Any other value refuses
+startup. While it is on, and only then, Native advertises the agreed descriptor
+in `GET /api/cluster/info` under `worker_protocol.server_capabilities` and in
+every worker registration response under `server_capabilities`:
+
+```json
+"activity_failure_cause_chain": {"version": 1, "max_causes": 8, "max_encoded_bytes": 16384, "max_type_bytes": 128, "max_message_bytes": 2048}
+```
+
+A producer sends `failure.causes` only when the member is present, is an
+object with `version` 1, and its bounds allow the list. An absent member, an
+unknown version or a malformed descriptor means: send no list. The producer
+handles HTTP 422 `invalid_activity_failure_causes` as a bug in its own
+encoding, and HTTP 409 `activity_failure_causes_reader_unavailable` by sending
+the same failure again without the list. Neither response records the
+failure. Workflow workers that can read a retained list register the flat
+capability `activity_failure_cause_chain_reader`.
+
+Roll out in this order:
+
+1. Deploy readers and register `activity_failure_cause_chain_reader` on every
+   workflow worker of the queue.
+2. Turn admission on.
+3. Release producers that send a list.
+
+A queue that still has a non-reader refuses the list until that worker leaves
+or re-registers. Turning admission off stops new lists but keeps retained ones
+and their reader restriction. The control-plane `capabilities` set does not
+carry this member, and describe, health and metrics views do not report cause
+text.
 
 ## Two-cause conformance
 
