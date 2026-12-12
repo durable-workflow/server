@@ -1013,6 +1013,7 @@ async fn upgrade_marked(connection: &mut PgConnection) -> Result<i64> {
         let sql = step(version).ok_or(refuse(StatusCode::CONFLICT, "unsupported_rust_schema"))?;
         sqlx::raw_sql(sql).execute(&mut *connection).await?;
     }
+    sqlx::query(super::schema_upgrade::RETIRE_LEGACY_WORKFLOW_POLLS_POSTGRES).execute(&mut *connection).await?;
     let migration = self::migration();
     sqlx::query("DELETE FROM public._sqlx_migrations WHERE version=$1")
         .bind(from)
@@ -2867,6 +2868,35 @@ mod tests {
         assert_eq!(stored, (2_147_483_647, 2_147_483_647, true));
         sqlx::query("UPDATE workflow_runs SET run_timeout_seconds=3153600000 WHERE id='old-deadline'")
             .execute(&mut connection).await.unwrap();
+        connection.close().await.unwrap();
+        db.remove().await;
+    }
+
+    /// Server #1749: the upgrade from native 3.0.x/3.1.x (schema 8) retires
+    /// their workflow poll receipts, which refused every workflow poll for up
+    /// to an hour after the upgrade, and keeps every other cached row.
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL; run qualification_ explicitly"]
+    async fn qualification_version_8_upgrade_retires_former_workflow_poll_receipts() {
+        let db = Database::new().await;
+        version_database(&db, 8).await;
+        let mut connection = db.connection().await;
+        let hour = chrono::Utc::now().timestamp() + 3600;
+        for key in ["dw-native-workflow-poll:6f2a0c1d9e8b7a6f5e4d3c2b1a090807", "dw-native-workflow-poll:00112233445566778899aabbccddeeff",
+            "dw-native-workflow-poll-v2:kept", "dw-native-query-poll:kept", "unrelated:kept"] {
+            sqlx::query("INSERT INTO dw_query_cache(\"key\",value,expiration) VALUES ($1,'{}',$2)")
+                .bind(key).bind(hour).execute(&mut connection).await.unwrap();
+        }
+        connection.close().await.unwrap();
+        assert_eq!(PostgresStorage::upgrade(db.options.clone()).await.unwrap(), 8);
+        PostgresStorage::check(db.options.clone()).await.unwrap();
+        let mut connection = db.connection().await;
+        let kept: Vec<String> = sqlx::query_scalar("SELECT \"key\" FROM dw_query_cache ORDER BY \"key\" COLLATE \"C\"")
+            .fetch_all(&mut connection).await.unwrap();
+        assert_eq!(kept, ["dw-native-query-poll:kept", "dw-native-workflow-poll-v2:kept", "unrelated:kept"]);
+        let legacy: Option<i64> = sqlx::query_scalar(<sqlx::Postgres as super::super::backend::Backend>::WORKFLOW_POLL_LEGACY_ACTIVE)
+            .bind(chrono::Utc::now().timestamp()).fetch_optional(&mut connection).await.unwrap();
+        assert_eq!(legacy, None, "no former receipt can hold workflow polls after the upgrade");
         connection.close().await.unwrap();
         db.remove().await;
     }

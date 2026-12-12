@@ -700,6 +700,7 @@ pub(super) async fn upgrade(connection: &mut SqliteConnection) -> Result<i64> {
         let sql = step(version).ok_or(refuse(StatusCode::CONFLICT, "unsupported_rust_schema"))?;
         sqlx::raw_sql(sql).execute(&mut *connection).await?;
     }
+    sqlx::query(super::schema_upgrade::RETIRE_LEGACY_WORKFLOW_POLLS).execute(&mut *connection).await?;
     let migration = self::migration();
     sqlx::query("DELETE FROM _sqlx_migrations WHERE version=$1")
         .bind(from)
@@ -1639,6 +1640,48 @@ INSERT INTO workflow_tasks(id,workflow_run_id,task_type,status,namespace,availab
         let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM workflow_tasks WHERE id='legacy-task' AND status='ready'").fetch_one(&pool).await.unwrap();
         assert_eq!(count,1);
         pool.close().await;
+    }
+
+    /// Server #1749: native 3.0.x and 3.1.x (schema 8) kept each workflow
+    /// poll receipt that delivered a task for an hour under the former key
+    /// prefix, and every workflow poll after `schema-upgrade` was refused with
+    /// `workflow_poll_normalization_pending` until the last one expired. The
+    /// upgrade retires them, keeps every other cached row, and the first poll
+    /// after it claims the waiting task.
+    #[tokio::test]
+    async fn version_8_upgrade_retires_former_workflow_poll_receipts_so_polls_claim_at_once() {
+        use crate::codec::{Value as Payload, ValueCodec};
+        use serde_json::json;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v8-receipts.sqlite");
+        let database = path.to_str().unwrap();
+        let mut connection = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path).create_if_missing(true)).await.unwrap();
+        Migrator::with_migrations(vec![earlier_migration(8).unwrap().clone()]).run(&mut connection).await.unwrap();
+        let hour = chrono::Utc::now().timestamp() + 3600;
+        for key in ["dw-native-workflow-poll:6f2a0c1d9e8b7a6f5e4d3c2b1a090807", "dw-native-workflow-poll:00112233445566778899aabbccddeeff",
+            "dw-native-workflow-poll-v2:kept", "dw-native-query-poll:kept", "unrelated:kept"] {
+            sqlx::query("INSERT INTO dw_query_cache(\"key\",value,expiration) VALUES ($1,'{\"task\":null,\"poll_status\":\"empty\"}',$2)")
+                .bind(key).bind(hour).execute(&mut connection).await.unwrap();
+        }
+        connection.close().await.unwrap();
+
+        let report = super::super::schema_upgrade::upgrade_sqlite(database).await.unwrap();
+        assert_eq!(report["from_schema_version"], 8);
+        let pool = super::super::sqlite::open(database).await.unwrap();
+        let kept: Vec<String> = sqlx::query_scalar("SELECT \"key\" FROM dw_query_cache ORDER BY \"key\"").fetch_all(&pool).await.unwrap();
+        assert_eq!(kept, ["dw-native-query-poll:kept", "dw-native-workflow-poll-v2:kept", "unrelated:kept"]);
+
+        let store = super::super::store::Store::<sqlx::Sqlite>::new(pool);
+        store.register(json!({"worker_id":"after-upgrade","task_queue":"upgraded","runtime":"php",
+            "supported_workflow_types":["upgraded"],"supported_activity_types":["upgraded"]}), &super::super::QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+        let input = json!({"codec":"avro","blob":ValueCodec::new().unwrap().encode(&Payload::Array(vec![])).unwrap()});
+        let started = store.start(json!({"workflow_id":"after-upgrade","workflow_type":"upgraded","task_queue":"upgraded","input":input}),
+            std::collections::BTreeMap::new(), None, None).await.unwrap();
+        let polled = store.poll(json!({"worker_id":"after-upgrade","task_queue":"upgraded","poll_request_id":"first-poll-after-upgrade",
+            "timeout_seconds":0}), "workflow", "1.20").await.unwrap();
+        assert_eq!(polled["poll_status"], "leased", "{polled}");
+        assert_eq!(polled["task"]["run_id"], started["run_id"]);
+        store.close().await;
     }
 
     #[tokio::test]
