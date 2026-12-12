@@ -66,6 +66,10 @@ pub(super) fn payload(mut payload: Value, event_type: &str) -> Value {
                     neutral.insert(key.to_owned(), value.clone());
                 }
             }
+            // Server #1477: only a list a v1 writer could have admitted.
+            if let Some(causes) = exception.get("causes").filter(|causes| super::failure_causes::is_admissible(causes)) {
+                neutral.insert("causes".to_owned(), causes.clone());
+            }
             if opaque_legacy
                 && let Some(value) = exception.get("value").filter(|value| opaque_descriptor(value))
             {
@@ -176,6 +180,12 @@ mod tests {
             json!({"type":"RuntimeException","message":"boom","details":{"codec":"avro","blob":"EEE="},
                 "diagnostics":{"hint":"retry"}})
         );
+        let causes = json!([{"type":"ledger.storage_busy","message":"busy"}]);
+        let retained = json!({"exception":{"type":"T","message":"m","causes":causes,"file":"/app/x.php"}});
+        assert_eq!(payload(retained, "ActivityFailed")["exception"], json!({"type":"T","message":"m","causes":causes}));
+        // A list no v1 writer admits keeps its earlier meaning: omitted.
+        let legacy = json!({"exception":{"type":"T","message":"m","causes":[{"type":"t"}]}});
+        assert_eq!(payload(legacy, "ActivityFailed")["exception"], json!({"type":"T","message":"m"}));
         // Other failures keep every field, as PHP presents them.
         assert_eq!(payload(stored, "WorkflowFailed")["exception"]["file"], "/app/x.php");
     }

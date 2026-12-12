@@ -1673,6 +1673,13 @@ where
         let cutoff = task["history_cutoff_sequence"].as_i64().unwrap_or(DB::HISTORY_SEQUENCE_MAX);
         let child_input = Self::has_child_turn_input_through(&mut *conn, run_id, cutoff).await?;
         let group_input = Self::requires_group_inputs_through(&mut *conn, run_id, cutoff).await?;
+        // Server #1477: a query replays history, so a retained cause chain
+        // needs a registered reader.
+        if !super::failure_causes::declares_reader(&DB::optional_document_row(worker, "capabilities")?)
+            && Self::requires_cause_reader_through(&mut *conn, run_id, cutoff).await?
+        {
+            return Ok(None);
+        }
         if !self.workflow_turn_mode.negotiates() {
             return Ok((!child_input && !group_input).then_some(QueryProjection { turns: false, flags: false }));
         }
