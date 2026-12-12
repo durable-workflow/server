@@ -1,6 +1,7 @@
 //! Avro JSON ingress. `DW_AVRO_JSON_SIGNAL_INPUT_ENABLED` admits it on the
 //! keyed current-run signal route only, after the route guard authenticates
-//! the caller. Every other route keeps its existing parser. The generic
+//! the caller, and cluster discovery advertises it. Every other route keeps
+//! its existing parser. The generic
 //! normalizer below remains a test seam for stream, completion and update
 //! identity until those routes pass their own review (Server #1598).
 
@@ -21,6 +22,19 @@ use axum::{
 #[cfg(test)]
 use serde_json::Map;
 use serde_json::{Value, json, value::RawValue};
+
+/// The `GET /api/cluster/info` `capabilities` member for this admission.
+/// Version 1 means the keyed current-run signal route only.
+pub(super) const CAPABILITY: &str = "avro_json_signal_input_v1";
+
+/// Advertise only where the route can admit Avro JSON: the switch is on and
+/// authentication is enforced. The `none` driver is refused before any
+/// conversion, so it advertises nothing, as with activity-poll arguments.
+pub(super) fn advertise(runtime: &Runtime, capabilities: &mut Value) {
+    if runtime.avro_json_signal_input_enabled() && !runtime.auth.anonymous {
+        capabilities[CAPABILITY] = json!({"supported": true, "version": 1});
+    }
+}
 
 /// The keyed current-run signal body. With the startup switch off this is
 /// exactly the ordinary `StartBody` extractor.

@@ -954,6 +954,20 @@ signal, query, update, cancel, terminate, repair, and archive; they only forward
 when `{runId}` is the current run and reject historical-run commands with `409`
 and `reason: "historical_run_command_rejected"`.
 
+#### Avro JSON signal input
+
+Native Server 3.53.0 and later can accept a signal argument list as an Avro
+JSON envelope on `POST /api/workflows/{id}/signal/{name}` only. This option is
+off by default. Set `DW_AVRO_JSON_SIGNAL_INPUT_ENABLED=true` to turn it on. The
+caller must authenticate as an operator or admin and send a `request_id`.
+The server stores the arguments as binary Avro. Releases after 3.53.0
+advertise the enabled option as `capabilities.avro_json_signal_input_v1`,
+`{"supported": true, "version": 1}`, in `GET /api/cluster/info`. With the
+option off, or with `DW_AUTH_DRIVER=none`, the member is absent. 3.53.0 does
+not advertise the option. Clients send binary Avro when the member is absent. The
+[Avro JSON ingress contract](contracts/avro-json-ingress.md) defines the
+request, retry and rollout rules.
+
 #### Paged workflow reads
 
 On the native Rust server, `GET /api/workflows/{id}/runs` returns one page of
@@ -3382,6 +3396,7 @@ compatibility checks. The Native startup audit classifies each setting.
 | --- | --- | --- |
 | `DW_MODE` | `service` | Server mode. Only `service` (external workers poll) is accepted; the Server refuses to start with any other value. |
 | `DW_OBSERVABILITY_CONTEXT_ENABLED` | `false` | Enable optional trace context persistence, poll delivery and capability discovery when the application-owned API and nullable schema are installed. See [trace context preparation](observability-context.md). |
+| `DW_AVRO_JSON_SIGNAL_INPUT_ENABLED` | `false` | Native only. Accept an Avro JSON `input` envelope on the keyed current-run signal route and advertise `capabilities.avro_json_signal_input_v1` in cluster discovery. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
 | `DW_OBSERVABILITY_BAGGAGE_ALLOWLIST` | `[]` | JSON list of baggage keys permitted on run origins. Dispatch and secondary links never carry baggage. |
 | `DW_EXTERNAL_PAYLOAD_COMPLETION_MAX_BYTES` | (unset) | Distinct bytes permitted across immutable upload slots in one leased completion; defaults to `DW_EXTERNAL_PAYLOAD_MAX_BYTES`. |
 | `DW_SERVER_ID` | `gethostname()` | Unique identifier for this server instance. |

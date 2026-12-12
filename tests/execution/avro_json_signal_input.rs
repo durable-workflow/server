@@ -1,7 +1,10 @@
 //! Server #1598: `DW_AVRO_JSON_SIGNAL_INPUT_ENABLED` admits Avro JSON `input`
 //! on the keyed current-run signal route. It defaults off, refuses anonymous
-//! callers, stores canonical binary, and rolls back on the same rows.
+//! callers, stores canonical binary, and rolls back on the same rows. Cluster
+//! discovery advertises it only while it is on and authentication is enforced.
 use super::*;
+
+const CAPABILITY: &str = "avro_json_signal_input_v1";
 
 const ROUTE: &str = "/api/workflows/avro-signal/signal/notify";
 const KEY: &str = "avro-signal-key";
@@ -58,6 +61,25 @@ async fn stored_signals(database: &TestDatabase) -> Vec<(String, String)> {
     .await
 }
 
+/// The discovery sections a client reads, after checking the whole answer
+/// never mentions the setting other than through the one member.
+async fn discovery(app: &Router) -> Value {
+    let (status, body) = request(app, "GET", "/api/cluster/info", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut without = body.clone();
+    without["capabilities"].as_object_mut().unwrap().remove(CAPABILITY);
+    let text = without.to_string();
+    assert!(!text.contains("signal_input") && !text.contains("avro-json"), "{text}");
+    json!({"capabilities": body["capabilities"], "control_plane": body["control_plane"],
+        "worker_protocol": body["worker_protocol"]})
+}
+
+fn advertised(off: &Value) -> Value {
+    let mut on = off.clone();
+    on["capabilities"][CAPABILITY] = json!({"supported": true, "version": 1});
+    on
+}
+
 fn assert_retained(answer: &(StatusCode, Value), first: &Value, message: &str) {
     assert_eq!(answer.0, StatusCode::ACCEPTED, "{message}: {}", answer.1);
     assert_eq!(answer.1["retained"], true, "{message}: {}", answer.1);
@@ -79,6 +101,8 @@ async fn avro_json_signal_input_is_default_off_and_rolls_back_on_the_same_rows()
     // Unset: the ordinary parser refuses the envelope and nothing is written.
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
+    let off = discovery(&app).await;
+    assert!(off["capabilities"].get(CAPABILITY).is_none(), "{off}");
     let started = start(&app, "avro-signal").await;
     let refused = signal(&app, json_body(Some(KEY), &forward)).await;
     assert_eq!(refused.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", refused.1);
@@ -92,9 +116,12 @@ async fn avro_json_signal_input_is_default_off_and_rolls_back_on_the_same_rows()
         .unwrap()
         .with_avro_json_signal_input(true);
     let app = router(runtime.clone());
+    assert_eq!(discovery(&app).await, advertised(&off));
 
     // Anonymous callers and unkeyed requests are refused before any write.
+    // The none driver cannot use the route, so it is not advertised there.
     let anonymous = router(runtime.clone().with_auth_options(true, false));
+    assert_eq!(discovery(&anonymous).await, off);
     let answer = signal(&anonymous, json_body(Some(KEY), &forward)).await;
     assert_eq!(answer.0, StatusCode::FORBIDDEN, "{}", answer.1);
     assert_eq!(answer.1["reason"], "avro_json_requires_identity");
@@ -139,6 +166,7 @@ async fn avro_json_signal_input_is_default_off_and_rolls_back_on_the_same_rows()
         .unwrap()
         .with_avro_json_signal_input(false);
     let app = router(runtime.clone());
+    assert_eq!(discovery(&app).await, off);
     assert_retained(&signal(&app, binary_body(&canonical)).await, &first, "binary after rollback");
     let refused = signal(&app, json_body(Some(KEY), &forward)).await;
     assert_eq!(refused.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", refused.1);
