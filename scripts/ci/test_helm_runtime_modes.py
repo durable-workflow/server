@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check what the chart renders in native and PHP mode, and what it refuses (Server #946)."""
+"""Check what the native-only chart renders and what it refuses (Server #946, #1721)."""
 
 from pathlib import Path
 import json
@@ -12,8 +12,20 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 CHART = ROOT / "k8s/helm/durable-workflow"
 NATIVE = CHART / "ci/native-inline-secrets-values.yaml"
-PHP = CHART / "ci/inline-secrets-values.yaml"
-PHP_ONLY_COMPONENTS = {"worker", "scheduler", "migration"}
+PHP_ONLY_COMPONENTS = {"worker", "scheduler", "migration", "migrate", "redis"}
+# A chart 5.x PHP-mode values file. Chart 6.0.0 removed the PHP runtime, so
+# its PHP-only keys render nothing and runtime php refuses.
+PHP_VALUES = [
+    "--set-string", "externalDatabase.host=db.example.internal",
+    "--set-string", "externalDatabase.auth.username=workflow",
+    "--set-string", "externalDatabase.auth.password=ci-only",
+    "--set-string", "auth.authToken=ci-shared-token",
+    "--set-string", "externalRedis.host=redis.example.internal",
+    "--set", "worker.enabled=true",
+    "--set", "worker.replicaCount=2",
+    "--set", "scheduler.enabled=true",
+    "--set", "bootstrap.enabled=true",
+]
 
 
 def chart_app_version() -> str:
@@ -124,7 +136,7 @@ class NativeModeTest(unittest.TestCase):
         self.assertEqual(config["DW_AUTH_DRIVER"], "token")
         self.assertEqual(config["DB_CONNECTION"], "mysql")
 
-    def test_server_options_shared_with_php_mode_apply(self):
+    def test_ingress_autoscaling_and_policy_options_apply(self):
         resources = render(values=CHART / "ci/native-ingress-and-hpa-values.yaml")
         kinds = {item["kind"] for item in resources}
         self.assertLessEqual({"Ingress", "HorizontalPodAutoscaler", "PodDisruptionBudget", "NetworkPolicy", "Service"}, kinds)
@@ -222,128 +234,49 @@ class NativeModeTest(unittest.TestCase):
         render("--set-string", "auth.authToken=", "--set-string", "auth.existingSecret=app-credentials")
 
 
-class PhpModeTest(unittest.TestCase):
-    def test_php_fixture_keeps_the_php_shape(self):
-        resources = render(values=PHP)
-        self.assertLessEqual(PHP_ONLY_COMPONENTS, {component(item) for item in resources})
-        server = named(resources, "Deployment", "-server")
-        self.assertNotIn("workflows.durable-workflow.dev/runtime", server["metadata"]["annotations"])
-        self.assertIn("workflows.durable-workflow.dev/memo-payload-storage", server["metadata"]["annotations"])
-        config = named(resources, "ConfigMap", "-config")["data"]
-        self.assertEqual(config["APP_VERSION"], "2.11.8")
-        self.assertEqual(config["QUEUE_CONNECTION"], "redis")
-        self.assertNotIn("Job", {item["kind"] for item in resources if component(item) == "schema-upgrade"})
+class PhpRuntimeRemovedTest(unittest.TestCase):
+    """Chart 6.0.0 runs only native and refuses the removed PHP runtime (#1721)."""
 
-    def test_php_app_version_never_reports_the_native_chart_version(self):
-        resources = render(
-            "--set-string", "image.tag=php-custom",
-            "--set-string", "image.memoPayloadStorage=dual-v1",
-            values=PHP,
-        )
-        self.assertNotIn("APP_VERSION", named(resources, "ConfigMap", "-config")["data"])
+    def assert_refused(self, result: subprocess.CompletedProcess, message: str) -> None:
+        self.assertNotEqual(result.returncode, 0, result.stdout[:200])
+        self.assertIn(message, result.stderr)
+        self.assertIn('See "Chart 6.0.0" in docs/UPGRADING.md in the chart', result.stderr)
+        self.assertIn("durable-workflow/server#1721", result.stderr)
 
-    def test_php_default_replicas_and_probes_are_unchanged(self):
-        resources = render(values=PHP)
-        server = named(resources, "Deployment", "-server")
-        self.assertEqual(server["spec"]["replicas"], 2)
-        self.assertEqual(server["spec"]["template"]["spec"]["containers"][0]["livenessProbe"]["httpGet"]["path"], "/api/health")
-        self.assertNotIn("terminationGracePeriodSeconds", server["spec"]["template"]["spec"])
-        self.assertIn("PodDisruptionBudget", {item["kind"] for item in resources})
+    def test_runtime_php_is_refused_with_the_upgrade_notes(self):
+        message = "runtime php was removed in chart 6.0.0, which runs only the native 3.x Server"
+        self.assert_refused(helm("--set-string", "runtime=php"), message)
+        self.assert_refused(helm("--set-string", "runtime=php", *PHP_VALUES, values=None), message)
+        # The ConfigMap refuses too, so a release with the server disabled
+        # cannot render a PHP configuration either.
+        self.assert_refused(helm("--set-string", "runtime=php", "--set", "server.enabled=false"), message)
+        self.assert_refused(helm("--is-upgrade", "--set-string", "runtime=php"), message)
+        self.assertIn("with chart 5.x first", helm("--set-string", "runtime=php").stderr)
 
-    def test_read_only_php_roles_mount_only_their_runtime_paths(self):
-        roles = (("Deployment", "server"), ("Deployment", "worker"), ("CronJob", "scheduler"), ("Job", "migrate"))
-        options = [
-            argument
-            for role in ("server", "worker", "scheduler", "bootstrap")
-            for argument in ("--set", f"{role}.containerSecurityContext.readOnlyRootFilesystem=true")
-        ]
-        for read_only in (False, True):
-            resources = render_unique(*(options if read_only else []), values=PHP)
-            for kind, role in roles:
-                with self.subTest(role=role, read_only=read_only):
-                    spec = named(resources, kind, f"-{role}")["spec"]
-                    if kind == "CronJob":
-                        spec = spec["jobTemplate"]["spec"]
-                    pod = spec["template"]["spec"]
-                    container = pod["containers"][0]
-                    env = [entry for entry in container["env"] if entry["name"] == "APP_CONFIG_CACHE"]
-                    mounts = {mount["mountPath"]: mount["name"] for mount in container.get("volumeMounts", [])}
-                    expected = set()
-                    if read_only:
-                        self.assertIs(container["securityContext"]["readOnlyRootFilesystem"], True)
-                        self.assertEqual(env, [{"name": "APP_CONFIG_CACHE", "value": "/tmp/durable-workflow-config.php"}])
-                        expected = {"/tmp", "/var/run/apache2"} if role == "server" else {"/tmp"}
-                    else:
-                        self.assertEqual(env, [])
-                    self.assertEqual(set(mounts), expected)
-                    self.assertEqual(pod.get("volumes", []), [
-                        {"name": name, "emptyDir": {}} for name in mounts.values()
-                    ])
+    def test_unknown_runtime_is_refused(self):
+        self.assert_refused(helm("--set-string", "runtime=laravel"), 'runtime "laravel" is not supported')
 
-    def test_read_only_php_preserves_explicit_mounts_and_cache_path(self):
-        resources = render_unique(
-            "--set", "server.containerSecurityContext.readOnlyRootFilesystem=true",
-            "--set-json", 'server.extraVolumes=[{"name":"own-temp","emptyDir":{"sizeLimit":"64Mi"}}]',
-            "--set-json", 'server.extraVolumeMounts=[{"name":"own-temp","mountPath":"/tmp"}]',
-            "--set-json", 'server.extraEnv=[{"name":"APP_CONFIG_CACHE","value":"/tmp/custom.php"}]',
-            values=PHP,
-        )
-        pod = named(resources, "Deployment", "-server")["spec"]["template"]["spec"]
-        container = pod["containers"][0]
-        self.assertEqual([m for m in container["volumeMounts"] if m["mountPath"] == "/tmp"],
-                         [{"name": "own-temp", "mountPath": "/tmp"}])
-        self.assertEqual([e for e in container["env"] if e["name"] == "APP_CONFIG_CACHE"],
-                         [{"name": "APP_CONFIG_CACHE", "value": "/tmp/custom.php"}])
-        self.assertNotIn("dw-php-tmp", [v["name"] for v in pod["volumes"]])
-
-    def test_php_mode_refuses_sqlite(self):
-        result = helm("--set-string", "externalDatabase.connection=sqlite", values=PHP)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("PHP mode does not run on SQLite", result.stderr)
-
-    def test_php_mode_ignores_native_settings(self):
-        resources = render("--set", "native.schemaUpgrade.enabled=true", values=PHP)
-        self.assertFalse(any(component(item) == "schema-upgrade" for item in resources))
-
-
-class ImageRuntimeGuardTest(unittest.TestCase):
-    def test_native_tags_are_refused_in_php_mode(self):
-        for tag in ["3.0.0", "v3.0.0", "3.0.1", "3.1.0-rc.1", "3.0", "3", "10.0.0", "latest"]:
-            with self.subTest(tag=tag):
-                result = helm(
-                    "--set-string", f"image.tag={tag}",
-                    "--set-string", "image.memoPayloadStorage=dual-v1",
-                    values=PHP,
-                )
-                self.assertNotEqual(result.returncode, 0, result.stdout[:200])
-                self.assertIn(f"image.tag {tag} selects the native 3.x Server, but runtime is php", result.stderr)
-                self.assertIn("durable-workflow/server#946", result.stderr)
-
-    def test_php_tags_are_refused_in_native_mode(self):
+    def test_php_tags_are_refused(self):
         for tag in ["2.11.8", "2.0.0-rc.49", "2.11", "2", "v2.11.8"]:
             with self.subTest(tag=tag):
                 result = helm("--set-string", f"image.tag={tag}")
-                self.assertNotEqual(result.returncode, 0, result.stdout[:200])
-                self.assertIn(f"image.tag {tag} selects the PHP 2.x Server, but runtime is native", result.stderr)
+                self.assert_refused(result, f"image.tag {tag} selects the retired PHP 2.x Server")
 
-    def test_each_mode_accepts_its_own_tags_and_custom_tags(self):
-        for tag in ["3.0.1", "3", "latest", "helm-smoke-1"]:
-            with self.subTest(runtime="native", tag=tag):
-                self.assertIn(f"durableworkflow/server:{tag}", helm("--set-string", f"image.tag={tag}").stdout)
-        for tag in ["2.11.8", "2.0.0-rc.49", "helm-smoke-1"]:
-            with self.subTest(runtime="php", tag=tag):
-                result = helm(
-                    "--set-string", f"image.tag={tag}",
-                    "--set-string", "image.memoPayloadStorage=dual-v1",
-                    values=PHP,
-                )
+    def test_native_and_custom_tags_are_accepted(self):
+        for tag in ["3.0.1", "3", "10.0.0", "latest", "helm-smoke-1"]:
+            with self.subTest(tag=tag):
+                result = helm("--set-string", f"image.tag={tag}")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(f"durableworkflow/server:{tag}", result.stdout)
 
-    def test_unknown_runtime_is_refused(self):
-        result = helm("--set-string", "runtime=laravel")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("runtime", result.stderr)
+    def test_leftover_php_values_render_only_the_native_server(self):
+        resources = render(*PHP_VALUES, values=None)
+        self.assertFalse({component(item) for item in resources} & PHP_ONLY_COMPONENTS)
+        workloads = [item for item in resources if item["kind"] in {"Deployment", "Job", "CronJob"}]
+        self.assertEqual([item["metadata"]["name"] for item in workloads], ["runtime-check-durable-workflow-server"])
+        self.assertNotIn("Secret", {item["kind"] for item in resources if item["metadata"]["name"].endswith("-redis")})
+        config = named(resources, "ConfigMap", "-config")["data"]
+        self.assertFalse([key for key in config if key.startswith(("REDIS_", "QUEUE_", "CACHE_", "APP_"))])
 
 
 class ReservedMetadataTest(unittest.TestCase):
@@ -351,7 +284,6 @@ class ReservedMetadataTest(unittest.TestCase):
 
     RESERVED = [
         "workflows.durable-workflow.dev/runtime",
-        "workflows.durable-workflow.dev/memo-payload-storage",
         "workflows.durable-workflow.dev/anything",
         "helm.sh/hook",
         "helm.sh/hook-weight",
@@ -361,26 +293,22 @@ class ReservedMetadataTest(unittest.TestCase):
         "commonAnnotations", "commonLabels",
         "server.podAnnotations", "server.podLabels",
         "server.service.annotations", "server.ingress.annotations",
-        "worker.podAnnotations", "worker.podLabels",
-        "scheduler.podAnnotations", "scheduler.podLabels",
-        "bootstrap.podAnnotations", "bootstrap.podLabels",
         "serviceAccount.annotations",
     ]
 
     def test_every_user_map_refuses_every_reserved_key(self):
-        for values in (NATIVE, PHP):
-            for path in self.MAPS:
-                for key in self.RESERVED:
-                    with self.subTest(values=values.name, path=path, key=key):
-                        result = helm("--set-json", f"{path}={json.dumps({key: 'forged'})}", values=values)
-                        self.assertNotEqual(result.returncode, 0, result.stdout[:200])
-                        self.assertIn(f'{path} sets the reserved key "{key}"', result.stderr)
+        for path in self.MAPS:
+            for key in self.RESERVED:
+                with self.subTest(path=path, key=key):
+                    result = helm("--set-json", f"{path}={json.dumps({key: 'forged'})}")
+                    self.assertNotEqual(result.returncode, 0, result.stdout[:200])
+                    self.assertIn(f'{path} sets the reserved key "{key}"', result.stderr)
 
     def test_security_examples_are_refused(self):
-        # PHP release forging the native runtime marker, which the next
-        # empty-runtime upgrade and the schema-upgrade gate trust.
+        # Forging the native runtime marker, which the next empty-runtime
+        # upgrade and the schema-upgrade gate trust.
         forged_runtime = helm(
-            "--set-json", 'commonAnnotations={"workflows.durable-workflow.dev/runtime":"native"}', values=PHP,
+            "--set-json", 'commonAnnotations={"workflows.durable-workflow.dev/runtime":"native"}',
         )
         self.assertNotEqual(forged_runtime.returncode, 0, forged_runtime.stdout[:200])
         self.assertIn("reserved key", forged_runtime.stderr)
@@ -396,11 +324,8 @@ class ReservedMetadataTest(unittest.TestCase):
             "--set-json", 'commonLabels={"tier":"core","app.kubernetes.io/name":"forged","app.kubernetes.io/component":"forged"}',
             "--set-json", 'server.podAnnotations={"pod":"server","checksum/config":"forged"}',
             "--set-json", 'server.podLabels={"lane":"api","app.kubernetes.io/component":"worker"}',
-            "--set-json", 'worker.podAnnotations={"pod":"worker"}',
-            "--set-json", 'scheduler.podLabels={"lane":"cron"}',
-            "--set-json", 'bootstrap.podAnnotations={"pod":"bootstrap"}',
         ]
-        for values in (NATIVE, PHP):
+        for values in (NATIVE,):
             with self.subTest(values=values.name):
                 resources = render_unique(*user, values=values)
                 server = named(resources, "Deployment", "-server")
@@ -417,28 +342,19 @@ class ReservedMetadataTest(unittest.TestCase):
                 self.assertEqual(template["labels"]["app.kubernetes.io/component"], "server")
                 self.assertEqual(template["annotations"]["pod"], "server")
                 self.assertNotEqual(template["annotations"]["checksum/config"], "forged")
-                if values == NATIVE:
-                    self.assertEqual(annotations["workflows.durable-workflow.dev/runtime"], "native")
-                else:
-                    self.assertNotIn("workflows.durable-workflow.dev/runtime", annotations)
-                    self.assertEqual(annotations["workflows.durable-workflow.dev/memo-payload-storage"], "dual-v1")
-                    migrate = named(resources, "Job", "-migrate")
-                    self.assertEqual(migrate["metadata"]["annotations"]["helm.sh/hook"], "pre-install,pre-upgrade")
-                    self.assertEqual(migrate["spec"]["template"]["metadata"]["annotations"], {"pod": "bootstrap"})
+                self.assertEqual(annotations["workflows.durable-workflow.dev/runtime"], "native")
 
 
 class UpgradeRuntimeSelectionTest(unittest.TestCase):
     """helm template cannot see live objects, so an upgrade without a runtime refuses."""
 
-    def test_an_upgrade_without_a_visible_native_release_must_choose(self):
+    def test_an_upgrade_without_a_visible_native_release_must_name_native(self):
         native_without_runtime = helm("--is-upgrade", "--set-string", "runtime=")
         self.assertNotEqual(native_without_runtime.returncode, 0)
-        self.assertIn("Set runtime=native or runtime=php explicitly", native_without_runtime.stderr)
+        self.assertIn("Set runtime=native explicitly once the release runs native", native_without_runtime.stderr)
 
-        for runtime, values in [("native", NATIVE), ("php", PHP)]:
-            with self.subTest(runtime=runtime):
-                result = helm("--is-upgrade", "--set-string", f"runtime={runtime}", values=values)
-                self.assertEqual(result.returncode, 0, result.stderr)
+        result = helm("--is-upgrade", "--set-string", "runtime=native")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

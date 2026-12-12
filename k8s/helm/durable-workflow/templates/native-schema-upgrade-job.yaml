@@ -11,7 +11,8 @@ Job; they use the manual path in the chart README.
 */ -}}
 {{- $native := default (dict) .Values.native }}
 {{- $upgrade := default (dict) (get $native "schemaUpgrade") }}
-{{- if and (include "durable-workflow.isNative" .) (get $upgrade "enabled") }}
+{{- if get $upgrade "enabled" }}
+{{- include "durable-workflow.validateRuntime" . }}
 {{- include "durable-workflow.validateNativeSchemaUpgradeAuthority" . }}
 {{- if .Release.IsUpgrade }}
 apiVersion: batch/v1

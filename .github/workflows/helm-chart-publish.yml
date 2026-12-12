@@ -131,8 +131,6 @@ jobs:
           kubectl apply -f scripts/helm-chart-kind-fixtures.yaml
           kubectl --namespace durable-workflow rollout status \
             deployment/durable-workflow-mysql --timeout=180s
-          kubectl --namespace durable-workflow rollout status \
-            deployment/durable-workflow-redis --timeout=120s
 
       - name: Verify anonymous OCI pull and clean-client install
         if: steps.image.outputs.chart_image_available == 'true'

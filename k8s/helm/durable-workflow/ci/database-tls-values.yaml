@@ -7,7 +7,5 @@ externalDatabase:
   tls:
     existingSecret: database-ca
     caKey: trusted.pem
-externalRedis:
-  host: redis.example.test
 auth:
   existingSecret: application-credentials

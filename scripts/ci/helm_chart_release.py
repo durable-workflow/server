@@ -268,8 +268,6 @@ def helm_value_arguments() -> list[str]:
         "--set-string",
         "externalDatabase.auth.password=not-a-secret",
         "--set-string",
-        "externalRedis.host=redis.example.invalid",
-        "--set-string",
         "auth.serverKey=base64:bm90LWEtc2VjcmV0",
         "--set-string",
         "auth.authToken=not-a-secret",
@@ -293,8 +291,6 @@ def helm_fixture_value_arguments() -> list[str]:
         "--set-string",
         "externalDatabase.auth.password=durable_workflow",
         "--set-string",
-        "externalRedis.host=redis.durable-workflow.svc.cluster.local",
-        "--set-string",
         "auth.serverKey=base64:bm90LWEtc2VjcmV0",
         "--set-string",
         "auth.authToken=not-a-secret",
@@ -308,8 +304,6 @@ def helm_fixture_value_arguments() -> list[str]:
         "server.replicaCount=1",
         "--set",
         "server.pdb.enabled=false",
-        "--set",
-        "worker.replicaCount=1",
     ]
 
 

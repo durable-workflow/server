@@ -30,7 +30,7 @@ chart MINOR bump and an entry below.
 
 1. Read this guide for every chart-version increment you are crossing
    (e.g. for a `0.1.0 → 0.3.0` upgrade, read `0.2.0` and `0.3.0`).
-2. Back up the workflow database (and in PHP mode snapshot Redis) if your
+2. Back up the workflow database if your
    operator recovery packet requires it (see
    [Operator Operating Envelope](https://durable-workflow.github.io/docs/2.0/operator-operating-envelope)).
 3. Render a diff before applying:
@@ -51,10 +51,7 @@ chart MINOR bump and an entry below.
      --namespace durable-workflow \
      --atomic --wait --timeout 10m
    ```
-   In PHP mode the default Helm hook order runs the bootstrap Job before the
-   new server/worker pods take traffic. With Argo CD or Flux, the chart's
-   sync-wave / depends-on annotations enforce the same ordering. In native
-   mode each pod checks its own schema at startup. A release with a schema
+   Each pod checks its own schema at startup. A release with a schema
    change also needs the [native schema upgrade](../README.md#native-schema-upgrades).
 5. After the rollout, confirm the engine view matches the operator view:
 
@@ -68,6 +65,60 @@ chart MINOR bump and an entry below.
    shape your previous release advertised.
 
 ## Per-version migration notes
+
+### Chart 6.0.0 / Server 3.53.0 (native)
+
+Chart 6.0.0 removes the PHP 2.x runtime. The chart now runs only the native
+Server, still [3.53.0](../../../../docs/releases/3.53.0.md), with the same
+database schema as chart 5.12.0. This is a major chart bump because values
+and rendered resources were removed
+([server#1721](https://github.com/durable-workflow/server/issues/1721)).
+
+**A release that already runs native** (its server Deployment carries the
+`workflows.durable-workflow.dev/runtime: native` annotation, which every
+chart 1.x–5.x native release writes) upgrades with no other step: remove
+`runtime` from your values or set it to `native`, then upgrade. An empty
+`runtime` still checks the live Deployment for that annotation, so a
+client-side dry run or a `helm template` render needs `runtime: native`.
+
+**A release that still runs PHP must move to native before it upgrades to
+6.0.0.** Chart 6.0.0 refuses to render for it:
+
+- `runtime: php` fails with `runtime php was removed in chart 6.0.0`.
+- An empty `runtime` fails on an upgrade whose live server Deployment has no
+  native runtime marker (`Release ... runs the PHP 2.x Server`).
+- An `image.tag` in the 2.x line fails with `selects the retired PHP 2.x
+  Server`.
+
+Stay on chart 5.x (5.12.0 is the last chart with `runtime: php`) and follow
+the [PHP-to-native migration guide](https://durable-workflow.github.io/docs/2.0/polyglot/server):
+take the PHP database over with the backup-first
+[native takeover runbook](../../../../docs/rust-server-upgrade-takeover.md),
+using the steps under "Existing PHP installations that move to native" in
+[Chart 1.0.0](#chart-100--server-301-native), then set `runtime: native` and
+upgrade the native release through each later schema step listed here. Once
+the release runs native on chart 5.x, upgrade to 6.0.0 as above. There is no
+PHP rollback after the takeover.
+
+**Removed values.** These now render nothing; remove them from your values
+files: `externalRedis`, `worker`, `scheduler`, `bootstrap`, `flux`,
+`argocd.bootstrapWave`, `image.memoPayloadStorage`, `config.appName`,
+`config.appEnv`, `config.appDebug`, `config.appVersion`,
+`config.auth.backwardCompatible`, `config.metrics` and `server.livenessProbe`
+(native liveness is `native.livenessProbe`). `auth.principalTokens` still
+refuses to render, as in native mode before. `config.extraEnv` no longer
+defaults `LOG_CHANNEL`, which the native Server ignores.
+
+**Removed resources.** The chart no longer renders the PHP worker
+Deployment, HPA and PodDisruptionBudget, the scheduler CronJob, the
+`*-migrate` bootstrap Job, or the Redis Secret. A
+native release never had them, so its rendered manifests do not change
+beyond the chart version labels.
+
+**Examples.** `examples/values-dev.yaml` (PHP) is removed; use
+`examples/values-native-dev.yaml`. The production and External Secrets
+Operator examples now run native, with `DW_AUTH_TOKEN` in the app Secret and
+a ReadWriteMany payload claim for more than one replica.
 
 ### Chart 5.12.0 / Server 3.53.0 (native)
 

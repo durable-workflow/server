@@ -201,16 +201,9 @@ const consumers = [
     },
   },
   // The chart default and its README name the image the chart packages.
-  // The PHP-mode examples and CI fixtures pin the frozen PHP release.
   ...[
     ['k8s/helm/durable-workflow/values.yaml', 'chartAppVersion'],
     ['k8s/helm/durable-workflow/README.md', 'chartAppVersion'],
-    ['k8s/helm/examples/values-dev.yaml', 'serverVersion'],
-    ['k8s/helm/examples/values-external-secrets-operator.yaml', 'serverVersion'],
-    ['k8s/helm/examples/values-production-existing-secrets.yaml', 'serverVersion'],
-    ['k8s/helm/durable-workflow/ci/existing-secrets-values.yaml', 'serverVersion'],
-    ['k8s/helm/durable-workflow/ci/inline-secrets-values.yaml', 'serverVersion'],
-    ['k8s/helm/durable-workflow/ci/ingress-and-hpa-values.yaml', 'serverVersion'],
   ].map(([path, version]) => ({
     path,
     render(source, release) {
@@ -224,19 +217,6 @@ const consumers = [
       );
     },
   })),
-  {
-    path: 'k8s/helm/durable-workflow/templates/_helpers.tpl',
-    render(source, release) {
-      return replaceExactly(
-        source,
-        new RegExp(`(docker\\.io/durableworkflow/server:)${serverVersion}`),
-        (_match, prefix) => `${prefix}${release.serverVersion}`,
-        1,
-        this.path,
-        'recognized official Server image',
-      );
-    },
-  },
 ];
 
 export const generatedConsumerPaths = Object.freeze(consumers.map(({path}) => path));
