@@ -574,6 +574,7 @@ fn native_only(name: &str) -> bool {
             | "DW_WORKFLOW_TURN_ENROLLMENT" | "DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING"
             | "DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED" | "DW_AVRO_JSON_SIGNAL_INPUT_ENABLED"
             | "DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED" | "DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED"
+            | "DW_ACTIVITY_FAILURE_CAUSES_ENABLED" | "DW_V2_WORKFLOW_TASK_LOST_LEASE_ATTENTION_THRESHOLD"
     )
         || ["DW_RUST_UPGRADE_QUEUE_", "DW_SCHEMA_TEST_", "DW_TAKEOVER_TEST_", "DW_TEST_"]
             .iter()
@@ -959,6 +960,8 @@ mod tests {
             ("DW_AVRO_JSON_SIGNAL_INPUT_ENABLED", "1"),
             ("DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED", "1"),
             ("DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED", "1"),
+            ("DW_ACTIVITY_FAILURE_CAUSES_ENABLED", "1"),
+            ("DW_V2_WORKFLOW_TASK_LOST_LEASE_ATTENTION_THRESHOLD", "3"),
             ("DW_BIND_ADDRESS", "0.0.0.0:8080"),
         ];
         let report = audit(&environment(&shipped));
@@ -1289,6 +1292,47 @@ mod tests {
         visit(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")), &mut found);
         // The disposition line names the variable and its legacy alias.
         assert_eq!(found, ["config_audit.rs 2"]);
+    }
+
+    /// Every `DW_*` name native reads must pass the audit, or
+    /// `DW_ENV_AUDIT_STRICT=1` refuses startup when an operator sets it.
+    /// `DW_ACTIVITY_FAILURE_CAUSES_ENABLED` shipped unlisted (#1477).
+    #[test]
+    fn every_name_native_reads_passes_strict_audit() {
+        fn visit(dir: &std::path::Path, names: &mut std::collections::BTreeSet<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    visit(&path, names);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    for call in ["var(\"", "var_os(\""] {
+                        for rest in source.split(call).skip(1) {
+                            let name: String = rest
+                                .chars()
+                                .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
+                                .collect();
+                            if name.starts_with("DW_") && rest[name.len()..].starts_with('"') {
+                                names.insert(name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut names = std::collections::BTreeSet::new();
+        visit(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")), &mut names);
+        assert!(names.contains("DW_ACTIVITY_FAILURE_CAUSES_ENABLED"), "scan found {names:?}");
+        // Read only by test code, never by a running server.
+        const TEST_ONLY: [&str; 2] = [
+            "DW_JSON_TEXT_TIMING_ROWS",      // runtime/mysql.rs tests (#1016 timing gate)
+            "DW_NATIVE_CODEC_PROOF_FIXTURE", // runtime/codec_regression_tests.rs
+        ];
+        let mut values: Vec<(&str, &str)> =
+            names.iter().map(String::as_str).filter(|name| !TEST_ONLY.contains(name)).map(|name| (name, "")).collect();
+        values.push(("DW_ENV_AUDIT_STRICT", "1"));
+        let report = audit(&environment(&values));
+        assert_eq!(report.warnings, Vec::<String>::new());
     }
 
     #[test]
