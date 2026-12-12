@@ -1809,7 +1809,6 @@ def xargs_docker_cleanup_is_scoped(
 
 
 def command_arguments_are_modeled(
-    root: Path,
     program: str,
     tokens: list[str],
     raw_arguments: str,
@@ -2200,7 +2199,6 @@ def unclassified_dynamic_invocations(
                 if normalized_program in SHELL_GRAMMAR_WORDS:
                     continue
                 if command_arguments_are_modeled(
-                    root,
                     normalized_program,
                     tokens,
                     raw_arguments,
