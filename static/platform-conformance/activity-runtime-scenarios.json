@@ -175,6 +175,25 @@
       "runner-gap",
       "stale-artifact",
       "pipeline-churn"
+    ],
+    "runner_repository": "durable-workflow/.github",
+    "runner_path": "conformance/polyglot/scripts/sdk-activity-recovery.sh",
+    "runner_command": "conformance/polyglot/scripts/sdk-activity-recovery.sh",
+    "native_runners": [
+      {
+        "repository": "durable-workflow/.github",
+        "path": "conformance/polyglot/scripts/sdk-activity-recovery.sh",
+        "command": "conformance/polyglot/scripts/sdk-activity-recovery.sh",
+        "workflow": ".github/workflows/sdk-activity-recovery.yml",
+        "covers": "retry, worker SIGKILL, total deadline, retry exhaustion and progress heartbeat in all nine PHP/Python/Rust workflow/activity directions"
+      },
+      {
+        "repository": "durable-workflow/.github",
+        "path": "conformance/polyglot/scripts/polyglot.sh",
+        "command": "conformance/polyglot/scripts/polyglot.sh",
+        "workflow": ".github/workflows/polyglot-validation.yml",
+        "covers": "successful remote activities in the full PHP/Python/Rust matrix"
+      }
     ]
   },
   "scenario_requirements": {

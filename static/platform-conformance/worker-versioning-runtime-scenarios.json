@@ -195,8 +195,8 @@
     "status": "required_for_passing_worker_versioning_conformance",
     "must_execute_against_published_artifacts": true,
     "must_record_runner_blocked_false_for_product_evidence": true,
-    "runner_path": "scripts/conformance/worker-versioning-published-artifacts.sh",
-    "runner_command": "scripts/conformance/worker-versioning-published-artifacts.sh --result-dir <result-dir>",
+    "runner_path": "scripts/conformance/worker-versioning-rust-host-published-artifacts.sh",
+    "runner_command": "scripts/conformance/worker-versioning-rust-host-published-artifacts.sh --result-dir <result-dir>",
     "result_files": [
       "published-artifacts.json",
       "worker-versioning-result.json",
@@ -238,7 +238,24 @@
       "cross_language_php_python_delivery_counts",
       "history_and_visibility_pin_capture",
       "published_waterline_worker_workflow_view_capture"
-    ]
+    ],
+    "retired_runner": {
+      "repository": "durable-workflow/server",
+      "runner_path": "scripts/conformance/worker-versioning-published-artifacts.sh",
+      "runner_command": "scripts/conformance/worker-versioning-published-artifacts.sh --result-dir <result-dir>",
+      "retired_by": "durable-workflow/server#1727"
+    },
+    "runner_repository": "durable-workflow/server",
+    "native_runners": [
+      {
+        "repository": "durable-workflow/server",
+        "path": "scripts/conformance/worker-versioning-rust-host-published-artifacts.sh",
+        "command": "scripts/conformance/worker-versioning-rust-host-published-artifacts.sh --result-dir <result-dir>",
+        "workflow": ".github/workflows/published-rust-worker-versioning.yml",
+        "covers": "Rust SDK build-ID registration, pinning, promotion, incompatible refusal and cold replay, plus Rust/PHP and Rust/Python build cohorts"
+      }
+    ],
+    "result_files_describe": "retired_runner"
   },
   "scenarios": [
     {

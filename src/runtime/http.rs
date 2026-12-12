@@ -1483,7 +1483,8 @@ async fn cluster(
         .expect("valid bundled carrier auth composition contract");
     // Published PHP's `PrincipalAttributionContract::manifest()`, identical in
     // Server 2.5.14, 2.10.0 and 2.11.0. Native records the authenticated
-    // principal as it describes.
+    // principal as it describes. Its `host_runner_contract` names the native
+    // runners; the PHP-stack runner it named was retired in server#1727.
     let principal_attribution: Value =
         serde_json::from_str(include_str!("principal-attribution-contract.v2.json"))
             .expect("valid bundled principal attribution contract");
