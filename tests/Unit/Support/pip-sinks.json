@@ -113,7 +113,7 @@
         {
           "type": "bootstrap",
           "line": "uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust",
-          "distance": 29
+          "distance": 27
         }
       ]
     },
@@ -506,19 +506,6 @@
           "type": "bootstrap",
           "line": "if ! sh \"$script_dir/../ci/bootstrap-patched-pip.sh\" \"$venv_python\" >> \"$result_dir/python-sdk-pip-version.log\" 2>&1; then",
           "distance": 7
-        }
-      ]
-    },
-    {
-      "path": "scripts/perf/run-namespace-isolation.sh",
-      "line": "\"$VENV/bin/pip\" install --quiet --disable-pip-version-check \"durable-workflow==$SDK_VERSION\"",
-      "count": 1,
-      "confinement": "Runs only after scripts/ci/bootstrap-patched-pip.sh succeeded on the same venv interpreter $VENV (set -e).",
-      "guards": [
-        {
-          "type": "bootstrap",
-          "line": "sh \"$ROOT_DIR/scripts/ci/bootstrap-patched-pip.sh\" \"$VENV/bin/python\"",
-          "distance": 1
         }
       ]
     },

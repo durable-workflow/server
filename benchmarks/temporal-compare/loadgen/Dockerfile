@@ -10,6 +10,6 @@ ENV UV_COMPILE_BYTECODE=1 \
 WORKDIR /app/scripts/perf
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
-COPY --chmod=0644 server_soak.py temporal_compare.py ./
+COPY --chmod=0644 perf_common.py temporal_compare.py ./
 USER 1000:1000
 ENTRYPOINT ["/opt/venv/bin/python", "/app/scripts/perf/temporal_compare.py"]

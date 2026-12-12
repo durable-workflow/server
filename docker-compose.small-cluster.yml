@@ -1,137 +1,129 @@
 name: durable-workflow-server-small-cluster
 
-x-server-image: &server-image ${DW_SMALL_CLUSTER_IMAGE:?Set the PHP Server image used by the small-cluster smoke}
+# Two Native Server replicas on one external MySQL or PostgreSQL database
+# behind a stateless load balancer. Each replica runs the API and maintenance
+# in one process, so the cluster has no Redis, queue worker, scheduler or
+# bootstrap job. schema-plan prepares the schema once before either replica
+# starts; on MySQL, schema-install applies any staged checkpoint DDL as the
+# database administrator, as in docker-compose.published.yml.
+#
+# scripts/smoke-small-cluster.sh runs this file once per database profile
+# (mysql, pgsql). Its rolling mode starts both replicas on
+# DW_SMALL_CLUSTER_PREDECESSOR_IMAGE and replaces them one at a time.
+x-server-image: &server-image ${DW_SMALL_CLUSTER_IMAGE:?Set the Native Server image the small-cluster smoke runs}
 
-x-server-environment: &server-environment
-  APP_NAME: "Durable Workflow Server"
-  APP_ENV: testing
-  APP_VERSION: ${APP_VERSION:-2.11.8}
-  APP_DEBUG: "false"
-  DW_SERVER_KEY: ${DW_SERVER_KEY:-base64:5Zt4nUhlCm3DD0nLXZJQdHiwPfb56yGo9gNV/g3jYbY=}
+x-server-database: &server-database
   DB_CONNECTION: ${DW_SMALL_CLUSTER_DB:-mysql}
   DB_HOST: ${DW_SMALL_CLUSTER_DB_HOST:-mysql}
   DB_PORT: ${DW_SMALL_CLUSTER_DB_PORT:-3306}
   DB_DATABASE: ${DB_DATABASE:-durable_workflow}
   DB_USERNAME: ${DB_USERNAME:-workflow}
   DB_PASSWORD: ${DB_PASSWORD:-workflow}
-  REDIS_HOST: redis
-  QUEUE_CONNECTION: redis
-  CACHE_STORE: redis
+
+x-server-environment: &server-environment
+  <<: *server-database
+  DW_SERVER_KEY: ${DW_SERVER_KEY:-base64:5Zt4nUhlCm3DD0nLXZJQdHiwPfb56yGo9gNV/g3jYbY=}
   DW_AUTH_DRIVER: token
   DW_AUTH_TOKEN: ${DW_AUTH_TOKEN:-small-cluster-token}
-  DW_PRINCIPAL_TOKENS: ${DW_PRINCIPAL_TOKENS:-${WORKFLOW_SERVER_PRINCIPAL_TOKENS:-}}
-  DW_RUNTIME_CREDENTIALS_ENABLED: ${DW_RUNTIME_CREDENTIALS_ENABLED:-${WORKFLOW_SERVER_RUNTIME_CREDENTIALS_ENABLED:-false}}
-  DW_AUTH_BACKWARD_COMPATIBLE: "true"
-  DW_EXTERNAL_PAYLOAD_S3_ACCESS_KEY_ID: ${DW_EXTERNAL_PAYLOAD_S3_ACCESS_KEY_ID:-}
-  DW_EXTERNAL_PAYLOAD_S3_SECRET_ACCESS_KEY: ${DW_EXTERNAL_PAYLOAD_S3_SECRET_ACCESS_KEY:-}
-  DW_EXTERNAL_PAYLOAD_S3_SESSION_TOKEN: ${DW_EXTERNAL_PAYLOAD_S3_SESSION_TOKEN:-}
-  DW_EXTERNAL_PAYLOAD_S3_REGION: ${DW_EXTERNAL_PAYLOAD_S3_REGION:-us-east-1}
-  DW_EXTERNAL_PAYLOAD_S3_BUCKET: ${DW_EXTERNAL_PAYLOAD_S3_BUCKET:-}
-  DW_EXTERNAL_PAYLOAD_S3_ENDPOINT: ${DW_EXTERNAL_PAYLOAD_S3_ENDPOINT:-}
-  DW_EXTERNAL_PAYLOAD_S3_USE_PATH_STYLE_ENDPOINT: ${DW_EXTERNAL_PAYLOAD_S3_USE_PATH_STYLE_ENDPOINT:-false}
   DW_WORKER_POLL_TIMEOUT: "1"
-  DW_WORKER_POLL_INTERVAL_MS: "100"
   DW_ENV_AUDIT_STRICT: "1"
 
+# The image has no curl; bash's /dev/tcp reads /api/ready.
+x-server-healthcheck: &server-healthcheck
+  test:
+    - CMD
+    - bash
+    - -c
+    - >-
+      exec 3<>/dev/tcp/127.0.0.1/8080 &&
+      printf 'GET /api/ready HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3 &&
+      head -n 1 <&3 | grep -q ' 200 '
+  interval: 2s
+  timeout: 2s
+  retries: 60
+
+x-server-dependencies: &server-dependencies
+  schema-plan:
+    condition: service_completed_successfully
+  schema-install:
+    condition: service_completed_successfully
+    required: false
+
 services:
-  bootstrap:
-    image: *server-image
-    command: ["server-bootstrap"]
-    healthcheck:
-      disable: true
-    environment:
-      <<: *server-environment
-      DW_SERVER_ID: bootstrap
+  schema-plan:
+    image: ${DW_SMALL_CLUSTER_SCHEMA_IMAGE:-${DW_SMALL_CLUSTER_PREDECESSOR_IMAGE:-${DW_SMALL_CLUSTER_IMAGE:?Set the Native Server image the small-cluster smoke runs}}}
+    environment: *server-database
     depends_on:
-      redis:
+      mysql:
         condition: service_healthy
+        required: false
+      pgsql:
+        condition: service_healthy
+        required: false
+    volumes:
+      - schema_plan:/app/storage
+    entrypoint: [bash, -ec]
+    command:
+      - |
+        umask 077
+        plan=/app/storage/checkpoint.sql
+        errors=/app/storage/bootstrap.stderr
+        : > "$$plan"
+        if durable-workflow-server schema-bootstrap 2>"$$errors"; then
+          exit 0
+        fi
+        if grep -Fxq native_child_checkpoint_trigger_privilege_required "$$errors"; then
+          durable-workflow-server schema-checkpoint-ddl >"$$plan"
+        else
+          cat "$$errors" >&2
+          exit 1
+        fi
+
+  schema-install:
+    image: ${DW_SMALL_CLUSTER_MYSQL_IMAGE:-mysql@sha256:62fb722c78b24245ddff1796a0fcee4a49cc5b87e0aaaf20c92d1da9e0a2497b}
+    profiles: ["mysql"]
+    user: "1000:1000"
+    network_mode: service:mysql
+    depends_on:
+      schema-plan:
+        condition: service_completed_successfully
+    environment:
+      MYSQL_PWD: ${DB_ROOT_PASSWORD:-root}
+    volumes:
+      - schema_plan:/plan:ro
+    entrypoint: [sh, -ec]
+    command:
+      - |
+        if [ -s /plan/checkpoint.sql ]; then
+          mysql --protocol=TCP --host=127.0.0.1 --user=root --batch < /plan/checkpoint.sql
+        fi
 
   server-a:
-    image: *server-image
+    image: ${DW_SMALL_CLUSTER_SERVER_A_IMAGE:-${DW_SMALL_CLUSTER_IMAGE:?Set the Native Server image the small-cluster smoke runs}}
     ports:
       - "${DW_SMALL_CLUSTER_SERVER_A_PORT:-18084}:8080"
     environment:
       <<: *server-environment
       DW_SERVER_ID: server-a
-      DW_SERVER_TOPOLOGY_SHAPE: standalone_server
-      DW_SERVER_PROCESS_CLASS: server_http_node
-    depends_on:
-      bootstrap:
-        condition: service_completed_successfully
-      redis:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/api/ready"]
-      interval: 10s
-      timeout: 5s
-      retries: 6
+    volumes:
+      - server_storage:/app/storage
+    depends_on: *server-dependencies
+    healthcheck: *server-healthcheck
 
   server-b:
-    image: *server-image
+    image: ${DW_SMALL_CLUSTER_SERVER_B_IMAGE:-${DW_SMALL_CLUSTER_IMAGE:?Set the Native Server image the small-cluster smoke runs}}
     ports:
       - "${DW_SMALL_CLUSTER_SERVER_B_PORT:-18085}:8080"
     environment:
       <<: *server-environment
       DW_SERVER_ID: server-b
-      DW_SERVER_TOPOLOGY_SHAPE: standalone_server
-      DW_SERVER_PROCESS_CLASS: server_http_node
-    depends_on:
-      bootstrap:
-        condition: service_completed_successfully
-      redis:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/api/ready"]
-      interval: 10s
-      timeout: 5s
-      retries: 6
-
-  queue-worker:
-    image: *server-image
-    command: ["php", "artisan", "queue:work", "redis", "--sleep=1", "--tries=3", "--max-time=3600"]
-    healthcheck:
-      test: ["CMD", "server-process-healthcheck", "worker"]
-      interval: 5s
-      timeout: 3s
-      retries: 3
-      start_period: 5s
-    restart: unless-stopped
-    environment:
-      <<: *server-environment
-      DW_SERVER_ID: queue-worker
-      DW_SERVER_TOPOLOGY_SHAPE: standalone_server
-      DW_SERVER_PROCESS_CLASS: worker_node
-    depends_on:
-      bootstrap:
-        condition: service_completed_successfully
-      redis:
-        condition: service_healthy
-
-  scheduler:
-    image: *server-image
-    init: true
-    # Include an unscoped repair pass for remote SDK task queues.
-    command: >-
-      sh -c 'while true; do php artisan schedule:evaluate --limit=100 --json; if [ "$$DW_V2_MATCHING_ROLE_QUEUE_WAKE" != "false" ] && [ "$$DW_V2_MATCHING_ROLE_QUEUE_WAKE" != "0" ]; then php artisan workflow:v2:repair-pass --json; fi; php artisan activity:timeout-enforce --limit=100; php artisan external-payloads:cleanup --limit=100 --json; php artisan history:prune --limit=100; sleep 10; done'
-    healthcheck:
-      test: ["CMD", "server-process-healthcheck", "scheduler"]
-      interval: 5s
-      timeout: 3s
-      retries: 3
-      start_period: 5s
-    environment:
-      <<: *server-environment
-      DW_SERVER_ID: scheduler
-      DW_SERVER_TOPOLOGY_SHAPE: standalone_server
-      DW_SERVER_PROCESS_CLASS: scheduler_node
-    depends_on:
-      bootstrap:
-        condition: service_completed_successfully
-      redis:
-        condition: service_healthy
+    volumes:
+      - server_storage:/app/storage
+    depends_on: *server-dependencies
+    healthcheck: *server-healthcheck
 
   load-balancer:
-    image: nginx:1.27-alpine
+    image: ${DW_SMALL_CLUSTER_NGINX_IMAGE:-nginx@sha256:4ff102c5d78d254a6f0da062b3cf39eaf07f01eec0927fd21e219d0af8bc0591}
     ports:
       - "${DW_SMALL_CLUSTER_LB_PORT:-18086}:8080"
     command:
@@ -139,9 +131,14 @@ services:
       - -ec
       - |
         cat >/etc/nginx/conf.d/default.conf <<'NGINX'
+        # Re-resolve the replicas so a replaced container's new address is
+        # picked up during a rolling replacement.
+        resolver 127.0.0.11 valid=1s ipv6=off;
+
         upstream durable_workflow_api {
-          server server-a:8080;
-          server server-b:8080;
+          zone durable_workflow_api 64k;
+          server server-a:8080 max_fails=1 fail_timeout=2s resolve;
+          server server-b:8080 max_fails=1 fail_timeout=2s resolve;
         }
 
         server {
@@ -149,6 +146,10 @@ services:
 
           location / {
             proxy_http_version 1.1;
+            proxy_connect_timeout 1s;
+            proxy_read_timeout 65s;
+            proxy_next_upstream error timeout http_502 http_503 http_504;
+            proxy_next_upstream_tries 2;
             proxy_set_header Host $$host;
             proxy_set_header X-Forwarded-For $$proxy_add_x_forwarded_for;
             proxy_pass http://durable_workflow_api;
@@ -163,7 +164,7 @@ services:
         condition: service_healthy
 
   mysql:
-    image: mysql:${MYSQL_VERSION:-8.0}
+    image: ${DW_SMALL_CLUSTER_MYSQL_IMAGE:-mysql@sha256:62fb722c78b24245ddff1796a0fcee4a49cc5b87e0aaaf20c92d1da9e0a2497b}
     profiles: ["mysql"]
     environment:
       MYSQL_DATABASE: ${DB_DATABASE:-durable_workflow}
@@ -171,13 +172,13 @@ services:
       MYSQL_PASSWORD: ${DB_PASSWORD:-workflow}
       MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-root}
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
-      interval: 5s
-      timeout: 3s
-      retries: 30
+      test: ["CMD", "mysqladmin", "ping", "--protocol=TCP", "-h", "127.0.0.1"]
+      interval: 2s
+      timeout: 2s
+      retries: 90
 
   pgsql:
-    image: postgres:${POSTGRES_VERSION:-16-alpine}
+    image: ${DW_SMALL_CLUSTER_POSTGRES_IMAGE:-postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826}
     profiles: ["pgsql"]
     environment:
       POSTGRES_DB: ${DB_DATABASE:-durable_workflow}
@@ -185,14 +186,10 @@ services:
       POSTGRES_PASSWORD: ${DB_PASSWORD:-workflow}
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
-      interval: 5s
-      timeout: 3s
-      retries: 30
+      interval: 2s
+      timeout: 2s
+      retries: 60
 
-  redis:
-    image: redis:${REDIS_VERSION:-7-alpine}
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
+volumes:
+  schema_plan:
+  server_storage:

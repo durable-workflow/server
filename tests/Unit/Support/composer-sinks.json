@@ -70,7 +70,7 @@
       ]
     },
     {
-      "path": "benchmarks/server-port/continuation-v2/Dockerfile",
+      "path": "benchmarks/continuation-v2/Dockerfile",
       "line": "FROM composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee",
       "count": 1,
       "confinement": "Pinned Composer 2.10.3 image; PinnedComposerImageTest checks its CA store.",
@@ -83,7 +83,7 @@
       ]
     },
     {
-      "path": "benchmarks/server-port/continuation-v2/Dockerfile",
+      "path": "benchmarks/continuation-v2/Dockerfile",
       "line": "RUN composer install --no-dev --no-plugins --no-scripts --no-interaction --prefer-dist --no-progress",
       "count": 1,
       "confinement": "Runs in the pinned Composer 2.10.3 build stage; PinnedComposerImageTest checks its CA store.",
@@ -92,28 +92,6 @@
           "type": "pinned-stage",
           "line": "FROM composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee",
           "distance": 5
-        }
-      ]
-    },
-    {
-      "path": "benchmarks/server-port/small-host/README.md",
-      "line": "bash scripts/ci/run-composer.sh --rm -v \"$DW_PORT_SDK_ROOT:/app\" -w /app -- \\",
-      "count": 1,
-      "confinement": "Documentation of the run-composer.sh recipe.",
-      "guards": [
-        {
-          "type": "documentation"
-        }
-      ]
-    },
-    {
-      "path": "benchmarks/server-port/v1/README.md",
-      "line": "bash scripts/ci/run-composer.sh --rm -v \"$PWD:/source\" -w /source -- \\",
-      "count": 1,
-      "confinement": "Documentation of the run-composer.sh recipe.",
-      "guards": [
-        {
-          "type": "documentation"
         }
       ]
     },
@@ -1069,58 +1047,6 @@
           "type": "trust-guard",
           "line": "if ! sh \"$script_dir/../ci/composer-trust-guard.sh\" > \"$result_dir/operator-composer-trust.log\" 2>&1; then",
           "distance": 180
-        }
-      ]
-    },
-    {
-      "path": "scripts/perf/Dockerfile.sdk",
-      "line": "FROM composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee AS dependencies",
-      "count": 1,
-      "confinement": "Pinned Composer 2.10.3 image; PinnedComposerImageTest checks its CA store.",
-      "guards": [
-        {
-          "type": "pinned-reference",
-          "line": null,
-          "distance": null
-        }
-      ]
-    },
-    {
-      "path": "scripts/perf/Dockerfile.sdk",
-      "line": "RUN composer install --no-dev --no-interaction --no-progress --prefer-dist",
-      "count": 1,
-      "confinement": "Runs in the pinned Composer 2.10.3 build stage; PinnedComposerImageTest checks its CA store.",
-      "guards": [
-        {
-          "type": "pinned-stage",
-          "line": "FROM composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee AS dependencies",
-          "distance": 3
-        }
-      ]
-    },
-    {
-      "path": "scripts/perf/Dockerfile.sdk-current-experiment",
-      "line": "FROM composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee AS dependencies",
-      "count": 1,
-      "confinement": "Pinned Composer 2.10.3 image; PinnedComposerImageTest checks its CA store.",
-      "guards": [
-        {
-          "type": "pinned-reference",
-          "line": null,
-          "distance": null
-        }
-      ]
-    },
-    {
-      "path": "scripts/perf/Dockerfile.sdk-current-experiment",
-      "line": "RUN composer require 'durable-workflow/sdk:2.1.1' \\",
-      "count": 1,
-      "confinement": "Runs in the pinned Composer 2.10.3 build stage; PinnedComposerImageTest checks its CA store.",
-      "guards": [
-        {
-          "type": "pinned-stage",
-          "line": "FROM composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee AS dependencies",
-          "distance": 3
         }
       ]
     },
