@@ -82,6 +82,42 @@ class WorkerProtocolOpenApiContractTest extends TestCase
         }
     }
 
+    public function test_activity_failure_cause_chain_descriptor_is_optional_and_exact(): void
+    {
+        $root = dirname(__DIR__, 2).'/resources/platform-protocol-specs/';
+        $descriptor = (object) [
+            'version' => 1, 'max_causes' => 8, 'max_encoded_bytes' => 16384,
+            'max_type_bytes' => 128, 'max_message_bytes' => 2048,
+        ];
+        $cluster = json_decode(file_get_contents($root.'cluster-info-envelope.schema.json'), true, flags: JSON_THROW_ON_ERROR);
+        $capabilities = $cluster['properties']['worker_protocol']['properties']['server_capabilities'];
+        $this->assertNotContains('activity_failure_cause_chain', $capabilities['required'] ?? [], 'A disabled instance omits the member.');
+        $pointers = [
+            'cluster-info-envelope.schema.json' => '#/properties/worker_protocol/properties/server_capabilities/properties/activity_failure_cause_chain',
+            'worker-protocol-api.openapi.yaml' => '#/components/schemas/ActivityFailureCauseChainCapability',
+        ];
+        foreach ($pointers as $file => $pointer) {
+            $schema = OpenApiSchema::fromFile($root.$file);
+            $schema->assertReferenceMatches($pointer, $descriptor);
+            $invalid = [
+                'unknown version' => (object) array_merge((array) $descriptor, ['version' => 2]),
+                'string version' => (object) array_merge((array) $descriptor, ['version' => '1']),
+                'larger list' => (object) array_merge((array) $descriptor, ['max_causes' => 9]),
+                'missing bound' => (object) ['version' => 1, 'max_causes' => 8],
+                'extra member' => (object) array_merge((array) $descriptor, ['supported' => true]),
+                'boolean flag' => true,
+            ];
+            foreach ($invalid as $case => $value) {
+                try {
+                    $schema->assertReferenceMatches($pointer, $value);
+                    $this->fail('Invalid cause chain descriptor accepted: '.$file.' '.$case);
+                } catch (AssertionFailedError $error) {
+                    $this->assertStringNotContainsString('Invalid cause chain descriptor accepted:', $error->getMessage());
+                }
+            }
+        }
+    }
+
     public function test_registration_accepts_workflow_command_declarations_and_legacy_omission(): void
     {
         $schema = OpenApiSchema::fromFile(dirname(__DIR__, 2).'/resources/platform-protocol-specs/worker-protocol-api.openapi.yaml');

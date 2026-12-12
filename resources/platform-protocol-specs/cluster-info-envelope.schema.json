@@ -363,6 +363,19 @@
             },
             "local_activities": {
               "$ref": "./local-activity-runtime.schema.json#/$defs/localActivityRuntimeContract"
+            },
+            "activity_failure_cause_chain": {
+              "type": "object",
+              "description": "Optional. Native admits a v1 failure.causes list on POST /api/worker/activity-tasks/{taskId}/fail with these bounds. Absent, malformed or an unknown version means unavailable: send no list. Workflow workers that can read a retained list register the flat capability activity_failure_cause_chain_reader.",
+              "additionalProperties": false,
+              "required": ["version", "max_causes", "max_encoded_bytes", "max_type_bytes", "max_message_bytes"],
+              "properties": {
+                "version": {"type": "integer", "const": 1},
+                "max_causes": {"type": "integer", "const": 8},
+                "max_encoded_bytes": {"type": "integer", "const": 16384},
+                "max_type_bytes": {"type": "integer", "const": 128},
+                "max_message_bytes": {"type": "integer", "const": 2048}
+              }
             }
           }
         }

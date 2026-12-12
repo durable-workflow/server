@@ -334,6 +334,11 @@ fn avro_json_signal_with_start_input(value: Option<&str>) -> Result<bool, &'stat
         .map_err(|_| "DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED must be true, false, 1 or 0")
 }
 
+fn activity_failure_causes(value: Option<&str>) -> Result<bool, &'static str> {
+    avro_json_activity_arguments(value)
+        .map_err(|_| "DW_ACTIVITY_FAILURE_CAUSES_ENABLED must be true, false, 1 or 0")
+}
+
 /// The contract audit refuses unqualified auth providers, principal tokens,
 /// forwarded attribution and disabled backward compatibility. Only the token
 /// and none drivers are qualified.
@@ -820,6 +825,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
             return Err("DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED must be text".into());
         }
     };
+    let activity_failure_causes = match env::var("DW_ACTIVITY_FAILURE_CAUSES_ENABLED") {
+        Ok(value) => activity_failure_causes(Some(&value))?,
+        Err(env::VarError::NotPresent) => false,
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err("DW_ACTIVITY_FAILURE_CAUSES_ENABLED must be text".into());
+        }
+    };
     // Every authentication setting is read before storage is selected, so an
     // unreadable value is refused as authentication configuration.
     let (anonymous, runtime_credentials) = (anonymous_driver()?, runtime_credentials_enabled()?);
@@ -905,6 +917,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .with_avro_json_signal_input(avro_json_signal_input)
         .with_avro_json_selected_run_signal_input(avro_json_selected_run_signal_input)
         .with_avro_json_signal_with_start_input(avro_json_signal_with_start_input)
+        .with_activity_failure_causes(activity_failure_causes)
         .with_observability_context(matches!(env::var("DW_OBSERVABILITY_CONTEXT_ENABLED").as_deref(), Ok("1" | "true")));
     let runtime = if grouped_authoring {
         runtime.with_group_input_rollout()
@@ -972,6 +985,20 @@ mod startup_tests {
         }
         assert!(avro_json_activity_arguments(Some("on")).is_err());
         assert!(avro_json_activity_arguments(Some("")).is_err());
+    }
+
+    #[test]
+    fn activity_failure_causes_default_off_and_require_an_explicit_setting() {
+        assert!(!activity_failure_causes(None).unwrap());
+        for (value, enabled) in [("true", true), ("1", true), ("false", false), ("0", false), (" true ", true)] {
+            assert_eq!(activity_failure_causes(Some(value)).unwrap(), enabled);
+        }
+        for invalid in ["on", "", "yes", "TRUE"] {
+            assert_eq!(
+                activity_failure_causes(Some(invalid)),
+                Err("DW_ACTIVITY_FAILURE_CAUSES_ENABLED must be true, false, 1 or 0"),
+            );
+        }
     }
 
     #[test]

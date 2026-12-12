@@ -24,6 +24,23 @@ pub(super) const MAX_MESSAGE_BYTES: usize = 2_048;
 /// The events that retain an admitted chain at `payload.exception.causes`.
 pub(super) const EVENTS: [&str; 2] = ["ActivityRetryScheduled", "ActivityFailed"];
 
+/// The `worker_protocol.server_capabilities` member that tells a producer
+/// it may send a v1 list. Advertised only while admission is on.
+pub(super) const CAPABILITY: &str = "activity_failure_cause_chain";
+
+/// The agreed v1 discovery descriptor: the version and the bounds.
+pub(super) fn descriptor() -> Value {
+    json!({"version": 1, "max_causes": MAX_CAUSES, "max_encoded_bytes": MAX_ENCODED_BYTES,
+        "max_type_bytes": MAX_TYPE_BYTES, "max_message_bytes": MAX_MESSAGE_BYTES})
+}
+
+/// Adds the descriptor to `capabilities` when the runtime admits lists.
+pub(super) fn advertise(runtime: &super::execution::Runtime, capabilities: &mut Value) {
+    if runtime.activity_failure_causes_enabled() {
+        capabilities[CAPABILITY] = descriptor();
+    }
+}
+
 pub(super) const INVALID: &str = "invalid_activity_failure_causes";
 pub(super) const READER_UNAVAILABLE: &str = "activity_failure_causes_reader_unavailable";
 pub(super) const READER_REQUIRED: &str = "activity_failure_causes_reader_required";

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "92"
+  version: "93"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -1561,6 +1561,12 @@ paths:
     post:
       operationId: failActivityTask
       tags: [activity-tasks]
+      description: >-
+        When server_capabilities advertises activity_failure_cause_chain, failure.causes may carry
+        one to eight {type, message} records, immediate cause first. An invalid list is refused
+        with 422 invalid_activity_failure_causes, and a queue without a live registered reader
+        with 409 activity_failure_causes_reader_unavailable; neither records the failure. The
+        top-level type, flag and retry policy alone decide retry.
       parameters:
         - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
         - $ref: "#/components/parameters/TaskIdPath"
@@ -1572,6 +1578,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/WorkerEnvelope" }
         "409": { $ref: "#/components/responses/WorkerError" }
+        "422": { $ref: "#/components/responses/WorkerError" }
 components:
   securitySchemes:
     durableWorkerAuth:
@@ -2006,6 +2013,8 @@ components:
         sdk_behavior_flags_reader:
           $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration"
           description: Discovery advertises replay support. Registration acknowledges the reader offer for that live registration.
+        activity_failure_cause_chain:
+          $ref: "#/components/schemas/ActivityFailureCauseChainCapability"
         observability_context:
           type: object
           required: [supported, schema, version]
@@ -4820,6 +4829,18 @@ components:
             condition_wait_resolution_clock_wait_id:
               $ref: "#/components/schemas/ConditionWaitResolutionClockConfirmation"
               description: Accepted on a waiting-for-history report.
+    ActivityFailureCauseChainCapability:
+      type: object
+      additionalProperties: false
+      required: [version, max_causes, max_encoded_bytes, max_type_bytes, max_message_bytes]
+      description: >-
+        Optional. Native admits a v1 failure.causes list on POST /api/worker/activity-tasks/{taskId}/fail with these bounds. Absent, malformed or an unknown version means unavailable: send no list. Workflow workers that can read a retained list register the flat capability activity_failure_cause_chain_reader.
+      properties:
+        version: { type: integer, const: 1 }
+        max_causes: { type: integer, const: 8 }
+        max_encoded_bytes: { type: integer, const: 16384 }
+        max_type_bytes: { type: integer, const: 128 }
+        max_message_bytes: { type: integer, const: 2048 }
     TaskFailureRequest:
       type: object
       additionalProperties: true

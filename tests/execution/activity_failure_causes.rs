@@ -597,3 +597,30 @@ async fn the_portable_envelope_imports_only_with_admission_on() {
     runtime.close().await;
     database.remove().await;
 }
+
+#[tokio::test]
+async fn discovery_advertises_the_chain_only_while_admission_is_on() {
+    let database = TestDatabase::new().await;
+    let descriptor = json!({"version": 1, "max_causes": 8, "max_encoded_bytes": 16384,
+        "max_type_bytes": 128, "max_message_bytes": 2048});
+    for enabled in [false, true] {
+        let runtime = database.open().await.unwrap().with_activity_failure_causes(enabled);
+        let app = router(runtime.clone());
+        let (status, cluster) = request(&app, "GET", "/api/cluster/info", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{cluster}");
+        let advertised = &cluster["worker_protocol"]["server_capabilities"]["activity_failure_cause_chain"];
+        let (status, registered) = request(&app, "POST", "/api/worker/register", json!({"worker_id": "producer",
+            "task_queue": "test", "runtime": "php", "supported_workflow_types": [], "supported_activity_types": ["act"]})).await;
+        assert_eq!(status, StatusCode::CREATED, "{registered}");
+        let acknowledged = &registered["server_capabilities"]["activity_failure_cause_chain"];
+        if enabled {
+            assert_eq!((advertised, acknowledged), (&descriptor, &descriptor), "{cluster}");
+        } else {
+            assert!(advertised.is_null() && acknowledged.is_null(), "{cluster}");
+        }
+        // The control-plane capability set never names it.
+        assert!(cluster["capabilities"].get("activity_failure_cause_chain").is_none());
+        runtime.close().await;
+    }
+    database.remove().await;
+}

@@ -1516,6 +1516,7 @@ async fn cluster(
     if runtime.observability_context_enabled() {
         worker_capabilities[super::observability_context::FIELD] = super::observability_context::capability();
     }
+    super::failure_causes::advertise(&runtime, &mut worker_capabilities);
     Ok(Json(
         json!({"version": super::cluster_info::version(), "implementation": "rust", "development": super::cluster_info::build_identity().0,
         "capabilities": control_capabilities, "structural_limits": structural_limits,
@@ -2393,6 +2394,8 @@ async fn register(
     if grouped_condition_replay {
         response["server_capabilities"]["grouped_condition_waits"] = json!({"supported":true,"version":1});
     }
+    // server#1477: producers learn here whether to send a cause list.
+    super::failure_causes::advertise(&runtime, &mut response["server_capabilities"]);
     let target_build = super::continuations::target_build_registration(&response["capability_manifest"]);
     if target_build {
         response["server_capabilities"][super::continuations::TARGET_BUILD_CAPABILITY] = json!(true);
