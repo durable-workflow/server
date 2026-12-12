@@ -2,6 +2,15 @@
 
 Suite version: `1.9.0`
 
+**Historical.** Suite 1.9.0 measured the retired PHP 2.x Server
+(`durableworkflow/server:2.1.1`, with Redis, a queue worker, and a scheduler)
+and PHP SDK 2.0.10, Python SDK 2.0.1, and Rust SDK 2.0.0. Server #1727 retired
+that Server, so this directory is kept unchanged as the identity of results
+recorded against it, and its published v1 schemas stay immutable. The scripts
+no longer validate or run it. The current suite is
+[2.0.0 for the native Server](../v2/README.md). The commands below describe
+how suite 1.9.0 was run.
+
 This directory is immutable evidence input. A changed workload, artifact tuple,
 metric contract, or operating-point rule requires a new suite version instead
 of changing a result after it was recorded.

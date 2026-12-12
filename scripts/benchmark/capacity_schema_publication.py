@@ -9,16 +9,19 @@ import capacity_suite
 
 
 def main() -> int:
-    try:
-        capacity_suite.verify_schema_publication()
-    except capacity_suite.ContractError as exc:
-        print(f"capacity schema publication audit error: {exc}", file=sys.stderr)
-        return 1
-
-    print(
-        "capacity schema publication is live "
-        f"({len(capacity_suite.REQUIRED_SCHEMAS)} schemas)"
-    )
+    for major in capacity_suite.SCHEMA_PUBLICATIONS:
+        try:
+            capacity_suite.verify_schema_publication(major=major)
+        except capacity_suite.ContractError as exc:
+            print(
+                f"capacity schema publication audit error ({major}): {exc}",
+                file=sys.stderr,
+            )
+            return 1
+        print(
+            f"capacity schema publication {major} is live "
+            f"({len(capacity_suite.REQUIRED_SCHEMAS)} schemas)"
+        )
     return 0
 
 

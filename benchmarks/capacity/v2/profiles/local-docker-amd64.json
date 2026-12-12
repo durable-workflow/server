@@ -1,0 +1,76 @@
+{
+  "$schema": "../schemas/infrastructure.schema.json",
+  "schema": "durable-workflow.capacity-benchmark-infrastructure/v2",
+  "profile_id": "local-docker-amd64-v2",
+  "description": "Reproducible no-provider-spend qualification profile; not an offered Cloud tier.",
+  "architecture": {
+    "machine": "x86_64",
+    "container": "linux/amd64"
+  },
+  "runtime": {
+    "kernel_profile": "linux-6.8-cgroup-v2",
+    "container_engine": "docker-27.5.1",
+    "containerd_version": "1.7.25",
+    "runc_version": "1.2.3",
+    "docker_init_version": "0.19.0",
+    "operating_system": "linux",
+    "default_runtime": "runc",
+    "cgroup_version": "2",
+    "cgroup_driver": "systemd",
+    "storage_driver": "overlay2",
+    "scheduling_policy": "docker-compose-hard-cpu-and-memory-limits-v1"
+  },
+  "networking": {
+    "driver": "bridge",
+    "internal": false,
+    "attachable": false,
+    "service_networks": 1
+  },
+  "components": {
+    "server": {"cpu_cores": 5, "memory_bytes": 5368709120, "image": "docker.io/durableworkflow/server:3.53.0@sha256:99ade010fea78b0d7110270597c0546fd6b257d8e315f0aa684114c27c1925c8"},
+    "mysql": {"cpu_cores": 2, "memory_bytes": 2147483648, "image": "docker.io/library/mysql:8.0.39"},
+    "sdk-php-worker": {"cpu_cores": 1, "memory_bytes": 1073741824, "image": "docker.io/library/php:8.3.30-cli-bookworm"},
+    "sdk-python-worker": {"cpu_cores": 1, "memory_bytes": 1073741824, "image": "docker.io/library/python:3.12.4-slim-bookworm"},
+    "sdk-rust-worker": {"cpu_cores": 1, "memory_bytes": 1073741824, "image": "docker.io/library/rust:1.86.0-bookworm"},
+    "load-generator": {"cpu_cores": 2, "memory_bytes": 1073741824, "image": "docker.io/library/python:3.12.4-slim-bookworm"}
+  },
+  "server": {
+    "configuration": "suite-owned-native-server-mysql-v2",
+    "environment": {
+      "DB_CONNECTION": "mysql",
+      "DB_DATABASE": "durable_workflow",
+      "DB_HOST": "mysql",
+      "DB_PASSWORD": "capacity-mysql",
+      "DB_PORT": "3306",
+      "DB_USERNAME": "workflow",
+      "DW_AUTH_DRIVER": "token",
+      "DW_AUTH_TOKEN": "capacity-local-token",
+      "DW_HTTP_ACCESS_LOG": "false",
+      "DW_RUST_EXPERIMENTAL": "1",
+      "DW_SERVER_KEY": "base64:ZHVyYWJsZS13b3JrZmxvdy1jYXBhY2l0eS12Mi1rZXk="
+    },
+    "bootstrap_command": ["bash", "-ec", "umask 077\nplan=/plan/checkpoint.sql\nerrors=/plan/bootstrap.stderr\n: > \"$plan\"\nif durable-workflow-server schema-bootstrap 2>\"$errors\"; then\n  exit 0\nfi\nif grep -Fxq native_child_checkpoint_trigger_privilege_required \"$errors\"; then\n  durable-workflow-server schema-checkpoint-ddl >\"$plan\"\nelse\n  cat \"$errors\" >&2\n  exit 1\nfi\n"]
+  },
+  "durable_storage": {
+    "driver": "local-volume",
+    "medium": "nvme-ssd",
+    "mount_options": "ext4-defaults",
+    "capacity_bytes": 107374182400,
+    "capacity_policy": "minimum",
+    "database_destination": "/var/lib/mysql"
+  },
+  "database": {
+    "engine": "mysql",
+    "version": "8.0.39",
+    "configuration": "suite-owned-mysql-8.0-v1",
+    "parameters": {
+      "character_set_server": "utf8mb4",
+      "collation_server": "utf8mb4_unicode_ci",
+      "innodb_doublewrite": "ON",
+      "innodb_flush_log_at_trx_commit": "1",
+      "innodb_flush_method": "fsync",
+      "log_bin": "1",
+      "sync_binlog": "1"
+    }
+  }
+}

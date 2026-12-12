@@ -1,0 +1,36 @@
+{
+  "$schema": "../../schemas/collector.schema.json",
+  "schema": "durable-workflow.capacity-benchmark-collector/v2",
+  "suite_version": "2.0.0",
+  "profile_id": "local-docker-amd64-v2",
+  "entrypoint": ["python3", "local_docker_collector.py"],
+  "source_files": ["collector.json", "local_docker_collector.py"],
+  "protocol": {
+    "transport": "stdin_stdout_jsonl",
+    "operations": ["initialize", "sample"]
+  },
+  "component_containers": {
+    "server": "CAPACITY_CONTAINER_SERVER",
+    "mysql": "CAPACITY_CONTAINER_MYSQL",
+    "sdk-php-worker": "CAPACITY_CONTAINER_SDK_PHP_WORKER",
+    "sdk-python-worker": "CAPACITY_CONTAINER_SDK_PYTHON_WORKER",
+    "sdk-rust-worker": "CAPACITY_CONTAINER_SDK_RUST_WORKER",
+    "load-generator": "CAPACITY_CONTAINER_LOAD_GENERATOR"
+  },
+  "runtime_environment": [
+    "CAPACITY_DOCKER_PROJECT",
+    "CAPACITY_DOCKER_NETWORK"
+  ],
+  "data_sources": {
+    "component_resources": "docker_inspect_and_stats",
+    "durable_storage": "mysql_data_directory_and_global_status",
+    "database": "mysql_global_status",
+    "queue_backlog": "server_task_queue_visibility"
+  },
+  "credential_environment": [
+    "CAPACITY_MYSQL_USER",
+    "CAPACITY_MYSQL_PASSWORD",
+    "DURABLE_WORKFLOW_TOKEN",
+    "DURABLE_WORKFLOW_CLIENT_TOKEN"
+  ]
+}

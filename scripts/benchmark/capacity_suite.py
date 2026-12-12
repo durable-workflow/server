@@ -23,20 +23,24 @@ from typing import Any
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SUITE_ROOT = ROOT / "benchmarks" / "capacity" / "v1"
+SUITE_ROOT = ROOT / "benchmarks" / "capacity" / "v2"
+# Suite 1.9.0 measured the retired PHP 2.x Server. Its directory is kept as
+# historical evidence and its published schemas stay immutable and audited.
+HISTORICAL_SUITE_ROOT = ROOT / "benchmarks" / "capacity" / "v1"
 DEFAULT_SUITE = SUITE_ROOT / "suite.json"
 DEFAULT_PROFILE = SUITE_ROOT / "profiles" / "local-docker-amd64.json"
 CORPUS = SUITE_ROOT / "regression-corpus.json"
 
-SUITE_SCHEMA = "durable-workflow.capacity-benchmark-suite/v1"
-PROFILE_SCHEMA = "durable-workflow.capacity-benchmark-infrastructure/v1"
-OBSERVATION_SCHEMA = "durable-workflow.capacity-benchmark-observation/v1"
-RESULT_SCHEMA = "durable-workflow.capacity-benchmark-result/v1"
+SCHEMA_MAJOR = "v2"
+SUITE_SCHEMA = "durable-workflow.capacity-benchmark-suite/v2"
+PROFILE_SCHEMA = "durable-workflow.capacity-benchmark-infrastructure/v2"
+OBSERVATION_SCHEMA = "durable-workflow.capacity-benchmark-observation/v2"
+RESULT_SCHEMA = "durable-workflow.capacity-benchmark-result/v2"
 CORPUS_SCHEMA = "durable-workflow.capacity-benchmark-regression-corpus/v1"
-ADAPTER_SCHEMA = "durable-workflow.capacity-benchmark-adapter/v1"
-COLLECTOR_SCHEMA = "durable-workflow.capacity-benchmark-collector/v1"
-SUITE_VERSION = "1.9.0"
-SCHEMA_PUBLICATION_SUITE_VERSION = "1.5.0"
+ADAPTER_SCHEMA = "durable-workflow.capacity-benchmark-adapter/v2"
+COLLECTOR_SCHEMA = "durable-workflow.capacity-benchmark-collector/v2"
+SUITE_VERSION = "2.0.0"
+SCHEMA_PUBLICATION_SUITE_VERSION = "2.0.0"
 
 REQUIRED_CELL_IDS = {
     "simple-start-complete",
@@ -75,7 +79,7 @@ REQUIRED_METRICS = {
     "storage_growth_bytes",
     "saturation",
 }
-REQUIRED_ARTIFACTS = {"server", "workflow_php", "sdk_php", "sdk_python", "sdk_rust"}
+REQUIRED_ARTIFACTS = {"server", "sdk_php", "sdk_python", "sdk_rust"}
 REQUIRED_SCHEMAS = {
     "suite": "schemas/suite.schema.json",
     "infrastructure": "schemas/infrastructure.schema.json",
@@ -89,7 +93,7 @@ SCHEMA_PUBLICATION_CONTRACT = (
     "durable-workflow.capacity-benchmark-schema-publication/v1"
 )
 SCHEMA_PUBLICATION_URL = (
-    "https://durable-workflow.github.io/schemas/capacity-benchmark/v1/manifest.json"
+    "https://durable-workflow.github.io/schemas/capacity-benchmark/v2/manifest.json"
 )
 SCHEMA_ID_PREFIX = "https://durable-workflow.github.io/schemas/capacity-benchmark-"
 ADAPTER_ARTIFACTS = {
@@ -236,6 +240,16 @@ def _validate_history_contract(history: dict[str, Any], path: str) -> None:
     _integer(history.get("target_event_count"), f"{path}.target_event_count", minimum=1)
     if history.get("count_scope") not in {"root", "workflow_tree"}:
         raise ContractError(f"{path}.count_scope is unsupported")
+    if "uncounted_event_types" in history:
+        uncounted = _list(
+            history["uncounted_event_types"],
+            f"{path}.uncounted_event_types",
+            nonempty=True,
+        )
+        for index, value in enumerate(uncounted):
+            _text(value, f"{path}.uncounted_event_types[{index}]")
+        if len(set(uncounted)) != len(uncounted):
+            raise ContractError(f"{path}.uncounted_event_types must be unique")
     evidence = _list(history.get("evidence"), f"{path}.evidence", nonempty=True)
     for index, raw_requirement in enumerate(evidence):
         requirement_path = f"{path}.evidence[{index}]"
@@ -345,9 +359,17 @@ def validate_history_evidence(
     count_bundles = (
         bundles if history["count_scope"] == "workflow_tree" else [root_bundle]
     )
+    # SDK bookkeeping events (wait markers, message cursors, version
+    # markers) differ by binding; a contract may leave them out of the count.
+    uncounted = set(history.get("uncounted_event_types", []))
     actual_count = sum(
-        len(_list(bundle.get("history_events"), f"{path}.history_events"))
+        1
         for bundle in count_bundles
+        for event in _list(bundle.get("history_events"), f"{path}.history_events")
+        if not (
+            isinstance(event, dict)
+            and (event.get("type") or event.get("event_type")) in uncounted
+        )
     )
     target_count = int(history["target_event_count"])
     if actual_count != target_count:
@@ -488,10 +510,7 @@ def validate_profile(profile: dict[str, Any]) -> None:
     components = _object(profile.get("components"), "infrastructure.components")
     required_components = (
         "server",
-        "server-worker",
-        "scheduler",
         "mysql",
-        "redis",
         "sdk-php-worker",
         "sdk-python-worker",
         "sdk-rust-worker",
@@ -525,23 +544,13 @@ def validate_profile(profile: dict[str, Any]) -> None:
     for name, value in server_environment.items():
         _text(name, "infrastructure.server.environment key")
         _text(value, f"infrastructure.server.environment.{name}")
-    process_classes = _object(
-        server.get("process_classes"), "infrastructure.server.process_classes"
+    bootstrap_command = _list(
+        server.get("bootstrap_command"),
+        "infrastructure.server.bootstrap_command",
+        nonempty=True,
     )
-    if set(process_classes) != {"server", "server-worker", "scheduler"}:
-        raise ContractError(
-            "infrastructure.server.process_classes must cover every Server role"
-        )
-    for name, value in process_classes.items():
-        _text(value, f"infrastructure.server.process_classes.{name}")
-    for command_name in ("worker_command", "scheduler_command"):
-        command = _list(
-            server.get(command_name),
-            f"infrastructure.server.{command_name}",
-            nonempty=True,
-        )
-        for index, value in enumerate(command):
-            _text(value, f"infrastructure.server.{command_name}[{index}]")
+    for index, value in enumerate(bootstrap_command):
+        _text(value, f"infrastructure.server.bootstrap_command[{index}]")
     storage = _object(profile.get("durable_storage"), "infrastructure.durable_storage")
     for field in (
         "driver",
@@ -549,7 +558,6 @@ def validate_profile(profile: dict[str, Any]) -> None:
         "mount_options",
         "capacity_policy",
         "database_destination",
-        "redis_destination",
     ):
         _text(storage.get(field), f"infrastructure.durable_storage.{field}")
     _integer(
@@ -561,7 +569,7 @@ def validate_profile(profile: dict[str, Any]) -> None:
         raise ContractError(
             "infrastructure.durable_storage.capacity_policy must be minimum"
         )
-    for dependency in ("database", "redis"):
+    for dependency in ("database",):
         service = _object(profile.get(dependency), f"infrastructure.{dependency}")
         _text(service.get("engine"), f"infrastructure.{dependency}.engine")
         _exact_version(service.get("version"), f"infrastructure.{dependency}.version")
@@ -583,7 +591,26 @@ def validate_profile(profile: dict[str, Any]) -> None:
                 )
 
 
-def _validate_schema_publication(suite_root: Path) -> None:
+SCHEMA_PUBLICATIONS = {
+    SCHEMA_MAJOR: (SUITE_ROOT, SCHEMA_PUBLICATION_SUITE_VERSION, SCHEMA_PUBLICATION_URL),
+    "v1": (
+        HISTORICAL_SUITE_ROOT,
+        "1.5.0",
+        "https://durable-workflow.github.io/schemas/capacity-benchmark/v1/manifest.json",
+    ),
+}
+
+
+def _publication(major: str) -> tuple[Path, str, str]:
+    if major not in SCHEMA_PUBLICATIONS:
+        raise ContractError(f"unknown capacity schema publication {major}")
+    return SCHEMA_PUBLICATIONS[major]
+
+
+def _validate_schema_publication(
+    suite_root: Path, major: str = SCHEMA_MAJOR
+) -> None:
+    _, publication_suite_version, publication_url = _publication(major)
     publication = load_json(suite_root / SCHEMA_PUBLICATION)
     if set(publication) != {"schema", "suite_version", "canonical_url", "schemas"}:
         raise ContractError("schema publication manifest has an unsupported shape")
@@ -591,14 +618,13 @@ def _validate_schema_publication(suite_root: Path) -> None:
         raise ContractError(
             f"schema publication manifest must be {SCHEMA_PUBLICATION_CONTRACT}"
         )
-    if publication.get("suite_version") != SCHEMA_PUBLICATION_SUITE_VERSION:
+    if publication.get("suite_version") != publication_suite_version:
         raise ContractError(
-            "schema publication suite_version must be "
-            f"{SCHEMA_PUBLICATION_SUITE_VERSION}"
+            f"schema publication suite_version must be {publication_suite_version}"
         )
-    if publication.get("canonical_url") != SCHEMA_PUBLICATION_URL:
+    if publication.get("canonical_url") != publication_url:
         raise ContractError(
-            f"schema publication canonical_url must be {SCHEMA_PUBLICATION_URL}"
+            f"schema publication canonical_url must be {publication_url}"
         )
 
     schemas = _object(publication.get("schemas"), "schema publication schemas")
@@ -620,14 +646,14 @@ def _validate_schema_publication(suite_root: Path) -> None:
             )
         schema_path = suite_root / relative
         schema = load_json(schema_path)
-        expected_id = f"{SCHEMA_ID_PREFIX}{name}/v1.json"
+        expected_id = f"{SCHEMA_ID_PREFIX}{name}/{major}.json"
         if schema.get("$id") != expected_id or entry.get("$id") != expected_id:
             raise ContractError(
                 f"{relative} must use its canonical public schema identifier"
             )
         if entry.get("sha256") != sha256_file(schema_path):
             raise ContractError(
-                f"schema publication digest for {name} does not match its v1 source"
+                f"schema publication digest for {name} does not match its {major} source"
             )
 
 
@@ -677,12 +703,16 @@ def _fetch_public_json(
 
 
 def verify_schema_publication(
-    suite_root: Path = SUITE_ROOT, opener: Any | None = None
+    suite_root: Path | None = None,
+    opener: Any | None = None,
+    major: str = SCHEMA_MAJOR,
 ) -> None:
-    _validate_schema_publication(suite_root)
+    default_root, _, publication_url = _publication(major)
+    suite_root = default_root if suite_root is None else suite_root
+    _validate_schema_publication(suite_root, major)
     publication_path = suite_root / SCHEMA_PUBLICATION
     publication = load_json(publication_path)
-    public_manifest, _ = _fetch_public_json(SCHEMA_PUBLICATION_URL, opener)
+    public_manifest, _ = _fetch_public_json(publication_url, opener)
     try:
         live_publication = json.loads(public_manifest)
     except json.JSONDecodeError as exc:
@@ -691,14 +721,14 @@ def verify_schema_publication(
         ) from exc
     if live_publication != publication:
         raise ContractError(
-            "public schema publication manifest diverges from the v1 source inventory"
+            f"public schema publication manifest diverges from the {major} source inventory"
         )
 
     for name, entry in publication["schemas"].items():
         body, _ = _fetch_public_json(entry["$id"], opener)
         if hashlib.sha256(body).hexdigest() != entry["sha256"]:
             raise ContractError(
-                f"public schema route for {name} diverges from its immutable v1 source"
+                f"public schema route for {name} diverges from its immutable {major} source"
             )
         document = json.loads(body)
         if document.get("$id") != entry["$id"]:
@@ -711,9 +741,13 @@ def validate_suite(suite: dict[str, Any], suite_path: Path = DEFAULT_SUITE) -> N
     if suite.get("schema") != SUITE_SCHEMA:
         raise ContractError(f"suite schema must be {SUITE_SCHEMA}")
     if suite.get("suite_version") != SUITE_VERSION:
-        raise ContractError(f"v1 suite path must contain suite_version {SUITE_VERSION}")
-    if suite_path.parent.name != "v1":
-        raise ContractError("suite.json must remain under its immutable v1 path")
+        raise ContractError(
+            f"{SCHEMA_MAJOR} suite path must contain suite_version {SUITE_VERSION}"
+        )
+    if suite_path.parent.name != SCHEMA_MAJOR:
+        raise ContractError(
+            f"suite.json must remain under its immutable {SCHEMA_MAJOR} path"
+        )
 
     schemas = _object(suite.get("schemas"), "schemas")
     if schemas != REQUIRED_SCHEMAS:
@@ -759,8 +793,8 @@ def validate_suite(suite: dict[str, Any], suite_path: Path = DEFAULT_SUITE) -> N
         )
 
     driver = _object(suite.get("driver_contract"), "driver_contract")
-    if driver.get("protocol") != "newline_delimited_capacity_observation_v1":
-        raise ContractError("driver contract must use capacity observation v1 JSONL")
+    if driver.get("protocol") != "newline_delimited_capacity_observation_v2":
+        raise ContractError("driver contract must use capacity observation v2 JSONL")
     if (
         set(_list(driver.get("required_bindings"), "driver_contract.required_bindings"))
         != REQUIRED_BINDINGS
@@ -1404,7 +1438,6 @@ def validate_collector(
         "component_resources",
         "durable_storage",
         "database",
-        "redis",
         "queue_backlog",
     }:
         raise ContractError("collector must declare every infrastructure data source")
@@ -1585,9 +1618,6 @@ def validate_observation(observation: dict[str, Any], path: str) -> None:
         _integer(
             database.get(field), f"{path}.infrastructure.database.{field}", minimum=0
         )
-    redis = _object(infrastructure.get("redis"), f"{path}.infrastructure.redis")
-    for field in ("memory_bytes", "operations"):
-        _integer(redis.get(field), f"{path}.infrastructure.redis.{field}", minimum=0)
     _integer(
         infrastructure.get("queue_backlog"),
         f"{path}.infrastructure.queue_backlog",
@@ -1863,7 +1893,6 @@ def reduce_step(
     first_storage = measurement[0]["infrastructure"]["durable_storage"]
     final_storage = measurement[-1]["infrastructure"]["durable_storage"]
     database_samples = [row["infrastructure"]["database"] for row in measurement]
-    redis_samples = [row["infrastructure"]["redis"] for row in measurement]
     queue_samples = [int(row["infrastructure"]["queue_backlog"]) for row in measurement]
     monotonic_series = {
         "durable_storage.read_bytes": [
@@ -1888,9 +1917,6 @@ def reduce_step(
         ],
         "database.writes": [
             int(row["infrastructure"]["database"]["writes"]) for row in ordered
-        ],
-        "redis.operations": [
-            int(row["infrastructure"]["redis"]["operations"]) for row in ordered
         ],
     }
     for name, values in monotonic_series.items():
@@ -2150,13 +2176,6 @@ def reduce_step(
                 "peak_locks": max(int(sample["locks"]) for sample in database_samples),
                 "writes": max(int(sample["writes"]) for sample in database_samples)
                 - min(int(sample["writes"]) for sample in database_samples),
-            },
-            "redis": {
-                "peak_memory_bytes": max(
-                    int(sample["memory_bytes"]) for sample in redis_samples
-                ),
-                "operations": max(int(sample["operations"]) for sample in redis_samples)
-                - min(int(sample["operations"]) for sample in redis_samples),
             },
             "queue_backlog": {
                 "maximum": max(queue_samples),
@@ -2453,7 +2472,6 @@ def _reference_observations(
     cumulative_read_ops = 0
     cumulative_write_ops = 0
     database_writes = 0
-    redis_operations = 0
     for load_step in reference["load_steps"]:
         open_workflows = 0
         for sample_index in range(int(reference["samples_per_step"])):
@@ -2474,7 +2492,6 @@ def _reference_observations(
             cumulative_read_ops += max(1, starts)
             cumulative_write_ops += max(1, starts) * 2
             database_writes += max(1, starts) * 3
-            redis_operations += max(1, starts) * 5
             utilization = min(
                 0.98,
                 0.20
@@ -2577,10 +2594,6 @@ def _reference_observations(
                             "locks": 1 + (1 if saturated else 0),
                             "writes": database_writes,
                         },
-                        "redis": {
-                            "memory_bytes": 4_000_000 + load_step * 1_000,
-                            "operations": redis_operations,
-                        },
                         "queue_backlog": load_step * 2 if saturated else sample_index,
                     },
                 }
@@ -2661,7 +2674,7 @@ def comparison_identity(result: dict[str, Any]) -> dict[str, Any]:
 def compare_results(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
     if left.get("schema") != RESULT_SCHEMA or right.get("schema") != RESULT_SCHEMA:
         raise ContractError(
-            "both comparison inputs must be capacity result v1 documents"
+            f"both comparison inputs must be capacity result {SCHEMA_MAJOR} documents"
         )
     left_identity = comparison_identity(left)
     right_identity = comparison_identity(right)

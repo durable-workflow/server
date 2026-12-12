@@ -1,0 +1,31 @@
+{
+  "schema": "durable-workflow.capacity-benchmark-schema-publication/v1",
+  "suite_version": "2.0.0",
+  "canonical_url": "https://durable-workflow.github.io/schemas/capacity-benchmark/v2/manifest.json",
+  "schemas": {
+    "adapter": {
+      "$id": "https://durable-workflow.github.io/schemas/capacity-benchmark-adapter/v2.json",
+      "sha256": "3c6e222a47000327a318a89cbfefe403d8ed3b0be4482882c50402616d114dba"
+    },
+    "collector": {
+      "$id": "https://durable-workflow.github.io/schemas/capacity-benchmark-collector/v2.json",
+      "sha256": "b68b6255a2ef77766a03f76c51cb9bf2e1491b1262aecb1e4519da185fcf42f4"
+    },
+    "infrastructure": {
+      "$id": "https://durable-workflow.github.io/schemas/capacity-benchmark-infrastructure/v2.json",
+      "sha256": "5031a5e068455d109749fdce71b7ab70744618082765faeb1d662cc8715b3c7e"
+    },
+    "observation": {
+      "$id": "https://durable-workflow.github.io/schemas/capacity-benchmark-observation/v2.json",
+      "sha256": "294a34e643a49c832405b3c318c791134dbeee3c47a5340706cb9f8b1b4a95fc"
+    },
+    "result": {
+      "$id": "https://durable-workflow.github.io/schemas/capacity-benchmark-result/v2.json",
+      "sha256": "db48f92ead0f1a8e5e5bbe76640092bae1b7288ebbea2fba604c8d00a62fc1a8"
+    },
+    "suite": {
+      "$id": "https://durable-workflow.github.io/schemas/capacity-benchmark-suite/v2.json",
+      "sha256": "a3cad30783c9361b4dfa51bc83ea84e8b3fbb79ad4f5ed2c87c3a3d3a77131e7"
+    }
+  }
+}
