@@ -2,7 +2,7 @@
 # Runs scripts/perf/native_perf_smoke.py against the published Native stack
 # (docker-compose.published.yml: Native and MySQL), then removes the stack.
 # Env: DW_SERVER_IMAGE (default: the Compose file's), DW_PERF_COMPOSE_PROJECT,
-# DW_PERF_OUTPUT_DIR;
+# DW_PERF_OUTPUT_DIR (inside the checkout);
 # extra arguments go to native_perf_smoke.py.
 set -euo pipefail
 
@@ -33,6 +33,6 @@ container="$(compose ps -q server)"
 [[ "$container" =~ ^[0-9a-f]{12,64}$ ]] || { echo "Could not resolve the server container." >&2; exit 1; }
 
 # Plain HTTP to the server's loopback-only port.
-base_url="http://$endpoint" # NOSONAR
-python3 "$root/scripts/perf/native_perf_smoke.py" \
-  --base-url "$base_url" --token "$token" --container "$container" --output "$output" "$@"
+smoke_args=(--token "$token" --container "$container" --output "$output")
+cd "$root"
+python3 scripts/perf/native_perf_smoke.py --base-url "http://$endpoint" "${smoke_args[@]}" "$@" # NOSONAR

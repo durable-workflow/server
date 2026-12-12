@@ -57,6 +57,15 @@ def container_reference(value: str) -> str:
     return value
 
 
+def output_directory(value: str) -> Path:
+    """Accepts only a directory inside the working directory, such as build/perf."""
+    base = Path.cwd().resolve()
+    path = (base / value).resolve()
+    if path != base and not path.is_relative_to(base):
+        raise argparse.ArgumentTypeError(f"--output must stay inside {base}")
+    return path
+
+
 def container_memory(container: str) -> int | None:
     match = CONTAINER_REFERENCE.fullmatch(container)
     if not match:
@@ -268,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--token", required=True)
     parser.add_argument("--container", required=True, type=container_reference, help="server container ID or name for docker stats")
-    parser.add_argument("--output", type=Path, default=Path("build/perf"))
+    parser.add_argument("--output", type=output_directory, default="build/perf")
     parser.add_argument("--workflows", type=int, default=1000)
     parser.add_argument("--namespaces", type=int, default=4)
     parser.add_argument("--task-queues", type=int, default=8)
