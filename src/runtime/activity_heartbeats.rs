@@ -223,6 +223,12 @@ where
                         .is_some_and(f64::is_finite),
                     _ => value.is_object() || value.is_array(),
                 };
+                // Avro JSON details are admitted only through the
+                // activity-worker input switch, which converts them to the
+                // binary envelope before this check (Server #1598).
+                if field == "details" && value["codec"] == "avro-json" {
+                    return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "unsupported_payload_codec"));
+                }
                 if !valid {
                     return Err(refuse(
                         StatusCode::UNPROCESSABLE_ENTITY,

@@ -19,7 +19,10 @@ use super::http_request_metrics::{self, HttpRequestMetrics};
 use super::runtime_credentials::Principal;
 use super::{Result, Runtime, cancellation::TerminalCommand, refuse, store::capabilities};
 
-use super::avro_json_ingress::{CurrentRun, SelectedRun, SignalBody, SignalWithStart};
+use super::avro_json_ingress::{
+    ActivityComplete, ActivityFail, ActivityHeartbeat, ActivityWorkerBody, CurrentRun, SelectedRun, SignalBody,
+    SignalWithStart,
+};
 
 #[derive(Clone)]
 pub(super) struct AuthenticatedPrincipal {
@@ -3384,7 +3387,7 @@ async fn complete_activity(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    ActivityWorkerBody(body, _, _): ActivityWorkerBody<ActivityComplete>,
 ) -> Result<Json<Value>> {
     let attempt = body["activity_attempt_id"].clone();
     runtime
@@ -3514,7 +3517,7 @@ async fn heartbeat_activity(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    ActivityWorkerBody(body, _, _): ActivityWorkerBody<ActivityHeartbeat>,
 ) -> Result<Json<Value>> {
     // The worker-plane middleware already requires the header; keep the
     // handler's own refusal so the error order is unchanged.
@@ -3621,7 +3624,7 @@ async fn activity_status(
 async fn fail_activity(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,
-    super::json_body::JsonWithBytes(body, raw): super::json_body::JsonWithBytes<Value>,
+    ActivityWorkerBody(body, raw, _): ActivityWorkerBody<ActivityFail>,
 ) -> Result<Json<Value>> {
     let attempt = body["activity_attempt_id"].clone();
     runtime

@@ -6,11 +6,14 @@
 //!   route.
 //! - `DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED`: `signal_input` on the
 //!   signal-with-start route. The start `input` stays binary.
+//! - `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED`: the activity-worker write
+//!   routes: the completion `result`, the failure's `failure.details` and the
+//!   heartbeat `details`.
 //!
 //! The route guard authenticates the caller first. Every other route keeps its
 //! existing parser. The generic normalizer below remains a test seam for
-//! stream, completion and update identity until those routes pass their own
-//! review (Server #1598).
+//! stream, workflow-task completion and update identity until those routes
+//! pass their own review (Server #1598).
 
 use super::{
     Result, Runtime, RuntimeError, command_payloads,
@@ -87,6 +90,157 @@ pub(super) fn advertise(runtime: &Runtime, capabilities: &mut Value) {
             capabilities[route.capability()] = json!({"supported": true, "version": 1});
         }
     }
+    if runtime.avro_json_activity_worker_input_enabled() {
+        capabilities[ACTIVITY_WORKER_CAPABILITY] = json!({"supported": true, "version": 1});
+    }
+}
+
+/// The `GET /api/cluster/info` `capabilities` member for the activity-worker
+/// write routes. Version 1 covers exactly the three payload members of
+/// [`ActivityWorkerRoute`] and never widens.
+pub(super) const ACTIVITY_WORKER_CAPABILITY: &str = "avro_json_activity_worker_input_v1";
+
+/// An activity-worker write route that admits Avro JSON in one payload member
+/// while `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED` is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ActivityWorkerRoute {
+    /// `POST /api/worker/activity-tasks/{task_id}/complete`, `result`.
+    Complete,
+    /// `POST /api/worker/activity-tasks/{task_id}/fail`, `failure.details`.
+    Fail,
+    /// `POST /api/worker/activity-tasks/{task_id}/heartbeat`, `details`.
+    Heartbeat,
+}
+
+impl ActivityWorkerRoute {
+    /// The members from the body root to the one payload this route admits.
+    const fn path(self) -> &'static [&'static str] {
+        match self {
+            Self::Complete => &["result"],
+            Self::Fail => &["failure", "details"],
+            Self::Heartbeat => &["details"],
+        }
+    }
+
+    fn field(self) -> String {
+        self.path().join(".")
+    }
+}
+
+/// Binds an [`ActivityWorkerBody`] to one route at compile time.
+pub(super) trait AdmittedActivityRoute {
+    const ROUTE: ActivityWorkerRoute;
+}
+
+/// The activity completion's `result`.
+pub(super) struct ActivityComplete;
+impl AdmittedActivityRoute for ActivityComplete {
+    const ROUTE: ActivityWorkerRoute = ActivityWorkerRoute::Complete;
+}
+
+/// The activity failure's `failure.details`.
+pub(super) struct ActivityFail;
+impl AdmittedActivityRoute for ActivityFail {
+    const ROUTE: ActivityWorkerRoute = ActivityWorkerRoute::Fail;
+}
+
+/// The activity heartbeat's `details`.
+pub(super) struct ActivityHeartbeat;
+impl AdmittedActivityRoute for ActivityHeartbeat {
+    const ROUTE: ActivityWorkerRoute = ActivityWorkerRoute::Heartbeat;
+}
+
+/// An activity-worker body and its exact request bytes. With the switch off
+/// this is exactly the ordinary `JsonWithBytes<Value>` extractor. With it on,
+/// an Avro JSON envelope in the route's one payload member is converted to
+/// the canonical binary envelope before the handler runs, so validation,
+/// storage, history and export see only binary Avro. The bytes are the
+/// original request, for checks that read repeated members.
+pub(super) struct ActivityWorkerBody<R>(pub(super) Value, pub(super) Bytes, pub(super) PhantomData<fn() -> R>);
+
+impl<S: Send + Sync, R: AdmittedActivityRoute> FromRequest<S> for ActivityWorkerBody<R> {
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &S) -> std::result::Result<Self, Response> {
+        let route = R::ROUTE;
+        let enabled = request.extensions().get::<Runtime>()
+            .is_some_and(Runtime::avro_json_activity_worker_input_enabled);
+        if !enabled {
+            return json_body::JsonWithBytes::<Value>::from_request(request, state)
+                .await
+                .map(|json_body::JsonWithBytes(body, bytes)| Self(body, bytes, PhantomData))
+                .map_err(IntoResponse::into_response);
+        }
+
+        let (parts, body) = request.into_parts();
+        let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let selected = selected_payload(&bytes, route.path());
+        if selected.is_some()
+            && parts.extensions.get::<AuthenticatedPrincipal>()
+                .is_none_or(|principal| principal.principal.method == "none")
+        {
+            return Err(refuse(StatusCode::FORBIDDEN, "avro_json_requires_identity").into_response());
+        }
+        let runtime = parts.extensions.get::<Runtime>().cloned();
+        let original = Request::from_parts(parts, Body::from(bytes.clone()));
+        let Json(mut body) = Json::<Value>::from_request(original, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        if let Some((input, unique)) = selected {
+            if !unique {
+                return Err(invalid_body().into_response());
+            }
+            let runtime = runtime.ok_or_else(|| unavailable().into_response())?;
+            let field = route.field();
+            let normalized = prepare_payload(&runtime, input.to_owned(), field)
+                .await
+                .map_err(IntoResponse::into_response)?;
+            let mut target = &mut body;
+            for member in route.path() {
+                target = &mut target[*member];
+            }
+            *target = normalized;
+        }
+        Ok(Self(body, bytes, PhantomData))
+    }
+}
+
+/// The Avro JSON envelope at `path`, and whether every member along that
+/// path occurs exactly once. A repeated member is refused rather than
+/// resolved, so the converted value is the one every JSON reader would see.
+fn selected_payload<'a>(bytes: &'a [u8], path: &[&str]) -> Option<(&'a RawValue, bool)> {
+    let ObjectMembers(members) = serde_json::from_slice(bytes).ok()?;
+    let (name, rest) = path.split_first()?;
+    let candidates: Vec<&RawValue> =
+        members.into_iter().filter(|(member, _)| member == name).map(|(_, raw)| raw).collect();
+    let mut selected = None;
+    for raw in &candidates {
+        let found = if rest.is_empty() {
+            serde_json::from_str::<ObjectMembers<'_>>(raw.get())
+                .is_ok_and(|ObjectMembers(fields)| fields.iter().any(|(name, value)| avro_json_codec(name, value)))
+                .then_some((*raw, true))
+        } else {
+            selected_payload(raw.get().as_bytes(), rest)
+        };
+        if found.is_some() {
+            selected = found;
+        }
+    }
+    selected.map(|(raw, unique)| (raw, unique && candidates.len() == 1))
+}
+
+async fn prepare_payload(runtime: &Runtime, input: Box<RawValue>, field: String) -> Result<Value> {
+    let payload_limit = payload_limits::max_payload_bytes();
+    let permit = runtime.signal_codec.clone().acquire_owned().await.map_err(|_| unavailable())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let codec = ValueCodec::new().map_err(|_| unavailable())?;
+        payload(&input, &field, &codec, payload_limit)
+    })
+    .await
+    .map_err(|_| unavailable())?
 }
 
 /// Binds a [`SignalBody`] extractor to one route at compile time, so a
@@ -716,6 +870,48 @@ mod tests {
         expected["signal_input"] = json!({"codec":"avro","blob":binary});
         assert_eq!(expected["input"]["codec"], "avro-json");
         assert_eq!(parsed, expected);
+        runtime.close().await;
+    }
+
+    #[tokio::test]
+    async fn activity_worker_parser_converts_only_its_route_member() {
+        use crate::runtime::runtime_credentials::Principal;
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime(dir.path()).await;
+        let envelope = r#"{"value":{"value":null},"codec":"avro-json"}"#;
+        let body = format!(
+            r#"{{"result":{envelope},"details":{envelope},"failure":{{"details":{envelope},"message":"m"}},"memo":{{"1":"b","0":"a"}}}}"#
+        );
+        let expected: Value = json_body::from_slice(body.as_bytes()).unwrap();
+        let binary = json!({"codec":"avro","blob":ValueCodec::new().unwrap()
+            .transcode_avro_json(br#"{"value":null}"#, 2048).unwrap()});
+        async fn parse<R: AdmittedActivityRoute>(runtime: Runtime, body: &str) -> (Value, Bytes) {
+            let mut request = Request::builder().header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_owned())).unwrap();
+            request.extensions_mut().insert(AuthenticatedPrincipal {
+                principal: Principal::role("worker", "token", false),
+            });
+            request.extensions_mut().insert(runtime);
+            let ActivityWorkerBody::<R>(parsed, raw, _) =
+                ActivityWorkerBody::from_request(request, &()).await.unwrap();
+            (parsed, raw)
+        }
+        // Switch off: the ordinary extractor, untouched.
+        let (untouched, raw) = parse::<ActivityComplete>(runtime.clone(), &body).await;
+        assert_eq!(untouched, expected);
+        assert_eq!(raw, body.as_bytes());
+        let on = runtime.clone().with_avro_json_activity_worker_input(true);
+        for (pointer, parsed) in [
+            ("/result", parse::<ActivityComplete>(on.clone(), &body).await),
+            ("/failure/details", parse::<ActivityFail>(on.clone(), &body).await),
+            ("/details", parse::<ActivityHeartbeat>(on.clone(), &body).await),
+        ] {
+            let mut want = expected.clone();
+            *want.pointer_mut(pointer).unwrap() = binary.clone();
+            assert_eq!(parsed.0, want, "{pointer}");
+            assert_eq!(parsed.1, body.as_bytes(), "{pointer}: the original bytes");
+        }
         runtime.close().await;
     }
 

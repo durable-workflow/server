@@ -65,16 +65,19 @@ paths:
       tags: [discovery]
       operationId: getClusterInfo
       description: >-
-        Each Avro JSON ingress member under capabilities covers exactly one
-        route and is present only while that route's switch is on and
+        Each Avro JSON ingress member under capabilities covers a fixed set of
+        routes and is present only while its switch is on and
         authentication is enforced. avro_json_signal_input_v1 covers POST
         /workflows/{workflowId}/signal/{signalName}.
         avro_json_selected_run_signal_input_v1 covers POST
         /workflows/{workflowId}/runs/{runId}/signal/{signalName}.
         avro_json_signal_with_start_input_v1 covers signal_input, not the
         start input, on the Native-only POST
-        /workflows/{workflowId}/signal-with-start/{signalName}. Without a
-        route's member, send binary Avro on that route.
+        /workflows/{workflowId}/signal-with-start/{signalName}.
+        avro_json_activity_worker_input_v1 covers the activity worker's
+        result on complete, failure.details on fail and details on heartbeat
+        under /worker/activity-tasks/{taskId}. Without a route's member, send
+        binary Avro on that route.
       parameters:
         - $ref: "#/components/parameters/NamespaceHeaderOptional"
       responses:
