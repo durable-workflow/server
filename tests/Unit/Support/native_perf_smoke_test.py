@@ -64,6 +64,18 @@ class NativePerfSmokeTest(unittest.TestCase):
         with patch.object(smoke.subprocess, "run", side_effect=OSError("no docker")):
             self.assertIsNone(smoke.container_memory("gone"))
 
+    def test_only_a_container_reference_reaches_docker(self):
+        for value in ("0123456789ab", "native-perf-1-server-1"):
+            with self.subTest(value):
+                self.assertEqual(value, smoke.container_reference(value))
+        for value in ("", "--format", "-x", "a b", "a;b", "x" * 200):
+            with self.subTest(value):
+                with self.assertRaises(smoke.argparse.ArgumentTypeError):
+                    smoke.container_reference(value)
+                with patch.object(smoke.subprocess, "run") as run:
+                    self.assertIsNone(smoke.container_memory(value))
+                    run.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

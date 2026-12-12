@@ -26,8 +26,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -49,10 +47,24 @@ def parse_memory(text: str) -> int | None:
     return int(float(match.group(1)) * MEMORY_UNITS[match.group(2)])
 
 
+CONTAINER_REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+
+
+def container_reference(value: str) -> str:
+    """Accepts only a Docker container ID or name, never an option."""
+    if not CONTAINER_REFERENCE.fullmatch(value):
+        raise argparse.ArgumentTypeError("expected a Docker container ID or name")
+    return value
+
+
 def container_memory(container: str) -> int | None:
+    match = CONTAINER_REFERENCE.fullmatch(container)
+    if not match:
+        return None
+    reference = match.group(0)
     try:
         result = subprocess.run(
-            ["docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", container],
+            ["docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", "--", reference],
             capture_output=True, text=True, timeout=20, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -114,7 +126,7 @@ class Worker(threading.Thread):
     def heartbeat(self) -> None:
         if time.monotonic() - self.last_heartbeat < 5:
             return
-        status, body = self.call("/api/worker/heartbeat", {
+        status, _ = self.call("/api/worker/heartbeat", {
             "worker_id": self.worker_id, "registration_token": self.registration_token,
         })
         if status != 200:
@@ -124,6 +136,21 @@ class Worker(threading.Thread):
     def count(self, name: str) -> None:
         with self.lock:
             self.counters[name] = self.counters.get(name, 0) + 1
+
+    def complete(self, task: dict[str, Any]) -> None:
+        # Native accepts no JSON result: echo the task's Avro arguments.
+        command: dict[str, Any] = {"type": "complete_workflow"}
+        arguments = task.get("arguments")
+        if isinstance(arguments, dict) and arguments.get("codec") == "avro":
+            command["result"] = arguments
+        status, body = self.call(f"/api/worker/workflow-tasks/{task['task_id']}/complete", {
+            "lease_owner": task["lease_owner"], "workflow_task_attempt": task["workflow_task_attempt"],
+            "registration_token": self.registration_token, "commands": [command],
+        })
+        if status == 200 and isinstance(body, dict) and body.get("run_status") == "completed":
+            self.count("completed")
+        else:
+            self.count("complete_errors")
 
     def run(self) -> None:
         while not self.stop.is_set():
@@ -139,21 +166,9 @@ class Worker(threading.Thread):
                     self.count("poll_errors")
                     time.sleep(0.5)
                     continue
-                if not isinstance(task, dict):
-                    continue
-                command: dict[str, Any] = {"type": "complete_workflow"}
-                arguments = task.get("arguments")
-                if isinstance(arguments, dict) and arguments.get("codec") == "avro":
-                    command["result"] = arguments
-                status, body = self.call(f"/api/worker/workflow-tasks/{task['task_id']}/complete", {
-                    "lease_owner": task["lease_owner"], "workflow_task_attempt": task["workflow_task_attempt"],
-                    "registration_token": self.registration_token, "commands": [command],
-                })
-                if status == 200 and isinstance(body, dict) and body.get("run_status") == "completed":
-                    self.count("completed")
-                else:
-                    self.count("complete_errors")
-            except (OSError, urllib.error.URLError, ValueError):
+                if isinstance(task, dict):
+                    self.complete(task)
+            except (OSError, ValueError):
                 self.count("transport_errors")
                 time.sleep(0.5)
 
@@ -164,7 +179,7 @@ def sample(base_url: str, container: str, stop: threading.Event, interval: float
         try:
             status, body = http_json("GET", f"{base_url}/api/health", {}, None, 10)
             ok = status == 200 and isinstance(body, dict) and body.get("status") == "serving"
-        except (OSError, urllib.error.URLError, ValueError):
+        except (OSError, ValueError):
             ok = False
         health.append(round(time.monotonic() - started, 6) if ok else None)
         used = container_memory(container)
@@ -173,11 +188,86 @@ def sample(base_url: str, container: str, stop: threading.Event, interval: float
         stop.wait(interval)
 
 
+def wait_ready(base: str, seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() <= deadline:
+        try:
+            if http_json("GET", f"{base}/api/ready", {}, None, 5)[0] == 200:
+                return True
+        except (OSError, ValueError):
+            pass
+        time.sleep(1)
+    return False
+
+
+def create_namespaces(base: str, token: str, namespaces: list[str]) -> bool:
+    for namespace in namespaces:
+        status, body = http_json("POST", f"{base}/api/namespaces", auth_headers(token, "default"),
+                                 {"name": namespace, "description": "Native perf smoke", "retention_days": 1})
+        if status not in (201, 409):
+            print(f"namespace {namespace}: HTTP {status}: {body}", file=sys.stderr)
+            return False
+    return True
+
+
+def summarize(args: argparse.Namespace, workload: dict[str, Any], counters: dict[str, int], start_latencies: list[float],
+              start_errors: list[str], health: list[float | None], memory: list[int], final_memory: int | None) -> dict[str, Any]:
+    healthy = [value for value in health if value is not None]
+    summary = {
+        "schema": "durable-workflow.native-perf-smoke/v1",
+        "provenance": run_provenance(),
+        "workload": workload,
+        "workflows": {
+            "requested": args.workflows, "started": len(start_latencies), "start_errors": len(start_errors),
+            "start_error_examples": start_errors[:5], "completed": counters.get("completed", 0),
+            "start_p50_seconds": percentile(start_latencies, 0.50), "start_p95_seconds": percentile(start_latencies, 0.95),
+        },
+        "workers": {name: counters.get(name, 0) for name in ("polls", "poll_errors", "complete_errors", "heartbeat_errors", "transport_errors")},
+        "health": {
+            "samples": len(health), "failures": len(health) - len(healthy),
+            "p95_seconds": percentile(healthy, 0.95), "max_seconds": max(healthy, default=None),
+        },
+        "memory": {
+            "samples": len(memory), "max_bytes": max(memory, default=0),
+            "first_bytes": memory[0] if memory else None, "final_bytes": final_memory,
+        },
+        "limits": {
+            "min_completion_ratio": args.min_completion_ratio,
+            "max_health_latency_seconds": args.max_health_latency_seconds,
+            "max_server_memory_mb": args.max_server_memory_mb,
+        },
+    }
+    summary["failures"] = evaluate(summary, summary["limits"])
+    summary["outcome"] = "fail" if summary["failures"] else "pass"
+    return summary
+
+
+def mib(value: int | None) -> str:
+    return "n/a" if value is None else f"{value / 1048576:.1f} MiB"
+
+
+def write_report(output: Path, summary: dict[str, Any], requested: int, ceiling_mb: float) -> None:
+    output.mkdir(parents=True, exist_ok=True)
+    (output / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    workflows, health, memory = summary["workflows"], summary["health"], summary["memory"]
+    lines = [
+        "## Native perf smoke", "",
+        f"- Outcome: **{summary['outcome']}**",
+        f"- Workflows: {workflows['completed']}/{requested} completed, {workflows['start_errors']} start errors",
+        f"- Start latency p50/p95: {workflows['start_p50_seconds']}s / {workflows['start_p95_seconds']}s",
+        f"- Health: {health['samples']} samples, max {health['max_seconds']}s",
+        f"- Server memory: peak {mib(memory['max_bytes'])}, after drain {mib(memory['final_bytes'])} (ceiling {ceiling_mb:g} MiB)",
+    ]
+    lines += [f"- Failure: {failure}" for failure in summary["failures"]]
+    (output / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n".join(lines))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--token", required=True)
-    parser.add_argument("--container", required=True, help="server container ID or name for docker stats")
+    parser.add_argument("--container", required=True, type=container_reference, help="server container ID or name for docker stats")
     parser.add_argument("--output", type=Path, default=Path("build/perf"))
     parser.add_argument("--workflows", type=int, default=1000)
     parser.add_argument("--namespaces", type=int, default=4)
@@ -192,26 +282,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     base = args.base_url.rstrip("/")
 
-    deadline = time.monotonic() + 120
-    while True:
-        try:
-            status, _ = http_json("GET", f"{base}/api/ready", {}, None, 5)
-            if status == 200:
-                break
-        except (OSError, urllib.error.URLError, ValueError):
-            pass
-        if time.monotonic() > deadline:
-            print("server did not become ready", file=sys.stderr)
-            return 1
-        time.sleep(1)
-
+    if not wait_ready(base, 120):
+        print("server did not become ready", file=sys.stderr)
+        return 1
     namespaces = [f"perf-{index}" for index in range(max(1, args.namespaces))]
-    for namespace in namespaces:
-        status, body = http_json("POST", f"{base}/api/namespaces", auth_headers(args.token, "default"),
-                                 {"name": namespace, "description": "Native perf smoke", "retention_days": 1})
-        if status not in (201, 409):
-            print(f"namespace {namespace}: HTTP {status}: {body}", file=sys.stderr)
-            return 1
+    if not create_namespaces(base, args.token, namespaces):
+        return 1
     pairs = [(namespaces[index % len(namespaces)], f"perf-queue-{index}") for index in range(max(1, args.task_queues))]
 
     stop, sampler_stop, lock = threading.Event(), threading.Event(), threading.Lock()
@@ -260,53 +336,12 @@ def main(argv: list[str] | None = None) -> int:
     sampler.join(timeout=30)
     final_memory = container_memory(args.container)
 
-    healthy = [value for value in health if value is not None]
-    summary = {
-        "schema": "durable-workflow.native-perf-smoke/v1",
-        "provenance": run_provenance(),
-        "workload": {
-            "namespaces": len(namespaces), "task_queues": len(pairs), "workers": len(workers),
-            "start_concurrency": args.start_concurrency, "start_seconds": round(started_seconds, 3),
-            "workload_seconds": round(workload_seconds, 3),
-        },
-        "workflows": {
-            "requested": args.workflows, "started": len(start_latencies), "start_errors": len(start_errors),
-            "start_error_examples": start_errors[:5], "completed": counters.get("completed", 0),
-            "start_p50_seconds": percentile(start_latencies, 0.50), "start_p95_seconds": percentile(start_latencies, 0.95),
-        },
-        "workers": {name: counters.get(name, 0) for name in ("polls", "poll_errors", "complete_errors", "heartbeat_errors", "transport_errors")},
-        "health": {
-            "samples": len(health), "failures": len(health) - len(healthy),
-            "p95_seconds": percentile(healthy, 0.95), "max_seconds": max(healthy) if healthy else None,
-        },
-        "memory": {
-            "samples": len(memory), "max_bytes": max(memory) if memory else 0,
-            "first_bytes": memory[0] if memory else None, "final_bytes": final_memory,
-        },
-    }
-    limits = {
-        "min_completion_ratio": args.min_completion_ratio,
-        "max_health_latency_seconds": args.max_health_latency_seconds,
-        "max_server_memory_mb": args.max_server_memory_mb,
-    }
-    summary["limits"] = limits
-    summary["failures"] = evaluate(summary, limits)
-    summary["outcome"] = "pass" if not summary["failures"] else "fail"
-
-    args.output.mkdir(parents=True, exist_ok=True)
-    (args.output / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    mib = lambda value: "n/a" if value is None else f"{value / 1048576:.1f} MiB"  # noqa: E731
-    lines = [
-        "## Native perf smoke", "",
-        f"- Outcome: **{summary['outcome']}**",
-        f"- Workflows: {summary['workflows']['completed']}/{args.workflows} completed, {len(start_errors)} start errors",
-        f"- Start latency p50/p95: {summary['workflows']['start_p50_seconds']}s / {summary['workflows']['start_p95_seconds']}s",
-        f"- Health: {summary['health']['samples']} samples, max {summary['health']['max_seconds']}s",
-        f"- Server memory: peak {mib(summary['memory']['max_bytes'])}, after drain {mib(final_memory)} (ceiling {args.max_server_memory_mb:g} MiB)",
-    ]
-    lines += [f"- Failure: {failure}" for failure in summary["failures"]]
-    (args.output / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print("\n".join(lines))
+    summary = summarize(args, {
+        "namespaces": len(namespaces), "task_queues": len(pairs), "workers": len(workers),
+        "start_concurrency": args.start_concurrency, "start_seconds": round(started_seconds, 3),
+        "workload_seconds": round(workload_seconds, 3),
+    }, counters, start_latencies, start_errors, health, memory, final_memory)
+    write_report(args.output, summary, args.workflows, args.max_server_memory_mb)
     return 0 if not summary["failures"] else 1
 
 

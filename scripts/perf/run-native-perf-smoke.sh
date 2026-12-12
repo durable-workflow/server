@@ -32,5 +32,7 @@ endpoint="$(compose port server 8080)"
 container="$(compose ps -q server)"
 [[ "$container" =~ ^[0-9a-f]{12,64}$ ]] || { echo "Could not resolve the server container." >&2; exit 1; }
 
+# Plain HTTP to the server's loopback-only port.
+base_url="http://$endpoint" # NOSONAR
 python3 "$root/scripts/perf/native_perf_smoke.py" \
-  --base-url "http://$endpoint" --token "$token" --container "$container" --output "$output" "$@"
+  --base-url "$base_url" --token "$token" --container "$container" --output "$output" "$@"
