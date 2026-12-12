@@ -124,6 +124,15 @@
             "version": {"type": "integer", "const": 1}
           }
         },
+        "avro_json_signal_with_start_input_v1": {
+          "type": "object",
+          "description": "Optional. The instance accepts an Avro JSON envelope in signal_input, not the start input, on POST /api/workflows/{workflow_id}/signal-with-start/{signal_name}, from an authenticated operator or admin with a request_id. Version 1 covers no other route or member. Absent, malformed, a supported value other than true, or an unknown version means unavailable: send binary Avro.",
+          "required": ["supported", "version"],
+          "properties": {
+            "supported": {"type": "boolean", "const": true},
+            "version": {"type": "integer", "const": 1}
+          }
+        },
         "queries": {"type": "boolean"},
         "updates": {"type": "boolean"},
         "schedules": {"type": "boolean"},

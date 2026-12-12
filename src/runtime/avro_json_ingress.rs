@@ -4,6 +4,8 @@
 //! - `DW_AVRO_JSON_SIGNAL_INPUT_ENABLED`: the keyed current-run signal route.
 //! - `DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED`: the selected-run signal
 //!   route.
+//! - `DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED`: `signal_input` on the
+//!   signal-with-start route. The start `input` stays binary.
 //!
 //! The route guard authenticates the caller first. Every other route keeps its
 //! existing parser. The generic normalizer below remains a test seam for
@@ -37,10 +39,13 @@ pub(super) enum SignalRoute {
     Current,
     /// `POST /api/workflows/{workflow_id}/runs/{run_id}/signal/{signal_name}`
     SelectedRun,
+    /// `POST /api/workflows/{workflow_id}/signal-with-start/{signal_name}`,
+    /// `signal_input` only.
+    SignalWithStart,
 }
 
 impl SignalRoute {
-    const ALL: [Self; 2] = [Self::Current, Self::SelectedRun];
+    const ALL: [Self; 3] = [Self::Current, Self::SelectedRun, Self::SignalWithStart];
 
     /// The `GET /api/cluster/info` `capabilities` member for this route.
     /// Version 1 of a member never covers any other route.
@@ -48,13 +53,16 @@ impl SignalRoute {
         match self {
             Self::Current => "avro_json_signal_input_v1",
             Self::SelectedRun => "avro_json_selected_run_signal_input_v1",
+            Self::SignalWithStart => "avro_json_signal_with_start_input_v1",
         }
     }
 
-    /// The body member that carries the signal arguments.
+    /// The body member that carries the signal arguments. On
+    /// signal-with-start, `input` is the start input, which stays binary.
     const fn field(self) -> &'static str {
         match self {
             Self::Current | Self::SelectedRun => "input",
+            Self::SignalWithStart => "signal_input",
         }
     }
 
@@ -62,6 +70,7 @@ impl SignalRoute {
         match self {
             Self::Current => runtime.avro_json_signal_input_enabled(),
             Self::SelectedRun => runtime.avro_json_selected_run_signal_input_enabled(),
+            Self::SignalWithStart => runtime.avro_json_signal_with_start_input_enabled(),
         }
     }
 }
@@ -96,6 +105,12 @@ impl AdmittedRoute for CurrentRun {
 pub(super) struct SelectedRun;
 impl AdmittedRoute for SelectedRun {
     const ROUTE: SignalRoute = SignalRoute::SelectedRun;
+}
+
+/// The signal-with-start route's `signal_input`.
+pub(super) struct SignalWithStart;
+impl AdmittedRoute for SignalWithStart {
+    const ROUTE: SignalRoute = SignalRoute::SignalWithStart;
 }
 
 /// A signal body. With the route's startup switch off this is exactly the
@@ -663,6 +678,43 @@ mod tests {
         let binary = codec.transcode_avro_json(br#"{"value":null}"#, 2048).unwrap();
         expected["input"] = json!({"codec":"avro","blob":binary});
         assert_eq!(expected["signal_input"], json!(["first", "second"]));
+        assert_eq!(parsed, expected);
+        runtime.close().await;
+    }
+
+    #[tokio::test]
+    async fn signal_with_start_parser_converts_only_signal_input() {
+        use crate::runtime::runtime_credentials::Principal;
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime(dir.path()).await;
+        let body = br#"{
+            "request_id":"untouched", "memo":{"list":{"1":"second","0":"first"}},
+            "input":{"value":{"value":null},"codec":"avro-json"},
+            "signal_input":{"codec":"avro-json","value":{"value":null}}
+        }"#;
+        let StartBody(mut expected) = json_body::from_slice(body).unwrap();
+        let mut request = Request::builder().header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.as_slice())).unwrap();
+        request.extensions_mut().insert(AuthenticatedPrincipal {
+            principal: Principal::role("operator", "token", false),
+        });
+        // The keyed signal switch alone converts nothing on this route.
+        let mut keyed_only = Request::builder().header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.as_slice())).unwrap();
+        keyed_only.extensions_mut().insert(runtime.clone().with_avro_json_signal_input(true));
+        let SignalBody::<SignalWithStart>(StartBody(untouched), _) =
+            SignalBody::from_request(keyed_only, &()).await.unwrap();
+        assert_eq!(untouched, expected);
+
+        request.extensions_mut().insert(runtime.clone().with_avro_json_signal_with_start_input(true));
+        let SignalBody::<SignalWithStart>(StartBody(parsed), _) =
+            SignalBody::from_request(request, &()).await.unwrap();
+        let codec = ValueCodec::new().unwrap();
+        let binary = codec.transcode_avro_json(br#"{"value":null}"#, 2048).unwrap();
+        // The start input is left for the ordinary start parser to refuse.
+        expected["signal_input"] = json!({"codec":"avro","blob":binary});
+        assert_eq!(expected["input"]["codec"], "avro-json");
         assert_eq!(parsed, expected);
         runtime.close().await;
     }

@@ -43,10 +43,10 @@ When enabled, the route accepts this body:
   history row.
 - The response is the ordinary signal response. It contains no payload.
 
-This switch admits no other route. The selected-run signal route has its own
-switch, described below. Every other route, including signal-with-start,
-updates, stream appends and worker completions, keeps its existing parser,
-which refuses the `avro-json` codec.
+This switch admits no other route. The selected-run signal route and
+signal-with-start each have their own switch, described below. Every other
+route, including updates, stream appends and worker completions, keeps its
+existing parser, which refuses the `avro-json` codec.
 
 Restart with the switch off to roll back. Stored signals are already binary,
 so no data changes. A binary retry with the same typed arguments under the
@@ -157,3 +157,107 @@ The rollout and authority rules of the keyed member apply unchanged. An
 instance without the switch refuses with `422 unsupported_payload_codec` and
 writes nothing, so the client can resend as binary Avro under the same
 `request_id`. Discovery grants no authority.
+
+## Signal-with-start admission
+
+`DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED` is a separate Native startup
+setting. It defaults off and accepts the same values as the other signal
+switches. Explicit `true` or `1` admits Avro JSON in one body member of one
+route: `signal_input` on
+`POST /api/workflows/{workflow_id}/signal-with-start/{signal_name}`. Native
+refuses invalid values at startup. The three signal switches are independent:
+none of them admits Avro JSON on another switch's route.
+
+### Which payloads version 1 admits
+
+A signal-with-start request carries two payloads: the start `input` and the
+signal's `signal_input`. Version 1 admits Avro JSON in `signal_input` only.
+This is the payload that the reviewed keyed-signal boundary covers. Start
+input has no reviewed Avro JSON boundary yet. The start route itself refuses
+the codec. Its retry rules also differ (see below).
+
+The start `input`, `memo` and every other start field keep the ordinary
+parser. An Avro JSON start `input` is refused with `422`, whether or not
+`signal_input` is Avro JSON, and nothing starts. On this route the refusal is
+`reason: validation_failed` with an `unsupported_payload_codec` message. A later version can admit start input only under a new
+member.
+
+When enabled, the route accepts this body:
+
+```json
+{
+  "request_id": "order-42-created",
+  "workflow_type": "orders.entity",
+  "task_queue": "orders",
+  "input": {"codec": "avro", "blob": "…"},
+  "signal_input": {"codec": "avro-json", "value": {"value": {"durable_workflow.protocol.ArrayValue": {"items": []}}}}
+}
+```
+
+- The caller must authenticate as an operator or admin through the existing
+  route guard. The `none` auth driver gets `403 avro_json_requires_identity`
+  before any conversion.
+- `request_id` is required when `signal_input` is Avro JSON. It stays
+  optional for binary intakes.
+- `signal_input` must be exactly `codec` and `value`. The datum is checked
+  against the fixed Value schema and the depth, count and byte limits.
+- Conversion completes before the intake transaction. A refusal therefore
+  starts no run, reserves no workflow or run ID, and writes no receipt,
+  command, signal or history row.
+- The response is the ordinary signal-with-start response, with both
+  receipts. It contains no payload.
+
+### Idempotency across start and signal
+
+The existing intake key decides retries, unchanged. It binds the signal name,
+the typed signal arguments and the workflow type. The intent digest also
+names the signal-with-start operation.
+
+- A retry with equal typed signal arguments returns the original pair of
+  start and signal receipts, with `retained: true` and the original status
+  code. The arguments can be Avro JSON in another member order or the
+  canonical binary. The retry starts nothing, before any run gate.
+- A retry with a changed typed signal value is
+  `409 request_id_conflict` with `conflict: ["arguments"]`. This includes a
+  changed numeric branch, double bits or Unicode code points. A changed
+  signal name or workflow type is also `409 request_id_conflict`.
+- The start half is not part of the key. This is the existing
+  signal-with-start rule for binary intakes. A retry with a different start
+  `input`, `task_queue`, timeouts or policies returns the original receipts,
+  unchanged. A client that needs a different start must use a new
+  `request_id`.
+- A plain signal's key is never an intake's key, and the reverse also holds.
+  Reusing the `request_id` on the keyed signal route is
+  `409 request_id_conflict`.
+
+Restart with the switch off to roll back. Stored signals and start inputs are
+already binary, so no data changes. A binary retry with the same typed signal
+arguments under the same `request_id` returns the original receipts.
+
+### Discovery
+
+With the switch on and authentication enforced, `GET /api/cluster/info`
+publishes this member under `capabilities`:
+
+```json
+{
+  "avro_json_signal_with_start_input_v1": {
+    "supported": true,
+    "version": 1
+  }
+}
+```
+
+With the switch off, or with the `none` auth driver, the member is absent and
+nothing else in discovery changes. Like the other signal members, it is not
+part of `worker_protocol.server_capabilities`. It does not change the worker
+capabilities digest.
+
+Version 1 covers only `signal_input` on the signal-with-start route, and it
+never widens. It does not cover the start `input`. It does not cover the
+keyed or selected-run signal routes. Their members do not cover this route.
+
+The rollout and authority rules of the keyed member apply unchanged. An
+instance without the switch refuses with the same `422`
+`unsupported_payload_codec` validation failure and starts nothing. The client can then resend `signal_input` as binary Avro
+under the same `request_id`. Discovery grants no authority.
