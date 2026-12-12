@@ -2537,8 +2537,8 @@ curl -H "Authorization: Bearer operator-secret" \
 Existing deployments can keep `DW_AUTH_TOKEN`. When no role tokens
 are configured, that legacy token keeps full API access. Once any role token is
 configured, the legacy token is treated as an admin token and no longer grants
-worker-plane access. Set `DW_AUTH_BACKWARD_COMPATIBLE=false` to
-require role-scoped credentials only.
+worker-plane access. Native requires `DW_AUTH_TOKEN` and has no role-only mode:
+it refuses to start with `DW_AUTH_BACKWARD_COMPATIBLE=false`.
 
 The native Server does not read named principal tokens. It refuses to start
 when `DW_PRINCIPAL_TOKENS` (or `WORKFLOW_SERVER_PRINCIPAL_TOKENS`) is set to
@@ -2576,24 +2576,11 @@ recovery; database credentials cannot grant the `admin` role.
 
 ### Signature Authentication
 
-Signature auth supports the same role split with role-scoped HMAC keys:
-
-```env
-DW_AUTH_DRIVER=signature
-DW_WORKER_SIGNATURE_KEY=worker-hmac-key
-DW_OPERATOR_SIGNATURE_KEY=operator-hmac-key
-DW_ADMIN_SIGNATURE_KEY=admin-hmac-key
-```
-
-```bash
-# HMAC-SHA256 of the request body
-curl -H "X-Signature: COMPUTED_SIGNATURE" \
-     -H "X-Durable-Workflow-Control-Plane-Version: 2" \
-     http://localhost:8080/api/workflows
-```
-
-The legacy `DW_SIGNATURE_KEY` follows the same compatibility rule
-as the legacy bearer token.
+The native Server has no signature authentication. It refuses to start with
+`DW_AUTH_DRIVER=signature`, and it ignores `DW_SIGNATURE_KEY` and the
+role-scoped `DW_WORKER_SIGNATURE_KEY`, `DW_OPERATOR_SIGNATURE_KEY` and
+`DW_ADMIN_SIGNATURE_KEY`. Use bearer tokens: the role-scoped tokens above, or
+runtime credentials.
 
 Set `DW_AUTH_DRIVER=none` to disable authentication (development only). It
 admits every request as an administrator. The native 3.x release image
@@ -2605,7 +2592,7 @@ accepts it.
 
 The native Server has no pluggable auth-provider class: it refuses to start
 with a non-empty `DW_AUTH_PROVIDER` (the retired PHP Server's Laravel
-`App\Contracts\AuthProvider` hook). Use token or signature authentication
+`App\Contracts\AuthProvider` hook). Use token authentication
 above, with role-scoped credentials.
 
 ### Operator UI (Waterline)
@@ -3197,133 +3184,84 @@ that uses it.
 
 #### Environment variable reference
 
-The table below is the environment compatibility catalog. Native startup
-classifies each setting as honored, ignored (it changes nothing native clients
-or operators observe) or refused unless it keeps its default. Descriptions of
-ignored settings record the retired PHP Server's meaning.
+Native startup audits every `DW_*` setting in the environment compatibility
+catalog and gives each one of three dispositions:
+
+- **Honored:** native reads the setting. The tables below give its native
+  meaning.
+- **Refused unless default:** native refuses to start unless the setting is
+  unset or keeps the listed value. The startup error names the setting, the
+  accepted value and the reason. See
+  [settings native refuses](#settings-native-refuses).
+- **Ignored:** native accepts any value and changes nothing. See
+  [settings native ignores](#settings-native-ignores).
+
+Native reads its environment once, at startup. To change a setting, restart or
+replace every Server process that uses it.
 
 | `DW_*` name | Default | Description |
 | --- | --- | --- |
-| `DW_MODE` | `service` | Server mode. Only `service` (external workers poll) is accepted; the Server refuses to start with any other value. |
-| `DW_OBSERVABILITY_CONTEXT_ENABLED` | `false` | Enable optional trace context persistence, poll delivery and capability discovery when the application-owned API and nullable schema are installed. See [trace context preparation](observability-context.md). |
-| `DW_ACTIVITY_FAILURE_CAUSES_ENABLED` | `false` | Native only. Admit a v1 `failure.causes` list on remote activity failure reports and advertise `worker_protocol.server_capabilities.activity_failure_cause_chain` in cluster discovery and registration responses. Accepts `true`, `false`, `1` or `0`; other values refuse startup. Turning it off later keeps retained lists and their reader restriction. See [Remote activity failure causes](contracts/activity-failure-cause-chain.md#discovery-and-rollout). |
-| `DW_AVRO_JSON_SIGNAL_INPUT_ENABLED` | `false` | Native only. Accept an Avro JSON `input` envelope on the keyed current-run signal route and advertise `capabilities.avro_json_signal_input_v1` in cluster discovery. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
-| `DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED` | `false` | Native only. Accept an Avro JSON `input` envelope on the selected-run signal route, `POST /api/workflows/{id}/runs/{runId}/signal/{name}`, and advertise `capabilities.avro_json_selected_run_signal_input_v1` in cluster discovery. Independent of the keyed switch. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
-| `DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED` | `false` | Native only. Accept an Avro JSON `signal_input` envelope on `POST /api/workflows/{id}/signal-with-start/{name}` and advertise `capabilities.avro_json_signal_with_start_input_v1` in cluster discovery. The start `input` stays binary. Independent of the other signal switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
-| `DW_OBSERVABILITY_BAGGAGE_ALLOWLIST` | `[]` | JSON list of baggage keys permitted on run origins. Dispatch and secondary links never carry baggage. |
+| `DW_OBSERVABILITY_CONTEXT_ENABLED` | `false` | `true` or `1` accepts a caller's W3C `traceparent` on workflow start, signal, update and cancellation, delivers it on opted-in workflow and activity polls, and advertises `worker_protocol.server_capabilities.observability_context`. Any other value leaves it off. See [native trace origins](observability-context.md#native-trace-origins-and-command-links). |
+| `DW_ACTIVITY_FAILURE_CAUSES_ENABLED` | `false` | Admit a v1 `failure.causes` list on remote activity failure reports and advertise `worker_protocol.server_capabilities.activity_failure_cause_chain` in cluster discovery and registration responses. Accepts `true`, `false`, `1` or `0`; other values refuse startup. Turning it off later keeps retained lists and their reader restriction. See [Remote activity failure causes](contracts/activity-failure-cause-chain.md#discovery-and-rollout). |
+| `DW_AVRO_JSON_SIGNAL_INPUT_ENABLED` | `false` | Accept an Avro JSON `input` envelope on the keyed current-run signal route and advertise `capabilities.avro_json_signal_input_v1` in cluster discovery. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
+| `DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED` | `false` | Accept an Avro JSON `input` envelope on the selected-run signal route, `POST /api/workflows/{id}/runs/{runId}/signal/{name}`, and advertise `capabilities.avro_json_selected_run_signal_input_v1` in cluster discovery. Independent of the keyed switch. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
+| `DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED` | `false` | Accept an Avro JSON `signal_input` envelope on `POST /api/workflows/{id}/signal-with-start/{name}` and advertise `capabilities.avro_json_signal_with_start_input_v1` in cluster discovery. The start `input` stays binary. Independent of the other signal switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
 | `DW_EXTERNAL_PAYLOAD_COMPLETION_MAX_BYTES` | (unset) | Distinct bytes permitted across immutable upload slots in one leased completion; defaults to `DW_EXTERNAL_PAYLOAD_MAX_BYTES`. |
-| `DW_SERVER_ID` | `gethostname()` | Unique identifier for this server instance. |
-| `DW_SERVER_KEY` | generated at container boot | Optional server-internal runtime key. |
-| `DW_DEFAULT_NAMESPACE` | `default` | Namespace used when a request omits the namespace header. |
-| `DW_TASK_DISPATCH_MODE` | (unset) | Override for `workflows.v2.task_dispatch_mode`. Set to `queue` to dispatch locally in service mode. |
-| `DW_EXTERNAL_EXECUTOR_CONFIG_PATH` | (unset) | Optional path to an external executor handler-mapping JSON config. |
-| `DW_EXTERNAL_EXECUTOR_CONFIG_OVERLAY` | (unset) | Optional named overlay to apply before validating the external executor config. |
-| `DW_AUTH_PROVIDER` | (unset) | Optional FQCN implementing `App\Contracts\AuthProvider`; unset uses the built-in driver. |
-| `DW_AUTH_DRIVER` | `token` | `none`, `token`, or `signature`. |
-| `DW_AUTH_TOKEN` | (unset) | Single shared bearer token (backward-compat credential). |
-| `DW_SIGNATURE_KEY` | (unset) | HMAC key used when `DW_AUTH_DRIVER=signature` and no role-scoped key is configured. |
+| `DW_SERVER_ID` | the host name | Identifier for this Server process, reported as `server_id` in cluster discovery. |
+| `DW_SERVER_KEY` | (unset) | Key that signs schedule list continuation tokens. Unset, native uses `APP_KEY`, then `DW_AUTH_TOKEN`, so tokens stay valid across restarts. Give every replica the same value. |
+| `DW_AUTH_DRIVER` | `token` | `token`, the only driver a release image accepts. `none` admits every request as an administrator and only a development build accepts it. Any other value, including `signature`, refuses startup. |
+| `DW_AUTH_TOKEN` | (required) | Shared bearer token. Native refuses to start without it. With no role token set it has full access; once a role token is set it acts as an admin token and no longer reaches the worker plane. |
 | `DW_WORKER_TOKEN` | (unset) | Bearer token for worker registration, deregistration, polling, heartbeat, and completion. |
 | `DW_OPERATOR_TOKEN` | (unset) | Bearer token for the operator control plane and diagnostic worker registration; polling remains worker-only. |
 | `DW_ADMIN_TOKEN` | (unset) | Bearer token for the admin control plane and diagnostic worker registration; polling remains worker-only. |
-| `DW_METRICS_TOKEN` | (unset) | Native only. Scrape-only bearer token for `GET /metrics` in any namespace; reaches no other route and must differ from every other token. |
-| `DW_HTTP_ACCESS_LOG` | `false` | Native only. Set to `true` or `1` to write request timing JSON to stderr. |
-| `DW_HTTP_BODY_READ_TIMEOUT_SECONDS` | `60` | Native only. Seconds a request body may take to arrive in full. A slower body is refused with `408 request_body_timeout` and the connection is closed. External payload uploads keep their own transfer deadline. |
-| `DW_TRANSITION_RUN_SNAPSHOT` | `true` | Native only. Within one write transaction, serve repeated reads of the same run row, worker registration and SDK behavior flag activation from the first read, until the transaction writes them. Responses and history are unchanged. Set `0` or `false` to read every time. |
-| `DW_VIEWER_TOKEN` | (unset) | Native only. Bearer token for the read-only `viewer` role: operator reads, `GET /api/system/*`, cluster discovery and workflow queries. Must differ from every other token. |
-| `DW_WATERLINE_ENABLED` | `false` | Native only. Serve the [operator UI (Waterline)](#operator-ui-waterline), its sessions and its cookie-authenticated API under `DW_WATERLINE_PATH`. A Server built without the UI refuses to start with this on. |
-| `DW_WATERLINE_PATH` | `/waterline` | Native only. Absolute base path for Waterline, with no trailing slash, not under `/api` or `/metrics`. |
-| `DW_WATERLINE_COOKIE_SECURE` | `true` | Native only. Set `false` to drop `Secure` from the session cookie when browsers use plain HTTP. |
-| `DW_WATERLINE_SESSION_TTL_SECONDS` | `28800` | Native only. Absolute session lifetime, from 300 to 86400 seconds. |
-| `DW_WATERLINE_ENV_NAME` | (unset) | Native only. Environment badge name shown by Waterline, at most 64 characters. Replaces `WATERLINE_ENV_NAME`, which is still read when this is unset. |
-| `DW_WATERLINE_ENV_COLOR` | `neutral` | Native only. Badge color: `blue`, `green`, `orange`, `purple`, `red`, `yellow` or `neutral`. Needs `DW_WATERLINE_ENV_NAME`. Replaces `WATERLINE_ENV_COLOR`. |
-| `DW_WATERLINE_SESSION_IDLE_SECONDS` | `1800` | Native only. Idle timeout, from 60 seconds up to the lifetime; defaults to the lifetime when that is shorter. |
-| `DW_PRINCIPAL_TOKENS` | (unset) | Not supported by native. Native refuses to start unless it is unset or empty; use runtime credentials for named principals. |
+| `DW_METRICS_TOKEN` | (unset) | Scrape-only bearer token for `GET /metrics` in any namespace; reaches no other route and must differ from every other token. |
+| `DW_VIEWER_TOKEN` | (unset) | Bearer token for the read-only `viewer` role: operator reads, `GET /api/system/*`, cluster discovery and workflow queries. Must differ from every other token. |
 | `DW_RUNTIME_CREDENTIALS_ENABLED` | `false` | Enable durable, namespace-bound operator and worker credentials managed through the admin API. |
-| `DW_WORKER_SIGNATURE_KEY` | (unset) | Role-scoped HMAC key for worker registration, deregistration, polling, heartbeat, and completion. |
-| `DW_OPERATOR_SIGNATURE_KEY` | (unset) | Role-scoped HMAC key for the operator control plane and diagnostic worker registration; polling remains worker-only. |
-| `DW_ADMIN_SIGNATURE_KEY` | (unset) | Role-scoped HMAC key for the admin control plane and diagnostic worker registration; polling remains worker-only. |
-| `DW_AUTH_BACKWARD_COMPATIBLE` | `true` | Honor `DW_AUTH_TOKEN` / `DW_SIGNATURE_KEY` as a fallback when role credentials are missing. |
-| `DW_TRUST_FORWARDED_ATTRIBUTION_HEADERS` | `false` | Accept forwarded caller/auth headers from a trusted gateway. |
-| `DW_CALLER_TYPE_HEADER` | `X-Workflow-Caller-Type` | Request header carrying the forwarded caller type. |
-| `DW_CALLER_LABEL_HEADER` | `X-Workflow-Caller-Label` | Request header carrying the forwarded caller label. |
-| `DW_AUTH_STATUS_HEADER` | `X-Workflow-Auth-Status` | Request header carrying the forwarded auth status. |
-| `DW_AUTH_METHOD_HEADER` | `X-Workflow-Auth-Method` | Request header carrying the forwarded auth method. |
+| `DW_HTTP_ACCESS_LOG` | `false` | Set to `true` or `1` to write request timing JSON to stderr. |
+| `DW_HTTP_BODY_READ_TIMEOUT_SECONDS` | `60` | Seconds a request body may take to arrive in full. A slower body is refused with `408 request_body_timeout` and the connection is closed. External payload uploads keep their own transfer deadline. |
+| `DW_TRANSITION_RUN_SNAPSHOT` | `true` | Within one write transaction, serve repeated reads of the same run row, worker registration and SDK behavior flag activation from the first read, until the transaction writes them. Responses and history are unchanged. Set `0` or `false` to read every time. |
+| `DW_WATERLINE_ENABLED` | `false` | Serve the [operator UI (Waterline)](#operator-ui-waterline), its sessions and its cookie-authenticated API under `DW_WATERLINE_PATH`. A Server built without the UI refuses to start with this on. |
+| `DW_WATERLINE_PATH` | `/waterline` | Absolute base path for Waterline, with no trailing slash, not under `/api` or `/metrics`. |
+| `DW_WATERLINE_COOKIE_SECURE` | `true` | Set `false` to drop `Secure` from the session cookie when browsers use plain HTTP. |
+| `DW_WATERLINE_SESSION_TTL_SECONDS` | `28800` | Absolute session lifetime, from 300 to 86400 seconds. |
+| `DW_WATERLINE_SESSION_IDLE_SECONDS` | `1800` | Idle timeout, from 60 seconds up to the lifetime; defaults to the lifetime when that is shorter. |
+| `DW_WATERLINE_ENV_NAME` | (unset) | Environment badge name shown by Waterline, at most 64 characters. Replaces `WATERLINE_ENV_NAME`, which is still read when this is unset. |
+| `DW_WATERLINE_ENV_COLOR` | `neutral` | Badge color: `blue`, `green`, `orange`, `purple`, `red`, `yellow` or `neutral`. Needs `DW_WATERLINE_ENV_NAME`. Replaces `WATERLINE_ENV_COLOR`. |
 | `DW_WORKER_POLL_TIMEOUT` | `30` | Seconds the server holds a poll open. |
-| `DW_WORKER_POLL_INTERVAL_MS` | `1000` | Internal scan interval during an open poll. |
-| `DW_WORKER_POLL_SIGNAL_CHECK_INTERVAL_MS` | `100` | Wake-signal check interval during an open poll. |
-| `DW_POLLING_CACHE_PATH` | `storage/.../server-polling/<APP_ENV>` | Writable local coordination and wait-lock directory, also required with Redis or database polling caches. |
-| `DW_WAKE_SIGNAL_TTL_SECONDS` | `max(DW_WORKER_POLL_TIMEOUT + 5, 60)` | TTL for per-queue wake signals. |
-| `DW_WORKER_LONG_POLL_MAX_CONCURRENT` | (unset; derived for PHP CLI server) | Optional cap for concurrent held workflow/activity worker long-poll waits on this server node. Query-task polls use a separate wait budget so live workflow queries are not starved by idle workflow/activity waits. Native honors it as a node-wide cap with the same `429 long_poll_capacity_exhausted` refusal; unset, native waits are unbounded (see [Native long-poll capacity](#native-long-poll-capacity)). |
-| `DW_WORKER_LONG_POLL_RESERVED_HTTP_WORKERS` | `2` | PHP CLI server workers reserved for health and control-plane requests when deriving the workflow/activity long-poll wait cap. Native has no request-worker pool; it reads this as the number of its request-pool database connections that long-poll probes leave free. Unset, native reserves none for it; the held-poll work listed under native long-poll capacity still leaves the request pool's last connection free. |
-| `DW_MAX_TASKS_PER_POLL` | `1` | Maximum tasks returned per poll. |
-| `DW_SQLITE_CLAIM_LOCK_TTL_SECONDS` | `10` | Seconds the SQLite quickstart backend holds the cache-backed worker poll claim gate before the lock expires. |
-| `DW_SQLITE_CLAIM_LOCK_WAIT_SECONDS` | `5` | Seconds SQLite worker poll claims wait for the cache-backed claim gate before returning backend lock pressure. |
-| `DW_WORKFLOW_TASK_MAX_ACTIVE_LEASES_PER_QUEUE` | (unset) | Optional server-side cap for active workflow-task leases per namespace/task queue. |
-| `DW_WORKFLOW_TASK_MAX_ACTIVE_LEASES_PER_NAMESPACE` | (unset) | Optional server-side cap for active workflow-task leases across all task queues in a namespace. |
-| `DW_WORKFLOW_TASK_MAX_DISPATCHES_PER_MINUTE` | (unset) | Optional server-side cap for workflow-task dispatches per minute per namespace/task queue. |
-| `DW_WORKFLOW_TASK_MAX_DISPATCHES_PER_MINUTE_PER_NAMESPACE` | (unset) | Optional server-side cap for workflow-task dispatches per minute across all task queues in a namespace. |
-| `DW_ACTIVITY_TASK_MAX_ACTIVE_LEASES_PER_QUEUE` | (unset) | Optional server-side cap for active activity-task leases per namespace/task queue. |
-| `DW_ACTIVITY_TASK_MAX_ACTIVE_LEASES_PER_NAMESPACE` | (unset) | Optional server-side cap for active activity-task leases across all task queues in a namespace. |
-| `DW_ACTIVITY_TASK_MAX_DISPATCHES_PER_MINUTE` | (unset) | Optional server-side cap for activity-task dispatches per minute per namespace/task queue. |
-| `DW_ACTIVITY_TASK_MAX_DISPATCHES_PER_MINUTE_PER_NAMESPACE` | (unset) | Optional server-side cap for activity-task dispatches per minute across all task queues in a namespace. |
-| `DW_TASK_QUEUE_ADMISSION_OVERRIDES` | `{}` | JSON overrides keyed by `namespace:task_queue`, `namespace:*`, `task_queue`, or `*` for workflow/activity active lease, dispatch-per-minute, namespace, and downstream budget-group caps. |
-| `DW_DUE_TIMER_RECOVERY_SCAN_LIMIT` | `5` | Max due service-mode timer tasks recovered per worker poll pass. |
-| `DW_EXPIRED_WORKFLOW_TASK_RECOVERY_SCAN_LIMIT` | `5` | Max expired workflow tasks recovered per pass. |
-| `DW_EXPIRED_WORKFLOW_TASK_RECOVERY_TTL_SECONDS` | `5` | Min seconds between expired-task recovery passes. |
-| `DW_WORKER_PROTOCOL_VERSION` | `WorkerProtocol::VERSION` | Override for the advertised worker protocol version. |
-| `DW_HISTORY_PAGE_SIZE_DEFAULT` | `DEFAULT_HISTORY_PAGE_SIZE` | Default page size for worker history reads. |
-| `DW_HISTORY_PAGE_SIZE_MAX` | `MAX_HISTORY_PAGE_SIZE` | Maximum page size honored for worker history reads. |
+| `DW_WORKER_LONG_POLL_MAX_CONCURRENT` | (unset) | Node-wide cap on held workflow and activity long-poll waits. A poll that would wait past it is answered at once with `429 long_poll_capacity_exhausted` and `Retry-After: 1`. Unset or not a number, waits are unbounded; `0` refuses every wait. See [Native long-poll capacity](#native-long-poll-capacity). |
+| `DW_WORKER_LONG_POLL_RESERVED_HTTP_WORKERS` | (unset) | Request-pool database connections that worker poll probes leave free for health, readiness and control-plane requests. Unset, none are reserved; the held-poll work listed under [native long-poll capacity](#native-long-poll-capacity) still leaves the request pool's last connection free. |
+| `DW_QUERY_TASK_POLL_MAX_CONCURRENT` | (unset) | Node-wide cap on held query-task and update-validation poll waits, separate from `DW_WORKER_LONG_POLL_MAX_CONCURRENT` so idle workflow and activity polls cannot starve live queries. A pending query is still claimed before a poll waits. Unset, waits are unbounded. |
+| `DW_EXPIRED_WORKFLOW_TASK_RECOVERY_SCAN_LIMIT` | `5` | Most workflow tasks leased to each stale worker that one poll probe recovers, at least 1. |
+| `DW_HISTORY_PAGE_SIZE_DEFAULT` | `500` | Default page size for worker history reads. |
+| `DW_HISTORY_PAGE_SIZE_MAX` | `1000` | Maximum page size honored for worker history reads. Every page holds 1 to 1000 events. |
 | `DW_QUERY_TASK_TIMEOUT` | `min(max(DW_WORKER_POLL_TIMEOUT + 15, 40), 55)` | Seconds the control plane waits for a worker query response. The default covers one worker long-poll cycle plus dispatch grace, while the 55-second ceiling preserves time to return a structured failure before the standard client transport deadline. |
 | `DW_QUERY_TASK_LEASE_TIMEOUT` | `DW_WORKFLOW_TASK_TIMEOUT` | Configured lease timeout for ephemeral query tasks, with a minimum of 1 second. Each claim expires at the earlier of claim time plus this timeout and the original query deadline. A short lease can expire before the caller deadline. |
 | `DW_QUERY_TASK_TTL_SECONDS` | `180` | Retention floor for query-task result rows. Effective retention is `max(60, DW_QUERY_TASK_TTL_SECONDS, DW_QUERY_TASK_TIMEOUT + max(1, DW_QUERY_TASK_LEASE_TIMEOUT) + 60)` seconds. Retention does not extend query execution authority. |
-| `DW_QUERY_TASK_MAX_PENDING_PER_QUEUE` | `1024` | Max pending cache-backed query tasks per namespace/task queue before new queries are rejected. |
-| `DW_QUERY_TASK_POLL_MAX_CONCURRENT` | (unset; derived for PHP CLI server) | Optional cap for concurrent held idle query-task worker long-poll waits. Pending query tasks are still claimed immediately before an idle poll waits; the default standalone image derives one query-task wait slot. Native honors it, also for update-validation polls as PHP does; unset, native waits are unbounded. |
 | `DW_WORKFLOW_TASK_TIMEOUT` | `60` | Default workflow-task lease timeout (seconds). |
-| `DW_ACTIVITY_TASK_TIMEOUT` | `300` | Default activity-task lease timeout (seconds). |
+| `DW_ACTIVITY_TASK_TIMEOUT` | `300` | Default activity-task lease timeout, an integer from 1 to 86400 seconds; any other value refuses startup. |
 | `DW_WORKER_STALE_AFTER_SECONDS` | `max(DW_WORKER_HEARTBEAT_INTERVAL_SECONDS * 3, 30)` | Seconds before a worker heartbeat is considered stale. |
-| `DW_WORKER_REGISTRATION_RETENTION_SECONDS` | `86400` | Native server only: seconds without a heartbeat after which a worker registration is deleted. Never less than `DW_WORKER_STALE_AFTER_SECONDS`. |
-| `DW_WORKER_LEASE_CREDENTIAL` | `required` | Native server only: which workers must send their current `registration_token` with lease requests. `required`: every worker. `declared`: explicit temporary compatibility opt-down for workers whose registration declares the `lease_registration_token` capability. Unset or blank means `required`; any other value stops startup with `invalid_worker_lease_credential_configuration`. |
-| `DW_WORKER_HEARTBEAT_INTERVAL_SECONDS` | `10` | Cadence in seconds advertised to SDK workers for fleet heartbeats. |
-| `DW_MAX_HISTORY_EVENTS` | `50000` | Has no effect. No Server release reads it and history per run is not capped. Bound long histories with continue-as-new. |
-| `DW_HISTORY_RETENTION_DAYS` | `30` | Default retention for closed-run history (namespaces can override). |
-| `DW_MAX_PAYLOAD_BYTES` | `2097152` | Max serialized bytes for a single payload. |
+| `DW_WORKER_REGISTRATION_RETENTION_SECONDS` | `86400` | Seconds without a heartbeat after which a worker registration is deleted. Never less than `DW_WORKER_STALE_AFTER_SECONDS`. |
+| `DW_WORKER_LEASE_CREDENTIAL` | `required` | Which workers must send their current `registration_token` with lease requests. `required`: every worker. `declared`: explicit temporary compatibility opt-down for workers whose registration declares the `lease_registration_token` capability. Unset or blank means `required`; any other value stops startup with `invalid_worker_lease_credential_configuration`. |
+| `DW_WORKER_HEARTBEAT_INTERVAL_SECONDS` | `10` | Cadence in seconds advertised to SDK workers for fleet heartbeats, kept between 1 and 3600. |
+| `DW_HISTORY_RETENTION_DAYS` | `30` | Default retention for closed-run history, an integer from 1 to 365 days; namespaces can override it. Any other value refuses startup. |
+| `DW_MAX_PAYLOAD_BYTES` | `2097152` | Max serialized bytes for a single payload, advertised as `limits.max_payload_bytes` in cluster discovery. |
 | `DW_EXTERNAL_PAYLOAD_MAX_BYTES` | `67108864` | Max encoded bytes accepted by the authenticated runtime external-payload transport. |
 | `DW_EXTERNAL_PAYLOAD_REQUEST_TIMEOUT` | `30` | Advertised upload/fetch request-timeout budget in seconds. |
 | `DW_EXTERNAL_PAYLOAD_UPLOAD_EXPIRY` | `3600` | Seconds an unclaimed uploaded reference remains valid. |
-| `DW_EXTERNAL_PAYLOAD_S3_ACCESS_KEY_ID` | (unset) | Optional access-key ID for the S3-compatible external-payload disk; omit with its secret when workload identity supplies credentials. |
-| `DW_EXTERNAL_PAYLOAD_S3_SECRET_ACCESS_KEY` | (unset) | Optional secret access key for the S3-compatible external-payload disk; set it together with the access-key ID. |
-| `DW_EXTERNAL_PAYLOAD_S3_SESSION_TOKEN` | (unset) | Optional session token used with temporary S3-compatible credentials. |
-| `DW_EXTERNAL_PAYLOAD_S3_REGION` | `us-east-1` | Region used by the S3-compatible external-payload disk. |
-| `DW_EXTERNAL_PAYLOAD_S3_BUCKET` | (unset) | Bucket used by the S3-compatible external-payload disk. |
-| `DW_EXTERNAL_PAYLOAD_S3_ENDPOINT` | (unset) | Optional HTTPS endpoint for an S3-compatible external-payload service. |
-| `DW_EXTERNAL_PAYLOAD_S3_USE_PATH_STYLE_ENDPOINT` | `false` | Use path-style bucket addressing for the S3-compatible external-payload service. |
-| `DW_MAX_MEMO_BYTES` | `262144` | Max serialized bytes for a workflow memo. |
+| `DW_MAX_MEMO_BYTES` | `262144` | Max serialized bytes for a schedule's memo, advertised as `limits.max_memo_bytes` in cluster discovery. A workflow run's memo is bounded by `DW_V2_LIMIT_MEMO_SIZE_BYTES`. |
 | `DW_MAX_SEARCH_ATTRIBUTES` | `100` | Max search attributes per workflow. |
-| `DW_MAX_PENDING_ACTIVITIES` | `2000` | Max pending activities per run. |
-| `DW_MAX_PENDING_CHILDREN` | `2000` | Max pending child workflows per run. |
-| `DW_COMPRESSION_ENABLED` | `true` | Enable gzip/deflate on JSON responses over the size threshold. |
-| `DW_EXPOSE_PACKAGE_PROVENANCE` | `false` | Include `package_provenance` in `/api/cluster/info` (admin-only). |
-| `DW_PACKAGE_PROVENANCE_PATH` | `<base_path>/.package-provenance` | Path to the package provenance file written at Docker build time. |
-| `DW_ENV_AUDIT_STRICT` | `0` | When `1`, the entrypoint fails container boot on unknown/legacy DW vars. |
-| `DW_BOOTSTRAP_RETRIES` | `30` | Bootstrap attempts before the entrypoint gives up. |
-| `DW_BOOTSTRAP_DELAY_SECONDS` | `2` | Seconds between bootstrap attempts. |
+| `DW_MAX_PENDING_ACTIVITIES` | `2000` | Advertised as `limits.max_pending_activities` in cluster discovery. The per-run cap native enforces is `DW_V2_LIMIT_PENDING_ACTIVITIES`. |
+| `DW_MAX_PENDING_CHILDREN` | `2000` | Advertised as `limits.max_pending_children` in cluster discovery. The per-run cap native enforces is `DW_V2_LIMIT_PENDING_CHILDREN`. |
+| `DW_COMPRESSION_ENABLED` | `true` | gzip- or deflate-encode JSON responses of 1024 bytes or more when the request's `Accept-Encoding` allows it. |
+| `DW_ENV_AUDIT_STRICT` | `0` | `1` makes startup refuse when the audit finds unknown or legacy `DW_*` names. |
 
-The bundled `durable-workflow/workflow` package reads the same
-`DW_V2_*` prefix for operator controls; every entry below is resolved
-inside the package's `config/workflows.php` via
-`Workflow\Support\Env::dw` and falls back to its legacy
-`WORKFLOW_V2_*` counterpart the same way the server's own vars do.
+These workflow-engine settings use the `DW_V2_*` prefix. Native also reads
+each one's `WORKFLOW_V2_*` legacy name when the `DW_V2_*` name is unset.
 
 | `DW_*` name | Default | Description |
 | --- | --- | --- |
-| `DW_V2_NAMESPACE` | (unset) | Scope workflow instances to a namespace. Unset means the default, visible-to-every-consumer namespace. |
-| `DW_V2_CURRENT_COMPATIBILITY` | (unset) | Worker-compatibility marker this worker advertises (e.g. `build-2026-04-17`). |
-| `DW_V2_SUPPORTED_COMPATIBILITIES` | (unset) | Comma-separated marker list the worker accepts, or `*` for any. |
-| `DW_V2_COMPATIBILITY_NAMESPACE` | (unset) | Compatibility namespace for independent fleets sharing one database. |
-| `DW_V2_COMPATIBILITY_HEARTBEAT_TTL` | `30` | Seconds a worker-compatibility heartbeat remains valid. |
-| `DW_V2_PIN_TO_RECORDED_FINGERPRINT` | `true` | Prefer an eligible recorded-definition worker; otherwise require strict replay by current code. False removes this preference, not build pins or replay checks. |
-| `DW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD` | `10000` | History event count at which the package signals continue-as-new. |
-| `DW_V2_CONTINUE_AS_NEW_SIZE_BYTES_THRESHOLD` | `5242880` | Serialized-history byte count at which the package signals continue-as-new. |
+| `DW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD` | `10000` | History event count at which continue-as-new is recommended. |
+| `DW_V2_CONTINUE_AS_NEW_SIZE_BYTES_THRESHOLD` | `5242880` | Serialized-history byte count at which continue-as-new is recommended. |
 | `DW_V2_HISTORY_EVENT_WARNING_THRESHOLD` | `8000` | Event count at which history pressure becomes `approaching`. |
 | `DW_V2_HISTORY_SIZE_BYTES_WARNING_THRESHOLD` | `4194304` | Serialized-history byte count at which history pressure becomes `approaching`. |
 | `DW_V2_CONTINUE_AS_NEW_FAN_OUT_THRESHOLD` | `200` | Largest recorded parallel group size at which continue-as-new is recommended. |
@@ -3331,36 +3269,85 @@ inside the package's `config/workflows.php` via
 | `DW_V2_HISTORY_EXPORT_SIGNING_KEY` | (unset) | Optional HMAC key authenticating history export archives. |
 | `DW_V2_HISTORY_EXPORT_SIGNING_KEY_ID` | (unset) | Optional key identifier recorded alongside signed exports. |
 | `DW_V2_UPDATE_WAIT_COMPLETION_TIMEOUT_SECONDS` | `10` | Seconds the server waits for an update to reach a terminal stage when the request omits `wait_timeout_seconds`. Values above 60 are treated as 60; a request may ask for 1 to 60 seconds. |
-| `DW_V2_UPDATE_WAIT_POLL_INTERVAL_MS` | `50` | Milliseconds between update-stage polls. |
-| `DW_V2_GUARDRAILS_BOOT` | `warn` | Boot-time structural guardrail mode: `warn`, `fail`, or `silent`. |
-| `DW_V2_LIMIT_PENDING_ACTIVITIES` | `2000` | Package-level pending-activity ceiling per run. |
-| `DW_V2_LIMIT_PENDING_CHILDREN` | `1000` | Package-level pending-child ceiling per run. |
-| `DW_V2_LIMIT_PENDING_TIMERS` | `2000` | Package-level pending-timer ceiling per run. |
-| `DW_V2_LIMIT_PENDING_SIGNALS` | `5000` | Package-level pending-signal ceiling per run. |
-| `DW_V2_LIMIT_PENDING_UPDATES` | `500` | Package-level pending-update ceiling per run. |
-| `DW_V2_LIMIT_COMMAND_BATCH_SIZE` | `1000` | Maximum commands accepted per workflow-task completion. |
-| `DW_V2_LIMIT_PAYLOAD_SIZE_BYTES` | `2097152` | Package-level single-payload byte ceiling. |
-| `DW_V2_LIMIT_MEMO_SIZE_BYTES` | `262144` | Package-level memo byte ceiling. |
-| `DW_V2_LIMIT_SEARCH_ATTRIBUTE_SIZE_BYTES` | `40960` | Package-level search-attribute byte ceiling. |
-| `DW_V2_LIMIT_HISTORY_TRANSACTION_SIZE` | `5000` | Package-level history-transaction event ceiling. |
-| `DW_V2_LIMIT_HISTORY_TRANSACTION_BYTES` | `16777216` (native: four workflow-task completion caps, `134217728` by default) | Package-level history-transaction byte ceiling, also applied to Waterline v1 projection imports. Zero disables this dimension. Unset, native uses four times `limits.max_workflow_task_completion_bytes` (never below 16 MiB), so a completion the wire cap admits, whose scheduled activities repeat their arguments in history, can be recorded. A completion over any history-transaction limit is refused with `409` and names `limit_kind`, `current_value` and `configured_limit`. |
-| `DW_V2_LIMIT_WARNING_THRESHOLD_PERCENT` | `80` | Percent of a structural limit at which the package warns. |
-| `DW_V2_TASK_DISPATCH_MODE` | `queue` | Package-level workflow-task dispatch mode. Usually overridden by the server via `DW_TASK_DISPATCH_MODE`. |
-| `DW_V2_MATCHING_ROLE_QUEUE_WAKE` | `true` | Whether queue workers run the in-worker matching-role wake on every Looping event. In the supplied Compose stacks, `false` also skips the scheduler's unscoped repair pass. Set it to `false` only when a dedicated `php artisan workflow:v2:repair-pass --loop` daemon owns the sweep. |
-| `DW_V2_TASK_REPAIR_REDISPATCH_AFTER_SECONDS` | `3` | Seconds before an orphaned workflow task is redispatched. |
-| `DW_V2_TASK_REPAIR_LOOP_THROTTLE_SECONDS` | `5` | Minimum seconds between throttled task-repair passes. Native Server shares the interval across scopes in the same process. Set 0 to disable it. |
-| `DW_V2_TASK_REPAIR_SCAN_LIMIT` | `25` | Maximum tasks considered per task-repair pass. |
-| `DW_V2_TASK_REPAIR_FAILURE_BACKOFF_MAX_SECONDS` | `60` | Ceiling on task-repair failure backoff in seconds. |
-| `DW_V2_MULTI_NODE` | `false` | Declare multi-node deployment so cache backends are validated for cross-node coordination. |
-| `DW_V2_VALIDATE_CACHE_BACKEND` | `true` | Validate the long-poll cache backend at boot. |
-| `DW_V2_CACHE_VALIDATION_MODE` | `warn` | Cache-backend validation failure handling: `fail`, `warn`, or `silent`. |
-| `DW_V2_FLEET_VALIDATION_MODE` | `warn` | Fleet-compatibility validation handling: `warn` logs, `fail` blocks dispatch and fails closed when no compatible worker is available. |
-| `DW_SERIALIZER` | `avro` | Payload codec diagnostic input. Legacy values are surfaced by `workflow:v2:doctor`; new-run v2 payloads always resolve to Avro. |
+| `DW_V2_LIMIT_PENDING_ACTIVITIES` | `2000` | Pending or running activities a run may hold. |
+| `DW_V2_LIMIT_PENDING_CHILDREN` | `1000` | Open child workflows a run may hold. |
+| `DW_V2_LIMIT_PENDING_TIMERS` | `2000` | Pending timers a run may hold. |
+| `DW_V2_LIMIT_PENDING_SIGNALS` | `5000` | Received signals a run may hold. |
+| `DW_V2_LIMIT_PENDING_UPDATES` | `500` | Accepted updates a run may hold. |
+| `DW_V2_LIMIT_PAYLOAD_SIZE_BYTES` | `2097152` | Bytes of one serialized payload. |
+| `DW_V2_LIMIT_MEMO_SIZE_BYTES` | `262144` | Bytes of a workflow run's memo. |
+| `DW_V2_LIMIT_HISTORY_TRANSACTION_SIZE` | `5000` | History events one workflow-task completion or Waterline v1 projection import may write. |
+| `DW_V2_LIMIT_HISTORY_TRANSACTION_BYTES` | four workflow-task completion caps, `134217728` by default | History bytes one workflow-task completion or Waterline v1 projection import may write. Zero disables this dimension. Unset, native uses four times `limits.max_workflow_task_completion_bytes` (never below 16 MiB), so a completion the wire cap admits, whose scheduled activities repeat their arguments in history, can be recorded. A completion over any history-transaction limit is refused with `409` and names `limit_kind`, `current_value` and `configured_limit`. |
+| `DW_V2_TASK_REPAIR_LOOP_THROTTLE_SECONDS` | `5` | Minimum seconds between throttled task-repair passes, shared across scopes in the same process. `0` disables the throttle. |
+| `DW_V2_MATCHING_ROLE_QUEUE_WAKE` | `true` | `false` or `0` turns off the maintenance loop's repair pass, which recovers expired and orphaned tasks. Timers, schedules and deadlines still fire. Native has no separate repair process, so leave it unset. |
 
-Legacy `WORKFLOW_*` / `WORKFLOW_V2_*` / `ACTIVITY_*` names remain
-honored as fallbacks during the deprecation window so existing
-deployments keep working — `env:audit` logs a rename hint at boot for
-each one it sees.
+##### Settings native refuses
+
+Native refuses to start unless each of these settings is unset or keeps the
+listed value.
+
+| Reason | Settings and accepted values |
+| --- | --- |
+| Native runs only as a standalone HTTP server process. | `DW_MODE`: unset or `service`<br />`DW_SERVER_PROCESS_CLASS`: unset or not `scheduler_node` or `worker_node`<br />`DW_SERVER_TOPOLOGY_SHAPE`: unset or not `embedded` or `split_control_execution` |
+| Native hands tasks only to polling workers. | `DW_TASK_DISPATCH_MODE`: unset or `poll` |
+| Native serves `default` to requests that name no namespace. | `DW_DEFAULT_NAMESPACE`: unset or `default` |
+| Native has only its built-in token authentication. It has no auth-provider hook, no named principal tokens and no role-only mode. | `DW_AUTH_PROVIDER`: unset or empty<br />`DW_PRINCIPAL_TOKENS`: unset or empty<br />`DW_AUTH_BACKWARD_COMPATIBLE`: unset or `true` |
+| Native never trusts forwarded attribution headers. | `DW_TRUST_FORWARDED_ATTRIBUTION_HEADERS`: unset or `false` |
+| Native implements one worker protocol version. | `DW_WORKER_PROTOCOL_VERSION`: unset or the version in cluster discovery's `worker_protocol.version` |
+| Native has no external executor configuration. | `DW_EXTERNAL_EXECUTOR_CONFIG_PATH`: unset or empty<br />`DW_EXTERNAL_EXECUTOR_CONFIG_OVERLAY`: unset or empty |
+| Native has no task admission limits. | `DW_WORKFLOW_TASK_MAX_ACTIVE_LEASES_PER_QUEUE`, `DW_WORKFLOW_TASK_MAX_ACTIVE_LEASES_PER_NAMESPACE`, `DW_WORKFLOW_TASK_MAX_DISPATCHES_PER_MINUTE`, `DW_WORKFLOW_TASK_MAX_DISPATCHES_PER_MINUTE_PER_NAMESPACE`, `DW_ACTIVITY_TASK_MAX_ACTIVE_LEASES_PER_QUEUE`, `DW_ACTIVITY_TASK_MAX_ACTIVE_LEASES_PER_NAMESPACE`, `DW_ACTIVITY_TASK_MAX_DISPATCHES_PER_MINUTE`, `DW_ACTIVITY_TASK_MAX_DISPATCHES_PER_MINUTE_PER_NAMESPACE`: unset, empty or not a positive number<br />`DW_TASK_QUEUE_ADMISSION_OVERRIDES`: unset or `{}` |
+| Native has no namespace request admission limits. | `DW_NAMESPACE_MAX_CONCURRENT_REQUESTS`, `DW_NAMESPACE_HARD_MAX_CONCURRENT_REQUESTS`, `DW_NAMESPACE_MAX_REQUESTS_PER_MINUTE`, `DW_NAMESPACE_HARD_MAX_REQUESTS_PER_MINUTE`: unset or empty<br />`DW_NAMESPACE_ADMISSION_OVERRIDES`: unset or `{}` |
+| Native has no namespace durable-state limits. | `DW_NAMESPACE_DURABLE_LIMITS`, `DW_NAMESPACE_DURABLE_HARD_LIMITS`, `DW_NAMESPACE_DURABLE_OVERRIDES`: unset or `{}` |
+| Native has no service boundary policy. | `DW_SERVICE_BOUNDARY_CROSS_NAMESPACE_DEFAULT`: unset or `allow`<br />`DW_SERVICE_BOUNDARY_NAMESPACE_OVERRIDES`: unset or `{}`<br />`DW_SERVICE_BOUNDARY_MAX_IN_FLIGHT`, `DW_SERVICE_BOUNDARY_HARD_MAX_IN_FLIGHT`, `DW_SERVICE_BOUNDARY_NAMESPACE_MAX_IN_FLIGHT`, `DW_SERVICE_BOUNDARY_RATE_LIMIT_PER_MINUTE`, `DW_SERVICE_BOUNDARY_HARD_RATE_LIMIT_PER_MINUTE`, `DW_SERVICE_BOUNDARY_NAMESPACE_RATE_LIMIT_PER_MINUTE`: unset or empty |
+| Native cannot apply a changed pending query task cap. | `DW_QUERY_TASK_MAX_PENDING_PER_QUEUE`: unset or `1024` |
+| Native cannot apply a changed metrics series limit. | `DW_METRICS_PROMETHEUS_ACTIVITY_SERIES_LIMIT`, `DW_METRICS_PROMETHEUS_TASK_QUEUE_SERIES_LIMIT`, `DW_METRICS_PROMETHEUS_WORKFLOW_SERIES_LIMIT`: unset or `100`<br />`DW_METRICS_WORKFLOW_TASK_FAILURE_TYPE_LIMIT`: unset or `20` |
+| Native cannot apply a changed Nexus operation limit. | `DW_MAX_NEXUS_OPERATIONS_PER_CALLER`: unset or `200`<br />`DW_MAX_OPERATION_NAME_LENGTH`: unset or `256` |
+| Native stores external payloads only on its local disk. | `DW_EXTERNAL_PAYLOAD_S3_BUCKET`: unset or empty |
+| Native does not publish package provenance. | `DW_EXPOSE_PACKAGE_PROVENANCE`: unset or `false` |
+| Native does not run Workflow 1 workflows. | `DW_V1_ENABLED`: unset or `false` |
+| Native has no memo migration recovery mode. | `DW_WORKFLOW_MEMO_MIGRATION_RECOVERY`: unset or empty |
+| Native keeps workflow tables on its one database connection. | `DW_STORAGE_CONNECTION`: unset, empty or the `DB_CONNECTION` name |
+| Native does not convert pre-UTC schedule timestamps. | `DW_V2_LEGACY_SCHEDULE_STORAGE_TIMEZONE`: unset or empty |
+| Native pins runs to registered worker build ids only; it has no server-wide compatibility markers. | `DW_V2_NAMESPACE`, `DW_V2_CURRENT_COMPATIBILITY`, `DW_V2_SUPPORTED_COMPATIBILITIES`, `DW_V2_COMPATIBILITY_NAMESPACE`: unset or empty<br />`DW_V2_COMPATIBILITY_HEARTBEAT_TTL`: unset or `30` |
+| Native always pins runs to their recorded workflow definition. | `DW_V2_PIN_TO_RECORDED_FINGERPRINT`: unset or `true` |
+| Native cannot apply a changed structural limit. | `DW_V2_LIMIT_COMMAND_BATCH_SIZE`: unset or `1000` |
+| Native cannot apply changed task repair timing. | `DW_V2_TASK_REPAIR_REDISPATCH_AFTER_SECONDS`: unset or `3`<br />`DW_V2_TASK_REPAIR_SCAN_LIMIT`: unset or `25`<br />`DW_V2_TASK_REPAIR_FAILURE_BACKOFF_MAX_SECONDS`: unset or `60` |
+| Native does not report a multi-node declaration. | `DW_V2_MULTI_NODE`: unset or `false` |
+| Native does not validate worker fleet compatibility. | `DW_V2_FLEET_VALIDATION_MODE`: unset or not `fail` |
+| Native reports no payload codec issues. New payloads are always Avro. | `DW_SERIALIZER`: unset, empty or `avro` |
+
+The admission, durable-state and service-boundary maps must also be JSON
+objects: malformed JSON, arrays, scalars and explicit `null` refuse startup,
+as described above.
+
+##### Settings native ignores
+
+Native accepts these settings with any value and they change nothing:
+
+| Settings | Why native ignores them |
+| --- | --- |
+| `DW_SIGNATURE_KEY`, `DW_WORKER_SIGNATURE_KEY`, `DW_OPERATOR_SIGNATURE_KEY`, `DW_ADMIN_SIGNATURE_KEY` | Native has no signature authentication; it refuses `DW_AUTH_DRIVER=signature`. |
+| `DW_CALLER_TYPE_HEADER`, `DW_CALLER_LABEL_HEADER`, `DW_AUTH_STATUS_HEADER`, `DW_AUTH_METHOD_HEADER` | Native never reads forwarded attribution headers. |
+| `DW_WORKER_POLL_INTERVAL_MS`, `DW_WORKER_POLL_SIGNAL_CHECK_INTERVAL_MS`, `DW_WAKE_SIGNAL_TTL_SECONDS`, `DW_POLLING_CACHE_PATH` | Native wakes held polls in process and keeps no polling cache. |
+| `DW_WORKER_LONG_POLL_MAX_CONCURRENT_PER_NAMESPACE`, `DW_QUERY_TASK_POLL_MAX_CONCURRENT_PER_NAMESPACE` | Native's long-poll caps are node-wide only. |
+| `DW_MAX_TASKS_PER_POLL` | A native poll leases at most one task. |
+| `DW_SQLITE_CLAIM_LOCK_TTL_SECONDS`, `DW_SQLITE_CLAIM_LOCK_WAIT_SECONDS` | Native's SQLite backend has no cache-backed claim gate. |
+| `DW_DUE_TIMER_RECOVERY_SCAN_LIMIT`, `DW_EXPIRED_WORKFLOW_TASK_RECOVERY_TTL_SECONDS` | Native has no per-poll timer recovery scan and no recovery pass interval. |
+| `DW_MAX_HISTORY_EVENTS` | No Server release reads it and history per run is not capped. Bound long histories with continue-as-new. |
+| `DW_EXTERNAL_PAYLOAD_S3_ACCESS_KEY_ID`, `DW_EXTERNAL_PAYLOAD_S3_SECRET_ACCESS_KEY`, `DW_EXTERNAL_PAYLOAD_S3_SESSION_TOKEN`, `DW_EXTERNAL_PAYLOAD_S3_REGION`, `DW_EXTERNAL_PAYLOAD_S3_ENDPOINT`, `DW_EXTERNAL_PAYLOAD_S3_USE_PATH_STYLE_ENDPOINT` | Native stores external payloads only on its local disk; it refuses a non-empty `DW_EXTERNAL_PAYLOAD_S3_BUCKET`. |
+| `DW_OBSERVABILITY_BAGGAGE_ALLOWLIST` | Native trace origins carry only `traceparent` and discard baggage. |
+| `DW_PACKAGE_PROVENANCE_PATH` | Native does not publish package provenance. |
+| `DW_BOOTSTRAP_RETRIES`, `DW_BOOTSTRAP_DELAY_SECONDS` | Native has no bootstrap entrypoint. It waits at startup until its database is reachable or the process is stopped. |
+| `DW_V2_TASK_DISPATCH_MODE` | Native hands tasks only to polling workers. |
+| `DW_V2_UPDATE_WAIT_POLL_INTERVAL_MS` | Native has no update-stage poll interval setting. |
+| `DW_V2_GUARDRAILS_BOOT`, `DW_V2_LIMIT_WARNING_THRESHOLD_PERCENT` | Native has no boot-time guardrail report and no structural limit warnings. |
+| `DW_V2_LIMIT_SEARCH_ATTRIBUTE_SIZE_BYTES` | Native bounds search attributes with `DW_MAX_SEARCH_ATTRIBUTES`, `DW_MAX_SEARCH_ATTRIBUTE_KEY_LENGTH` and `DW_MAX_SEARCH_ATTRIBUTE_VALUE_BYTES`. |
+| `DW_V2_VALIDATE_CACHE_BACKEND`, `DW_V2_CACHE_VALIDATION_MODE` | Native has no long-poll cache backend to validate. |
+| `DW_V2_TENANCY_ORGANIZATION`, `DW_V2_TENANCY_PROJECT`, `DW_V2_TENANCY_ENVIRONMENT` | Native reports no tenancy labels. |
+
+Legacy `WORKFLOW_*`, `WORKFLOW_V2_*` and `ACTIVITY_*` names are still honored
+as fallbacks. The startup audit logs a rename hint for each one it sees, and
+`DW_ENV_AUDIT_STRICT=1` refuses to start with any of them.
 
 ## Writing Workers
 

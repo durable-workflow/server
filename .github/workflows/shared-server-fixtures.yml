@@ -34,6 +34,8 @@ on:
       - resources/platform-protocol-specs/command-key-legacy-v1-vectors.json
       - resources/platform-protocol-specs/worker-command-declaration-vectors.json
       - regression-corpus-policy.json
+      # The config audit's tests check the reference's environment tables.
+      - docs/server-reference.md
       - src/**
       - migrations/**
       - schema/**

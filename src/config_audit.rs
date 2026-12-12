@@ -648,6 +648,15 @@ pub const NATIVE_HONORED: &[Setting] = &[
     Setting { name: "DW_V2_LIMIT_HISTORY_TRANSACTION_ROWS", legacy: Some("WORKFLOW_V2_LIMIT_HISTORY_TRANSACTION_ROWS"), disposition: Honored },
     // Server #1683: the per-transaction run snapshot, on unless `0`/`false`.
     Setting { name: "DW_TRANSITION_RUN_SNAPSHOT", legacy: None, disposition: Honored },
+    // Server #1477: remote activity failure cause chains (main.rs).
+    Setting { name: "DW_ACTIVITY_FAILURE_CAUSES_ENABLED", legacy: None, disposition: Honored },
+    // The history budget's warning and fan-out thresholds (history_budget.rs).
+    Setting { name: "DW_V2_HISTORY_EVENT_WARNING_THRESHOLD", legacy: Some("WORKFLOW_V2_HISTORY_EVENT_WARNING_THRESHOLD"), disposition: Honored },
+    Setting { name: "DW_V2_HISTORY_SIZE_BYTES_WARNING_THRESHOLD", legacy: Some("WORKFLOW_V2_HISTORY_SIZE_BYTES_WARNING_THRESHOLD"), disposition: Honored },
+    Setting { name: "DW_V2_CONTINUE_AS_NEW_FAN_OUT_THRESHOLD", legacy: Some("WORKFLOW_V2_CONTINUE_AS_NEW_FAN_OUT_THRESHOLD"), disposition: Honored },
+    Setting { name: "DW_V2_HISTORY_FAN_OUT_WARNING_THRESHOLD", legacy: Some("WORKFLOW_V2_HISTORY_FAN_OUT_WARNING_THRESHOLD"), disposition: Honored },
+    // The lost-lease task attention threshold (store.rs).
+    Setting { name: "DW_V2_WORKFLOW_TASK_LOST_LEASE_ATTENTION_THRESHOLD", legacy: None, disposition: Honored },
 ];
 
 /// Every `vars` entry of `resources/server-environment-contract.json`, with its contract legacy name.
@@ -722,7 +731,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { name: "DW_NAMESPACE_MAX_CONCURRENT_REQUESTS", legacy: Some("WORKFLOW_SERVER_NAMESPACE_MAX_CONCURRENT_REQUESTS"), disposition: Refused(Empty, NAMESPACE_ADMISSION) },
     Setting { name: "DW_NAMESPACE_MAX_REQUESTS_PER_MINUTE", legacy: Some("WORKFLOW_SERVER_NAMESPACE_MAX_REQUESTS_PER_MINUTE"), disposition: Refused(Empty, NAMESPACE_ADMISSION) },
     Setting { name: "DW_OBSERVABILITY_BAGGAGE_ALLOWLIST", legacy: None, disposition: Ignored },
-    Setting { name: "DW_OBSERVABILITY_CONTEXT_ENABLED", legacy: None, disposition: Ignored },
+    Setting { name: "DW_OBSERVABILITY_CONTEXT_ENABLED", legacy: None, disposition: Honored },
     Setting { name: "DW_OPERATOR_SIGNATURE_KEY", legacy: Some("WORKFLOW_SERVER_OPERATOR_SIGNATURE_KEY"), disposition: Ignored },
     Setting { name: "DW_OPERATOR_TOKEN", legacy: Some("WORKFLOW_SERVER_OPERATOR_TOKEN"), disposition: Honored },
     Setting { name: "DW_PACKAGE_PROVENANCE_PATH", legacy: Some("WORKFLOW_SERVER_PACKAGE_PROVENANCE_PATH"), disposition: Ignored },
@@ -783,7 +792,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { name: "DW_V2_LIMIT_PENDING_UPDATES", legacy: Some("WORKFLOW_V2_LIMIT_PENDING_UPDATES"), disposition: Honored },
     Setting { name: "DW_V2_LIMIT_SEARCH_ATTRIBUTE_SIZE_BYTES", legacy: Some("WORKFLOW_V2_LIMIT_SEARCH_ATTRIBUTE_SIZE_BYTES"), disposition: Ignored },
     Setting { name: "DW_V2_LIMIT_WARNING_THRESHOLD_PERCENT", legacy: Some("WORKFLOW_V2_LIMIT_WARNING_THRESHOLD_PERCENT"), disposition: Ignored },
-    Setting { name: "DW_V2_MATCHING_ROLE_QUEUE_WAKE", legacy: Some("WORKFLOW_V2_MATCHING_ROLE_QUEUE_WAKE"), disposition: Ignored },
+    Setting { name: "DW_V2_MATCHING_ROLE_QUEUE_WAKE", legacy: Some("WORKFLOW_V2_MATCHING_ROLE_QUEUE_WAKE"), disposition: Honored },
     Setting { name: "DW_V2_MULTI_NODE", legacy: Some("WORKFLOW_V2_MULTI_NODE"), disposition: Refused(CastBool(false), MULTI_NODE) },
     Setting { name: "DW_V2_NAMESPACE", legacy: Some("WORKFLOW_V2_NAMESPACE"), disposition: Refused(Empty, COMPATIBILITY) },
     Setting { name: "DW_V2_PIN_TO_RECORDED_FINGERPRINT", legacy: Some("WORKFLOW_V2_PIN_TO_RECORDED_FINGERPRINT"), disposition: Refused(CastBool(true), PINNING) },
@@ -1336,5 +1345,59 @@ mod tests {
         legacy.insert("DW_ENV_AUDIT_STRICT".into(), "1".into());
         let report = audit(&legacy);
         assert!(report.warnings.iter().any(|warning| warning.contains("rename to DW_WATERLINE_ENV_NAME")), "{:?}", report.warnings);
+    }
+
+    /// Server #1741: strict mode starts with the settings native reads that
+    /// PHP's contract does not list.
+    #[test]
+    fn strict_mode_accepts_native_read_settings() {
+        let mut values = environment(&[("DW_AUTH_TOKEN", "token"), ("DW_ACTIVITY_FAILURE_CAUSES_ENABLED", "1"),
+            ("DW_V2_HISTORY_EVENT_WARNING_THRESHOLD", "8000"), ("DW_V2_HISTORY_SIZE_BYTES_WARNING_THRESHOLD", "4194304"),
+            ("DW_V2_CONTINUE_AS_NEW_FAN_OUT_THRESHOLD", "200"), ("DW_V2_HISTORY_FAN_OUT_WARNING_THRESHOLD", "160"),
+            ("DW_V2_WORKFLOW_TASK_LOST_LEASE_ATTENTION_THRESHOLD", "3")]);
+        values.insert("DW_ENV_AUDIT_STRICT".into(), "1".into());
+        let report = audit(&values);
+        assert_eq!((report.warnings.as_slice(), report.refusal()), (&[] as &[String], None));
+    }
+
+    /// Server #1741: `docs/server-reference.md` describes each setting with
+    /// its native disposition. Its environment tables name only honored
+    /// settings, and its refused and ignored sections list exactly the
+    /// settings the audit refuses or ignores.
+    #[test]
+    fn server_reference_matches_the_dispositions() {
+        let reference = include_str!("../docs/server-reference.md");
+        let section = |from: &str, to: &str| {
+            let start = reference.find(from).unwrap_or_else(|| panic!("{from} is missing"));
+            let end = start + reference[start..].find(to).unwrap_or_else(|| panic!("{to} is missing"));
+            &reference[start..end]
+        };
+        let names = |text: &str| -> std::collections::BTreeSet<String> {
+            text.split('`')
+                .skip(1)
+                .step_by(2)
+                .filter(|name| name.starts_with("DW_") && name.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'))
+                .map(str::to_owned)
+                .collect()
+        };
+        let all = || SETTINGS.iter().chain(UNLISTED).chain(NATIVE_HONORED);
+        let disposition = |name: &str| all().find(|setting| setting.name == name).map(|setting| setting.disposition);
+        let honored = section("#### Environment variable reference", "##### Settings native refuses");
+        for line in honored.lines().filter(|line| line.starts_with("| `DW_") && !line.starts_with("| `DW_*`")) {
+            let name = line.split('`').nth(1).unwrap();
+            assert!(matches!(disposition(name), Some(Honored)) || native_only(name), "{name} is documented as honored");
+        }
+        let expected = |wanted: fn(&Disposition) -> bool| -> std::collections::BTreeSet<String> {
+            all().filter(|setting| wanted(&setting.disposition)).map(|setting| setting.name.to_owned()).collect()
+        };
+        let refused = section("##### Settings native refuses", "##### Settings native ignores");
+        assert_eq!(names(refused), expected(|disposition| matches!(disposition, Refused(..))));
+        let ignored = section("##### Settings native ignores", "Legacy `WORKFLOW_*`");
+        let documented: std::collections::BTreeSet<String> = ignored
+            .lines()
+            .filter(|line| line.starts_with("| `DW_"))
+            .flat_map(|line| names(line.split(" | ").next().unwrap()))
+            .collect();
+        assert_eq!(documented, expected(|disposition| matches!(disposition, Ignored)));
     }
 }
