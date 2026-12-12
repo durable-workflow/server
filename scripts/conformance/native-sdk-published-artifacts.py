@@ -556,6 +556,21 @@ async def migration_verify(run, leg, source_release):
             run.check("completed: the original run's history is intact",
                       events.count("WorkflowStarted") == 1 and events.count("WorkflowCompleted") == 1
                       and events.count("SignalReceived") == 2, events)
+            # A worker has claimed each carried run once the signal accepted
+            # before the upgrade is applied in its history.
+            async def carried_applied():
+                counts = {}
+                for name, _, _, before, _ in MIGRATION_PLAN:
+                    original = seed["runs"][name]
+                    events = history_events(original["workflow_id"], original["run_id"])[1]
+                    counts[name] = events.count("SignalApplied") >= len(before) + 1
+                return counts
+            claimed = await until(carried_applied, lambda counts: all(counts.values()))
+            resumed = round(time.monotonic() - ready, 1)
+            run.observations["polls_resumed_seconds"] = resumed
+            run.check(f"workflow polls claim the carried runs within {POLLS_RESUME_SECONDS} s of the upgraded "
+                      f"server becoming ready ({resumed} s)", all(claimed.values()) and resumed <= POLLS_RESUME_SECONDS,
+                      {"seconds": resumed, "limit": POLLS_RESUME_SECONDS, "claimed": claimed})
             for name, runtime, starter, before, late in MIGRATION_PLAN:
                 original = seed["runs"][name]
                 increments = before + [late]
@@ -565,12 +580,6 @@ async def migration_verify(run, leg, source_release):
                     lambda value: value.get("value") == expected)
                 run.check(f"{name}: the upgraded server replays the run, including the signal accepted before it",
                           observed.get("value") == expected, {"expected": expected, "observed": observed})
-                if "polls_resumed_seconds" not in run.observations:
-                    resumed = round(time.monotonic() - ready, 1)
-                    run.observations["polls_resumed_seconds"] = resumed
-                    run.check(f"workflow polls claim again within {POLLS_RESUME_SECONDS} s of the upgraded server "
-                              f"becoming ready ({resumed} s)", resumed <= POLLS_RESUME_SECONDS,
-                              {"seconds": resumed, "limit": POLLS_RESUME_SECONDS})
                 more = await clients[starter]({"action": "signal", "workflow_id": original["workflow_id"],
                                                "signal": "increment", "arguments": [1, "after"]})
                 final = expected_state(increments + [(1, "after")], [], runtime)
