@@ -451,7 +451,8 @@ if [[ -n "${DW_WATERLINE_VERSION:-}" ]]; then
 
     if [[ "$waterline_create_status" -eq 0 ]]; then
       mkdir -p "$run_root/waterline/database"
-      : > "$run_root/waterline/database/database.sqlite"
+      # Laravel's create-project may already have created it as the container user.
+      [[ -e "$run_root/waterline/database/database.sqlite" ]] || : > "$run_root/waterline/database/database.sqlite"
 
       if docker run --rm -v "$run_root/waterline:/app" -w /app composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee \
         composer require --no-interaction --no-progress \
