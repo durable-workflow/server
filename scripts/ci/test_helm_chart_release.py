@@ -326,9 +326,9 @@ esac
         checks = workflow_source("helm-chart-checks.yml")
         job = workflow_job(checks, "ct-lint-install")
         smoke = (
-            RELEASE.REPOSITORY_ROOT / "scripts/helm-chart-kind-smoke.sh"
+            RELEASE.REPOSITORY_ROOT / "scripts/helm-chart-native-kind-smoke.sh"
         ).read_text()
-        smoke_step = job[job.index("- name: Run kind smoke script") :]
+        smoke_step = job[job.index("- name: Run native kind smoke script") :]
         smoke_step = smoke_step[: smoke_step.index("- name: Print smoke diagnostics")]
         cleanup_step = job[job.index("- name: Clean up kind infrastructure") :]
 
@@ -337,43 +337,22 @@ esac
         self.assertIn("scripts/ci/cleanup-kind-cluster.sh", cleanup_step)
         self.assertIn("ignore_failed_clean: true", job)
         self.assertLess(
-            job.index("scripts/helm-chart-kind-smoke.sh"),
+            job.index("scripts/helm-chart-native-kind-smoke.sh"),
             job.index("scripts/ci/cleanup-kind-cluster.sh"),
         )
+        # Chart 6.0.0 removed the PHP runtime and its kind smoke (#1721).
+        self.assertNotIn("scripts/helm-chart-kind-smoke.sh", job)
+        self.assertFalse((RELEASE.REPOSITORY_ROOT / "scripts/helm-chart-kind-smoke.sh").exists())
         for assertion in (
-            '"${helm_bin}" upgrade --install',
+            '"${helm_bin}" install "${release}"',
             '"${helm_bin}" test',
             '"${helm_bin}" upgrade "${release}"',
             'rollout status "deploy/${server_deployment}"',
             '"${helm_bin}" uninstall',
-            'echo "helm chart kind smoke OK"',
+            'echo "native helm chart kind smoke OK"',
         ):
             with self.subTest(assertion=assertion):
                 self.assertIn(assertion, smoke)
-
-    def test_kind_smoke_attests_the_custom_image_on_install_and_upgrade(self) -> None:
-        smoke = (
-            RELEASE.REPOSITORY_ROOT / "scripts/helm-chart-kind-smoke.sh"
-        ).read_text()
-        values = re.search(
-            r'cat >"\$\{install_values\}" <<EOF\n(?P<values>.*?)\nEOF',
-            smoke,
-            re.DOTALL,
-        )
-
-        self.assertIsNotNone(values)
-        self.assertIn(
-            "\n  memoPayloadStorage: dual-v1\n",
-            values.group("values"),
-        )
-
-        install_start = smoke.index('"${helm_bin}" upgrade --install')
-        install_end = smoke.index('server_service="$(resolve_chart_resource_name', install_start)
-        upgrade_start = smoke.index('"${helm_bin}" upgrade "${release}"')
-        upgrade_end = smoke.index('server_service="$(resolve_chart_resource_name', upgrade_start)
-
-        self.assertIn('-f "${install_values}"', smoke[install_start:install_end])
-        self.assertIn('-f "${install_values}"', smoke[upgrade_start:upgrade_end])
 
     def test_chart_qualification_uses_only_source_controlled_tool_versions(
         self,
@@ -430,7 +409,7 @@ esac
         self.assertLess(checks.index("Set up chart-testing"), checks.index("ct lint"))
         self.assertLess(
             checks.index("Set up chart-testing"),
-            checks.index("scripts/helm-chart-kind-smoke.sh"),
+            checks.index("scripts/helm-chart-native-kind-smoke.sh"),
         )
         self.assertIn(
             "needs: lint-and-template",
@@ -680,12 +659,9 @@ esac
             "externalDatabase.host=mysql.durable-workflow.svc.cluster.local",
             arguments,
         )
-        self.assertIn(
-            "externalRedis.host=redis.durable-workflow.svc.cluster.local",
-            arguments,
-        )
         self.assertNotIn("database.example.invalid", arguments)
-        self.assertNotIn("redis.example.invalid", arguments)
+        # Chart 6.0.0 has no Redis or worker (#1721).
+        self.assertFalse([item for item in arguments if "Redis" in item or item.startswith("worker.")])
         self.assertNotIn("--dry-run=client", arguments)
         # The default runtime is native, which refuses to start without a
         # shared token.
@@ -768,11 +744,14 @@ esac
         fixture = "scripts/helm-chart-kind-fixtures.yaml"
         workflow = workflow_source("helm-chart-publish.yml")
         smoke = (
-            RELEASE.REPOSITORY_ROOT / "scripts/helm-chart-kind-smoke.sh"
+            RELEASE.REPOSITORY_ROOT / "scripts/helm-chart-native-kind-smoke.sh"
         ).read_text()
 
         self.assertIn(f"kubectl apply -f {fixture}", workflow)
         self.assertIn(fixture, smoke)
+        # Native needs only the database (#1721).
+        self.assertNotIn("redis", (RELEASE.REPOSITORY_ROOT / fixture).read_text())
+        self.assertNotIn("redis", workflow)
 
     def test_registry_logout_requires_a_successful_login(self) -> None:
         workflow = workflow_source("helm-chart-publish.yml")

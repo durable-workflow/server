@@ -4,7 +4,6 @@ on:
   pull_request:
     paths:
       - "k8s/helm/**"
-      - "scripts/helm-chart-kind-smoke.sh"
       - "scripts/helm-chart-native-kind-smoke.sh"
       - "scripts/helm-chart-native-database-fixture.sh"
       - "scripts/helm-chart-kind-fixtures.yaml"
@@ -13,8 +12,6 @@ on:
       - "scripts/ci/test_helm_chart_release.py"
       - "scripts/ci/test_database_tls_chart.py"
       - "scripts/ci/test_helm_runtime_modes.py"
-      - "scripts/ci/published-php-server-reference.sh"
-      - "tests/Fixtures/ServerParityBaselines/php-2.11.8.json"
       - "uv.toml"
       - ".github/workflows/helm-chart-checks.yml"
       - ".github/workflows/helm-chart-validation.yml"

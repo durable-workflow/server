@@ -38,14 +38,20 @@ For a local repeat of the historical PHP probes, set
 Promote Helm from "support-led" to a self-serve contract that is layered on
 the existing raw-Kubernetes contract.
 
-The first public Helm shape:
+The chart runs only the native 3.x Server. Chart 6.0.0 removed the PHP 2.x
+runtime (`runtime: php`) with its worker, singleton scheduler, bootstrap Job
+and Redis, and refuses `runtime: php` at render time
+([server#1721](https://github.com/durable-workflow/server/issues/1721)). The
+raw PHP manifests at [`k8s/`](../k8s/) are a separate, frozen path.
 
-- Renders the same workloads as the raw manifests at
-  [`k8s/`](../k8s/): bootstrap Job, API Deployment + Service +
-  PodDisruptionBudget, worker Deployment, scheduler/maintenance CronJob.
-- Encodes the engine invariants (singleton scheduler, readiness on
-  `/api/ready`, externals-first persistence, bootstrap-before-workloads
-  ordering) as defaults that cannot be silently subverted via values.
+The Helm shape:
+
+- Renders one native API Deployment + Service, with an optional
+  PodDisruptionBudget, HPA, Ingress and NetworkPolicy. Each pod checks its
+  schema at startup and runs timers, repair, retention and schedules itself.
+- Encodes the engine invariants (readiness on `/api/ready`, externals-first
+  persistence, schema upgrades only while every Server is stopped) as
+  defaults that cannot be silently subverted via values.
 - Distributes versioned chart releases via OCI at
   `oci://ghcr.io/durable-workflow/charts/durable-workflow`.
 - Has chart CI: `helm lint`, `helm template` against multiple values
@@ -69,32 +75,32 @@ Three observations make a narrow self-serve Helm contract possible:
 
 1. **The engine's existing single-region HA contract is independent of how
    manifests are produced.** It cares about the resulting workloads —
-   readiness probes, singleton scheduler, shared substrate — not whether
+   readiness probes, shared substrate — not whether
    they were rendered by `kustomize`, `helm template`, or copy-pasted YAML.
    The chart's job is to ensure those rendered workloads keep matching the
    contract; nothing in the chart relaxes any engine guarantee.
 
 2. **External persistence is already the contract.** The raw manifests have
-   never bundled MySQL or Redis; the chart inherits that. This avoids the
+   never bundled a database; the chart inherits that. This avoids the
    common Helm-chart pitfall of shipping a "convenient" embedded database
    that becomes load-bearing in production and can't be rolled forward
    safely.
 
-3. **Helm hooks plus GitOps-friendly annotations cover both rollout
-   models.** Pre-install/pre-upgrade hooks keep the bootstrap Job ahead of
-   workloads under `helm install` / `helm upgrade`. Argo CD sync-wave and
-   Flux depends-on annotations achieve the same ordering for controllers
-   that don't honour Helm hooks. Operators don't have to re-design rollout
-   per orchestrator.
+3. **The native Server owns its own startup ordering.** Each pod refuses
+   readiness until its schema check passes, so there is no bootstrap Job to
+   order ahead of workloads, and `helm install` / `helm upgrade` and GitOps
+   controllers roll out the same way. A schema upgrade runs from an opt-in
+   pre-upgrade hook that renders only when live state proves every Server
+   stopped.
 
 ## Engine invariants the chart enforces
 
 | Invariant | Where the chart enforces it | Why it can't be relaxed |
 | --- | --- | --- |
-| Singleton scheduler/maintenance runner. | `scheduler.concurrencyPolicy` is locked to `Forbid` (values schema rejects anything else); the chart never renders a parallel scheduler `Deployment` or `StatefulSet`. | Duplicate scheduler runners as a steady-state topology fall outside the single-region HA contract. |
-| Readiness checked on `/api/ready` (DB+Redis usability), not `/api/health`. | `server.readinessProbe` defaults to `/api/ready`; example values and the README call out the consequence of changing it. | A load balancer routing on `/api/health` would not drain a node whose database had failed over. |
-| Bootstrap runs before workloads. | Migration Job carries Helm hooks (`pre-install,pre-upgrade,hook-weight=-5,before-hook-creation,hook-succeeded`) and Argo CD sync-wave / Flux depends-on annotations. | Workload pods that boot against an unmigrated database fail readiness, then page at random. |
-| External persistence is the contract. | The chart `fail`s during render when `externalDatabase.host` or `externalRedis.host` is empty; no in-cluster database or Redis template exists in the chart. | Bundling the database silently moves it into the chart's lifecycle and breaks the recovery-packet contract from [Operator Operating Envelope](https://durable-workflow.github.io/docs/2.0/operator-operating-envelope). |
+| Native runtime only. | `runtime` must be empty or `native`; `runtime: php` and image tags in the 2.x line refuse to render, and an upgrade with an empty `runtime` refuses unless the live server Deployment carries the native runtime marker. | A PHP 2.x release must be taken over by the native Server before this chart manages it; see the chart's UPGRADING notes for Chart 6.0.0. |
+| Readiness checked on `/api/ready` (schema and maintenance loop), not `/api/health`. | `server.readinessProbe` defaults to `/api/ready`; example values and the README call out the consequence of changing it. | A load balancer routing on `/api/health` would not drain a node whose database had failed over. |
+| Schema upgrades run only while every Server is stopped. | The `native.schemaUpgrade` pre-upgrade hook renders only during `helm upgrade` when the live Deployment is native, scaled to zero, has no autoscaler and no running pod. | A schema upgrade under a running Server can race its reads and writes. |
+| External persistence is the contract. | The chart `fail`s during render when `externalDatabase.host` is empty; no in-cluster database template exists in the chart. | Bundling the database silently moves it into the chart's lifecycle and breaks the recovery-packet contract from [Operator Operating Envelope](https://durable-workflow.github.io/docs/2.0/operator-operating-envelope). |
 | `RollingUpdate` defaults to `maxUnavailable: 0`. | `server.strategy.rollingUpdate.maxUnavailable` defaults to `0`. | Matches the [rolling-upgrade contract](https://durable-workflow.github.io/docs/2.0/rolling-upgrades); operators who haven't met that contract should set `strategy.type: Recreate` instead. |
 
 ## Configurable knobs (the table-stakes contract)
@@ -103,25 +109,26 @@ The chart exposes — and CI exercises — the knobs the deployment matrix
 calls out as table-stakes for a serious Helm path:
 
 * **Liveness/readiness probes** are first-class values
-  (`server.livenessProbe`, `server.readinessProbe`,
-  `server.startupProbe`, `worker.livenessProbe`).
-* **Deployment strategy** is explicit (`server.strategy`,
-  `worker.strategy`) and defaults to the rolling-upgrade contract.
+  (`native.livenessProbe`, `server.readinessProbe`, `server.startupProbe`).
+* **Deployment strategy** is explicit (`server.strategy`) and defaults to
+  the rolling-upgrade contract.
 * **Rollout pacing** lives in `server.minReadySeconds`,
   `progressDeadlineSeconds`, `revisionHistoryLimit`,
   `topologySpreadConstraints`, and HPA settings.
-* **PodDisruptionBudget** is a values toggle for both server and worker
-  (`*.pdb.enabled`, `*.pdb.minAvailable`, `*.pdb.maxUnavailable`).
-* **Resource knobs** (`*.resources.requests`, `*.resources.limits`) and
-  pod-level scheduling controls (`nodeSelector`, `tolerations`, `affinity`,
-  `priorityClassName`) are exposed for every workload.
+* **PodDisruptionBudget** is a values toggle for the server
+  (`server.pdb.enabled`, `server.pdb.minAvailable`,
+  `server.pdb.maxUnavailable`) and renders when more than one replica runs.
+* **Resource knobs** (`server.resources.requests`,
+  `server.resources.limits`) and pod-level scheduling controls
+  (`nodeSelector`, `tolerations`, `affinity`, `priorityClassName`) are
+  exposed.
 * **Secret-management paths** support the existing-secret pattern for the
-  app secret, the database secret, and the Redis secret. The example
+  app secret and the database secret. The example
   `examples/values-external-secrets-operator.yaml` shows the External
   Secrets Operator companion shape; equivalent patterns work for Vault
   Secret Operator and the Secrets Store CSI Driver.
-* **External persistence** is the contract: no bundled databases, no
-  bundled Redis, no in-cluster default the operator ends up depending on.
+* **External persistence** is the contract: no bundled database, no
+  in-cluster default the operator ends up depending on.
 
 ## Validation harness
 
@@ -133,23 +140,10 @@ touches `k8s/helm/**` or the chart smoke script. The harness has two jobs:
    `kubeconform` over the rendered output against every Kubernetes version
    in `KUBE_VERSIONS` (currently 1.27 — 1.30).
 2. **`ct-lint-install`** — runs `chart-testing`'s `ct lint`, then
-   provisions a kind cluster and runs `scripts/helm-chart-kind-smoke.sh`,
-   which:
-   - selects the published PHP Server reference by digest;
-   - provisions disposable in-cluster MySQL + Redis fixtures;
-   - `helm install`s the chart with inline secrets;
-   - waits for the bootstrap Job, the server Deployment, and the worker
-     Deployment to roll out;
-   - asserts `/api/ready` returns 200 through the chart-rendered Service;
-   - registers a worker against `/api/worker/register` to confirm the
-     end-to-end engine surface;
-   - runs `helm test`;
-   - runs `helm upgrade` in place and re-checks readiness;
-   - runs `helm uninstall` and asserts no chart-owned resources remain.
-
-   The same job then runs `scripts/helm-chart-native-kind-smoke.sh`, which
-   installs the native Server from the chart's default published image
-   against a fresh in-cluster MySQL database and:
+   provisions a kind cluster and runs
+   `scripts/helm-chart-native-kind-smoke.sh`, which installs the native
+   Server from the chart's default published image against a fresh
+   in-cluster MySQL database and:
    - waits for the single server Deployment to become ready and runs
      `helm test`;
    - asserts that no worker, scheduler, migration Job or Redis Secret exists;
@@ -160,31 +154,29 @@ touches `k8s/helm/**` or the chart smoke script. The harness has two jobs:
      unmarked or PHP-marked predecessor), then renders and runs it, and the
      hook verifies the current schema;
    - confirms that an upgrade of a release whose server Deployment lacks the
-     native runtime marker refuses an empty `runtime`;
+     native runtime marker refuses an empty `runtime` and refuses
+     `runtime: php`;
    - runs `helm uninstall` and asserts no chart-owned resources remain.
 
-The CI fixtures intentionally cover six shapes:
+The CI fixtures intentionally cover three shapes:
 
 | Fixture | Purpose |
 | --- | --- |
-| `ci/inline-secrets-values.yaml` | Smallest renderable chart — exercises secret rendering. |
-| `ci/existing-secrets-values.yaml` | GitOps / externally-managed-secret path. The chart renders no Secret resources of its own. |
-| `ci/ingress-and-hpa-values.yaml` | Optional templates: Ingress, HPA, NetworkPolicy, server + worker PDB. |
-| `ci/database-tls-values.yaml` | External CA Secret, canonical TLS settings and read-only mounts. Renders native by default. The TLS test also renders it in PHP mode. |
 | `ci/native-inline-secrets-values.yaml` | Native Server with inline secrets: one Deployment, no PHP roles. |
 | `ci/native-ingress-and-hpa-values.yaml` | Native with Ingress, HPA, NetworkPolicy, PDB and the shared payload claim that more than one replica needs. |
+| `ci/database-tls-values.yaml` | External CA Secret, canonical TLS settings and read-only mounts. |
 
-The first three fixtures pin `runtime: php`. A chart change that affects
-rendered manifests must keep every fixture green, and both kind smokes must
-end with a clean uninstall.
+A chart change that affects rendered manifests must keep every fixture green,
+and the kind smoke must end with a clean uninstall.
 
-`scripts/ci/test_helm_runtime_modes.py` checks what each runtime renders, that
-a tag from the other runtime is refused, that an upgrade with an empty
-`runtime` must find a native release, and the native render-time refusals
-that mirror native startup refusals.
+`scripts/ci/test_helm_runtime_modes.py` checks what the chart renders, that
+`runtime: php`, an unknown runtime and a 2.x image tag are refused with the
+upgrade notes, that leftover PHP-only values render nothing, that an upgrade
+with an empty `runtime` must find a native release, and the native
+render-time refusals that mirror native startup refusals.
 
-`scripts/ci/test_database_tls_chart.py` also checks both pre-install-hook and
-ordinary bootstrap ordering, CA path/key consistency, and preservation of
+`scripts/ci/test_database_tls_chart.py` also checks CA delivery to the native
+Server and its schema-upgrade hook, CA path/key consistency, and preservation of
 application volumes with or without a database CA. A rendered mount proves
 wiring, not a successful authenticated connection; actual database handshake
 and published-image qualification remain separate checks.

@@ -64,7 +64,7 @@ jobs:
       - name: Bootstrap patched pip trust
         uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
 
-      - name: Check database CA mounts and bootstrap configuration
+      - name: Check database CA mounts
         # pip also trusts the runner's own store (truststore). legacy-certs
         # keeps it to the bundle the bootstrap action checked.
         env:
@@ -73,7 +73,7 @@ jobs:
           python -I -m pip install --only-binary :all: PyYAML==6.0.2
           python scripts/ci/test_database_tls_chart.py
 
-      - name: Check what each runtime renders and refuses
+      - name: Check what the chart renders and refuses
         run: python scripts/ci/test_helm_runtime_modes.py
 
       - name: Render every CI fixture
@@ -204,17 +204,6 @@ jobs:
             --charts "${CHART_PATH}" \
             --validate-maintainers=false
 
-      - name: Exercise memo-transition image guard
-        run: scripts/ci/helm-memo-transition-upgrade.sh
-
-      - name: Run kind smoke script
-        env:
-          K8S_HELM_SMOKE_KIND_NODE_IMAGE: ${{ env.KIND_NODE_IMAGE }}
-          K8S_HELM_SMOKE_CLUSTER: ${{ env.HELM_CT_CLUSTER_NAME }}
-          K8S_HELM_SMOKE_REUSE_CLUSTER: "1"
-          K8S_HELM_SMOKE_ARTIFACT_DIR: ${{ runner.temp }}/helm-smoke
-        run: scripts/helm-chart-kind-smoke.sh
-
       - name: Run native kind smoke script
         env:
           K8S_HELM_SMOKE_CLUSTER: ${{ env.HELM_CT_CLUSTER_NAME }}
@@ -225,7 +214,7 @@ jobs:
       - name: Print smoke diagnostics
         if: failure()
         run: |
-          for artifact_dir in "${{ runner.temp }}/helm-smoke" "${{ runner.temp }}/helm-native-smoke"; do
+          for artifact_dir in "${{ runner.temp }}/helm-native-smoke"; do
             if [ ! -d "${artifact_dir}" ]; then
               echo "no smoke artifacts collected in ${artifact_dir}"
               continue
@@ -236,12 +225,9 @@ jobs:
               events.txt \
               describe.txt \
               resources.txt \
-              migration-job.log \
               schema-upgrade.log \
               server.log \
-              worker.log \
               mysql.log \
-              redis.log \
               port-forward.log; do
               path="${artifact_dir}/${file}"
               if [ ! -f "${path}" ]; then
@@ -260,7 +246,6 @@ jobs:
         with:
           name: helm-chart-kind-smoke
           path: |
-            ${{ runner.temp }}/helm-smoke
             ${{ runner.temp }}/helm-native-smoke
           if-no-files-found: ignore
 

@@ -10,7 +10,8 @@
 #      Server stopped (replicas, client-side render, autoscaling values, a live
 #      autoscaler, a live pod), then run it (it verifies a current schema)
 #   4. confirm an upgrade of a release without the native runtime marker,
-#      as chart 0.x left every PHP release, refuses an empty runtime
+#      as chart 0.x left every PHP release, refuses an empty runtime and
+#      refuses runtime php, which chart 6.0.0 removed
 #   5. uninstall cleanly
 #
 # Designed to run on a CI runner with docker, kind, kubectl, helm, curl and
@@ -98,8 +99,8 @@ start_port_forward() {
 }
 
 # 1. Cluster and a fresh MySQL database. The shared fixture manifest is reused
-#    without Redis, which native does not need, in its own namespace so a
-#    database the PHP smoke bootstrapped is never offered to native.
+#    in its own namespace so a database another check bootstrapped is never
+#    offered to native.
 if [[ "${reuse_cluster}" != "1" ]]; then
   command -v "${kind_bin}" >/dev/null 2>&1 || { echo "Missing required command: ${kind_bin}" >&2; exit 127; }
   "${kind_bin}" create cluster --name "${cluster}" --image "${kind_node_image}" --wait 120s
@@ -110,8 +111,7 @@ python3 - "${fixture_manifest}" "${namespace}" >"${work_dir}/mysql.yaml" <<'PY'
 import sys
 source, namespace = sys.argv[1], sys.argv[2]
 documents = open(source).read().split("\n---\n")
-kept = [doc for doc in documents if "redis" not in doc]
-text = "\n---\n".join(kept)
+text = "\n---\n".join(documents)
 text = text.replace("namespace: durable-workflow\n", f"namespace: {namespace}\n")
 text = text.replace("kind: Namespace\nmetadata:\n  name: durable-workflow\n", f"kind: Namespace\nmetadata:\n  name: {namespace}\n")
 print(text)
@@ -362,6 +362,9 @@ expect_refusal "upgrade of a PHP release with an empty runtime" "runs the PHP 2.
 "${helm_bin}" upgrade "${stub_release}" "${chart_dir}" --namespace "${namespace}" \
   -f "${values}" "${image_options[@]}" --set runtime=native --dry-run=server >/dev/null
 echo "PASS allowed: an explicit runtime renders against the PHP release"
+expect_refusal "upgrade of a PHP release with runtime php" "runtime php was removed in chart 6.0.0" \
+  "${helm_bin}" upgrade "${stub_release}" "${chart_dir}" --namespace "${namespace}" \
+  -f "${values}" "${image_options[@]}" --set runtime=php --dry-run=server
 # A stopped PHP predecessor is not a native schema: schema-upgrade must never
 # run against it, marked or not.
 expect_refusal "schema upgrade of an unmarked predecessor" "does not carry the native runtime marker" \

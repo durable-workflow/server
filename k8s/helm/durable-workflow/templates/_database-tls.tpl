@@ -4,7 +4,7 @@
 
 {{- define "durable-workflow.validateDatabaseTlsVolumes" -}}
 {{- if .Values.externalDatabase.tls.existingSecret -}}
-{{- range $role := list .Values.server .Values.worker -}}
+{{- range $role := list .Values.server -}}
 {{- range $volume := $role.extraVolumes -}}
 {{- if eq $volume.name "database-tls" -}}
 {{- fail "The database-tls volume name is reserved for database TLS." -}}

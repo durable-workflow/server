@@ -4,25 +4,26 @@ This chart deploys a self-hosted Durable Workflow Server onto Kubernetes. It
 is the self-serve Helm path for the deployment matrix at
 <https://durable-workflow.github.io/docs/2.0/deployment>.
 
-The chart runs one of two Server runtimes, selected by the `runtime` value:
+The chart runs the native 3.x Server. Each pod is one process that serves
+the API, checks its database schema at startup and runs timers, repair,
+retention and schedules itself. The chart renders one server Deployment and
+no worker, scheduler, migration Job or Redis.
 
-* **native** (the default for new installs) runs the native 3.x Server. Each
-  pod is one process that serves the API, checks its database schema at
-  startup and runs timers, repair, retention and schedules itself. The chart
-  renders one server Deployment and no worker, scheduler, migration Job or
-  Redis.
-* **php** keeps an existing PHP 2.x installation running: a server
-  Deployment, a queue worker Deployment, a singleton scheduler CronJob and a
-  bootstrap Job, with Redis. PHP Server 2.x is frozen at 2.11.8 and gets no
-  further releases. Move to native when you can (see
-  [docs/UPGRADING.md](docs/UPGRADING.md)).
+> **Chart 6.0.0 removed the PHP 2.x runtime.** `runtime: php` and 2.x image
+> tags now refuse to render. A release that still runs the PHP Server must
+> move to native with chart 5.x before it upgrades to 6.0.0: follow the
+> [PHP-to-native migration guide](https://durable-workflow.github.io/docs/2.0/polyglot/server)
+> and the [takeover runbook](../../../docs/rust-server-upgrade-takeover.md).
+> A release that already runs native upgrades with `runtime` removed from its
+> values or set to `native`. See
+> [docs/UPGRADING.md](docs/UPGRADING.md#chart-600--server-3530-native).
 
 The chart is engine-aware: the templates encode the engine invariants from
 [workflow/docs/deployment/multi-node-requirements.md](https://github.com/durable-workflow/workflow/blob/main/docs/deployment/multi-node-requirements.md)
 and the failover guarantees from
 [server/docs/ha-failover-validation.md](../../docs/ha-failover-validation.md)
 (readiness on `/api/ready`, externals-first persistence, no in-cluster
-databases bundled, and in PHP mode a singleton scheduler). Override-with-care
+databases bundled). Override-with-care
 knobs that would break those guarantees are flagged in `values.yaml`.
 
 ## Status
@@ -31,8 +32,8 @@ knobs that would break those guarantees are flagged in `values.yaml`.
   version, which is `appVersion`).
 * Chart distribution: published as an OCI artifact at
   `oci://ghcr.io/durable-workflow/charts/durable-workflow`.
-* Stability: **beta** — the externals-first contract, the runtime selection,
-  the singleton scheduler invariant in PHP mode, secret layout, and resource
+* Stability: **beta** — the externals-first contract, the native runtime
+  guard, secret layout, and resource
   naming are committed to. Any breaking change to those will bump the chart's
   MAJOR version and ship migration steps in [docs/UPGRADING.md](docs/UPGRADING.md).
 
@@ -43,15 +44,13 @@ knobs that would break those guarantees are flagged in `values.yaml`.
 | Kubernetes ≥ 1.27 | Older versions are not validated; the chart uses `policy/v1` PDB and `autoscaling/v2` HPA. |
 | Helm ≥ 3.10 | Required for OCI install and the `lookup` builtin. |
 | External MySQL/MariaDB/PostgreSQL | Create the database before installing the chart. The native Server can initialize an empty database if its database account can create the required schema. |
-| External Redis (or compatible) | PHP mode only. Required for the PHP multi-node correctness contract. Native does not use Redis. |
 | Inbound TLS / ingress | Provided by your platform. The chart can render an `Ingress` but does not terminate TLS itself. |
 
 ## Install
 
 The chart will refuse to render until you point it at an external database
-(and, in PHP mode, Redis) — that is intentional, not a bug. Native mode also
-refuses to render without a shared `DW_AUTH_TOKEN`, as the native Server
-refuses to start without one.
+— that is intentional, not a bug. It also refuses to render without a shared
+`DW_AUTH_TOKEN`, as the native Server refuses to start without one.
 
 ### Prepare MySQL or MariaDB with binary logging
 
@@ -173,37 +172,29 @@ Driver, or any GitOps secret bridge that produces a Kubernetes `Secret`.
   liveness, so probing it would restart every pod during a database outage,
   while the connection pool recovers on its own. Readiness stays on
   `/api/ready` and takes a pod out of service when its database, schema or
-  maintenance loop fails. `server.livenessProbe` applies to PHP mode only.
+  maintenance loop fails.
 * Native pods set an ephemeral-storage request and limit from
   `native.ephemeralStorage` (128Mi and 2Gi) unless `server.resources` names
   one. The payload `emptyDir` counts toward that limit. They also mount no
   service account token, because the native Server never calls the
   Kubernetes API. Set `native.automountServiceAccountToken: true` only for a
   sidecar that needs one.
-* The chart supports MySQL, MariaDB and PostgreSQL. It refuses SQLite in
-  either runtime: native SQLite needs exactly one replica on a ReadWriteOnce
+* The chart supports MySQL, MariaDB and PostgreSQL. It refuses SQLite:
+  native SQLite needs exactly one replica on a ReadWriteOnce
   volume at `/app/database`, which this chart does not provision yet. Use
   `docker-compose.published.yml` for SQLite.
 
 ### PHP 2.x installations
 
-An existing PHP installation selects PHP mode explicitly and pins its 2.x
-image. The chart refuses a 3.x tag in PHP mode and a 2.x tag in native mode.
-
-```yaml
-runtime: php
-image:
-  tag: "2.11.8"   # or your current 2.x release
-externalRedis:
-  host: workflow-redis.example.internal
-  existingSecret: durable-workflow-redis-credentials
-```
-
-PHP mode renders the same resources as chart 0.3.x. Its app credentials Secret
-holds `DW_SERVER_KEY`, the role tokens, optional `DW_PRINCIPAL_TOKENS`, and
-`DW_AUTH_TOKEN` when you keep `config.auth.backwardCompatible: true`. The
-Redis Secret holds `REDIS_USERNAME` and `REDIS_PASSWORD` when Redis enforces
-AUTH. See `examples/` for complete PHP values files.
+Chart 6.0.0 has no PHP mode. `runtime: php` fails with a pointer to
+[docs/UPGRADING.md](docs/UPGRADING.md#chart-600--server-3530-native), and so
+does an image tag in the 2.x line. A release that still runs PHP stays on chart
+5.x (with `runtime: php` and its 2.x tag) until it has been taken over by the
+native Server: follow the
+[PHP-to-native migration guide](https://durable-workflow.github.io/docs/2.0/polyglot/server)
+and the [takeover runbook](../../../docs/rust-server-upgrade-takeover.md), then
+upgrade to 6.0.0. PHP-only values left in a values file (`externalRedis`,
+`worker`, `scheduler`, `bootstrap`, `flux`) render nothing.
 
 ### Read-only root filesystems
 
@@ -213,56 +204,26 @@ upgrade Job. The Deployment's existing `/app/storage` mount holds local
 payloads. Keep using the existing persistent claim when payloads need to
 survive pod replacement. The schema upgrade Job uses the external database.
 
-In PHP mode, set `containerSecurityContext.readOnlyRootFilesystem: true`
-under each of `server`, `worker`, `scheduler` and `bootstrap` to enable it for all
-four roles. The chart gives each role its own writable `/tmp` for the runtime
-config cache and gives the HTTP container a writable `/var/run/apache2` for its
-PID file. An explicit Server or worker mount at one of those paths takes
-precedence. An explicit `APP_CONFIG_CACHE` needs a writable parent directory.
-For PHP storage overrides or image-only deployments, see the [writable path
-reference](../../../docs/server-reference.md#read-only-root-filesystem).
-
 ## What the chart renders
 
-| Resource | Runtime | Purpose | Disabled when |
-| --- | --- | --- | --- |
-| `Deployment` (`*-server`) | both | API replicas, readiness on `/api/ready`. Liveness is a TCP check in native mode and `/api/health` in PHP mode. In native mode the image's own process runs maintenance, and the Deployment carries the `workflows.durable-workflow.dev/runtime: native` annotation. | `server.enabled: false` |
-| `Job` (`*-schema-upgrade`) | native | `pre-upgrade` hook that runs the image's `schema-upgrade` command. Opt-in, and rendered only during `helm upgrade` once live state proves every Server is stopped. See [Native schema upgrades](#native-schema-upgrades). | `native.schemaUpgrade.enabled: false` (default) |
-| `Job` (`*-migrate`) | php | Runs `server-bootstrap` (migrations, namespace bootstrap) before workloads accept traffic. Helm hook by default; sync-wave annotation for Argo CD. | `bootstrap.enabled: false` |
-| `Service` (`*-server`) | both | ClusterIP in front of the API. | `server.enabled: false` |
-| `PodDisruptionBudget` (`*-server`) | both | Default `minAvailable: 1`. In native mode only when more than one pod can run. | `server.pdb.enabled: false` |
-| `Ingress` (`*-server`) | both | Optional. | `server.ingress.enabled: false` (default) |
-| `HorizontalPodAutoscaler` (`*-server`) | both | Optional. | `server.autoscaling.enabled: false` (default) |
-| `Deployment` (`*-worker`) | php | Worker pool. Independent scale axis. | `worker.enabled: false` |
-| `CronJob` (`*-scheduler`) | php | Singleton scheduler/maintenance runner, including unscoped repair for expired remote SDK task leases. **`concurrencyPolicy: Forbid`** is enforced — see below. | `scheduler.enabled: false` |
-| `ConfigMap` (`*-config`) | both | All non-secret config. Native: database settings, auth driver and `config.extraEnv`. PHP adds Redis, queue, application and metrics settings. | Always rendered. |
-| `Secret` (`*-app-secrets`) | both | Server signing key, role-scoped tokens, and named principal token map. | `auth.existingSecret` is set. |
-| `Secret` (`*-database`) | both | DB username/password. | `externalDatabase.existingSecret` is set. |
-| `Secret` (`*-redis`) | php | Redis username/password. | `externalRedis.existingSecret` is set or no inline credentials supplied. |
-| `ServiceAccount` (`*`) | both | Namespace-scoped SA for every workload. | `serviceAccount.create: false` |
-| `NetworkPolicy` (`*-server`) | both | Optional ingress allow-list to the API. | `networkPolicy.enabled: false` (default) |
+| Resource | Purpose | Disabled when |
+| --- | --- | --- |
+| `Deployment` (`*-server`) | API replicas, readiness on `/api/ready` and a TCP liveness check. The image's own process runs maintenance, and the Deployment carries the `workflows.durable-workflow.dev/runtime: native` annotation. | `server.enabled: false` |
+| `Job` (`*-schema-upgrade`) | `pre-upgrade` hook that runs the image's `schema-upgrade` command. Opt-in, and rendered only during `helm upgrade` once live state proves every Server is stopped. See [Native schema upgrades](#native-schema-upgrades). | `native.schemaUpgrade.enabled: false` (default) |
+| `Service` (`*-server`) | ClusterIP in front of the API. | `server.enabled: false` |
+| `PodDisruptionBudget` (`*-server`) | Default `minAvailable: 1`, only when more than one pod can run. | `server.pdb.enabled: false` |
+| `Ingress` (`*-server`) | Optional. | `server.ingress.enabled: false` (default) |
+| `HorizontalPodAutoscaler` (`*-server`) | Optional. | `server.autoscaling.enabled: false` (default) |
+| `ConfigMap` (`*-config`) | All non-secret config: database settings, auth driver and `config.extraEnv`. | Always rendered. |
+| `Secret` (`*-app-secrets`) | Server signing key, shared token and role-scoped tokens. | `auth.existingSecret` is set. |
+| `Secret` (`*-database`) | DB username/password. | `externalDatabase.existingSecret` is set. |
+| `ServiceAccount` (`*`) | Namespace-scoped SA for the Server. | `serviceAccount.create: false` |
+| `NetworkPolicy` (`*-server`) | Optional ingress allow-list to the API. | `networkPolicy.enabled: false` (default) |
 
 ## Application logs
 
-The native Server writes its logs to stderr. In PHP mode the chart defaults
-`config.extraEnv.LOG_CHANNEL` to `stderr` for the API, worker, scheduler and
-bootstrap job. The native Server ignores that setting. Use `kubectl logs` or
-the cluster's log collector. In PHP mode, to choose the minimum severity and
-emit newline-delimited JSON:
-
-```yaml
-config:
-  extraEnv:
-    LOG_CHANNEL: "stderr"
-    LOG_LEVEL: "info"
-    LOG_STDERR_FORMATTER: 'Monolog\Formatter\JsonFormatter'
-```
-
-These explicit settings also work with existing published Server images. Override
-`LOG_CHANNEL` to select a different Laravel channel. File channels require their
-own storage and collection. Restart persistent roles after changing logging
-settings because configuration is cached at startup. `DW_LOG_FORMAT` is not a
-supported setting.
+The native Server writes its logs to stderr. Use `kubectl logs` or the
+cluster's log collector. `DW_LOG_FORMAT` is not a supported setting.
 
 ## Operator UI (Waterline)
 
@@ -327,10 +288,9 @@ externalDatabase:
 
 The chart sets `DB_SSLMODE` and mounts that Secret read-only at
 `/etc/durable-workflow/database-tls/ca.pem`, referenced by `DB_SSLROOTCERT`.
-Every role receives the same trust bundle: the API server and the native
-schema-upgrade Job, or in PHP mode the API server, worker, scheduler and
-bootstrap/migration Job. The Secret must already exist when the pre-install or
-pre-upgrade hook starts; the chart does not create it. The `database-tls`
+The API server and the native schema-upgrade Job receive the same trust
+bundle. The Secret must already exist before you install or upgrade; the chart
+does not create it. The `database-tls`
 volume name and `/etc/durable-workflow/database-tls` mount path are reserved
 when this option is enabled. Existing application extra volumes are retained.
 
@@ -341,7 +301,7 @@ also supports `verify-ca`; MySQL/MariaDB refuse that mode and require
 contract is in [Database TLS](../../../docs/server-reference.md#database-tls).
 
 CA files update through the Secret volume rather than a `subPath` mount.
-After rotating trust, restart the server pods (and in PHP mode the worker) to
+After rotating trust, restart the server pods to
 replace existing connections, then check `/api/ready` and run a workflow canary. Poolers need
 independent TLS configuration on their database-facing leg.
 
@@ -351,15 +311,17 @@ These come from the engine, not the chart. Changing them silently breaks the
 engine's correctness contract, so they are either locked or annotated as
 override-with-care in `values.yaml`:
 
-* **No silent runtime switch.** An upgrade with an empty `runtime` stays
-  native only when the live server Deployment already carries the native
-  runtime annotation. A release that chart 0.x installed runs PHP, so its
-  upgrade refuses until `runtime` is set. See [docs/UPGRADING.md](docs/UPGRADING.md).
-* **Chart-owned metadata is reserved.** The runtime annotation, the memo
-  storage annotation and the Helm hook keys decide which runtime an upgrade
-  selects and when a database-mutating Job runs. The chart refuses any label
-  or annotation map in the values (`commonAnnotations`, `commonLabels`, the
-  role `podAnnotations` and `podLabels`, and the Service, Ingress and
+* **Native only, and no silent runtime switch.** `runtime` must be empty or
+  `native`; `runtime: php` and 2.x image tags refuse to render. An upgrade
+  with an empty `runtime` renders only when the live server Deployment
+  already carries the native runtime annotation, so a release that still
+  runs PHP refuses until it has been taken over. See
+  [docs/UPGRADING.md](docs/UPGRADING.md#chart-600--server-3530-native).
+* **Chart-owned metadata is reserved.** The runtime annotation and the Helm
+  hook keys decide whether an upgrade renders and when a database-mutating
+  Job runs. The chart refuses any label or annotation map in the values
+  (`commonAnnotations`, `commonLabels`, `server.podAnnotations` and
+  `server.podLabels`, and the Service, Ingress and
   ServiceAccount annotations) that sets a key under
   `workflows.durable-workflow.dev/` or `helm.sh/hook`, `helm.sh/hook-weight`
   or `helm.sh/hook-delete-policy`. Other user keys that the chart also sets on
@@ -369,32 +331,19 @@ override-with-care in `values.yaml`:
 * **Native never upgrades its schema on start.** A pod on an older schema
   refuses with `native_schema_upgrade_required` and stays unready. Schema
   upgrades run only through the explicit hook below.
-* **Singleton scheduler (PHP mode).** The CronJob's `concurrencyPolicy` defaults to
-  `Forbid`, the chart never renders a parallel scheduler `Deployment`, and
-  the schema rejects any other concurrency value. This matches the contract
-  in [single-region HA failover](https://durable-workflow.github.io/docs/2.0/deployment#single-region-high-availability-and-failover).
-* **Readiness probe is `/api/ready`, not `/api/health`.** In PHP mode
-  `/api/ready` checks the database and Redis are usable. In native mode it
+* **Readiness probe is `/api/ready`, not `/api/health`.** `/api/ready`
   checks the schema and the in-process maintenance loop. Load-balancer routing
   decisions on `/api/health` would route traffic to a node whose database had
-  failed over. Keep `/api/ready` out of the liveness probe: in native mode a
-  stalled maintenance tick fails readiness on every pod, and a liveness probe
-  on it would restart them all. Native liveness is a TCP check for the same
-  reason: `/api/health` fails while the database is unreachable.
-* **Bootstrap job runs before workloads (PHP mode).** Helm hooks default to
-  `pre-install,pre-upgrade`. For Argo CD/Flux users who don't honour Helm
-  hooks, sync-wave / depends-on annotations enforce the same ordering.
+  failed over. Keep `/api/ready` out of the liveness probe: a stalled
+  maintenance tick fails readiness on every pod, and a liveness probe on it
+  would restart them all. Liveness is a TCP check for the same reason:
+  `/api/health` fails while the database is unreachable.
 * **No in-cluster database is bundled.** External persistence is the
-  contract; the chart will not render until `externalDatabase.host` (and in
-  PHP mode `externalRedis.host`) is populated.
+  contract; the chart will not render until `externalDatabase.host` is
+  populated.
 * **Rolling upgrades default to `maxUnavailable: 0`.** Set
   `server.strategy.type: Recreate` for stop-the-world if your release does
   not satisfy the [rolling-upgrade contract](https://durable-workflow.github.io/docs/2.0/rolling-upgrades).
-  A memo-storage transition additionally fails closed while an incompatible
-  or unidentified workload is active and validates the target image before
-  migration. Digest pins and custom images must declare their verified
-  `image.memoPayloadStorage` capability; follow the versioned procedure in
-  [UPGRADING.md](docs/UPGRADING.md) before migration.
 
 ## Native schema upgrades
 
@@ -525,17 +474,11 @@ The chart was designed to compose with both Argo CD and Flux without leaning
 on Helm hooks alone:
 
 * GitOps controllers that render with `helm template` cannot see the live
-  release, so an empty `runtime` always renders native there. Set `runtime`
-  explicitly in GitOps values, especially for a PHP installation.
-
-* `argocd.useSyncWaves: true` (default) emits sync-wave annotations so the
-  PHP bootstrap Job runs in an earlier sync wave than the workload Deployments
-  and CronJob. Flip to `false` only if you actively use Helm hooks under
-  Argo CD's `--enable-helm-hooks` flag.
-* `flux.useDependsOn: true` (default) emits, in PHP mode,
-  `kustomize.toolkit.fluxcd.io/depends-on` annotations referencing the
-  bootstrap Job. The Job name is deterministic, so the annotation is stable
-  across reconciliations.
+  release, so an empty `runtime` always renders native there. Set
+  `runtime: native` in GitOps values only once the release runs native.
+* `argocd.useSyncWaves: true` (default) emits the `argocd.workloadWave`
+  sync-wave annotation on the server Deployment. Chart 6.0.0 has no
+  bootstrap Job to order ahead of it, and dropped the `flux` values.
 
 ## Verification
 
@@ -544,10 +487,9 @@ helm test durable-workflow --namespace durable-workflow
 ```
 
 The test pod hits `/api/health` and `/api/ready` through the in-cluster
-Service. In native mode a failure usually means the Server could not reach,
-create or accept its schema (check the server pod log, for example for
-`native_schema_upgrade_required`). In PHP mode it means the bootstrap Job did
-not produce a usable cluster.
+Service. A failure usually means the Server could not reach, create or accept
+its schema (check the server pod log, for example for
+`native_schema_upgrade_required`).
 
 For the human verification path, see `templates/NOTES.txt`.
 
@@ -563,8 +505,8 @@ are governed by separate semver streams.
 helm uninstall durable-workflow --namespace durable-workflow
 ```
 
-`helm uninstall` deletes everything the chart created. The external database,
-Redis in PHP mode, and any `native.storage.existingClaim` are explicitly out of
+`helm uninstall` deletes everything the chart created. The external database
+and any `native.storage.existingClaim` are explicitly out of
 the chart's lifecycle — back them up before
 you uninstall a production release.
 
@@ -572,12 +514,11 @@ you uninstall a production release.
 
 * `helm lint` and `helm template` run on every PR (see
   `.github/workflows/helm-chart-validation.yml`).
-* `scripts/ci/test_helm_runtime_modes.py` checks what each runtime renders and
-  every render-time refusal.
-* A kind cluster installs the chart in both runtimes: PHP from the checked-out
-  source image (`scripts/helm-chart-kind-smoke.sh`) and native from the
-  published image (`scripts/helm-chart-native-kind-smoke.sh`), runs
-  `helm test`, and asserts `/api/ready` responds. The native smoke also
-  exercises the runtime and schema-upgrade guards against a live release.
+* `scripts/ci/test_helm_runtime_modes.py` checks what the chart renders and
+  every render-time refusal, including `runtime: php`.
+* A kind cluster installs the chart from the published native image
+  (`scripts/helm-chart-native-kind-smoke.sh`), runs `helm test`, and asserts
+  `/api/ready` responds. It also exercises the runtime and schema-upgrade
+  guards against a live release.
 * `kubeconform` validates every rendered manifest against published
   Kubernetes schemas for the kube versions in our support matrix.

@@ -6,7 +6,8 @@ runs maintenance in process: timers, repair, retention and schedules
 migration Job or Redis. The runtime annotation lets a later upgrade with an
 empty runtime value confirm that this release already runs native.
 */ -}}
-{{- if and (include "durable-workflow.isNative" .) .Values.server.enabled }}
+{{- if .Values.server.enabled }}
+{{- include "durable-workflow.validateRuntime" . }}
 {{- include "durable-workflow.validateNative" . }}
 {{- $native := default (dict) .Values.native }}
 {{- $storage := default (dict) (get $native "storage") }}

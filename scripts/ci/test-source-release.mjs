@@ -78,13 +78,10 @@ test('release metadata renders without the historical PHP build inputs', async (
     const check = runGenerator(temporaryRoot, ['--check']);
     assert.equal(check.status, 0, check.stderr);
 
-    // The PHP-mode chart fixtures follow the PHP release; the chart's own
+    // The raw PHP manifests follow the PHP release; the chart's own
     // appVersion follows the image the chart packages.
-    const fixture = await readFile(
-      join(temporaryRoot, 'k8s/helm/durable-workflow/ci/inline-secrets-values.yaml'),
-      'utf8',
-    );
-    assert.match(fixture, /^ {2}tag: "2\.0\.0"$/m);
+    const manifestImage = await readFile(join(temporaryRoot, 'k8s/server-deployment.yaml'), 'utf8');
+    assert.match(manifestImage, /durableworkflow\/server:2\.0\.0$/m);
     const chart = await readFile(
       join(temporaryRoot, 'k8s/helm/durable-workflow/Chart.yaml'),
       'utf8',

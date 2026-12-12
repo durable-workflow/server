@@ -1,11 +1,11 @@
 apiVersion: v2
 name: durable-workflow
-description: Durable Workflow self-hosted Server for Kubernetes. Runs the native 3.x Server by default, or the PHP 2.x Server with its worker, scheduler and bootstrap job for existing installs.
+description: Durable Workflow self-hosted Server for Kubernetes. Runs the native 3.x Server.
 type: application
 # The chart's own semver version. Bumped on every chart release; treated as
 # independent of the server image version (appVersion). Breaking-change rules
 # for this version live in docs/UPGRADING.md alongside the chart.
-version: 5.12.0
+version: 6.0.0
 # The immutable native Durable Workflow Server this chart release packages.
 # The onboarding default in values.yaml and appVersion are generated from the
 # checked-in source release record (helm_chart.app_version).
@@ -14,13 +14,11 @@ kubeVersion: ">=1.27.0-0"
 home: https://durable-workflow.github.io/docs/2.0/deployment
 sources:
   - https://github.com/durable-workflow/server
-  - https://github.com/durable-workflow/workflow
 keywords:
   - workflow
   - durable-workflow
   - workflows
   - orchestration
-  - laravel
 maintainers:
   - name: Durable Workflow
     url: https://durable-workflow.github.io
@@ -35,5 +33,5 @@ annotations:
   artifacthub.io/category: integration-delivery
   # Free-form changelog for the current chart release shown by Artifact Hub.
   artifacthub.io/changes: |
-    - kind: changed
-      description: "Selects native Server 3.53.0: fewer database reads and writes per workflow transition, and an opt-in DW_AVRO_JSON_SIGNAL_INPUT_ENABLED switch for Avro JSON keyed signal input. Same schema as 3.52.1, so upgrades from chart 5.11.0 need no schema step; values are unchanged. See docs/UPGRADING.md."
+    - kind: removed
+      description: "Removes the PHP 2.x runtime (runtime: php): its worker Deployment, scheduler CronJob, bootstrap Job, Redis wiring and memo-storage transition guard. The chart refuses runtime php with the upgrade notes. A release that still runs PHP must move to native with chart 5.x first; a native release upgrades with runtime unset or native. See docs/UPGRADING.md (Chart 6.0.0)."
