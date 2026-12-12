@@ -5,11 +5,11 @@ type: application
 # The chart's own semver version. Bumped on every chart release; treated as
 # independent of the server image version (appVersion). Breaking-change rules
 # for this version live in docs/UPGRADING.md alongside the chart.
-version: 6.0.0
+version: 6.1.0
 # The immutable native Durable Workflow Server this chart release packages.
 # The onboarding default in values.yaml and appVersion are generated from the
 # checked-in source release record (helm_chart.app_version).
-appVersion: "3.53.0"
+appVersion: "3.54.0"
 kubeVersion: ">=1.27.0-0"
 home: https://durable-workflow.github.io/docs/2.0/deployment
 sources:
@@ -28,10 +28,10 @@ annotations:
   # exact commit that most recently changed the packaged chart.
   org.opencontainers.image.source: https://github.com/durable-workflow/server
   dev.durable-workflow.source-revision: "unreleased"
-  dev.durable-workflow.image-reference: "docker.io/durableworkflow/server:3.53.0"
+  dev.durable-workflow.image-reference: "docker.io/durableworkflow/server:3.54.0"
   artifacthub.io/license: MIT
   artifacthub.io/category: integration-delivery
   # Free-form changelog for the current chart release shown by Artifact Hub.
   artifacthub.io/changes: |
-    - kind: removed
-      description: "Removes the PHP 2.x runtime (runtime: php): its worker Deployment, scheduler CronJob, bootstrap Job, Redis wiring and memo-storage transition guard. The chart refuses runtime php with the upgrade notes. A release that still runs PHP must move to native with chart 5.x first; a native release upgrades with runtime unset or native. See docs/UPGRADING.md (Chart 6.0.0)."
+    - kind: changed
+      description: "Selects native Server 3.54.0: opt-in activity failure cause chains (DW_ACTIVITY_FAILURE_CAUSES_ENABLED, off by default; roll out readers, then the setting, then producers), Avro JSON input on the selected-run signal and signal-with-start routes behind their own switches, and a strict environment audit fix. Same schema as 3.53.0, so upgrades from chart 6.0.0 need no schema step; values are unchanged. See docs/UPGRADING.md."
