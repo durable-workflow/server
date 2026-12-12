@@ -119,6 +119,8 @@ mod worker_deregistration;
 mod worker_listing;
 #[path = "execution/activity_failure_fields.rs"]
 mod activity_failure_fields;
+#[path = "execution/activity_failure_causes.rs"]
+mod activity_failure_causes;
 #[path = "execution/query_worker_results.rs"]
 mod query_worker_results;
 #[path = "execution/rejected_updates.rs"]

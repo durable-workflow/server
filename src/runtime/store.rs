@@ -216,6 +216,9 @@ pub(super) struct Store<DB: Backend> {
     pub(super) history_budget: super::history_budget::Config,
     pub(super) default_history_retention_days: i64,
     pub(super) ordered_condition_wait_authoring: bool,
+    /// Server #1477: admit `failure.causes` on remote activity failure
+    /// reports. Reader restrictions on retained chains apply regardless.
+    pub(super) activity_failure_causes: bool,
     pub(super) workflow_turn_mode: super::workflow_turns::Mode,
     /// The scheduler holds its own Store clone before the fixture is enabled.
     #[cfg(debug_assertions)]
@@ -426,6 +429,7 @@ where
                 std::env::var("DW_ORDERED_CONDITION_WAIT_AUTHORING").as_deref(),
                 Ok("1" | "true")
             ),
+            activity_failure_causes: false,
             workflow_turn_mode: super::workflow_turns::Mode::Disabled,
             #[cfg(debug_assertions)]
             grouped_timeout_fixture: Default::default(),
@@ -474,6 +478,7 @@ where
             history_budget: self.history_budget,
             default_history_retention_days: self.default_history_retention_days,
             ordered_condition_wait_authoring: self.ordered_condition_wait_authoring,
+            activity_failure_causes: self.activity_failure_causes,
             workflow_turn_mode: self.workflow_turn_mode,
             #[cfg(debug_assertions)]
             grouped_timeout_fixture: self.grouped_timeout_fixture.clone(),
@@ -510,6 +515,12 @@ where
     pub(super) fn with_ordered_condition_wait_authoring(&self, enabled: bool) -> Self {
         let mut store = self.in_namespace(&self.namespace);
         store.ordered_condition_wait_authoring = enabled;
+        store
+    }
+
+    pub(super) fn with_activity_failure_causes(&self, enabled: bool) -> Self {
+        let mut store = self.in_namespace(&self.namespace);
+        store.activity_failure_causes = enabled;
         store
     }
 

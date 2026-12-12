@@ -141,7 +141,7 @@ store_methods! {
         let body=json!({"lease_owner":"ready-age-worker","activity_attempt_id":leased["task"]["activity_attempt_id"],
             "failure":{"message":"retry source control","type":"RuntimeException"}});
         let (failure,blob)=super::activity_failures::prepare_failure(&body,Arc::new(Semaphore::new(1))).await.unwrap();
-        let failed=self.fail_activity(&task,body,failure,blob,None).await.unwrap();
+        let failed=self.fail_activity(&task,body,failure,blob,None,None).await.unwrap();
         let retry=failed["next_task_id"].as_str().unwrap();
         let row=self.ready_age_row(retry).await;
         assert_eq!(DB::optional_instant(&row,"ready_origin_at").unwrap(),Some(DB::instant(&row,"available_at").unwrap()));

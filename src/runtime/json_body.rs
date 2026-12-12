@@ -48,6 +48,26 @@ where
     }
 }
 
+/// [`Json`] that also keeps the exact request bytes, for a handler that
+/// must inspect what the parsed value cannot show, such as a repeated
+/// object member (Server #1477).
+pub(crate) struct JsonWithBytes<T>(pub T, pub Bytes);
+
+impl<T, S> FromRequest<S> for JsonWithBytes<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = JsonRejection;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let (parts, body) = request.into_parts();
+        let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), state).await?;
+        let Json(value) = Json::<T>::from_request(Request::from_parts(parts, Body::from(bytes.clone())), state).await?;
+        Ok(Self(value, bytes))
+    }
+}
+
 impl<T: Serialize> IntoResponse for Json<T> {
     fn into_response(self) -> Response {
         axum::Json(self.0).into_response()
