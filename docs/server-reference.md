@@ -1987,6 +1987,24 @@ activities that exceed their deadlines. Heartbeats accept `message`, `current`,
 `total`, `unit`, and `details` fields; the server normalizes them to the package
 heartbeat-progress contract before recording the heartbeat.
 
+#### Avro JSON activity-worker input
+
+Native Server 3.55.0 and later can accept an Avro JSON envelope,
+`{"codec": "avro-json", "value": <Value datum>}`, in one payload member of each
+activity-worker write route: `result` on `complete`, `failure.details` on
+`fail`, and `details` on `heartbeat`. This option is off by default. Set
+`DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED=true` to turn it on. The worker
+must authenticate; `DW_AUTH_DRIVER=none` gets `403 avro_json_requires_identity`.
+The server converts the envelope to the canonical binary envelope before it
+validates or records anything, so storage, history and export hold exactly
+what a binary worker sending the same value would produce. When the switch is
+on and authentication is enforced, discovery publishes
+`capabilities.avro_json_activity_worker_input_v1`,
+`{"supported": true, "version": 1}`. With the switch off, every one of these
+members refuses `avro-json` with `422 unsupported_payload_codec` and writes
+nothing. The [Avro JSON ingress contract](contracts/avro-json-ingress.md)
+defines the bounds and rollout rules.
+
 A worker that negotiated Native's activity delivery admission can receive
 `admission_required: true` on an ordinary remote activity poll. Admit the
 delivery before invoking the callback, or release it during shutdown to return
@@ -3207,6 +3225,7 @@ replace every Server process that uses it.
 | `DW_AVRO_JSON_SIGNAL_INPUT_ENABLED` | `false` | Accept an Avro JSON `input` envelope on the keyed current-run signal route and advertise `capabilities.avro_json_signal_input_v1` in cluster discovery. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
 | `DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED` | `false` | Accept an Avro JSON `input` envelope on the selected-run signal route, `POST /api/workflows/{id}/runs/{runId}/signal/{name}`, and advertise `capabilities.avro_json_selected_run_signal_input_v1` in cluster discovery. Independent of the keyed switch. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
 | `DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED` | `false` | Accept an Avro JSON `signal_input` envelope on `POST /api/workflows/{id}/signal-with-start/{name}` and advertise `capabilities.avro_json_signal_with_start_input_v1` in cluster discovery. The start `input` stays binary. Independent of the other signal switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
+| `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED` | `false` | Accept an Avro JSON envelope in the activity completion `result`, the activity failure's `failure.details` and the activity heartbeat `details`, and advertise `capabilities.avro_json_activity_worker_input_v1` in cluster discovery. Stored payloads stay binary. Independent of the other Avro JSON switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON activity-worker input](#avro-json-activity-worker-input). |
 | `DW_EXTERNAL_PAYLOAD_COMPLETION_MAX_BYTES` | (unset) | Distinct bytes permitted across immutable upload slots in one leased completion; defaults to `DW_EXTERNAL_PAYLOAD_MAX_BYTES`. |
 | `DW_SERVER_ID` | the host name | Identifier for this Server process, reported as `server_id` in cluster discovery. |
 | `DW_SERVER_KEY` | (unset) | Key that signs schedule list continuation tokens. Unset, native uses `APP_KEY`, then `DW_AUTH_TOKEN`, so tokens stay valid across restarts. Give every replica the same value. |

@@ -334,6 +334,11 @@ fn avro_json_signal_with_start_input(value: Option<&str>) -> Result<bool, &'stat
         .map_err(|_| "DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED must be true, false, 1 or 0")
 }
 
+fn avro_json_activity_worker_input(value: Option<&str>) -> Result<bool, &'static str> {
+    avro_json_activity_arguments(value)
+        .map_err(|_| "DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED must be true, false, 1 or 0")
+}
+
 fn activity_failure_causes(value: Option<&str>) -> Result<bool, &'static str> {
     avro_json_activity_arguments(value)
         .map_err(|_| "DW_ACTIVITY_FAILURE_CAUSES_ENABLED must be true, false, 1 or 0")
@@ -825,6 +830,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
             return Err("DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED must be text".into());
         }
     };
+    let avro_json_activity_worker_input = match env::var("DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED") {
+        Ok(value) => avro_json_activity_worker_input(Some(&value))?,
+        Err(env::VarError::NotPresent) => false,
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err("DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED must be text".into());
+        }
+    };
     let activity_failure_causes = match env::var("DW_ACTIVITY_FAILURE_CAUSES_ENABLED") {
         Ok(value) => activity_failure_causes(Some(&value))?,
         Err(env::VarError::NotPresent) => false,
@@ -917,6 +929,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .with_avro_json_signal_input(avro_json_signal_input)
         .with_avro_json_selected_run_signal_input(avro_json_selected_run_signal_input)
         .with_avro_json_signal_with_start_input(avro_json_signal_with_start_input)
+        .with_avro_json_activity_worker_input(avro_json_activity_worker_input)
         .with_activity_failure_causes(activity_failure_causes)
         .with_observability_context(matches!(env::var("DW_OBSERVABILITY_CONTEXT_ENABLED").as_deref(), Ok("1" | "true")));
     let runtime = if grouped_authoring {
@@ -1025,6 +1038,20 @@ mod startup_tests {
             assert_eq!(
                 avro_json_selected_run_signal_input(Some(invalid)),
                 Err("DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED must be true, false, 1 or 0"),
+            );
+        }
+    }
+
+    #[test]
+    fn avro_json_activity_worker_input_defaults_off_and_requires_an_explicit_setting() {
+        assert!(!avro_json_activity_worker_input(None).unwrap());
+        for (value, enabled) in [("true", true), ("1", true), ("false", false), ("0", false)] {
+            assert_eq!(avro_json_activity_worker_input(Some(value)).unwrap(), enabled);
+        }
+        for invalid in ["on", "", "yes"] {
+            assert_eq!(
+                avro_json_activity_worker_input(Some(invalid)),
+                Err("DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED must be true, false, 1 or 0"),
             );
         }
     }

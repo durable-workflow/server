@@ -78,6 +78,7 @@ pub struct Runtime {
     avro_json_signal_input: bool,
     avro_json_selected_run_signal_input: bool,
     avro_json_signal_with_start_input: bool,
+    avro_json_activity_worker_input: bool,
 }
 
 struct TimerScheduler {
@@ -396,6 +397,18 @@ impl Runtime {
 
     pub(super) fn avro_json_signal_with_start_input_enabled(&self) -> bool {
         self.avro_json_signal_with_start_input
+    }
+
+    /// Admit Avro JSON on the activity-worker write routes (complete, fail
+    /// and heartbeat) under their own switch. Authentication still runs
+    /// first, and the `none` driver is refused before any conversion.
+    pub fn with_avro_json_activity_worker_input(mut self, enabled: bool) -> Self {
+        self.avro_json_activity_worker_input = enabled;
+        self
+    }
+
+    pub(super) fn avro_json_activity_worker_input_enabled(&self) -> bool {
+        self.avro_json_activity_worker_input
     }
 
     pub(super) fn activity_poll_avro_json_token<'a>(&self, body: &'a Value) -> Option<&'a str> {
@@ -787,6 +800,7 @@ impl Runtime {
             avro_json_signal_input: false,
             avro_json_selected_run_signal_input: false,
             avro_json_signal_with_start_input: false,
+            avro_json_activity_worker_input: false,
         };
         runtime.verify_ready().await?;
         let ring = runtime.offer_keys.as_deref();
@@ -904,6 +918,7 @@ impl Runtime {
             avro_json_signal_input: self.avro_json_signal_input,
             avro_json_selected_run_signal_input: self.avro_json_selected_run_signal_input,
             avro_json_signal_with_start_input: self.avro_json_signal_with_start_input,
+            avro_json_activity_worker_input: self.avro_json_activity_worker_input,
         }
     }
     pub(super) fn namespace(&self) -> &str {

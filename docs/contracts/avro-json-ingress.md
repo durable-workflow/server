@@ -43,10 +43,11 @@ When enabled, the route accepts this body:
   history row.
 - The response is the ordinary signal response. It contains no payload.
 
-This switch admits no other route. The selected-run signal route and
-signal-with-start each have their own switch, described below. Every other
-route, including updates, stream appends and worker completions, keeps its
-existing parser, which refuses the `avro-json` codec.
+This switch admits no other route. The selected-run signal route,
+signal-with-start and the activity-worker write routes each have their own
+switch, described below. Every other route, including updates, stream appends
+and workflow-task completions, keeps its existing parser, which refuses the
+`avro-json` codec.
 
 Restart with the switch off to roll back. Stored signals are already binary,
 so no data changes. A binary retry with the same typed arguments under the
@@ -261,3 +262,103 @@ The rollout and authority rules of the keyed member apply unchanged. An
 instance without the switch refuses with the same `422`
 `unsupported_payload_codec` validation failure and starts nothing. The client can then resend `signal_input` as binary Avro
 under the same `request_id`. Discovery grants no authority.
+
+## Activity-worker input admission
+
+`DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED` is a separate Native startup
+setting. It defaults off and accepts the same values as the signal switches.
+Native refuses invalid values at startup. Explicit `true` or `1` admits Avro
+JSON in one payload member of each activity-worker write route:
+
+| Route | Member |
+| --- | --- |
+| `POST /api/worker/activity-tasks/{task_id}/complete` | `result` |
+| `POST /api/worker/activity-tasks/{task_id}/fail` | `failure.details` |
+| `POST /api/worker/activity-tasks/{task_id}/heartbeat` | `details` |
+
+These are the payloads an activity-only worker writes. No other member of these
+routes, and no other route, is admitted. In particular the activity
+continuation route (`…/continuation/complete`) carries workflow commands as
+well as the activity result. It belongs to the workflow-worker phase and keeps
+its existing parser. The signal switches do not admit these routes, and this
+switch does not admit theirs.
+
+When enabled, a completion looks like this:
+
+```json
+{
+  "activity_attempt_id": "01J…",
+  "lease_owner": "worker-1",
+  "result": {"codec": "avro-json", "value": {"value": {"durable_workflow.protocol.StringValue": {"string": "done"}}}}
+}
+```
+
+### Ordering and refusals
+
+- The worker-plane guard runs first: authentication, the worker role, the
+  protocol version header and the namespace. The `none` auth driver gets
+  `403 avro_json_requires_identity` before any conversion.
+- The envelope must be exactly `codec` and `value`. Every member on the path
+  to it (`result`; `failure` and `details`; `details`) must occur once in the
+  request, so the value converted is the one every JSON reader would see. A
+  repeated member is `422 invalid_avro_json_request`.
+- The datum is checked against the fixed Value schema and the existing depth
+  (64 levels), count (16,384 Values) and byte limits. A non-Value datum is a
+  `422` validation failure naming the member. A binary form larger than
+  `DW_MAX_PAYLOAD_BYTES` is `413 avro_json_payload_too_large`. Codec
+  unavailability is `503 avro_json_codec_unavailable`.
+- Conversion completes before the handler runs. Every refusal above happens
+  before the attempt is read, so it records no outcome, heartbeat, history
+  event or failure row, and the lease is unchanged.
+
+After conversion the member is `{"codec":"avro","blob":"…"}`, the padded
+single-object binary with UTF-8 map key order, and the request follows the
+binary path unchanged: the attempt fence, the completion structural limit,
+the failure-cause rules and the retry policy. A completion result is stored
+in `activity_executions.result` byte for byte as the binary worker's. A
+failure's details are stored inside the failure record as the same blob, with
+`details_payload_codec: "avro"`. Heartbeat `details` are progress metadata.
+The binary envelope is recorded in the heartbeat history event exactly as a
+binary worker's envelope would be. A JSON-only worker can also send plain JSON
+heartbeat details, which were never a binary payload.
+
+### Default off
+
+With the switch off, each of the three members refuses an `avro-json`
+envelope with `422` and writes nothing: `unsupported_payload_codec` on
+`complete` and `heartbeat`, and a validation failure whose message starts
+with `unsupported_payload_codec` on `fail`. Before this setting existed,
+heartbeat `details` were recorded as given. A details object whose `codec`
+member is `"avro-json"` is now refused instead, so a worker that reaches an
+instance without the switch learns that its envelope was not admitted.
+
+### Discovery
+
+With the switch on and authentication enforced, `GET /api/cluster/info`
+publishes this member under `capabilities`:
+
+```json
+{
+  "avro_json_activity_worker_input_v1": {
+    "supported": true,
+    "version": 1
+  }
+}
+```
+
+With the switch off, or with the `none` auth driver, the member is absent and
+nothing else in discovery changes. Like the signal members, it is not part of
+`worker_protocol.server_capabilities` and does not change worker registration
+replies or the worker capabilities digest. Version 1 covers exactly the three
+members above and never widens.
+
+The rollout and authority rules of the signal members apply unchanged. An
+instance without the switch refuses with `422` and writes nothing, so the
+worker can resend the same outcome as binary Avro under the same attempt.
+Discovery grants no authority: the attempt fence decides which worker may
+write.
+
+Restart with the switch off to roll back. Stored results, failures and
+heartbeats are already binary, so no data changes. A binary retry of an
+admitted completion finds the attempt already closed, exactly as a binary
+retry of a binary completion does.
