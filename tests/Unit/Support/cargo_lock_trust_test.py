@@ -39,6 +39,7 @@ IMMUTABLE_EVIDENCE: dict[str, str] = {}
 REQUIRED = {
     "Cargo.lock",
     "benchmarks/capacity/v1/bindings/rust/Cargo.lock",
+    "benchmarks/capacity/v2/bindings/rust/Cargo.lock",
     "tests/Fixtures/ActivityLeaseConsumers/rust/Cargo.lock",
 }
 

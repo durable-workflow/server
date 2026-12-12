@@ -185,7 +185,9 @@ instead of node-local files.
 
 Published throughput uses [DW Standard Workflow v1](benchmarks/capacity/README.md),
 a versioned one-activity workflow with fixed Avro payloads, history shape,
-concurrency, warmup, measurement, and qualification rules. Timer, signal,
+concurrency, warmup, measurement, and qualification rules. Capacity suite 2.0.0
+measures it on the native Server; suite 1.9.0, which measured the retired PHP
+2.x Server, is kept as historical evidence only. Timer, signal,
 query, replay, fanout, and mixed workloads are reported separately so a
 generic "workflows per second" number cannot hide the workload being measured.
 

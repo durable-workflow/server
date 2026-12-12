@@ -51,7 +51,7 @@ sys.modules["capacity_local_docker"] = capacity_local_docker
 local_docker_spec.loader.exec_module(capacity_local_docker)
 
 COLLECTOR_MODULE_PATH = (
-    ROOT / "benchmarks/capacity/v1/collectors/local-docker/local_docker_collector.py"
+    ROOT / "benchmarks/capacity/v2/collectors/local-docker/local_docker_collector.py"
 )
 collector_spec = importlib.util.spec_from_file_location(
     "local_docker_collector", COLLECTOR_MODULE_PATH
@@ -194,25 +194,16 @@ class CapacityBenchmarkContractTest(unittest.TestCase):
         self.assertEqual("0p25", capacity_suite.load_step_identifier(0.25))
         self.assertEqual("1", capacity_suite.load_step_identifier(1.0))
 
-        cloud_dev_profile = capacity_suite.load_json(
-            capacity_suite.SUITE_ROOT
-            / "profiles/cloud-dev-isolated-1vcpu-1gb-amd64.json"
-        )
-        capacity_suite.validate_profile(cloud_dev_profile)
         self.assertEqual(
-            "cloud-dev-isolated-1vcpu-1gb-amd64-v1",
-            cloud_dev_profile["profile_id"],
+            "docker.io/durableworkflow/server:3.53.0@sha256:"
+            "99ade010fea78b0d7110270597c0546fd6b257d8e315f0aa684114c27c1925c8",
+            self.profile["components"]["server"]["image"],
         )
         self.assertEqual(
-            "docker.io/durableworkflow/server:2.1.1@sha256:be7dd52fdb4ce32994f4af25e682eb6fc11a15497b8e7f93bb0e0d06a2406642",
-            cloud_dev_profile["components"]["server"]["image"],
+            self.suite["artifacts"]["server"]["reference"],
+            self.profile["components"]["server"]["image"],
         )
-        self.assertEqual(
-            1_001_873_408,
-            cloud_dev_profile["components"]["runtime-host"]["memory_bytes"],
-        )
-        self.assertIn("runtime-ingress", cloud_dev_profile["components"])
-        self.assertIn("backup", cloud_dev_profile["components"])
+        self.assertNotIn("redis", self.profile)
 
     def test_infrastructure_profile_accepts_and_validates_auxiliary_components(
         self,
@@ -242,11 +233,11 @@ class CapacityBenchmarkContractTest(unittest.TestCase):
         self,
     ) -> None:
         profile = copy.deepcopy(self.profile)
-        del profile["components"]["server-worker"]
+        del profile["components"]["mysql"]
 
         with self.assertRaisesRegex(
             capacity_suite.ContractError,
-            "required components.*server-worker",
+            "required components.*mysql",
         ):
             capacity_suite.validate_profile(profile)
 
@@ -323,10 +314,10 @@ class CapacityBenchmarkContractTest(unittest.TestCase):
             "one-activity": 6,
             "multiple-activities": 18,
             "timer": 5,
-            "signal": 12,
-            "child-workflow-fanout": 63,
+            "signal": 11,
+            "child-workflow-fanout": 53,
             "replay-heavy-history": 503,
-            "query-inspection": 6,
+            "query-inspection": 5,
         }
 
         for cell in self.suite["cells"]:
@@ -352,11 +343,19 @@ class CapacityBenchmarkContractTest(unittest.TestCase):
             for cell in self.suite["cells"]
             if cell["id"] == "child-workflow-fanout"
         )
+        # Native records StartAccepted for the root run only: a child run
+        # starts from the parent's command, not from a client start.
+        self.assertFalse(
+            any(
+                evidence.get("scope") == "children"
+                and evidence["match"] == {"type": "StartAccepted"}
+                for evidence in child_history["evidence"]
+            )
+        )
         self.assertTrue(
             any(
                 evidence.get("scope") == "children"
-                and evidence["source"] == "history_events"
-                and evidence["match"] == {"type": "StartAccepted"}
+                and evidence["match"] == {"type": "WorkflowStarted"}
                 and evidence["count"] == 10
                 for evidence in child_history["evidence"]
             )
@@ -495,6 +494,101 @@ class CapacityBenchmarkContractTest(unittest.TestCase):
                     len(payload["blob"].encode("utf-8")),
                 )
 
+    def test_uncounted_bookkeeping_events_do_not_drift_the_count(self) -> None:
+        signal = next(cell for cell in self.suite["cells"] if cell["id"] == "signal")
+        history = signal["workload"]["history"]
+        core = [
+            "StartAccepted",
+            "WorkflowStarted",
+            *(["SignalReceived"] * 4),
+            *(["SignalApplied"] * 4),
+            "WorkflowCompleted",
+        ]
+        bundle = {
+            "history_complete": True,
+            "history_events": [{"type": event} for event in core],
+            "tasks": [{"type": "workflow"}],
+            "signals": [{"name": "capacity.v1.append"}] * 4,
+        }
+        evidence = capacity_suite.validate_history_evidence(history, bundle)
+        self.assertEqual(11, evidence["observed_event_count"])
+
+        # The Rust SDK opens one signal wait per signal; PHP records a version marker.
+        bundle["history_events"] += [
+            {"type": "SignalWaitOpened"},
+            {"type": "SignalWaitOpened"},
+            {"type": "MessageCursorAdvanced"},
+            {"type": "VersionMarkerRecorded"},
+        ]
+        evidence = capacity_suite.validate_history_evidence(history, bundle)
+        self.assertEqual(11, evidence["observed_event_count"])
+
+        bundle["history_events"].append({"type": "ActivityScheduled"})
+        with self.assertRaisesRegex(
+            capacity_suite.ContractError, "expected 11, observed 12"
+        ):
+            capacity_suite.validate_history_evidence(history, bundle)
+
+        duplicated = {**history, "uncounted_event_types": ["A", "A"]}
+        with self.assertRaisesRegex(capacity_suite.ContractError, "must be unique"):
+            capacity_suite.validate_history_evidence(duplicated, bundle)
+
+    def test_workflow_tree_children_come_from_child_run_started_events(self) -> None:
+        fanout = next(
+            cell for cell in self.suite["cells"] if cell["id"] == "child-workflow-fanout"
+        )
+        history = fanout["workload"]["history"]
+        children = [(f"child-{index}", f"run-{index}") for index in range(10)]
+        root_events = [{"type": "StartAccepted"}, {"type": "WorkflowStarted"}]
+        for child_id, run_id in children:
+            payload = {
+                "child_workflow_instance_id": child_id,
+                "child_workflow_run_id": run_id,
+            }
+            root_events += [
+                {"type": "ChildWorkflowScheduled", "payload": payload},
+                {"type": "ChildRunStarted", "payload": payload},
+            ]
+        root_events += [{"type": "ChildRunCompleted"}] * 10
+        root_events.append({"type": "WorkflowCompleted"})
+        bundles = {
+            ("root", "root-run"): {
+                "history_complete": True,
+                "history_events": root_events,
+                "tasks": [
+                    {
+                        "id": "task",
+                        "type": "workflow",
+                        "available_at": "2026-12-12T00:00:00Z",
+                        "last_dispatched_at": "2026-12-12T00:00:01Z",
+                    }
+                ],
+                "signals": [],
+                "links": {"children": []},
+            }
+        }
+        for key in children:
+            bundles[key] = {
+                "history_complete": True,
+                "history_events": [
+                    {"type": "WorkflowStarted"},
+                    {"type": "WorkflowCompleted"},
+                ],
+                "tasks": [],
+                "signals": [],
+            }
+        runner = capacity_matrix.ControlPlane.__new__(capacity_matrix.ControlPlane)
+        fetched: list[tuple[str, str]] = []
+
+        def bundle(workflow_id: str, run_id: str) -> dict:
+            fetched.append((workflow_id, run_id))
+            return bundles[(workflow_id, run_id)]
+
+        runner._history_bundle = bundle
+        metrics = runner.history_metrics("root", "root-run", history)
+        self.assertEqual([("root", "root-run"), *children], fetched)
+        self.assertEqual(53, metrics["workload_history"]["observed_event_count"])
+
     def test_payload_and_history_drift_fail_closed(self) -> None:
         multiple = next(
             cell for cell in self.suite["cells"] if cell["id"] == "multiple-activities"
@@ -598,7 +692,7 @@ class CapacityBenchmarkContractTest(unittest.TestCase):
             self.assertEqual(expected["memory_bytes"], service["mem_limit"])
 
         drifted = copy.deepcopy(compose)
-        drifted["services"]["redis"]["image"] = "docker.io/library/redis:latest"
+        drifted["services"]["mysql"]["image"] = "docker.io/library/mysql:latest"
         original_load = capacity_local_docker._load
 
         def load_with_drift(path: Path) -> dict:
@@ -610,7 +704,7 @@ class CapacityBenchmarkContractTest(unittest.TestCase):
             capacity_local_docker, "_load", side_effect=load_with_drift
         ):
             with self.assertRaisesRegex(
-                capacity_local_docker.TopologyError, "redis image differs"
+                capacity_local_docker.TopologyError, "mysql image differs"
             ):
                 capacity_local_docker.validate_topology()
 
@@ -799,7 +893,7 @@ class CapacityBenchmarkContractTest(unittest.TestCase):
 
         request = urlopen.call_args.args[0]
         self.assertEqual(
-            "Durable-Workflow-Capacity-Suite/1.9",
+            "Durable-Workflow-Capacity-Suite/2.0",
             request.get_header("User-agent"),
         )
 
@@ -810,7 +904,7 @@ class CapacityBenchmarkContractTest(unittest.TestCase):
         runner.binding = "php"
         runner.cell = {"id": "one-activity"}
         runner.execution = {"deterministic_seed": 20260811}
-        runner.task_queue_prefix = "capacity-v1"
+        runner.task_queue_prefix = "capacity-v2"
 
         first, sequence = runner._new_identity(1)
         first_queue = runner._task_queue(1)
@@ -868,7 +962,7 @@ class CapacityBenchmarkContractTest(unittest.TestCase):
         ):
             command = capacity_local_docker._compose_command(topology, "up")
             self.assertEqual(
-                "durable-workflow-capacity-v1-12345-2-capacity_contract",
+                "durable-workflow-capacity-v2-12345-2-capacity_contract",
                 command[command.index("--project-name") + 1],
             )
 
@@ -1181,7 +1275,7 @@ class CapacityBenchmarkContractTest(unittest.TestCase):
 
     def test_adapter_descriptor_missing_a_cell_fails_suite_validation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            copied_root = Path(directory) / "v1"
+            copied_root = Path(directory) / capacity_suite.SCHEMA_MAJOR
             shutil.copytree(
                 capacity_suite.SUITE_ROOT,
                 copied_root,
@@ -1200,7 +1294,7 @@ class CapacityBenchmarkContractTest(unittest.TestCase):
 
     def test_schema_publication_rejects_unpublished_or_divergent_sources(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            copied_root = Path(directory) / "v1"
+            copied_root = Path(directory) / capacity_suite.SCHEMA_MAJOR
             shutil.copytree(
                 capacity_suite.SUITE_ROOT,
                 copied_root,
@@ -1214,7 +1308,7 @@ class CapacityBenchmarkContractTest(unittest.TestCase):
                         "$schema": "https://json-schema.org/draft/2020-12/schema",
                         "$id": (
                             "https://durable-workflow.github.io/schemas/"
-                            "capacity-benchmark-future/v1.json"
+                            "capacity-benchmark-future/v2.json"
                         ),
                         "type": "object",
                     }
@@ -1245,13 +1339,9 @@ class CapacityBenchmarkContractTest(unittest.TestCase):
             capacity_suite.SCHEMA_PUBLICATION_SUITE_VERSION,
             publication["suite_version"],
         )
-        self.assertNotEqual(
-            capacity_suite.SUITE_VERSION,
-            capacity_suite.SCHEMA_PUBLICATION_SUITE_VERSION,
-        )
 
         with tempfile.TemporaryDirectory() as directory:
-            copied_root = Path(directory) / "v1"
+            copied_root = Path(directory) / capacity_suite.SCHEMA_MAJOR
             shutil.copytree(
                 capacity_suite.SUITE_ROOT,
                 copied_root,
@@ -1259,7 +1349,7 @@ class CapacityBenchmarkContractTest(unittest.TestCase):
             )
             publication_path = copied_root / capacity_suite.SCHEMA_PUBLICATION
             copied_publication = capacity_suite.load_json(publication_path)
-            copied_publication["suite_version"] = capacity_suite.SUITE_VERSION
+            copied_publication["suite_version"] = "2.0.1"
             publication_path.write_text(json.dumps(copied_publication))
 
             with self.assertRaisesRegex(
@@ -1353,7 +1443,7 @@ class CapacityBenchmarkContractTest(unittest.TestCase):
             self.assertEqual(1, capacity_schema_publication.main())
 
         self.assertIn(
-            "capacity schema publication audit error:",
+            "capacity schema publication audit error (v2):",
             errors.getvalue(),
         )
         self.assertRegex(
@@ -1394,7 +1484,7 @@ class CapacityBenchmarkContractTest(unittest.TestCase):
         self.assertFalse(steps[8]["saturation"]["sustained"])
         self.assertIn("components", steps[8]["infrastructure"])
         self.assertIn("database", steps[8]["infrastructure"])
-        self.assertIn("redis", steps[8]["infrastructure"])
+        self.assertNotIn("redis", steps[8]["infrastructure"])
         self.assertIn("storage", steps[8])
 
     def test_exact_artifact_and_workload_shape_drift_fail_validation(self) -> None:
@@ -2194,8 +2284,6 @@ class CapacityBenchmarkContractTest(unittest.TestCase):
             ("infrastructure", "database", "connections"),
             ("infrastructure", "database", "locks"),
             ("infrastructure", "database", "writes"),
-            ("infrastructure", "redis", "memory_bytes"),
-            ("infrastructure", "redis", "operations"),
             ("infrastructure", "queue_backlog"),
         )
 
@@ -2619,8 +2707,8 @@ class PythonAdapterLockTest(unittest.TestCase):
         self.check(f"anyio==4.14.2 {self.HASH}\ndurable-workflow==2.0.1 {self.HASH} {self.HASH}\n")
 
     def test_the_checked_in_lock_passes(self) -> None:
-        root = ROOT / "benchmarks/capacity/v1/bindings/python"
-        capacity_suite._validate_adapter_dependency("python", root, "2.0.1")
+        root = ROOT / "benchmarks/capacity/v2/bindings/python"
+        capacity_suite._validate_adapter_dependency("python", root, "2.44.1")
 
     def test_unhashed_or_unpinned_locks_are_refused(self) -> None:
         for lock in (

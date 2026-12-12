@@ -1,0 +1,32 @@
+{
+  "schema": "durable-workflow.capacity-local-docker-topology/v1",
+  "suite_version": "2.0.0",
+  "profile_id": "local-docker-amd64-v2",
+  "project_name": "durable-workflow-capacity-v2",
+  "network_name": "capacity",
+  "compose_file": "compose.json",
+  "smoke_file": "smoke.json",
+  "component_services": {
+    "server": "server",
+    "mysql": "mysql",
+    "sdk-php-worker": "sdk-php-worker",
+    "sdk-python-worker": "sdk-python-worker",
+    "sdk-rust-worker": "sdk-rust-worker",
+    "load-generator": "load-generator"
+  },
+  "adapter_services": {
+    "php": "sdk-php-worker",
+    "python": "sdk-python-worker",
+    "rust": "sdk-rust-worker"
+  },
+  "installation_images": {
+    "composer": "docker.io/library/composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee",
+    "docker_cli": "docker.io/library/docker:27.5.1-cli"
+  },
+  "cleanup": {
+    "remove_containers": true,
+    "remove_network": true,
+    "remove_volumes": true,
+    "remove_orphans": true
+  }
+}
