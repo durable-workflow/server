@@ -24,6 +24,10 @@ TASK_QUEUE="${DW_SMALL_CLUSTER_TASK_QUEUE:-small-cluster}"
 WORKFLOW_TYPE="${DW_SMALL_CLUSTER_WORKFLOW_TYPE:-small.cluster.workflow}"
 CURL_IMAGE="${DW_SMALL_CLUSTER_CURL_IMAGE:-curlimages/curl@sha256:d9b4541e214bcd85196d6e92e2753ac6d0ea699f0af5741f8c6cccbfcf00ef4b}"
 OUTPUT_DIR="${DW_SMALL_CLUSTER_OUTPUT_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/dw-small-cluster.XXXXXX")}"
+# Without DW_SMALL_CLUSTER_IMAGE, smoke docker-compose.published.yml's default.
+if [[ -z "${DW_SMALL_CLUSTER_IMAGE:-}" ]]; then
+  DW_SMALL_CLUSTER_IMAGE="$(sed -n 's/^x-server-image: &server-image \${DW_SERVER_IMAGE:-\(durableworkflow\/server:[0-9.]*\)}$/\1/p' "$ROOT_DIR/docker-compose.published.yml")"
+fi
 : "${DW_SMALL_CLUSTER_IMAGE:?Set DW_SMALL_CLUSTER_IMAGE to the Native Server image to smoke}"
 PREDECESSOR_IMAGE="${DW_SMALL_CLUSTER_PREDECESSOR_IMAGE:-}"
 SUCCESSOR_IMAGE="$DW_SMALL_CLUSTER_IMAGE"

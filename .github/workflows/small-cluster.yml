@@ -60,7 +60,9 @@ jobs:
           DW_SMALL_CLUSTER_LB_PORT: "0"
           DW_SMALL_CLUSTER_SERVER_A_PORT: "0"
           DW_SMALL_CLUSTER_SERVER_B_PORT: "0"
-        run: DW_SMALL_CLUSTER_IMAGE="$DW_SERVER_IMAGE" scripts/smoke-small-cluster.sh
+        # The selector sets DW_SERVER_IMAGE only for a manual or fallback image;
+        # otherwise the smoke runs the published Compose default.
+        run: DW_SMALL_CLUSTER_IMAGE="${DW_SERVER_IMAGE:-}" scripts/smoke-small-cluster.sh
 
       - name: Clean up small cluster stack
         if: always()

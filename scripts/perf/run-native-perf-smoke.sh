@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Runs scripts/perf/native_perf_smoke.py against the published Native stack
 # (docker-compose.published.yml: Native and MySQL), then removes the stack.
-# Env: DW_SERVER_IMAGE (required), DW_PERF_COMPOSE_PROJECT, DW_PERF_OUTPUT_DIR;
+# Env: DW_SERVER_IMAGE (default: the Compose file's), DW_PERF_COMPOSE_PROJECT,
+# DW_PERF_OUTPUT_DIR;
 # extra arguments go to native_perf_smoke.py.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-: "${DW_SERVER_IMAGE:?Set DW_SERVER_IMAGE to the Native image to measure}"
 project="${DW_PERF_COMPOSE_PROJECT:-native-perf-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-${GITHUB_JOB:-smoke}}"
 output="${DW_PERF_OUTPUT_DIR:-$root/build/perf}"
 token="native-perf-smoke-$(openssl rand -hex 12)"
-export DW_SERVER_IMAGE DW_AUTH_TOKEN="$token" SERVER_BIND_ADDRESS=127.0.0.1 SERVER_PORT=0
+export DW_SERVER_IMAGE="${DW_SERVER_IMAGE:-}" DW_AUTH_TOKEN="$token" SERVER_BIND_ADDRESS=127.0.0.1 SERVER_PORT=0
 
 compose() {
   docker compose -p "$project" -f "$root/docker-compose.published.yml" "$@"
