@@ -19,10 +19,7 @@ use super::http_request_metrics::{self, HttpRequestMetrics};
 use super::runtime_credentials::Principal;
 use super::{Result, Runtime, cancellation::TerminalCommand, refuse, store::capabilities};
 
-#[cfg(test)]
 use super::avro_json_ingress::SignalBody;
-#[cfg(not(test))]
-type SignalBody = Json<super::memo_json::StartBody>;
 
 #[derive(Clone)]
 pub(super) struct AuthenticatedPrincipal {

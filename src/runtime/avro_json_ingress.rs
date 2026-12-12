@@ -1,5 +1,8 @@
-//! Ingress qualification from raw requests through the existing runtime paths.
-//! This module is compiled only for tests while HTTP admission is gated.
+//! Avro JSON ingress. `DW_AVRO_JSON_SIGNAL_INPUT_ENABLED` admits it on the
+//! keyed current-run signal route only, after the route guard authenticates
+//! the caller. Every other route keeps its existing parser. The generic
+//! normalizer below remains a test seam for stream, completion and update
+//! identity until those routes pass their own review (Server #1598).
 
 use super::{
     Result, Runtime, RuntimeError, command_payloads,
@@ -15,19 +18,20 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use serde_json::{Map, Value, json, value::RawValue};
+#[cfg(test)]
+use serde_json::Map;
+use serde_json::{Value, json, value::RawValue};
 
-/// The test router installs this extension. No request can supply it.
-#[derive(Clone, Copy)]
-struct EnableAvroJsonSignal;
-
+/// The keyed current-run signal body. With the startup switch off this is
+/// exactly the ordinary `StartBody` extractor.
 pub(super) struct SignalBody(pub(super) StartBody);
 
 impl<S: Send + Sync> FromRequest<S> for SignalBody {
     type Rejection = Response;
 
     async fn from_request(request: Request, state: &S) -> std::result::Result<Self, Response> {
-        if request.extensions().get::<EnableAvroJsonSignal>().is_none() {
+        // The guard installs the namespace runtime. No request can supply it.
+        if !request.extensions().get::<Runtime>().is_some_and(Runtime::avro_json_signal_input_enabled) {
             return Json::<StartBody>::from_request(request, state)
                 .await
                 .map(|Json(body)| Self(body))
@@ -97,12 +101,14 @@ async fn prepare_signal_input(runtime: &Runtime, input: Box<RawValue>) -> Result
     .map_err(|_| unavailable())?
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 enum Route {
     ControlInput,
     WorkflowCompletion,
 }
 
+#[cfg(test)]
 async fn prepare(runtime: &Runtime, route: Route, bytes: Vec<u8>) -> Result<Value> {
     let payload_limit = payload_limits::max_payload_bytes();
     let (gate, request_limit) = match route {
@@ -124,6 +130,7 @@ async fn prepare(runtime: &Runtime, route: Route, bytes: Vec<u8>) -> Result<Valu
     .map_err(|_| unavailable())?
 }
 
+#[cfg(test)]
 fn oversized() -> RuntimeError {
     refuse(StatusCode::PAYLOAD_TOO_LARGE, "avro_json_request_too_large")
 }
@@ -142,6 +149,7 @@ fn invalid_body() -> RuntimeError {
     )
 }
 
+#[cfg(test)]
 fn normalize(
     route: Route,
     bytes: &[u8],
@@ -173,6 +181,7 @@ fn normalize(
     })
 }
 
+#[cfg(test)]
 fn completion_command(
     index: usize,
     raw: &RawValue,
@@ -206,6 +215,7 @@ fn completion_command(
     })
 }
 
+#[cfg(test)]
 fn render_object(
     members: Vec<(String, &RawValue)>,
     mut render: impl FnMut(&str, &RawValue) -> Result<Value>,
@@ -264,7 +274,7 @@ fn payload(raw: &RawValue, path: &str, codec: &ValueCodec, payload_limit: usize)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Extension, Router, body::to_bytes, http::header};
+    use axum::{Router, body::to_bytes, http::header};
     use crate::codec::OrderedValue;
     use base64::{Engine, engine::general_purpose::STANDARD};
     use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
@@ -413,9 +423,10 @@ mod tests {
         start(&runtime, "http-ingress").await;
         let _ = poll(&runtime).await;
         let disabled = super::super::router(runtime.clone());
-        let enabled = disabled.clone().layer(Extension(EnableAvroJsonSignal));
-        let anonymous = super::super::router(runtime.clone().with_auth_options(true, false))
-            .layer(Extension(EnableAvroJsonSignal));
+        let enabled = super::super::router(runtime.clone().with_avro_json_signal_input(true));
+        let anonymous = super::super::router(
+            runtime.clone().with_auth_options(true, false).with_avro_json_signal_input(true),
+        );
         let array = |value: &str| {
             format!(r#"{{"value":{{"durable_workflow.protocol.ArrayValue":{{"items":[{value}]}}}}}}"#)
         };
@@ -507,7 +518,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let runtime = runtime(dir.path()).await;
         start(&runtime, "http-bounds").await;
-        let app = super::super::router(runtime.clone()).layer(Extension(EnableAvroJsonSignal));
+        let app = super::super::router(runtime.clone().with_avro_json_signal_input(true));
         let before = signal_counts(dir.path()).await;
         let token = Some("test-token");
         let too_deep = format!("{}{{\"value\":null}}{}",
@@ -554,11 +565,10 @@ mod tests {
         let StartBody(mut expected) = json_body::from_slice(body).unwrap();
         let mut request = Request::builder().header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.as_slice())).unwrap();
-        request.extensions_mut().insert(EnableAvroJsonSignal);
         request.extensions_mut().insert(AuthenticatedPrincipal {
             principal: Principal::role("operator", "token", false),
         });
-        request.extensions_mut().insert(runtime.clone());
+        request.extensions_mut().insert(runtime.clone().with_avro_json_signal_input(true));
         let SignalBody(StartBody(parsed)) = SignalBody::from_request(request, &()).await.unwrap();
         let codec = ValueCodec::new().unwrap();
         let binary = codec.transcode_avro_json(br#"{"value":null}"#, 2048).unwrap();

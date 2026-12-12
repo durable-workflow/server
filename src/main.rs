@@ -319,6 +319,11 @@ fn avro_json_activity_arguments(value: Option<&str>) -> Result<bool, &'static st
     }
 }
 
+fn avro_json_signal_input(value: Option<&str>) -> Result<bool, &'static str> {
+    avro_json_activity_arguments(value)
+        .map_err(|_| "DW_AVRO_JSON_SIGNAL_INPUT_ENABLED must be true, false, 1 or 0")
+}
+
 /// The contract audit refuses unqualified auth providers, principal tokens,
 /// forwarded attribution and disabled backward compatibility. Only the token
 /// and none drivers are qualified.
@@ -784,6 +789,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
             return Err("DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED must be text".into());
         }
     };
+    let avro_json_signal_input = match env::var("DW_AVRO_JSON_SIGNAL_INPUT_ENABLED") {
+        Ok(value) => avro_json_signal_input(Some(&value))?,
+        Err(env::VarError::NotPresent) => false,
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err("DW_AVRO_JSON_SIGNAL_INPUT_ENABLED must be text".into());
+        }
+    };
     // Every authentication setting is read before storage is selected, so an
     // unreadable value is refused as authentication configuration.
     let (anonymous, runtime_credentials) = (anonymous_driver()?, runtime_credentials_enabled()?);
@@ -866,6 +878,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .with_waterline_ui(waterline_ui)
         .with_auth_options(anonymous, runtime_credentials)
         .with_avro_json_activity_poll(avro_json_activity_arguments)
+        .with_avro_json_signal_input(avro_json_signal_input)
         .with_observability_context(matches!(env::var("DW_OBSERVABILITY_CONTEXT_ENABLED").as_deref(), Ok("1" | "true")));
     let runtime = if grouped_authoring {
         runtime.with_group_input_rollout()
@@ -933,6 +946,20 @@ mod startup_tests {
         }
         assert!(avro_json_activity_arguments(Some("on")).is_err());
         assert!(avro_json_activity_arguments(Some("")).is_err());
+    }
+
+    #[test]
+    fn avro_json_signal_input_defaults_off_and_requires_an_explicit_setting() {
+        assert!(!avro_json_signal_input(None).unwrap());
+        for (value, enabled) in [("true", true), ("1", true), ("false", false), ("0", false)] {
+            assert_eq!(avro_json_signal_input(Some(value)).unwrap(), enabled);
+        }
+        for invalid in ["on", "", "yes"] {
+            assert_eq!(
+                avro_json_signal_input(Some(invalid)),
+                Err("DW_AVRO_JSON_SIGNAL_INPUT_ENABLED must be true, false, 1 or 0"),
+            );
+        }
     }
 
     #[test]
