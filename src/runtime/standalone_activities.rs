@@ -430,6 +430,11 @@ pub(super) fn failed_payload(event: &Value, activity_id: &str) -> Value {
         "failure_category":event["failure_category"],"non_retryable":event["non_retryable"],
         "exception_type":event["exception_type"],"exception_class":event["exception_class"],
         "message":event["message"],"exception":event["exception"]});
+    // Server #1477: the host run's own `ActivityFailed` keeps the chain;
+    // this derived terminal summary does not repeat it.
+    if let Some(exception) = payload["exception"].as_object_mut() {
+        exception.shift_remove("causes");
+    }
     payload.as_object_mut().expect("payload object").retain(|_, value| !value.is_null());
     payload
 }

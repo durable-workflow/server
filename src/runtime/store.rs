@@ -3664,6 +3664,13 @@ where
             {
                 return Ok(None);
             }
+            // Server #1477: a retained cause chain goes only to a worker
+            // registered as its reader.
+            if !super::failure_causes::declares_reader(&DB::optional_document_row(worker, "capabilities")?)
+                && Self::requires_cause_reader_through(connection, &run_id, DB::number(run, "last_history_sequence")?).await?
+            {
+                return Ok(None);
+            }
             // `activation_free`: the claim's transaction already proved the
             // run has no activation (Server #1683).
             if self.workflow_turn_mode.reads_sdk_behavior_flags()
@@ -4687,6 +4694,13 @@ where
                 .bind(&run_id).fetch_one(&mut *tx).await?;
             let last = DB::number(&run, "last_history_sequence")?;
             Self::workflow_history_budget(&mut tx, &run_id, last).await?.write_task(&mut response);
+        }
+        // Server #1477: a page that reaches a retained cause chain goes only
+        // to a lease owner registered as its reader, whenever it claimed.
+        if response["history_events"].as_array().is_some_and(|events| super::failure_causes::events_require_reader(events))
+            && !Self::registered_cause_reader(&mut tx, &namespace, text(&body, "lease_owner")?).await?
+        {
+            return Err(super::failure_causes::reader_required());
         }
         tx.commit().await?;
         super::history_pages::compress(&mut response, encoding)?;

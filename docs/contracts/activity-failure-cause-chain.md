@@ -114,6 +114,37 @@ Design choices made for Native admission
   anywhere in the report, not only inside `causes`. A member outside the list,
   such as `non_retryable`, can still change how the list is read.
 
+### Retention and readers
+
+An admitted list is stored once, unchanged, at `payload.exception.causes` on the
+`ActivityRetryScheduled` or `ActivityFailed` event the report writes. Native
+does not copy it into `payload.activity.exception`, the execution's Avro
+exception, the `workflow_failures` row, or a standalone host run's terminal
+summary. Describe, failure, health and metrics views therefore never show cause
+text. Public history and history export show the events as stored. History
+presentation keeps `causes` on `ActivityFailed` only when the list satisfies the
+v1 rules above. A list that some earlier import copied without validation keeps
+its earlier meaning there and is omitted. `ActivityRetryScheduled` is presented
+as stored, as before.
+
+A run whose history retains a list at either event reaches only workers whose
+current registration declares `activity_failure_cause_chain_reader`. This
+applies whether or not cause admission is enabled, so switching admission off
+never hands an existing chain to an older reader. The restriction covers:
+
+- workflow-task claims, including carried, sticky and recovered claims, because
+  they all pass the same claim eligibility check;
+- worker history pages, checked against the lease owner's current registration
+  when the page is read. A page that reaches the chain is refused with HTTP 409
+  `activity_failure_causes_reader_required`, whenever the lease was taken;
+- query tasks, which replay history through the query cutoff;
+- update validation tasks and update admission, which replay the run.
+
+A worker without the capability does not see such a run. Its claims and polls
+behave as if no task were available. A registered reader can always continue
+the run. Histories without a retained list keep their existing readers and
+meaning.
+
 ## Two-cause conformance
 
 1. Extend the existing `application_failure_with_avro_details` fixture with immediate `ledger.storage_busy` and then `ledger.connection_reset`. Put only the first nested type in the Server retry policy. The outer `ledger.limit_exceeded` report remains retryable and produces one retry. The next report sets the top-level stop flag and produces one terminal failure. Assert the ordered pairs, exact Avro bytes, original outer values and those two attempt outcomes.

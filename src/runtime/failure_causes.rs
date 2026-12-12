@@ -21,8 +21,12 @@ pub(super) const MAX_CAUSES: usize = 8;
 pub(super) const MAX_ENCODED_BYTES: usize = 16_384;
 pub(super) const MAX_TYPE_BYTES: usize = 128;
 pub(super) const MAX_MESSAGE_BYTES: usize = 2_048;
+/// The events that retain an admitted chain at `payload.exception.causes`.
+pub(super) const EVENTS: [&str; 2] = ["ActivityRetryScheduled", "ActivityFailed"];
+
 pub(super) const INVALID: &str = "invalid_activity_failure_causes";
 pub(super) const READER_UNAVAILABLE: &str = "activity_failure_causes_reader_unavailable";
+pub(super) const READER_REQUIRED: &str = "activity_failure_causes_reader_required";
 
 /// Why a cause list or the report around it was refused.
 #[derive(Debug, PartialEq, Eq)]
@@ -67,6 +71,22 @@ fn message(rule: &str) -> &'static str {
 pub(super) fn declares_reader(capabilities: &Option<Value>) -> bool {
     capabilities.as_ref().and_then(Value::as_array)
         .is_some_and(|flags| flags.iter().any(|flag| flag.as_str() == Some(READER_CAPABILITY)))
+}
+
+/// Whether presented history events carry a chain that only a registered
+/// reader may receive. This matches `FAILURE_CAUSE_READER_SQL`.
+pub(super) fn events_require_reader(events: &[Value]) -> bool {
+    events.iter().any(|event| {
+        event["event_type"].as_str().is_some_and(|kind| EVENTS.contains(&kind))
+            && event["payload"]["exception"]["causes"].is_array()
+    })
+}
+
+/// Whether `value` is a list a v1 writer could have admitted. Presentation
+/// shows only such a list on `ActivityFailed`, so a list some earlier import
+/// copied without validation keeps the meaning it had before.
+pub(super) fn is_admissible(value: &Value) -> bool {
+    admit(value, "causes").is_ok()
 }
 
 /// The admitted list: its records, rebuilt in canonical member order from
@@ -201,6 +221,39 @@ impl<'de> Visitor<'de> for StrictVisitor {
             map.next_value_seed(Strict)?;
         }
         Ok(())
+    }
+}
+
+store_methods! {
+    /// Whether the run's history through `cutoff` retains a cause chain.
+    pub(super) async fn requires_cause_reader_through(
+        connection: &mut DB::Connection, run_id: &str, cutoff: i64,
+    ) -> super::Result<bool> {
+        Ok(Self::query(DB::FAILURE_CAUSE_READER_SQL)
+            .bind(run_id).bind(cutoff).fetch_optional(connection).await?.is_some())
+    }
+
+    /// Whether `worker`'s live registration in `namespace` declares the
+    /// reader. A missing registration declares nothing.
+    pub(super) async fn registered_cause_reader(
+        connection: &mut DB::Connection, namespace: &str, worker: &str,
+    ) -> super::Result<bool> {
+        let row = Self::query("SELECT capabilities FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
+            .bind(namespace).bind(worker).fetch_optional(connection).await?;
+        match row {
+            Some(row) => Ok(declares_reader(&DB::optional_document_row(&row, "capabilities")?)),
+            None => Ok(false),
+        }
+    }
+}
+
+/// The typed refusal for a history read by a worker that has not
+/// registered the reader. Nothing in the read is returned.
+pub(super) fn reader_required() -> super::RuntimeError {
+    super::RuntimeError::Protocol {
+        status: StatusCode::CONFLICT,
+        response: json!({"reason": READER_REQUIRED,
+            "message": "This workflow history retains activity failure causes. Register activity_failure_cause_chain_reader to read it."}),
     }
 }
 

@@ -205,3 +205,202 @@ async fn register_with_queue(app: &Router, worker: &str, queue: &str) {
         "capabilities": [READER]})).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
 }
+
+fn events<'a>(history: &'a Value, kind: &str) -> Vec<&'a Value> {
+    history.as_array().unwrap().iter().filter(|event| event["event_type"] == kind).collect()
+}
+
+#[tokio::test]
+async fn an_admitted_chain_is_retained_on_the_retry_and_terminal_events_only() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_activity_failure_causes(true);
+    let app = router(runtime.clone());
+    register_with(&app, "worker", json!(["echo"]), json!(["act"]), json!([READER])).await;
+    // The policy names only the immediate nested type: it never decides retry.
+    let (started, activity) = activity_claim(&app, "worker", "causes-retained").await;
+    let blob = envelope(Payload::Long(7))["blob"].clone();
+    let mut failure = outer(Some(shared_causes()));
+    failure["details"] = json!({"codec": "avro", "blob": blob});
+    let (status, body) = request(&app, "POST", &failure_path(&activity), report(&activity, "worker", failure.clone())).await;
+    assert_eq!((status, &body["recorded"]), (StatusCode::OK, &json!(true)), "{body}");
+    let second = poll(&app, "worker", "activity").await;
+    failure["non_retryable"] = json!(true);
+    let (status, body) = request(&app, "POST", &failure_path(&second), report(&second, "worker", failure)).await;
+    assert_eq!((status, &body["recorded"]), (StatusCode::OK, &json!(true)), "{body}");
+    let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+    let (retry, failed) = (events(&history, "ActivityRetryScheduled"), events(&history, "ActivityFailed"));
+    assert_eq!((retry.len(), failed.len()), (1, 1), "{history}");
+    for event in [retry[0], failed[0]] {
+        let exception = &event["payload"]["exception"];
+        assert_eq!(exception["causes"], shared_causes(), "{event}");
+        assert_eq!((&exception["type"], &exception["message"], &exception["details"]["blob"]),
+            (&json!("ledger.limit_exceeded"), &json!("The ledger limit was exceeded"), &blob), "{event}");
+        // Derived copies stay without the chain.
+        assert!(event["payload"]["activity"]["exception"].get("causes").is_none(), "{event}");
+    }
+    assert_eq!(retry[0]["payload"]["exception"]["non_retryable"], false);
+    assert_eq!(failed[0]["payload"]["non_retryable"], true);
+    // The registered reader's resume claim carries the same chain.
+    let resumed = poll(&app, "worker", "workflow").await;
+    let delivered: Vec<&Value> = resumed["history_events"].as_array().unwrap().iter()
+        .filter(|event| event["event_type"] == "ActivityFailed").collect();
+    assert_eq!(delivered[0]["payload"]["exception"]["causes"], shared_causes(), "{resumed}");
+    // The run's failure description does not acquire cause text.
+    let (_, described) = request(&app, "GET", &format!("/api/workflows/{}", started["workflow_id"].as_str().unwrap()), Value::Null).await;
+    assert!(!described.to_string().contains("ledger.storage_busy"), "{described}");
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn a_legacy_report_keeps_its_published_history_with_admission_on() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_activity_failure_causes(true);
+    let app = router(runtime.clone());
+    register_with(&app, "legacy", json!(["echo"]), json!(["act"]), json!([])).await;
+    let (started, activity) = activity_claim(&app, "legacy", "causes-legacy").await;
+    let (status, body) = request(&app, "POST", &failure_path(&activity), report(&activity, "legacy", outer(None))).await;
+    assert_eq!((status, &body["recorded"]), (StatusCode::OK, &json!(true)), "{body}");
+    let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+    assert!(events(&history, "ActivityRetryScheduled")[0]["payload"]["exception"].get("causes").is_none(), "{history}");
+    // Without a retained chain any worker may still claim the run.
+    let second = poll(&app, "legacy", "activity").await;
+    let mut failure = outer(None);
+    failure["non_retryable"] = json!(true);
+    assert_eq!(request(&app, "POST", &failure_path(&second), report(&second, "legacy", failure)).await.0, StatusCode::OK);
+    assert!(!poll(&app, "legacy", "workflow").await.is_null());
+    runtime.close().await;
+    database.remove().await;
+}
+
+async fn register_reader_with_queries(app: &Router, worker: &str, capabilities: Value) {
+    let (status, body) = request(app, "POST", "/api/worker/register", json!({
+        "worker_id": worker, "task_queue": "test", "runtime": "php", "supported_workflow_types": ["echo"],
+        "supported_activity_types": ["act"], "capabilities": capabilities, "workflow_command_contracts": {"echo": {
+        "queries": ["state"], "query_contracts": [{"name": "state", "parameters": [{"name": "request", "position": 0,
+        "type": "int", "required": true, "variadic": false, "default_available": false, "allows_null": false}]}]}}})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn a_retained_chain_reaches_only_registered_readers() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_activity_failure_causes(true);
+    let app = router(runtime.clone());
+    register_reader_with_queries(&app, "reader", json!([READER, "query_tasks"])).await;
+    let (started, activity) = activity_claim(&app, "reader", "causes-readers-only").await;
+    let mut failure = outer(Some(shared_causes()));
+    failure["non_retryable"] = json!(true);
+    let (status, body) = request(&app, "POST", &failure_path(&activity), report(&activity, "reader", failure)).await;
+    assert_eq!((status, &body["recorded"]), (StatusCode::OK, &json!(true)), "{body}");
+    // A worker that registers later without the reader never claims the run.
+    register_reader_with_queries(&app, "legacy", json!(["query_tasks"])).await;
+    assert!(poll(&app, "legacy", "workflow").await.is_null());
+    let task = poll(&app, "reader", "workflow").await;
+    assert!(!task.is_null());
+    // A history page goes only to a lease owner registered as a reader.
+    let page_path = format!("/api/worker/workflow-tasks/{}/history", task["task_id"].as_str().unwrap());
+    let page = json!({"lease_owner": "reader", "workflow_task_attempt": task["workflow_task_attempt"]});
+    database.execute("UPDATE workflow_worker_registrations SET capabilities='[\"query_tasks\"]' WHERE worker_id='reader'").await;
+    let (status, body) = request(&app, "POST", &page_path, page.clone()).await;
+    assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some("activity_failure_causes_reader_required")), "{body}");
+    assert!(!body.to_string().contains("ledger."), "{body}");
+    database.execute("UPDATE workflow_worker_registrations SET capabilities='[\"activity_failure_cause_chain_reader\",\"query_tasks\"]' WHERE worker_id='reader'").await;
+    let (status, body) = request(&app, "POST", &page_path, page).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let failed = body["history_events"].as_array().unwrap().iter().find(|event| event["event_type"] == "ActivityFailed").unwrap();
+    assert_eq!(failed["payload"]["exception"]["causes"], shared_causes());
+    assert_eq!(finish_task(&app, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Long(1))}])).await.0, StatusCode::OK);
+    // A query replays the history: only the reader receives it.
+    let query_path = format!("/api/workflows/causes-readers-only/runs/{}/query/state", started["run_id"].as_str().unwrap());
+    let input = json!({"input": envelope(Payload::Array(vec![Payload::Long(1)]))});
+    let waiting = {
+        let app = app.clone();
+        let input = input.clone();
+        tokio::spawn(async move { request(&app, "POST", &query_path, input).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    for _ in 0..3 {
+        assert!(poll(&app, "legacy", "query").await.is_null());
+    }
+    let claim = await_query(&app, "reader").await;
+    let replayed = claim["history_events"].as_array().unwrap().iter().find(|event| event["event_type"] == "ActivityFailed").unwrap();
+    assert_eq!(replayed["payload"]["exception"]["causes"], shared_causes());
+    let finish = format!("/api/worker/query-tasks/{}/complete", claim["query_task_id"].as_str().unwrap());
+    let (status, body) = request(&app, "POST", &finish, json!({"lease_owner": "reader",
+        "query_task_attempt": claim["query_task_attempt"], "result_envelope": envelope(Payload::Long(1))})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(waiting.await.unwrap().0, StatusCode::OK);
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn turning_admission_off_keeps_retained_runs_restricted_to_readers() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_activity_failure_causes(true);
+    let app = router(runtime.clone());
+    register_with(&app, "reader", json!(["echo"]), json!(["act"]), json!([READER])).await;
+    let (started, activity) = activity_claim(&app, "reader", "causes-switch-off").await;
+    let (status, body) = request(&app, "POST", &failure_path(&activity), report(&activity, "reader", outer(Some(shared_causes())))).await;
+    assert_eq!((status, &body["recorded"]), (StatusCode::OK, &json!(true)), "{body}");
+    runtime.close().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    register_with(&app, "legacy", json!(["echo"]), json!(["act"]), json!([])).await;
+    register_with(&app, "reader", json!(["echo"]), json!(["act"]), json!([READER])).await;
+    // With admission off a new list is ignored, but the retained one stays.
+    let second = poll(&app, "reader", "activity").await;
+    let mut failure = outer(Some(shared_causes()));
+    failure["non_retryable"] = json!(true);
+    assert_eq!(request(&app, "POST", &failure_path(&second), report(&second, "reader", failure)).await.0, StatusCode::OK);
+    let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+    assert_eq!(events(&history, "ActivityRetryScheduled")[0]["payload"]["exception"]["causes"], shared_causes());
+    assert!(events(&history, "ActivityFailed")[0]["payload"]["exception"].get("causes").is_none(), "{history}");
+    assert!(poll(&app, "legacy", "workflow").await.is_null());
+    assert!(!poll(&app, "reader", "workflow").await.is_null());
+    runtime.close().await;
+    database.remove().await;
+}
+
+fn validator_registration(worker: &str, capabilities: Value) -> Value {
+    let contract = |name: &str| json!({"name":name,"parameters":[{"name":"value","type":"int","required":true,
+        "variadic":false,"default_available":false,"allows_null":false}]});
+    json!({"worker_id": worker, "task_queue": "test", "runtime": "python", "supported_workflow_types": ["echo"],
+        "supported_activity_types": ["act"], "capabilities": capabilities, "workflow_command_contracts": {"echo": {
+        "signals": [], "queries": [], "updates": ["approve_me"], "update_contracts": [contract("approve_me")],
+        "update_validators": ["approve_me"]}}})
+}
+
+#[tokio::test]
+async fn update_validation_of_a_retained_chain_goes_only_to_a_reader() {
+    use super::update_validation::{complete, poll_validation, send_update, update_body};
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_activity_failure_causes(true);
+    let app = router(runtime.clone());
+    let (status, body) = request(&app, "POST", "/api/worker/register",
+        validator_registration("validator", json!(["workflow_updates", "update_validation_tasks", READER]))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (_, activity) = activity_claim(&app, "validator", "causes-validation").await;
+    let (status, body) = request(&app, "POST", &failure_path(&activity), report(&activity, "validator", outer(Some(shared_causes())))).await;
+    assert_eq!((status, &body["recorded"]), (StatusCode::OK, &json!(true)), "{body}");
+    let (status, body) = request(&app, "POST", "/api/worker/register",
+        validator_registration("legacy-validator", json!(["workflow_updates", "update_validation_tasks"]))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let pending = send_update(&app, "causes-validation", "approve_me", update_body(3, Some("causes-validation-request")));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let (status, empty) = request(&app, "POST", "/api/worker/update-validation-tasks/poll",
+        json!({"worker_id": "legacy-validator", "task_queue": "test", "timeout_seconds": 0})).await;
+    assert_eq!((status, empty["poll_status"].as_str()), (StatusCode::OK, Some("empty")), "{empty}");
+    let task = poll_validation(&app, "validator", "test").await;
+    let retried = task["history_events"].as_array().unwrap().iter()
+        .find(|event| event["event_type"] == "ActivityRetryScheduled").unwrap();
+    assert_eq!(retried["payload"]["exception"]["causes"], shared_causes());
+    let id = task["update_validation_task_id"].as_str().unwrap();
+    let (status, approved) = complete(&app, id, "approve", json!({"lease_owner": "validator",
+        "update_validation_attempt": task["update_validation_attempt"]})).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(pending.await.unwrap().0, StatusCode::ACCEPTED);
+    runtime.close().await;
+    database.remove().await;
+}

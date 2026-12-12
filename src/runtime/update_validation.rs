@@ -649,6 +649,13 @@ where
     ) -> Result<Option<bool>> {
         let child_input = Self::has_child_turn_input_through(&mut *connection, run_id, DB::HISTORY_SEQUENCE_MAX).await?;
         let group_input = Self::requires_group_inputs_through(&mut *connection, run_id, DB::HISTORY_SEQUENCE_MAX).await?;
+        // Server #1477: validation replays history, so a retained cause
+        // chain needs a registered reader.
+        if !super::failure_causes::declares_reader(&DB::optional_document_row(registration, "capabilities")?)
+            && Self::requires_cause_reader_through(&mut *connection, run_id, DB::HISTORY_SEQUENCE_MAX).await?
+        {
+            return Ok(None);
+        }
         if !self.workflow_turn_mode.negotiates() {
             return Ok((!child_input && !group_input).then_some(false));
         }

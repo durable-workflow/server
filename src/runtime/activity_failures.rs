@@ -293,6 +293,15 @@ pub(super) fn presented_failure(stored: &Value) -> Value {
     presented
 }
 
+/// Server #1477: an admitted chain is retained once, at the event's
+/// `exception.causes`. The activity snapshot, the Avro exception on the
+/// execution and the failure row stay without it.
+fn retain_causes(payload: &mut Value, causes: Option<&super::failure_causes::Causes>) {
+    if let Some(causes) = causes {
+        payload["exception"]["causes"] = causes.list.clone();
+    }
+}
+
 /// The failure as the activity snapshot keeps it: without its class.
 pub(super) fn snapshot_failure(stored: &Value) -> Value {
     let mut snapshot = stored.clone();
@@ -528,6 +537,7 @@ where
             payload["message"] = failure["message"].clone();
             payload["code"] = failure["code"].clone();
             payload["exception"] = presented_failure(&failure);
+            retain_causes(&mut payload, causes.as_ref());
             payload["activity"]["exception"] = snapshot_failure(&failure);
             if let Some(limit) = &limit {
                 // PHP's own exception payload, with the limit beside it.
@@ -619,6 +629,7 @@ where
         payload["message"] = failure["message"].clone();
         payload["code"] = failure["code"].clone();
         payload["exception"] = presented_failure(&failure);
+        retain_causes(&mut payload, causes.as_ref());
         payload["activity"]["exception"] = snapshot_failure(&failure);
         payload["activity_attempt"] = json!({"id":attempt_id,"activity_execution_id":activity_id,"task_id":task_id,
             "status":"failed","lease_owner":DB::optional_string(&task,"lease_owner")?,"closed_at":closed_at});
