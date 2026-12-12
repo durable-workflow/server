@@ -4,7 +4,7 @@ Storage admission is optional and disabled by default. It consumes a local
 operator-owned observation; it does not measure, reserve, grow, or bill storage.
 Namespace row limits and payload quotas remain separate protections.
 
-Set these on every Server HTTP and background-worker process:
+Set these on every Server node:
 
 ```dotenv
 DW_STORAGE_ADMISSION_FILE=/run/durable-workflow/storage/observation.json
@@ -72,10 +72,8 @@ became fenced or unavailable, is refused with the same 503 and `Retry-After: 5`
 without `request_admitted`, before any object is written.
 
 `/api/ready` reports pressure as not ready; `/api/health` retains its database
-connectivity meaning. `php artisan server:storage-status --json` reports the
-current observation and exits nonzero when new work is paused. The queue daemon
-pauses before claiming another job. Schedule evaluation, timeout enforcement,
-history pruning, and payload cleanup do not start a new pass under pressure.
+connectivity meaning. Readiness's `checks.storage_admission` reports the
+current observation's state, reason and `observed_at`.
 
 ## Deployment Requirements
 
@@ -144,9 +142,8 @@ Operators must bound request size, concurrency, lease count, collector cadence,
 and drain duration, and measure sufficient headroom for their write
 amplification. Separate the promised customer allocation from emergency reserve.
 
-Guard other entry points too: custom schedulers, `queue:work --once`, direct
-maintenance commands from the Workflow package, bootstrap, and independent
-database writers are not intercepted by this HTTP/daemon hook. Restore capacity
+Guard other entry points too: the schema commands and independent database
+writers are not intercepted by this admission check. Restore capacity
 before resuming; do not delete committed history to manufacture free space.
 Recovery and authorized growth belong to the deployment's durable lifecycle.
 

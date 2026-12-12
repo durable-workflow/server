@@ -47,8 +47,7 @@ curl -X POST http://localhost:8080/api/worker/register \
   -d '{"worker_id":"quickstart-worker","task_queue":"quickstart","runtime":"python","capability_manifest":{"local_activities":{"supported":false,"minimum_protocol_version":"1.20"},"worker_sessions":{"supported":false,"minimum_protocol_version":"1.20"},"sticky_execution":{"supported":false,"minimum_protocol_version":"1.20"}}}'
 ```
 
-Use Redis or another shared cache backend for multi-node deployments. The file
-cache default is intentionally scoped to the one-container SQLite quickstart.
+SQLite serves one node. Use MySQL or PostgreSQL for multi-node deployments.
 
 #### SQLite mount identity
 
@@ -56,21 +55,10 @@ Mount the SQLite database's parent directory so the HTTP process can write both
 the database and its journal files. For a custom `DB_DATABASE`, the nearest
 existing parent must also allow that identity to create any missing directories.
 
-Root startup delegates database creation and permission checks to
-`APACHE_RUN_USER` and `APACHE_RUN_GROUP` (both default to `www-data`). Names and
-Apache's numeric `#UID` / `#GID` form are supported. Nonroot startup uses its
-current UID/GID; keep bootstrap, HTTP and other SQLite roles aligned. The image
-resolves identities at runtime rather than assuming a host UID.
-
-New files honor the caller's umask. Existing database bytes, ownership and modes
-are preserved. An incompatible file or parent fails startup with the required
-UID/GID and a mount-permission explanation, before configuration caching or
-migrations. Correct the mount's intended permissions before retrying; startup
-does not repair an existing operator-owned file's permissions.
-
-Images affected by [#706](https://github.com/durable-workflow/server/issues/706)
-can instead create a fresh custom file as root and fail on the first HTTP write.
-Use an image containing that fix or align all roles to the actual HTTP identity.
+The native image runs as UID/GID 1000:1000. When you run it with another
+`--user`, or mount a host directory, give that identity write access to the
+database's parent directory. Startup does not change the ownership or mode of
+an existing operator-owned file or directory.
 
 #### Read-only root filesystem
 
@@ -79,15 +67,6 @@ volume writable at `/app/storage`. With SQLite, also mount a writable `/tmp`
 and keep the database's parent directory writable as described above. The
 native schema-upgrade command only needs writable access to the database it
 upgrades.
-
-The PHP 2.x image with MySQL or PostgreSQL, Redis-backed cache and queue, and
-stderr logging needs writable `/tmp` for each role. Set
-`APP_CONFIG_CACHE=/tmp/durable-workflow-config.php` to put the generated Laravel
-config cache there. The HTTP role also needs writable `/var/run/apache2` for
-the PID file. Grant those mounts write access to the container identity.
-If you select file logging, file cache or local payload storage, mount the
-corresponding paths under `/app/storage` too. Use durable shared storage for
-payloads that outlive the pod or need to be read by other instances.
 
 The [Helm chart](../k8s/helm/durable-workflow/README.md#read-only-root-filesystems)
 configures the tested mounts for its standard deployments.
@@ -113,10 +92,7 @@ Image selection:
 This recipe is for one developer machine or internal non-production testing. It
 runs the native server with MySQL in named volumes, publishes only the API port
 and only on `127.0.0.1`, and uses the shared `DW_AUTH_TOKEN` for quick
-verification. Compose refuses to start until `DW_AUTH_TOKEN` is set. The PHP 2.x stack
-(server, queue worker, scheduler, bootstrap job and Redis) is
-`docker-compose.php.yml`; the PHP-specific procedures below that run `artisan`
-commands apply to it.
+verification. Compose refuses to start until `DW_AUTH_TOKEN` is set.
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/durable-workflow/server/main/docker-compose.published.yml
@@ -198,36 +174,29 @@ Persistence and backups:
   Back it up with `mysql_data`; a recovery point needs both.
 - Keep a copy of the exact env file and image reference with each backup so a
   restore uses the same auth, database, and image contract.
-- External payload bytes stored outside the server (S3) are outside these volumes. Follow the
-  [online backup coordination procedure](contracts/external-payload-storage.md#coordinating-online-backups)
-  and verify a copy of the referenced objects before accepting a recovery point.
+- External payload bytes stored outside the server (S3) are outside these
+  volumes. Copy and verify the referenced objects as part of the same recovery
+  point.
 
-Backup and restore examples:
-
-The dump options take a consistent snapshot of Server's InnoDB tables without
-locking them for the full backup and avoid requiring `PROCESS` privilege for
-tablespace metadata. Do not run migrations or other schema changes during the
-dump. Keep the external-payload backup hold active until the database dump and
-all referenced objects have been copied and verified.
+Back up with the Server stopped, as the native logical-backup procedure
+requires. Include stored routines (`--routines` carries the checkpoint catalog
+function) and restore into an empty database with `--binary-mode`:
 
 ```bash
 docker compose --env-file durable-workflow.prod.env \
-  -f docker-compose.published.yml exec -T mysql \
-  sh -lc 'mysqldump --single-transaction --quick --no-tablespaces -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" "$MYSQL_DATABASE"' \
-  > durable-workflow-$(date +%Y%m%d%H%M%S).sql
-
+  -f docker-compose.published.yml stop server
 docker compose --env-file durable-workflow.prod.env \
   -f docker-compose.published.yml exec -T mysql \
-  sh -lc 'mysql -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" "$MYSQL_DATABASE"' \
-  < durable-workflow-backup.sql
+  sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysqldump -u"$MYSQL_USER" --single-transaction --quick --hex-blob --no-tablespaces --routines --set-gtid-purged=OFF "$MYSQL_DATABASE"' \
+  > durable-workflow-$(date +%Y%m%d%H%M%S).sql
+docker compose --env-file durable-workflow.prod.env \
+  -f docker-compose.published.yml up -d --wait
 ```
 
 Review dump errors even if the command exits successfully, and verify each
-recovery point with a restore. Import only into an isolated replacement stack
-with Server, worker, and scheduler stopped. Restore and verify external payload
-objects before starting those services and shifting traffic.
-Follow the [complete self-hosted backup and restore procedure](self-hosted-backup-and-restore.md)
-for the backup hold, object manifest, recovery-point boundary and verification.
+recovery point with a restore into an isolated replacement stack. Follow the
+[complete self-hosted backup and restore procedure](self-hosted-backup-and-restore.md)
+for the object manifest, restore order, `schema-check` and verification.
 
 Upgrade order:
 
@@ -238,18 +207,24 @@ Upgrade order:
 5. Confirm `/api/ready`, `/api/cluster/info`, and worker registration before
    shifting external traffic.
 
-For the PHP 2.x stack (`docker-compose.php.yml`): the release that introduces
-`SignalRejected` requires a stop-first upgrade.
-Older Core readers cannot decode this persisted history event. After pulling
-the new image, pause admission, drain external workers and stop the existing
-`server`, `worker` and `scheduler` services before starting their replacements.
-Stop any additional matching processes and direct-database readers,
-including Waterline when it shares the database. Upgrade those readers before
-resuming writes. Keep database, Redis and external-payload storage intact.
-Do not roll an old reader back onto a database containing the new event; repair
-forward or restore the complete pre-upgrade recovery point. See the
-[chart reader-upgrade procedure](../k8s/helm/durable-workflow/docs/UPGRADING.md#01182)
-for the equivalent Kubernetes ordering.
+Patch releases within a native minor line keep the schema, so the steps above
+are enough. A release whose notes announce a schema change refuses to start on
+the older schema (`native_schema_upgrade_required`). For that release, stop the
+Server, back up, and run the new image's `schema-upgrade` once before step 4:
+
+```bash
+docker compose --env-file durable-workflow.prod.env \
+  -f docker-compose.published.yml stop server
+docker compose --env-file durable-workflow.prod.env \
+  -f docker-compose.published.yml run --rm --no-deps server schema-upgrade
+```
+
+See [Native schema upgrades](native-crate.md#native-schema-upgrades) for the
+upgrade report and refusals. If MySQL refuses the stored code with
+`native_child_checkpoint_trigger_privilege_required`, apply the
+`schema-checkpoint-ddl` output as `root`, as the `schema-install` service does,
+and rerun `schema-upgrade`
+([child summary checkpoints](native-crate.md#child-summary-checkpoints-on-mysql-and-mariadb)).
 
 The image generates an internal runtime key automatically. Set `DW_SERVER_KEY`
 only if your deployment needs that key to remain stable across container
@@ -263,31 +238,40 @@ worker/admin tokens with backward-compatible auth disabled.
 ### Small Cluster Status
 
 Small clustered deployments without Kubernetes are validated as a narrow public
-support boundary, not as a general HA promise. The current supported shape uses
-external MySQL or PostgreSQL plus 2 or 3 API nodes behind a stateless load
-balancer, shared Redis, at least one server queue worker, and independently
-scaled external workers. The first contract requires exactly one scheduler or
-maintenance runner. SQLite, Redis-less multi-node mode, duplicate schedulers,
-rolling upgrades, active/active multi-region, Helm-based Kubernetes deployments,
-and provider-specific failover semantics are not part of that first contract.
+support boundary, not as a general HA promise. The supported shape is 2 or 3
+native API replicas behind a stateless load balancer on one external MySQL or
+PostgreSQL database, with independently scaled external SDK workers. Each
+replica runs the API and its maintenance (timers, schedules, repair and
+retention) in one process and coordinates through the database, so the shape
+has no Redis, queue worker, scheduler or bootstrap process. Prepare the schema
+once before the replicas start: `schema-bootstrap`, plus the staged checkpoint
+DDL on MySQL when the application account cannot create it. Route the load
+balancer on `/api/ready`; sticky sessions are not required.
+
+Replacing replicas one at a time is supported between patch releases of one
+native minor line, which share a schema. A release that changes the schema is
+stop-the-world: stop every replica, back up, run `schema-upgrade`, then start
+the new replicas. SQLite, active/active multi-region and provider-specific
+failover semantics are outside this contract.
 
 The CI harness in `docker-compose.small-cluster.yml` runs the MySQL and
-PostgreSQL variants with two API nodes, one bootstrap job, one Redis queue
-worker, one scheduler, shared Redis, load-balanced health/readiness/cluster-info
-checks, external worker registration, and a workflow-task poll on one API node
-followed by completion on the other. The support boundary and harness details
-live in
+PostgreSQL variants: two replicas, the load balancer, health, readiness and
+cluster-info checks through the load balancer, external worker registration,
+and a workflow-task poll on one replica followed by completion on the other.
+The [Single-Region Failover rehearsal](ha-failover-validation.md#exact-artifact-rehearsal)
+(`docker-compose.failover-rehearsal.yml`) runs the same two-replica shape on
+MySQL through database, node and worker failures. The support boundary and
+harness details live in
 [`small-cluster-validation.md`](small-cluster-validation.md).
 
 ### Multi-Region Status
 
 Active/passive multi-region with operator-driven regional failover is a
 self-serve contract. One region runs the validated single-region or
-small-cluster shape, and one standby region holds an asynchronously
-replicated standby database, optional standby Redis, and idle API/worker
-containers. The singleton scheduler/maintenance runner runs in the active
-region only; failover starts it in the promoted region after the database
-is promoted. Active/active multi-region, automatic regional failover, and
+small-cluster shape. A standby region holds an asynchronously replicated
+standby database and stopped native replicas. Failover promotes the standby database, runs any
+release-required schema command, then starts the replicas in the promoted
+region. Active/active multi-region, automatic regional failover, and
 synchronous cross-region replication remain support-led. The contract,
 operator runbook, and rehearsal expectations live in
 [`multi-region-validation.md`](multi-region-validation.md).
@@ -313,14 +297,6 @@ Use Docker Compose v2.20 or later. The default project
 its own volumes. Native starts after the MySQL schema preparation services
 finish. To migrate an existing PHP database, follow the
 [Native takeover runbook](rust-server-upgrade-takeover.md).
-
-The historical PHP stack uses the published image through
-`docker-compose.php.yml`. It runs the PHP `bootstrap` service before the API and
-worker containers start.
-The long-running PHP `server`, `worker`, and `scheduler` services each pin
-`DW_SERVER_TOPOLOGY_SHAPE` and `DW_SERVER_PROCESS_CLASS` so
-`GET /api/cluster/info` reports the role class you actually launched during
-split-role testing.
 
 ### Using the CLI
 
@@ -1307,9 +1283,6 @@ endpoint to load a page starting at the event. A missing reference reports
 `pruned` when run details were reclaimed, or `unavailable` otherwise.
 `recent_failures_truncated` indicates that more than ten failure records exist.
 These references load event metadata without decoding the complete run history.
-
-For a terminal run whose projected history-size counter disagrees with its
-retained events, use the [selected-run summary repair procedure](terminal-summary-recovery.md).
 
 For a ready workflow task, debug findings also explain delivery eligibility.
 `workflow_build_draining` identifies the required drained build and queue.
@@ -2621,27 +2594,10 @@ accepts it.
 
 ### Custom Auth Providers
 
-Set `DW_AUTH_PROVIDER` to the fully-qualified class name of a Laravel
-container-resolvable implementation of `App\Contracts\AuthProvider` to replace
-the built-in token/signature provider without editing server middleware. The
-provider returns an `App\Auth\Principal` from `authenticate(Request $request)`
-and receives each route authorization decision as
-`authorize(Principal $principal, string $action, array $resource): bool`.
-
-The route resource includes `allowed_roles`, HTTP method/path, route name/URI,
-normalized `requested_namespace`, `default_namespace`, route parameters,
-`operation_family`, `operation_name`, and stable identifier fields such as
-`workflow_id`, `run_id`, `signal_name`, `query_name`, `update_name`, `task_id`,
-`query_task_id`, `task_queue`, `worker_id`, `schedule_id`, and
-`search_attribute_name` when those identifiers are present on the route or in
-the worker request body. This resource is built before namespace existence is
-validated, so tenant-aware providers can deny access by namespace or workflow
-resource without reparsing raw paths and without revealing whether a namespace
-exists. The authenticated principal is also recorded in workflow command
-attribution so signal/update/query history can show the subject, roles, tenant,
-and non-secret claims supplied by the provider. When `DW_AUTH_PROVIDER` is set,
-`/api/ready` verifies that the class resolves and implements `AuthProvider`;
-built-in token or signature credentials are not required for readiness.
+The native Server has no pluggable auth-provider class: it refuses to start
+with a non-empty `DW_AUTH_PROVIDER` (the retired PHP Server's Laravel
+`App\Contracts\AuthProvider` hook). Use token or signature authentication
+above, with role-scoped credentials.
 
 ### Operator UI (Waterline)
 
@@ -2925,64 +2881,18 @@ docker build -f Dockerfile.native -t durable-workflow-server:native-local .
 export DW_SERVER_IMAGE=durable-workflow-server:native-local
 ```
 
-#### Retired PHP Server behavior
+#### Retired PHP Server
 
-Use the [retirement and recovery notice](security/retired-php-server-2026-11-13.md)
-to recover an existing PHP Server deployment and prepare its Native takeover.
-
-The published PHP image defaults to `DB_CONNECTION=sqlite`,
-`DB_DATABASE=/app/database/database.sqlite`, `QUEUE_CONNECTION=database`, and
-`CACHE_STORE=file` so the plain Docker quickstart works without external
-services. The entrypoint creates the SQLite file when a fresh volume is mounted.
-`server-bootstrap` creates the database queue schema, and the queue-worker
-process shown above consumes the persisted timer jobs.
-For custom paths and existing operator databases, follow the
-[SQLite mount identity contract](#sqlite-mount-identity).
-SQLite uses WAL journal mode and a 5000 ms busy timeout by default. The server
-also serializes SQLite worker poll claim probes through the polling cache so
-concurrent PHP/Python workers in the single-container quickstart do not race the
-same file-backed writer lock. If worker poll endpoints still return
-`reason: backend_lock_pressure`, workers should retry with backoff; sustained
-multi-worker deployments should use MySQL/PostgreSQL with Redis.
-
-The standalone server image also reserves Apache request-worker capacity for
-health and control-plane routes. Empty workflow and activity worker long-polls
-acquire a process-owned wait slot before sleeping; once the node-local slot cap
-is reached, additional idle polls receive `Retry-After: 1` instead of entering
-a tight empty-poll loop or holding another PHP server worker for the full poll
-timeout. Published PHP, Python, Rust, and other supported workers receive a
-typed HTTP 429 response with the `long_poll_capacity_exhausted` reason,
-`retryable: true`, and an advertised one-second retry delay. Supported workers
-treat the refusal as transient and back off before polling again. Returning the
-refusal immediately keeps workers alive, bounds empty repolling, and releases
-the Apache request worker instead of sleeping through the retry window. Idle query-task
-polls use a separate wait-slot budget, set to one slot on the default
-standalone image, so workflow/activity polls cannot starve live workflow queries
-across the PHP and Python worker queues, and query-task polls cannot consume the
-request workers needed by the waiting query request and the worker's completion
-callback. A
-poll that arrives after a query task is pending still claims it immediately
-before any wait slot or backpressure response is required. Size
-the Apache request pool and the two explicit long-poll caps for expected
-concurrent workflow, activity, and query workers when building a larger
-standalone deployment.
-
-Wait-slot limits are per API node. Every API node must keep its own unique
-`DW_SERVER_ID` and a writable `DW_POLLING_CACHE_PATH`, including deployments
-using Redis or database polling caches. One local admission lock enforces the
-global and optional namespace caps together; a held file descriptor owns each
-wait on a local filesystem supporting advisory locks. All request processes
-on that node must share this directory. Normal request cleanup or process death
-releases capacity without
-waiting for a cache TTL, and one node cannot release another node's live waits.
-Unavailable local lock storage refuses an idle wait rather than exceeding its
-configured limits. Immediate task claims still happen before wait admission;
-a wait slot does not grant a task lease.
+PHP Server 2.x is retired. Use the
+[retirement and recovery notice](security/retired-php-server-2026-11-13.md)
+to recover an existing PHP Server deployment and the
+[Native takeover runbook](rust-server-upgrade-takeover.md) to move its database
+to native.
 
 #### Native long-poll capacity
 
-The native Rust server reads the same settings
-([#982](https://github.com/durable-workflow/server/issues/982)). Its waits
+Empty workflow, activity and query-task long polls can be capped per node
+([#982](https://github.com/durable-workflow/server/issues/982)). Native waits
 are not processes: a held poll is a parked task on one async runtime, so the
 caps bound how many idle polls hold connections and probe the database, not
 how many request workers are busy.
@@ -2991,14 +2901,14 @@ how many request workers are busy.
   (including workflow polls that also take update-validation tasks), and
   `DW_QUERY_TASK_POLL_MAX_CONCURRENT` caps held query-task and
   update-validation waits. Each cap covers the whole node, across namespaces.
-  A value is read as PHP reads it: a numeric value, floored at zero, is the
-  cap; zero refuses every wait; unset or not numeric leaves the budget
+  A numeric value, floored at zero, is the cap; zero refuses every wait; unset or not numeric leaves the budget
   unbounded, which is native's default.
 - A poll probes for work first. Only a poll that found nothing and would wait
   takes a slot, and it keeps the slot until it answers. A poll that cannot
-  take one answers at once with the `429 long_poll_capacity_exhausted`
-  response described above (`Retry-After: 1`, `retryable: true`,
-  `retry_after_seconds: 1`, `wait_pool` `worker` or `query-task`). A poll
+  take one answers at once with a typed `429 long_poll_capacity_exhausted`
+  response (`Retry-After: 1`, `retryable: true`,
+  `retry_after_seconds: 1`, `wait_pool` `worker` or `query-task`), which
+  supported SDK workers treat as transient and retry after backing off. A poll
   with `timeout_seconds: 0` never needs a slot. A slot is released when the
   poll answers, fails or its client disconnects.
 - `DW_WORKER_LONG_POLL_RESERVED_HTTP_WORKERS` reserves database connections.
@@ -3097,77 +3007,12 @@ There is no shared lock directory: each native process enforces its own
 caps, so `DW_POLLING_CACHE_PATH` is not needed.
 
 Across Compose, plain Docker, and Kubernetes, the supported bootstrap contract
-is the same: run the image's `server-bootstrap` command once before starting the
-server and worker processes. `/api/health` is a liveness check; `/api/ready`
-is the readiness check to gate workers and load balancers. After bootstrap it
-also evaluates the bounded workflow v2 backend and fleet admission checks, so
-`DW_V2_FLEET_VALIDATION_MODE=fail` incompatibility and error-severity backend
-issues keep the server unready until corrected. Full rollout-safety and
-operator-metrics snapshots remain explicit diagnostic requests and are not
-executed by recurring liveness/readiness probes.
-
-### Dedicated Matching-Role Daemon
-
-By default every queue worker runs the in-worker matching-role wake on each
-Looping event for its Laravel queue. The published Compose scheduler also runs
-an unscoped repair pass every maintenance cycle. That pass covers remote SDK
-task queues, which need not match the Laravel queue name, and recovers their
-expired leases. This is the small-deployment shape of the matching role
-described in `vendor/durable-workflow/workflow/docs/architecture/task-matching.md`.
-
-Larger deployments can opt execution-only nodes out of the in-worker wake and
-run the broad sweep as a dedicated process. Set
-`DW_V2_MATCHING_ROLE_QUEUE_WAKE=false` on the queue-worker pods or services so
-they stop broad-polling the durable task table, and run a single dedicated
-matching-role daemon alongside the cluster:
-
-```bash
-docker run --rm --name durable-workflow-matching \
-  --env-file .env \
-  durable-workflow-server \
-  php artisan workflow:v2:repair-pass --loop
-```
-
-For Compose deployments, layer the
-[`docker-compose.dedicated-matching.yml`](../docker-compose.dedicated-matching.yml)
-override on top of the PHP 2.x `docker-compose.php.yml` to enable the same shape:
-
-```bash
-docker compose \
-  -f docker-compose.php.yml \
-  -f docker-compose.dedicated-matching.yml \
-  up
-```
-
-The override sets `DW_V2_MATCHING_ROLE_QUEUE_WAKE=false` on the `server`,
-`worker`, `scheduler`, and `matching` services. This also skips the published
-Compose scheduler's unscoped pass, so the dedicated daemon is the sole broad
-sweep owner. It adds a
-`matching` service running `php artisan workflow:v2:repair-pass --loop` so the
-broad sweep runs in a dedicated process operators can scale and supervise
-independently of API ingress and execution workers. It also pins
-`DW_SERVER_TOPOLOGY_SHAPE=split_control_execution` on the `server`, `worker`,
-`scheduler`, and `matching` services, with `DW_SERVER_PROCESS_CLASS`
-respectively set to `control_plane_node`, `execution_node`,
-`scheduler_node`, and `matching_node`. That lets the public HTTP service
-advertise the split control-plane shape while execution, scheduler, and
-matching nodes each report their own independent role class and a consistent
-`wake_owner=dedicated_repair_pass` contract.
-
-The daemon respects the watchdog loop throttle on every iteration so multiple
-cooperating matching-role processes coexist without duplicating broad-poll
-work, sleeps for `DW_V2_TASK_REPAIR_LOOP_THROTTLE_SECONDS` between iterations
-(override with `--sleep-seconds=N`), and traps `SIGTERM`/`SIGINT` for graceful
-shutdown so process supervisors (systemd, supervisord, Docker, Kubernetes)
-can drain it cleanly between deployments.
-
-Operators can confirm which shape each node is running through the
-operator-metrics snapshot: the `matching_role` block on
-`GET /api/system/metrics` reports `queue_wake_enabled`, `shape` (`in_worker`
-or `dedicated`), the configured `task_dispatch_mode`, the frozen
-`partition_primitives`, and the durable `backpressure_model` per process. The
-cluster-topology manifest reuses the same matching-role contract and adds
-`wake_owner` so operators can see which process class owns the broad-poll wake.
+is the same: on MySQL, MariaDB or PostgreSQL, run the image's
+`schema-bootstrap` command once before starting the API replicas (SQLite
+creates its schema on first start). A replica never creates or upgrades its
+schema on start. `/api/health` is a liveness check; `/api/ready` is the
+readiness check to gate workers and load balancers. It checks the database,
+the native schema and the in-process maintenance loop.
 
 ### Published Server images
 
@@ -3177,15 +3022,14 @@ GitHub Container Registry (`ghcr.io/durable-workflow/server`). Use the
 published release and verify its image digest before upgrading a deployment.
 See the [Native release promotion runbook](native-release-promotion.md).
 
-PHP Server 2.11.8 is the final PHP Server release. Existing images and tags
-remain available for migration and verification. Review the
+PHP Server 2.11.8 is the final PHP Server release. Its images and tags remain
+published only for migration and verification. Review the
 [PHP retirement and security notice](security/retired-php-server-2026-11-13.md)
 and rehearse the migration on a restored database copy.
 See the [Native takeover runbook](rust-server-upgrade-takeover.md).
 
 The checked-in Helm chart selects its Native image and chart version separately
-in `resources/release/source-release.json`. The same record retains the PHP
-version used by the historical Compose and Kubernetes examples. Run
+in `resources/release/source-release.json`. Run
 `node scripts/ci/sync-source-release.mjs --check` to verify the generated
 version references.
 
@@ -3233,24 +3077,17 @@ document lists the UI's direct dependencies at their locked versions.
 ### Kubernetes
 
 The published Helm chart in [`k8s/helm/durable-workflow/`](../k8s/helm/durable-workflow/)
-is the recommended self-serve path for Kubernetes deployments. The raw
-manifests remain the inspectable low-level alternative for teams that
-intentionally do not want Helm in the rollout.
-
-Both paths share the same external-persistence, singleton-scheduler, and
-`/api/ready` readiness contracts. Use Helm values, Kustomize overlays, or
-direct patches for environment-specific names, images, registry secrets, and
-scaling policy.
-
-The public manifests default to the released Docker Hub image recorded in
-their machine-owned deployment metadata. For production, patch every workload
-to the exact Docker Hub or GHCR tag or digest you intend to run before applying it. See
-[`k8s/README.md`](../k8s/README.md) for the raw-manifest support boundary,
+is the supported Kubernetes path. Chart 6 runs only the native Server: API
+replicas with in-process maintenance, an explicit schema-upgrade hook, and
+`/api/ready` readiness. Use Helm values for environment-specific names,
+images, registry secrets and scaling policy, and pin the exact Docker Hub or
+GHCR tag or digest you intend to run. See
 [`helm-validation.md`](helm-validation.md) for the Helm contract and
 validation harness, and [`k8s/helm/durable-workflow/docs/UPGRADING.md`](../k8s/helm/durable-workflow/docs/UPGRADING.md)
-for chart upgrade steps.
+for chart upgrade steps, including moving a PHP 2.x release to native with
+chart 5.x first.
 
-The chart and the raw manifests do not configure the external database.
+The chart does not configure the external database.
 `externalDatabase.connection: mariadb` needs no `max_allowed_packet` change for
 native Servers that include
 [#1234](https://github.com/durable-workflow/server/issues/1234): MariaDB's
@@ -3262,57 +3099,12 @@ releases or completions over about 16 MiB fail with a retried
 `503 storage_unavailable`. On any MySQL-family database, keep
 `max_allowed_packet` at least four times `DW_MAX_PAYLOAD_BYTES`.
 
-The supported apply order is configuration first, migration second, and
-long-running workloads last. The helper script enforces that order, deletes any
-previous completed migration job so a new deploy runs bootstrap again, waits for
-completion, and only then applies the server, worker, scheduler, and disruption
-budget manifests:
-
-```bash
-scripts/deploy-k8s.sh
-```
-
-Before running it, create the externally managed credentials referenced by the
-pod templates. Keep DB/Redis credentials out of `k8s/secret.yaml`; manage them
-with your secret manager, External Secrets operator, or `kubectl`:
-
-```bash
-# Required by every pod template.
-kubectl apply -f k8s/namespace.yaml
-kubectl create secret generic durable-workflow-database \
-  --namespace durable-workflow \
-  --from-literal=DB_USERNAME=workflow \
-  --from-literal=DB_PASSWORD='CHANGE_ME'
-
-# Optional; only create this when Redis requires auth.
-kubectl create secret generic durable-workflow-redis \
-  --namespace durable-workflow \
-  --from-literal=REDIS_USERNAME='<username>' \
-  --from-literal=REDIS_PASSWORD='<password>'
-
-# App config and app-level secrets only.
-kubectl apply -f k8s/secret.yaml
-
-# Manual equivalent of scripts/deploy-k8s.sh.
-kubectl apply -f k8s/migration-job.yaml
-kubectl -n durable-workflow wait --for=condition=complete --timeout=300s job/durable-workflow-migrate
-
-kubectl apply -f k8s/server-pdb.yaml
-kubectl apply -f k8s/server-deployment.yaml
-kubectl apply -f k8s/worker-deployment.yaml
-kubectl apply -f k8s/scheduler-cronjob.yaml
-```
-
-The Deployment manifests omit `spec.replicas` so HorizontalPodAutoscalers and
-operator overlays own replica count. For static installs, set replicas in your
-overlay or with `kubectl scale`.
-
 ### Configuration
 
 #### Database TLS
 
-Set `DB_SSLMODE` on every PHP role: API server, queue worker, bootstrap/migration
-and scheduler. `DB_SSL_MODE` remains an accepted alias. PostgreSQL defaults to
+Set `DB_SSLMODE` on every Server process: the API replicas and the schema
+commands (`schema-bootstrap`, `schema-upgrade`, `schema-check`). `DB_SSL_MODE` remains an accepted alias. PostgreSQL defaults to
 `prefer`; MySQL/MariaDB retain their existing connection defaults when no mode
 is set. These defaults do not guarantee an authenticated encrypted connection.
 
@@ -3320,8 +3112,8 @@ is set. These defaults do not guarantee an authenticated encrypted connection.
 | --- | --- | --- |
 | `disable` | No TLS. | No TLS; conflicting TLS options are refused. |
 | `allow`, `prefer` | Opportunistic TLS, with no encryption/identity guarantee. | Refused; select an explicit supported mode. |
-| `require` | Encryption required. | Encryption required with mysqlnd and OpenSSL. |
-| `verify-ca` | Encryption and a trusted certificate chain required. | Refused because PDO mysqlnd cannot provide chain-only verification independently of hostname verification. |
+| `require` | Encryption required. | Encryption required. |
+| `verify-ca` | Encryption and a trusted certificate chain required. | Refused: chain-only verification without hostname verification is not offered. |
 | `verify-full` | Encryption, trusted chain and matching hostname required. | Encryption, trusted chain and matching hostname required. |
 
 For certificate verification, set `DB_SSLROOTCERT` to a readable CA bundle file
@@ -3329,8 +3121,7 @@ inside each container. `DB_SSL_ROOT_CERT` is an alias. The existing
 `MYSQL_ATTR_SSL_CA` can supply the CA for an explicit MySQL/MariaDB
 `verify-full` connection. Conflicting canonical/alias/URL settings refuse
 startup rather than silently change the requested mode or CA. Required TLS
-uses an explicit TCP hostname; Unix socket connections are refused. PHP
-MySQL/MariaDB explicit TLS modes require PDO MySQL with mysqlnd and OpenSSL.
+uses an explicit TCP hostname; Unix socket connections are refused.
 
 ```bash
 DB_CONNECTION=pgsql
@@ -3342,8 +3133,9 @@ DB_SSLROOTCERT=/run/database-ca/ca.pem
 Use the certificate's DNS hostname, not a substituted IP or unrelated alias.
 With Helm, set `externalDatabase.sslMode: verify-full` and
 `externalDatabase.tls.existingSecret` / `caKey`; the chart mounts the CA into
-all four roles. Create that Secret before installing or upgrading because the
-bootstrap hook runs before chart-managed ordinary resources.
+the Server pods and the schema-upgrade hook. Create that Secret before
+installing or upgrading because the hook runs before chart-managed ordinary
+resources.
 
 `/api/ready` reports `checks.database.tls` only after its connection succeeds.
 `encrypted`, `ca_verified` and `hostname_verified` describe the guarantee
@@ -3351,33 +3143,20 @@ enforced by the selected driver mode. Opportunistic or unconfigured TLS is
 reported as unknown, not verified. `require` guarantees encryption, not server
 identity. Invalid configuration reports `database_tls_configuration_invalid`;
 a failed required connection reports `database_tls_connection_failed` and
-returns 503. The report covers PHP to its configured endpoint. If that endpoint
+returns 503. The report covers the Server's connection to its configured endpoint. If that endpoint
 is a pooler, qualify and configure its separate database connection too; a
 backend `pg_stat_ssl` result does not prove the client-to-pooler leg.
 
 #### PostgreSQL connection pooling
 
-The PostgreSQL connection uses native bound parameters without session-scoped
-prepared-statement names. This lets PgBouncer transaction pooling change the
-physical database session between transactions. Direct and session-pooled
-connections use the same binding path. Statement pooling cannot support the
-Server's multi-statement transactions.
-
-The PHP feature job runs the same alternating-client and rollback controls
-against direct PostgreSQL, session pooling, and transaction pooling with
-`max_prepared_statements=0` and `200`. The transaction controls require actual
-backend PID changes. To run against an isolated existing endpoint:
-
-```bash
-DW_POOLER_TEST_HOST=pooler DW_POOLER_TEST_PORT=6432 \
-DW_POOLER_TEST_DATABASE=isolated_test DW_POOLER_TEST_USER=test_user \
-vendor/bin/phpunit tests/Feature/PostgresPoolerTest.php --fail-on-skipped
-```
-
-These controls do not validate custom session settings, temporary tables,
-advisory-lock policies, or arbitrary proxy configurations. Qualify the exact
-published image, pooler version, authentication, schema and TLS settings used
-by your deployment before routing production traffic.
+Each PostgreSQL pool connection keeps up to
+`DW_NATIVE_DB_STATEMENT_CACHE_CAPACITY` server-side prepared statements (see
+the [prepared-statement cache](native-crate.md#prepared-statement-cache)).
+Direct connections and session pooling keep those statements on one database
+session. Transaction and statement pooling are not qualified for the native
+Server. Qualify the exact published image, pooler version, authentication,
+schema and TLS settings used by your deployment before routing production
+traffic through a pooler.
 
 `/api/ready` executes a bound read on the primary database connection and
 reports `checks.database.check_scope=bound_read_query`. A failed query reports
@@ -3388,7 +3167,7 @@ The runtime's lightweight bootstrap guard remains connection-only.
 
 Workflow runtime tuning uses `DW_*` environment variables. The environment
 compatibility catalog in `resources/server-environment-contract.json` records
-the PHP Server names, defaults, and legacy aliases. Native startup audits
+the setting names, defaults, and legacy aliases. Native startup audits
 these settings and identifies any values it cannot honor. Use the Native
 configuration and database settings described in this reference when
 provisioning a new Server.
@@ -3400,18 +3179,19 @@ audit finds drift.
 
 Admission policy values must be JSON objects. The queue admission, namespace
 request, namespace durable-state and external-payload namespace maps reject
-malformed JSON, arrays, scalars and explicit `null` during configuration loading
-and `config:cache`, regardless of `DW_ENV_AUDIT_STRICT`. An omitted setting or
+malformed JSON, arrays, scalars and explicit `null` at startup, regardless of `DW_ENV_AUDIT_STRICT`. An omitted setting or
 `{}` retains its empty-map default. A supplied `DW_*` value takes precedence
 over its legacy alias even when it is invalid; an invalid primary does not
 silently select the legacy policy. The error names the selected variable
-without printing its value. Correct that variable, rebuild cached configuration
-and restart every role that uses it.
+without printing its value. Correct that variable and restart every replica
+that uses it.
 
 #### Environment variable reference
 
-The table below records the PHP Server environment settings used for
-compatibility checks. The Native startup audit classifies each setting.
+The table below is the environment compatibility catalog. Native startup
+classifies each setting as honored, ignored (it changes nothing native clients
+or operators observe) or refused unless it keeps its default. Descriptions of
+ignored settings record the retired PHP Server's meaning.
 
 | `DW_*` name | Default | Description |
 | --- | --- | --- |
@@ -3571,30 +3351,6 @@ Legacy `WORKFLOW_*` / `WORKFLOW_V2_*` / `ACTIVITY_*` names remain
 honored as fallbacks during the deprecation window so existing
 deployments keep working — `env:audit` logs a rename hint at boot for
 each one it sees.
-
-### HTTP concurrency (Apache)
-
-The image's default command runs Apache with mod_php, two prefork request
-processes ready at startup, up to four idle spare processes, and a maximum of
-24 concurrent request processes. Keeping the eager and idle pools small leaves
-memory for Laravel requests while retaining burst capacity.
-HTTP keep-alive is disabled in this prefork configuration. Each completed
-response releases its connection instead of reserving a PHP process between
-requests. Clients reconnect for their next request; an active long poll still
-holds its connection until its normal response or deadline.
-A workflow query may hold one process while it waits for a worker response;
-worker heartbeats, query-task polls, completions, and control-plane requests
-continue to enter Laravel through other processes.
-
-The published image explicitly caps held workflow/activity long polls at two
-and held query-task long polls at one. This leaves request capacity for query
-result waits, completions, recurring liveness probes, workflow starts, listing,
-readiness, and compatibility discovery. Larger deployments can build a tuned
-Apache prefork configuration and set `DW_WORKER_LONG_POLL_MAX_CONCURRENT` and
-`DW_QUERY_TASK_POLL_MAX_CONCURRENT` to matching bounded values. An alternative
-container command remains supported, but it must provide production-grade
-concurrent request admission; the PHP built-in server is not a supported
-production HTTP runtime.
 
 ## Writing Workers
 

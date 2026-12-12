@@ -10,11 +10,11 @@ self-serve boundary.
 This document is the server-side view of the workflow library contract in
 [`durable-workflow/workflow#docs/deployment/multi-region.md`](https://github.com/durable-workflow/workflow/blob/main/docs/deployment/multi-region.md).
 The library contract names the engine guarantees; this document names the
-operator contract for the standalone server image and Compose recipes.
+operator contract for the published native Server image and Compose recipes.
 
-The single-region HA contract — managed-database failover, managed-Redis
-failover, API-node loss, worker loss, and scheduler-runner restart inside
-one region — is documented separately in
+The single-region HA contract (managed-database failover, API-node loss,
+worker loss, and a restart of every API node inside one region) is
+documented separately in
 [`docs/ha-failover-validation.md`](ha-failover-validation.md). The
 multi-region contract assumes the single-region HA contract holds inside
 the active region and does not duplicate its rules.
@@ -26,16 +26,13 @@ Proceed with a narrow active/passive multi-region contract.
 The first public multi-region shape is:
 
 - One **active region** running the validated single-region or
-  small-cluster contract: 1+ API container(s), shared MySQL or PostgreSQL,
-  shared Redis, exactly one scheduler/maintenance runner, external
-  workers.
+  small-cluster contract: 1+ native API node(s), each running its maintenance
+  in process, on shared MySQL or PostgreSQL, with external workers.
 - One **standby region** holding an asynchronously replicated standby
-  database, optional standby Redis, no scheduler, and zero or more idle
-  API/worker containers.
+  database and stopped native API nodes.
 - A **regional failover** that promotes the standby database, starts the
-  singleton scheduler in the standby region, switches worker and operator
-  endpoints, and shifts external traffic — performed by the operator,
-  not by the server.
+  standby region's API nodes, switches worker and operator endpoints, and
+  shifts external traffic. The operator performs it, not the Server.
 - A **failback** that runs the same sequence in reverse once the original
   region returns to service, with the recovered primary fenced before
   re-attaching as a standby.
@@ -56,30 +53,18 @@ the standby is read-only until it is promoted; it is not compatible with
 active/active across regions because two writers cannot share these
 guarantees without a multi-master substrate the engine does not model.
 
-Redis is region-local acceleration. Wake signals, query-task queue locks,
-and admission locks do not propagate across regions. The single-region
-small-cluster contract already documents that pollers fall back to the
-durable repair cadence when the acceleration layer is degraded; the
-multi-region contract inherits that behavior unchanged within each
-region.
-
-The singleton scheduler/maintenance runner is the other boundary that
-keeps active/passive narrow. The first multi-region contract requires
-exactly one scheduler running across the entire deployment after
-promotion: never two, never zero. The standby region's scheduler
-container is stopped or scaled to zero in steady state; the failover
-runbook starts it in the new active region after the database is
-promoted. Two concurrent scheduler runners would violate the invariants
-that `schedule:evaluate`, `activity:timeout-enforce`, and `history:prune`
-already assume.
+Every native API node runs maintenance (timers, schedules, repair and
+retention) against the database it connects to. That is the other boundary
+that keeps active/passive narrow: the standby region's nodes stay stopped
+until its database is promoted, and the failed region's nodes stay stopped
+or fenced from the database after failover. Nodes in two regions writing two
+databases would each believe they own the deployment.
 
 Active/active is **explicitly deferred** because it would require:
 
 - a multi-master workflow database with conflict-free claim fencing;
-- cross-region wake propagation that does not regress the single-region
-  acceleration contract;
-- a scheduler model that tolerates concurrent runners without duplicate
-  fires;
+- maintenance (schedules, timers, retention) that coordinates across two
+  writable databases without duplicate fires;
 - rollout-safety, deployment-lifecycle, and build-id rollout admission
   paths that observe both regions' fleet snapshots simultaneously.
 
@@ -98,9 +83,9 @@ runbook must state at minimum:
 - the asynchronous replication topology between active and standby
   databases, including the configured RPO and the replication-lag
   alerting threshold;
-- the list of containers running in each region in steady state — at a
-  minimum, exactly one scheduler/maintenance runner in the active region
-  and zero in the standby region;
+- the list of containers running in each region in steady state: at a
+  minimum, the active region's API nodes, and no API node connected to the
+  standby database;
 - the worker endpoint configuration so workers can be redirected to the
   standby region without redeploying worker containers;
 - the operator runbook for failover, failback, and split-brain
@@ -112,15 +97,16 @@ single-region contract:
 
 - set a unique `DW_SERVER_ID` for each API node, including standby-region
   nodes that are pre-provisioned but idle;
-- use the same auth tokens or signature keys, `APP_VERSION`, workflow
-  package version, payload codec configuration, and Redis configuration
-  shape across both regions, so a promoted standby is interchangeable
-  with the original active region;
+- use the same image digest, auth tokens or signature keys, `DW_SERVER_KEY`
+  and payload codec configuration across both regions, so a promoted standby
+  is interchangeable with the original active region;
 - set `DB_CONNECTION` to point at the region-local database endpoint;
   failover swaps which endpoint is writable, not which environment
   variable each container reads;
-- keep database and Redis services private to the deployment in every
-  region.
+- keep the database private to the deployment in every region;
+- give external payloads a store both regions can read (for example a
+  replicated S3-compatible bucket), or accept that payloads written after the
+  last replicated copy are lost with the failed region.
 
 ## Failover Sequence
 
@@ -130,10 +116,10 @@ workflow library contract:
 1. Stop write traffic to the failed region.
 2. Confirm replication state against the published RPO.
 3. Promote the standby database using its native promotion path.
-4. Run any release-required migration or bootstrap commands on the new
-   primary.
-5. Start the singleton scheduler/maintenance runner in the new active
-   region.
+4. Run any release-required schema command on the new primary
+   (`schema-check` with the image you will start; `schema-upgrade` only when
+   the release requires it).
+5. Start the API nodes in the new active region and wait for `/api/ready`.
 6. Switch worker endpoints to the new active API endpoint.
 7. Switch operator and external traffic to the new active region.
 8. Rebuild any derived projections or external visibility exports.
@@ -146,21 +132,21 @@ as a standby.
 ## CI Harness
 
 Multi-region operation is validated as a **runbook contract**, not as a
-container-level CI smoke. The Phase 0 harness for this contract is the
-existing single-region small-cluster smoke
-(`docker-compose.small-cluster.yml`, `scripts/smoke-small-cluster.sh`)
+container-level CI smoke. The harness for this contract is the
+single-region small-cluster smoke (`docker-compose.small-cluster.yml`) and the
+[single-region failover rehearsal](ha-failover-validation.md#exact-artifact-rehearsal),
 plus an explicit failover-rehearsal acceptance test that operators run
 against their own database replication topology before declaring the
 deployment self-serve.
 
 The rehearsal acceptance test, at minimum:
 
-- proves the standby database can be promoted, including the database
-  bootstrap or migration step required by the running release;
+- proves the standby database can be promoted and passes `schema-check`
+  with the running release;
 - proves a worker re-registers against the promoted region's API
   endpoint and resumes claiming tasks;
-- proves the singleton scheduler/maintenance runner starts in the
-  promoted region and the failed region's runner does not reconnect;
+- proves the promoted region's API nodes run maintenance (a due timer or
+  schedule fires once) and the failed region's nodes do not reconnect;
 - proves an in-flight workflow run resumes from the last replicated
   history record after promotion;
 - records the elapsed RTO and the observed replication-lag RPO at the

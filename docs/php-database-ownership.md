@@ -73,9 +73,8 @@ Custom-VFS recovery, a super-journal footer or simultaneous WAL sidecars fails
 closed. Preserve the complete original database/journal cohort and its backup;
 do not remove recovery journals to make startup succeed. The
 [SQLite rollback-journal reference](https://www.sqlite.org/lockingv3.html#hot_journals)
-explains recovery ordering. See the
-[backup and restore procedure](self-hosted-backup-and-restore.md) for restoring
-an installation.
+explains recovery ordering. Restore a PHP installation from the backup taken
+for the [Native takeover](rust-server-upgrade-takeover.md).
 
 The PHP fence is part of [Server #325](https://github.com/durable-workflow/server/issues/325).
 Rust's backup-first conversion, interrupted migrations and production takeover
