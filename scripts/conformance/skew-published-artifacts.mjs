@@ -1648,6 +1648,9 @@ async function prepareWorkerTaskFixture({
   const fixture = {
     workflowId,
     runId: workflowRunIdFromBody(startResponse.body),
+    // The fixture registration rotated the worker's lease credential; the
+    // published SDK probe proves the polled lease with it.
+    registrationToken: advertisedLeaseRegistrationToken(registerResponse.body, workerId),
   };
 
   if (requestTemplate === 'POST /api/worker/workflow-tasks/poll') {
@@ -2428,6 +2431,7 @@ async function invokePythonSdkOperation({
     worker_id: state.workerId,
     task_id: taskIdForPublishedWorkerProbe(state, pairingClass, context),
     workflow_task_attempt: state.workflowTaskAttempt ?? 1,
+    registration_token: state.registrationToken ?? null,
   };
 
   return runArtifactWithProxy({
@@ -2479,6 +2483,7 @@ async function invokeWorkflowWorkerOperation({
     task_queue: 'skew-conformance',
     task_id: taskIdForPublishedWorkerProbe(state, pairingClass, context),
     workflow_task_attempt: state.workflowTaskAttempt ?? 1,
+    registration_token: state.registrationToken ?? null,
   };
   return runPhpArtifactWithProxyFallback({
     surfaceName,
@@ -2734,6 +2739,12 @@ async def run(payload: dict[str, Any]) -> dict[str, Any]:
     worker_id = payload["worker_id"]
     task_id = payload["task_id"]
     workflow_task_attempt = int(payload.get("workflow_task_attempt") or 1)
+    registration_token = payload.get("registration_token")
+    if registration_token and op != "POST /api/worker/register":
+        # The worker registered in an earlier process. Seed the client with its
+        # lease credential the way the SDK's Worker does after registering, so
+        # heartbeat, complete and fail prove the lease.
+        client._set_lease_registration_token(worker_id, registration_token)
     try:
         if op == "GET /api/cluster/info":
             result = await client.get_cluster_info()
@@ -3013,6 +3024,7 @@ $workerId = (string) ($payload['worker_id'] ?? 'worker-skew-conformance');
 $taskQueue = (string) ($payload['task_queue'] ?? 'skew-conformance');
 $taskId = (string) ($payload['task_id'] ?? '');
 $workflowTaskAttempt = (int) ($payload['workflow_task_attempt'] ?? 1);
+$registrationToken = $payload['registration_token'] ?? null;
 $transport = new SkewVersionTransport(
     new \DurableWorkflow\Transport\Psr18Transport(),
     $controlPlaneHeader,
@@ -3026,6 +3038,12 @@ $client = new \DurableWorkflow\Client(
     transport: $transport,
     token: $token,
 );
+if (is_string($registrationToken) && $registrationToken !== '' && $operation !== 'POST /api/worker/register') {
+    // The worker registered in an earlier process. Seed the client with its
+    // lease credential the way the SDK's Worker does after registering, so
+    // heartbeat, complete and fail prove the lease.
+    $client->setLeaseRegistrationToken($workerId, $registrationToken);
+}
 
 if ($operation === 'GET /api/cluster/info') {
     $path = '/api/cluster/info';
@@ -3780,6 +3798,13 @@ function headerValue(headers, wantedHeader) {
 function updatePairingStateFromResponse(context, surfaceName, pairingClass, body) {
   const state = pairingState(context, surfaceName, pairingClass);
   if (body && typeof body === 'object') {
+    // A published SDK registered this worker in its own process. Later probes
+    // run in new processes, so they prove the worker's leases with the token
+    // this registration returned, as the SDK's own Worker would.
+    const registrationToken = advertisedLeaseRegistrationToken(body, state.workerId);
+    if (registrationToken) {
+      state.registrationToken = registrationToken;
+    }
     const workflowId = firstStringValue(
       body.workflow_id,
       body.workflowId,
@@ -3860,6 +3885,24 @@ function updatePairingStateFromResponse(context, surfaceName, pairingClass, body
       state.taskId = taskId;
     }
   }
+}
+
+/**
+ * The lease credential a worker registration acknowledgement returns, when the
+ * Server advertises `lease_registration_token` (native Server 3.x requires it
+ * on heartbeat and lease requests by default).
+ */
+export function advertisedLeaseRegistrationToken(body, workerId) {
+  const lease = body?.server_capabilities?.lease_registration_token;
+  const token = body?.registration_token;
+  return body?.registered === true
+    && body?.worker_id === workerId
+    && lease?.supported === true
+    && lease?.field === 'registration_token'
+    && typeof token === 'string'
+    && /^[a-f0-9]{32}$/.test(token)
+    ? token
+    : null;
 }
 
 function firstStringValue(...values) {
@@ -4800,7 +4843,22 @@ function readJsonIfExists(filePath) {
 }
 
 function writeJson(fileName, value) {
-  fs.writeFileSync(path.join(resultDir, fileName), `${JSON.stringify(value, null, 2)}\n`);
+  fs.writeFileSync(path.join(resultDir, fileName), `${JSON.stringify(redactLeaseCredentials(value), null, 2)}\n`);
+}
+
+// Worker lease credentials appear in registration acknowledgements and in the
+// lease requests that prove them. Evidence records that one was sent, not its value.
+export function redactLeaseCredentials(value) {
+  if (Array.isArray(value)) {
+    return value.map((item) => redactLeaseCredentials(item));
+  }
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, nested]) => [
+      key,
+      key === 'registration_token' && typeof nested === 'string' ? '<redacted>' : redactLeaseCredentials(nested),
+    ]));
+  }
+  return value;
 }
 
 function parseJson(value) {
