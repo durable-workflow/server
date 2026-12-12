@@ -145,6 +145,54 @@ behave as if no task were available. A registered reader can always continue
 the run. Histories without a retained list keep their existing readers and
 meaning.
 
+### Native export and import
+
+`GET /api/workflows/{workflow_id}/runs/{run_id}/history/export` returns the
+portable history envelope only when the request names its schema and revision
+together:
+`?schema=durable-workflow.portable.history-export&schema_version=1`. The
+`replay_body` is the run's ordinary bundle, revision 3 for a run that records
+logical turns and revision 2 otherwise, without `schema`, `schema_version` and
+`integrity`. The envelope's integrity block uses the configured export signing
+key, as a bundle's does. Native serves the envelope for any run, whether or not
+cause admission is on, so a run retained while admission was on can still leave
+intact.
+
+A request without `schema`, or with the bundle schema
+`durable-workflow.v2.history-export`, keeps its published meaning for a run
+without a retained list. For a run whose `ActivityRetryScheduled` or
+`ActivityFailed` event retains one, it is refused with HTTP 409
+`history_export_portable_envelope_required`. Native does not strip the list,
+and the refusal carries no cause text. The envelope schema without revision 1
+is refused with HTTP 422 `history_export_schema_version_unsupported`, and any
+other `schema` with HTTP 422 `history_export_schema_unsupported`.
+
+`POST /api/workflows/import/history` accepts the envelope, as the whole body or
+under `bundle`, only when cause admission is on. With admission off it is an
+unknown schema and is refused before any write, as before. With admission on,
+Native first checks the envelope itself and refuses with HTTP 422
+`invalid_portable_history_envelope` and one of these `rule` values:
+
+- `duplicate_member`: the request repeats an object member anywhere.
+- `envelope_members`: the envelope does not have exactly `schema`,
+  `schema_version`, `replay_body` and `integrity`.
+- `schema_version`: the revision is not the JSON integer `1`.
+- `integrity`: the integrity block is not an object.
+- `replay_body`: the body is not a non-empty object, or carries `schema`,
+  `schema_version` or `integrity`.
+
+The import then verifies the integrity block over the outer envelope without
+`integrity`, including a required or configured signature, and runs the
+portable import checks on the replay body. A list at the `exception` of an
+`ActivityRetryScheduled` or `ActivityFailed` event must satisfy the v1 rules
+above. Otherwise the import is refused with `failure_causes.invalid`, naming the
+path and rule. A list anywhere else is refused with `failure_causes.unexpected`.
+A bundle that is not framed by the envelope still refuses any list with
+`failure_causes.unsupported`, as does the embedded v2 importer. An imported list
+is stored exactly as exported, and the reader restrictions above apply to the
+imported run from its first claim. The import does not need a live reader,
+because a run that retains a list is never handed to any other worker.
+
 ## Two-cause conformance
 
 1. Extend the existing `application_failure_with_avro_details` fixture with immediate `ledger.storage_busy` and then `ledger.connection_reset`. Put only the first nested type in the Server retry policy. The outer `ledger.limit_exceeded` report remains retryable and produces one retry. The next report sets the top-level stop flag and produces one terminal failure. Assert the ordered pairs, exact Avro bytes, original outer values and those two attempt outcomes.

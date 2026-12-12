@@ -27,6 +27,7 @@ pub(super) const EVENTS: [&str; 2] = ["ActivityRetryScheduled", "ActivityFailed"
 pub(super) const INVALID: &str = "invalid_activity_failure_causes";
 pub(super) const READER_UNAVAILABLE: &str = "activity_failure_causes_reader_unavailable";
 pub(super) const READER_REQUIRED: &str = "activity_failure_causes_reader_required";
+pub(super) const ENVELOPE_REQUIRED: &str = "history_export_portable_envelope_required";
 
 /// Why a cause list or the report around it was refused.
 #[derive(Debug, PartialEq, Eq)]
@@ -77,7 +78,8 @@ pub(super) fn declares_reader(capabilities: &Option<Value>) -> bool {
 /// reader may receive. This matches `FAILURE_CAUSE_READER_SQL`.
 pub(super) fn events_require_reader(events: &[Value]) -> bool {
     events.iter().any(|event| {
-        event["event_type"].as_str().is_some_and(|kind| EVENTS.contains(&kind))
+        // History pages name the type `event_type`; export bundles, `type`.
+        event["event_type"].as_str().or_else(|| event["type"].as_str()).is_some_and(|kind| EVENTS.contains(&kind))
             && event["payload"]["exception"]["causes"].is_array()
     })
 }

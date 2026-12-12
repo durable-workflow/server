@@ -719,14 +719,25 @@ paths:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/WorkflowIdPath"
         - $ref: "#/components/parameters/RunIdPath"
+        - name: schema
+          in: query
+          required: false
+          schema: { type: string, enum: [durable-workflow.v2.history-export, durable-workflow.portable.history-export] }
+          description: >-
+            The export schema. Absent or the bundle schema selects a bundle revision. The portable
+            history envelope is selected only with schema_version 1. A run that retains an activity
+            failure cause chain is exported only in the envelope; a bundle request for it is refused
+            with 409 history_export_portable_envelope_required.
         - name: schema_version
           in: query
           required: false
-          schema: { type: integer, enum: [2, 3], default: 2 }
-          description: Native revision 3 preserves logical turns and applied inputs.
+          schema: { type: integer, enum: [1, 2, 3], default: 2 }
+          description: >-
+            Native revision 3 preserves logical turns and applied inputs. Revision 1 applies only
+            to the portable history envelope schema.
       responses:
         "200":
-          description: History export bundle.
+          description: History export bundle, or the portable history envelope when requested.
           content:
             application/json:
               schema:
@@ -740,7 +751,18 @@ paths:
                       schema_version: { const: 3 }
                       workflow_task_turns: { type: array, items: { type: object } }
                       workflow_task_turn_inputs: { type: array, items: { type: object } }
+                  - type: object
+                    required: [schema, schema_version, replay_body, integrity]
+                    additionalProperties: false
+                    properties:
+                      schema: { const: durable-workflow.portable.history-export }
+                      schema_version: { const: 1 }
+                      replay_body:
+                        type: object
+                        not: { anyOf: [{ required: [schema] }, { required: [schema_version] }, { required: [integrity] }] }
+                      integrity: { type: object }
         "409": { $ref: "#/components/responses/ControlPlaneError" }
+        "422": { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/runs/{runId}/{command}/{name}:
     post:
       tags: [workflows]

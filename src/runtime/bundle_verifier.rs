@@ -57,10 +57,15 @@ pub(super) struct Verification {
 }
 
 /// `BundleIntegrityVerifier::verify`.
-pub(super) fn verify(bundle: &PhpArray, signing_key: Option<&str>, configured_key: Option<&str>, revision: Revision) -> Verification {
+/// `envelope` is the portable envelope `bundle` was unwrapped from
+/// (server#1477). Its schema and revision were checked when it was
+/// unwrapped, and its integrity block covers the whole outer object.
+pub(super) fn verify(bundle: &PhpArray, signing_key: Option<&str>, configured_key: Option<&str>, revision: Revision, envelope: Option<&PhpArray>) -> Verification {
     let mut findings = Findings(Vec::new());
     let root = Php::Array(bundle.clone());
-    check_schema(bundle, &mut findings, revision);
+    if envelope.is_none() {
+        check_schema(bundle, &mut findings, revision);
+    }
     check_required_sections(bundle, &mut findings);
     let memo_entries = check_run_references(&root, &mut findings);
     check_retained_details(&root, &mut findings);
@@ -68,12 +73,13 @@ pub(super) fn verify(bundle: &PhpArray, signing_key: Option<&str>, configured_ke
     check_history_events(&root, &mut findings);
     check_command_history_consistency(&root, &mut findings);
     check_redaction(&root, &mut findings);
-    let mut unsigned = bundle.clone();
+    let framed = envelope.unwrap_or(bundle);
+    let mut unsigned = framed.clone();
     unsigned.remove("integrity");
-    let integrity = check_integrity(bundle.get("integrity"), &unsigned, signing_key.or(configured_key), &mut findings);
+    let integrity = check_integrity(framed.get("integrity"), &unsigned, signing_key.or(configured_key), &mut findings);
     let summary_bundle = json!({
-        "schema": string_value(bundle.get("schema")),
-        "schema_version": int_value(bundle.get("schema_version")),
+        "schema": string_value(framed.get("schema")),
+        "schema_version": int_value(framed.get("schema_version")),
         "exported_at": string_value(bundle.get("exported_at")),
         "dedupe_key": string_value(bundle.get("dedupe_key")),
         "workflow_run_id": string_value(root.at(&["workflow", "run_id"])),
@@ -755,7 +761,7 @@ mod tests {
 
     #[test]
     fn an_empty_body_reports_php_s_twenty_two_findings() {
-        let verification = verify(&bundle(r#"{"dry_run":true}"#), None, None, Revision::Legacy);
+        let verification = verify(&bundle(r#"{"dry_run":true}"#), None, None, Revision::Legacy, None);
         let rules: Vec<&str> = verification.report["findings"].as_array().unwrap().iter().map(|f| f["rule"].as_str().unwrap()).collect();
         assert_eq!(rules.len(), 22);
         assert_eq!(&rules[..3], ["bundle.schema_missing", "bundle.schema_version_missing", "bundle.exported_at_missing"]);

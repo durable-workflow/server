@@ -1536,6 +1536,13 @@ same bytes with
 RFC 8187 `filename*` for names outside printable ASCII. `download=0`, `false`
 or no value keeps the plain response. Other values are refused with
 `422 invalid_download`.
+A run whose activity failure history retains a cause chain is exported only in
+the portable history envelope, requested with
+`schema=durable-workflow.portable.history-export&schema_version=1`. A bundle
+request for that run is refused with `409 history_export_portable_envelope_required`.
+`POST /api/workflows/import/history` accepts the envelope only when activity
+failure cause admission is enabled. See
+[Remote activity failure causes](contracts/activity-failure-cause-chain.md#native-export-and-import).
 The bundle keeps each external payload as a reference envelope and copies no
 bytes. For an archive that outlives retention cleanup and the payload store,
 copy the referenced objects under the backup hold into a
