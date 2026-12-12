@@ -66,6 +66,29 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.1.0 / Server 3.54.0 (native)
+
+Chart 6.1.0 selects [native Server 3.54.0](../../../../docs/releases/3.54.0.md).
+It uses the same database schema as 3.53.0, so an upgrade from chart 6.0.0
+needs no schema step, and the chart's values are unchanged. A release that
+still runs PHP must first follow the chart 6.0.0 note below.
+
+This is a minor chart bump because Server 3.54.0 adds three settings, all off
+by default. They are read from the environment, so set them with
+`config.extraEnv` if needed:
+
+- `DW_ACTIVITY_FAILURE_CAUSES_ENABLED` admits activity failure cause chains
+  (server#1477). Roll out readers first: every workflow worker of a queue
+  registers `activity_failure_cause_chain_reader`. Then set it to `"true"`,
+  then release producers that send causes. Turning it off later keeps
+  retained chains and their reader restriction.
+- `DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED` and
+  `DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED` admit Avro JSON input on the
+  selected-run signal route and on signal-with-start.
+
+With `DW_ENV_AUDIT_STRICT=1`, the Server no longer refuses to start when
+`DW_V2_WORKFLOW_TASK_LOST_LEASE_ATTENTION_THRESHOLD` is set (#1745).
+
 ### Chart 6.0.0 / Server 3.53.0 (native)
 
 Chart 6.0.0 removes the PHP 2.x runtime. The chart now runs only the native
