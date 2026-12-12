@@ -131,7 +131,7 @@ native_env=(-e DW_AUTH_DRIVER=token -e DW_AUTH_TOKEN=dev-token -e DW_SERVER_KEY=
 
 start_postgres() {
   docker rm -f -v "$resource-postgres" >/dev/null 2>&1 || true
-  docker run -d --name "$resource-postgres" --network "$resource" -e POSTGRES_USER=workflow \
+  docker run -d --name "$resource-postgres" --network "$resource" --network-alias postgres -e POSTGRES_USER=workflow \
     -e POSTGRES_PASSWORD=workflow -e POSTGRES_DB=durable_workflow "$postgres_image" >/dev/null
   for _ in $(seq 1 60); do
     docker exec "$resource-postgres" pg_isready -h 127.0.0.1 -U workflow -d durable_workflow >/dev/null 2>&1 && return 0
@@ -151,7 +151,9 @@ bootstrap_schema() {
   cat "$output.err" >&2
   return 1
 }
-postgres=(-e DB_CONNECTION=pgsql -e DB_HOST="$resource-postgres" -e DB_PORT=5432 -e DB_DATABASE=durable_workflow
+# Containers reach each other by short aliases: the run-scoped names can pass
+# the 63-character DNS label limit.
+postgres=(-e DB_CONNECTION=pgsql -e DB_HOST=postgres -e DB_PORT=5432 -e DB_DATABASE=durable_workflow
           -e DB_USERNAME=workflow -e DB_PASSWORD=workflow)
 
 if [[ "$scope" != migration ]]; then
@@ -159,10 +161,10 @@ if [[ "$scope" != migration ]]; then
   # of four workers are not what these scopes measure.
   start_postgres
   bootstrap_schema "$result_dir/schema-bootstrap.json" "$DW_SERVER_IMAGE"
-  docker run -d --init --name "$resource-server" --network "$resource" "${postgres[@]}" "${native_env[@]}" \
+  docker run -d --init --name "$resource-server" --network "$resource" --network-alias server "${postgres[@]}" "${native_env[@]}" \
     "$DW_SERVER_IMAGE" >/dev/null
   ready "$resource-server"
-  probe "http://$resource-server:8080" "$scope"
+  probe "http://server:8080" "$scope"
   exit $?
 fi
 
@@ -179,12 +181,12 @@ docker volume create "$resource-database" >/dev/null
 source_env=("${native_env[@]}" -e DW_TASK_DISPATCH_MODE=poll -e APP_ENV=local)
 docker run --rm --network "$resource" "${volume[@]}" "${source_env[@]}" "$DW_TAKEOVER_SOURCE_IMAGE" server-bootstrap \
   > "$result_dir/takeover-source-bootstrap.log" 2>&1
-docker run -d --name "$resource-source" --network "$resource" "${volume[@]}" "${source_env[@]}" \
+docker run -d --name "$resource-source" --network "$resource" --network-alias source "${volume[@]}" "${source_env[@]}" \
   "$DW_TAKEOVER_SOURCE_IMAGE" >/dev/null
 docker run -d --name "$resource-source-queue" --network "$resource" "${volume[@]}" "${source_env[@]}" \
   "$DW_TAKEOVER_SOURCE_IMAGE" php artisan queue:work --sleep=1 --tries=3 >/dev/null
 ready "$resource-source"
-probe "http://$resource-source:8080" migration-seed takeover "$source_release" || status=1
+probe "http://source:8080" migration-seed takeover "$source_release" || status=1
 docker stop -t 30 "$resource-source" "$resource-source-queue" >/dev/null
 docker logs "$resource-source" > "$result_dir/takeover-source.log" 2>&1 || true
 docker rm -f "$resource-source" "$resource-source-queue" >/dev/null
@@ -211,10 +213,10 @@ if [[ "$status" == 0 ]]; then
   fi
   upgrade "${volume[@]}" "${sqlite[@]}" "${queues[@]}" -e DW_UPGRADE_BACKUP_FINGERPRINT="$fingerprint" \
     "$DW_SERVER_IMAGE" upgrade-takeover > "$result_dir/takeover.json"
-  docker run -d --init --name "$resource-server" --network "$resource" "${volume[@]}" "${sqlite[@]}" "${native_env[@]}" \
+  docker run -d --init --name "$resource-server" --network "$resource" --network-alias server "${volume[@]}" "${sqlite[@]}" "${native_env[@]}" \
     "$DW_SERVER_IMAGE" >/dev/null
   ready "$resource-server"
-  probe "http://$resource-server:8080" migration-verify takeover "$source_release" || status=1
+  probe "http://server:8080" migration-verify takeover "$source_release" || status=1
   docker stop -t 30 "$resource-server" >/dev/null
   docker logs "$resource-server" > "$result_dir/takeover-native.log" 2>&1 || true
   docker rm -f "$resource-server" >/dev/null
@@ -235,15 +237,15 @@ docker pull -q "$DW_SCHEMA_SOURCE_IMAGE" >/dev/null
 schema_release="$(release_of "$DW_SCHEMA_SOURCE_IMAGE")"
 start_postgres
 bootstrap_schema "$result_dir/schema-source-bootstrap.json" -e DW_RUST_EXPERIMENTAL=1 "$DW_SCHEMA_SOURCE_IMAGE"
-docker run -d --init --name "$resource-source" --network "$resource" "${postgres[@]}" "${native_env[@]}" \
+docker run -d --init --name "$resource-source" --network "$resource" --network-alias source "${postgres[@]}" "${native_env[@]}" \
   "$DW_SCHEMA_SOURCE_IMAGE" >/dev/null
 ready "$resource-source"
-probe "http://$resource-source:8080" migration-seed schema-upgrade "$schema_release" || status=1
+probe "http://source:8080" migration-seed schema-upgrade "$schema_release" || status=1
 docker stop -t 30 "$resource-source" >/dev/null
 docker logs "$resource-source" > "$result_dir/schema-source.log" 2>&1 || true
 docker rm -f "$resource-source" >/dev/null
 # The current release refuses the earlier schema until it is upgraded.
-docker run -d --init --name "$resource-server" --network "$resource" "${postgres[@]}" "${native_env[@]}" "$DW_SERVER_IMAGE" >/dev/null
+docker run -d --init --name "$resource-server" --network "$resource" --network-alias server "${postgres[@]}" "${native_env[@]}" "$DW_SERVER_IMAGE" >/dev/null
 for _ in $(seq 1 30); do [[ "$(docker inspect --format '{{.State.Running}}' "$resource-server")" == false ]] && break; sleep 1; done
 docker logs "$resource-server" > "$result_dir/schema-refusal.log" 2>&1 || true
 docker rm -f "$resource-server" >/dev/null
@@ -252,7 +254,7 @@ if ! grep -q native_schema_upgrade_required "$result_dir/schema-refusal.log"; th
   status=1
 fi
 upgrade "${postgres[@]}" -e DW_RUST_EXPERIMENTAL=1 "$DW_SERVER_IMAGE" schema-upgrade > "$result_dir/schema-upgrade.json"
-docker run -d --init --name "$resource-server" --network "$resource" "${postgres[@]}" "${native_env[@]}" "$DW_SERVER_IMAGE" >/dev/null
+docker run -d --init --name "$resource-server" --network "$resource" --network-alias server "${postgres[@]}" "${native_env[@]}" "$DW_SERVER_IMAGE" >/dev/null
 ready "$resource-server"
-probe "http://$resource-server:8080" migration-verify schema-upgrade "$schema_release" || status=1
+probe "http://server:8080" migration-verify schema-upgrade "$schema_release" || status=1
 exit "$status"
