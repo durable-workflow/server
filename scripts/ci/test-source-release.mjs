@@ -2,11 +2,14 @@
 
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
+import {writeFileSync} from 'node:fs';
 import {copyFile, lstat, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
+
+import {generatedConsumerPaths} from './sync-source-release.mjs';
 
 const repositoryRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const generator = join(repositoryRoot, 'scripts/ci/sync-source-release.mjs');
@@ -63,31 +66,47 @@ async function copyRepositoryFiles(destination) {
   return copied;
 }
 
-test('release metadata renders without the historical PHP build inputs', async () => {
-  const temporaryRoot = await mkdtemp(join(tmpdir(), 'server-stable-source-release-'));
+test('only the Helm chart follows the source release', () => {
+  // Server #1727 retired the PHP 2.x Compose files and raw Kubernetes
+  // manifests that followed server.version.
+  assert.deepEqual([...generatedConsumerPaths].sort((left, right) => left.localeCompare(right)), [
+    'k8s/helm/durable-workflow/Chart.yaml',
+    'k8s/helm/durable-workflow/README.md',
+    'k8s/helm/durable-workflow/values.yaml',
+  ]);
+});
+
+test('a record that still carries the PHP server.version is refused', async () => {
+  const temporaryRoot = await mkdtemp(join(tmpdir(), 'server-retired-source-release-'));
   try {
     await copyRepositoryFiles(temporaryRoot);
     const manifestPath = join(temporaryRoot, 'resources/release/source-release.json');
-    const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
-    manifest.server.version = '2.0.0';
-    manifest.helm_chart.version = nextServerRelease(manifest.helm_chart.version);
-    await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    const current = JSON.parse(await readFile(manifestPath, 'utf8'));
+    assert.equal(current.schema, 'durable-workflow.server.source-release/v2');
+    assert.ok(!Object.hasOwn(current, 'server'), 'server.version was retired with the PHP Server');
 
-    const write = runGenerator(temporaryRoot, ['--write']);
-    assert.equal(write.status, 0, write.stderr);
-    const check = runGenerator(temporaryRoot, ['--check']);
-    assert.equal(check.status, 0, check.stderr);
+    const cases = [
+      [{...current, schema: 'durable-workflow.server.source-release/v1', server: {version: '2.11.8'}}, /retired PHP server\.version/],
+      [{...current, server: {version: '2.11.8'}}, /unexpected field\(s\): server/],
+      [{...current, helm_chart: {version: current.helm_chart.version}}, /helm_chart\.app_version must be an exact SemVer/],
+      [{...current, schema: 'durable-workflow.server.source-release/v3'}, /schema must be durable-workflow\.server\.source-release\/v2/],
+    ];
+    for (const [record, message] of cases) {
+      writeFileSync(manifestPath, `${JSON.stringify(record, null, 2)}\n`);
+      for (const mode of [['--check'], ['--write'], ['--print', 'chart-app-version']]) {
+        const result = runGenerator(temporaryRoot, mode);
+        assert.equal(result.status, 1, `${mode.join(' ')} accepted ${JSON.stringify(record)}`);
+        assert.match(result.stderr, message);
+      }
+    }
 
-    // The raw PHP manifests follow the PHP release; the chart's own
-    // appVersion follows the image the chart packages.
-    const manifestImage = await readFile(join(temporaryRoot, 'k8s/server-deployment.yaml'), 'utf8');
-    assert.match(manifestImage, /durableworkflow\/server:2\.0\.0$/m);
-    const chart = await readFile(
-      join(temporaryRoot, 'k8s/helm/durable-workflow/Chart.yaml'),
-      'utf8',
-    );
-    const chartAppVersion = manifest.helm_chart.app_version ?? manifest.server.version;
-    assert.match(chart, new RegExp(`^appVersion: "${literal(chartAppVersion)}"$`, 'm'));
+    await writeFile(manifestPath, `${JSON.stringify(current, null, 2)}\n`);
+    const retiredField = runGenerator(temporaryRoot, ['--print', 'server-version']);
+    assert.equal(retiredField.status, 2);
+    assert.match(retiredField.stderr, /--print <chart-version\|chart-app-version>/);
+    const appVersion = runGenerator(temporaryRoot, ['--print', 'chart-app-version']);
+    assert.equal(appVersion.status, 0, appVersion.stderr);
+    assert.equal(appVersion.stdout, `${current.helm_chart.app_version}\n`);
   } finally {
     await rm(temporaryRoot, {recursive: true, force: true});
   }
@@ -99,12 +118,10 @@ test('a simulated next release fans out without rewriting history or retaining s
     const paths = await copyRepositoryFiles(temporaryRoot);
     const manifestPath = join(temporaryRoot, 'resources/release/source-release.json');
     const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
-    const previousServer = manifest.server.version;
     const previousChart = manifest.helm_chart.version;
-    const nextServer = nextServerRelease(previousServer);
+    const previousChartApp = manifest.helm_chart.app_version;
     const nextChart = nextServerRelease(previousChart);
-    const nextChartApp = nextServerRelease(manifest.helm_chart.app_version ?? previousServer);
-    manifest.server.version = nextServer;
+    const nextChartApp = nextServerRelease(previousChartApp);
     manifest.helm_chart.version = nextChart;
     manifest.helm_chart.app_version = nextChartApp;
     await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
@@ -123,7 +140,7 @@ test('a simulated next release fans out without rewriting history or retaining s
 
     const write = runGenerator(temporaryRoot, ['--write']);
     assert.equal(write.status, 0, write.stderr);
-    assert.match(write.stdout, new RegExp(`Server ${nextServer.replaceAll('.', '\\.')} and Helm chart ${nextChart.replaceAll('.', '\\.')}`));
+    assert.match(write.stdout, new RegExp(`Helm chart ${literal(nextChart)} and Server ${literal(nextChartApp)}`));
 
     const check = runGenerator(temporaryRoot, ['--check']);
     assert.equal(check.status, 0, check.stderr);
@@ -157,11 +174,11 @@ test('a simulated next release fans out without rewriting history or retaining s
       } else if (path === upgradingPath) {
         source = source.slice(0, source.indexOf('## Per-version migration notes'));
       }
-      if (source.includes(previousServer)) {
+      if (source.includes(previousChartApp)) {
         stale.push(path);
       }
     }
-    if (previousServer.includes('-')) {
+    if (previousChartApp.includes('-')) {
       assert.deepEqual(
         stale,
         [],
@@ -169,14 +186,14 @@ test('a simulated next release fans out without rewriting history or retaining s
       );
     }
 
-    const smallComposePath = join(temporaryRoot, 'docker-compose.small-cluster.yml');
+    const valuesPath = join(temporaryRoot, 'k8s/helm/durable-workflow/values.yaml');
     await writeFile(
-      smallComposePath,
-      (await readFile(smallComposePath, 'utf8')).replace(nextServer, previousServer),
+      valuesPath,
+      (await readFile(valuesPath, 'utf8')).replace(nextChartApp, previousChartApp),
     );
     const drift = runGenerator(temporaryRoot, ['--check']);
     assert.equal(drift.status, 1);
-    assert.match(drift.stderr, /docker-compose\.small-cluster\.yml/);
+    assert.match(drift.stderr, /k8s\/helm\/durable-workflow\/values\.yaml/);
     assert.ok(drift.stderr.includes(remediation));
   } finally {
     await rm(temporaryRoot, {recursive: true, force: true});
