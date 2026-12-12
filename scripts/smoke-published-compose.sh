@@ -108,8 +108,8 @@ echo "  port: $SERVER_PORT"
 echo "  endpoint: $ENDPOINT_MODE"
 
 # The native published file refuses to render without an explicit shared
-# token, and publishes the API on loopback only. The PHP 2.x file
-# (docker-compose.php.yml) keeps its own defaults.
+# token, and publishes the API on loopback only; another COMPOSE_FILE keeps
+# its own defaults.
 NATIVE_PUBLISHED=false
 if [[ "$(basename "$COMPOSE_FILE")" = "docker-compose.published.yml" ]]; then
   NATIVE_PUBLISHED=true

@@ -7,8 +7,8 @@ name: durable-workflow-server
 #
 # The Server runs the API and maintenance in one long-lived process.
 # Two one-shot services prepare the native schema and apply any staged
-# checkpoint DDL for the scoped Server account. Use docker-compose.php.yml
-# for the PHP 2.x Server.
+# checkpoint DDL for the scoped Server account. To move a PHP 2.x
+# installation onto this file, follow docs/rust-server-upgrade-takeover.md.
 #
 # The default image is the native release this commit is tagged as: a final
 # release's commit moves it (verify-native-release-dispatch.sh refuses a
