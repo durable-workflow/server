@@ -112,7 +112,8 @@ A payload that cannot be projected for reasons that will not change on retry:
   queue. Its attempts, deadlines and retry policy are unchanged.
 - A budget mark records the bounds it was measured against. After an
   operator raises `DW_MAX_PAYLOAD_BYTES` or `DW_V2_LIMIT_PAYLOAD_SIZE_BYTES`,
-  strict workers are offered the task again.
+  strict workers are offered the task again. If it still does not fit, it
+  is declined and marked again with the new bounds.
 
 **Strict mode never fails user work.** It refuses delivery. It does not drop,
 time out, retry, fail or downgrade a task. The task's ordinary deadlines still
