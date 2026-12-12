@@ -968,6 +968,16 @@ not advertise the option. Clients send binary Avro when the member is absent. Th
 [Avro JSON ingress contract](contracts/avro-json-ingress.md) defines the
 request, retry and rollout rules.
 
+The run-targeted signal route, `POST /api/workflows/{id}/runs/{runId}/signal/{name}`,
+has its own switch, `DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED`, also off
+by default, with the same identity and `request_id` requirements. When it is
+on and authentication is enforced, discovery publishes
+`capabilities.avro_json_selected_run_signal_input_v1`,
+`{"supported": true, "version": 1}`. Each member covers only its own route,
+and neither switch turns on the other route. A non-current `{runId}` is still
+`409 historical_run_command_rejected`, and the selected run is part of the
+`request_id` intent.
+
 #### Paged workflow reads
 
 On the native Rust server, `GET /api/workflows/{id}/runs` returns one page of
@@ -3397,6 +3407,7 @@ compatibility checks. The Native startup audit classifies each setting.
 | `DW_MODE` | `service` | Server mode. Only `service` (external workers poll) is accepted; the Server refuses to start with any other value. |
 | `DW_OBSERVABILITY_CONTEXT_ENABLED` | `false` | Enable optional trace context persistence, poll delivery and capability discovery when the application-owned API and nullable schema are installed. See [trace context preparation](observability-context.md). |
 | `DW_AVRO_JSON_SIGNAL_INPUT_ENABLED` | `false` | Native only. Accept an Avro JSON `input` envelope on the keyed current-run signal route and advertise `capabilities.avro_json_signal_input_v1` in cluster discovery. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
+| `DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED` | `false` | Native only. Accept an Avro JSON `input` envelope on the selected-run signal route, `POST /api/workflows/{id}/runs/{runId}/signal/{name}`, and advertise `capabilities.avro_json_selected_run_signal_input_v1` in cluster discovery. Independent of the keyed switch. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
 | `DW_OBSERVABILITY_BAGGAGE_ALLOWLIST` | `[]` | JSON list of baggage keys permitted on run origins. Dispatch and secondary links never carry baggage. |
 | `DW_EXTERNAL_PAYLOAD_COMPLETION_MAX_BYTES` | (unset) | Distinct bytes permitted across immutable upload slots in one leased completion; defaults to `DW_EXTERNAL_PAYLOAD_MAX_BYTES`. |
 | `DW_SERVER_ID` | `gethostname()` | Unique identifier for this server instance. |

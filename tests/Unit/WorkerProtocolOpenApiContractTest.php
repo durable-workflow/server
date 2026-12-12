@@ -53,28 +53,31 @@ class WorkerProtocolOpenApiContractTest extends TestCase
         }
     }
 
-    public function test_avro_json_signal_input_descriptor_is_optional_and_exact(): void
+    public function test_avro_json_signal_input_descriptors_are_optional_and_exact(): void
     {
         $root = dirname(__DIR__, 2).'/resources/platform-protocol-specs/';
         $document = json_decode(file_get_contents($root.'cluster-info-envelope.schema.json'), true, flags: JSON_THROW_ON_ERROR);
         $schema = OpenApiSchema::fromFile($root.'cluster-info-envelope.schema.json');
-        $field = 'avro_json_signal_input_v1';
-        $this->assertNotContains($field, $document['properties']['capabilities']['required'], 'A disabled instance omits the member.');
-        $pointer = '#/properties/capabilities/properties/'.$field;
-        $schema->assertReferenceMatches($pointer, (object) ['supported' => true, 'version' => 1]);
-        $invalid = [
-            'unsupported' => (object) ['supported' => false, 'version' => 1],
-            'unknown version' => (object) ['supported' => true, 'version' => 2],
-            'string version' => (object) ['supported' => true, 'version' => '1'],
-            'missing version' => (object) ['supported' => true],
-            'boolean flag' => true,
-        ];
-        foreach ($invalid as $case => $descriptor) {
-            try {
-                $schema->assertReferenceMatches($pointer, $descriptor);
-                $this->fail('Invalid signal input descriptor accepted: '.$case);
-            } catch (AssertionFailedError $error) {
-                $this->assertStringNotContainsString('Invalid signal input descriptor accepted:', $error->getMessage());
+        // Each admitted signal route has its own member; none covers another.
+        foreach (['avro_json_signal_input_v1', 'avro_json_selected_run_signal_input_v1'] as $field) {
+            $this->assertArrayHasKey($field, $document['properties']['capabilities']['properties']);
+            $this->assertNotContains($field, $document['properties']['capabilities']['required'], 'A disabled instance omits the member.');
+            $pointer = '#/properties/capabilities/properties/'.$field;
+            $schema->assertReferenceMatches($pointer, (object) ['supported' => true, 'version' => 1]);
+            $invalid = [
+                'unsupported' => (object) ['supported' => false, 'version' => 1],
+                'unknown version' => (object) ['supported' => true, 'version' => 2],
+                'string version' => (object) ['supported' => true, 'version' => '1'],
+                'missing version' => (object) ['supported' => true],
+                'boolean flag' => true,
+            ];
+            foreach ($invalid as $case => $descriptor) {
+                try {
+                    $schema->assertReferenceMatches($pointer, $descriptor);
+                    $this->fail('Invalid signal input descriptor accepted: '.$field.' '.$case);
+                } catch (AssertionFailedError $error) {
+                    $this->assertStringNotContainsString('Invalid signal input descriptor accepted:', $error->getMessage());
+                }
             }
         }
     }

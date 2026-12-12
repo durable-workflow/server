@@ -1,9 +1,14 @@
-//! Avro JSON ingress. `DW_AVRO_JSON_SIGNAL_INPUT_ENABLED` admits it on the
-//! keyed current-run signal route only, after the route guard authenticates
-//! the caller, and cluster discovery advertises it. Every other route keeps
-//! its existing parser. The generic
-//! normalizer below remains a test seam for stream, completion and update
-//! identity until those routes pass their own review (Server #1598).
+//! Avro JSON ingress. Each admitted signal route has its own default-off
+//! startup switch and its own cluster discovery member:
+//!
+//! - `DW_AVRO_JSON_SIGNAL_INPUT_ENABLED`: the keyed current-run signal route.
+//! - `DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED`: the selected-run signal
+//!   route.
+//!
+//! The route guard authenticates the caller first. Every other route keeps its
+//! existing parser. The generic normalizer below remains a test seam for
+//! stream, completion and update identity until those routes pass their own
+//! review (Server #1598).
 
 use super::{
     Result, Runtime, RuntimeError, command_payloads,
@@ -22,33 +27,91 @@ use axum::{
 #[cfg(test)]
 use serde_json::Map;
 use serde_json::{Value, json, value::RawValue};
+use std::marker::PhantomData;
 
-/// The `GET /api/cluster/info` `capabilities` member for this admission.
-/// Version 1 means the keyed current-run signal route only.
-pub(super) const CAPABILITY: &str = "avro_json_signal_input_v1";
+/// A signal route that admits Avro JSON behind its own startup switch. Each
+/// route has its own discovery member, and no member covers another route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SignalRoute {
+    /// `POST /api/workflows/{workflow_id}/signal/{signal_name}`
+    Current,
+    /// `POST /api/workflows/{workflow_id}/runs/{run_id}/signal/{signal_name}`
+    SelectedRun,
+}
 
-/// Advertise only where the route can admit Avro JSON: the switch is on and
-/// authentication is enforced. The `none` driver is refused before any
-/// conversion, so it advertises nothing, as with activity-poll arguments.
-pub(super) fn advertise(runtime: &Runtime, capabilities: &mut Value) {
-    if runtime.avro_json_signal_input_enabled() && !runtime.auth.anonymous {
-        capabilities[CAPABILITY] = json!({"supported": true, "version": 1});
+impl SignalRoute {
+    const ALL: [Self; 2] = [Self::Current, Self::SelectedRun];
+
+    /// The `GET /api/cluster/info` `capabilities` member for this route.
+    /// Version 1 of a member never covers any other route.
+    pub(super) const fn capability(self) -> &'static str {
+        match self {
+            Self::Current => "avro_json_signal_input_v1",
+            Self::SelectedRun => "avro_json_selected_run_signal_input_v1",
+        }
+    }
+
+    /// The body member that carries the signal arguments.
+    const fn field(self) -> &'static str {
+        match self {
+            Self::Current | Self::SelectedRun => "input",
+        }
+    }
+
+    fn enabled(self, runtime: &Runtime) -> bool {
+        match self {
+            Self::Current => runtime.avro_json_signal_input_enabled(),
+            Self::SelectedRun => runtime.avro_json_selected_run_signal_input_enabled(),
+        }
     }
 }
 
-/// The keyed current-run signal body. With the startup switch off this is
-/// exactly the ordinary `StartBody` extractor.
-pub(super) struct SignalBody(pub(super) StartBody);
+/// Advertise only where a route can admit Avro JSON: its switch is on and
+/// authentication is enforced. The `none` driver is refused before any
+/// conversion, so it advertises nothing, as with activity-poll arguments.
+pub(super) fn advertise(runtime: &Runtime, capabilities: &mut Value) {
+    if runtime.auth.anonymous {
+        return;
+    }
+    for route in SignalRoute::ALL {
+        if route.enabled(runtime) {
+            capabilities[route.capability()] = json!({"supported": true, "version": 1});
+        }
+    }
+}
 
-impl<S: Send + Sync> FromRequest<S> for SignalBody {
+/// Binds a [`SignalBody`] extractor to one route at compile time, so a
+/// handler can only consult its own route's switch.
+pub(super) trait AdmittedRoute {
+    const ROUTE: SignalRoute;
+}
+
+/// The keyed current-run signal route.
+pub(super) struct CurrentRun;
+impl AdmittedRoute for CurrentRun {
+    const ROUTE: SignalRoute = SignalRoute::Current;
+}
+
+/// The selected-run signal route.
+pub(super) struct SelectedRun;
+impl AdmittedRoute for SelectedRun {
+    const ROUTE: SignalRoute = SignalRoute::SelectedRun;
+}
+
+/// A signal body. With the route's startup switch off this is exactly the
+/// ordinary `StartBody` extractor.
+pub(super) struct SignalBody<R = CurrentRun>(pub(super) StartBody, PhantomData<fn() -> R>);
+
+impl<S: Send + Sync, R: AdmittedRoute> FromRequest<S> for SignalBody<R> {
     type Rejection = Response;
 
     async fn from_request(request: Request, state: &S) -> std::result::Result<Self, Response> {
+        let route = R::ROUTE;
         // The guard installs the namespace runtime. No request can supply it.
-        if !request.extensions().get::<Runtime>().is_some_and(Runtime::avro_json_signal_input_enabled) {
+        if !request.extensions().get::<Runtime>().is_some_and(|runtime| route.enabled(runtime)) {
             return Json::<StartBody>::from_request(request, state)
                 .await
-                .map(|Json(body)| Self(body))
+                .map(|Json(body)| Self(body, PhantomData))
                 .map_err(IntoResponse::into_response);
         }
 
@@ -56,7 +119,7 @@ impl<S: Send + Sync> FromRequest<S> for SignalBody {
         let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
             .await
             .map_err(IntoResponse::into_response)?;
-        let selected = keyed_signal_input(&bytes);
+        let selected = keyed_signal_input(&bytes, route.field());
         let runtime = parts.extensions.get::<Runtime>().cloned();
         if selected.is_some()
             && parts.extensions.get::<AuthenticatedPrincipal>()
@@ -78,18 +141,18 @@ impl<S: Send + Sync> FromRequest<S> for SignalBody {
                 ).into_response());
             }
             let runtime = runtime.ok_or_else(|| unavailable().into_response())?;
-            let normalized = prepare_signal_input(&runtime, input.to_owned())
+            let normalized = prepare_signal_input(&runtime, input.to_owned(), route.field())
                 .await
                 .map_err(IntoResponse::into_response)?;
-            body.0["input"] = normalized;
+            body.0[route.field()] = normalized;
         }
-        Ok(Self(body))
+        Ok(Self(body, PhantomData))
     }
 }
 
-fn keyed_signal_input(bytes: &[u8]) -> Option<(&RawValue, usize)> {
+fn keyed_signal_input<'a>(bytes: &'a [u8], field: &str) -> Option<(&'a RawValue, usize)> {
     let ObjectMembers(members) = serde_json::from_slice(bytes).ok()?;
-    let inputs = members.into_iter().filter(|(name, _)| name == "input");
+    let inputs = members.into_iter().filter(|(name, _)| name == field);
     let mut count = 0;
     let mut selected = None;
     for (_, raw) in inputs {
@@ -103,13 +166,13 @@ fn keyed_signal_input(bytes: &[u8]) -> Option<(&RawValue, usize)> {
     selected.map(|raw| (raw, count))
 }
 
-async fn prepare_signal_input(runtime: &Runtime, input: Box<RawValue>) -> Result<Value> {
+async fn prepare_signal_input(runtime: &Runtime, input: Box<RawValue>, field: &'static str) -> Result<Value> {
     let payload_limit = payload_limits::max_payload_bytes();
     let permit = runtime.signal_codec.clone().acquire_owned().await.map_err(|_| unavailable())?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let codec = ValueCodec::new().map_err(|_| unavailable())?;
-        payload(&input, "input", &codec, payload_limit)
+        payload(&input, field, &codec, payload_limit)
     })
     .await
     .map_err(|_| unavailable())?
@@ -452,20 +515,31 @@ mod tests {
         // A held codec permit would prevent conversion. These admissions must
         // refuse while the permit is still held.
         let permit = runtime.signal_codec.clone().acquire_owned().await.unwrap();
-        let untrusted = [
-            (&enabled, None, None, StatusCode::UNAUTHORIZED, "unauthorized"),
-            (&enabled, Some("fixture-worker"), None, StatusCode::FORBIDDEN, "forbidden"),
-            (&enabled, Some(TENANT_TOKEN), None, StatusCode::FORBIDDEN, "forbidden"),
-            (&enabled, Some("fixture-operator"), Some("missing-namespace"),
-                StatusCode::NOT_FOUND, "namespace_not_found"),
-            (&anonymous, None, None, StatusCode::FORBIDDEN, "avro_json_requires_identity"),
-        ];
-        for (router, token, namespace, expected, reason) in untrusted {
-            let answer = tokio::time::timeout(std::time::Duration::from_secs(2),
-                signal_http(router, ROUTE, token, namespace, request(&forward)))
-                .await.expect("refusal must precede codec work");
-            assert_eq!(answer.0, expected, "{}", answer.1);
-            assert_eq!(answer.1["reason"], reason);
+        // The selected-run route shares the extractor under its own switch.
+        const SELECTED: &str = "/api/workflows/http-ingress/runs/any-run/signal/notify";
+        let selected_enabled =
+            super::super::router(runtime.clone().with_avro_json_selected_run_signal_input(true));
+        let selected_anonymous = super::super::router(
+            runtime.clone().with_auth_options(true, false).with_avro_json_selected_run_signal_input(true),
+        );
+        for (route, enabled, anonymous) in
+            [(ROUTE, &enabled, &anonymous), (SELECTED, &selected_enabled, &selected_anonymous)]
+        {
+            let untrusted = [
+                (enabled, None, None, StatusCode::UNAUTHORIZED, "unauthorized"),
+                (enabled, Some("fixture-worker"), None, StatusCode::FORBIDDEN, "forbidden"),
+                (enabled, Some(TENANT_TOKEN), None, StatusCode::FORBIDDEN, "forbidden"),
+                (enabled, Some("fixture-operator"), Some("missing-namespace"),
+                    StatusCode::NOT_FOUND, "namespace_not_found"),
+                (anonymous, None, None, StatusCode::FORBIDDEN, "avro_json_requires_identity"),
+            ];
+            for (router, token, namespace, expected, reason) in untrusted {
+                let answer = tokio::time::timeout(std::time::Duration::from_secs(2),
+                    signal_http(router, route, token, namespace, request(&forward)))
+                    .await.expect("refusal must precede codec work");
+                assert_eq!(answer.0, expected, "{route}: {}", answer.1);
+                assert_eq!(answer.1["reason"], reason, "{route}");
+            }
         }
         drop(permit);
 
@@ -583,7 +657,8 @@ mod tests {
             principal: Principal::role("operator", "token", false),
         });
         request.extensions_mut().insert(runtime.clone().with_avro_json_signal_input(true));
-        let SignalBody(StartBody(parsed)) = SignalBody::from_request(request, &()).await.unwrap();
+        let SignalBody::<CurrentRun>(StartBody(parsed), _) =
+            SignalBody::from_request(request, &()).await.unwrap();
         let codec = ValueCodec::new().unwrap();
         let binary = codec.transcode_avro_json(br#"{"value":null}"#, 2048).unwrap();
         expected["input"] = json!({"codec":"avro","blob":binary});
