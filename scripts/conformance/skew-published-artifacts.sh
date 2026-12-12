@@ -47,6 +47,7 @@ Environment overrides:
                                Host name Dockerized PHP probes use to reach the recording proxy.
                                Defaults to host.docker.internal with a host-gateway mapping.
   DW_SKEW_AUTH_TOKEN           Token used against the published server. Defaults to dev-token.
+  DW_SKEW_WORKFLOW_TIMEOUT_MS  Per-probe timeout for the PHP SDK worker probes. Defaults to 60000.
   DW_SKEW_NAMESPACE            Namespace used for probes. Defaults to default.
 USAGE
 }
