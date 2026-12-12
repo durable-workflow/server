@@ -1658,6 +1658,46 @@ def docker_run_arguments_are_data(tokens: list[str]) -> bool:
     return all(not contains_shell_expansion(token) for token in command_arguments[1:])
 
 
+def docker_job_resource_command_is_modeled(job_source: str, tokens: list[str]) -> bool:
+    """Model Docker commands that only act on this job's own resources.
+
+    `docker network connect` joins a job-scoped container to a job-scoped
+    network; its only option is a literal alias. `docker exec` runs a literal
+    program with literal arguments in a job-scoped container, like a modeled
+    `docker run`; only environment values and `-i` may precede the container.
+    Anything else, including a dynamic program, stays unclassified.
+    """
+
+    tokens, global_option_error = docker_subcommand_tokens(tokens)
+    if global_option_error:
+        return False
+    if tokens[:2] == ["network", "connect"]:
+        operands = tokens[2:]
+        while operands[:1] == ["--alias"] and len(operands) >= 2:
+            if contains_shell_expansion(operands[1]):
+                return False
+            operands = operands[2:]
+        return len(operands) == 2 and all(
+            not operand.startswith("-") and value_is_job_scoped(job_source, operand)
+            for operand in operands
+        )
+    if tokens[:1] == ["exec"]:
+        operands = tokens[1:]
+        while operands and operands[0].startswith("-"):
+            if operands[0] in {"-e", "--env"} and len(operands) >= 2:
+                operands = operands[2:]
+            elif operands[0] in {"-i", "--interactive"}:
+                operands = operands[1:]
+            else:
+                return False
+        return (
+            len(operands) >= 2
+            and value_is_job_scoped(job_source, operands[0])
+            and all(not contains_shell_expansion(token) for token in operands[1:])
+        )
+    return False
+
+
 def docker_compose_shape_is_modeled(tokens: list[str]) -> bool:
     """Allow the Compose operations used to inspect or own one scoped project."""
 
@@ -2170,6 +2210,10 @@ def unclassified_dynamic_invocations(
                 ):
                     continue
                 if literal_repository_script(root, normalized_program):
+                    continue
+                if is_modeled_docker_executable(
+                    normalized_program
+                ) and docker_job_resource_command_is_modeled(job_source, tokens):
                     continue
                 if (
                     cleanup_step

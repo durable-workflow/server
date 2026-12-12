@@ -79,7 +79,7 @@ that state a guarantee in terms of this lock:
 - `docs/contracts/timed-condition-waits.md:18`
 - `docs/server-reference.md:1634-1641` (token rotation)
 - `docs/native-crate.md:487-490, 810-812`
-- `docs/rust-server-port.md:279-295` (service admission, bridge dedup)
+- the retired port log, Server #325 (service admission, bridge dedup)
 - `lease_credentials.rs:10-18`
 - `service_calls.rs:46-48`
 - `children.rs:733-736` (all-groups barrier)
@@ -144,7 +144,7 @@ only" means no constraint or compare-and-set backs it today.
 | N2 | Search-attribute count limit (count-then-insert) | `search_attributes.rs:221-246` | Unique name only, so the limit is lock-only | Namespace |
 | N3 | External payload quota (objects and bytes) | `external_registry.rs:368-405` | Already takes `UPDATE workflow_namespaces SET name=name` | Namespace (exists) |
 | N4 | Query open set per namespace: at most 64 entries and 16 pending | `queries.rs:20-23`, `529-537`, `547-559`, `821-829` | Primary key only; update-then-insert | Namespace "query" key |
-| N5 | Service admission counters (rate and concurrency), written DELETE-then-INSERT | `service_calls.rs:46-48`, `425-428`, `548-552`, `1569-1600`; `docs/rust-server-port.md:279-283` | Primary key | Boundary key (caller namespace, target namespace, endpoint, operation), or an atomic upsert |
+| N5 | Service admission counters (rate and concurrency), written DELETE-then-INSERT | `service_calls.rs:46-48`, `425-428`, `548-552`, `1569-1600`; the retired port log, Server #325 | Primary key | Boundary key (caller namespace, target namespace, endpoint, operation), or an atomic upsert |
 
 ### Task queue (Q)
 
@@ -602,9 +602,8 @@ under the global lock.
 1. **B behind `DW_TRANSITION_RUN_SNAPSHOT`** (default on after qualification;
    it can be turned off at runtime).
    - Proof: the debug shadow check across the full storage matrix
-     (`tests/execution`, every backend), and the `server-parity` corpus
-     (`scripts/conformance/server-parity`), both shards, where PHP, embedded
-     and native must stay identical.
+     (`tests/execution`, every backend), in both shards of the Shared Server
+     fixtures database jobs.
    - Also: the replay corpus (`published-go-replay`, the `replay-verification`
      contract), and `qualify_v2_statement_counts` updated to the new counts.
    - Then one Vultr A/B/B/A with the B bundle as a whole.

@@ -279,7 +279,7 @@ test('the check command runs the suite whenever it cannot prove the merge was te
 });
 
 for (const [file, gateJob, markerSource] of [
-  ['server-parity.yml', 'result', 'needs.changes.outputs.marker'],
+  ['shared-server-fixtures.yml', 'result', 'needs.changes.outputs.marker'],
 ]) {
   test(`${file} records a marker only from a passing pull request run`, () => {
     const block = jobs(workflow(file))[gateJob];
@@ -296,10 +296,10 @@ for (const [file, gateJob, markerSource] of [
 }
 
 test('Shared Server fixtures skip every fixture job only for a tested merge group', () => {
-  const changes = jobs(workflow('server-parity.yml')).changes;
+  const changes = jobs(workflow('shared-server-fixtures.yml')).changes;
   assert.ok(changes.split('\n').includes(
     "      run: ${{ steps.tested.outputs.tested == 'true' && 'false' || steps.classify.outputs.run }}"));
   assert.ok(changes.split('\n').includes('      tested: ${{ steps.tested.outputs.tested }}'));
-  assert.match(changes, /id: tested\n {8}if: \$\{\{ github\.event_name == 'merge_group' \}\}\n {8}env:\n {10}MERGE_GROUP_HEAD_SHA: \$\{\{ github\.event\.merge_group\.head_sha \}\}\n {10}RUNS_TOKEN: \$\{\{ github\.token \}\}\n {8}run: bash scripts\/ci\/tested-merge\.sh check server-parity \.github\/workflows\/server-parity\.yml >> "\$GITHUB_OUTPUT"/);
-  assert.match(changes, /id: record\n {8}if: \$\{\{ github\.event_name == 'pull_request' \}\}\n {8}env:\n {10}PR_HEAD_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \}\}\n {8}run: bash scripts\/ci\/tested-merge\.sh record server-parity \.github\/workflows\/server-parity\.yml >> "\$GITHUB_OUTPUT"/);
+  assert.match(changes, /id: tested\n {8}if: \$\{\{ github\.event_name == 'merge_group' \}\}\n {8}env:\n {10}MERGE_GROUP_HEAD_SHA: \$\{\{ github\.event\.merge_group\.head_sha \}\}\n {10}RUNS_TOKEN: \$\{\{ github\.token \}\}\n {8}run: bash scripts\/ci\/tested-merge\.sh check shared-server-fixtures \.github\/workflows\/shared-server-fixtures\.yml >> "\$GITHUB_OUTPUT"/);
+  assert.match(changes, /id: record\n {8}if: \$\{\{ github\.event_name == 'pull_request' \}\}\n {8}env:\n {10}PR_HEAD_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \}\}\n {8}run: bash scripts\/ci\/tested-merge\.sh record shared-server-fixtures \.github\/workflows\/shared-server-fixtures\.yml >> "\$GITHUB_OUTPUT"/);
 });

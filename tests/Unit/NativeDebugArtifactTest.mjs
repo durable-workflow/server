@@ -11,7 +11,7 @@ import {createArtifact, stagePostgresTests, verifyArtifact} from '../../scripts/
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const compiler = 'rustc 1.99.0 (test fixture)';
 const digest = path => createHash('sha256').update(readFileSync(path)).digest('hex');
-const workflow = readFileSync(join(repository, '.github/workflows/server-parity.yml'), 'utf8');
+const workflow = readFileSync(join(repository, '.github/workflows/shared-server-fixtures.yml'), 'utf8');
 function workflowJob(id) {
   const match = new RegExp(`\\n  ${id}:\\n([\\s\\S]*?)(?=\\n  [a-z0-9-]+:|$)`).exec(workflow);
   assert.ok(match, `missing workflow job ${id}`);
@@ -277,49 +277,45 @@ test('the producer shares only three files with pinned actions and bounded reten
   assert.match(producer, /- name: Retire the owned debug build containers\n {8}if: always\(\)\n {8}run: \|\n {10}docker rm -f "\$RESOURCE_SCOPE-clean" "\$RESOURCE_SCOPE-build"/);
 });
 
-test('all non-test consumers verify the same-run artifact before installing the executable', () => {
-  for (const id of ['mysql-execution', 'postgres-storage', 'execution-and-codec']) {
-    const block = workflowJob(id);
-    assert.ok(block.includes('needs: [changes, published-sdk-adapters, native-debug-build]'));
-    // Only execution-and-codec runs on a push to main the merge queue already
-    // qualified; its native-tests part saves main's dependency cache.
-    assert.match(block, id === 'execution-and-codec'
-      ? /if: \$\{\{ !cancelled\(\) && needs\.published-sdk-adapters\.result == 'success' \}\}/
-      : /if: \$\{\{ !cancelled\(\) && needs\.published-sdk-adapters\.result == 'success' && needs\.changes\.outputs\.full != 'false' \}\}/);
-    const download = block.slice(block.indexOf("      - name: Fetch this run's native debug server"),
-      block.indexOf("      - name: Verify and install this run's native debug server"));
-    if (id !== 'execution-and-codec') assert.doesNotMatch(download, /matrix\.part/);
-    else assert.match(download, /matrix\.part != 'native-tests' && matrix\.part != 'native-tests-b'/);
-    assert.match(download, /actions\/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c/);
-    assert.match(download, /name: \$\{\{ needs\.native-debug-build\.outputs\.artifact_name \}\}/);
-    assert.match(download, /digest-mismatch: error/);
-    assert.doesNotMatch(download, /continue-on-error|run-id:|repository:/);
-    assert.match(block, /NATIVE_BUILD_RUN_ATTEMPT: \$\{\{ needs\.native-debug-build\.outputs\.producer_attempt \}\}/);
-    const verify = block.indexOf('node scripts/ci/native-debug-artifact.mjs verify native-debug-build');
-    const install = block.indexOf('install -m 0755 native-debug-build/server rust-target/debug/durable-workflow-server');
-    assert.ok(verify > 0 && install > verify, id);
-  }
+test('the backup consumer verifies the same-run artifact before installing the executable', () => {
+  const block = workflowJob('mysql-logical-backup');
+  assert.ok(block.includes('needs: [changes, native-debug-build]'));
+  assert.match(block, /if: \$\{\{ !cancelled\(\) && needs\.changes\.outputs\.run == 'true' && needs\.changes\.outputs\.full != 'false' \}\}/);
+  const download = block.slice(block.indexOf("      - name: Fetch this run's native debug server"),
+    block.indexOf("      - name: Verify and install this run's native debug server"));
+  assert.match(download, /actions\/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c/);
+  assert.match(download, /name: \$\{\{ needs\.native-debug-build\.outputs\.artifact_name \}\}/);
+  assert.match(download, /digest-mismatch: error/);
+  assert.doesNotMatch(download, /continue-on-error|run-id:|repository:|matrix\.part/);
+  assert.match(block, /NATIVE_BUILD_RUN_ATTEMPT: \$\{\{ needs\.native-debug-build\.outputs\.producer_attempt \}\}/);
+  const verify = block.indexOf('node scripts/ci/native-debug-artifact.mjs verify native-debug-build');
+  const install = block.indexOf('install -m 0755 native-debug-build/server rust-target/debug/durable-workflow-server');
+  assert.ok(verify > 0 && install > verify);
 });
 
 test('consumer preflight refuses a failed producer or missing identity before download', () => {
-  for (const id of ['mysql-execution', 'postgres-storage', 'execution-and-codec']) {
+  for (const [id, producer, prefix, fetch] of [
+    ['mysql-logical-backup', 'native-debug-build', 'native-debug-build', "      - name: Fetch this run's native debug server"],
+    ['mysql-native-execution', 'native-postgres-test-build', 'native-postgres-tests', "      - name: Fetch this run's PostgreSQL test executables"],
+    ['postgres-native-execution', 'native-postgres-test-build', 'native-postgres-tests', "      - name: Fetch this run's PostgreSQL test executables"],
+  ]) {
     const block = workflowJob(id);
-    const guard = block.slice(block.indexOf('      - name: Require a successful native debug producer'),
-      block.indexOf("      - name: Fetch this run's native debug server"));
-    if (id !== 'execution-and-codec') assert.doesNotMatch(guard, /matrix\.part/);
-    else assert.match(guard, /matrix\.part != 'native-tests' && matrix\.part != 'native-tests-b'/);
-    assert.match(guard, /NATIVE_BUILD_RESULT: \$\{\{ needs\.native-debug-build\.result \}\}/);
+    const start = block.search(/      - name: Require a successful (?:native debug|PostgreSQL test) producer/);
+    const guard = block.slice(start, block.indexOf(fetch));
+    assert.ok(start > 0 && guard, id);
+    assert.doesNotMatch(guard, /matrix\.part/);
+    assert.ok(guard.includes(`NATIVE_BUILD_RESULT: \${{ needs.${producer}.result }}`), id);
     const body = guard.match(/        run: \|\n((?: {10}[^\n]*\n)+)/)?.[1]
       .split('\n').map(line => line.slice(10)).join('\n');
     assert.ok(body);
     const env = {...process.env, GITHUB_RUN_ID: '12345', GITHUB_RUN_ATTEMPT: '2',
-      NATIVE_BUILD_RESULT: 'success', NATIVE_BUILD_ARTIFACT: 'native-debug-build-12345-1',
+      NATIVE_BUILD_RESULT: 'success', NATIVE_BUILD_ARTIFACT: `${prefix}-12345-1`,
       NATIVE_BUILD_RUN_ATTEMPT: '1'};
     const run = changes => spawnSync('bash', ['-c', body], {env: {...env, ...changes}, encoding: 'utf8'});
-    assert.equal(run({}).status, 0);
+    assert.equal(run({}).status, 0, id);
     for (const changes of [{NATIVE_BUILD_RESULT: 'failure'}, {NATIVE_BUILD_RESULT: 'skipped'},
       {NATIVE_BUILD_RESULT: 'cancelled'}, {NATIVE_BUILD_ARTIFACT: ''},
-      {NATIVE_BUILD_ARTIFACT: 'native-debug-build-99999-1'}, {NATIVE_BUILD_RUN_ATTEMPT: ''},
+      {NATIVE_BUILD_ARTIFACT: `${prefix}-99999-1`}, {NATIVE_BUILD_RUN_ATTEMPT: ''},
       {NATIVE_BUILD_RUN_ATTEMPT: '3'}, {NATIVE_BUILD_RUN_ATTEMPT: '01'},
       {NATIVE_BUILD_RUN_ATTEMPT: '10000000000'}]) {
       assert.notEqual(run(changes).status, 0, `${id}: ${JSON.stringify(changes)}`);
@@ -329,11 +325,11 @@ test('consumer preflight refuses a failed producer or missing identity before do
 
 function databaseCommand(id, part) {
   const workflow = workflowJob(id);
-  if (id === 'postgres-storage') {
+  if (id === 'postgres-native-execution') {
     const command = /<<'RUST_TESTS'\n([^]*?)\n\s+RUST_TESTS\n/.exec(workflow)?.[1];
     const preflight = /^\s*(test -x rust-target\/debug\/durable-workflow-server)$/m.exec(workflow)?.[1];
     assert.ok(command && preflight, id);
-    return part === 'native-tests' || part === 'native-tests-b' ? `${command}\n${preflight}` : preflight;
+    return `${command}\n${preflight}`;
   }
   const command = /"\$\{NATIVE_RUST_IMAGE\}" -c \\\n\s+'([^']+)'/.exec(workflow)?.[1];
   assert.ok(command, id);
@@ -375,7 +371,7 @@ if(args.includes('--list')) {
     .replaceAll('rust-target/', `${root}/target/`);
   const run = spawnSync('bash', ['-c', script], {encoding: 'utf8', env: {...process.env,
     PATH: `${root}/bin:${process.env.PATH}`, CARGO_CALL_LOG: log, CARGO_LIST_EXIT: String(listExit),
-    DW_PARITY_PART: part, DW_EXECUTION_SHARDS: '2', DIRECT_ADDRESS: '192.0.2.10', RUNTIME_ADDRESS: '192.0.2.20'}});
+    DW_NATIVE_PART: part, DW_EXECUTION_SHARDS: '2', DIRECT_ADDRESS: '192.0.2.10', RUNTIME_ADDRESS: '192.0.2.20'}});
   const calls = readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
   const listed = join(root, 'evidence/execution-listed-tests.txt');
   const selected = join(root, `evidence/execution-shard${part === 'native-tests-b' ? '-b' : ''}.txt`);
@@ -385,7 +381,7 @@ if(args.includes('--list')) {
 
 for (const part of ['native-tests', 'native-tests-b']) {
   test(`MySQL ${part} runs the same qualified inventory from the verified bundle`, t => {
-    const run = runDatabaseCommand(t, 'mysql-execution', part);
+    const run = runDatabaseCommand(t, 'mysql-native-execution', part);
     assert.equal(run.status, 0, run.stderr);
     const expected = part === 'native-tests' ? [
       ['postgres-qualification', 'runtime::mysql::', '--ignored', '--skip',
@@ -401,7 +397,7 @@ for (const part of ['native-tests', 'native-tests-b']) {
     assert.equal(run.selected, part === 'native-tests' ? 'case_a\n' : 'case_b\n');
   });
   test(`MySQL ${part} refuses a failing test-list command even with partial output`, t => {
-    const run = runDatabaseCommand(t, 'mysql-execution', part, true, 7);
+    const run = runDatabaseCommand(t, 'mysql-native-execution', part, true, 7);
     assert.notEqual(run.status, 0);
     assert.equal(run.calls.some(args => args.includes('--exact')), false);
     assert.equal(run.calls.some(args => args[0] === 'build'), false);
@@ -410,7 +406,7 @@ for (const part of ['native-tests', 'native-tests-b']) {
 
 for (const part of ['native-tests', 'native-tests-b']) {
   test(`PostgreSQL ${part} runs the same qualified inventory from the verified bundle`, t => {
-    const run = runDatabaseCommand(t, 'postgres-storage', part);
+    const run = runDatabaseCommand(t, 'postgres-native-execution', part);
     assert.equal(run.status, 0, run.stderr);
     const expected = part === 'native-tests' ? [
       ['postgres-qualification', 'runtime::postgres::tests::qualification_', '--ignored', '--nocapture'],
@@ -422,22 +418,17 @@ for (const part of ['native-tests', 'native-tests-b']) {
     assert.equal(run.selected, part === 'native-tests' ? 'case_a\n' : 'case_b\n');
   });
   test(`PostgreSQL ${part} refuses a failing test-list command even with partial output`, t => {
-    const run = runDatabaseCommand(t, 'postgres-storage', part, true, 7);
+    const run = runDatabaseCommand(t, 'postgres-native-execution', part, true, 7);
     assert.notEqual(run.status, 0);
     assert.equal(run.calls.some(args => args.includes('--exact')), false);
     assert.equal(run.calls.some(args => args[0] === 'build'), false);
   });
 }
 
-test('database corpus/profile parts never invoke Cargo and fail without their executable', t => {
-  for (const id of ['postgres-storage']) {
-    for (const part of ['corpus', 'restarts', 'cohorts', 'sdk-directions', 'corrected-markers']) {
-      const present = runDatabaseCommand(t, id, part);
-      assert.equal(present.status, 0, `${id}/${part}: ${present.stderr}`);
-      assert.deepEqual(present.calls, []);
-      const missing = runDatabaseCommand(t, id, part, false);
-      assert.notEqual(missing.status, 0, `${id}/${part} must fail without the verified executable`);
-      assert.deepEqual(missing.calls, [], 'there must be no fallback build');
-    }
+test('database parts never invoke Cargo and an unknown part fails before any test', t => {
+  for (const id of ['mysql-native-execution', 'postgres-native-execution']) {
+    const unknown = runDatabaseCommand(t, id, 'corpus');
+    assert.notEqual(unknown.status, 0, `${id} must refuse an unknown part`);
+    assert.deepEqual(unknown.calls, []);
   }
 });

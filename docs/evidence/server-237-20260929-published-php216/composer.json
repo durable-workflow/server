@@ -1,5 +1,0 @@
-{
-    "require": {
-        "durable-workflow/sdk": "2.1.6"
-    }
-}

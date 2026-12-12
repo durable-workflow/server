@@ -1,6 +1,6 @@
 # Explicit installed SDK runtime-lease controls
 
-These slow inputs complement `../PhpActivityLeaseConsumer` for Workflow #878.
+These slow inputs are the installed Python and Rust controls for Workflow #878.
 Install published Python 2.8.0 in an ordinary venv, and build the independent Rust
 crate against the normal crates.io dependency. Do not use a path dependency or
 replace SDK source. Record the resolved package checksums and loaded versions.

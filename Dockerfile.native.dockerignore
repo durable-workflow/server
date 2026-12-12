@@ -20,7 +20,6 @@ ui/dist
 !tests/execution
 !tests/execution.rs
 !tests/lease_credential_default.rs
-!tests/reference
 !tests/upgrade_inspect.rs
 !tests/Fixtures/cron
 !tests/Fixtures/external-payload-reference-v1.json

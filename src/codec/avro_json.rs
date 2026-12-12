@@ -306,7 +306,7 @@ mod tests {
             error: String,
         }
         let fixture: Fixture = serde_json::from_str(include_str!(
-            "../../tests/Fixtures/ServerParity/Codec/avro-json-value-v1.json"
+            "../../tests/Fixtures/Codec/avro-json-value-v1.json"
         ))
         .unwrap();
         let codec = ValueCodec::new().unwrap();

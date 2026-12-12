@@ -73,8 +73,7 @@ external payloads.
    configured external-payload namespace prefix after the SQL snapshot. Save
    each key, byte count and SHA-256 of the downloaded body in a manifest.
    Re-read or otherwise verify each saved body. Do not use an S3 ETag as a
-   general SHA-256 substitute. The [published drill evidence](evidence/server-236-20260927/README.md)
-   contains the exact S3 SDK copy and read-back code used for qualification.
+   general SHA-256 substitute.
 6. Confirm the owner-scoped hold is still active **after** copying and
    verifying the objects. If it expired, changed owner, or any copy is missing,
    reject this backup candidate. Release the hold in finalization even when
@@ -151,6 +150,5 @@ restoring it into an isolated stack.
      php artisan workflow:v2:repair-pass --json
    ```
 
-The [2026-09-27 published-artifact drill](evidence/server-236-20260927/README.md)
-records pinned versions, commands, raw results and recovery time. Its test
-environment is isolated and contains only synthetic workflows.
+A 2026-09-27 published-artifact drill (Server #236) qualified this procedure
+in an isolated environment with only synthetic workflows.

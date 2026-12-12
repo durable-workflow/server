@@ -363,7 +363,7 @@ mod tests {
     #[test]
     fn php_error_filter_normalization_preserves_unicode_and_strips_nul() {
         let fixture: Value = serde_json::from_str(include_str!(
-            "../../tests/Fixtures/ServerParityNormalization/error-filter-types.json"
+            "../../tests/Fixtures/Normalization/error-filter-types.json"
         ))
         .unwrap();
         let normalized = retry_policy(&json!({"retry_policy": {

@@ -53,23 +53,18 @@ There is no new worker protocol floor. The native candidate must not advertise
 this capability before its endpoint, authorization, namespace and payload cases
 are qualified. Listing and Waterline browser acceptance are separate gates.
 
-## Shared qualification
+## Qualification
 
-`tests/Fixtures/ActivityResultInspection/v1.json` defines the expected cases.
-The separate published reference tuple is in the adjacent `profile.json`.
-It does not replace any frozen Server parity or query-authority cohort.
-
-Run the same genuine producer and normally installed PHP SDK reader against
-independent published PHP and native databases. Include null, false, exact int64,
-Unicode, a large external result, a genuine retry and a parent with a different
-output. Preserve the original observation budgets, activity/run deadlines,
-event sequences and decoded values. Compare history before and after reads.
-Exercise default and named namespaces and actual role-scoped credentials.
+Exercise null, false, exact int64, Unicode, a large external result, a genuine
+retry and a parent with a different output with a normally installed SDK reader
+against native databases. Preserve the original observation budgets,
+activity/run deadlines, event sequences and decoded values. Compare history
+before and after reads. Exercise default and named namespaces and actual
+role-scoped credentials.
 
 Retained-history corruption, pruning, mutable-row disagreement and local-activity
 snapshots are separate negative database controls, never genuine producer claims.
-Embedded backend handlers exercise applicable canonical outcome semantics without
-claiming that an HTTP endpoint exists in embedded mode. SQLite, MariaDB/MySQL and
-PostgreSQL checks and actual installed SDK reads precede a parity claim. No image,
-release, external storage migration or Waterline acceptance follows from source
-tests alone.
+SQLite, MariaDB/MySQL and PostgreSQL checks and actual installed SDK reads
+precede a release claim. No image, release, external storage migration or
+Waterline acceptance follows from source tests alone. The published PHP
+comparison cohort for this contract was retired in Server #1721.

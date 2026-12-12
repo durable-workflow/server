@@ -2,7 +2,7 @@ use super::*;
 
 // The published Server 2.11.1 API routes native does not serve yet. A port
 // that serves a route removes it from this list in the same change, so the
-// list in docs/rust-server-port.md cannot drift from the code.
+// recorded list cannot drift from the code.
 const UNSERVED: &str = include_str!("../Fixtures/unserved-php-routes.v2.11.1.txt");
 
 /// Sends every method of every published PHP API route through the native

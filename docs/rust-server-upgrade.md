@@ -123,10 +123,8 @@ The 22 earlier inline values remain the earlier unvalidated observation.
 The full hosted database-version matrix, complete representation and every
 takeover gate remain open.
 
-The published-source recipe retains its immutable PHP 2.8.0 default. A separate
-observation may explicitly set `DW_PARITY_UPGRADE_PHP_IMAGE` to an official
-`ghcr.io/durable-workflow/server@sha256:...` image; the exact selected digest is
-recorded in its outcome. This does not change any frozen differential actor.
+The published-source recipe that produced these observations used an immutable
+PHP 2.8.0 image; it was retired with the PHP comparison corpus in Server #1721.
 
 Catalog recognition does not decode stored values. The source audit identifies
 these separate compatibility boundaries:
@@ -145,10 +143,9 @@ receipt. Current native SQLite timestamp reads and claim ordering already
 handle the supported PHP UTC SQL form and native UTC form; an actual sequential
 takeover must still prove pending work retains its original microseconds.
 
-The separate SQLite fixture reader
-`scripts/conformance/server-parity/upgrade-source-sqlite-representations.php`
-accepts only the source-author's two known fixture IDs through a read-only
-`/state` mount. A stopped published PHP 2.8.0 sample preserves exact Avro int64,
+A separate SQLite fixture reader, retired with the PHP comparison corpus in
+Server #1721, accepted only the source-author's two known fixture IDs through a
+read-only `/state` mount. A stopped published PHP 2.8.0 sample preserves exact Avro int64,
 null and Unicode arguments, JSON task/history documents, six-digit SQL times
 and the full activity retry snapshot. Its queued `RunTimerTask` contains a
 serialized Carbon object and references the original canonical timer task.
@@ -159,7 +156,7 @@ The hosted recipe reports cache storage as unobserved when it is not mounted.
 No query/poll/receipt semantics, Redis state, legacy closures, completed results
 or external bytes are qualified. Exact database hashes before/after establish
 read-only observation, with backup, representation compatibility and takeover
-still explicitly false. The new hosted hook needs fresh combined qualification.
+still explicitly false.
 
 The native queue-command inspector uses the pinned `phpserz` token parser with
 its optional Serde feature disabled. It reads at most 64 KiB, eight nested

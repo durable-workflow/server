@@ -4514,13 +4514,13 @@ async fn cooperative_delivery_cleanup_and_original_deadline_survive_fresh_runtim
             .collect();
         let fixture: Value = serde_json::from_str(match (phase, expired) {
             (_, true) => {
-                include_str!("Fixtures/ServerParity/cooperative-cleanup-deadline.json")
+                include_str!("Fixtures/Execution/cooperative-cleanup-deadline.json")
             }
             ("before_claim", _) => include_str!(
-                "Fixtures/ServerParity/cooperative-before-claim-cleanup.json"
+                "Fixtures/Execution/cooperative-before-claim-cleanup.json"
             ),
             _ => include_str!(
-                "Fixtures/ServerParity/cooperative-pending-timer-cleanup.json"
+                "Fixtures/Execution/cooperative-pending-timer-cleanup.json"
             ),
         })
         .unwrap();

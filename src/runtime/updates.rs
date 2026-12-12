@@ -365,7 +365,7 @@ mod tests {
     #[test]
     fn failure_commands_keep_php_normalization_and_classification() {
         let fixture: Value = serde_json::from_str(include_str!(
-            "../../tests/Fixtures/ServerParityNormalization/update-failure-commands.json"
+            "../../tests/Fixtures/Normalization/update-failure-commands.json"
         ))
         .unwrap();
         for case in fixture["cases"].as_array().unwrap() {

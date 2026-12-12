@@ -5,7 +5,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
-const FIXTURE: &str = include_str!("../Fixtures/ServerParity/workflow-import.json");
+const FIXTURE: &str = include_str!("../Fixtures/Execution/workflow-import.json");
 const ROUTE: &str = "/api/workflows/import/embedded-v2";
 pub(super) const CREATED_AT: &str = "2026-10-24T14:45:59.849817Z";
 

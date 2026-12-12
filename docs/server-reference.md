@@ -2283,9 +2283,9 @@ run or referenced external payloads to clear a backlog. Retention applies
 to closed-run history and must preserve payloads still referenced by active
 runs.
 
-The [published-artifact qualification](evidence/server-237-20260929-size-replay/README.md)
+The published-artifact qualification in Server #237
 measured both event and serialized-size thresholds on MySQL and PostgreSQL,
-plus replay of an exported 10,010-event history. Its [recovery record](evidence/server-237-20260929-pg-recovery/README.md)
+plus replay of an exported 10,010-event history. Its recovery record
 covers a worker replacement after PostgreSQL interruption and a targeted
 retention pass. Those observations support the default guidance for the
 tested artifacts and limits; they do not set a capacity promise for other

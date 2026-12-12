@@ -1,0 +1,985 @@
+name: Shared Server fixtures
+
+# Native Server qualification: the full Rust test suite on SQLite, the
+# execution and storage qualification suites on every supported MySQL,
+# MariaDB and PostgreSQL image, database TLS checks and the MySQL logical
+# backup round trip. Server #1721 retired the published PHP Server
+# comparison corpus that used to run here; upgrades from PHP 2.x databases
+# stay covered by the Rust takeover tests over the frozen layouts in upgrade/.
+
+on:
+  # Pull requests run without a path filter so that the terminal result always
+  # reports. The `changes` job applies the push path list below to them.
+  pull_request:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/shared-server-fixtures.yml
+      - .gitattributes
+      - .cargo/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - build.rs
+      - scripts/ci/**
+      # Publication identity is checked by Native promotion contracts. The
+      # fixture jobs do not read it; every other CI helper stays selected.
+      - '!scripts/ci/native-qualification-subject.json'
+      - scripts/conformance/native-database-tls.sh
+      - tests/Unit/SharedServerFixtures*.mjs
+      - tests/Unit/NativeDebugArtifactTest.mjs
+      - resources/server-environment-contract.json
+      - resources/platform-protocol-specs/carried-poll-v1-vectors.json
+      - resources/platform-protocol-specs/workflow-task-completion-limits-v1-vectors.json
+      - resources/platform-protocol-specs/command-key-legacy-v1-vectors.json
+      - resources/platform-protocol-specs/worker-command-declaration-vectors.json
+      - regression-corpus-policy.json
+      - src/**
+      - migrations/**
+      - schema/**
+      - upgrade/**
+      - vendor/**
+      - examples/**
+      - tests/*.rs
+      - tests/execution/**
+      - tests/Fixtures/ActivityMetadataProjection/**
+      - tests/Fixtures/AuthConfiguration/static-credentials-v1.json
+      - tests/Fixtures/Codec/**
+      - tests/Fixtures/CodecRegression/**
+      - tests/Fixtures/CommandIntent/**
+      - tests/Fixtures/Execution/**
+      - tests/Fixtures/HistoryBudget/**
+      - tests/Fixtures/Normalization/**
+      - tests/Fixtures/ScheduleVisibilityQuery/system-fields.json
+      - tests/Fixtures/ServerUpgrade/**
+      - tests/Fixtures/cron/**
+      - tests/Fixtures/external-payload-reference-v1.json
+      - tests/Fixtures/history-archive-v1/**
+      - tests/Fixtures/local-activity-failure-details-structure-v1.json
+      - tests/Fixtures/memo-initial-json-v1.json
+      - tests/Fixtures/parallel-group-policy-fixtures-v1.json
+      - tests/Fixtures/protected-workflow-payloads-v1.json
+      - tests/Fixtures/redrive-core-2.33.0.json
+      - tests/Fixtures/unserved-php-routes.v2.11.1.txt
+      - tests/Fixtures/workflow-task-fault-backoff-v1.json
+      - tests/Fixtures/waterline-ui-dist/**
+  merge_group:
+  workflow_dispatch:
+
+# A newer push to the same pull request supersedes the run in progress, so a
+# replaced head does not keep holding the organization's shared runners.
+# Manual dispatches always finish.
+concurrency:
+  group: shared-server-fixtures-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  # Share the actual compiler pin with dependency cache keys. Fixture and
+  # job-list edits must not invalidate native dependencies.
+  NATIVE_RUST_IMAGE: mirror.gcr.io/library/rust@sha256:ba81bc3eaa4422af576c0262515d96b0111a628a6ccc2c86557cf55c9a4bbee0
+
+jobs:
+  changes:
+    name: Shared Server fixture inputs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Reading this workflow's own runs lets a push to main that the merge queue
+    # already qualified skip repeating that qualification. Reading runs and
+    # artifacts lets a merge group that is exactly a merge a pull request run
+    # already passed skip repeating it (Server #1130).
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.tested.outputs.tested == 'true' && 'false' || steps.classify.outputs.run }}
+      full: ${{ steps.classify.outputs.full }}
+      tested: ${{ steps.tested.outputs.tested }}
+      marker: ${{ steps.record.outputs.marker }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Reject unsafe Docker ownership before starting fixture jobs
+        run: python3 scripts/ci/check-docker-workflow-isolation.py
+      # The result job records this name only after every fixture job passed.
+      - name: Name the marker a passing pull request run records
+        id: record
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash scripts/ci/tested-merge.sh record shared-server-fixtures .github/workflows/shared-server-fixtures.yml >> "$GITHUB_OUTPUT"
+      # Same parents and tree as a passing pull request run: nothing new to
+      # qualify. Any doubt reports tested=false and the classifier decides.
+      - name: Find a passing pull request run of this exact merge
+        id: tested
+        if: ${{ github.event_name == 'merge_group' }}
+        env:
+          MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          RUNS_TOKEN: ${{ github.token }}
+        run: bash scripts/ci/tested-merge.sh check shared-server-fixtures .github/workflows/shared-server-fixtures.yml >> "$GITHUB_OUTPUT"
+      - name: Decide whether fixture inputs changed
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_GROUP_BASE_REF: ${{ github.event.merge_group.base_ref }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          RUNS_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
+        run: bash scripts/ci/shared-server-fixtures/changes.sh >> "$GITHUB_OUTPUT"
+
+  # The MySQL logical backup round trip uses the run-bound Server executable.
+  native-debug-build:
+    needs: changes
+    if: ${{ needs.changes.outputs.run == 'true' && needs.changes.outputs.full != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      RESOURCE_SCOPE: dw-native-debug-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+    outputs:
+      artifact_name: ${{ steps.artifact.outputs.name }}
+      producer_attempt: ${{ steps.artifact.outputs.attempt }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Pull the pinned compiler, retrying registry errors
+        run: bash scripts/ci/pull-images.sh "${NATIVE_RUST_IMAGE}"
+      - name: Validate native debug artifact and cleanup controls
+        run: node --test tests/Unit/NativeDebugArtifactTest.mjs
+      - name: Bind the artifact name to this producer attempt
+        id: artifact
+        run: |
+          printf 'name=native-debug-build-%s-%s\nattempt=%s\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - name: Restore native Cargo dependencies from trusted main
+        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            cargo-home/registry
+            cargo-home/git
+            rust-target
+          key: native-cargo-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.NATIVE_RUST_IMAGE }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
+      - name: Fetch locked Rust dependencies
+        run: |
+          set -euo pipefail
+          mkdir -p cargo-home
+          docker run --rm --init --user="$(id -u):$(id -g)" --cpus=2 --memory=2g --memory-swap=2g \
+            -e CARGO_HOME=/cargo -e CARGO_NET_RETRY=10 \
+            -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -w /source \
+            "${NATIVE_RUST_IMAGE}" cargo fetch --locked
+      - name: Build one run-bound native debug server
+        run: bash scripts/ci/native-debug-build.sh native-debug-build
+      - name: Verify the thin artifact before sharing
+        run: node scripts/ci/native-debug-artifact.mjs verify native-debug-build
+      - name: Share this attempt's server without compiler caches
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ${{ steps.artifact.outputs.name }}
+          path: |
+            native-debug-build/server
+            native-debug-build/build.json
+            native-debug-build/SHA256SUMS
+          retention-days: 1
+          if-no-files-found: error
+      - name: Retire the owned debug build containers
+        if: always()
+        run: |
+          docker rm -f "$RESOURCE_SCOPE-clean" "$RESOURCE_SCOPE-build" >/dev/null 2>&1 || true
+
+  native-postgres-test-build:
+    needs: changes
+    if: ${{ needs.changes.outputs.run == 'true' && needs.changes.outputs.full != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      RESOURCE_SCOPE: dw-native-debug-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+      NATIVE_DEBUG_ARTIFACT_KIND: postgres-tests
+    outputs:
+      artifact_name: ${{ steps.artifact.outputs.name }}
+      producer_attempt: ${{ steps.artifact.outputs.attempt }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Pull the pinned compiler, retrying registry errors
+        run: bash scripts/ci/pull-images.sh "${NATIVE_RUST_IMAGE}"
+      - name: Bind the artifact name to this producer attempt
+        id: artifact
+        run: |
+          printf 'name=native-postgres-tests-%s-%s\nattempt=%s\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - name: Restore native Cargo dependencies from trusted main
+        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            cargo-home/registry
+            cargo-home/git
+            rust-target
+          key: native-cargo-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.NATIVE_RUST_IMAGE }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
+      - name: Fetch locked Rust dependencies
+        run: |
+          set -euo pipefail
+          mkdir -p cargo-home
+          docker run --rm --init --user="$(id -u):$(id -g)" --cpus=2 --memory=2g --memory-swap=2g \
+            -e CARGO_HOME=/cargo -e CARGO_NET_RETRY=10 \
+            -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -w /source \
+            "${NATIVE_RUST_IMAGE}" cargo fetch --locked
+      - name: Compile and verify the PostgreSQL test executables
+        run: |
+          set -euo pipefail
+          bash scripts/ci/native-debug-build.sh native-postgres-tests
+          node scripts/ci/native-debug-artifact.mjs verify native-postgres-tests
+      - name: Share the exact test executables
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ${{ steps.artifact.outputs.name }}
+          path: |
+            native-postgres-tests/server
+            native-postgres-tests/execution
+            native-postgres-tests/postgres-qualification
+            native-postgres-tests/build.json
+            native-postgres-tests/SHA256SUMS
+          retention-days: 1
+          if-no-files-found: error
+      - name: Retire the owned PostgreSQL build containers
+        if: always()
+        run: docker rm -f "$RESOURCE_SCOPE-clean" "$RESOURCE_SCOPE-build" >/dev/null 2>&1 || true
+
+  # The MySQL and MariaDB qualification and execution suites, in two shards per
+  # image, from the verified executable bundle built for the PostgreSQL cases.
+  mysql-native-execution:
+    name: mysql-execution (${{ matrix.label }}, ${{ matrix.part }})
+    needs: [changes, native-postgres-test-build]
+    if: ${{ !cancelled() && needs.changes.outputs.run == 'true' && needs.changes.outputs.full != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        label: [mysql-8.0, mysql-8.4, mariadb-10.11]
+        part: [native-tests, native-tests-b]
+        include:
+          - label: mysql-8.0
+            image: ghcr.io/durable-workflow/ci-mysql@sha256:62fb722c78b24245ddff1796a0fcee4a49cc5b87e0aaaf20c92d1da9e0a2497b
+            memory: 2g
+            cpus: 2
+          - label: mysql-8.4
+            image: ghcr.io/durable-workflow/ci-mysql@sha256:679e7e924f38a3cbb62a3d7df32924b83f7321a602d3f9f967c01b3df18495d6
+            memory: 2g
+            cpus: 2
+          - label: mariadb-10.11
+            image: ghcr.io/durable-workflow/ci-mariadb@sha256:7db29378d4fdab73f8123bbc2b48905c90d1a4b00cf848b028f1e81e623257f2
+            # Two of the runner's four CPUs and 2 GiB give the server headroom
+            # against multi-second stalls that turn held polls into pool
+            # timeouts (server#1204).
+            memory: 2g
+            cpus: 2
+    env:
+      DW_NATIVE_PART: ${{ matrix.part }}
+      DW_EXECUTION_SHARDS: 2
+      RESOURCE_SCOPE: dw-mysql-native-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.label }}
+      MYSQL_IMAGE: ${{ matrix.image }}
+      DB_MEMORY: ${{ matrix.memory }}
+      DB_CPUS: ${{ matrix.cpus }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      # A registry briefly answering "unknown blob" once failed every job at its
+      # first container; pull this job's images with bounded retries.
+      - name: Pull the pinned images, retrying registry errors
+        run: bash scripts/ci/pull-images.sh "${NATIVE_RUST_IMAGE}" "$MYSQL_IMAGE"
+      - name: Create TLS fixture certificates
+        run: |
+          set -euo pipefail
+          mkdir -p mysql-tls fixture-evidence
+          chmod 0777 fixture-evidence
+          openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
+            -keyout mysql-tls/ca.key -out mysql-tls/ca.crt -subj /CN=development-ca \
+            -addext basicConstraints=critical,CA:TRUE > fixture-evidence/tls-certificate-generation.txt 2>&1
+          openssl req -newkey rsa:2048 -nodes -sha256 \
+            -keyout mysql-tls/server.key -out mysql-tls/server.csr -subj /CN=fixture-mysql \
+            -addext subjectAltName=DNS:fixture-mysql -addext basicConstraints=critical,CA:FALSE \
+            -addext extendedKeyUsage=serverAuth >> fixture-evidence/tls-certificate-generation.txt 2>&1
+          openssl x509 -req -in mysql-tls/server.csr -CA mysql-tls/ca.crt -CAkey mysql-tls/ca.key \
+            -CAcreateserial -days 1 -copy_extensions copy -out mysql-tls/server.crt \
+            >> fixture-evidence/tls-certificate-generation.txt 2>&1
+          chmod 0600 mysql-tls/server.key
+          openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
+            -keyout mysql-tls/untrusted.key -out mysql-tls/untrusted.crt -subj /CN=untrusted-development-ca \
+            >> fixture-evidence/tls-certificate-generation.txt 2>&1
+      - name: Require a successful PostgreSQL test producer
+        env:
+          NATIVE_BUILD_RESULT: ${{ needs.native-postgres-test-build.result }}
+          NATIVE_BUILD_ARTIFACT: ${{ needs.native-postgres-test-build.outputs.artifact_name }}
+          NATIVE_BUILD_RUN_ATTEMPT: ${{ needs.native-postgres-test-build.outputs.producer_attempt }}
+        run: |
+          set -euo pipefail
+          test "$NATIVE_BUILD_RESULT" = success
+          [[ "$NATIVE_BUILD_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,9}$ ]]
+          (( NATIVE_BUILD_RUN_ATTEMPT <= GITHUB_RUN_ATTEMPT ))
+          test "$NATIVE_BUILD_ARTIFACT" = "native-postgres-tests-$GITHUB_RUN_ID-$NATIVE_BUILD_RUN_ATTEMPT"
+      - name: Fetch this run's PostgreSQL test executables
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: ${{ needs.native-postgres-test-build.outputs.artifact_name }}
+          path: native-postgres-tests
+          digest-mismatch: error
+      - name: Verify and install this run's PostgreSQL test executables
+        env:
+          NATIVE_DEBUG_ARTIFACT_KIND: postgres-tests
+          NATIVE_BUILD_RUN_ATTEMPT: ${{ needs.native-postgres-test-build.outputs.producer_attempt }}
+        run: |
+          set -euo pipefail
+          mkdir -p fixture-evidence rust-target/debug
+          node scripts/ci/native-debug-artifact.mjs verify native-postgres-tests > fixture-evidence/native-debug-build.json
+          install -m 0755 native-postgres-tests/server rust-target/debug/durable-workflow-server
+          install -m 0755 native-postgres-tests/execution native-postgres-tests/postgres-qualification rust-target/debug/
+      - name: Start the MySQL database and run the native tests
+        run: |
+          set -euo pipefail
+          # Failed Rust tests are printed from their evidence files into this step's log.
+          rust_test_failures() {
+            bash scripts/ci/shared-server-fixtures/rust-test-failures.sh
+          }
+          trap rust_test_failures ERR
+          mkdir -p rust-target fixture-evidence
+          chmod 0777 fixture-evidence
+          docker network create "$RESOURCE_SCOPE"
+          docker run -d --name "$RESOURCE_SCOPE-db" --network "$RESOURCE_SCOPE" --network-alias=fixture-mysql \
+            --user="$(id -u):$(id -g)" --cpus="$DB_CPUS" --memory="$DB_MEMORY" --memory-swap="$DB_MEMORY" \
+            -e MYSQL_ROOT_PASSWORD=fixture-disposable-password -e MYSQL_ROOT_HOST=% -e MYSQL_DATABASE=native_tests \
+            --tmpfs="/var/lib/mysql:rw,nosuid,nodev,size=650m,uid=$(id -u),gid=$(id -g),mode=0700" -v "$PWD/mysql-tls:/tls:ro" "$MYSQL_IMAGE" \
+            --skip-log-bin --innodb-buffer-pool-size=128M --performance-schema=OFF \
+            --ssl-ca=/tls/ca.crt --ssl-cert=/tls/server.crt --ssl-key=/tls/server.key
+          ready=0
+          for attempt in $(seq 1 60); do
+            if docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" --entrypoint mysql \
+              "$MYSQL_IMAGE" -h fixture-mysql -uroot -pfixture-disposable-password -e 'SELECT 1'; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          test "$ready" = 1
+          docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" --entrypoint mysql \
+            "$MYSQL_IMAGE" -h fixture-mysql -uroot -pfixture-disposable-password -N -e 'SELECT VERSION()' > fixture-evidence/database-version.txt
+          docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" --entrypoint mysql \
+            "$MYSQL_IMAGE" -h fixture-mysql -uroot -pfixture-disposable-password \
+            -e 'CREATE DATABASE native_ref CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci'
+          docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" --cpus=2 --memory=8g --memory-swap=8g \
+            -e DW_NATIVE_PART -e DW_EXECUTION_SHARDS \
+            -e DW_TEST_MYSQL_URL=mysql://root:fixture-disposable-password@fixture-mysql:3306/native_tests \
+            -e DW_EXECUTION_MYSQL_URL=mysql://root:fixture-disposable-password@fixture-mysql:3306/native_tests \
+            -v "$PWD:/source:ro" -v "$PWD/rust-target:/target:ro" \
+            -v "$PWD/fixture-evidence:/evidence" -w /source --entrypoint bash \
+            "${NATIVE_RUST_IMAGE}" -c \
+            '
+            set -o pipefail
+            case "$DW_NATIVE_PART" in
+              native-tests) shard=1 suffix= ;;
+              native-tests-b) shard=2 suffix=-b ;;
+              *) exit 2 ;;
+            esac
+            if [ "$DW_NATIVE_PART" = native-tests ]; then
+              /target/debug/postgres-qualification runtime::mysql:: --ignored \
+                --skip runtime::mysql::tests::bootstrap_child \
+                --skip runtime::mysql::tests::binlogged_checkpoint_upgrade_resumes_with_scoped_trigger_definer \
+                --nocapture --test-threads=2 > /evidence/mysql-tests.txt || exit 1
+            fi
+            selection=/evidence/execution-shard$suffix.txt
+            /target/debug/execution --list --format terse |
+              sed -n "s/: test\$//p" | LC_ALL=C sort | tee /evidence/execution-listed-tests.txt |
+              awk -v count="$DW_EXECUTION_SHARDS" -v shard="$shard" "(NR - 1) % count == shard - 1" > "$selection" || exit 1
+            test -s "$selection" || exit 1
+            mapfile -t selected < "$selection" || exit 1
+            /target/debug/execution --exact --nocapture --test-threads=2 \
+              "${selected[@]}" > /evidence/mysql-execution-tests$suffix.txt || exit 1
+            '
+          test -x rust-target/debug/durable-workflow-server
+          docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" \
+            -e DW_RUST_EXPERIMENTAL=1 -e DB_CONNECTION=mysql -e DB_HOST=fixture-mysql -e DB_DATABASE=native_ref \
+            -e DB_USERNAME=root -e DB_PASSWORD=fixture-disposable-password \
+            -v "$PWD/rust-target:/target:ro" --entrypoint /target/debug/durable-workflow-server \
+            "${NATIVE_RUST_IMAGE}" \
+            schema-bootstrap > fixture-evidence/native-bootstrap.json
+          docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" \
+            -e DW_RUST_EXPERIMENTAL=1 -e DB_CONNECTION=mysql -e DB_HOST=fixture-mysql -e DB_DATABASE=native_ref \
+            -e DB_USERNAME=root -e DB_PASSWORD=fixture-disposable-password \
+            -v "$PWD/rust-target:/target:ro" --entrypoint /target/debug/durable-workflow-server \
+            "${NATIVE_RUST_IMAGE}" \
+            schema-check > fixture-evidence/native-check.json
+      - name: Verify TLS certificate trust and hostname checks
+        if: ${{ matrix.part == 'native-tests' }}
+        run: |
+          set -euo pipefail
+          docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" \
+            -e DW_RUST_EXPERIMENTAL=1 -e DB_CONNECTION=mysql -e DB_HOST=fixture-mysql -e DB_DATABASE=native_ref \
+            -e DB_USERNAME=root -e DB_PASSWORD=fixture-disposable-password \
+            -e DB_SSLMODE=verify_identity -e DB_SSLROOTCERT=/tls/ca.crt \
+            -v "$PWD/mysql-tls/ca.crt:/tls/ca.crt:ro" -v "$PWD/rust-target:/target:ro" \
+            --entrypoint /target/debug/durable-workflow-server \
+            "${NATIVE_RUST_IMAGE}" \
+            schema-check > fixture-evidence/tls-trusted.json
+          if docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" \
+            -e DW_RUST_EXPERIMENTAL=1 -e DB_CONNECTION=mysql -e DB_HOST=fixture-mysql -e DB_DATABASE=native_ref \
+            -e DB_USERNAME=root -e DB_PASSWORD=fixture-disposable-password \
+            -e DB_SSLMODE=verify_identity -e DB_SSLROOTCERT=/tls/untrusted.crt \
+            -v "$PWD/mysql-tls/untrusted.crt:/tls/untrusted.crt:ro" -v "$PWD/rust-target:/target:ro" \
+            --entrypoint /target/debug/durable-workflow-server \
+            "${NATIVE_RUST_IMAGE}" \
+            schema-check > fixture-evidence/tls-untrusted.txt 2>&1; then
+            exit 1
+          fi
+          if docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" \
+            -e DW_RUST_EXPERIMENTAL=1 -e DB_CONNECTION=mysql -e DB_HOST="$RESOURCE_SCOPE-db" -e DB_DATABASE=native_ref \
+            -e DB_USERNAME=root -e DB_PASSWORD=fixture-disposable-password \
+            -e DB_SSLMODE=verify_identity -e DB_SSLROOTCERT=/tls/ca.crt \
+            -v "$PWD/mysql-tls/ca.crt:/tls/ca.crt:ro" -v "$PWD/rust-target:/target:ro" \
+            --entrypoint /target/debug/durable-workflow-server \
+            "${NATIVE_RUST_IMAGE}" \
+            schema-check > fixture-evidence/tls-wrong-hostname.txt 2>&1; then
+            exit 1
+          fi
+          grep -Fq database_tls_connection_failed fixture-evidence/tls-untrusted.txt
+          grep -Fq database_tls_connection_failed fixture-evidence/tls-wrong-hostname.txt
+      - name: Collect logs and clean owned resources
+        if: always()
+        run: |
+          mkdir -p fixture-evidence
+          docker logs "$RESOURCE_SCOPE-db" > fixture-evidence/database.log 2>&1 || true
+          docker inspect --format '{{json .State}}' "$RESOURCE_SCOPE-db" > fixture-evidence/database-state.json 2>&1 || true
+          docker inspect --format '{{json .HostConfig.Memory}}' "$RESOURCE_SCOPE-db" > fixture-evidence/database-memory-limit.json 2>&1 || true
+          docker rm -f "$RESOURCE_SCOPE-db" || true
+          docker network rm "$RESOURCE_SCOPE" || true
+      - name: Summarize MySQL execution evidence
+        if: always()
+        env:
+          FIXTURE_JOB_OUTCOME: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          mkdir -p fixture-evidence fixture-summary
+          node scripts/ci/shared-server-fixtures/artifact-summary.mjs fixture-evidence fixture-summary
+      - name: Retain MySQL execution summary
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: mysql-execution-${{ matrix.label }}-${{ matrix.part }}
+          path: fixture-summary
+          retention-days: 1
+
+  # Server #1514: a Native MySQL database must survive mysqldump and a restore
+  # into an empty database on the MySQL 8.4 image the issue used. `fresh`
+  # dumps a database this build bootstrapped; `repair` dumps one that the
+  # published 3.35.0 image bootstrapped with terminated trigger bodies, after
+  # this build repairs them. The restored copy must pass schema-check and fire
+  # every checkpoint trigger. If the schema upgrades, the rollback test first
+  # restores the pre-upgrade backup for 3.35.0.
+  mysql-logical-backup:
+    name: mysql-logical-backup (${{ matrix.mode }})
+    needs: [changes, native-debug-build]
+    if: ${{ !cancelled() && needs.changes.outputs.run == 'true' && needs.changes.outputs.full != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [fresh, repair]
+    env:
+      RESOURCE_SCOPE: dw-backup-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.mode }}
+      MYSQL_IMAGE: mirror.gcr.io/library/mysql@sha256:a81d043930e51745522bd5c430961cf8286f0a23f0a9a2a6e0108f7ea71b0902
+      PREIMAGE_IMAGE: ghcr.io/durable-workflow/server@sha256:c23dd7b7e288fab2c69d04e6e837998d3f4684e4140a02247d8db16aa5097ec0
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Pull the pinned images, retrying registry errors
+        run: bash scripts/ci/pull-images.sh "$MYSQL_IMAGE" "$NATIVE_RUST_IMAGE" "$PREIMAGE_IMAGE"
+      - name: Require a successful native debug producer
+        env:
+          NATIVE_BUILD_RESULT: ${{ needs.native-debug-build.result }}
+          NATIVE_BUILD_ARTIFACT: ${{ needs.native-debug-build.outputs.artifact_name }}
+          NATIVE_BUILD_RUN_ATTEMPT: ${{ needs.native-debug-build.outputs.producer_attempt }}
+        run: |
+          set -euo pipefail
+          test "$NATIVE_BUILD_RESULT" = success
+          [[ "$NATIVE_BUILD_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,9}$ ]]
+          (( NATIVE_BUILD_RUN_ATTEMPT <= GITHUB_RUN_ATTEMPT ))
+          test "$NATIVE_BUILD_ARTIFACT" = "native-debug-build-$GITHUB_RUN_ID-$NATIVE_BUILD_RUN_ATTEMPT"
+      - name: Fetch this run's native debug server
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: ${{ needs.native-debug-build.outputs.artifact_name }}
+          path: native-debug-build
+          digest-mismatch: error
+      - name: Verify and install this run's native debug server
+        run: |
+          set -euo pipefail
+          mkdir -p backup-evidence rust-target/debug
+          node scripts/ci/native-debug-artifact.mjs verify native-debug-build > backup-evidence/native-debug-build.json
+          install -m 0755 native-debug-build/server rust-target/debug/durable-workflow-server
+      - name: Dump, restore and check the Native MySQL database
+        env:
+          SERVER_BIN: rust-target/debug/durable-workflow-server
+          MODE: ${{ matrix.mode }}
+        run: bash scripts/ci/mysql-logical-backup.sh "$MODE" "backup-evidence/$MODE"
+      - name: Retire owned backup resources
+        if: always()
+        run: |
+          docker rm -f "$RESOURCE_SCOPE-native" "$RESOURCE_SCOPE-source" "$RESOURCE_SCOPE-target" >/dev/null 2>&1 || true
+          docker network rm "$RESOURCE_SCOPE-net" >/dev/null 2>&1 || true
+      - name: Keep the backup round trip evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: mysql-logical-backup-${{ matrix.mode }}-${{ github.run_attempt }}
+          path: backup-evidence
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # The PostgreSQL qualification and execution suites, in two shards per
+  # supported major version.
+  postgres-native-execution:
+    needs: [changes, native-postgres-test-build]
+    if: ${{ !cancelled() && needs.changes.outputs.run == 'true' && needs.changes.outputs.full != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        label: [postgres-16, postgres-17, postgres-18]
+        part: [native-tests, native-tests-b]
+        include:
+          - label: postgres-16
+            image: ghcr.io/durable-workflow/ci-postgres@sha256:f1c3376c26f2609ab9f29f71f824103fe2fcd8ee0346485cb6122a4f93df6f94
+          - label: postgres-17
+            image: ghcr.io/durable-workflow/ci-postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826
+          # server#1660: PostgreSQL 18 records NOT NULL as constraint rows and
+          # can skip-scan multicolumn indexes.
+          - label: postgres-18
+            image: ghcr.io/durable-workflow/ci-postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    env:
+      DW_NATIVE_PART: ${{ matrix.part }}
+      DW_EXECUTION_SHARDS: 2
+      RESOURCE_SCOPE: dw-pg-native-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.label }}
+      POSTGRES_IMAGE: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      # A registry briefly answering "unknown blob" once failed every job at its
+      # first container; pull this job's images with bounded retries.
+      - name: Pull the pinned images, retrying registry errors
+        run: bash scripts/ci/pull-images.sh "${NATIVE_RUST_IMAGE}" "$POSTGRES_IMAGE"
+      - name: Require a successful PostgreSQL test producer
+        env:
+          NATIVE_BUILD_RESULT: ${{ needs.native-postgres-test-build.result }}
+          NATIVE_BUILD_ARTIFACT: ${{ needs.native-postgres-test-build.outputs.artifact_name }}
+          NATIVE_BUILD_RUN_ATTEMPT: ${{ needs.native-postgres-test-build.outputs.producer_attempt }}
+        run: |
+          set -euo pipefail
+          test "$NATIVE_BUILD_RESULT" = success
+          [[ "$NATIVE_BUILD_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,9}$ ]]
+          (( NATIVE_BUILD_RUN_ATTEMPT <= GITHUB_RUN_ATTEMPT ))
+          test "$NATIVE_BUILD_ARTIFACT" = "native-postgres-tests-$GITHUB_RUN_ID-$NATIVE_BUILD_RUN_ATTEMPT"
+      - name: Fetch this run's PostgreSQL test executables
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: ${{ needs.native-postgres-test-build.outputs.artifact_name }}
+          path: native-postgres-tests
+          digest-mismatch: error
+      - name: Verify and install this run's PostgreSQL test executables
+        env:
+          NATIVE_DEBUG_ARTIFACT_KIND: postgres-tests
+          NATIVE_BUILD_RUN_ATTEMPT: ${{ needs.native-postgres-test-build.outputs.producer_attempt }}
+        run: |
+          set -euo pipefail
+          mkdir -p fixture-evidence rust-target/debug
+          node scripts/ci/native-debug-artifact.mjs verify native-postgres-tests > fixture-evidence/native-debug-build.json
+          install -m 0755 native-postgres-tests/server rust-target/debug/durable-workflow-server
+          install -m 0755 native-postgres-tests/execution native-postgres-tests/postgres-qualification rust-target/debug/
+      - name: Start the PostgreSQL database and run the native tests
+        run: |
+          set -euo pipefail
+          # Failed Rust tests are printed from their evidence files into this step's log.
+          rust_test_failures() {
+            bash scripts/ci/shared-server-fixtures/rust-test-failures.sh
+          }
+          trap rust_test_failures ERR
+          mkdir -p rust-target fixture-evidence pg-tls
+          chmod 0777 fixture-evidence
+          docker network create "$RESOURCE_SCOPE"
+          # PostgreSQL 18 images default PGDATA to /var/lib/postgresql/18/docker
+          # and refuse a mount at the older path unless PGDATA names it.
+          docker run -d --name "$RESOURCE_SCOPE-db" --network "$RESOURCE_SCOPE" --network-alias=fixture-pg \
+            --user="$(id -u):$(id -g)" --cpus=2 --memory=512m --memory-swap=512m \
+            -e POSTGRES_USER=fixture -e POSTGRES_PASSWORD=fixture-disposable-password -e POSTGRES_DB=native_tests \
+            -e PGDATA=/var/lib/postgresql/data \
+            --tmpfs="/var/lib/postgresql/data:rw,nosuid,nodev,size=448m,uid=$(id -u),gid=$(id -g),mode=0700" \
+            -v "$PWD/pg-tls:/tls:ro" "$POSTGRES_IMAGE" -c log_connections=on -c log_disconnections=on
+          ready=0
+          for attempt in $(seq 1 30); do
+            if docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" \
+              --entrypoint pg_isready "$POSTGRES_IMAGE" -h fixture-pg -U fixture -d native_tests; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          test "$ready" = 1
+          docker run --rm --user="$(id -u):$(id -g)" --network=none --entrypoint postgres \
+            "$POSTGRES_IMAGE" --version > fixture-evidence/postgres-version.txt
+          docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" \
+            -e PGPASSWORD=fixture-disposable-password --entrypoint createdb "$POSTGRES_IMAGE" -h fixture-pg -U fixture native_ref
+          runtime_network="$RESOURCE_SCOPE-runtime"
+          rust_runner="$RESOURCE_SCOPE-rust-tests"
+          # Both routes reach the same PostgreSQL listener. A connection log
+          # identifies the route even when authentication never completes.
+          docker network create "$runtime_network"
+          docker network connect --alias fixture-pg-runtime "$runtime_network" "$RESOURCE_SCOPE-db"
+          docker run -d --init --name "$rust_runner" --user="$(id -u):$(id -g)" \
+            --network "$RESOURCE_SCOPE" --cpus=2 --memory=8g --memory-swap=8g \
+            -e DW_NATIVE_PART -e DW_EXECUTION_SHARDS \
+            -e DW_TEST_POSTGRES_URL=postgres://fixture:fixture-disposable-password@fixture-pg:5432/native_tests \
+            -e DW_EXECUTION_POSTGRES_URL=postgres://fixture:fixture-disposable-password@fixture-pg:5432/native_tests \
+            -e DW_EXECUTION_POSTGRES_RUNTIME_HOST=fixture-pg-runtime \
+            -v "$PWD:/source:ro" -v "$PWD/rust-target:/target:ro" \
+            -v "$PWD/fixture-evidence:/evidence" -w /source --entrypoint sleep \
+            "${NATIVE_RUST_IMAGE}" infinity
+          docker network connect "$runtime_network" "$rust_runner"
+          direct_address=$(docker inspect --format "{{(index .NetworkSettings.Networks \"$RESOURCE_SCOPE\").IPAddress}}" "$rust_runner")
+          runtime_address=$(docker inspect --format "{{(index .NetworkSettings.Networks \"$runtime_network\").IPAddress}}" "$rust_runner")
+          test -n "$direct_address"
+          test -n "$runtime_address"
+          test "$direct_address" != "$runtime_address"
+          docker exec -e "DIRECT_ADDRESS=$direct_address" -e "RUNTIME_ADDRESS=$runtime_address" -i "$rust_runner" bash -s <<'RUST_TESTS'
+          set -o pipefail
+          case "$DW_NATIVE_PART" in
+            native-tests) shard=1 suffix= ;;
+            native-tests-b) shard=2 suffix=-b ;;
+            *) exit 2 ;;
+          esac
+
+          evidence=/evidence
+          runner="$evidence/postgres-native-runner.tsv"
+          record_runner_exit() {
+            printf "finished\t%s\n" "$(date -u "+%Y-%m-%d %H:%M:%S")" >> "$runner" || true
+          }
+          printf "started\t%s\ndirect_address\t%s\nruntime_address\t%s\n" \
+            "$(date -u "+%Y-%m-%d %H:%M:%S")" "$DIRECT_ADDRESS" "$RUNTIME_ADDRESS" > "$runner" || true
+          trap record_runner_exit EXIT
+          timings="$evidence/postgres-native-timings.tsv"
+          printf "stage\telapsed_seconds\texit_code\n" > "$timings" || exit 1
+          measure() {
+            local stage="$1" started=$SECONDS status=0
+            shift
+            "$@" || status=$?
+            printf "%s\t%s\t%s\n" "$stage" "$((SECONDS - started))" "$status" >> "$timings" || return 1
+            return "$status"
+          }
+
+          if [ "$DW_NATIVE_PART" = native-tests ]; then
+            measure qualification /target/debug/postgres-qualification runtime::postgres::tests::qualification_ \
+              --ignored --nocapture < /dev/null > "$evidence/postgres-tests.txt" || exit 1
+          fi
+
+          selection="$evidence/execution-shard$suffix.txt"
+          < /dev/null measure list_execution /target/debug/execution --list --format terse |
+            sed -n "s/: test\$//p" | LC_ALL=C sort | tee "$evidence/execution-listed-tests.txt" |
+            awk -v count="$DW_EXECUTION_SHARDS" -v shard="$shard" "(NR - 1) % count == shard - 1" > "$selection" || exit 1
+          test -s "$selection" || exit 1
+          mapfile -t selected < "$selection" || exit 1
+          phases="$evidence/postgres-execution-phases.tsv"
+          printf "time_utc\toperation_id\toperation\tboundary\n" > "$phases" || exit 1
+          printf "execution_started\t%s\n" "$(date -u "+%Y-%m-%d %H:%M:%S")" >> "$runner" || true
+          DW_EXECUTION_POSTGRES_PHASE_LOG="$phases" measure execution \
+            /target/debug/execution --exact --nocapture --test-threads=2 \
+            "${selected[@]}" < /dev/null > "$evidence/postgres-execution-tests$suffix.txt" || exit 1
+          RUST_TESTS
+          test -x rust-target/debug/durable-workflow-server
+          docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" \
+            -e DW_RUST_EXPERIMENTAL=1 -e DB_CONNECTION=pgsql -e DB_HOST=fixture-pg -e DB_DATABASE=native_ref \
+            -e DB_USERNAME=fixture -e DB_PASSWORD=fixture-disposable-password \
+            -v "$PWD/rust-target:/target:ro" --entrypoint /target/debug/durable-workflow-server \
+            "${NATIVE_RUST_IMAGE}" \
+            schema-bootstrap > fixture-evidence/native-bootstrap.json
+          docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" \
+            -e DW_RUST_EXPERIMENTAL=1 -e DB_CONNECTION=pgsql -e DB_HOST=fixture-pg -e DB_DATABASE=native_ref \
+            -e DB_USERNAME=fixture -e DB_PASSWORD=fixture-disposable-password \
+            -v "$PWD/rust-target:/target:ro" --entrypoint /target/debug/durable-workflow-server \
+            "${NATIVE_RUST_IMAGE}" \
+            schema-check > fixture-evidence/native-check.json
+      - name: Verify TLS certificate trust and hostname checks
+        if: ${{ matrix.part == 'native-tests' }}
+        run: |
+          set -euo pipefail
+          docker run --rm --user="$(id -u):$(id -g)" --network=none \
+            -v "$PWD/pg-tls:/tls" --entrypoint openssl "$POSTGRES_IMAGE" req -x509 -newkey rsa:2048 \
+            -nodes -sha256 -days 1 -keyout /tls/ca.key -out /tls/ca.crt -subj /CN=development-ca \
+            -addext basicConstraints=critical,CA:TRUE > fixture-evidence/tls-certificate-generation.txt 2>&1
+          docker run --rm --user="$(id -u):$(id -g)" --network=none \
+            -v "$PWD/pg-tls:/tls" --entrypoint openssl "$POSTGRES_IMAGE" req -newkey rsa:2048 \
+            -nodes -sha256 -keyout /tls/server.key -out /tls/server.csr -subj /CN=fixture-pg \
+            -addext subjectAltName=DNS:fixture-pg -addext basicConstraints=critical,CA:FALSE \
+            -addext extendedKeyUsage=serverAuth >> fixture-evidence/tls-certificate-generation.txt 2>&1
+          docker run --rm --user="$(id -u):$(id -g)" --network=none \
+            -v "$PWD/pg-tls:/tls" --entrypoint openssl "$POSTGRES_IMAGE" x509 -req \
+            -in /tls/server.csr -CA /tls/ca.crt -CAkey /tls/ca.key -CAcreateserial -days 1 \
+            -copy_extensions copy -out /tls/server.crt >> fixture-evidence/tls-certificate-generation.txt 2>&1
+          chmod 0600 pg-tls/server.key
+          docker run --rm --user="$(id -u):$(id -g)" --network=none \
+            -v "$PWD/pg-tls:/tls" --entrypoint openssl "$POSTGRES_IMAGE" req -x509 -newkey rsa:2048 \
+            -nodes -sha256 -days 1 -keyout /tls/untrusted.key -out /tls/untrusted.crt -subj /CN=untrusted-development-ca \
+            >> fixture-evidence/tls-certificate-generation.txt 2>&1
+          docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" \
+            -e PGPASSWORD=fixture-disposable-password --entrypoint psql "$POSTGRES_IMAGE" -h fixture-pg -U fixture -d native_ref \
+            -c "ALTER SYSTEM SET ssl_cert_file='/tls/server.crt'" \
+            -c "ALTER SYSTEM SET ssl_key_file='/tls/server.key'" \
+            -c "ALTER SYSTEM SET ssl='on'" > fixture-evidence/tls-configuration.txt
+          docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" \
+            -e PGPASSWORD=fixture-disposable-password --entrypoint psql "$POSTGRES_IMAGE" -h fixture-pg -U fixture -d native_ref \
+            -c 'SELECT pg_reload_conf()' >> fixture-evidence/tls-configuration.txt
+          docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" \
+            -e DW_RUST_EXPERIMENTAL=1 -e DB_CONNECTION=pgsql -e DB_HOST=fixture-pg -e DB_DATABASE=native_ref \
+            -e DB_USERNAME=fixture -e DB_PASSWORD=fixture-disposable-password \
+            -e DB_SSLMODE=verify-full -e DB_SSLROOTCERT=/tls/ca.crt \
+            -v "$PWD/pg-tls/ca.crt:/tls/ca.crt:ro" -v "$PWD/rust-target:/target:ro" \
+            --entrypoint /target/debug/durable-workflow-server \
+            "${NATIVE_RUST_IMAGE}" \
+            schema-check > fixture-evidence/tls-trusted.json
+          if docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" \
+            -e DW_RUST_EXPERIMENTAL=1 -e DB_CONNECTION=pgsql -e DB_HOST=fixture-pg -e DB_DATABASE=native_ref \
+            -e DB_USERNAME=fixture -e DB_PASSWORD=fixture-disposable-password \
+            -e DB_SSLMODE=verify-full -e DB_SSLROOTCERT=/tls/untrusted.crt \
+            -v "$PWD/pg-tls/untrusted.crt:/tls/untrusted.crt:ro" -v "$PWD/rust-target:/target:ro" \
+            --entrypoint /target/debug/durable-workflow-server \
+            "${NATIVE_RUST_IMAGE}" \
+            schema-check > fixture-evidence/tls-untrusted.txt 2>&1; then
+            exit 1
+          fi
+          if docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" \
+            -e DW_RUST_EXPERIMENTAL=1 -e DB_CONNECTION=pgsql -e DB_HOST="$RESOURCE_SCOPE-db" -e DB_DATABASE=native_ref \
+            -e DB_USERNAME=fixture -e DB_PASSWORD=fixture-disposable-password \
+            -e DB_SSLMODE=verify-full -e DB_SSLROOTCERT=/tls/ca.crt \
+            -v "$PWD/pg-tls/ca.crt:/tls/ca.crt:ro" -v "$PWD/rust-target:/target:ro" \
+            --entrypoint /target/debug/durable-workflow-server \
+            "${NATIVE_RUST_IMAGE}" \
+            schema-check > fixture-evidence/tls-wrong-hostname.txt 2>&1; then
+            exit 1
+          fi
+          grep -Fq database_tls_connection_failed fixture-evidence/tls-untrusted.txt
+          grep -Fq database_tls_connection_failed fixture-evidence/tls-wrong-hostname.txt
+      - name: Collect logs and clean owned resources
+        if: always()
+        run: |
+          mkdir -p fixture-evidence
+          docker logs "$RESOURCE_SCOPE-db" > fixture-evidence/postgres.log 2>&1 || true
+          # Retain the timestamp and the waiting and lagging PostgreSQL PIDs without statement logs.
+          LC_ALL=C sed -nE 's/^([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:.]+ [-+A-Za-z0-9:]+) \[([0-9]+)\][[:space:]]+LOG:[[:space:]]+still waiting for backend with PID ([0-9]+) to accept ProcSignalBarrier$/\1\t\2\t\3/p' \
+            fixture-evidence/postgres.log > fixture-evidence/postgres-barrier-waits.tsv
+          # Retain fixed lifecycle and workload labels for the lagging backends.
+          touch fixture-evidence/postgres-native-runner.tsv fixture-evidence/postgres-execution-phases.tsv
+          : > fixture-evidence/postgres-barrier-client-sources.tsv
+          LC_ALL=C awk -v sources=fixture-evidence/postgres-barrier-client-sources.tsv \
+            -v phases=fixture-evidence/postgres-barrier-runner-phases.tsv \
+            -f scripts/ci/shared-server-fixtures/postgres-barrier-backends.awk \
+            fixture-evidence/postgres-barrier-waits.tsv fixture-evidence/postgres-native-runner.tsv \
+            fixture-evidence/postgres-execution-phases.tsv fixture-evidence/postgres.log \
+            > fixture-evidence/postgres-barrier-backends.tsv
+          docker inspect --format '{{json .State}}' "$RESOURCE_SCOPE-db" > fixture-evidence/database-state.json 2>&1 || true
+          docker inspect --format '{{json .HostConfig.Memory}}' "$RESOURCE_SCOPE-db" > fixture-evidence/database-memory-limit.json 2>&1 || true
+          docker rm -f "$RESOURCE_SCOPE-rust-tests" "$RESOURCE_SCOPE-db" || true
+          docker network rm "$RESOURCE_SCOPE-runtime" || true
+          docker network rm "$RESOURCE_SCOPE" || true
+      - name: Summarize PostgreSQL execution evidence
+        if: always()
+        env:
+          FIXTURE_JOB_OUTCOME: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          mkdir -p fixture-evidence fixture-summary
+          node scripts/ci/shared-server-fixtures/artifact-summary.mjs fixture-evidence fixture-summary
+      - name: Retain PostgreSQL execution summary
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: postgres-execution-${{ matrix.label }}-${{ matrix.part }}
+          path: fixture-summary
+          retention-days: 1
+
+  # Every Rust test target on SQLite, the codec fixture round trip and the
+  # database TLS qualification. A push to main the merge queue already
+  # qualified runs only this job, which saves main's native dependency cache.
+  native-tests:
+    needs: changes
+    if: ${{ needs.changes.outputs.run == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Pull the pinned compiler, retrying registry errors
+        run: bash scripts/ci/pull-images.sh "${NATIVE_RUST_IMAGE}"
+      # Exact dependency keys include the actual compiler pin, Cargo configuration
+      # and vendored crates. Server outputs are discarded before rebuilding.
+      - name: Restore native Cargo dependencies from trusted main
+        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+        id: native_cargo
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            cargo-home/registry
+            cargo-home/git
+            rust-target
+          key: native-cargo-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.NATIVE_RUST_IMAGE }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
+      - name: Fetch locked Rust dependencies
+        # A registry or network failure belongs to this step, not to the
+        # offline native builds and tests that follow.
+        run: |
+          set -euo pipefail
+          mkdir -p cargo-home
+          docker run --rm --user="$(id -u):$(id -g)" --cpus=2 --memory=2g --memory-swap=2g \
+            -e CARGO_HOME=/cargo -e CARGO_NET_RETRY=10 \
+            -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -w /source \
+            "${NATIVE_RUST_IMAGE}" \
+            cargo fetch --locked
+      - name: Discard restored native workspace outputs before rebuilding
+        run: |
+          set -euo pipefail
+          mkdir -p cargo-home rust-target
+          docker run --rm --init --user="$(id -u):$(id -g)" --network=none --cpus=2 --memory=2g --memory-swap=2g \
+            -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
+            -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -v "$PWD/rust-target:/target" -w /source \
+            "${NATIVE_RUST_IMAGE}" cargo clean --locked --offline --package durable-workflow-server
+      - name: Run every Rust test target and the codec fixture round trip
+        run: |
+          set -euo pipefail
+          # Failed Rust tests are printed from their evidence files into this step's log.
+          rust_test_failures() {
+            bash scripts/ci/shared-server-fixtures/rust-test-failures.sh
+          }
+          trap rust_test_failures ERR
+          mkdir -p cargo-home rust-target fixture-evidence
+          chmod 0777 fixture-evidence
+          # Keep the 8 GB limit. Rustc was killed compiling the test binary
+          # with two Cargo jobs and incremental compilation (PRs #1287 and #1288).
+          docker run --rm --user="$(id -u):$(id -g)" --cpus=2 --memory=8g --memory-swap=8g \
+            -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS=1 \
+            -e CARGO_PROFILE_TEST_INCREMENTAL=false \
+            -e DW_UPGRADE_TEST_WRITABLE=/evidence -e DW_UPGRADE_TEST_READONLY=/source/fixture-evidence \
+            -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -v "$PWD/rust-target:/target" \
+            -v "$PWD/fixture-evidence:/evidence" -w /source --entrypoint bash \
+            "${NATIVE_RUST_IMAGE}" -c \
+            'cargo test --locked --offline --all-targets > /evidence/rust-tests.txt && cargo build --locked --offline && cargo run --locked --offline --example codec-fixtures -- tests/Fixtures/Codec/v1.json > /evidence/rust-codec.json'
+      - name: Qualify Native database TLS across PostgreSQL, MySQL and MariaDB
+        timeout-minutes: 10
+        env:
+          TLS_TEST_PROJECT: dw-native-tls-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          TLS_TEST_ROOT: ${{ runner.temp }}/dw-server-tls-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/test_database_tls_cleanup.py
+          bash scripts/conformance/native-database-tls.sh rust-target/debug/durable-workflow-server \
+            | tee fixture-evidence/native-database-tls.jsonl
+      - name: Retire Native database TLS fixtures
+        if: always()
+        env:
+          TLS_TEST_PROJECT: dw-native-tls-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          TLS_TEST_ROOT: ${{ runner.temp }}/dw-server-tls-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+        run: |
+          docker rm -f "$TLS_TEST_PROJECT-native" "$TLS_TEST_PROJECT-certificates" "$TLS_TEST_PROJECT-probe" >/dev/null 2>&1 || true
+          docker ps -aq --filter "label=com.docker.compose.project=$TLS_TEST_PROJECT" | xargs -r docker rm -f >/dev/null 2>&1 || true
+          docker network ls -q --filter "label=com.docker.compose.project=$TLS_TEST_PROJECT" | xargs -r docker network rm >/dev/null 2>&1 || true
+          docker volume ls -q --filter "label=com.docker.compose.project=$TLS_TEST_PROJECT" | xargs -r docker volume rm -f >/dev/null 2>&1 || true
+          bash scripts/ci/cleanup-database-tls.sh
+      - name: Summarize native test evidence
+        if: always()
+        env:
+          FIXTURE_JOB_OUTCOME: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          mkdir -p fixture-evidence fixture-summary
+          node scripts/ci/shared-server-fixtures/artifact-summary.mjs fixture-evidence fixture-summary
+      - name: Retain native test summary
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: shared-server-fixtures-native-tests
+          path: fixture-summary
+          retention-days: 1
+          if-no-files-found: error
+      - name: Remove current workspace outputs before caching dependencies
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.native_cargo.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          mkdir -p cargo-home rust-target
+          docker run --rm --init --user="$(id -u):$(id -g)" --network=none --cpus=2 --memory=2g --memory-swap=2g \
+            -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
+            -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -v "$PWD/rust-target:/target" -w /source \
+            "${NATIVE_RUST_IMAGE}" cargo clean --locked --offline --package durable-workflow-server
+      - name: Save native Cargo dependencies from successful main native tests
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.native_cargo.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            cargo-home/registry
+            cargo-home/git
+            rust-target
+          key: native-cargo-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.NATIVE_RUST_IMAGE }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
+
+  # The one Shared Server fixtures result. It always runs, including after a
+  # failure or cancellation, and passes only when every fixture job passed, or
+  # when no fixture input changed and every fixture job was skipped for that
+  # reason.
+  result:
+    name: Shared Server fixtures result
+    needs:
+      - changes
+      - native-debug-build
+      - native-postgres-test-build
+      - mysql-native-execution
+      - mysql-logical-backup
+      - postgres-native-execution
+      - native-tests
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          sparse-checkout: |
+            scripts/ci/shared-server-fixtures/aggregate.sh
+            scripts/ci/shared-server-fixtures/aggregate.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Require every fixture job to pass, or every one to be skipped for unchanged inputs
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: bash scripts/ci/shared-server-fixtures/aggregate.sh
+      # Only after the result passed. An upload failure only means the queue
+      # runs the fixtures again.
+      - name: Write the tested-merge marker
+        if: ${{ success() && github.event_name == 'pull_request' && needs.changes.outputs.marker != '' }}
+        env:
+          MARKER: ${{ needs.changes.outputs.marker }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/tested-merge"
+          printf '%s\n' "$MARKER" > "$RUNNER_TEMP/tested-merge/marker.txt"
+      - name: Record that this exact merge passed
+        if: ${{ success() && github.event_name == 'pull_request' && needs.changes.outputs.marker != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ${{ needs.changes.outputs.marker }}
+          path: ${{ runner.temp }}/tested-merge/marker.txt
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true

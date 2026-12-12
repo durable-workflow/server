@@ -157,6 +157,64 @@ class DockerWorkflowIsolationPolicyTest(unittest.TestCase):
 
         self.assertEqual(0, result.returncode, result.stderr)
 
+    def job_resource_workflow(self, command: str) -> str:
+        return """
+            jobs:
+              smoke:
+                env:
+                  RESOURCE_SCOPE: smoke-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+                steps:
+                  - run: |
+                      runtime_network="$RESOURCE_SCOPE-runtime"
+                      runner="$RESOURCE_SCOPE-runner"
+                      docker network create "$RESOURCE_SCOPE"
+                      docker network create "$runtime_network"
+                      docker run -d --name "$RESOURCE_SCOPE-db" --network "$RESOURCE_SCOPE" image
+                      docker run -d --name "$runner" --network "$RESOURCE_SCOPE" --entrypoint sleep image infinity
+                      COMMAND
+                  - if: always()
+                    run: |
+                      docker rm -f "$RESOURCE_SCOPE-runner" "$RESOURCE_SCOPE-db" || true
+                      docker network rm "$RESOURCE_SCOPE-runtime" "$RESOURCE_SCOPE" || true
+        """.replace("COMMAND", command)
+
+    def test_accepts_job_scoped_network_connect_and_literal_exec(self) -> None:
+        # Server #1721: the PostgreSQL native tests join a second job network
+        # and run a literal quoted-heredoc script in their own runner.
+        for command in (
+            'docker network connect --alias db-runtime "$runtime_network" "$RESOURCE_SCOPE-db"',
+            'docker network connect "$runtime_network" "$runner"',
+            'docker exec -e "ADDRESS=$address" -i "$runner" bash -s <<\'SCRIPT\'\n'
+            '                      echo "$ADDRESS"\n'
+            '                      SCRIPT',
+        ):
+            with self.subTest(command=command):
+                result = self.run_policy(self.job_resource_workflow(command))
+                self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_rejects_network_connect_or_exec_beyond_job_resources(self) -> None:
+        for command in (
+            # Another job's or a fixed container or network.
+            'docker network connect "$runtime_network" shared-database',
+            'docker network connect bridge "$runner"',
+            'docker network connect "$runtime_network" "$OTHER_CONTAINER"',
+            'docker exec -e "ADDRESS=$address" shared-database bash -s',
+            'docker exec -i "$OTHER_CONTAINER" bash -s',
+            # A dynamic alias, program or argument, or an unmodeled option.
+            'docker network connect --alias "$alias" "$runtime_network" "$runner"',
+            'docker network connect --ip 10.0.0.9 "$runtime_network" "$runner"',
+            'docker exec -i "$runner" "$program"',
+            'docker exec -i "$runner" bash -c "$script"',
+            'docker exec -i "$runner" bash "$(helper)"',
+            'docker exec --privileged "$runner" bash -s',
+            'docker exec -u 0 "$runner" bash -s',
+            'docker exec -i "$runner"',
+        ):
+            with self.subTest(command=command):
+                result = self.run_policy(self.job_resource_workflow(command))
+                self.assertNotEqual(0, result.returncode, command)
+                self.assertIn("unclassified command docker", result.stderr)
+
     def test_rejects_unscoped_compose_commands(self) -> None:
         result = self.run_policy(
             """

@@ -6,7 +6,7 @@ not qualify full-server compile cost, customer performance or a speedup.
 
 Measured Rust sources/lockfile: `4996bb2381ff7155fe74c8a21c1f0c8eff922466`.
 Linux amd64 uses the pinned Rust 1.99.0 image in
-[`server-parity.yml`](../.github/workflows/server-parity.yml), with formatting
+[`shared-server-fixtures.yml`](../../.github/workflows/shared-server-fixtures.yml), with formatting
 and Clippy components in a disposable derived image. Limits are two CPUs,
 two GiB RAM without extra swap, two Cargo jobs and disabled development/test
 debug information. Dependencies are downloaded before measurement; commands

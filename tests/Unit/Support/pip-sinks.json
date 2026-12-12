@@ -370,19 +370,6 @@
       ]
     },
     {
-      "path": "scripts/conformance/server-parity/published-sdk-patch/identity.mjs",
-      "line": "assert.ok(installed, 'published Python SDK in the actual pip install report');",
-      "count": 1,
-      "confinement": "Assertion text about pip's install report; not a command.",
-      "guards": [
-        {
-          "type": "assertion-message",
-          "line": null,
-          "distance": null
-        }
-      ]
-    },
-    {
       "path": "scripts/conformance/signals-queries-published-artifacts.sh",
       "line": "\"-m\",",
       "count": 1,
