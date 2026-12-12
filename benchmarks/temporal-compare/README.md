@@ -83,6 +83,27 @@ plan and region, and both hosts' CPU model, memory, OS, kernel and Docker
 version, plus every idle check. `summary.md` is the job summary table. Rep
 files and container logs sit next to them.
 
+Target CPU during each rep (#1683): from the time the workers start until
+teardown, a small read-only container on the target writes one line a second.
+Each line holds the host's `/proc/stat` CPU counters, the run queue and every
+container's cgroup CPU time. The race and its database share the target, so
+this one sampler covers both. Each rep keeps only the intervals wholly inside
+its race window, in `target_cpu`. Each system's `summary.target_cpu` gives the
+median, p95 and time-weighted mean of the user, system, idle, iowait and
+steal fractions, the run queue, and each container's share of the target
+CPU, including the sampler's own share. The raw lines are in
+`cpu/<race>-<slot>-<system>-target.log`. `summary.md` has a row per cell, and
+compares the Native MySQL five-step idle median with the 30% that
+per-instance locking needs (`docs/design/writer-lock-narrowing.md`).
+
+For each Native MySQL slot, the harness also resets
+`performance_schema.events_statements_summary_by_digest` after the warmup.
+After the last rep it records `mysql_statements`: the top statements by total
+latency, with calls, lock time and rows examined, and the deltas of InnoDB
+row-lock waits and fsync counters. This uses MySQL 8.0's default
+`performance_schema` and changes no setting or schema. If any of these
+diagnostics is unavailable, the rep is still kept.
+
 ## Run it on Vultr
 
 The `Temporal Compare` workflow
