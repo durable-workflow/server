@@ -718,27 +718,43 @@ esac
                 else:
                     self.assertEqual(len(commands), 1)
 
-    def test_chart_app_version_is_separate_from_the_frozen_php_release(self) -> None:
+    def test_source_release_names_only_the_chart_and_its_native_image(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             record = Path(temporary) / "source-release.json"
             base = {
-                "schema": "durable-workflow.server.source-release/v1",
-                "server": {"version": "2.11.8"},
-                "helm_chart": {"version": "1.0.0"},
+                "schema": "durable-workflow.server.source-release/v2",
+                "helm_chart": {"version": "6.0.0", "app_version": "3.53.0"},
             }
             record.write_text(json.dumps(base))
             self.assertEqual(
-                RELEASE.source_release_metadata(record)["chart_app_version"], "2.11.8"
+                RELEASE.source_release_metadata(record),
+                {"chart_version": "6.0.0", "chart_app_version": "3.53.0"},
             )
-            base["helm_chart"]["app_version"] = "3.0.1"
-            record.write_text(json.dumps(base))
-            metadata = RELEASE.source_release_metadata(record)
-            self.assertEqual(metadata["server_version"], "2.11.8")
-            self.assertEqual(metadata["chart_app_version"], "3.0.1")
-            base["helm_chart"]["app_version"] = "latest"
-            record.write_text(json.dumps(base))
-            with self.assertRaisesRegex(RELEASE.ReleaseError, "app_version is not SemVer"):
-                RELEASE.source_release_metadata(record)
+
+            def refused(document: dict, message: str) -> None:
+                record.write_text(json.dumps(document))
+                with self.assertRaisesRegex(RELEASE.ReleaseError, message):
+                    RELEASE.source_release_metadata(record)
+
+            # Server #1727 retired the frozen PHP server.version.
+            refused(
+                {**base, "schema": "durable-workflow.server.source-release/v1",
+                 "server": {"version": "2.11.8"}},
+                "retired schema",
+            )
+            refused({**base, "server": {"version": "2.11.8"}}, "unexpected field.*server")
+            # app_version no longer falls back to a PHP release.
+            refused(
+                {**base, "helm_chart": {"version": "6.0.0"}}, "manifest is invalid"
+            )
+            refused(
+                {**base, "helm_chart": {"version": "6.0.0", "app_version": "latest"}},
+                "app_version is not SemVer",
+            )
+            refused(
+                {**base, "helm_chart": {"version": "6", "app_version": "3.53.0"}},
+                "chart version is not SemVer",
+            )
 
     def test_public_install_and_source_smoke_share_the_fixture_manifest(self) -> None:
         fixture = "scripts/helm-chart-kind-fixtures.yaml"

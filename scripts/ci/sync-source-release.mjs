@@ -6,10 +6,14 @@ import {fileURLToPath} from 'node:url';
 
 const scriptPath = fileURLToPath(import.meta.url);
 const defaultRepositoryRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
-const schema = 'durable-workflow.server.source-release/v1';
+const schema = 'durable-workflow.server.source-release/v2';
+// v1 also carried server.version, the frozen PHP 2.x release that the raw
+// Kubernetes manifests and PHP Compose files followed. Server #1727 removed
+// those files, so v2 holds only the Helm chart and the native image it packages.
+const retiredSchema = 'durable-workflow.server.source-release/v1';
 const prerelease = String.raw`(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-(?:alpha|beta|rc)\.(?:0|[1-9]\d*)`;
 const stableVersion = String.raw`(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)`;
-const serverVersion = String.raw`(?:${prerelease}|${stableVersion})`;
+const version = String.raw`(?:${prerelease}|${stableVersion})`;
 const remediation = 'node scripts/ci/sync-source-release.mjs --write';
 
 function fail(message) {
@@ -39,25 +43,22 @@ export async function sourceRelease(repositoryRoot = defaultRepositoryRoot) {
     fail(`resources/release/source-release.json is not valid JSON: ${error.message}`);
   }
   object(record, 'source release');
+  if (record.schema === retiredSchema) {
+    fail(`source release schema ${retiredSchema} carried the retired PHP server.version; use ${schema} with helm_chart only`);
+  }
   if (record.schema !== schema) {
     fail(`source release schema must be ${schema}`);
   }
+  const unexpected = Object.keys(record).filter((key) => !['schema', 'helm_chart'].includes(key));
+  if (unexpected.length > 0) {
+    fail(`source release has unexpected field(s): ${unexpected.join(', ')}; server.version was retired with the PHP 2.x Server`);
+  }
 
-  const server = exact(
-    object(record.server, 'source release server').version,
-    serverVersion,
-    'source release server.version',
-  );
   const chart = object(record.helm_chart, 'source release helm_chart');
   return {
-    serverVersion: server,
-    chartVersion: exact(chart.version, serverVersion, 'source release helm_chart.version'),
-    // The Server image the Helm chart packages. Chart 1.x packages the native
-    // Server while server.version stays the frozen PHP release, so the two
-    // differ. Older records without the field package server.version.
-    chartAppVersion: chart.app_version === undefined
-      ? server
-      : exact(chart.app_version, serverVersion, 'source release helm_chart.app_version'),
+    chartVersion: exact(chart.version, version, 'source release helm_chart.version'),
+    // The native Server image the Helm chart packages.
+    chartAppVersion: exact(chart.app_version, version, 'source release helm_chart.app_version'),
   };
 }
 
@@ -74,109 +75,12 @@ function replaceExactly(source, pattern, replacement, expectedCount, path, label
 }
 
 const consumers = [
-  ...[
-    ['docker-compose.small-cluster.yml', 1],
-    ['docker-compose.memo-rolling.yml', 2],
-  ].map(([path, count]) => ({
-    path,
-    render(source, release) {
-      return replaceExactly(
-        source,
-        new RegExp(`(APP_VERSION:\\s*["']?\\$\\{APP_VERSION:-)${serverVersion}(\\}["']?)`, 'g'),
-        (_match, prefix, suffix) => `${prefix}${release.serverVersion}${suffix}`,
-        count,
-        path,
-        'generated APP_VERSION default',
-      );
-    },
-  })),
-  ...[
-    ['docker-compose.php.yml', 2],
-    ['docker-compose.dedicated-matching.yml', 2],
-  ].map(([path, count]) => ({
-    path,
-    render(source, release) {
-      return replaceExactly(
-        source,
-        new RegExp(`(DW_SERVER_TAG:-)${serverVersion}`, 'g'),
-        (_match, prefix) => `${prefix}${release.serverVersion}`,
-        count,
-        path,
-        'published Server image default',
-      );
-    },
-  })),
-  ...[
-    'k8s/migration-job.yaml',
-    'k8s/scheduler-cronjob.yaml',
-    'k8s/server-deployment.yaml',
-    'k8s/worker-deployment.yaml',
-  ].map((path) => ({
-    path,
-    render(source, release) {
-      return replaceExactly(
-        source,
-        new RegExp(`(durableworkflow/server:)${serverVersion}`, 'g'),
-        (_match, prefix) => `${prefix}${release.serverVersion}`,
-        1,
-        path,
-        'Kubernetes Server image',
-      );
-    },
-  })),
-  {
-    path: 'k8s/secret.yaml',
-    render(source, release) {
-      return replaceExactly(
-        source,
-        new RegExp(`(APP_VERSION:\\s*["'])${serverVersion}(["'])`),
-        (_match, prefix, suffix) => `${prefix}${release.serverVersion}${suffix}`,
-        1,
-        this.path,
-        'Kubernetes application version',
-      );
-    },
-  },
-  {
-    path: 'k8s/README.md',
-    render(source, release) {
-      let rendered = replaceExactly(
-        source,
-        new RegExp(`(durableworkflow/server:)${serverVersion}`, 'g'),
-        (_match, prefix) => `${prefix}${release.serverVersion}`,
-        4,
-        this.path,
-        'documented Docker Hub Server image',
-      );
-      return replaceExactly(
-        rendered,
-        new RegExp(`(ghcr\\.io/durable-workflow/server:)${serverVersion}`),
-        (_match, prefix) => `${prefix}${release.serverVersion}`,
-        1,
-        this.path,
-        'documented GHCR Server image',
-      );
-    },
-  },
-  {
-    path: 'scripts/k8s-kind-smoke.sh',
-    render(source, release) {
-      return replaceExactly(
-        source,
-        new RegExp(`(manifest_image="durableworkflow/server:)${serverVersion}(")`),
-        (_match, prefix, suffix) => `${prefix}${release.serverVersion}${suffix}`,
-        1,
-        this.path,
-        'kind smoke manifest image',
-      );
-    },
-  },
   {
     path: 'k8s/helm/durable-workflow/Chart.yaml',
     render(source, release) {
       let rendered = replaceExactly(
         source,
-        new RegExp(`^(version:\\s*)${serverVersion}\\s*$`, 'm'),
+        new RegExp(`^(version:\\s*)${version}\\s*$`, 'm'),
         (_match, prefix) => `${prefix}${release.chartVersion}`,
         1,
         this.path,
@@ -184,7 +88,7 @@ const consumers = [
       );
       rendered = replaceExactly(
         rendered,
-        new RegExp(`^(appVersion:\\s*["'])${serverVersion}(["']\\s*)$`, 'm'),
+        new RegExp(`^(appVersion:\\s*["'])${version}(["']\\s*)$`, 'm'),
         (_match, prefix, suffix) => `${prefix}${release.chartAppVersion}${suffix}`,
         1,
         this.path,
@@ -192,7 +96,7 @@ const consumers = [
       );
       return replaceExactly(
         rendered,
-        new RegExp(`^(  dev\\.durable-workflow\\.image-reference:\\s*["']docker\\.io/durableworkflow/server:)${serverVersion}(["']\\s*)$`, 'm'),
+        new RegExp(`^(  dev\\.durable-workflow\\.image-reference:\\s*["']docker\\.io/durableworkflow/server:)${version}(["']\\s*)$`, 'm'),
         (_match, prefix, suffix) => `${prefix}${release.chartAppVersion}${suffix}`,
         1,
         this.path,
@@ -202,15 +106,15 @@ const consumers = [
   },
   // The chart default and its README name the image the chart packages.
   ...[
-    ['k8s/helm/durable-workflow/values.yaml', 'chartAppVersion'],
-    ['k8s/helm/durable-workflow/README.md', 'chartAppVersion'],
-  ].map(([path, version]) => ({
+    'k8s/helm/durable-workflow/values.yaml',
+    'k8s/helm/durable-workflow/README.md',
+  ].map((path) => ({
     path,
     render(source, release) {
       return replaceExactly(
         source,
-        new RegExp(String.raw`^( {2}tag:\s*["'])${serverVersion}(["']\s*)$`, 'gm'),
-        (_match, prefix, suffix) => `${prefix}${release[version]}${suffix}`,
+        new RegExp(String.raw`^( {2}tag:\s*["'])${version}(["']\s*)$`, 'gm'),
+        (_match, prefix, suffix) => `${prefix}${release.chartAppVersion}${suffix}`,
         1,
         path,
         'generated image tag',
@@ -263,18 +167,18 @@ async function synchronize(repositoryRoot, write) {
       await writeFile(resolve(repositoryRoot, path), rendered.get(path));
     }
     process.stdout.write(
-      `Synchronized ${stale.length} source release consumer(s) for Server ${release.serverVersion} and Helm chart ${release.chartVersion}.\n`,
+      `Synchronized ${stale.length} source release consumer(s) for Helm chart ${release.chartVersion} and Server ${release.chartAppVersion}.\n`,
     );
     return;
   }
   process.stdout.write(
-    `Server ${release.serverVersion} and Helm chart ${release.chartVersion} source release consumers are synchronized.\n`,
+    `Helm chart ${release.chartVersion} and Server ${release.chartAppVersion} source release consumers are synchronized.\n`,
   );
 }
 
 function usage() {
   process.stderr.write(
-    'Usage: node scripts/ci/sync-source-release.mjs (--check | --write | --print <server-version|chart-version|chart-app-version>) [--root <repository>]\n',
+    'Usage: node scripts/ci/sync-source-release.mjs (--check | --write | --print <chart-version|chart-app-version>) [--root <repository>]\n',
   );
 }
 
@@ -303,7 +207,6 @@ async function main() {
   if (args.length === 2 && args[0] === '--print') {
     const release = await sourceRelease(repositoryRoot);
     const fields = {
-      'server-version': release.serverVersion,
       'chart-version': release.chartVersion,
       'chart-app-version': release.chartAppVersion,
     };

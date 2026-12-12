@@ -35,14 +35,15 @@ For a local repeat of the historical PHP probes, set
 
 ## Decision
 
-Promote Helm from "support-led" to a self-serve contract that is layered on
-the existing raw-Kubernetes contract.
+Promote Helm from "support-led" to the self-serve Kubernetes contract. It is
+the only supported Kubernetes path.
 
 The chart runs only the native 3.x Server. Chart 6.0.0 removed the PHP 2.x
 runtime (`runtime: php`) with its worker, singleton scheduler, bootstrap Job
 and Redis, and refuses `runtime: php` at render time
 ([server#1721](https://github.com/durable-workflow/server/issues/1721)). The
-raw PHP manifests at [`k8s/`](../k8s/) are a separate, frozen path.
+raw PHP 2.x manifests that used to sit in `k8s/` were removed
+([server#1727](https://github.com/durable-workflow/server/issues/1727)).
 
 The Helm shape:
 
@@ -66,7 +67,7 @@ The Helm shape:
 Active/active multi-region, hands-free regional failover, duplicate
 scheduler runners as a steady-state topology, and provider-specific
 managed-Kubernetes validation remain support-led — the same boundary that
-applies to the raw-manifest contract. Helm is a packaging and rollout
+applies to the single-region HA contract. Helm is a packaging and rollout
 contract, not a new engine topology.
 
 ## Rationale
@@ -80,8 +81,8 @@ Three observations make a narrow self-serve Helm contract possible:
    The chart's job is to ensure those rendered workloads keep matching the
    contract; nothing in the chart relaxes any engine guarantee.
 
-2. **External persistence is already the contract.** The raw manifests have
-   never bundled a database; the chart inherits that. This avoids the
+2. **External persistence is already the contract.** The Server has never
+   bundled a production database; the chart inherits that. This avoids the
    common Helm-chart pitfall of shipping a "convenient" embedded database
    that becomes load-bearing in production and can't be rolled forward
    safely.
@@ -202,7 +203,7 @@ supported for chart development and air-gapped review.
 A deployment claiming the self-serve Helm contract MUST extend its
 recovery packet (per the
 [Operator Operating Envelope](https://durable-workflow.github.io/docs/2.0/operator-operating-envelope))
-with two pieces of evidence on top of the raw-manifest packet:
+with two pieces of evidence on top of the single-region packet:
 
 * the **chart version + values revision** that produced the running
   manifests (`helm get values <release> --revision <n>`), so a recovery
@@ -219,7 +220,7 @@ Envelope publishes.
 
 ## Boundary against unsupported claims
 
-The Helm contract is the same boundary as the raw-manifest contract,
+The Helm contract is the same boundary as the single-region HA contract,
 narrowed to the rollout/packaging surface the chart owns. The following
 remain outside it and continue to require a support-led design pass:
 

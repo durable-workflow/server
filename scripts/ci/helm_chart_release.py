@@ -127,29 +127,40 @@ def chart_metadata(chart_path: Path = DEFAULT_CHART_PATH) -> dict[str, Any]:
     }
 
 
+SOURCE_RELEASE_SCHEMA = "durable-workflow.server.source-release/v2"
+# v1 also carried server.version, the frozen PHP 2.x release (Server #1727).
+RETIRED_SOURCE_RELEASE_SCHEMA = "durable-workflow.server.source-release/v1"
+
+
 def source_release_metadata(
     record_path: Path = DEFAULT_SOURCE_RELEASE_PATH,
 ) -> dict[str, str]:
     try:
         record = json.loads(record_path.read_text())
         schema = record["schema"]
-        server_version = record["server"]["version"]
-        chart_version = record["helm_chart"]["version"]
-        # The Server image the chart packages. Chart 1.x packages the native
-        # Server while server.version stays the frozen PHP release.
-        chart_app_version = record["helm_chart"].get("app_version", server_version)
+        chart = record["helm_chart"]
+        chart_version = chart["version"]
+        # The native Server image the chart packages.
+        chart_app_version = chart["app_version"]
+        unexpected = sorted(set(record) - {"schema", "helm_chart"})
     except (OSError, json.JSONDecodeError, KeyError, TypeError, AttributeError) as error:
         raise ReleaseError(f"source release manifest is invalid: {error}") from error
-    if schema != "durable-workflow.server.source-release/v1":
+    if schema == RETIRED_SOURCE_RELEASE_SCHEMA:
+        raise ReleaseError(
+            f"source release manifest uses retired schema {schema}, which carried the "
+            f"PHP 2.x server.version; use {SOURCE_RELEASE_SCHEMA}"
+        )
+    if schema != SOURCE_RELEASE_SCHEMA:
         raise ReleaseError(f"source release manifest uses unsupported schema {schema}")
-    if not isinstance(server_version, str) or SEMVER_PATTERN.fullmatch(server_version) is None:
-        raise ReleaseError("source release Server version is not SemVer")
+    if unexpected:
+        raise ReleaseError(
+            "source release manifest has unexpected field(s): " + ", ".join(unexpected)
+        )
     if not isinstance(chart_version, str) or SEMVER_PATTERN.fullmatch(chart_version) is None:
         raise ReleaseError("source release Helm chart version is not SemVer")
     if not isinstance(chart_app_version, str) or SEMVER_PATTERN.fullmatch(chart_app_version) is None:
         raise ReleaseError("source release Helm chart app_version is not SemVer")
     return {
-        "server_version": server_version,
         "chart_version": chart_version,
         "chart_app_version": chart_app_version,
     }
