@@ -402,6 +402,7 @@ where
         failure: Value,
         blob: String,
         limit: Option<super::memo_limits::Exceeded>,
+        causes: Option<super::failure_causes::Causes>,
     ) -> Result<Value> {
         // An oversized result is still answered as the completion it was.
         let reported = if limit.is_some() { "completed" } else { "failed" };
@@ -456,6 +457,9 @@ where
             return Err(refuse(StatusCode::CONFLICT, "stale_attempt"));
         }
         super::activity_deadlines::fence::<DB>(&activity)?;
+        if causes.is_some() {
+            self.admit_cause_readers(&mut tx, &run, task_id, attempt_id).await?;
+        }
         let metadata = super::selections::activity_metadata(DB::optional_document_row(
             &activity,
             "parallel_group_path",
@@ -633,5 +637,48 @@ where
         Ok(
             json!({"task_id":task_id,"activity_attempt_id":attempt_id,"outcome":"failed","recorded":true,"reason":null,"next_task_id":retry_task}),
         )
+    }
+}
+
+store_methods! {
+    /// Server #1477: before a report's cause chain may be retained, every
+    /// live worker that can claim the run's workflow tasks must have
+    /// registered as a cause reader, and at least one must be live. The
+    /// registrations are server-owned state; the report asserts nothing about
+    /// its readers. A refusal writes nothing, so the worker may report the
+    /// same failure again without the list.
+    pub(super) async fn admit_cause_readers(
+        &self, tx: &mut super::transaction::Transaction<'_, DB>, run: &DB::Row, task_id: &str, attempt_id: &str,
+    ) -> Result<()> {
+        let cutoff = now() - chrono::Duration::seconds(self.worker_stale_after_seconds);
+        let workflow_type = DB::string(run, "workflow_type")?;
+        let rows = Self::query("SELECT supported_workflow_types,capabilities FROM workflow_worker_registrations
+            WHERE namespace=$1 AND task_queue=$2 AND status='active' AND last_heartbeat_at >= $3")
+            .bind(DB::string(run, "namespace")?).bind(DB::string(run, "queue")?).bind(DB::bind_time(cutoff))
+            .fetch_all(&mut **tx).await?;
+        let mut readers = 0;
+        for row in &rows {
+            let claims_run = DB::optional_document_row(row, "supported_workflow_types")?
+                .as_ref().and_then(Value::as_array)
+                .is_some_and(|types| types.iter().any(|kind| kind.as_str() == Some(&workflow_type)));
+            if !claims_run {
+                continue;
+            }
+            if !super::failure_causes::declares_reader(&DB::optional_document_row(row, "capabilities")?) {
+                readers = 0;
+                break;
+            }
+            readers += 1;
+        }
+        if readers > 0 {
+            return Ok(());
+        }
+        Err(super::RuntimeError::Protocol {
+            status: StatusCode::CONFLICT,
+            response: json!({"task_id":task_id,"activity_attempt_id":attempt_id,"outcome":"failed","recorded":false,
+                "reason":super::failure_causes::READER_UNAVAILABLE,"next_task_id":null,
+                "message":"No qualified cause reader can claim this workflow run. Report the failure again without causes.",
+                "protocol_version":super::WORKER_PROTOCOL_VERSION,"server_capabilities":super::store::capabilities()}),
+        })
     }
 }

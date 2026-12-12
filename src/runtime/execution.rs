@@ -467,6 +467,25 @@ impl Runtime {
             Storage::MySql(store) => store.workflow_turn_mode,
         }
     }
+    /// Server #1477: admit the v1 cause chain on remote activity failure
+    /// reports. Off by default; reader restrictions on any retained chain
+    /// apply whether or not new chains are admitted.
+    pub fn with_activity_failure_causes(mut self, enabled: bool) -> Self {
+        let storage = match &*self.storage {
+            Storage::Sqlite(store) => Storage::Sqlite(store.with_activity_failure_causes(enabled)),
+            Storage::Postgres(store) => Storage::Postgres(store.with_activity_failure_causes(enabled)),
+            Storage::MySql(store) => Storage::MySql(store.with_activity_failure_causes(enabled)),
+        };
+        self.storage = Arc::new(storage);
+        self
+    }
+    pub(super) fn activity_failure_causes_enabled(&self) -> bool {
+        match &*self.storage {
+            Storage::Sqlite(store) => store.activity_failure_causes,
+            Storage::Postgres(store) => store.activity_failure_causes,
+            Storage::MySql(store) => store.activity_failure_causes,
+        }
+    }
     /// Allow new ordered waits on workflow tasks claimed by this runtime.
     /// Existing marked waits remain replayable with the setting disabled.
     pub fn with_ordered_condition_wait_authoring(mut self, enabled: bool) -> Self {
@@ -2778,9 +2797,9 @@ impl Runtime {
                 super::activity_failures::structural_failure(&exceeded, self.signal_codec.clone()).await?;
             let limit = Some(exceeded);
             return match &*self.storage {
-                Storage::Sqlite(store) => store.fail_activity(task_id, body, failure, blob, limit).await,
-                Storage::Postgres(store) => store.fail_activity(task_id, body, failure, blob, limit).await,
-                Storage::MySql(store) => store.fail_activity(task_id, body, failure, blob, limit).await,
+                Storage::Sqlite(store) => store.fail_activity(task_id, body, failure, blob, limit, None).await,
+                Storage::Postgres(store) => store.fail_activity(task_id, body, failure, blob, limit, None).await,
+                Storage::MySql(store) => store.fail_activity(task_id, body, failure, blob, limit, None).await,
             };
         }
         let polling = super::carried_polls::Config { protocol: Some(protocol), pages: self.history_pages(), default_wait: self.worker_poll_wait() };
@@ -2905,13 +2924,23 @@ impl Runtime {
     delegate!(open_cancellation_scope(task_id: &str, body: Value, protocol: &str) -> Result<(axum::http::StatusCode, Value)>);
     delegate!(prepare_cancellation_scope(task_id: &str, body: Value, protocol: &str) -> Result<(axum::http::StatusCode, Value)>);
     delegate!(deliver_cancellation_scope(task_id: &str, body: Value, protocol: &str) -> Result<(axum::http::StatusCode, Value)>);
-    pub(crate) async fn fail_activity(&self, task_id: &str, body: Value) -> Result<Value> {
+    /// `POST /worker/activity-tasks/{taskId}/fail`. With cause admission on,
+    /// `raw` must not repeat a member, and after the ordinary validation the
+    /// cause list is admitted before anything durable is read or written
+    /// (Server #1477). With it off, a supplied list is ignored as
+    /// published Native ignored it.
+    pub(crate) async fn fail_activity(&self, task_id: &str, body: Value, raw: &[u8]) -> Result<Value> {
+        let strict = self.activity_failure_causes_enabled();
+        if strict {
+            super::failure_causes::refuse_duplicate_members(raw)?;
+        }
         let (failure, blob) =
             super::activity_failures::prepare_failure(&body, self.signal_codec.clone()).await?;
+        let causes = if strict { super::failure_causes::from_report(&body)? } else { None };
         match &*self.storage {
-            Storage::Sqlite(store) => store.fail_activity(task_id, body, failure, blob, None).await,
-            Storage::Postgres(store) => store.fail_activity(task_id, body, failure, blob, None).await,
-            Storage::MySql(store) => store.fail_activity(task_id, body, failure, blob, None).await,
+            Storage::Sqlite(store) => store.fail_activity(task_id, body, failure, blob, None, causes).await,
+            Storage::Postgres(store) => store.fail_activity(task_id, body, failure, blob, None, causes).await,
+            Storage::MySql(store) => store.fail_activity(task_id, body, failure, blob, None, causes).await,
         }
     }
 }

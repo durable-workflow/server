@@ -52,6 +52,68 @@ covers the published fields and cross-SDK classification.
 - Advertise `worker_protocol.server_capabilities.activity_failure_cause_chain` on cluster discovery and the matching worker `server_capabilities` responses, with this value `{"version":1,"max_causes":8,"max_encoded_bytes":16384,"max_type_bytes":128,"max_message_bytes":2048}`. Absent or unsupported discovery makes the producer use the existing v1 report. Preserve the meaning of histories without causes.
 - Intake discovery alone is insufficient for a mixed queue. Enable authoring only after a qualified reader capability can protect the first retained cause-bearing event and every subsequent eligible claim or history page, including carried claims and workers already registered. Restore that requirement on import. A live import or offline replay target must demonstrably preserve causes or refuse before execution. An unknown marker in an already-accepted bundle cannot by itself enforce that on deployed readers. Qualify a history-level admission mechanism before emitting or handing off cause-bearing bundles.
 
+## Native admission
+
+Native admits the v1 list only on `POST /api/worker/activity-tasks/{task_id}/fail`
+and only when cause admission is enabled. It is off by default. Discovery and
+the operator setting are published separately, after retention, reader
+restrictions and the portable export exist. With admission off, Native keeps
+the published behavior above: it accepts the report and ignores the list.
+
+With admission on, Native checks the report in this order before it reads or
+writes any durable state for the attempt:
+
+1. The exact request body must not repeat an object member anywhere. Member
+   names are compared after unescaping, so `"type"` and `"\u0074ype"` are the
+   same member. A parser that keeps the last member cannot change what is
+   admitted.
+2. The report passes the existing failure validation.
+3. `failure.causes` is admitted when it is absent or `null`. Otherwise it must
+   be a JSON array of one to eight entries. Each entry has exactly the
+   members `type` and `message`. Both are JSON strings that are not empty or
+   only whitespace, using the whitespace set the top-level `message` uses. They
+   contain no U+0000, and are at most 128 and 2,048 UTF-8 bytes. An empty
+   list is refused, not dropped. The list's compact JSON encoding must be at
+   most 16,384 bytes. Native measures the decoded strings re-encoded with
+   literal non-ASCII text and solidus and only the escapes JSON requires, so
+   equivalent escapes in the report give the same value and size. Strings are
+   kept exactly. Native does not trim, truncate or normalize them.
+
+A refusal is HTTP 422 with `reason` `invalid_activity_failure_causes`, a
+`rule`, and a `path` built from indices and the protocol names `failure`,
+`causes`, `type` and `message`. The rules are `duplicate_key`, `not_a_list`,
+`empty`, `too_many`, `entry_shape`, `not_a_string`, `blank`, `nul_character`,
+`type_too_long`, `message_too_long` and `encoded_too_large`. The response has a
+fixed message per rule and `recorded: false`. It never repeats cause text or a
+caller-supplied member name.
+
+An admitted list then needs its readers. Every live worker registered on the
+run's task queue whose `supported_workflow_types` names the run's workflow
+type must have registered the flat capability
+`activity_failure_cause_chain_reader`, and at least one such worker must be
+live. Native reads these registrations from its own records inside the report's
+transaction, after the attempt and lease fences. Otherwise the report is
+refused with HTTP 409, `reason` `activity_failure_causes_reader_unavailable` and
+`recorded: false`. Nothing is written, so the worker may send the same failure
+again without the list. The top-level type, flag and retry policy keep their
+existing authority in every case.
+
+Design choices made for Native admission
+([Server #1477](https://github.com/durable-workflow/server/issues/1477)):
+
+- **Scope.** Only remote activity failure reports carry a v1 list, as agreed
+  above. A workflow-task failure report records a task fault with no
+  application exception event. `fail_workflow` keeps its published rule of
+  preserving the complete structured exception. Neither path admits, validates
+  or advertises a cause chain in v1, and neither path's behavior changes.
+- **Whitespace and U+0000.** The top-level vocabulary requires a non-blank
+  message, so a cause must not be blank either. Cause strings are otherwise
+  preserved exactly, including leading or trailing whitespace. U+0000 is refused
+  because PostgreSQL `jsonb` and several SDK string types cannot carry it.
+- **Repeated members.** With admission on, Native refuses a repeated member
+  anywhere in the report, not only inside `causes`. A member outside the list,
+  such as `non_retryable`, can still change how the list is read.
+
 ## Two-cause conformance
 
 1. Extend the existing `application_failure_with_avro_details` fixture with immediate `ledger.storage_busy` and then `ledger.connection_reset`. Put only the first nested type in the Server retry policy. The outer `ledger.limit_exceeded` report remains retryable and produces one retry. The next report sets the top-level stop flag and produces one terminal failure. Assert the ordered pairs, exact Avro bytes, original outer values and those two attempt outcomes.

@@ -3614,11 +3614,11 @@ async fn activity_status(
 async fn fail_activity(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,
-    Json(body): Json<Value>,
+    super::json_body::JsonWithBytes(body, raw): super::json_body::JsonWithBytes<Value>,
 ) -> Result<Json<Value>> {
     let attempt = body["activity_attempt_id"].clone();
     runtime
-        .fail_activity(&task_id, body)
+        .fail_activity(&task_id, body, &raw)
         .await
         .map_err(|error| activity_not_found(error, &task_id, attempt))
         .map(|body| Json(worker_response(body)))

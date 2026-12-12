@@ -92,6 +92,7 @@ mod signal_payloads;
 mod signal_with_start;
 mod external_transport;
 mod external_wait_summary;
+mod failure_causes;
 mod failure_commands;
 mod failure_describe;
 mod history_budget;
