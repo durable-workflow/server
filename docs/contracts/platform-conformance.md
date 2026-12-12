@@ -68,7 +68,9 @@ scenario definitions, with their historical runner paths. The paragraphs below
 describe those handoffs as they were. Native published-artifact evidence comes
 from `replay-published-artifacts.sh`, the `worker-versioning-rust-*` Rust and
 mixed-cohort runner, `skew-published-artifacts.sh` (which now requires
-`DW_SKEW_SERVER_URL` pointing at a running native Server),
+`DW_SKEW_SERVER_URL` pointing at a running native Server, and proves each
+fixture worker's heartbeat and leases with the registration token its
+registration returned),
 `single-region-failover-published-artifacts.sh`,
 `timeout-cleanup/` and the PHP SDK runners against a native Server.
 
