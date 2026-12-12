@@ -43,7 +43,11 @@ class DatabaseTlsCleanupTest(unittest.TestCase):
 
 
 class DatabaseTlsRunnerInputsTest(unittest.TestCase):
-    def run_fixture(self, *, mode="published", image=None, project="tls-123-2-verify"):
+    """The native runner's image mode refuses bad inputs before any resource."""
+
+    RUNNER = Path(__file__).resolve().parents[1] / "conformance" / "native-database-tls.sh"
+
+    def run_fixture(self, *, image=None, project="tls-123-2-verify", arguments=None):
         with tempfile.TemporaryDirectory() as runner:
             root = Path(runner)
             binaries = root / "bin"
@@ -52,18 +56,18 @@ class DatabaseTlsRunnerInputsTest(unittest.TestCase):
             docker = binaries / "docker"
             docker.write_text(
                 '#!/bin/sh\nprintf called > "$DOCKER_MARKER"\n'
-                'if [ "$1" = run ]; then exit 88; fi\n'
+                'case " $* " in *" up "*) exit 88 ;; esac\n'
             )
             docker.chmod(0o755)
             resources = root / "resources"
+            if arguments is None:
+                arguments = ["--image", image or "example/server@sha256:" + "a" * 64]
             result = subprocess.run(
-                ["bash", str(Path(__file__).with_name("qualify-database-tls.sh"))],
+                ["bash", str(self.RUNNER), *arguments],
                 env={
                     **os.environ,
                     "PATH": f"{binaries}:{os.environ['PATH']}",
                     "DOCKER_MARKER": str(marker),
-                    "TLS_TEST_MODE": mode,
-                    "TLS_TEST_IMAGE": image or "example/server@sha256:" + "a" * 64,
                     "TLS_TEST_PROJECT": project,
                     "TLS_TEST_ROOT": str(resources),
                     "GITHUB_ACTIONS": "true",
@@ -77,11 +81,18 @@ class DatabaseTlsRunnerInputsTest(unittest.TestCase):
             )
             return result, marker.exists(), resources.exists()
 
-    def test_unknown_mode_and_mutable_image_are_refused_before_resources(self):
-        for settings in [{"mode": "unknown"}, {"image": "example/server:latest"}]:
-            with self.subTest(settings=settings):
-                result, docker_called, resources_created = self.run_fixture(**settings)
-                self.assertEqual(result.returncode, 2)
+    def test_mutable_or_missing_image_is_refused_before_resources(self):
+        for arguments in (
+            ["--image", "example/server:latest"],
+            ["--image", "example/server@sha256:" + "a" * 63],
+            ["--image"],
+            ["--image", "example/server@sha256:" + "a" * 64, "extra"],
+            [],
+            ["--unknown"],
+        ):
+            with self.subTest(arguments=arguments):
+                result, docker_called, resources_created = self.run_fixture(arguments=arguments)
+                self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertFalse(docker_called)
                 self.assertFalse(resources_created)
 
@@ -93,7 +104,7 @@ class DatabaseTlsRunnerInputsTest(unittest.TestCase):
 
     def test_original_ci_scope_reaches_the_fixture_launcher(self):
         result, docker_called, _ = self.run_fixture()
-        self.assertEqual(result.returncode, 88)
+        self.assertEqual(result.returncode, 88, result.stderr)
         self.assertTrue(docker_called)
 
 

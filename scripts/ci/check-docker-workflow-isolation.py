@@ -1835,13 +1835,10 @@ def command_arguments_are_modeled(
             )
             for token in tokens[1:]
         )
-    if program == "php":
-        return (
-            len(tokens) == 2
-            and tokens[0] == "scripts/ci/check-worker-openapi-evolution.php"
-            and (root / tokens[0]).is_file()
-            and tokens[1] in {"$CORPUS_BASE_REF", "$OPENAPI_BASE_REF"}
-        )
+    # Server #1727: workflows no longer run PHP on the runner. The worker
+    # OpenAPI check runs in the pinned PHP CLI image through
+    # check-worker-openapi-reference.sh, so a runner-level php command is
+    # unclassified again and refused.
     if program == "git":
         while tokens[:1] == ["-C"] and len(tokens) >= 2:
             tokens = tokens[2:]

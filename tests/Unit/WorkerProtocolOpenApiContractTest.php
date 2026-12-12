@@ -582,9 +582,10 @@ class WorkerProtocolOpenApiContractTest extends TestCase
             $completion['properties']['sticky_cache']['$ref'],
         );
 
-        $localActivityCommand = collect(
+        $localActivityCommand = array_find(
             $this->spec['components']['schemas']['WorkflowCommand']['allOf'],
-        )->first(static fn (array $condition): bool => ($condition['if']['properties']['type']['const'] ?? null) === 'record_local_activity');
+            static fn (array $condition): bool => ($condition['if']['properties']['type']['const'] ?? null) === 'record_local_activity',
+        );
         $this->assertIsArray($localActivityCommand);
         $this->assertSame(
             ['activity_type', 'outcome', 'attempts'],

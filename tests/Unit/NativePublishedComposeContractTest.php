@@ -8,7 +8,6 @@ use Symfony\Component\Yaml\Yaml;
 /**
  * From 3.0.0 the published Compose file runs the native server (Server #325):
  * one long-lived process with MySQL, plus two one-shot schema services.
- * The PHP 2.x stack stays in docker-compose.php.yml.
  */
 class NativePublishedComposeContractTest extends TestCase
 {
@@ -114,14 +113,6 @@ class NativePublishedComposeContractTest extends TestCase
         $this->assertStringContainsString('/dev/tcp/127.0.0.1/8080', $test[3]);
         $this->assertStringContainsString('GET /api/ready', $test[3]);
         $this->assertSame('service_healthy', $server['depends_on']['mysql']['condition']);
-    }
-
-    public function test_php_stack_stays_available_for_published_compatibility(): void
-    {
-        $php = Yaml::parse($this->read('docker-compose.php.yml'));
-        foreach (['bootstrap', 'server', 'worker', 'scheduler', 'mysql', 'redis'] as $service) {
-            $this->assertArrayHasKey($service, $php['services']);
-        }
     }
 
     public function test_published_compose_smoke_runs_on_pull_requests_that_change_it(): void

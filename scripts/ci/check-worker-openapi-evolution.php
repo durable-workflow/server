@@ -12,7 +12,7 @@ if ($argc !== 4 || $argv[1] !== '--files') {
     throw new InvalidArgumentException('Usage: check-worker-openapi-evolution.php --files PREVIOUS CANDIDATE');
 }
 
-require_once '/app/vendor/autoload.php';
+require_once '/tools/autoload.php';
 $previousSource = file_get_contents($argv[2]);
 $candidateSource = file_get_contents($argv[3]);
 

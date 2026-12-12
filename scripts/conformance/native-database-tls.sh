@@ -1,22 +1,54 @@
 #!/usr/bin/env bash
-# Qualifies native database TLS against the same TLS-enabled PostgreSQL, MySQL
-# and MariaDB fixtures as scripts/ci/qualify-database-tls.sh, with PHP's cases:
-# a verified connection, an encrypted one, a wrong CA, a wrong hostname, a
-# missing CA, plaintext with disable, and require against a plaintext server.
-# Native's schema check reports a refused TLS connection with PHP's reason.
-# An accepted runtime reports PHP's readiness snapshot. The database side
-# confirms the transport: PostgreSQL's pg_stat_ssl, and MySQL/MariaDB accounts
-# that require TLS.
+# Qualifies native database TLS against TLS-enabled PostgreSQL, MySQL and
+# MariaDB fixtures: a verified connection, an encrypted one, a wrong CA, a
+# wrong hostname, a missing CA, plaintext with disable, and require against a
+# plaintext server. Native's schema check reports a refused TLS connection
+# with its reason; an accepted runtime reports its readiness snapshot. The
+# database side confirms the transport: PostgreSQL's pg_stat_ssl, and
+# MySQL/MariaDB accounts that require TLS.
+#
 # Usage: native-database-tls.sh NATIVE_BINARY
+#        native-database-tls.sh --image IMAGE@sha256:DIGEST
+# A binary runs in the pinned Rust runtime image (Shared Server fixtures). An
+# image runs its own durable-workflow-server entrypoint (published release
+# recovery); it must be an immutable digest, and in GitHub Actions
+# TLS_TEST_PROJECT must end with the run, attempt and job scope.
+# Certificates come from the runner's openssl, and the readiness probe runs
+# in a digest-pinned curl image.
 set -euo pipefail
 
-binary="$(realpath "${1:?Pass the native server binary.}")"
+binary=""
+image=""
+case "${1:-}" in
+    --image)
+        image="${2:-}"
+        if [[ $# -ne 2 || ! "$image" =~ ^[a-z0-9][a-z0-9./_:-]*@sha256:[0-9a-f]{64}$ ]]; then
+            echo 'Image TLS qualification requires one immutable image digest.' >&2
+            exit 2
+        fi
+        : "${TLS_TEST_PROJECT:?Set the unique qualification project.}"
+        if [[ "${GITHUB_ACTIONS:-false}" = true ]]; then
+            tls_ci_scope="${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}-${GITHUB_JOB:?}"
+            if [[ "$TLS_TEST_PROJECT" != *"-$tls_ci_scope" ]]; then
+                echo 'TLS_TEST_PROJECT must end with the original GitHub run, attempt and job scope.' >&2
+                exit 2
+            fi
+        fi
+        ;;
+    -*|'')
+        echo 'Usage: native-database-tls.sh NATIVE_BINARY | --image IMAGE@sha256:DIGEST' >&2
+        exit 2
+        ;;
+    *)
+        binary="$(realpath "$1")"
+        ;;
+esac
 repository="$(cd -- "$(dirname -- "$0")/../.." && pwd)"
-TLS_TEST_IMAGE="${TLS_TEST_IMAGE:-$(bash "$repository/scripts/ci/published-php-server-reference.sh")}"
 TLS_TEST_POSTGRES_IMAGE="${TLS_TEST_POSTGRES_IMAGE:-mirror.gcr.io/library/postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826}"
 TLS_TEST_MYSQL_IMAGE="${TLS_TEST_MYSQL_IMAGE:-mirror.gcr.io/library/mysql@sha256:62fb722c78b24245ddff1796a0fcee4a49cc5b87e0aaaf20c92d1da9e0a2497b}"
 TLS_TEST_MARIADB_IMAGE="${TLS_TEST_MARIADB_IMAGE:-mirror.gcr.io/library/mariadb@sha256:7db29378d4fdab73f8123bbc2b48905c90d1a4b00cf848b028f1e81e623257f2}"
 RUST_RUNTIME_IMAGE="${RUST_RUNTIME_IMAGE:-mirror.gcr.io/library/rust@sha256:ba81bc3eaa4422af576c0262515d96b0111a628a6ccc2c86557cf55c9a4bbee0}"
+TLS_TEST_CURL_IMAGE="${TLS_TEST_CURL_IMAGE:-mirror.gcr.io/curlimages/curl@sha256:935d9100e9ba842cdb060de42472c7ca90cfe9a7c96e4dacb55e79e560b3ff40}"
 TLS_TEST_PROJECT="${TLS_TEST_PROJECT:-server-native-tls-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-${GITHUB_JOB:-$$}}"
 tls_parent="${TLS_TEST_ROOT:-${TMPDIR:-/tmp}}"
 mkdir -p "$tls_parent"
@@ -25,7 +57,7 @@ TLS_TEST_UID="$(id -u)"
 TLS_TEST_GID="$(id -g)"
 TLS_TEST_PASSWORD="$(openssl rand -hex 24)"
 TLS_TEST_ROOT_PASSWORD="$(openssl rand -hex 24)"
-export TLS_TEST_PROJECT TLS_TEST_ROOT TLS_TEST_IMAGE TLS_TEST_UID TLS_TEST_GID TLS_TEST_PASSWORD \
+export TLS_TEST_PROJECT TLS_TEST_ROOT TLS_TEST_UID TLS_TEST_GID TLS_TEST_PASSWORD \
     TLS_TEST_ROOT_PASSWORD TLS_TEST_POSTGRES_IMAGE TLS_TEST_MYSQL_IMAGE TLS_TEST_MARIADB_IMAGE
 network="${TLS_TEST_PROJECT}_default"
 native="$TLS_TEST_PROJECT-native"
@@ -42,8 +74,6 @@ services:
   tls-maria: *no-ports
   plain-pg: *no-ports
   plain-mysql: *no-ports
-  redis: *no-ports
-  php: *no-ports
 YAML
 compose() {
     docker compose --project-name "$TLS_TEST_PROJECT" --file "$repository/scripts/ci/database-tls-compose.yaml" \
@@ -52,7 +82,7 @@ compose() {
 cleanup() {
     local result=$?
     trap - EXIT
-    docker stop --time 5 "$native" "$TLS_TEST_PROJECT-certificates" "$TLS_TEST_PROJECT-probe" >/dev/null 2>&1 || true
+    docker stop --time 5 "$native" "$TLS_TEST_PROJECT-probe" >/dev/null 2>&1 || true
     compose --profile plaintext down --volumes --remove-orphans >/dev/null 2>&1 || result=1
     rm -rf -- "$TLS_TEST_ROOT" || result=1
     exit "$result"
@@ -60,18 +90,19 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$TLS_TEST_ROOT/certs" "$TLS_TEST_ROOT/bin"
-cp "$binary" "$TLS_TEST_ROOT/bin/server"
-docker run --rm --init --name "$TLS_TEST_PROJECT-certificates" --network none \
-    --user "$TLS_TEST_UID:$TLS_TEST_GID" --entrypoint sh --cpus 1 --memory 512m --pids-limit 64 \
-    -v "$TLS_TEST_ROOT/certs:/certs" -w /certs "$TLS_TEST_IMAGE" -c '
-        set -eu
-        umask 077
-        openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=fixture-ca -addext basicConstraints=critical,CA:TRUE -keyout ca.key -out ca.pem >/dev/null 2>&1
-        openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=wrong-ca -addext basicConstraints=critical,CA:TRUE -keyout wrong-ca.key -out wrong-ca.pem >/dev/null 2>&1
-        openssl req -new -newkey rsa:2048 -nodes -subj /CN=tls-pg -keyout server.key -out server.csr >/dev/null 2>&1
-        printf "subjectAltName=DNS:tls-pg,DNS:tls-mysql,DNS:tls-maria\nbasicConstraints=CA:FALSE\n" > server.ext
-        openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile server.ext -out server.pem >/dev/null 2>&1
-    '
+if [[ -n "$binary" ]]; then
+    cp "$binary" "$TLS_TEST_ROOT/bin/server"
+fi
+(
+    set -eu
+    umask 077
+    cd "$TLS_TEST_ROOT/certs"
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=fixture-ca -addext basicConstraints=critical,CA:TRUE -keyout ca.key -out ca.pem >/dev/null 2>&1
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=wrong-ca -addext basicConstraints=critical,CA:TRUE -keyout wrong-ca.key -out wrong-ca.pem >/dev/null 2>&1
+    openssl req -new -newkey rsa:2048 -nodes -subj /CN=tls-pg -keyout server.key -out server.csr >/dev/null 2>&1
+    printf "subjectAltName=DNS:tls-pg,DNS:tls-mysql,DNS:tls-maria\nbasicConstraints=CA:FALSE\n" > server.ext
+    openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile server.ext -out server.pem >/dev/null 2>&1
+)
 compose up --wait --wait-timeout 240 tls-pg tls-mysql tls-maria
 
 # MySQL and MariaDB accept the fixture account only over TLS, so a native
@@ -88,12 +119,16 @@ run_native() {
     if [[ "$mode" == schema-check ]]; then
         command=(schema-check)
     fi
+    local -a runtime=(-v "$TLS_TEST_ROOT/bin:/native:ro" --entrypoint /native/server "$RUST_RUNTIME_IMAGE")
+    if [[ -n "$image" ]]; then
+        # The image's own entrypoint, as the caller so it reads the 0600 certificates.
+        runtime=(--workdir /tmp "$image")
+    fi
     timeout --kill-after=5s 80s docker run --rm --init --name "$native" --network "$network" --user "$TLS_TEST_UID:$TLS_TEST_GID" \
-        --cpus 1 --memory 512m --pids-limit 128 \
-        -v "$TLS_TEST_ROOT/bin:/native:ro" -v "$TLS_TEST_ROOT/certs:/certs:ro" \
+        --cpus 1 --memory 512m --pids-limit 128 -v "$TLS_TEST_ROOT/certs:/certs:ro" \
         -e DW_RUST_EXPERIMENTAL=1 -e DW_AUTH_TOKEN=native-tls-fixture-token -e DW_BIND_ADDRESS=0.0.0.0:8080 \
         -e DB_DATABASE=dw_tls -e DB_USERNAME=dw_tls -e "DB_PASSWORD=$TLS_TEST_PASSWORD" "$@" \
-        --entrypoint /native/server "$RUST_RUNTIME_IMAGE" "${command[@]}"
+        "${runtime[@]}" "${command[@]}"
 }
 
 # Prints the readiness body once native answers, or nothing if it exits.
@@ -104,7 +139,7 @@ readiness() {
             return 0
         fi
         if docker run --rm --init --name "$TLS_TEST_PROJECT-probe" --network "$network" \
-            --cpus 0.5 --memory 128m --pids-limit 64 --entrypoint curl "$TLS_TEST_IMAGE" -fsS \
+            --cpus 0.5 --memory 128m --pids-limit 64 "$TLS_TEST_CURL_IMAGE" -fsS \
             "http://$native:8080/api/ready" 2>/dev/null; then
             return 0
         fi

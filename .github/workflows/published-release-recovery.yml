@@ -60,11 +60,10 @@ jobs:
         id: published_database_tls
         timeout-minutes: 10
         env:
-          TLS_TEST_MODE: published
           TLS_TEST_IMAGE: ghcr.io/durable-workflow/server@${{ steps.release_verify.outputs.image_digest }}
           TLS_TEST_PROJECT: dw-server-published-tls-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
           TLS_TEST_ROOT: ${{ runner.temp }}/dw-server-tls-release-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
-        run: bash scripts/ci/qualify-database-tls.sh
+        run: bash scripts/conformance/native-database-tls.sh --image "$TLS_TEST_IMAGE"
 
       - name: Verify existing image first-run readiness and container logging
         env:
@@ -96,7 +95,7 @@ jobs:
           TLS_TEST_PROJECT: dw-server-published-tls-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
           TLS_TEST_ROOT: ${{ runner.temp }}/dw-server-tls-release-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
         run: |
-          docker rm -f "$TLS_TEST_PROJECT-certificates" >/dev/null 2>&1 || true
+          docker rm -f "$TLS_TEST_PROJECT-native" "$TLS_TEST_PROJECT-probe" >/dev/null 2>&1 || true
           docker ps -aq --filter "label=com.docker.compose.project=$TLS_TEST_PROJECT" | xargs -r docker rm -f >/dev/null 2>&1 || true
           docker network ls -q --filter "label=com.docker.compose.project=$TLS_TEST_PROJECT" | xargs -r docker network rm >/dev/null 2>&1 || true
           docker volume ls -q --filter "label=com.docker.compose.project=$TLS_TEST_PROJECT" | xargs -r docker volume rm -f >/dev/null 2>&1 || true
