@@ -3,8 +3,9 @@
 For native Server changes, run focused Cargo tests from the repository root with
 `cargo test --locked` and a test filter for the behavior you changed. Use
 `rust-toolchain.toml` in that directory to select the toolchain. Run portable repository contracts with
-`bash scripts/ci/portable-reference-contracts.sh`. It uses the pinned published
-PHP image for schema, protocol, compatibility and release checks.
+`bash scripts/ci/portable-reference-contracts.sh`. It runs the schema, protocol,
+compatibility and release checks in the official PHP CLI image, pinned by
+digest, with PHPUnit and symfony/yaml pinned by checksum.
 
 The retired Laravel application and its PHP implementation suite are available
 from a pinned source revision. Use its own contributing instructions and

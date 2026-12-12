@@ -1031,32 +1031,18 @@ class DockerWorkflowIsolationPolicyTest(unittest.TestCase):
                     result.stderr,
                 )
 
-    def test_accepts_worker_openapi_evolution_with_bounded_base_refs(self) -> None:
-        result = self.run_policy(
-            """
-            name: Candidate
-            on: pull_request
-            jobs:
-              structural:
-                steps:
-                  - env:
-                      OPENAPI_BASE_REF: ${{ github.event.pull_request.base.sha }}
-                    run: php scripts/ci/check-worker-openapi-evolution.php "$OPENAPI_BASE_REF"
-                  - env:
-                      CORPUS_BASE_REF: ${{ github.event.pull_request.base.sha }}
-                    run: php scripts/ci/check-worker-openapi-evolution.php "$CORPUS_BASE_REF"
-            """,
-            {
-                "scripts/ci/check-worker-openapi-evolution.php": """
-                    <?php
-                """
-            },
-        )
-
-        self.assertEqual(0, result.returncode, result.stderr)
-
-    def test_rejects_unapproved_dynamic_php_script_invocations(self) -> None:
+    def test_rejects_runner_level_php_invocations(self) -> None:
+        # Server #1727 retired the runner-level OpenAPI shapes this model once
+        # accepted; PHP runs only in the pinned tool image now.
         for command, scripts in (
+            (
+                'php scripts/ci/check-worker-openapi-evolution.php "$OPENAPI_BASE_REF"',
+                {"scripts/ci/check-worker-openapi-evolution.php": "<?php"},
+            ),
+            (
+                'php scripts/ci/check-worker-openapi-evolution.php "$CORPUS_BASE_REF"',
+                {"scripts/ci/check-worker-openapi-evolution.php": "<?php"},
+            ),
             (
                 'php scripts/ci/unclassified.php "$OPENAPI_BASE_REF"',
                 {"scripts/ci/unclassified.php": "<?php"},

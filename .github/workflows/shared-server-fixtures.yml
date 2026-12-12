@@ -891,7 +891,7 @@ jobs:
           TLS_TEST_PROJECT: dw-native-tls-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
           TLS_TEST_ROOT: ${{ runner.temp }}/dw-server-tls-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
         run: |
-          docker rm -f "$TLS_TEST_PROJECT-native" "$TLS_TEST_PROJECT-certificates" "$TLS_TEST_PROJECT-probe" >/dev/null 2>&1 || true
+          docker rm -f "$TLS_TEST_PROJECT-native" "$TLS_TEST_PROJECT-probe" >/dev/null 2>&1 || true
           docker ps -aq --filter "label=com.docker.compose.project=$TLS_TEST_PROJECT" | xargs -r docker rm -f >/dev/null 2>&1 || true
           docker network ls -q --filter "label=com.docker.compose.project=$TLS_TEST_PROJECT" | xargs -r docker network rm >/dev/null 2>&1 || true
           docker volume ls -q --filter "label=com.docker.compose.project=$TLS_TEST_PROJECT" | xargs -r docker volume rm -f >/dev/null 2>&1 || true

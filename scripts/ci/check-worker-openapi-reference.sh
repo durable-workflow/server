@@ -9,21 +9,19 @@ if [[ ! "$base_sha" =~ ^[0-9a-f]{40}$ || "$base_sha" =~ ^0+$ ]]; then
   exit 2
 fi
 
-reference="$(bash "$root/scripts/ci/published-php-server-reference.sh")"
-if ! docker image inspect "$reference" >/dev/null 2>&1; then
-  bash "$root/scripts/ci/pull-images.sh" "$reference"
-fi
-
+tools="$(mktemp -d)"
 previous="$(mktemp)"
-trap 'unlink "$previous"' EXIT
+trap 'unlink "$previous"; rm -rf -- "$tools"' EXIT
+image="$(bash "$root/scripts/ci/php-contract-tools.sh" "$tools")"
 spec="resources/platform-protocol-specs/worker-protocol-api.openapi.yaml"
 git -C "$root" show "${base_sha}:${spec}" > "$previous"
 
-# Use the immutable reference's YAML parser without booting the Laravel app.
+# symfony/yaml from the pinned release tarball, in the official PHP CLI image.
 docker run --rm --init --name "$RESOURCE_SCOPE-parser" \
   --network none --read-only --cap-drop ALL --pids-limit 64 --cpus 0.5 --memory 192m \
   --user "$(id -u):$(id -g)" \
   --mount "type=bind,source=$root/scripts/ci,target=/validator,readonly" \
+  --mount "type=bind,source=$tools,target=/tools,readonly" \
   --mount "type=bind,source=$previous,target=/previous.yaml,readonly" \
   --mount "type=bind,source=$root/$spec,target=/candidate.yaml,readonly" \
-  --entrypoint php "$reference" /validator/check-worker-openapi-evolution.php --files /previous.yaml /candidate.yaml
+  --entrypoint php "$image" /validator/check-worker-openapi-evolution.php --files /previous.yaml /candidate.yaml
