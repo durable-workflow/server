@@ -258,6 +258,8 @@ The CI harness in `docker-compose.small-cluster.yml` runs the MySQL and
 PostgreSQL variants: two replicas, the load balancer, health, readiness and
 cluster-info checks through the load balancer, external worker registration,
 and a workflow-task poll on one replica followed by completion on the other.
+Its rolling job replaces the replicas one at a time across a published patch
+pair and runs tasks across the mixed pair in both directions.
 The [Single-Region Failover rehearsal](ha-failover-validation.md#exact-artifact-rehearsal)
 (`docker-compose.failover-rehearsal.yml`) runs the same two-replica shape on
 MySQL through database, node and worker failures. The support boundary and
