@@ -347,6 +347,9 @@ where
         let mut statement = Statement::new(DB::NAME == "MySQL");
         statement.push(if sqlite { "WITH runs AS (SELECT " } else { "SELECT " });
         statement.push("r.id,r.workflow_instance_id,r.workflow_type,r.queue,r.status,r.compatibility,r.started_at,r.closed_at,COALESCE(r.business_key,i.business_key) AS business_key");
+        // An open run can carry timeout cleanup only through a cancellation
+        // request or an import (`cleanup_candidates!`).
+        statement.push(",CASE WHEN r.cancellation_request_command_id IS NOT NULL OR r.import_source IS NOT NULL THEN 1 ELSE 0 END AS _dw_cleanup_open");
         if sqlite {
             statement.push(",replace(replace(replace(COALESCE(s.sort_timestamp,r.started_at),'T',' '),'Z',''),'+00:00','') AS _dw_started_utc");
         }
@@ -589,21 +592,29 @@ where
         let page = &rows[..rows.len().min(filter.limit as usize)];
         let run_ids = page.iter().map(|row| DB::string(row, "id")).collect::<Result<Vec<_>>>()?;
         let mut open_run_ids = Vec::new();
-        let mut run_statuses = Vec::with_capacity(run_ids.len());
+        let mut cleanup_candidates = Vec::new();
         for (row, run_id) in page.iter().zip(&run_ids) {
             if DB::optional_string(row, "compatibility")?.is_some() {
                 return Err(refuse(StatusCode::CONFLICT, "unqualified_build_visibility"));
             }
             let status = DB::string(row, "status")?;
-            if status_bucket(&status)? == "running" {
+            let open = status_bucket(&status)? == "running";
+            if open {
                 open_run_ids.push(run_id.clone());
             }
-            run_statuses.push((run_id.clone(), status));
+            // Server #1683: only these runs can have recorded timeout
+            // cleanup (`cleanup_candidates!`), so a page without one skips
+            // that read.
+            if !open || DB::number(row, "_dw_cleanup_open")? == 1 {
+                cleanup_candidates.push((run_id.clone(), status));
+            }
         }
-        let mut unsupported_ready = self.unsupported_ready_tasks_for_runs(&open_run_ids, super::store::now()).await?;
+        // Lease-loss attention exists only for open runs; one snapshot reads
+        // it with the unsupported ready tasks (Server #1683).
+        let (mut unsupported_ready, mut attention) =
+            self.page_task_decorations(&open_run_ids, super::store::now()).await?;
         let mut connection = self.pool.acquire().await?;
-        let mut attention = self.task_attention_for_runs(&mut connection, &run_ids).await?;
-        let mut timeout_cleanup = Self::timeout_cleanup_for_runs(&mut connection, &run_statuses).await?;
+        let mut timeout_cleanup = Self::timeout_cleanup_for_runs(&mut connection, &cleanup_candidates).await?;
         let mut search_attributes = Self::typed_rows_for_runs(&mut connection, &run_ids).await?;
         for (row, run_id) in page.iter().zip(run_ids) {
             let status = DB::string(row, "status")?;

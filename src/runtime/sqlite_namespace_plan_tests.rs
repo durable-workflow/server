@@ -25,6 +25,8 @@ async fn sqlite_worker_slot_and_registration_reads_avoid_the_namespace_index() {
         ("workflow slot", super::carried_polls::occupied_workflow_slots_sql("sqlite"), 6, "workflow_tasks_status_available_at_index (status=?)"),
         ("activity slot", super::carried_polls::occupied_activity_slots_sql("sqlite"), 3, "workflow_tasks_status_available_at_index (status=?)"),
         ("registration page", super::task_queues::SQLITE_PAGE_WORKERS, 4, "dw_workflow_tasks_run_fence (workflow_run_id=?"),
+        // Server #1683: the list's ready types and lease losses in one statement.
+        ("page task decorations", super::task_queues::SQLITE_PAGE_TASK_DECORATIONS, 6, "dw_workflow_tasks_run_fence (workflow_run_id=?"),
     ] {
         let lines = plan(&store.pool, sql, binds).await;
         assert!(lines.iter().all(|line| !line.contains("workflow_tasks_namespace_index")), "{name}: {lines:?}");

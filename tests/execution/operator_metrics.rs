@@ -541,3 +541,92 @@ async fn repeated_workflow_lease_loss_is_visible_until_the_task_completes() {
     runtime.close().await;
     database.remove().await;
 }
+
+/// Server #1683: the workflow list reads its ready-type and lease-loss
+/// decorations in one statement, and skips the timeout-cleanup read when no
+/// listed run can carry one. Every decoration stays as each run's own
+/// describe and the former separate reads report it.
+#[tokio::test]
+async fn list_decorations_match_each_runs_own_reads() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    register(&app, "decor-worker", json!(["echo"]), json!(["Greet"])).await;
+    let start_typed = async |id: &str, kind: &str| {
+        let (status, body) = request(&app, "POST", "/api/workflows", json!({
+            "workflow_id": id, "workflow_type": kind, "task_queue": "test",
+            "input": envelope(Payload::Array(vec![])),
+        })).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        body["run_id"].as_str().unwrap().to_owned()
+    };
+    // A closed run carries no decoration.
+    start_typed("decor-completed", "echo").await;
+    let task = poll(&app, "decor-worker", "workflow").await;
+    let (status, body) = finish_task(&app, &task, json!([{"type": "complete_workflow", "result": envelope(Payload::Long(1))}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Two ready activities on unregistered queues: the first by queue name is
+    // the run's representative task.
+    start_typed("decor-activities", "echo").await;
+    let task = poll(&app, "decor-worker", "workflow").await;
+    let schedule = |queue: &str| json!({"type": "schedule_activity", "activity_type": "Receipt", "queue": queue,
+        "arguments": envelope(Payload::Array(vec![]))});
+    let (status, body) = finish_task(&app, &task, json!([schedule("zeta-unregistered"), schedule("alpha-unregistered")])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    start_typed("decor-served", "echo").await;
+    start_typed("decor-unserved", "unserved").await;
+    let lease_lost = start_typed("decor-lease-lost", "echo").await;
+    let both = start_typed("decor-both", "unserved").await;
+    let below = start_typed("decor-below-threshold", "echo").await;
+    for (run, losses) in [(&lease_lost, 4), (&both, 3), (&below, 2)] {
+        database.execute(sqlx::AssertSqlSafe(format!(
+            "UPDATE workflow_tasks SET lost_lease_count={losses},last_lease_lost_at='2026-01-02 03:04:05' WHERE workflow_run_id='{run}' AND task_type='workflow'"
+        ))).await;
+    }
+    // An open run with a cancellation request is a timeout-cleanup candidate
+    // that recorded none.
+    let cancelled = start_typed("decor-cancel-requested", "echo").await;
+    let (status, body) = request(&app, "POST", "/api/workflows/decor-cancel-requested/cancel", json!({})).await;
+    assert!(status.is_success(), "{status}: {body}");
+    let _ = cancelled;
+
+    let unserved = json!({"task_queue": "test", "task_kind": "workflow", "type": "unserved"});
+    let expected: [(&str, Option<Value>, Option<i64>); 8] = [
+        ("decor-completed", None, None),
+        ("decor-activities", Some(json!({"task_queue": "alpha-unregistered", "task_kind": "activity", "type": "Receipt",
+            "reason": "no_registered_worker"})), None),
+        ("decor-served", None, None),
+        ("decor-unserved", Some(unserved.clone()), None),
+        ("decor-lease-lost", None, Some(4)),
+        ("decor-both", Some(unserved), Some(3)),
+        ("decor-below-threshold", None, None),
+        ("decor-cancel-requested", None, None),
+    ];
+    for query in ["page_size=50", "status=running&page_size=50", "page_size=3", "status=running&page_size=2&next_page_token=Mg=="] {
+        let (status, page) = request(&app, "GET", &format!("/api/workflows?{query}"), Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {page}");
+        let listed = page["workflows"].as_array().unwrap();
+        assert!(!listed.is_empty(), "{query}");
+        for run in listed {
+            let id = run["workflow_id"].as_str().unwrap();
+            let (_, unsupported, losses) = expected.iter().find(|(name, ..)| *name == id)
+                .unwrap_or_else(|| panic!("unexpected run {id}"));
+            assert_eq!(run.get("unsupported_ready_task"), unsupported.as_ref(), "{query}: {id}");
+            assert_eq!(run["task_attention"]["consecutive"].as_i64(), *losses, "{query}: {id}");
+            assert!(run.get("timeout_cleanup").is_none(), "{query}: {id}");
+            // The run's describe still reads attention on its own.
+            let path = format!("/api/workflows/{id}/runs/{}", run["run_id"].as_str().unwrap());
+            let (status, described) = request(&app, "GET", &path, Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{described}");
+            assert_eq!(run["task_attention"], described["task_attention"], "{query}: {id}");
+            if losses.is_some() {
+                assert_eq!(run["task_attention"]["reason"], "workflow_task_lease_lost");
+                assert_eq!(run["task_attention"]["threshold"], 3);
+                assert!(run["task_attention"]["workflow_task_id"].is_string());
+                assert!(chrono::DateTime::parse_from_rfc3339(run["task_attention"]["last_lease_lost_at"].as_str().unwrap()).is_ok());
+            }
+        }
+    }
+    runtime.close().await;
+    database.remove().await;
+}
