@@ -58,9 +58,7 @@ result_dir="$(cd "$result_arg" && pwd)"
 chmod a+rwx "$result_dir"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 run_id="${DW_JOB_RESOURCE_PREFIX:-${GITHUB_RUN_ID:-$(date -u +%s)}-${GITHUB_RUN_ATTEMPT:-$$}-${GITHUB_JOB:-native-sdk}}"
-# DW_NATIVE_SDK_RESOURCE names this run's containers, volumes and network on a
-# shared host; CI uses the run-scoped default.
-resource="${DW_NATIVE_SDK_RESOURCE:-dw-native-sdk-${run_id}}"
+resource="dw-native-sdk-${run_id}"
 postgres_image="${DW_NATIVE_SDK_POSTGRES_IMAGE:-postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826}"
 digest='@sha256:[0-9a-f]{64}$'
 
