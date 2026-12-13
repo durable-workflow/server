@@ -566,18 +566,20 @@ pub fn audit(environment: &BTreeMap<String, String>) -> Report {
 }
 
 /// Names native reads that PHP's contract does not list.
+/// Settings only native reads, outside PHP's environment contract.
+const NATIVE_ONLY: &[&str] = &[
+    "DW_BIND_ADDRESS", "DW_ENV", "DW_RUST_EXPERIMENTAL", "DW_RUST_MAINTENANCE_LOOP",
+    "DW_ORDERED_CONDITION_WAIT_AUTHORING", "DW_UPGRADE_BACKUP_FINGERPRINT",
+    "DW_WORKFLOW_TURN_ENROLLMENT", "DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING",
+    "DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED", "DW_AVRO_JSON_SIGNAL_INPUT_ENABLED",
+    "DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED", "DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED",
+    "DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED",
+    "DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED",
+    "DW_ACTIVITY_FAILURE_CAUSES_ENABLED", "DW_V2_WORKFLOW_TASK_LOST_LEASE_ATTENTION_THRESHOLD",
+];
+
 fn native_only(name: &str) -> bool {
-    matches!(
-        name,
-        "DW_BIND_ADDRESS" | "DW_ENV" | "DW_RUST_EXPERIMENTAL" | "DW_RUST_MAINTENANCE_LOOP"
-            | "DW_ORDERED_CONDITION_WAIT_AUTHORING" | "DW_UPGRADE_BACKUP_FINGERPRINT"
-            | "DW_WORKFLOW_TURN_ENROLLMENT" | "DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING"
-            | "DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED" | "DW_AVRO_JSON_SIGNAL_INPUT_ENABLED"
-            | "DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED" | "DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED"
-            | "DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED"
-            | "DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED"
-            | "DW_ACTIVITY_FAILURE_CAUSES_ENABLED" | "DW_V2_WORKFLOW_TASK_LOST_LEASE_ATTENTION_THRESHOLD"
-    )
+    NATIVE_ONLY.contains(&name)
         || ["DW_RUST_UPGRADE_QUEUE_", "DW_SCHEMA_TEST_", "DW_TAKEOVER_TEST_", "DW_TEST_"]
             .iter()
             .any(|prefix| name.starts_with(prefix))
@@ -1408,6 +1410,19 @@ mod tests {
         assert_eq!((report.warnings.as_slice(), report.refusal()), (&[] as &[String], None));
     }
 
+    /// Native-only settings the server reference does not list in its
+    /// environment tables, each documented where its procedure is.
+    const NATIVE_ONLY_UNLISTED: &[&str] = &[
+        // The auth composition profile name (auth-composition.v1.json).
+        "DW_ENV",
+        // Development builds only (docs/rust-server-upgrade-takeover.md).
+        "DW_RUST_EXPERIMENTAL",
+        // Set by the native image itself (docs/mysql-innodb-cluster-validation.md).
+        "DW_RUST_MAINTENANCE_LOOP",
+        // An argument of the upgrade-takeover command (docs/rust-server-upgrade-takeover.md).
+        "DW_UPGRADE_BACKUP_FINGERPRINT",
+    ];
+
     /// Server #1741: `docs/server-reference.md` describes each setting with
     /// its native disposition. Its environment tables name only honored
     /// settings, and its refused and ignored sections list exactly the
@@ -1434,6 +1449,19 @@ mod tests {
         for line in honored.lines().filter(|line| line.starts_with("| `DW_") && !line.starts_with("| `DW_*`")) {
             let name = line.split('`').nth(1).unwrap();
             assert!(matches!(disposition(name), Some(Honored)) || native_only(name), "{name} is documented as honored");
+        }
+        // Server #1598: every operator-facing native-only setting has a row,
+        // so a new switch cannot ship undocumented.
+        let rows: std::collections::BTreeSet<&str> = honored
+            .lines()
+            .filter(|line| line.starts_with("| `DW_"))
+            .filter_map(|line| line.split('`').nth(1))
+            .collect();
+        for name in NATIVE_ONLY.iter().filter(|name| !NATIVE_ONLY_UNLISTED.contains(name)) {
+            assert!(rows.contains(name), "{name} has no row in the environment variable reference");
+        }
+        for name in NATIVE_ONLY_UNLISTED {
+            assert!(!rows.contains(name), "{name} is documented; remove it from NATIVE_ONLY_UNLISTED");
         }
         let expected = |wanted: fn(&Disposition) -> bool| -> std::collections::BTreeSet<String> {
             all().filter(|setting| wanted(&setting.disposition)).map(|setting| setting.name.to_owned()).collect()

@@ -61,9 +61,18 @@ admits Avro JSON on every route an activity worker writes (`result`,
 `DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED` projects the one payload it reads
 (`task.arguments`).
 
-An accepted strict registration reply carries
-`"avro_json_strict": {"version": 1, "phase": "activity"}`. A worker treats a
-reply without that member as "not strict" and does not poll.
+An accepted strict registration reply carries the confirmation
+`"avro_json_strict": {"capability": "avro_json_strict_v1", "version": 1,
+"phase": "activity"}`.
+
+**A strict client must not poll unless its registration reply carries this
+confirmation** with `capability` equal to `avro_json_strict_v1`. The reply's
+`capabilities` list is not a confirmation: every server echoes the flags it
+stored, including a server that has never heard of strict mode and would
+send binary. A server older than this contract sends no `avro_json_strict`
+member, so a client that follows this rule stops before any binary payload
+can arrive. This holds on every registration, including a re-registration
+after a server restart or a rolling deployment.
 
 ## Never binary (phase 1)
 
@@ -88,7 +97,12 @@ poll may not repeat:
   attempt is spent and the task is ready again for any eligible worker.
 - The poll's receipt is discarded, so a retry with the same
   `poll_request_id` is a fresh poll.
-- The poll answers as an ordinary empty poll. Nothing in it is binary.
+- The poll stays open, as any long poll does. It claims again, skipping
+  marked tasks, until a task this worker can take is delivered or the poll's
+  own wait (`timeout_seconds`, or the server default) ends, and then answers
+  as an ordinary empty poll. After a transient decline the server waits
+  briefly before it claims again, so a busy codec is not retried in a tight
+  loop. Nothing in any answer is binary.
 
 If the release itself cannot commit (for example the registration was
 replaced), the poll still answers empty. The delivery then returns to the
@@ -103,15 +117,17 @@ A payload that cannot be projected for reasons that will not change on retry:
 | --- | --- |
 | `arguments_not_inline` | The arguments are an external payload reference or another non-inline envelope. |
 | `arguments_not_value` | The binary is not a complete inline Value, for example a protected frame. |
-| `arguments_over_budget` | The binary, the Avro JSON envelope or the whole response exceeds its bound. |
+| `arguments_over_budget` | The binary or the Avro JSON envelope exceeds the inline bound, or the response exceeds `DW_MAX_PAYLOAD_BYTES`. Raise `DW_V2_LIMIT_PAYLOAD_SIZE_BYTES` or `DW_MAX_PAYLOAD_BYTES`. |
+| `response_over_budget` | The response fits `DW_MAX_PAYLOAD_BYTES` but not the room left after the worker's capability-digest headers. Raise `DW_MAX_PAYLOAD_BYTES`, or have the worker send smaller digest headers. |
 
-- The poll releases the delivery and answers empty, as for a transient
+- The poll releases the delivery and stays open, as for a transient
   failure.
 - The task is marked strict-ineligible with its `reason`. Later strict polls
   skip it before claiming, so it is never offered to a strict worker again.
 - The task stays pending and ready for any binary-capable worker on the
   queue. Its attempts, deadlines and retry policy are unchanged.
-- A budget mark records the bounds it was measured against. After an
+- A budget mark (`arguments_over_budget` or `response_over_budget`) records
+  the bounds it was measured against. After an
   operator raises `DW_MAX_PAYLOAD_BYTES` or `DW_V2_LIMIT_PAYLOAD_SIZE_BYTES`,
   strict workers are offered the task again. If it still does not fit, it
   is declined and marked again with the new bounds.
@@ -161,12 +177,11 @@ may also send plain JSON heartbeat details, which are not a binary payload.
 
 ### Client rules
 
-- Check the registration reply's `avro_json_strict` member on every
-  registration.
-- Treat an empty answer as an ordinary empty poll. A strict decline answers
-  without waiting out the poll's long-poll window, so a worker paces its next
-  poll as it would after any empty answer rather than polling in a tight
-  loop.
+- Do not poll unless the registration reply carries the `avro_json_strict`
+  confirmation for `avro_json_strict_v1`, checked on every registration.
+- Treat an empty answer as an ordinary empty poll. The server holds a strict
+  poll for its wait, declines included, so an empty answer never means
+  "poll again at once".
 - Read `codec` on every delivered payload. If a payload is ever binary, for
   example from an older server after a downgrade, do not decode it: release
   the delivery with `POST …/release`, which needs no payload, and stop
@@ -184,7 +199,10 @@ may also send plain JSON heartbeat details, which are not a binary payload.
   marks stay on their tasks and are ignored. Binary workers claim every task,
   including marked ones, exactly as before.
 - A server older than this contract does not know the flag and would deliver
-  binary. The client rule above is the only protection across a downgrade.
+  binary, but it sends no `avro_json_strict` confirmation, so a client that
+  follows the registration rule never polls it. Releasing any binary
+  delivery and stopping (the last client rule) covers a client that does
+  not check.
 
 ## Phase 2: workflow workers (reserved)
 

@@ -3188,14 +3188,21 @@ async fn poll_activity(
         (Some(_), Some(worker_id)) => runtime.strict_registration(worker_id).await?,
         _ => false,
     };
-    let poll_request_id = body["poll_request_id"].as_str().map(str::to_owned);
-    let strict_token = super::avro_json_egress::registration_token(&body).map(str::to_owned);
     let grants = super::avro_json_strict::PollGrants { trace_registration, strict };
+    let strict_poll = strict.filter(|_| strict_poller).map(|limits| {
+        // The poll's own wait, as the store reads it; an invalid value is
+        // refused by the poll itself.
+        let wait = match body.get("timeout_seconds") {
+            None | Some(Value::Null) => wait,
+            Some(value) => super::laravel_validation::integer(value).and_then(|t| u64::try_from(t).ok()).unwrap_or(0),
+        };
+        (limits, body.clone(), tokio::time::Instant::now() + std::time::Duration::from_secs(wait))
+    });
     let mut answer = runtime.poll_with_trace_registration(body, "activity", protocol, Default::default(), wait, grants).await?;
-    if let Some(limits) = strict.filter(|_| strict_poller)
+    if let Some((limits, body, deadline)) = strict_poll
         && answer["task"].is_object()
     {
-        return Ok(strict_activity_poll(&runtime, &headers, answer, strict_token, poll_request_id, projection.trace, limits).await);
+        return strict_activity_poll(&runtime, &headers, body, answer, protocol, grants, deadline, projection.trace, limits).await;
     }
     let Some(token) = registration else {
         return Ok(Json(answer).into_response());
@@ -3219,13 +3226,13 @@ async fn poll_activity(
     Ok(Json(answer.as_ref()).into_response())
 }
 
-/// A strict worker's activity poll answer: the leased task with Avro JSON
-/// arguments, or the ordinary empty answer after the delivery is returned to
-/// its queue (Server #1598). Nothing binary is ever sent.
-async fn strict_activity_poll(
-    runtime: &Runtime, headers: &HeaderMap, mut answer: Value, token: Option<String>,
-    poll_request_id: Option<String>, trace: bool, limits: super::avro_json_strict::Limits,
-) -> Response {
+/// A strict worker's leased task with Avro JSON arguments, or the decline
+/// after the delivery is returned to its queue (Server #1598). Nothing
+/// binary is ever sent.
+async fn strict_activity_delivery(
+    runtime: &Runtime, headers: &HeaderMap, mut answer: Value, token: Option<&str>,
+    poll_request_id: Option<&str>, trace: bool, limits: super::avro_json_strict::Limits,
+) -> std::result::Result<Response, super::avro_json_strict::Decline> {
     use super::avro_json_strict::{Decline, mark};
     if answer["protocol_version"].is_null() {
         answer["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
@@ -3235,9 +3242,9 @@ async fn strict_activity_poll(
     answer["server_capabilities"] = worker_capabilities;
     let answer = std::sync::Arc::new(answer);
     let growth = super::capabilities_digest::activity_poll_response_growth(headers);
-    let decline = match token.as_deref() {
+    let decline = match token {
         Some(token) => match runtime.project_strict_activity_poll(&answer, token, trace, growth).await {
-            Ok(bytes) => return ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
+            Ok(bytes) => return Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response()),
             Err(decline) => decline,
         },
         None => Decline::Transient,
@@ -3247,16 +3254,64 @@ async fn strict_activity_poll(
         Decline::Deterministic(reason) => Some(mark(reason, limits)),
         Decline::Transient => None,
     };
-    if let Some(token) = token.as_deref() {
+    if let Some(token) = token {
         // A delivery that cannot be returned now (for example after the
         // registration was replaced) returns when its provisional lease
         // expires. Either way the worker is sent nothing.
-        let _ = runtime.decline_strict_activity_delivery(&answer["task"], token, poll_request_id.as_deref(), mark).await;
+        let _ = runtime.decline_strict_activity_delivery(&answer["task"], token, poll_request_id, mark).await;
     }
-    let mut empty = super::store::activity_server_time("activity",
-        json!({"task": null, "poll_status": "empty", "server_capabilities": capabilities()}));
-    empty["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
-    Json(empty).into_response()
+    Err(decline)
+}
+
+/// How long a transient strict decline waits before polling again, so a
+/// busy codec is not retried in a tight loop.
+const STRICT_TRANSIENT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// A strict poll whose first claim was declined keeps the poll open, as any
+/// long poll does, until a task this worker can take is delivered or the
+/// poll's own wait ends. Marked tasks are skipped by the claim, so a queue
+/// holding only marked tasks waits out the poll instead of answering at once.
+#[allow(clippy::too_many_arguments)]
+async fn strict_activity_poll(
+    runtime: &Runtime, headers: &HeaderMap, body: Value, mut answer: Value, protocol: &str,
+    grants: super::avro_json_strict::PollGrants<'_>, deadline: tokio::time::Instant, trace: bool,
+    limits: super::avro_json_strict::Limits,
+) -> Result<Response> {
+    use super::avro_json_strict::Decline;
+    let token = super::avro_json_egress::registration_token(&body).map(str::to_owned);
+    let poll_request_id = body["poll_request_id"].as_str().map(str::to_owned);
+    loop {
+        if answer["task"].is_object() {
+            let decline = match strict_activity_delivery(
+                runtime, headers, answer, token.as_deref(), poll_request_id.as_deref(), trace, limits,
+            ).await {
+                Ok(response) => return Ok(response),
+                Err(decline) => decline,
+            };
+            if decline == Decline::Transient {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                tokio::time::sleep(STRICT_TRANSIENT_BACKOFF.min(left)).await;
+            }
+            answer = Value::Null;
+        }
+        // The claim waits in whole seconds: wait out the fraction first, so
+        // the re-claim's own wait ends at this poll's deadline.
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let whole = remaining.as_secs();
+        tokio::time::sleep(remaining - std::time::Duration::from_secs(whole)).await;
+        if whole == 0 {
+            let mut empty = super::store::activity_server_time("activity",
+                json!({"task": null, "poll_status": "empty", "server_capabilities": capabilities()}));
+            empty["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
+            return Ok(Json(empty).into_response());
+        }
+        let mut again = body.clone();
+        again["timeout_seconds"] = json!(whole);
+        answer = runtime.poll_with_trace_registration(again, "activity", protocol, Default::default(), 0, grants).await?;
+        if !answer["task"].is_object() {
+            return Ok(Json(answer).into_response());
+        }
+    }
 }
 
 fn request_protocol(headers: &HeaderMap) -> Result<&str> {

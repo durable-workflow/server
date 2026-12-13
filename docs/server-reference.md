@@ -2020,19 +2020,26 @@ an ordinary empty answer. This option is off by default. Set
 with the strict switch on and either of the others off.
 
 A registration the server cannot serve this way is refused with
-`409 avro_json_strict_unavailable` and a `detail` naming the reason, and an
-accepted one is confirmed by `"avro_json_strict": {"version": 1, "phase":
-"activity"}` in the reply. A task whose arguments cannot be sent as Avro JSON
-(an external payload, a non-Value binary, or arguments over the payload
-limits) is returned to its queue with no attempt spent and is never offered to
-a strict worker again; binary workers on the same queue still claim it. Such
-tasks are shown as `avro_json_strict` in the run's activity listing and the
-task-queue description, and counted by
-`dw_avro_json_strict_declines_total{reason}` on `/metrics`. Strict mode never
-fails a task. Keep at least one binary-capable worker on any queue where
-arguments may exceed the limits. The
-[strict-mode contract](contracts/avro-json-strict-mode.md) defines the
-refusals, the client rules and rollback.
+`409 avro_json_strict_unavailable` and a `detail` naming the reason. An
+accepted one is confirmed by `"avro_json_strict": {"capability":
+"avro_json_strict_v1", "version": 1, "phase": "activity"}` in the reply. A
+strict worker must not poll without that confirmation; the reply's
+`capabilities` list echoes stored flags on any server and is not one. A task
+whose arguments cannot be sent as Avro JSON (an external payload, a non-Value
+binary, or arguments over the payload limits) is returned to its queue with no
+attempt spent and is never offered to a strict worker again; binary workers on
+the same queue still claim it. The strict poll that declined it stays open
+until it can deliver another task or its wait ends, so a queue of such tasks
+never makes a strict worker poll in a tight loop. Such tasks are shown as
+`avro_json_strict` in the run's activity listing and the task-queue
+description, and counted by `dw_avro_json_strict_declines_total{reason}` on
+`/metrics`. The reason `arguments_over_budget` means the arguments exceed
+`DW_V2_LIMIT_PAYLOAD_SIZE_BYTES` or `DW_MAX_PAYLOAD_BYTES`;
+`response_over_budget` means only the worker's capability-digest headers push
+the response past `DW_MAX_PAYLOAD_BYTES`. Strict mode never fails a task. Keep
+at least one binary-capable worker on any queue where arguments may exceed the
+limits. The [strict-mode contract](contracts/avro-json-strict-mode.md) defines
+the refusals, the client rules and rollback.
 
 A worker that negotiated Native's activity delivery admission can receive
 `admission_required: true` on an ordinary remote activity poll. Admit the
@@ -3251,12 +3258,18 @@ replace every Server process that uses it.
 | --- | --- | --- |
 | `DW_OBSERVABILITY_CONTEXT_ENABLED` | `false` | `true` or `1` accepts a caller's W3C `traceparent` on workflow start, signal, update and cancellation, delivers it on opted-in workflow and activity polls, and advertises `worker_protocol.server_capabilities.observability_context`. Any other value leaves it off. See [native trace origins](observability-context.md#native-trace-origins-and-command-links). |
 | `DW_ACTIVITY_FAILURE_CAUSES_ENABLED` | `false` | Admit a v1 `failure.causes` list on remote activity failure reports and advertise `worker_protocol.server_capabilities.activity_failure_cause_chain` in cluster discovery and registration responses. Accepts `true`, `false`, `1` or `0`; other values refuse startup. Turning it off later keeps retained lists and their reader restriction. See [Remote activity failure causes](contracts/activity-failure-cause-chain.md#discovery-and-rollout). |
+| `DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED` | `false` | Send activity `task.arguments` as an Avro JSON envelope to a worker that registered `avro_json_activity_arguments_v1` and polls with its `registration_token`, falling back to the binary envelope on any bound or authority mismatch. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See the [activity-poll contract](contracts/avro-json-activity-poll.md). |
 | `DW_AVRO_JSON_SIGNAL_INPUT_ENABLED` | `false` | Accept an Avro JSON `input` envelope on the keyed current-run signal route and advertise `capabilities.avro_json_signal_input_v1` in cluster discovery. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
 | `DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED` | `false` | Accept an Avro JSON `input` envelope on the selected-run signal route, `POST /api/workflows/{id}/runs/{runId}/signal/{name}`, and advertise `capabilities.avro_json_selected_run_signal_input_v1` in cluster discovery. Independent of the keyed switch. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
 | `DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED` | `false` | Accept an Avro JSON `signal_input` envelope on `POST /api/workflows/{id}/signal-with-start/{name}` and advertise `capabilities.avro_json_signal_with_start_input_v1` in cluster discovery. The start `input` stays binary. Independent of the other signal switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
 | `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED` | `false` | Accept an Avro JSON envelope in the activity completion `result`, the activity failure's `failure.details` and the activity heartbeat `details`, and advertise `capabilities.avro_json_activity_worker_input_v1` in cluster discovery. Stored payloads stay binary. Independent of the other Avro JSON switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON activity-worker input](#avro-json-activity-worker-input). |
 | `DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED` | `false` | Serve activity workers registered with `avro_json_strict_v1` without ever sending them binary Avro. Requires `DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED` and `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED`. Accepts `true`, `false`, `1` or `0`; other values, or the switch on without both of those, refuse startup. See [Strict Avro JSON activity workers](#strict-avro-json-activity-workers). |
 | `DW_EXTERNAL_PAYLOAD_COMPLETION_MAX_BYTES` | (unset) | Distinct bytes permitted across immutable upload slots in one leased completion; defaults to `DW_EXTERNAL_PAYLOAD_MAX_BYTES`. |
+| `DW_BIND_ADDRESS` | `127.0.0.1:8080` (the native image sets `0.0.0.0:8080`) | Address and port the native HTTP server listens on. |
+| `DW_WORKFLOW_TURN_ENROLLMENT` | `false` | Admit new runs using logical workflow turns and let operators stage and activate workflow patches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [staged workflow patches](native-crate.md#staged-workflow-patches). |
+| `DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING` | `false` | Let tracked claims author grouped workflow-turn inputs. Requires `DW_WORKFLOW_TURN_ENROLLMENT`. Accepts `true`, `false`, `1` or `0`; other values, or the setting on without enrollment, refuse startup. |
+| `DW_ORDERED_CONDITION_WAIT_AUTHORING` | (unset) | `1` or `true` lets new workflow leases open timed waits with durable input ordering. Enable only after every Server that can process the database understands ordered waits. See [rolling out durable input ordering](native-crate.md#rolling-out-durable-input-ordering-for-timed-waits). |
+| `DW_V2_WORKFLOW_TASK_LOST_LEASE_ATTENTION_THRESHOLD` | `3` | Lost leases after which an open workflow task is flagged for attention in task diagnostics and the workflow list. A value that is not a positive integer uses the default. |
 | `DW_SERVER_ID` | the host name | Identifier for this Server process, reported as `server_id` in cluster discovery. |
 | `DW_SERVER_KEY` | (unset) | Key that signs schedule list continuation tokens. Unset, native uses `APP_KEY`, then `DW_AUTH_TOKEN`, so tokens stay valid across restarts. Give every replica the same value. |
 | `DW_AUTH_DRIVER` | `token` | `token`, the only driver a release image accepts. `none` admits every request as an administrator and only a development build accepts it. Any other value, including `signature`, refuses startup. |
