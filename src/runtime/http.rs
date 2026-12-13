@@ -20,8 +20,9 @@ use super::runtime_credentials::Principal;
 use super::{Result, Runtime, cancellation::TerminalCommand, refuse, store::capabilities};
 
 use super::avro_json_ingress::{
-    ActivityComplete, ActivityFail, ActivityHeartbeat, ActivityWorkerBody, CurrentRun, SelectedRun, SignalBody,
-    SignalWithStart,
+    ActivityComplete, ActivityFail, ActivityHeartbeat, ActivityWorkerBody, ContinuationComplete, CurrentRun,
+    QueryComplete, ScopeCheckpoint, SelectedRun, SignalBody, SignalWithStart, WorkflowTaskComplete,
+    WorkflowWorkerBody,
 };
 
 #[derive(Clone)]
@@ -3367,7 +3368,7 @@ async fn complete_workflow(
     request: CommandRequest,
     Path(task_id): Path<String>,
     headers: HeaderMap,
-    Json(mut body): Json<Value>,
+    WorkflowWorkerBody(mut body, _, _): WorkflowWorkerBody<WorkflowTaskComplete>,
 ) -> Result<Json<Value>> {
     // A carried request uses the standalone poll's normalization. Do not
     // recursively normalize its identity as part of the authored completion.
@@ -3445,7 +3446,7 @@ async fn checkpoint_cancellation_scope(
     request: CommandRequest,
     Path(task_id): Path<String>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    WorkflowWorkerBody(body, _, _): WorkflowWorkerBody<ScopeCheckpoint>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let protocol = request_protocol(&headers)?;
     if !super::cancellation_scopes::protocol_supported(protocol) {
@@ -3579,7 +3580,7 @@ async fn complete_activity_continuation(
     request: CommandRequest,
     Path(task_id): Path<String>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    WorkflowWorkerBody(body, _, _): WorkflowWorkerBody<ContinuationComplete>,
 ) -> Result<Json<Value>> {
     let protocol = request_protocol(&headers)?;
     // Server #1181: version 2 has its own request member and transaction.
@@ -3832,7 +3833,7 @@ async fn poll_query(
 async fn complete_query(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,
-    Json(body): Json<Value>,
+    WorkflowWorkerBody(body, _, _): WorkflowWorkerBody<QueryComplete>,
 ) -> Result<Json<Value>> {
     runtime.complete_query(&task_id, body).await.map(Json)
 }

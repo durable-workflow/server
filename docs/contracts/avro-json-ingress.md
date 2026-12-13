@@ -44,10 +44,10 @@ When enabled, the route accepts this body:
 - The response is the ordinary signal response. It contains no payload.
 
 This switch admits no other route. The selected-run signal route,
-signal-with-start and the activity-worker write routes each have their own
-switch, described below. Every other route, including updates, stream appends
-and workflow-task completions, keeps its existing parser, which refuses the
-`avro-json` codec.
+signal-with-start, the activity-worker write routes and the workflow-worker
+write routes each have their own switch, described below. Every other route,
+including updates and stream appends, keeps its existing parser, which refuses
+the `avro-json` codec.
 
 Restart with the switch off to roll back. Stored signals are already binary,
 so no data changes. A binary retry with the same typed arguments under the
@@ -279,9 +279,10 @@ JSON in one payload member of each activity-worker write route:
 These are the payloads an activity-only worker writes. No other member of these
 routes, and no other route, is admitted. In particular the activity
 continuation route (`…/continuation/complete`) carries workflow commands as
-well as the activity result. It belongs to the workflow-worker phase and keeps
-its existing parser. The signal switches do not admit these routes, and this
-switch does not admit theirs.
+well as the activity result. It belongs to the
+[workflow-worker input admission](#workflow-worker-input-admission). The
+signal switches do not admit these routes, and this switch does not admit
+theirs.
 
 When enabled, a completion looks like this:
 
@@ -362,3 +363,135 @@ Restart with the switch off to roll back. Stored results, failures and
 heartbeats are already binary, so no data changes. A binary retry of an
 admitted completion finds the attempt already closed, exactly as a binary
 retry of a binary completion does.
+
+## Workflow-worker input admission
+
+`DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED` is a separate Native startup
+setting. It defaults off and accepts the same values as the other Avro JSON
+switches. Native refuses invalid values at startup. Explicit `true` or `1`
+admits Avro JSON in every payload member a workflow worker writes. This is
+gate W1 of the [workflow-worker design](avro-json-workflow-workers.md).
+
+| Route | Members |
+| --- | --- |
+| `POST /api/worker/workflow-tasks/{task_id}/complete` | Each command's payload members, below |
+| `POST /api/worker/workflow-tasks/{task_id}/cancellation-scopes/checkpoint` | Each command's payload members, below |
+| `POST /api/worker/activity-tasks/{task_id}/continuation/complete` (v1 and v2) | `result`, and each `continuation.commands` payload member |
+| `POST /api/worker/query-tasks/{task_id}/complete` | `result_envelope` |
+
+The command members are these:
+
+| Command | Members |
+| --- | --- |
+| `complete_workflow` | `result` |
+| `schedule_activity` | `arguments` |
+| `start_child_workflow` | `arguments` |
+| `continue_as_new` | `arguments` |
+| `complete_update` | `result` |
+| `record_side_effect` | `result` |
+| `record_local_activity` | `arguments`, `result` |
+| `start_service_operation` | `request_payload` |
+| `upsert_memo` | `entries` |
+| `signal_external_workflow` | `arguments` |
+
+A command's `type` selects its members. A payload-named member of a command
+type that has no such member, such as `result` on `start_timer`, is not
+admitted and keeps its existing answer. The query completion's `result` is
+plain JSON that the caller receives as sent. It was never a binary payload,
+so it is not admitted either. A JSON-only worker can already answer a query
+that way. `result_envelope` is the query's Avro payload.
+
+These members are not admitted, because they are already plain JSON:
+
+- failure messages and details on `fail_workflow`, `fail_update`, workflow-task
+  failure and query failure;
+- search attributes;
+- workflow stream items;
+- local-activity attempt reports.
+
+The activity-worker switch does not admit any of these routes, and this
+switch does not admit the activity-worker routes. The continuation `result`
+is admitted here, with the commands it travels with.
+
+### Ordering and refusals
+
+The rules of the activity-worker admission apply unchanged:
+
+- The worker-plane guard runs first. The `none` auth driver gets
+  `403 avro_json_requires_identity` before any conversion.
+- The envelope must be exactly `codec` and `value`. Every member on the path to
+  an envelope must occur once in the request:
+  - `commands`;
+  - the command's `type` and the payload member;
+  - `continuation`, then its `commands`;
+  - `result` or `result_envelope`.
+
+  A repeated member is `422 invalid_avro_json_request`. Repeated members that
+  hold no Avro JSON keep the ordinary parser's answer.
+- The datum is checked against the fixed Value schema and the existing depth
+  (64 levels), count (16,384 Values) and byte limits. A non-Value datum is a
+  `422` validation failure naming the member, for example
+  `commands.2.arguments` or `continuation.commands.0.result`. A binary form
+  larger than `DW_MAX_PAYLOAD_BYTES` is `413 avro_json_payload_too_large`.
+  Codec unavailability is `503 avro_json_codec_unavailable`.
+- Every envelope of a request is converted before the handler runs. The
+  first refusal ends the request. It happens before the task is read, so it
+  records nothing and the lease is unchanged.
+
+After conversion each member is `{"codec":"avro","blob":"…"}`, the padded
+single-object binary with UTF-8 map key order. The request then follows the
+binary path unchanged: the command normalizer, the payload checks, the
+completion budget and the continuation prefix proof. Stored payloads, history,
+export and replay are byte for byte what a binary worker sending the same
+canonical bytes stores.
+
+A command that the binary path refuses is refused the same way after
+conversion. For example, Native does not serve `start_service_operation`, so
+it answers `unsupported_workflow_command` in either encoding.
+
+### Request digests
+
+Every request digest is computed over the converted body. That includes the
+continuation receipt's `request_hash`. Conversion is canonical, so an exact
+Avro JSON resend matches its first send. A resend that carries the same
+values as the canonical binary bytes also matches, in either encoding. A
+resend whose values differ is a different request and gets
+`409 conflicting_completion`. So does a binary resend whose map bytes differ
+from the canonical order, as any changed body does.
+
+### Default off
+
+With the switch off, every admitted member refuses an `avro-json` envelope with
+`422` and writes nothing:
+
+- a command member answers `validation_failed`, with a message under
+  `commands.{index}.{member}.codec` that starts with
+  `unsupported_payload_codec`;
+- the continuation `result` and the query `result_envelope` answer
+  `unsupported_payload_codec`.
+
+The worker can resend the same outcome as binary under the same lease.
+
+### Discovery
+
+With the switch on and authentication enforced, `GET /api/cluster/info`
+publishes this member under `capabilities`:
+
+```json
+{
+  "avro_json_workflow_worker_input_v1": {
+    "supported": true,
+    "version": 1
+  }
+}
+```
+
+With the switch off, or with the `none` auth driver, the member is absent.
+Like the other ingress members, it is not part of
+`worker_protocol.server_capabilities` and does not change registration
+replies or the worker capabilities digest. Version 1 covers exactly the
+members above and never widens. A new payload member needs version 2.
+
+Discovery grants no authority: the lease or attempt fence decides which
+worker may write. Restart with the switch off to roll back. Stored payloads
+are already binary, so no data changes.

@@ -76,8 +76,13 @@ paths:
         /workflows/{workflowId}/signal-with-start/{signalName}.
         avro_json_activity_worker_input_v1 covers the activity worker's
         result on complete, failure.details on fail and details on heartbeat
-        under /worker/activity-tasks/{taskId}. Without a route's member, send
-        binary Avro on that route.
+        under /worker/activity-tasks/{taskId}.
+        avro_json_workflow_worker_input_v1 covers the workflow worker's
+        command payloads on /worker/workflow-tasks/{taskId}/complete and the
+        cancellation-scope checkpoint, result and command payloads on
+        /worker/activity-tasks/{taskId}/continuation/complete, and
+        result_envelope on /worker/query-tasks/{taskId}/complete. Without a
+        route's member, send binary Avro on that route.
       parameters:
         - $ref: "#/components/parameters/NamespaceHeaderOptional"
       responses:
