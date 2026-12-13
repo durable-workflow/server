@@ -66,6 +66,23 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.4.0 / Server 3.57.0 (native)
+
+Chart 6.4.0 selects [native Server 3.57.0](../../../../docs/releases/3.57.0.md).
+It uses the same database schema as 3.56.0, so an upgrade from chart 6.3.x
+needs no schema step, and the chart's values are unchanged.
+
+- A fix for deployments that turned on an Avro JSON input switch (all off by
+  default, set through `config.extraEnv`): Server 3.53.0 to 3.56.0 stored
+  Avro JSON input maps in sorted key order. 3.57.0 keeps the writer's order.
+  Stored rows are not rewritten. The release notes say who is affected and
+  what to do (#1794).
+- New response descriptors `avro_json_workflow_task_responses_v2` and
+  `avro_json_activity_arguments_v2`, advertised beside `_v1` under the same
+  switches.
+- SDK behavior flag authoring is on in release builds, with no setting. No
+  published SDK proposes a flag yet (#1784).
+
 ### Chart 6.3.0 / Server 3.56.0 (native)
 
 Chart 6.3.0 selects [native Server 3.56.0](../../../../docs/releases/3.56.0.md).
