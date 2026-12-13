@@ -66,6 +66,23 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.3.0 / Server 3.56.0 (native)
+
+Chart 6.3.0 selects [native Server 3.56.0](../../../../docs/releases/3.56.0.md).
+It uses the same database schema as 3.55.0, so an upgrade from chart 6.2.x
+needs no schema step, and the chart's values are unchanged.
+
+- Avro JSON client input on the update routes and the message-stream append
+  route, behind two new settings, both off by default:
+  `DW_AVRO_JSON_UPDATE_INPUT_ENABLED` and
+  `DW_AVRO_JSON_MESSAGE_STREAM_INPUT_ENABLED`. Set them through
+  `config.extraEnv`. Each is independent of the other and of the signal
+  switches. Turn one off to roll back; stored rows are already binary (#1598).
+- A correction: `GET /api/cluster/info` now reports `capabilities.nexus:
+  false`, because native does not yet run a Nexus service call written in
+  workflow code. The new `capabilities.nexus_caller_history` covers the
+  caller-history route it does serve (#1746).
+
 ### Chart 6.2.0 / Server 3.55.0 (native)
 
 Chart 6.2.0 selects [native Server 3.55.0](../../../../docs/releases/3.55.0.md).
