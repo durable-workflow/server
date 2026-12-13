@@ -471,6 +471,71 @@ store_methods! {
         tx.rollback().await.unwrap();
     }
 
+    /// Server #1683: a poll reads its worker's registration once for all of
+    /// its admission checks, a probe reuses its fence row for the worker's
+    /// queue and build, and a transaction's fence check and claim share one
+    /// registration read.
+    pub(super) async fn qualify_poll_registration_reads(&self) {
+        const NARROW: [&str; 4] = [
+            "SELECT task_queue,build_id,status FROM workflow_worker_registrations WHERE worker_id=$1 AND namespace=$2",
+            "SELECT task_queue FROM workflow_worker_registrations WHERE worker_id=$1 AND namespace=$2",
+            "SELECT build_id FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2",
+            "SELECT task_queue,build_id FROM workflow_worker_registrations WHERE worker_id=$1 AND namespace=$2",
+        ];
+        use super::worker_poll_fence::{FENCE_REGISTRATION, FENCE_ROW};
+        self.register(json!({"worker_id":"reads-worker","task_queue":"reads","runtime":"php",
+            "supported_workflow_types":["reads"],"supported_activity_types":["reads"]}),
+            &QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+        // An empty workflow poll with a request ID, and an empty activity poll
+        // that takes the first-readiness probe.
+        for (kind, body) in [
+            ("workflow", json!({"worker_id":"reads-worker","task_queue":"reads","poll_request_id":"reads-empty","timeout_seconds":0})),
+            ("activity", json!({"worker_id":"reads-worker","task_queue":"reads","timeout_seconds":0})),
+        ] {
+            let (answer, reads) = super::sql_counts::measure(self.poll(body.clone(), kind, "1.20")).await;
+            let answer = answer.unwrap();
+            assert!(answer["task"].is_null(), "{kind}: {answer}");
+            for narrow in NARROW {
+                assert_eq!(reads.count(narrow), 0, "{kind}: {narrow}: {:?}", reads.entries());
+            }
+            // Admission; then for a workflow request, the read-only replay's
+            // fence check and the claim's registration (separate
+            // transactions); for an activity, the readiness snapshot's check.
+            let expected = if kind == "workflow" { 3 } else { 2 };
+            assert_eq!(reads.count(FENCE_ROW) + reads.count(FENCE_REGISTRATION), expected, "{kind}: {:?}", reads.entries());
+            // W9: a duplicate replays the empty workflow answer.
+            if kind == "workflow" {
+                assert_eq!(self.poll(body, kind, "1.20").await.unwrap(), answer);
+            }
+        }
+        // Admission refusals keep their order and reasons on the one read.
+        let refused = |body: Value| async move {
+            match self.poll(body, "workflow", "1.20").await {
+                Err(super::RuntimeError::Refused { reason, .. }) => reason,
+                other => panic!("expected a refusal: {other:?}"),
+            }
+        };
+        assert_eq!(refused(json!({"worker_id":"reads-nobody","task_queue":"reads","poll_request_id":"r1","timeout_seconds":0})).await, "worker_not_registered");
+        assert_eq!(refused(json!({"worker_id":"reads-worker","task_queue":"elsewhere","poll_request_id":"r2","timeout_seconds":0})).await, "task_queue_mismatch");
+        // Inside one locked transaction the fence check and the claim's
+        // registration read share one read, and a registration write in the
+        // same transaction is seen.
+        let super::worker_poll_fence::PollAdmission::Fenced(fence) = self.admit_worker_poll("reads-worker", "reads").await.unwrap()
+            else { panic!("the registered worker must be fenced"); };
+        let mut tx = self.begin().await.unwrap();
+        let (held, reads) = super::sql_counts::measure(async {
+            let held = self.worker_poll_fence_holds_in(&mut tx, &fence, "reads-worker").await.unwrap();
+            let row = self.fenced_claim_registration(&mut tx, &fence, "reads-worker").await.unwrap();
+            (held, row.is_some())
+        }).await;
+        assert_eq!(held, (true, true));
+        assert_eq!((reads.count(FENCE_REGISTRATION), reads.count(FENCE_ROW)), (1, 0), "{:?}", reads.entries());
+        Self::query("UPDATE workflow_worker_registrations SET status='draining' WHERE worker_id=$1 AND namespace=$2")
+            .bind("reads-worker").bind(self.namespace.as_ref()).execute(&mut *tx).await.unwrap();
+        assert!(!self.worker_poll_fence_holds_in(&mut tx, &fence, "reads-worker").await.unwrap(), "a write in the transaction ends the fence");
+        tx.rollback().await.unwrap();
+    }
+
     pub(super) async fn qualify_query_poll_transactions(&self) {
         self.count_worker().await;
         let workflow_id = "counted-query-workflow";
@@ -540,6 +605,7 @@ async fn sqlite_workflow_and_query_poll_transaction_counts() {
     store.qualify_same_run_offer_fence().await;
     store.qualify_claim_history_sequence().await;
     store.qualify_fenced_registration_reuse().await;
+    store.qualify_poll_registration_reads().await;
     store.qualify_query_poll_transactions().await;
     store.qualify_task_offer_key_usage().await;
     store.qualify_exact_update_validation_claim().await;

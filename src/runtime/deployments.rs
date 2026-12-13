@@ -404,12 +404,19 @@ where
         worker_id: &str,
         task_queue: &str,
     ) -> Result<()> {
-        let Some(worker) = Self::query("SELECT task_queue,build_id,status FROM workflow_worker_registrations WHERE worker_id=$1 AND namespace=$2")
-            .bind(worker_id).bind(self.namespace.as_ref()).fetch_optional(connection).await?
-        else {
+        let worker = Self::query("SELECT task_queue,build_id,status FROM workflow_worker_registrations WHERE worker_id=$1 AND namespace=$2")
+            .bind(worker_id).bind(self.namespace.as_ref()).fetch_optional(connection).await?;
+        Self::refuse_draining_registration(worker.as_ref(), worker_id, task_queue)
+    }
+
+    /// The draining refusal from a registration row the caller already read
+    /// with at least `task_queue`, `build_id` and `status` (a poll's single
+    /// admission read; Server #1683).
+    pub(super) fn refuse_draining_registration(worker: Option<&DB::Row>, worker_id: &str, task_queue: &str) -> Result<()> {
+        let Some(worker) = worker else {
             return Ok(());
         };
-        if DB::string(&worker, "task_queue")? != task_queue || DB::optional_string(&worker, "status")?.as_deref() != Some(DRAINING) {
+        if DB::string(worker, "task_queue")? != task_queue || DB::optional_string(worker, "status")?.as_deref() != Some(DRAINING) {
             return Ok(());
         }
         Err(RuntimeError::Protocol {
@@ -417,7 +424,7 @@ where
             response: json!({"task":null,"poll_status":"draining",
                 "error":format!("Worker [{worker_id}] is marked draining for task queue [{task_queue}] and cannot claim new tasks until the cohort is resumed."),
                 "reason":"worker_draining","worker_id":worker_id,"task_queue":task_queue,
-                "registered_build_id":DB::optional_string(&worker, "build_id")?.filter(|build| !build.is_empty()),
+                "registered_build_id":DB::optional_string(worker, "build_id")?.filter(|build| !build.is_empty()),
                 "worker_status":DRAINING,"drain_intent":DRAINING}),
         })
     }
