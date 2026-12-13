@@ -231,7 +231,7 @@ where
     usize: ColumnIndex<DB::Row>,
 {
     pub(super) async fn continuation_savepoint(&mut self) -> Result<ContinuationSavepoint<DB>> {
-        (&mut **self).execute("SAVEPOINT dw_activity_continuation").await?;
+        Self::control(self, "SAVEPOINT dw_activity_continuation").await?;
         Ok(ContinuationSavepoint { run_tags: self.run_tags.clone(), summaries: self.summaries.clone(),
             workflow_poll_replayed: self.workflow_poll_replayed.clone(), history_budget: self.history_budget,
             meter: self.meter.clone(), scope_history: self.scope_history.clone(),
@@ -241,7 +241,7 @@ where
     }
 
     pub(super) async fn rollback_continuation(&mut self, saved: ContinuationSavepoint<DB>) -> Result<()> {
-        (&mut **self).execute("ROLLBACK TO SAVEPOINT dw_activity_continuation").await?;
+        Self::control(self, "ROLLBACK TO SAVEPOINT dw_activity_continuation").await?;
         self.run_tags = saved.run_tags;
         self.summaries = saved.summaries;
         self.workflow_poll_replayed = saved.workflow_poll_replayed;
@@ -256,8 +256,12 @@ where
         self.release_continuation().await
     }
 
+    /// Keeps the continuation's work. MySQL and MariaDB keep the savepoint
+    /// until the transaction ends ([`Backend::RELEASES_SAVEPOINTS`]).
     pub(super) async fn release_continuation(&mut self) -> Result<()> {
-        (&mut **self).execute("RELEASE SAVEPOINT dw_activity_continuation").await?;
+        if DB::RELEASES_SAVEPOINTS {
+            Self::control(self, "RELEASE SAVEPOINT dw_activity_continuation").await?;
+        }
         Ok(())
     }
 
@@ -266,9 +270,7 @@ where
     /// cannot survive in the transaction's cancellation-history cache.
     pub(super) async fn poll_savepoint(&mut self) -> Result<PollSavepoint> {
         Store::<DB>::write_local_activities(self).await?;
-        // MySQL does not support savepoint commands in its prepared-statement
-        // protocol. Send these fixed transaction-control literals directly.
-        (&mut **self).execute("SAVEPOINT dw_poll_claim").await?;
+        Self::control(self, "SAVEPOINT dw_poll_claim").await?;
         // A rolled-back claim's history writes leave neither the remembered
         // sequence nor the remembered events behind (Server #1181).
         Ok(PollSavepoint { summaries: self.summaries.clone(), workflow_poll_replayed: self.workflow_poll_replayed.clone(),
@@ -276,7 +278,7 @@ where
     }
 
     pub(super) async fn rollback_poll_claim(&mut self, saved: PollSavepoint) -> Result<()> {
-        (&mut **self).execute("ROLLBACK TO SAVEPOINT dw_poll_claim").await?;
+        Self::control(self, "ROLLBACK TO SAVEPOINT dw_poll_claim").await?;
         self.summaries = saved.summaries;
         self.workflow_poll_replayed = saved.workflow_poll_replayed;
         self.history_sequences = saved.history_sequences;
@@ -288,8 +290,21 @@ where
         self.release_poll_claim().await
     }
 
+    /// Keeps the claim's work, as [`release_continuation`](Self::release_continuation).
     pub(super) async fn release_poll_claim(&mut self) -> Result<()> {
-        (&mut **self).execute("RELEASE SAVEPOINT dw_poll_claim").await?;
+        if DB::RELEASES_SAVEPOINTS {
+            Self::control(self, "RELEASE SAVEPOINT dw_poll_claim").await?;
+        }
+        Ok(())
+    }
+
+    /// A fixed transaction-control literal, sent directly: MySQL's
+    /// prepared-statement protocol has no savepoint commands. Tests count
+    /// them with the prepared statements.
+    async fn control(&mut self, sql: &'static str) -> Result<()> {
+        #[cfg(test)]
+        super::sql_counts::record(sql);
+        (&mut **self).execute(sql).await?;
         Ok(())
     }
 

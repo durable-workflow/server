@@ -290,6 +290,14 @@ pub(super) trait Backend: Database {
     // snapshot already is one; MySQL overrides it.
     const REPEATABLE_READ_SNAPSHOT_BEGIN: &str = Self::READ_SNAPSHOT_BEGIN;
     const COMMIT_HANDOFF: bool = false;
+    /// Whether a savepoint that is kept is released at once (Server #1683).
+    /// PostgreSQL's savepoint is a subtransaction that lasts until released,
+    /// and SQLite's statement costs no round trip. MySQL and MariaDB drop
+    /// every savepoint at commit or rollback, `ROLLBACK TO SAVEPOINT` drops
+    /// only the later ones, and a `SAVEPOINT` that reuses a name replaces the
+    /// earlier one, so an unreleased savepoint changes no outcome there; the
+    /// release would only be a round trip.
+    const RELEASES_SAVEPOINTS: bool = true;
     /// Lift [`STATEMENT_REPLY_BOUND`] from a pool connection for one
     /// transaction whose statements have no server-side or batch bound
     /// (Server #1368). The next checkout restores it. PostgreSQL keeps it:
@@ -878,6 +886,7 @@ impl Backend for MySql {
         connection.set_reply_timeout(None);
     }
     const COMMIT_HANDOFF: bool = true;
+    const RELEASES_SAVEPOINTS: bool = false;
     const HISTORY_SEQUENCE_MAX: i64 = u32::MAX as i64;
     const HISTORY_ADVANCE_RETURNS_ROW: bool = false;
     const HISTORY_ADVANCE_SQL: &str = "UPDATE workflow_runs SET last_history_sequence=LAST_INSERT_ID(last_history_sequence+1) WHERE id=$1 AND last_history_sequence>=0 AND last_history_sequence<$2";

@@ -1813,6 +1813,20 @@ mod tests {
         }).await.expect("bounded PostgreSQL v2 transition-state qualification");
     }
 
+    // Server #1683: a v2 step's statements, savepoints included, do not
+    // depend on the history length on this backend either.
+    #[tokio::test]
+    #[ignore = "requires the existing disposable postgres source suite"]
+    async fn qualification_v2_step_statements() {
+        tokio::time::timeout(Duration::from_secs(120), async {
+            let db = Database::new().await;
+            let store = super::super::store::Store::new(PostgresStorage::open(db.options.clone()).await.unwrap().into_pool());
+            Box::pin(store.qualify_v2_statement_counts()).await;
+            store.close().await;
+            db.remove().await;
+        }).await.expect("bounded PostgreSQL v2 step statement qualification");
+    }
+
     #[tokio::test]
     #[ignore = "requires the existing disposable postgres source suite"]
     async fn qualification_commit_handoff_and_history_allocation() {
