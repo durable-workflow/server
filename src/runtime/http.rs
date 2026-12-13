@@ -3294,22 +3294,23 @@ async fn strict_activity_poll(
             }
             answer = Value::Null;
         }
+        // The claim waits in whole seconds: wait out the fraction first, so
+        // the re-claim's own wait ends at this poll's deadline.
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.as_secs() == 0 {
-            // Less than a second is left, and the claim waits in whole
-            // seconds: wait out the rest, then answer empty.
-            tokio::time::sleep(remaining).await;
-            if answer["poll_status"] == "empty" {
-                return Ok(Json(answer).into_response());
-            }
+        let whole = remaining.as_secs();
+        tokio::time::sleep(remaining - std::time::Duration::from_secs(whole)).await;
+        if whole == 0 {
             let mut empty = super::store::activity_server_time("activity",
                 json!({"task": null, "poll_status": "empty", "server_capabilities": capabilities()}));
             empty["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
             return Ok(Json(empty).into_response());
         }
         let mut again = body.clone();
-        again["timeout_seconds"] = json!(remaining.as_secs());
+        again["timeout_seconds"] = json!(whole);
         answer = runtime.poll_with_trace_registration(again, "activity", protocol, Default::default(), 0, grants).await?;
+        if !answer["task"].is_object() {
+            return Ok(Json(answer).into_response());
+        }
     }
 }
 
