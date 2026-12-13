@@ -97,6 +97,15 @@ store_methods! {
                 "the carried workflow claim stores its answer once: {:#?}", entries(counts));
             assert_eq!(counts.count("INSERT INTO dw_task_completions(task_id,receipt) VALUES ($1,$2)"), 2);
             assert_eq!(counts.count_prefix("UPDATE dw_task_completions SET receipt="), 0);
+            // Server #1683: MySQL and MariaDB keep the savepoints of kept work
+            // instead of releasing each one.
+            let releases = |savepoints: usize| if DB::RELEASES_SAVEPOINTS { savepoints } else { 0 };
+            assert_eq!(counts.count("SAVEPOINT dw_activity_continuation"), 1);
+            assert_eq!(counts.count("RELEASE SAVEPOINT dw_activity_continuation"), releases(1));
+            let claims = counts.count("SAVEPOINT dw_poll_claim");
+            assert!(claims >= 1, "the carried claims: {:#?}", entries(counts));
+            assert_eq!(counts.count("RELEASE SAVEPOINT dw_poll_claim"), releases(claims));
+            assert_eq!(counts.count_prefix("ROLLBACK TO SAVEPOINT"), 0);
         }
         for counts in [&short, &long] {
             Self::assert_run_snapshot_reads(counts, false);
@@ -176,7 +185,37 @@ store_methods! {
         assert_eq!(tx.remembered_events.as_ref().map(Vec::len), Some(1));
         let row = Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1").bind(run_id).fetch_one(&mut *tx).await.unwrap();
         assert_eq!(DB::number(&row, "last_history_sequence").unwrap(), start + 2, "matching the database");
-        tx.rollback().await.unwrap();
+        // Server #1683: MySQL and MariaDB keep released savepoints until the
+        // transaction ends. A claim that reuses the name rolls back to its own
+        // point, not to the kept one before it.
+        let claim = tx.poll_savepoint().await.unwrap();
+        Self::append(&mut tx, run_id, "SideEffectRecorded", json!({"result":"refused"}), None, None).await.unwrap();
+        tx.rollback_poll_claim(claim).await.unwrap();
+        let row = Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1").bind(run_id).fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(DB::number(&row, "last_history_sequence").unwrap(), start + 2, "the reused name rewinds only its own claim");
+        // A claim kept inside a continuation that is then rolled back goes
+        // with it, and a later claim and continuation work as before.
+        let saved = tx.continuation_savepoint().await.unwrap();
+        let claim = tx.poll_savepoint().await.unwrap();
+        Self::append(&mut tx, run_id, "SideEffectRecorded", json!({"result":"nested"}), None, None).await.unwrap();
+        tx.release_poll_claim().await.unwrap();
+        drop(claim);
+        tx.rollback_continuation(saved).await.unwrap();
+        let claim = tx.poll_savepoint().await.unwrap();
+        Self::append(&mut tx, run_id, "SideEffectRecorded", json!({"result":"after"}), None, None).await.unwrap();
+        tx.rollback_poll_claim(claim).await.unwrap();
+        let saved = tx.continuation_savepoint().await.unwrap();
+        Self::append(&mut tx, run_id, "SideEffectRecorded", json!({"result":"continued"}), None, None).await.unwrap();
+        tx.release_continuation().await.unwrap();
+        drop(saved);
+        let row = Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1").bind(run_id).fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(DB::number(&row, "last_history_sequence").unwrap(), start + 3, "only the released continuation's event is kept");
+        assert_eq!(tx.history_sequences.get(run_id), Some(&(start + 3)));
+        tx.commit().await.unwrap();
+        let events = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='SideEffectRecorded' ORDER BY sequence")
+            .bind(run_id).fetch_all(&self.pool).await.unwrap();
+        let results: Vec<String> = events.iter().map(|row| DB::document_row(row, "payload").unwrap()["result"].to_string()).collect();
+        assert_eq!(results, ["null", "\"kept\"", "\"continued\""], "the committed history holds exactly the kept writes");
     }
 }
 
