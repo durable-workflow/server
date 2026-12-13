@@ -6,6 +6,14 @@ const READER_CAPABILITY: &str = "sdk_behavior_flags_reader";
 const PROPOSAL: &str = "sdk_behavior_flags";
 const ACTIVATION: &str = "sdk_behavior_flags_activation";
 const ACTIVATED: &str = "SdkBehaviorFlagsActivated";
+const AUTHORING_CAPABILITY: &str = "sdk_behavior_flags_authoring";
+
+/// Server #1784: the release-build configuration that authors flags, as a
+/// server started with `DW_WORKFLOW_TURN_ENROLLMENT=true` runs. No debug
+/// fixture is involved, so these cases also run in release builds.
+fn authoring(runtime: Runtime) -> Runtime {
+    runtime.with_workflow_turn_rollout()
+}
 
 fn registration(worker: &str, offers_reader: bool) -> Value {
     let mut registration = json!({
@@ -92,7 +100,7 @@ async fn task_history(app: &Router, task: &Value, mut token: Value) -> (Vec<Valu
 #[tokio::test]
 async fn an_advancing_completion_applies_flags_to_the_carried_turn_only() {
     let database = TestDatabase::new().await;
-    let runtime = database.open().await.unwrap().with_sdk_behavior_flags_fixture();
+    let runtime = authoring(database.open().await.unwrap());
     let app = router(runtime.clone());
     let worker = "activating-worker";
     let workflow = "retained-flag-emitter";
@@ -192,12 +200,11 @@ async fn an_advancing_completion_applies_flags_to_the_carried_turn_only() {
 async fn import_recreates_the_open_turn_flags_and_refuses_them_on_an_unqualified_target() {
     let source_db = TestDatabase::new().await;
     let target_db = TestDatabase::new().await;
-    let source_runtime = source_db.open().await.unwrap().with_sdk_behavior_flags_fixture();
+    let source_runtime = authoring(source_db.open().await.unwrap());
     let target_storage = target_db.open().await.unwrap();
     let target_runtime = target_storage.clone().with_workflow_turn_replay();
     let source = router(source_runtime.clone());
-    let mut target = router(target_runtime.clone());
-    let closed_gate = router(target_storage.clone().with_workflow_turn_negotiation());
+    let target = router(target_runtime.clone());
     let workflow = "portable-flag-turn";
     register(&source, "source", true).await;
     let run = start(&source, workflow).await;
@@ -216,26 +223,31 @@ async fn import_recreates_the_open_turn_flags_and_refuses_them_on_an_unqualified
         assert!(task["payload"].get("_server_effective_sdk_behavior_flags").is_none());
     }
     let import_path = "/api/workflows/import/history";
-    let (status, rejected) = request(&closed_gate, "POST", import_path, json!({"bundle":bundle})).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejected}");
-    workflow_import_fences::refused(&rejected, "turns.sdk_behavior_flags_unavailable", "runnable SDK behavior flag histories");
+    // Only a debug fixture records turns without reading flags.
+    #[cfg(debug_assertions)]
+    {
+        let closed_gate = router(target_storage.clone().with_workflow_turn_negotiation());
+        let (status, rejected) = request(&closed_gate, "POST", import_path, json!({"bundle":bundle})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejected}");
+        workflow_import_fences::refused(&rejected, "turns.sdk_behavior_flags_unavailable", "runnable SDK behavior flag histories");
 
-    let registration = register(&closed_gate, "default-worker", true).await;
-    assert!(registration["server_capabilities"].get(READER_CAPABILITY).is_none());
-    let legacy = start(&closed_gate, "gated-proposal").await;
-    let legacy_claim = claim(&closed_gate, poll_request("default-worker", "no-flags")).await;
-    assert!(legacy_claim.get(EFFECTIVE).is_none());
-    let legacy_path = complete_path(&legacy_claim);
-    let mut legacy_body = completion(&legacy_claim, json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}]));
-    legacy_body[PROPOSAL] = json!(["go.selector-order"]);
-    let (status, rejected) = request_protocol(&closed_gate, "POST", &legacy_path, legacy_body.clone(), PROTOCOL).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
-    assert_eq!(rejected["reason"], "sdk_behavior_flags_unavailable");
-    legacy_body.as_object_mut().unwrap().remove(PROPOSAL);
-    let (status, done) = request_protocol(&closed_gate, "POST", &legacy_path, legacy_body, PROTOCOL).await;
-    assert_eq!(status, StatusCode::OK, "{done}");
-    let legacy_history = run_history(&closed_gate, &legacy["workflow_id"], &legacy["run_id"]).await;
-    assert!(activations(&legacy_history).is_empty());
+        let registration = register(&closed_gate, "default-worker", true).await;
+        assert!(registration["server_capabilities"].get(READER_CAPABILITY).is_none());
+        let legacy = start(&closed_gate, "gated-proposal").await;
+        let legacy_claim = claim(&closed_gate, poll_request("default-worker", "no-flags")).await;
+        assert!(legacy_claim.get(EFFECTIVE).is_none());
+        let legacy_path = complete_path(&legacy_claim);
+        let mut legacy_body = completion(&legacy_claim, json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}]));
+        legacy_body[PROPOSAL] = json!(["go.selector-order"]);
+        let (status, rejected) = request_protocol(&closed_gate, "POST", &legacy_path, legacy_body.clone(), PROTOCOL).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+        assert_eq!(rejected["reason"], "sdk_behavior_flags_unavailable");
+        legacy_body.as_object_mut().unwrap().remove(PROPOSAL);
+        let (status, done) = request_protocol(&closed_gate, "POST", &legacy_path, legacy_body, PROTOCOL).await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        let legacy_history = run_history(&closed_gate, &legacy["workflow_id"], &legacy["run_id"]).await;
+        assert!(activations(&legacy_history).is_empty());
+    }
 
     let (status, imported) = request(&target, "POST", import_path, json!({"bundle":bundle})).await;
     assert_eq!((status, imported["status"].as_str()), (StatusCode::CREATED, Some("imported")), "{imported}");
@@ -252,7 +264,12 @@ async fn import_recreates_the_open_turn_flags_and_refuses_them_on_an_unqualified
     let unflagged = start(&target, "unflagged-on-the-same-queue").await;
     let ordinary = claim(&target, poll_request("target", "ordinary-without-reader")).await;
     assert_eq!(ordinary["run_id"], unflagged["run_id"]);
-    let complete = completion(&ordinary, json!([{"type":"complete_workflow","result":envelope(Payload::Long(2))}]));
+    let mut complete = completion(&ordinary, json!([{"type":"complete_workflow","result":envelope(Payload::Long(2))}]));
+    // A run outside logical turns has nowhere to record a flag.
+    complete[PROPOSAL] = json!(["go.selector-order"]);
+    let (status, refused) = request_protocol(&target, "POST", &complete_path(&ordinary), complete.clone(), PROTOCOL).await;
+    assert_eq!((status, refused["reason"].as_str()), (StatusCode::CONFLICT, Some("sdk_behavior_flags_unavailable")), "{refused}");
+    complete.as_object_mut().unwrap().remove(PROPOSAL);
     let (status, recorded) = request_protocol(&target, "POST", &complete_path(&ordinary), complete, PROTOCOL).await;
     assert_eq!(status, StatusCode::OK, "{recorded}");
 
@@ -261,20 +278,15 @@ async fn import_recreates_the_open_turn_flags_and_refuses_them_on_an_unqualified
     assert_eq!(restored["task_id"], open["task_id"]);
     assert_eq!(restored["workflow_task_turn"], open["workflow_task_turn"]);
     assert_eq!(restored[EFFECTIVE], open[EFFECTIVE]);
+    // The replay-only release configuration authors on an imported turn.
     let mut closure = completion(&restored, json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}]));
     let history = run_history(&target, &run["workflow_id"], &run["run_id"]).await;
-    closure[PROPOSAL] = json!(["go.final-order"]);
-    let (status, refused) = request_protocol(&target, "POST", &complete_path(&restored), closure.clone(), PROTOCOL).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
-    assert_eq!(refused["reason"], "sdk_behavior_flags_unavailable");
-    assert_eq!(claim(&target, poll_request("target", "restored-open")).await, restored);
-    assert_eq!(run_history(&target, &run["workflow_id"], &run["run_id"]).await, history);
-
-    target = router(target_storage.with_sdk_behavior_flags_fixture());
     closure[PROPOSAL] = json!(["go.selector-order"]);
     let (status, refused) = request_protocol(&target, "POST", &complete_path(&restored), closure.clone(), PROTOCOL).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert_eq!(refused["reason"], "sdk_behavior_flag_already_active");
+    assert_eq!(claim(&target, poll_request("target", "restored-open")).await, restored);
+    assert_eq!(run_history(&target, &run["workflow_id"], &run["run_id"]).await, history);
     closure[PROPOSAL] = json!(["go.final-order"]);
     let (status, done) = request_protocol(&target, "POST", &complete_path(&restored), closure, PROTOCOL).await;
     assert_eq!(status, StatusCode::OK, "{done}");
@@ -299,7 +311,6 @@ async fn import_recreates_the_open_turn_flags_and_refuses_them_on_an_unqualified
     assert_ne!(successor["run_id"], run["run_id"]);
     assert_eq!(successor["workflow_task_turn"]["turn_sequence"], 1);
     assert_eq!(successor[EFFECTIVE], json!([]));
-    drop(closed_gate);
     drop(target);
     drop(source);
     target_runtime.close().await;
@@ -311,7 +322,7 @@ async fn import_recreates_the_open_turn_flags_and_refuses_them_on_an_unqualified
 #[tokio::test]
 async fn flagged_query_and_validation_require_a_reader_on_the_selected_protocol() {
     let database = TestDatabase::new().await;
-    let runtime = database.open().await.unwrap().with_sdk_behavior_flags_fixture();
+    let runtime = authoring(database.open().await.unwrap());
     let app = router(runtime.clone());
     let worker = register(&app, "reader", true).await;
     register(&app, "turn-reader", false).await;
@@ -419,7 +430,7 @@ async fn flagged_query_and_validation_require_a_reader_on_the_selected_protocol(
 #[tokio::test]
 async fn flagged_activity_continuations_save_the_result_for_an_ordinary_workflow_claim() {
     let database = TestDatabase::new().await;
-    let runtime = database.open().await.unwrap().with_sdk_behavior_flags_fixture();
+    let runtime = authoring(database.open().await.unwrap());
     let app = router(runtime.clone());
     let worker = "flagged-continuation-reader";
     let mut body = registration(worker, true);
@@ -512,13 +523,16 @@ async fn flagged_activity_continuations_save_the_result_for_an_ordinary_workflow
 async fn unsupported_flag_releases_the_same_turn_for_a_different_registration() {
     let database = TestDatabase::new().await;
     let stored = database.open().await.unwrap();
-    let ordinary = router(stored.clone().with_workflow_turn_negotiation());
-    let (status, discovery) = request(&ordinary, "GET", "/api/cluster/info", Value::Null).await;
-    assert_eq!(status, StatusCode::OK, "{discovery}");
-    assert!(discovery["worker_protocol"]["server_capabilities"].get(READER_CAPABILITY).is_none());
-    drop(ordinary);
+    #[cfg(debug_assertions)]
+    {
+        let ordinary = router(stored.clone().with_workflow_turn_negotiation());
+        let (status, discovery) = request(&ordinary, "GET", "/api/cluster/info", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{discovery}");
+        assert!(discovery["worker_protocol"]["server_capabilities"].get(READER_CAPABILITY).is_none());
+        assert!(discovery["worker_protocol"]["server_capabilities"].get(AUTHORING_CAPABILITY).is_none());
+    }
 
-    let runtime = stored.with_sdk_behavior_flags_fixture();
+    let runtime = authoring(stored);
     let app = router(runtime.clone());
     let (status, discovery) = request(&app, "GET", "/api/cluster/info", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{discovery}");
@@ -598,6 +612,8 @@ async fn unsupported_flag_releases_the_same_turn_for_a_different_registration() 
     database.remove().await;
 }
 
+// Only the debug fixture can turn authoring off while flags are read.
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn replay_after_authoring_is_disabled_keeps_flags_and_the_original_receipt() {
     let database = TestDatabase::new().await;
@@ -652,6 +668,114 @@ async fn replay_after_authoring_is_disabled_keeps_flags_and_the_original_receipt
     let retained = activations(&exported["history_events"]);
     assert_eq!(retained.len(), 1);
     assert_eq!(retained[0]["payload"], recorded[ACTIVATION]);
+    drop(app);
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// Server #1784: release builds accept a proposal only on a logical turn that
+/// the live, acknowledged reader registration claimed. The flag it records
+/// then goes only to readers.
+#[tokio::test]
+async fn release_builds_accept_proposals_only_from_an_acknowledged_reader() {
+    let database = TestDatabase::new().await;
+    let runtime = authoring(database.open().await.unwrap());
+    let app = router(runtime.clone());
+    let (status, discovery) = request(&app, "GET", "/api/cluster/info", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{discovery}");
+    let advertised = &discovery["worker_protocol"]["server_capabilities"];
+    let descriptor = json!({"supported":true,"minimum_protocol_version":PROTOCOL});
+    assert_eq!(advertised[AUTHORING_CAPABILITY], descriptor, "{advertised}");
+    assert_eq!(advertised[READER_CAPABILITY], descriptor, "{advertised}");
+    let reader = register(&app, "reader", true).await;
+    assert_eq!(reader["server_capabilities"][READER_CAPABILITY], descriptor);
+    assert_eq!(reader["server_capabilities"][AUTHORING_CAPABILITY], descriptor);
+    let plain = register(&app, "turn-only", false).await;
+    assert_eq!(plain["server_capabilities"]["workflow_task_turns"]["supported"], true, "{plain}");
+    assert!(plain["server_capabilities"].get(READER_CAPABILITY).is_none(), "{plain}");
+    assert!(plain["server_capabilities"].get(AUTHORING_CAPABILITY).is_none(), "{plain}");
+
+    let workflow = "release-flag-author";
+    let run = start(&app, workflow).await;
+    let refused_by = async |task: &Value, poll: Value, proposal: &str| {
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let mut body = completion(task, json!([{"type":"start_timer","delay_seconds":0}]));
+        body[PROPOSAL] = json!([proposal]);
+        let (status, refused) = request_protocol(&app, "POST", &complete_path(task), body, PROTOCOL).await;
+        assert_eq!((status, refused["reason"].as_str()), (StatusCode::CONFLICT, Some("sdk_behavior_flags_reader_required")), "{refused}");
+        assert_eq!(claim(&app, poll).await, *task, "the refused claim keeps its lease");
+        assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, history, "a refusal writes nothing");
+    };
+    let advance = async |task: &Value| {
+        let body = completion(task, json!([{"type":"start_timer","delay_seconds":0}]));
+        let (status, done) = request_protocol(&app, "POST", &complete_path(task), body, PROTOCOL).await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert!(done.get(ACTIVATION).is_none(), "{done}");
+    };
+
+    // A turn worker that never acknowledged the reader.
+    let poll = poll_request("turn-only", "non-reader-claim");
+    let first = claim(&app, poll.clone()).await;
+    assert_eq!(first["run_id"], run["run_id"]);
+    assert_eq!(first["workflow_task_turn"]["turn_sequence"], 1, "{first}");
+    refused_by(&first, poll, "go.selector-order").await;
+    advance(&first).await;
+
+    // A reader that re-registers without the reader loses its claim, and
+    // its next claim can't author either.
+    let stale = claim(&app, poll_request("reader", "replaced-reader-claim")).await;
+    assert_eq!(stale["workflow_task_turn"]["turn_sequence"], 2, "{stale}");
+    let replaced = register(&app, "reader", false).await;
+    assert_ne!(replaced["registration_token"], reader["registration_token"]);
+    assert!(replaced["server_capabilities"].get(AUTHORING_CAPABILITY).is_none(), "{replaced}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let mut body = completion(&stale, json!([{"type":"start_timer","delay_seconds":0}]));
+    body[PROPOSAL] = json!(["go.selector-order"]);
+    let (status, lost) = request_protocol(&app, "POST", &complete_path(&stale), body, PROTOCOL).await;
+    assert_eq!((status, lost["reason"].as_str()), (StatusCode::CONFLICT, Some("task_not_leased")), "{lost}");
+    assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, history);
+    let poll = poll_request("reader", "former-reader-claim");
+    let second = claim(&app, poll.clone()).await;
+    assert_eq!(second["workflow_task_turn"], stale["workflow_task_turn"], "{second}");
+    refused_by(&second, poll, "go.selector-order").await;
+    advance(&second).await;
+
+    // The live acknowledged reader authors on its own claim.
+    register(&app, "reader", true).await;
+    let third = claim(&app, poll_request("reader", "acknowledged-reader-claim")).await;
+    assert_eq!(third["workflow_task_turn"]["turn_sequence"], 3, "{third}");
+    assert_eq!(third[EFFECTIVE], json!([]));
+    let mut body = completion(&third, json!([{"type":"start_timer","delay_seconds":0}]));
+    body[PROPOSAL] = json!(["go.selector-order"]);
+    let (status, wrote) = request_protocol(&app, "POST", &complete_path(&third), body.clone(), PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{wrote}");
+    assert_eq!(wrote["recorded"], true, "{wrote}");
+    let activation = &wrote[ACTIVATION];
+    assert_eq!(activation["added_sdk_behavior_flags"], json!(["go.selector-order"]), "{wrote}");
+    assert_eq!(activation["turn_sequence"], 3, "{wrote}");
+    let (status, repeated) = request_protocol(&app, "POST", &complete_path(&third), body, PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{repeated}");
+    assert_eq!((repeated["recorded"].as_bool(), &repeated[ACTIVATION]), (Some(false), activation));
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let [recorded] = activations(&history)[..] else { panic!("{history}") };
+    assert_eq!(recorded["payload"], *activation);
+
+    // The flagged successor goes only to a reader.
+    let mut idle = poll_request("turn-only", "flagged-non-reader");
+    idle["timeout_seconds"] = json!(0);
+    let (status, answer) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll", idle, PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(answer["task"].is_null(), "{answer}");
+    let flagged = claim(&app, poll_request("reader", "flagged-reader")).await;
+    assert_eq!(flagged["run_id"], run["run_id"]);
+    assert_eq!(flagged[EFFECTIVE], json!(["go.selector-order"]));
+    assert_eq!(flagged["workflow_task_turn"]["turn_sequence"], 4);
+    let finish = completion(&flagged, json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}]));
+    let (status, done) = request_protocol(&app, "POST", &complete_path(&flagged), finish, PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["run_status"], "completed");
+    let exported = export(&app, workflow, &run).await;
+    assert_eq!(activations(&exported["history_events"]).len(), 1, "{exported}");
     drop(app);
     runtime.close().await;
     database.remove().await;

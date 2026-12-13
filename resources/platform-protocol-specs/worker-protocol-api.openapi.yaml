@@ -50,6 +50,20 @@ x-durable-workflow-sdk-behavior-flag-replay:
   incompatible_claim_report_member: sdk_behavior_flag_incompatibility
   incompatible_claim_report_endpoint: /worker/workflow-tasks/{taskId}/fail
   incompatible_claim_receipt: { outcome: released, reason: unsupported_sdk_behavior_flag }
+x-durable-workflow-sdk-behavior-flag-authoring:
+  server_capability: sdk_behavior_flags_authoring
+  requires_registration_acknowledgement: sdk_behavior_flags_reader
+  request_version: "1.24"
+  endpoint: /worker/workflow-tasks/{taskId}/complete
+  request_member: sdk_behavior_flags
+  receipt_member: sdk_behavior_flags_activation
+  activation_history_event: SdkBehaviorFlagsActivated
+  author_rule: the_live_acknowledged_reader_registration_that_made_this_logical_turn_claim
+  refusals:
+    sdk_behavior_flags_reader_required: the_claim_was_not_made_by_the_live_acknowledged_reader_registration
+    sdk_behavior_flags_unavailable: authoring_is_off_or_the_claim_is_outside_a_logical_turn_or_the_request_is_a_checkpoint
+    sdk_behavior_flag_already_active: a_proposed_flag_is_already_effective_for_this_turn
+    invalid_sdk_behavior_flags: the_set_is_not_unique_non_empty_trimmed_strings
 x-durable-workflow-carried-activity-poll:
   server_capability: workflow_task_completion_activity_poll
   endpoint: /worker/workflow-tasks/{taskId}/complete
@@ -2013,6 +2027,12 @@ components:
         sdk_behavior_flags_reader:
           $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration"
           description: Discovery advertises replay support. Registration acknowledges the reader offer for that live registration.
+        sdk_behavior_flags_authoring:
+          $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration"
+          description: >-
+            The server records sdk_behavior_flags proposals on advancing workflow-task completions.
+            Discovery advertises it; a registration response carries it only with the sdk_behavior_flags_reader
+            acknowledgement, because only that registration may propose. It is never offered by a worker.
         activity_failure_cause_chain:
           $ref: "#/components/schemas/ActivityFailureCauseChainCapability"
         observability_context:
@@ -4242,6 +4262,15 @@ components:
           $ref: "#/components/schemas/StickyCacheClaim"
           x-durable-workflow-minimum-protocol-version: "1.18"
           x-durable-workflow-worker-capability: sticky_execution
+        sdk_behavior_flags:
+          allOf:
+            - $ref: "#/components/schemas/SdkBehaviorFlagSet"
+          description: >-
+            Flags this logical turn activates for following turns. Requires server capability
+            sdk_behavior_flags_authoring, protocol 1.24, and a claim made by the live registration that
+            acknowledged sdk_behavior_flags_reader; any other claim is refused with 409
+            sdk_behavior_flags_reader_required before anything is written. Not valid on a checkpoint.
+          x-durable-workflow-minimum-protocol-version: "1.24"
     StickyCacheClaim:
       type: object
       additionalProperties: false
@@ -4561,6 +4590,9 @@ components:
               $ref: "#/components/schemas/CarriedWorkflowPollResult"
             continuation_tail:
               $ref: "#/components/schemas/ContinuationTail"
+            sdk_behavior_flags_activation:
+              $ref: "#/components/schemas/SdkBehaviorFlagsActivatedHistoryPayload"
+              description: The recorded activation when the completion proposed flags; repeated on an exact retry.
     ContinuationTail:
       type: object
       description: >

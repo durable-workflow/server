@@ -6,6 +6,11 @@ use serde_json::{Value, json};
 use super::{Result, refuse, transaction::Transaction, workflow_turns::OpenTurn};
 
 pub(super) const READER_CAPABILITY: &str = "sdk_behavior_flags_reader";
+/// Server #1784: advertised apart from the reader, so an SDK proposes a flag
+/// only where the server accepts proposals.
+pub(super) const AUTHORING_CAPABILITY: &str = "sdk_behavior_flags_authoring";
+/// A proposal from a claim that was not made by the live acknowledged reader.
+pub(super) const AUTHOR_NOT_READER: &str = "sdk_behavior_flags_reader_required";
 pub(super) const ACTIVATED: &str = "SdkBehaviorFlagsActivated";
 pub(super) const ORDINARY_CLAIM_REQUIRED: &str = "sdk_behavior_flags_require_workflow_claim";
 pub(super) const PROPOSAL: &str = "sdk_behavior_flags";
@@ -95,14 +100,23 @@ store_methods! {
         Ok(payload[REFUSALS][worker]["incarnation"] != super::worker_sessions::incarnation_digest(&token))
     }
 
+    /// Binds the claim to the reader's registration incarnation. A flagged
+    /// claim always needs it; an unflagged claim by an acknowledged reader
+    /// carries it too, because only that claim may propose a flag (#1784).
     pub(super) async fn bind_sdk_behavior_flag_reader(
         &self, connection: &mut DB::Connection, payload: &mut Value, worker: &str, effective: &BTreeSet<String>,
+        acknowledged_reader: bool,
     ) -> Result<()> {
         payload.as_object_mut().expect("normalized workflow task payload").shift_remove(CLAIM_INCARNATION);
-        if !effective.is_empty() {
-            let token = self.workflow_reader_registration_token(connection, worker).await?
-                .ok_or_else(|| refuse(StatusCode::CONFLICT, "worker_registration_lost_authority"))?;
-            payload[CLAIM_INCARNATION] = json!(super::worker_sessions::incarnation_digest(&token));
+        if !effective.is_empty() || acknowledged_reader {
+            let token = self.workflow_reader_registration_token(connection, worker).await?;
+            // Without a live incarnation an unflagged claim stays unbound,
+            // so it can't author; a flagged claim can't be delivered at all.
+            match token {
+                Some(token) => payload[CLAIM_INCARNATION] = json!(super::worker_sessions::incarnation_digest(&token)),
+                None if !effective.is_empty() => return Err(refuse(StatusCode::CONFLICT, "worker_registration_lost_authority")),
+                None => {}
+            }
         }
         payload[CLAIM_EFFECTIVE] = json!(effective);
         Ok(())

@@ -1517,6 +1517,9 @@ async fn cluster(
     if runtime.workflow_turn_mode().reads_sdk_behavior_flags() {
         worker_capabilities[super::sdk_behavior_flags::READER_CAPABILITY] = super::workflow_turns::descriptor();
     }
+    if runtime.workflow_turn_mode().sdk_behavior_flag_authoring() {
+        worker_capabilities[super::sdk_behavior_flags::AUTHORING_CAPABILITY] = super::workflow_turns::descriptor();
+    }
     if runtime.observability_context_enabled() {
         worker_capabilities[super::observability_context::FIELD] = super::observability_context::capability();
     }
@@ -2459,6 +2462,10 @@ async fn register(
         }
         if flag_reader {
             response["server_capabilities"][super::sdk_behavior_flags::READER_CAPABILITY] = super::workflow_turns::descriptor();
+            // Server #1784: only an acknowledged reader may propose flags.
+            if runtime.workflow_turn_mode().sdk_behavior_flag_authoring() {
+                response["server_capabilities"][super::sdk_behavior_flags::AUTHORING_CAPABILITY] = super::workflow_turns::descriptor();
+            }
         }
         if patches {
             response["server_capabilities"][super::workflow_turns::PATCH_CAPABILITY] = super::workflow_turns::descriptor();

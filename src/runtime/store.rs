@@ -4168,7 +4168,8 @@ where
                         self.bind_staged_patch_claim(tx, &mut task_payload, &manifest, worker_id).await?;
                         if self.workflow_turn_mode.reads_sdk_behavior_flags() {
                             let effective = Self::effective_sdk_behavior_flags(tx, &run_id, &turn).await?;
-                            self.bind_sdk_behavior_flag_reader(tx, &mut task_payload, worker_id, &effective).await?;
+                            let reader = super::sdk_behavior_flags::reader_supported(&manifest);
+                            self.bind_sdk_behavior_flag_reader(tx, &mut task_payload, worker_id, &effective, reader).await?;
                         }
                         Some((turn, snapshot, cursor_key))
                     }
@@ -5352,6 +5353,19 @@ where
         // is disabled. Only a new completion needs permission to author flags.
         if body.get(flags::PROPOSAL).is_some() && !self.workflow_turn_mode.sdk_behavior_flag_authoring() {
             return Err(refuse(StatusCode::CONFLICT, "sdk_behavior_flags_unavailable"));
+        }
+        // Server #1784: only the live registration that acknowledged the
+        // reader, and made this claim, may author. A flag recorded by any
+        // other worker could reach a successor that can't read it.
+        // A claim outside a logical turn has nowhere to record a flag.
+        if !sdk_flags.is_empty() {
+            let claimed = DB::document_row(&task, "payload")?;
+            if claimed.get(super::workflow_turns::CLAIM_ORDINAL).is_none() {
+                return Err(refuse(StatusCode::CONFLICT, "sdk_behavior_flags_unavailable"));
+            }
+            if !self.sdk_flag_claim_reader_current(&mut tx, &claimed, text(&body, "lease_owner")?).await? {
+                return Err(refuse(StatusCode::CONFLICT, flags::AUTHOR_NOT_READER));
+            }
         }
         // Workflow-turn workers can use a later protocol for an implicit inherited continuation.
         // An explicit build target still requires the capability on the current registration.

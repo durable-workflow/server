@@ -390,6 +390,26 @@ class WorkerProtocolOpenApiContractTest extends TestCase
             ->assertReferenceMatches('#/components/schemas/ClaimedTaskReadyAgeMs', $value);
     }
 
+    public function test_sdk_behavior_flag_authoring_is_a_separate_reader_bound_capability(): void
+    {
+        $contract = $this->spec['x-durable-workflow-sdk-behavior-flag-authoring'];
+        $this->assertSame('sdk_behavior_flags_authoring', $contract['server_capability']);
+        $this->assertNotSame($this->spec['x-durable-workflow-sdk-behavior-flag-replay']['server_capability'], $contract['server_capability']);
+        $this->assertSame('sdk_behavior_flags_reader', $contract['requires_registration_acknowledgement']);
+        $this->assertSame('1.24', $contract['request_version']);
+        $this->assertSame('sdk_behavior_flags', $contract['request_member']);
+        $this->assertArrayHasKey('sdk_behavior_flags_reader_required', $contract['refusals']);
+
+        $schemas = $this->spec['components']['schemas'];
+        $this->assertArrayHasKey('sdk_behavior_flags_authoring', $schemas['WorkerServerCapabilities']['properties']);
+        $this->assertArrayNotHasKey('sdk_behavior_flags_authoring', $schemas['WorkerRegistrationCapabilityManifest']['properties']);
+        $this->assertSame('1.24', $schemas['WorkflowTaskCompleteRequest']['properties']['sdk_behavior_flags']['x-durable-workflow-minimum-protocol-version']);
+        $this->assertSame(
+            '#/components/schemas/SdkBehaviorFlagsActivatedHistoryPayload',
+            $schemas['WorkflowTaskCompletionResult']['allOf'][1]['properties']['sdk_behavior_flags_activation']['$ref'],
+        );
+    }
+
     public function test_sdk_behavior_flag_replay_has_typed_claim_history_and_reports(): void
     {
         $schema = OpenApiSchema::fromFile(dirname(__DIR__, 2).'/resources/platform-protocol-specs/worker-protocol-api.openapi.yaml');
