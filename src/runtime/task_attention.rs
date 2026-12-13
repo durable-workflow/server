@@ -17,21 +17,35 @@ pub(super) struct TaskAttentionMetrics {
 }
 
 macro_rules! open_tasks {
-    () => {
-        " FROM workflow_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id \
-         WHERE r.namespace=$1 AND r.status IN ('pending','running','waiting') \
-         AND t.task_type='workflow' AND t.status IN ('ready','leased')"
+    () => { open_tasks!("$1") };
+    ($namespace:literal) => {
+        concat!(" FROM workflow_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id \
+         WHERE r.namespace=", $namespace, " AND r.status IN ('pending','running','waiting') \
+         AND t.task_type='workflow' AND t.status IN ('ready','leased')")
     };
 }
+
+/// The page's workflow tasks that lost their lease at least the threshold
+/// times. The list reads them in one statement with the ready task types
+/// (`page_task_decorations`), so the placeholders are parameters.
+macro_rules! attention_rows {
+    ($columns:literal, $namespace:literal, $threshold:literal, $members:expr) => {
+        concat!(
+            "SELECT ", $columns,
+            open_tasks!($namespace),
+            " AND t.lost_lease_count >= ", $threshold, " AND r.id IN (",
+            $members,
+            ")"
+        )
+    };
+}
+pub(super) use {attention_rows, open_tasks};
 
 macro_rules! attention_for_runs {
     ($members:literal) => {
         concat!(
-            "SELECT t.id,t.workflow_run_id,t.lost_lease_count,t.last_lease_lost_at",
-            open_tasks!(),
-            " AND t.lost_lease_count >= $2 AND r.id IN (",
-            $members,
-            ") ORDER BY t.lost_lease_count DESC,t.id"
+            attention_rows!("t.id,t.workflow_run_id,t.lost_lease_count,t.last_lease_lost_at", "$1", "$2", $members),
+            " ORDER BY t.lost_lease_count DESC,t.id"
         )
     };
 }
@@ -94,16 +108,21 @@ where
         {
             let run_id = DB::string(&row, "workflow_run_id")?;
             if let Entry::Vacant(slot) = attention.entry(run_id) {
-                slot.insert(json!({
-                    "reason": "workflow_task_lease_lost",
-                    "consecutive": DB::number(&row, "lost_lease_count")?,
-                    "threshold": threshold,
-                    "workflow_task_id": DB::string(&row, "id")?,
-                    "last_lease_lost_at": json_time(DB::optional_instant(&row, "last_lease_lost_at")?),
-                }));
+                slot.insert(Self::attention_value(&row, "id", threshold)?);
             }
         }
         Ok(attention)
+    }
+
+    /// One run's `task_attention` from its first qualifying task row.
+    pub(super) fn attention_value(row: &DB::Row, task_id: &str, threshold: i64) -> Result<Value> {
+        Ok(json!({
+            "reason": "workflow_task_lease_lost",
+            "consecutive": DB::number(row, "lost_lease_count")?,
+            "threshold": threshold,
+            "workflow_task_id": DB::string(row, task_id)?,
+            "last_lease_lost_at": json_time(DB::optional_instant(row, "last_lease_lost_at")?),
+        }))
     }
 
     pub(super) async fn task_attention_for_run(

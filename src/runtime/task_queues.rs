@@ -11,6 +11,7 @@
 //! theirs.
 use super::{
     Result,
+    task_attention::{attention_rows, open_tasks},
     backend::Backend,
     query_authority::QueryTaskConfig,
     store::{Store, now},
@@ -120,9 +121,43 @@ macro_rules! page_workers {
 }
 
 /// SQLite's worker-registration read for a page of run IDs; see
-/// `unsupported_ready_tasks_for_runs` (Server #1671).
+/// `page_task_decorations` (Server #1671).
 pub(super) const SQLITE_PAGE_WORKERS: &str =
     page_workers!("json_each($4) AS ids CROSS JOIN workflow_tasks t ON t.workflow_run_id=ids.value", "+t.namespace", "");
+
+// The workflow list's task decorations in one statement (Server #1683).
+// Columns: row_kind, run_id, task_queue, task_kind, type_name and
+// queue_unregistered for a ready type; task_id, lost_lease_count and
+// last_lease_lost_at for a repeated lease loss. The final order keeps each
+// read's own order within a run.
+macro_rules! page_decorations {
+    ($ready:expr, $attention:expr, $order:literal) => {
+        concat!(
+            "SELECT * FROM (SELECT 'ready' AS row_kind, run_id, task_queue, task_kind, type_name, queue_unregistered, ",
+            "NULL AS task_id, NULL AS lost_lease_count, NULL AS last_lease_lost_at FROM (", $ready, ") ready_rows ",
+            "UNION ALL ", $attention, ") decorations ORDER BY row_kind, run_id, ", $order,
+        )
+    };
+}
+
+macro_rules! page_lease_losses {
+    ($namespace:literal, $threshold:literal, $members:expr) => {
+        attention_rows!(
+            "'attention' AS row_kind, t.workflow_run_id AS run_id, NULL AS task_queue, NULL AS task_kind, NULL AS type_name, NULL AS queue_unregistered, t.id AS task_id, t.lost_lease_count, t.last_lease_lost_at",
+            $namespace, $threshold, $members
+        )
+    };
+}
+
+/// SQLite's statement for `page_task_decorations`.
+pub(super) const SQLITE_PAGE_TASK_DECORATIONS: &str = page_decorations!(
+    ready_types_sqlite!(
+        "json_each($3) AS ids CROSS JOIN workflow_tasks t ON t.workflow_run_id=ids.value", "",
+        "run_id, ", ", MIN(queue_unregistered) AS queue_unregistered", queue_registration_check!("")
+    ),
+    page_lease_losses!("$4", "$5", "SELECT value FROM json_each($6)"),
+    "task_queue, task_kind, type_name, lost_lease_count DESC, task_id"
+);
 
 #[derive(Default)]
 struct AdvertisedTypes {
@@ -465,69 +500,88 @@ where
         Ok(advertised)
     }
 
-    /// A representative ready task without a matching type or registered activity queue.
-    /// Read both the task and registration evidence from one snapshot.
-    pub(super) async fn unsupported_ready_tasks_for_runs(
+    /// The workflow list's task decorations for the page's open runs, read
+    /// from one snapshot (Server #1683): each run's representative ready task
+    /// without a matching type or registered activity queue, and its
+    /// `task_attention` for repeated workflow-task lease loss.
+    ///
+    /// The ready task types and the lease-loss rows come from one statement.
+    /// Worker registrations are read only when a ready task needs a worker's
+    /// advertised types to classify it, in the same snapshot as before.
+    pub(super) async fn page_task_decorations(
         &self,
         run_ids: &[String],
         at: DateTime<Utc>,
-    ) -> Result<BTreeMap<String, Value>> {
+    ) -> Result<(BTreeMap<String, Value>, BTreeMap<String, Value>)> {
         if run_ids.is_empty() {
-            return Ok(BTreeMap::new());
+            return Ok((BTreeMap::new(), BTreeMap::new()));
         }
-
         let (worker_sql, task_sql) = match DB::PHP_CONNECTION {
-            // SQLite otherwise prefers the namespace index for an IN
-            // subquery. Drive both reads from the selected run IDs. Without
-            // table statistics SQLite still chose the namespace index for
-            // `t`, scanning every retained task of the namespace once per run
-            // ID (Server #1671); the unary `+` keeps namespace out of index
-            // selection, so `t` is read through its run ID. SQLite columns
-            // here use BINARY collation, so the comparison is unchanged.
             "sqlite" => (
                 SQLITE_PAGE_WORKERS,
-                ready_types_sqlite!(
-                    "json_each($3) AS ids CROSS JOIN workflow_tasks t ON t.workflow_run_id=ids.value", "",
-                    "run_id, ", ", MIN(queue_unregistered) AS queue_unregistered", queue_registration_check!("")
-                ),
+                SQLITE_PAGE_TASK_DECORATIONS,
             ),
             "mysql" => (
                 page_workers!("workflow_tasks t", "t.namespace", concat!(" AND t.workflow_run_id IN (", mysql_page_ids!("$4"), ")")),
-                ready_types_mysql!(concat!(" AND BINARY t.namespace=BINARY $3 AND t.workflow_run_id IN (",
-                    mysql_page_ids!("$4"), ")"), "run_id, ", ", MIN(queue_unregistered) AS queue_unregistered",
-                    queue_registration_check!(" AND BINARY w.namespace=BINARY t.namespace AND BINARY w.task_queue=BINARY t.queue")),
+                page_decorations!(
+                    ready_types_mysql!(concat!(" AND BINARY t.namespace=BINARY $3 AND t.workflow_run_id IN (",
+                        mysql_page_ids!("$4"), ")"), "run_id, ", ", MIN(queue_unregistered) AS queue_unregistered",
+                        queue_registration_check!(" AND BINARY w.namespace=BINARY t.namespace AND BINARY w.task_queue=BINARY t.queue")),
+                    page_lease_losses!("$5", "$6", mysql_page_ids!("$7")),
+                    "BINARY task_queue, task_kind, BINARY type_name, lost_lease_count DESC, task_id"
+                ),
             ),
             _ => (
                 page_workers!("workflow_tasks t", "t.namespace", concat!(" AND t.workflow_run_id IN (", postgres_page_ids!("$4"), ")")),
-                ready_types_postgres!(concat!(" AND t.workflow_run_id IN (", postgres_page_ids!("$3"), ")"),
-                    "run_id, ", ", MIN(queue_unregistered) AS queue_unregistered", queue_registration_check!("")),
+                page_decorations!(
+                    ready_types_postgres!(concat!(" AND t.workflow_run_id IN (", postgres_page_ids!("$3"), ")"),
+                        "run_id, ", ", MIN(queue_unregistered) AS queue_unregistered", queue_registration_check!("")),
+                    page_lease_losses!("$4", "$5", postgres_page_ids!("$6")),
+                    "task_queue, task_kind, type_name, lost_lease_count DESC, task_id"
+                ),
             ),
         };
         let mut tx = self.begin_repeatable_read().await?;
         let ids = serde_json::to_string(run_ids)?;
         let namespace = self.namespace.as_ref();
-        let cutoff = at - Duration::seconds(self.worker_stale_after_seconds.max(1));
-        let workers = Self::query(worker_sql)
-            .bind(namespace)
-            .bind(DB::bind_time(cutoff))
-            .bind(namespace)
-            .bind(ids.as_str());
-        let advertised = self.advertised_types(&mut tx, workers, None, cutoff).await?;
-        let mut unsupported = BTreeMap::new();
+        let threshold = self.workflow_task_lost_lease_attention_threshold;
         let tasks = Self::query(task_sql).bind(namespace).bind(DB::bind_time(at));
         let tasks = if DB::PHP_CONNECTION == "mysql" { tasks.bind(namespace) } else { tasks };
-        let mut rows = tasks.bind(ids.as_str()).fetch(&mut *tx);
-        while let Some(row) = rows.try_next().await? {
-            let run_id = DB::string(&row, "run_id")?;
-            if unsupported.contains_key(&run_id) {
+        let rows = tasks.bind(ids.as_str()).bind(namespace).bind(threshold).bind(ids.as_str()).fetch_all(&mut *tx).await?;
+        let mut attention = BTreeMap::new();
+        let mut ready = Vec::new();
+        for row in &rows {
+            let run_id = DB::string(row, "run_id")?;
+            if DB::string(row, "row_kind")? == "attention" {
+                if let std::collections::btree_map::Entry::Vacant(slot) = attention.entry(run_id) {
+                    slot.insert(Self::attention_value(row, "task_id", threshold)?);
+                }
                 continue;
             }
             let (Some(queue), Some(name)) = (
-                DB::optional_string(&row, "task_queue")?,
-                DB::optional_string(&row, "type_name")?,
+                DB::optional_string(row, "task_queue")?,
+                DB::optional_string(row, "type_name")?,
             ) else { continue; };
-            let kind = DB::string(&row, "task_kind")?;
-            let unregistered = DB::number(&row, "queue_unregistered")? == 1;
+            ready.push((run_id, queue, DB::string(row, "task_kind")?, name, DB::number(row, "queue_unregistered")? == 1));
+        }
+        // Advertised types matter only for a ready task on a registered queue.
+        let advertised = if ready.iter().any(|(.., unregistered)| !unregistered) {
+            let cutoff = at - Duration::seconds(self.worker_stale_after_seconds.max(1));
+            let workers = Self::query(worker_sql)
+                .bind(namespace)
+                .bind(DB::bind_time(cutoff))
+                .bind(namespace)
+                .bind(ids.as_str());
+            self.advertised_types(&mut tx, workers, None, cutoff).await?
+        } else {
+            BTreeMap::new()
+        };
+        tx.commit().await?;
+        let mut unsupported = BTreeMap::new();
+        for (run_id, queue, kind, name, unregistered) in ready {
+            if unsupported.contains_key(&run_id) {
+                continue;
+            }
             if unregistered || advertised.get(&queue).is_some_and(|types| !types.supports(&kind, &name)) {
                 let mut task = json!({"task_queue": queue, "task_kind": kind, "type": name});
                 if unregistered {
@@ -536,9 +590,7 @@ where
                 unsupported.insert(run_id, task);
             }
         }
-        drop(rows);
-        tx.commit().await?;
-        Ok(unsupported)
+        Ok((unsupported, attention))
     }
 
     /// Workflow and activity task counts for one condition.
