@@ -27,8 +27,8 @@ const LEGACY_PREFIX: &str = "dw-native-workflow-poll:";
 
 #[derive(Clone)]
 pub(super) struct WorkflowPollKeys {
-    binding: String,
-    result: String,
+    pub(super) binding: String,
+    pub(super) result: String,
 }
 
 /// A workflow poll's request ID, its keys, its pending window and the
@@ -353,7 +353,14 @@ store_methods! {
             .execute(&mut **tx)
             .await?;
         let (row, result) = Self::workflow_poll_pair_rows(tx, &request.keys).await?;
-        if let Some(bound) = Self::workflow_poll_value(tx, &request.keys.binding, row).await? {
+        // An expired binding is replaced in place: the upsert below sets both
+        // its value and expiration, so deleting it first would only write the
+        // same key twice (Server #1683).
+        let live = match row {
+            Some(row) if DB::number(&row, "expiration")? <= epoch() => None,
+            row => row,
+        };
+        if let Some(bound) = Self::workflow_poll_value(tx, &request.keys.binding, live).await? {
             if bound["task_kinds"] != binding["task_kinds"] {
                 return Err(kinds_conflict(request, bound["task_kinds"].clone()));
             }
@@ -828,14 +835,18 @@ store_methods! {
             if state == 2 { assert!(read.is_err()); } else { assert_eq!(read.unwrap(),None); }
             tx.rollback().await.unwrap();
         }
-        // An expired binding is still deleted and replaced. The original
-        // result expiry/value are not renewed by reading the pair.
+        // An expired binding is replaced in place by one upsert (server
+        // #1683): no delete. The original result expiry/value are not
+        // renewed by reading the pair.
         let mut tx = self.begin().await.unwrap();
         Self::put_workflow_poll_row_until(&mut tx,&keys.binding,&json!({"task_kinds":["old"]}),1).await.unwrap();
         Self::put_workflow_poll_row_until(&mut tx,&keys.result,&response,2_000_000_000_i64).await.unwrap();
         let (cached,counts) = super::sql_counts::measure(Self::bind_workflow_poll(&mut tx,&request)).await;
-        assert_eq!(counts.count(DB::QUERY_CACHE_DELETE),1);
+        assert_eq!(counts.count(DB::QUERY_CACHE_DELETE),0);
         assert_eq!(counts.count(DB::QUERY_CACHE_PUT),1);
+        let binding = Self::query(DB::QUERY_CACHE_GET).bind(&keys.binding).fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(DB::string(&binding,"value").unwrap(),json!({"task_kinds":request.kinds}).to_string());
+        assert!(DB::number(&binding,"expiration").unwrap() > epoch());
         let row = cached.unwrap().unwrap();
         assert_eq!(DB::string(&row,"value").unwrap(),response.to_string());
         assert_eq!(DB::number(&row,"expiration").unwrap(),2_000_000_000_i64);

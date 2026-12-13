@@ -65,6 +65,13 @@ impl Sweeps {
         last.is_none_or(|last| at.saturating_duration_since(last) >= interval)
     }
 
+    /// Replaces the last sweep time and returns the previous one, so a test
+    /// can keep a sweep out of a measured request and then restore it.
+    #[cfg(test)]
+    pub(super) fn swap_last_for_test(&self, kind: Kind, last: Option<Instant>) -> Option<Instant> {
+        std::mem::replace(&mut *self.slot(kind).lock().unwrap_or_else(std::sync::PoisonError::into_inner), last)
+    }
+
     fn slot(&self, kind: Kind) -> &Mutex<Option<Instant>> {
         match kind { Kind::Workflow => &self.workflow, Kind::Query => &self.query, Kind::Receipts => &self.receipts }
     }
