@@ -192,6 +192,10 @@ fn needs_activity_phase(body: &Value) -> bool {
 /// anything is written.
 pub(super) fn registration_refusal(phases: Phases, anonymous: bool, body: &Value, manifest: &Value) -> Option<RuntimeError> {
     let has = |flag: &str| body["capabilities"].as_array().is_some_and(|flags| flags.iter().any(|value| value == flag));
+    // Either version of a projection serves a strict worker (Server #1794).
+    let flags = body["capabilities"].as_array();
+    let projects_arguments = flags.is_some_and(|flags| flags.iter().any(super::avro_json_egress::is_flag));
+    let projects_workflow_tasks = flags.is_some_and(|flags| flags.iter().any(super::avro_json_workflow_egress::is_flag));
     let workflows = lists_workflow_types(body);
     let activities = needs_activity_phase(body);
     let detail = if !phases.activity && !phases.workflow {
@@ -202,9 +206,9 @@ pub(super) fn registration_refusal(phases: Phases, anonymous: bool, body: &Value
         "workflow_phase_reserved"
     } else if activities && !phases.activity {
         "strict_switch_off"
-    } else if activities && (!has(super::avro_json_egress::CAPABILITY) || !has(super::activity_deliveries::CAPABILITY)) {
+    } else if activities && (!projects_arguments || !has(super::activity_deliveries::CAPABILITY)) {
         "missing_capability"
-    } else if workflows && !has(super::avro_json_workflow_egress::CAPABILITY) {
+    } else if workflows && !projects_workflow_tasks {
         "missing_capability"
     } else if has("task_delivery_offers") {
         "task_delivery_offers_unsupported"

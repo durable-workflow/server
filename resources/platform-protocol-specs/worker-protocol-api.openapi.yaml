@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "95"
+  version: "96"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -1276,8 +1276,9 @@ paths:
       operationId: pollActivityTask
       tags: [activity-tasks]
       description: >-
-        An authenticated worker with the advertised avro_json_activity_arguments_v1
-        profile can opt in on its registration. For an eligible provisional
+        An authenticated worker with the advertised avro_json_activity_arguments_v2
+        (or v1) profile can opt in on its registration. Each map in the projected
+        arguments keeps the order of the stored binary's entries. For an eligible provisional
         delivery, task.arguments may have codec avro-json and a value member
         containing an Avro JSON Value datum. Read the arguments codec on each
         reply and accept the ordinary binary Avro fallback. The task payload_codec
@@ -2181,6 +2182,19 @@ components:
           properties:
             supported: { type: boolean, const: true }
             version: { type: integer, const: 1 }
+        avro_json_workflow_task_responses_v2:
+          type: object
+          description: >-
+            The same projection as avro_json_workflow_task_responses_v1, with
+            the promise that every map's members are in the order of the
+            stored binary's entries, which is the order its writer sent.
+            Writing the members back to binary in the order received gives
+            the stored bytes. A worker registers this flag, or the version 1
+            flag, and presents its registration_token on the request.
+          required: [supported, version]
+          properties:
+            supported: { type: boolean, const: true }
+            version: { type: integer, const: 2 }
         avro_json_activity_arguments_v1:
           type: object
           description: >-
@@ -2193,6 +2207,17 @@ components:
           properties:
             supported: { type: boolean, const: true }
             version: { type: integer, const: 1 }
+        avro_json_activity_arguments_v2:
+          type: object
+          description: >-
+            The same projection as avro_json_activity_arguments_v1, with the
+            promise that every map's members are in the order of the stored
+            binary's entries. A worker registers this flag, or the version 1
+            flag, alongside activity_delivery_release_v1.
+          required: [supported, version]
+          properties:
+            supported: { type: boolean, const: true }
+            version: { type: integer, const: 2 }
         query_task_authority:
           type: boolean
           description: Original query timing and atomic outcome fences with non-renewing protocol-1.20 query status. A 1.19 status request is explicitly unavailable.

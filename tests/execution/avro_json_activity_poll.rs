@@ -1,6 +1,9 @@
 use super::*;
+use durable_workflow_server::codec::OrderedValue;
 
 const CAPABILITY: &str = "avro_json_activity_arguments_v1";
+/// Server #1794: the same projection, named for its map-order promise.
+const CAPABILITY_V2: &str = "avro_json_activity_arguments_v2";
 const DELIVERY: &str = "activity_delivery_release_v1";
 const POLL: &str = "/api/worker/activity-tasks/poll";
 const REQUEST_ID: &str = "avro-arguments";
@@ -18,6 +21,7 @@ async fn register_worker(app: &Router, queue: &str, capabilities: Value) -> Valu
     .await;
     assert_eq!(status, StatusCode::CREATED);
     assert!(reply["server_capabilities"].get(CAPABILITY).is_none());
+    assert!(reply["server_capabilities"].get(CAPABILITY_V2).is_none());
     reply["registration_token"].clone()
 }
 
@@ -65,12 +69,17 @@ async fn avro_json_activity_poll_rolls_back_with_the_same_registration_and_deliv
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
-    let token = register_worker(&app, "test", json!([DELIVERY, CAPABILITY])).await;
+    // The version 2 flag alone opts in (Server #1794).
+    let token = register_worker(&app, "test", json!([DELIVERY, CAPABILITY_V2])).await;
     let (status, discovery) = request(&app, "GET", "/api/cluster/info", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
     let started = start(&app, "poll-encoding").await;
     let workflow = poll(&app, "worker", "workflow").await;
-    let arguments = envelope(Payload::Array(vec![Payload::Long(i64::MAX)]));
+    // A map the writer wrote out of key order: its members stay in that order.
+    let arguments = json!({"codec":"avro","blob":ValueCodec::new().unwrap().encode_ordered_value(&OrderedValue::Array(vec![
+        OrderedValue::Long(i64::MAX),
+        OrderedValue::Map(vec![("b".into(), OrderedValue::Long(1)), ("a".into(), OrderedValue::Long(2))]),
+    ])).unwrap()});
     let command = json!({"type":"schedule_activity","activity_type":"act",
         "arguments":arguments,"schedule_to_start_timeout":600});
     assert_eq!(
@@ -97,9 +106,11 @@ async fn avro_json_activity_poll_rolls_back_with_the_same_registration_and_deliv
     assert_eq!(status, StatusCode::OK);
     let mut advertised = discovery["worker_protocol"].clone();
     advertised["server_capabilities"][CAPABILITY] = json!({"supported":true,"version":1});
+    advertised["server_capabilities"][CAPABILITY_V2] = json!({"supported":true,"version":2});
     assert_eq!(enabled_discovery["worker_protocol"], advertised);
     let mut advertised_binary = binary.clone();
     advertised_binary["server_capabilities"][CAPABILITY] = json!({"supported":true,"version":1});
+    advertised_binary["server_capabilities"][CAPABILITY_V2] = json!({"supported":true,"version":2});
     let projected = poll_delivery(&app, REQUEST_ID, &token).await;
     assert_eq!(
         projected["task"]["activity_attempt_id"],
@@ -112,6 +123,9 @@ async fn avro_json_activity_poll_rolls_back_with_the_same_registration_and_deliv
         .transcode_avro_json(&serde_json::to_vec(&envelope["value"]).unwrap(), 32 * 1024)
         .unwrap();
     assert_eq!(Some(round_trip.as_str()), arguments["blob"].as_str());
+    let entries = &envelope["value"]["value"]["durable_workflow.protocol.ArrayValue"]["items"][1]["value"]
+        ["durable_workflow.protocol.MapValue"]["entries"];
+    assert_eq!(entries.as_object().unwrap().keys().collect::<Vec<_>>(), ["b", "a"], "stored order");
     for unusable in [Value::Null, json!("malformed")] {
         assert_poll_replay(
             &advertised_binary,

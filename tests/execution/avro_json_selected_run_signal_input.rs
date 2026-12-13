@@ -1,7 +1,7 @@
 //! Server #1598: `DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED` admits Avro
 //! JSON `input` on the selected-run signal route under its own switch. It
 //! defaults off, refuses anonymous callers, binds the selected run into the
-//! typed intent, stores canonical binary and rolls back on the same rows.
+//! typed intent, stores binary in the caller's map order and rolls back on the same rows.
 //! Cluster discovery advertises its own member only while it is on and
 //! authentication is enforced. Neither signal switch widens the other.
 use super::*;

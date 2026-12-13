@@ -1,6 +1,6 @@
 //! Server #1598: `DW_AVRO_JSON_SIGNAL_INPUT_ENABLED` admits Avro JSON `input`
 //! on the keyed current-run signal route. It defaults off, refuses anonymous
-//! callers, stores canonical binary, and rolls back on the same rows. Cluster
+//! callers, stores binary in the caller's map order, and rolls back on the same rows. Cluster
 //! discovery advertises it only while it is on and authentication is enforced.
 use super::*;
 

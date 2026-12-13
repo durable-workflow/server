@@ -2,18 +2,51 @@
 
 Server [#1598](https://github.com/durable-workflow/server/issues/1598) tracks review before this format can be admitted over HTTP. The first ingress qualification covers stream appends, workflow-task completions, keyed signals, and keyed updates.
 
-A selected payload field can carry the exact envelope `{"codec":"avro-json","value":<Value datum>}`. The reader takes the envelope and datum from the original JSON so duplicate fields and exact number spellings are visible. It checks the fixed Value schema and existing depth, count, and byte limits. It then replaces the envelope with `{"codec":"avro","blob":"…"}`, using padded single-object binary and UTF-8 map key order. HTTP integration must preserve the existing authentication and route ownership checks. The full conversion must succeed before payload validation, receipt lookup and durable application. Binary inputs retain their supplied blob strings.
+A selected payload field can carry the exact envelope `{"codec":"avro-json","value":<Value datum>}`. The reader takes the envelope and datum from the original JSON so duplicate fields and exact number spellings are visible. It checks the fixed Value schema and existing depth, count, and byte limits. It then replaces the envelope with `{"codec":"avro","blob":"…"}`, using padded single-object binary with each map's entries in the order of its JSON members ([map order](#map-order)). HTTP integration must preserve the existing authentication and route ownership checks. The full conversion must succeed before payload validation, receipt lookup and durable application. Binary inputs retain their supplied blob strings.
 
-| Route | Identity after conversion | Retry with an equal map encoded in a different order by a binary writer |
+| Route | Identity after conversion | Retry with an equal map in a different order, in either encoding |
 | --- | --- | --- |
 | Stream append | The existing stream and message ID compare the exact codec and blob. | Conflicts unless the bytes match the first append. The original position and delivery stay bound. |
 | Workflow-task completion | The existing claim receipt compares the fully normalized request, including its exact payload strings. | Follows the existing nonmatching-receipt response. The original completion stays recorded once. |
 | Keyed plain signal | The existing typed intent includes the signal name, target and decoded argument Values. | Returns the original receipt and keeps its original stored arguments. |
 | Keyed plain update | The existing typed intent includes the update name, target and decoded argument Values. | Returns the original receipt and keeps its original stored arguments. |
 
-Equivalent Avro JSON member orders and exact canonical binary interoperate on all four routes. Changing a typed argument, including its numeric branch, double bits or Unicode code points, changes the typed intent. Protected frames and existing external references keep their existing rules.
+Avro JSON and binary with the same map order are the same bytes, so they interoperate on all four routes. Changing a typed argument, including its numeric branch, double bits or Unicode code points, changes the typed intent. Protected frames and existing external references keep their existing rules.
 
 The storage, history, export and replay paths see binary Avro. The conversion reads no historical payloads and rebuilds no historical receipt digests. Worker response negotiation and its projected byte limits have a separate review gate.
+
+## Map order
+
+Since [#1794](https://github.com/durable-workflow/server/issues/1794), the
+stored order of a map is the order its writer sent, in either encoding:
+
+- **Binary.** The blob is stored as sent, so its map entries keep the order
+  the writer wrote them in.
+- **Avro JSON.** The conversion writes each map's entries in the order of the
+  JSON object's members, at every depth. `{"b":…,"a":…}` is stored as the
+  bytes of a binary writer that wrote `b` first. A repeated member is still
+  refused.
+- **Responses.** The Avro JSON response projections write each map's members
+  in the order of the stored binary's entries
+  ([workflow-task responses](avro-json-workflow-task-responses.md#map-order),
+  [activity arguments](avro-json-activity-poll.md#map-order)).
+
+A writer whose language keeps map order, such as a Python `dict` or a PHP
+array, therefore reads back the order it wrote, in either encoding and on
+every replay. Earlier servers, up to Native 3.56.0, wrote Avro JSON maps in
+UTF-8 key order. Payloads they stored keep those bytes.
+
+Every identity that compares bytes compares the stored bytes. Avro JSON and
+binary with the same map order are one request, and the same map in another
+order is a different one, in either encoding. Typed intents (keyed signals,
+signal-with-start and updates) compare decoded values, so they ignore map
+order and keep the first request's stored bytes.
+
+When Native builds a payload from a caller's arguments, it keeps the caller's
+order inside each argument: a signal's or update's value and command record,
+and the argument list of a map-rooted request, whose values stay in key order.
+Memo `entries` and `merged` are the exception: Native merges memos and
+writes them in UTF-8 key order.
 
 ## Keyed current-run signal admission
 
@@ -119,7 +152,7 @@ current run, the converted request is refused with
 
 The typed intent for this route also names the selected run, as it does for
 binary input. A retry on the same route with an equal typed value, whether
-Avro JSON in another member order or the canonical binary, returns the
+Avro JSON in another member order or binary, returns the
 original receipt. A changed typed value under the same `request_id` is
 `409 request_id_conflict`. Reusing that `request_id` on the keyed current-run
 route is also `409 request_id_conflict`, because that request names no run.
@@ -216,8 +249,8 @@ names the signal-with-start operation.
 
 - A retry with equal typed signal arguments returns the original pair of
   start and signal receipts, with `retained: true` and the original status
-  code. The arguments can be Avro JSON in another member order or the
-  canonical binary. The retry starts nothing, before any run gate.
+  code. The arguments can be Avro JSON in another member order or binary.
+  The retry starts nothing, before any run gate.
 - A retry with a changed typed signal value is
   `409 request_id_conflict` with `conflict: ["arguments"]`. This includes a
   changed numeric branch, double bits or Unicode code points. A changed
@@ -342,8 +375,8 @@ The keyed signal boundary applies unchanged:
   numeric branch or an extra envelope member is a `422` refusal.
 - Conversion completes before the update transaction. A refusal therefore
   writes no command, update, intent, validation task or history row.
-- After conversion, the ordinary update path runs on the canonical binary
-  envelope: the update contract check, validators, the run gate
+- After conversion, the ordinary update path runs on the binary envelope:
+  the update contract check, validators, the run gate
   (`409 historical_run_command_rejected` for a non-current `{run_id}`) and
   `wait_for`.
 - The response is the ordinary update response. It never echoes the
@@ -358,15 +391,16 @@ arguments on the same route record the same intent digest.
 
 - A retry with equal typed arguments returns the original receipt with
   `retained: true`: the same `update_id`, `command_id` and run. The
-  arguments can be Avro JSON in another member order or the canonical
-  binary, and the first request can be either encoding.
+  arguments can be Avro JSON in another member order or binary, and the
+  first request can be either encoding. The first request's bytes stay
+  stored.
 - A retry with a changed typed value is `409 request_id_conflict`. This
   includes a changed numeric branch, double bits or Unicode code points.
 - A current-run key reused on the selected-run route, or the reverse, is
   `409 request_id_conflict`, because the target is part of the intent.
 
-Stored update arguments, history and export carry only the canonical binary
-envelope. Update-validation tasks deliver those stored arguments to
+Stored update arguments, history and export carry only the binary envelope,
+in the caller's map order. Update-validation tasks deliver those stored arguments to
 validators. A worker that registered for Avro JSON workflow-task responses
 receives them as Avro JSON, as before.
 
@@ -436,8 +470,8 @@ When enabled, the route accepts this body:
 - These refusals happen before the route runs. They write nothing: no item,
   no delivery and not the stream's `malformed_count`, which the ordinary path
   raises for a refused binary append.
-- After conversion, the ordinary append path runs on the canonical binary
-  envelope: the append rules, the run gate, the stream lock, the identity
+- After conversion, the ordinary append path runs on the binary envelope:
+  the append rules, the run gate, the stream lock, the identity
   check, storage and delivery to the current run as the runtime-reserved
   signal.
 - The response is the ordinary append response. It contains no payload.
@@ -446,28 +480,34 @@ When enabled, the route accepts this body:
 
 The stream keeps its byte identity, unchanged: `message_id` plus
 `payload_hash`, the SHA-256 of `codec`, a zero byte and `blob`. Conversion
-happens first, so the hash covers the canonical binary:
+happens first, so the hash covers the converted binary, whose maps keep the
+member order ([map order](#map-order)):
 
-- Avro JSON in either member order and the canonical binary are one
-  message. A retry answers `200` with `duplicate: true` and the original
-  position, and nothing is delivered again.
-- A binary writer's other map order, such as published PHP 2.11.8's reversed
-  frame, has different bytes. Under the same `message_id` it is
-  `409 message_identity_conflict`, in either direction. The first position,
-  payload and delivery stay bound.
+- Avro JSON and binary with the same map order are one message. A retry
+  answers `200` with `duplicate: true` and the original position, and
+  nothing is delivered again.
+- The same map in another order, such as published PHP 2.11.8's reversed
+  frame or Avro JSON with its members reversed, has different bytes. Under
+  the same `message_id` it is `409 message_identity_conflict`, in either
+  direction and either encoding. The first position, payload and delivery
+  stay bound.
+
+Up to Native 3.56.0, Avro JSON in either member order was one message with
+the UTF-8 key-ordered binary. Since #1794 an Avro JSON retry matches only in
+the first send's member order, as a binary retry always did.
 
 This is the rule Security approved for exact-envelope surfaces in #1598.
 Cross-encoding equality with arbitrary historical binary bytes would need a
 separate compatibility decision. Existing hashes are never recomputed.
 
 Stored items, the delivered signal, history and export carry only the
-canonical binary envelope.
+binary envelope.
 
 ### Default off
 
 Restart with the switch off to roll back. Stored items are already binary,
-so no data changes. A canonical binary retry under the same `message_id` is
-still a duplicate, and Avro JSON is refused again with the ordinary parser's
+so no data changes. A binary retry in the same map order under the same
+`message_id` is still a duplicate, and Avro JSON is refused again with the ordinary parser's
 `422` (`unsupported_payload_codec`), which records a malformed input as it
 does today.
 
@@ -548,7 +588,7 @@ When enabled, a completion looks like this:
   event or failure row, and the lease is unchanged.
 
 After conversion the member is `{"codec":"avro","blob":"…"}`, the padded
-single-object binary with UTF-8 map key order, and the request follows the
+single-object binary in the member order, and the request follows the
 binary path unchanged: the attempt fence, the completion structural limit,
 the failure-cause rules and the retry policy. A completion result is stored
 in `activity_executions.result` byte for byte as the binary worker's. A
@@ -674,11 +714,12 @@ The rules of the activity-worker admission apply unchanged:
   records nothing and the lease is unchanged.
 
 After conversion each member is `{"codec":"avro","blob":"…"}`, the padded
-single-object binary with UTF-8 map key order. The request then follows the
+single-object binary in the member order. The request then follows the
 binary path unchanged: the command normalizer, the payload checks, the
 completion budget and the continuation prefix proof. Stored payloads, history,
-export and replay are byte for byte what a binary worker sending the same
-canonical bytes stores.
+export and replay are byte for byte what a binary worker stores when it
+writes its maps in the same order. A side-effect or local-activity result
+written as Avro JSON therefore replays in the order the workflow first saw.
 
 A command that the binary path refuses is refused the same way after
 conversion. For example, Native does not serve `start_service_operation`, so
@@ -687,12 +728,12 @@ it answers `unsupported_workflow_command` in either encoding.
 ### Request digests
 
 Every request digest is computed over the converted body. That includes the
-continuation receipt's `request_hash`. Conversion is canonical, so an exact
-Avro JSON resend matches its first send. A resend that carries the same
-values as the canonical binary bytes also matches, in either encoding. A
-resend whose values differ is a different request and gets
-`409 conflicting_completion`. So does a binary resend whose map bytes differ
-from the canonical order, as any changed body does.
+continuation receipt's `request_hash`. Conversion is deterministic, so an
+exact Avro JSON resend matches its first send. A resend that carries the
+same bytes also matches, in either encoding: Avro JSON whose members are in
+the binary's map order. A resend whose values differ is a different request
+and gets `409 conflicting_completion`. So does a resend whose map order
+differs, in either encoding, as any changed body does.
 
 ### Default off
 

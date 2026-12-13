@@ -14,6 +14,7 @@
 //! back to the exact bytes of the binary page.
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use durable_workflow_server::codec::OrderedValue;
 use std::collections::BTreeMap;
 
 const FLAG: &str = "avro_json_workflow_task_responses_v1";
@@ -611,6 +612,181 @@ async fn avro_json_workflow_task_responses_reach_every_surface_or_fall_back_whol
     let worker = register_worker(&app, "w2-rollback", &[FLAG]).await;
     start_on(&app, "w2-rollback-run", "echo", &worker).await;
     assert_binary(&poll_with(&app, &worker, "workflow", true, json!({})).await, "after rollback");
+    drop(app);
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// Server #1794: the map-order promise, named by its own flag and descriptor.
+const FLAG_V2: &str = "avro_json_workflow_task_responses_v2";
+
+/// `{"b":1,"a":2}` as its writer wrote it, out of key order.
+fn unsorted() -> OrderedValue {
+    OrderedValue::Map(vec![("b".into(), OrderedValue::Long(1)), ("a".into(), OrderedValue::Long(2))])
+}
+
+/// The Avro JSON datum of [`unsorted`], members in the same order.
+fn unsorted_datum() -> Value {
+    let long = |number: i64| json!({"value":{"durable_workflow.protocol.LongValue":{"long":number}}});
+    let mut entries = serde_json::Map::new();
+    entries.insert("b".into(), long(1));
+    entries.insert("a".into(), long(2));
+    json!({"value":{"durable_workflow.protocol.MapValue":{"entries":entries}}})
+}
+
+/// Every map's member names, in order, in each Avro JSON envelope of a
+/// response, and every binary blob (envelope or bare frame) of a response.
+fn map_orders(node: &Value, orders: &mut Vec<Vec<String>>) {
+    match node {
+        Value::Object(fields) => {
+            if let Some(entries) = fields.get("durable_workflow.protocol.MapValue").and_then(|map| map["entries"].as_object()) {
+                orders.push(entries.keys().cloned().collect());
+            }
+            fields.values().for_each(|value| map_orders(value, orders));
+        }
+        Value::Array(items) => items.iter().for_each(|item| map_orders(item, orders)),
+        _ => {}
+    }
+}
+
+fn blobs(node: &Value, found: &mut Vec<String>) {
+    match node {
+        Value::Object(fields) if fields.get("codec") == Some(&json!("avro")) => {
+            found.extend(fields.get("blob").and_then(Value::as_str).map(str::to_owned));
+        }
+        Value::Object(fields) => fields.values().for_each(|value| blobs(value, found)),
+        Value::Array(items) => items.iter().for_each(|item| blobs(item, found)),
+        Value::String(text) if text.starts_with(FRAME) => found.push(text.clone()),
+        _ => {}
+    }
+}
+
+/// A run whose history holds `{"b":1,"a":2}` from four writers: a side
+/// effect and an activity result written as binary, a local-activity result
+/// written as Avro JSON (W1), and a keyed signal written as Avro JSON by a
+/// client. Returns the worker and the run's ID.
+async fn unsorted_history(app: &Router, id: &str, flag: &str) -> (Worker, Value) {
+    let codec = ValueCodec::new().unwrap();
+    let stored = codec.encode_ordered_value(&unsorted()).unwrap();
+    let worker = register_worker(app, id, &[flag, "local_activities"]).await;
+    let run = start_on(app, id, "echo", &worker).await["run_id"].clone();
+    let task = claim(app, &worker, id).await;
+    complete(app, &worker, &task, json!([
+        {"type":"record_side_effect","result":{"codec":"avro","blob":stored}},
+        {"type":"record_local_activity","activity_type":"local.echo","arguments":envelope(Payload::Array(vec![])),
+            "result":{"codec":"avro-json","value":unsorted_datum()},"outcome":"completed",
+            "attempts":[{"attempt_id":format!("{id}-local"),"attempt_number":1,"outcome":"completed","duration_ms":5}]},
+        {"type":"schedule_activity","activity_type":"act","arguments":envelope(Payload::Array(vec![]))},
+    ])).await;
+    let activity = poll_with(app, &worker, "activity", false, json!({})).await["task"].clone();
+    let (status, body) = post(app, &format!("/api/worker/activity-tasks/{}/complete", activity["task_id"].as_str().unwrap()),
+        json!({"lease_owner":worker.id,"activity_attempt_id":activity["activity_attempt_id"],
+            "result":{"codec":"avro","blob":stored}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let task = claim(app, &worker, id).await;
+    complete(app, &worker, &task, idle()).await;
+    let datum = json!({"value":{"durable_workflow.protocol.ArrayValue":{"items":[
+        {"value":{"durable_workflow.protocol.ArrayValue":{"items":[unsorted_datum()]}}}]}}});
+    let (status, body) = request(app, "POST", &format!("/api/workflows/{id}/signal/note"),
+        json!({"request_id":format!("{id}-signal"),"input":{"codec":"avro-json","value":datum}})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    (worker, run)
+}
+
+/// The run's whole history as a binary worker reads it: each `{"b":1,"a":2}`
+/// writer's payload is stored in its writer's order.
+async fn assert_stored_in_writer_order(app: &Router, id: &str, run: &Value) {
+    let codec = ValueCodec::new().unwrap();
+    let stored = codec.encode_ordered_value(&unsorted()).unwrap();
+    let signal = codec.encode_ordered_value(&OrderedValue::Array(vec![OrderedValue::Array(vec![unsorted()])])).unwrap();
+    let history = run_history(app, &json!(id), run).await;
+    let mut found = Vec::new();
+    blobs(&history, &mut found);
+    let count = |blob: &str| found.iter().filter(|stored| *stored == blob).count();
+    assert!(count(&stored) >= 3, "side effect, local activity and activity results stored as written: {history}");
+    assert!(count(&signal) >= 1, "the signal stored as written: {history}");
+    let sorted = codec.encode(&codec.decode(&stored).unwrap()).unwrap();
+    assert_ne!(sorted, stored);
+    assert_eq!(count(&sorted), 0, "nothing sorted: {history}");
+}
+
+/// A granted workflow poll for `id`'s next task, after a binary signal wakes
+/// it: every map is in stored order, and every page converts back to the
+/// exact bytes a binary worker reads.
+async fn assert_projected_in_stored_order(app: &Router, worker: &Worker, id: &str, wake: &str) {
+    signal(app, id, handler_arguments(wake)).await;
+    let answer = poll_with(app, worker, "workflow", true, json!({})).await;
+    assert_eq!(answer["task"]["workflow_id"], id, "{answer}");
+    assert_json(&answer, 5, "stored-order poll");
+    let mut orders = Vec::new();
+    map_orders(&answer, &mut orders);
+    let unsorted = orders.iter().filter(|order| *order == &["b", "a"]).count();
+    assert!(unsorted >= 4, "side effect, local activity, activity result and signal in stored order: {orders:?}");
+    assert!(!orders.iter().any(|order| order == &["a", "b"]), "no map sorted: {orders:?}");
+    let task = answer["task"].clone();
+    let events = history_pages(app, worker, &task, 3).await;
+    let mut paged = Vec::new();
+    map_orders(&json!(events), &mut paged);
+    assert!(paged.iter().filter(|order| *order == &["b", "a"]).count() >= 4, "{paged:?}");
+    complete(app, worker, &task, idle()).await;
+}
+
+#[tokio::test]
+async fn avro_json_workflow_task_responses_project_maps_in_stored_order() {
+    let database = TestDatabase::new().await;
+    let rows = &database;
+    let open = |responses: bool| async move {
+        rows.open().await.unwrap().with_avro_json_workflow_worker_input(true).with_avro_json_signal_input(true)
+            .with_avro_json_workflow_task_responses(responses)
+    };
+
+    // On: both descriptors. A worker that lists either flag gets the same
+    // projection, every map in its stored order.
+    let runtime = open(true).await;
+    let app = router(runtime.clone());
+    let (status, info) = request(&app, "GET", "/api/cluster/info", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{info}");
+    let capabilities = &info["worker_protocol"]["server_capabilities"];
+    assert_eq!(capabilities[FLAG], json!({"supported":true,"version":1}), "{info}");
+    assert_eq!(capabilities[FLAG_V2], json!({"supported":true,"version":2}), "{info}");
+    let current = unsorted_history(&app, "w2-order", FLAG_V2).await;
+    let legacy = unsorted_history(&app, "w2-order-v1", FLAG).await;
+    let runs = [(&current.0, "w2-order", &current.1), (&legacy.0, "w2-order-v1", &legacy.1)];
+    for (worker, id, run) in runs {
+        assert_stored_in_writer_order(&app, id, run).await;
+        assert_projected_in_stored_order(&app, worker, id, "on").await;
+    }
+    drop(app);
+    runtime.close().await;
+
+    // Rollback: the same rows, the switch off. No descriptor, every
+    // response binary, and the stored bytes are the writers'.
+    let runtime = open(false).await;
+    let app = router(runtime.clone());
+    assert!(!advertised(&app).await);
+    let (_, info) = request(&app, "GET", "/api/cluster/info", Value::Null).await;
+    assert!(info["worker_protocol"]["server_capabilities"].get(FLAG_V2).is_none(), "{info}");
+    for (worker, id, run) in runs {
+        signal(&app, id, handler_arguments("off")).await;
+        let answer = poll_with(&app, worker, "workflow", true, json!({})).await;
+        assert_eq!(answer["task"]["workflow_id"], id, "{answer}");
+        assert_binary(&answer, "after rollback");
+        let stored = ValueCodec::new().unwrap().encode_ordered_value(&unsorted()).unwrap();
+        let mut found = Vec::new();
+        blobs(&answer, &mut found);
+        assert!(found.iter().filter(|blob| **blob == stored).count() >= 3, "{answer}");
+        complete(&app, worker, &answer["task"], idle()).await;
+        assert_stored_in_writer_order(&app, id, run).await;
+    }
+    drop(app);
+    runtime.close().await;
+
+    // On again: the same order.
+    let runtime = open(true).await;
+    let app = router(runtime.clone());
+    for (worker, id, _) in runs {
+        assert_projected_in_stored_order(&app, worker, id, "on-again").await;
+    }
     drop(app);
     runtime.close().await;
     database.remove().await;

@@ -22,19 +22,32 @@ When it is advertised, `GET /api/cluster/info` lists it under
 reply's `server_capabilities`:
 
 ```json
-{"avro_json_workflow_task_responses_v1": {"supported": true, "version": 1}}
+{
+  "avro_json_workflow_task_responses_v1": {"supported": true, "version": 1},
+  "avro_json_workflow_task_responses_v2": {"supported": true, "version": 2}
+}
 ```
 
-The descriptor follows the rules of `avro_json_activity_arguments_v1` (see
-[activity polls](avro-json-activity-poll.md#discovery)). An absent or
+Both descriptors name the same projection. Version 2, since
+[#1794](https://github.com/durable-workflow/server/issues/1794), is the
+promise that maps arrive in their stored order ([map order](#map-order)). A
+worker that relies on that order checks for version 2. Version 1 stays
+advertised for workers that already list it.
+
+Each descriptor follows the rules of `avro_json_activity_arguments_v1` (see
+[activity polls](avro-json-activity-poll.md#discovery)): a worker checks
+`supported` and the exact `version` of the member it uses. An absent or
 malformed member means the profile is unavailable. The profile is part of
 the common capabilities digest, and that digest changes when the profile is
 withdrawn.
 
 ## Registration and requests
 
-A worker opts in by listing `avro_json_workflow_task_responses_v1` in the
-flat `capabilities` array of `POST /api/worker/register`. It then sends that
+A worker opts in by listing `avro_json_workflow_task_responses_v2`, or
+`avro_json_workflow_task_responses_v1`, in the flat `capabilities` array of
+`POST /api/worker/register`. Either flag grants the same projection. List
+version 2 only when its descriptor is advertised: a server that does not
+know it ignores it and sends binary. It then sends that
 registration's `registration_token` in the JSON body of each request whose
 answer can carry payloads:
 
@@ -62,7 +75,7 @@ Every `{"codec":"avro","blob":…}` envelope in the response becomes
 `{"codec":"avro-json","value":…}`. The `value` is one datum of the
 [Value schema](../../schema/durable_workflow.protocol.Value.v1.avsc), written
 as the [activity-poll contract](avro-json-activity-poll.md#reply-interpretation)
-describes, with map entries in UTF-8 key order.
+describes, with each map's members in stored order ([map order](#map-order)).
 
 Two members are skipped and keep their own contracts:
 
@@ -86,6 +99,33 @@ on any binary envelope or bare binary frame left in a response the worker was
 granted, so a payload added later is not left behind unnoticed. Members that
 are already plain JSON stay plain JSON: the start memo, search attributes and
 failure messages.
+
+## Map order
+
+Each map's members are written in the order of the stored binary's entries,
+at every depth. The stored order is the writer's: a binary blob is stored as
+sent, and Avro JSON input is stored in its member order
+([ingress map order](avro-json-ingress.md#map-order)). So a payload written
+as `{"b":1,"a":2}` arrives with `b` first, for every payload in the response:
+side-effect and local-activity results, activity results, signal arguments
+and the rest.
+
+A worker that converts the Avro JSON back to binary, writing the members in
+the order received, gets the stored bytes back. A worker that decodes the
+members into an ordered map sees what a binary worker sees for the same
+history. A run can therefore move between an Avro JSON worker and a binary
+worker, and replay sees one order. That covers a mixed fleet and a rollback
+that turns this projection off.
+
+A stored map that repeats a key is read as binary readers that keep order
+read it: the key at its first position, with its last value. Avro JSON cannot
+repeat a member, so converting it back gives the map without the repeat.
+
+Native has projected maps in stored order since this projection shipped
+(Native 3.55.0). Until #1794 this contract said UTF-8 key order, which the
+projection never wrote. Version 2 records the promise. Native writes in
+UTF-8 key order only the values it builds itself, such as memos and failure
+records.
 
 ## One codec per response
 
@@ -158,6 +198,7 @@ The metric is exposed on `GET /metrics` while the switch is on.
 ## Rollback
 
 Restart with the switch off. The rows need no change. Workers receive binary
-again, discovery and replies withdraw the descriptor, and registrations that
-still list the flag are inert. An older server ignores the flag and sends
+again, discovery and replies withdraw both descriptors, and registrations
+that still list either flag are inert. The binary blobs carry the same map
+order the projection showed. An older server ignores the flag and sends
 binary, which an opted-in worker must still accept.

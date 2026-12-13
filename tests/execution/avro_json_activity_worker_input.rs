@@ -2,11 +2,13 @@
 //! JSON envelope in the one payload member of each activity-worker write
 //! route: the completion `result`, the failure's `failure.details` and the
 //! heartbeat `details`. It defaults off, refuses the `none` driver before any
-//! conversion, stores the same canonical binary as a binary worker, refuses
+//! conversion, stores the same binary as a binary worker writing its maps in
+//! the same order (Server #1794), refuses
 //! malformed, oversized and duplicate-member input without a write, and
 //! rolls back on the same rows. Cluster discovery advertises its member only
 //! while it is on and authentication is enforced.
 use super::*;
+use durable_workflow_server::codec::OrderedValue;
 
 const CAPABILITY: &str = "avro_json_activity_worker_input_v1";
 const WORKFLOW: &str = "avro-activity-worker";
@@ -148,7 +150,13 @@ async fn avro_json_activity_worker_input_is_default_off_and_rolls_back_on_the_sa
     let reverse = map(B, A);
     let codec = ValueCodec::new().unwrap();
     let canonical = codec.transcode_avro_json(forward.as_bytes(), 32 * 1024).unwrap();
-    assert_eq!(codec.transcode_avro_json(reverse.as_bytes(), 32 * 1024).unwrap(), canonical);
+    // Server #1794: a map keeps its member order, so the reversed members are
+    // the bytes of a binary writer that wrote the map in that order.
+    let reversed = codec.transcode_avro_json(reverse.as_bytes(), 32 * 1024).unwrap();
+    assert_ne!(reversed, canonical);
+    assert_eq!(codec.decode(&reversed).unwrap(), codec.decode(&canonical).unwrap());
+    assert_eq!(reversed, codec.encode_ordered_value(&OrderedValue::Map(vec![
+        ("b".into(), OrderedValue::Long(9007199254740993)), ("a".into(), OrderedValue::Long(1))])).unwrap());
 
     // Unset: no member, and every route refuses the envelope with no write.
     let runtime = database.open().await.unwrap();
@@ -251,41 +259,41 @@ async fn avro_json_activity_worker_input_is_default_off_and_rolls_back_on_the_sa
         assert_eq!(table_counts(&database).await, empty, "repeated {operation}");
     }
 
-    // Heartbeat details: Avro JSON in another member order and the canonical
-    // binary envelope record the same details.
+    // Heartbeat details: Avro JSON and the binary envelope with the same map
+    // order record the same details.
     let heartbeat = post(&app, &path(&json_task, "heartbeat"), heartbeat_body(&json_task, &avro_json(&reverse))).await;
     assert_status(&heartbeat, StatusCode::OK, "Avro JSON heartbeat");
     assert_eq!(heartbeat.1["heartbeat_recorded"], true, "{}", heartbeat.1);
-    let heartbeat = post(&app, &path(&binary_task, "heartbeat"), heartbeat_body(&binary_task, &binary(&canonical))).await;
+    let heartbeat = post(&app, &path(&binary_task, "heartbeat"), heartbeat_body(&binary_task, &binary(&reversed))).await;
     assert_eq!(heartbeat.1["heartbeat_recorded"], true, "{}", heartbeat.1);
     let details = heartbeat_details(&app, &started["run_id"]).await;
-    assert_eq!(details, vec![json!({"codec":"avro","blob":canonical}); 2]);
+    assert_eq!(details, vec![json!({"codec":"avro","blob":reversed}); 2]);
 
-    // Completion result: the same canonical binary as the binary worker's.
+    // Completion result: the same binary as the binary worker's.
     let completed = post(&app, &path(&json_task, "complete"), complete_body(&json_task, &avro_json(&reverse))).await;
     assert_status(&completed, StatusCode::OK, "Avro JSON completion");
     assert_eq!(completed.1["recorded"], true, "{}", completed.1);
-    let completed = post(&app, &path(&binary_task, "complete"), complete_body(&binary_task, &binary(&canonical))).await;
+    let completed = post(&app, &path(&binary_task, "complete"), complete_body(&binary_task, &binary(&reversed))).await;
     assert_eq!(completed.1["recorded"], true, "{}", completed.1);
     let results = completed_results(&database).await;
     assert_eq!(results.len(), 2);
-    assert!(results.iter().all(|(_, result)| *result == canonical), "{results:?}");
+    assert!(results.iter().all(|(_, result)| *result == reversed), "{results:?}");
 
-    // Failure details: the stored failure carries the exact canonical binary
-    // details, as the binary worker's does. The failure record is itself an
+    // Failure details: the stored failure carries the exact binary details,
+    // as the binary worker's does. The failure record is itself an
     // Avro map, which the encoder writes in UTF-8 key order (Server #1767),
     // so the two stored records are byte for byte the same.
     let failed = post(&app, &path(&json_fail, "fail"), fail_body(&json_fail, &avro_json(&reverse))).await;
     assert_status(&failed, StatusCode::OK, "Avro JSON failure");
     assert_eq!(failed.1["recorded"], true, "{}", failed.1);
-    let failed = post(&app, &path(&binary_fail, "fail"), fail_body(&binary_fail, &binary(&canonical))).await;
+    let failed = post(&app, &path(&binary_fail, "fail"), fail_body(&binary_fail, &binary(&reversed))).await;
     assert_eq!(failed.1["recorded"], true, "{}", failed.1);
     let exceptions = failed_exceptions(&database).await;
     assert_eq!(exceptions.len(), 2);
     assert_eq!(exceptions[0].1, exceptions[1].1, "the same stored failure bytes");
     let decoded: Vec<Payload> = exceptions.iter().map(|(_, blob)| codec.decode(blob).unwrap()).collect();
     let Payload::Map(failure) = &decoded[0] else { panic!("a failure record: {:?}", decoded[0]) };
-    assert_eq!(failure.get("details"), Some(&Payload::String(canonical.clone())));
+    assert_eq!(failure.get("details"), Some(&Payload::String(reversed.clone())));
     assert_eq!(failure.get("details_payload_codec"), Some(&Payload::String("avro".into())));
 
     let history = format!("/api/workflows/{WORKFLOW}/runs/{}/history", started["run_id"].as_str().unwrap());

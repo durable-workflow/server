@@ -2,7 +2,7 @@
 //! JSON `signal_input` on the signal-with-start route under its own switch.
 //! The start `input` stays binary. It defaults off, refuses anonymous and
 //! unkeyed callers before anything starts, keeps the intake's retry rules,
-//! stores canonical binary and rolls back on the same rows. Cluster discovery
+//! stores binary in the caller's map order and rolls back on the same rows. Cluster discovery
 //! advertises its own member only while it is on and authentication is
 //! enforced. No signal switch widens to another route.
 use super::*;

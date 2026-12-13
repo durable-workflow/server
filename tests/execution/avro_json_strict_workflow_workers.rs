@@ -18,6 +18,8 @@ use std::collections::BTreeMap;
 
 const STRICT: &str = "avro_json_strict_v1";
 const RESPONSES: &str = "avro_json_workflow_task_responses_v1";
+/// Server #1794: the same projection, named for its map-order promise.
+const RESPONSES_V2: &str = "avro_json_workflow_task_responses_v2";
 const FRAME: &str = "wwHioz3/VYAiNw";
 const METRIC: &str = "dw_avro_json_strict_declines_total";
 const QUEUE: &str = "w3-queue";
@@ -749,6 +751,11 @@ async fn avro_json_strict_workflow_workers_are_never_sent_binary() {
     let runtime = base().await.with_avro_json_strict_workflow_workers(true);
     let app = router(runtime.clone());
     assert_eq!(refused_registration(&app, &[STRICT]).await, "missing_capability");
+    // The version 2 projection flag serves a strict worker as version 1 does.
+    // The registration below replaces this one.
+    let (status, body) = post(&app, "/api/worker/register", registration("w3-strict", &[RESPONSES_V2, STRICT], json!([]))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["avro_json_strict"], json!({"capability":STRICT,"version":2,"phase":"workflow","phases":["workflow"]}));
     let (strict, registered) = register_strict(&app, "w3-strict").await;
     assert_eq!(registered["avro_json_strict"], json!({"capability":STRICT,"version":2,"phase":"workflow","phases":["workflow"]}));
     let binary = register_binary(&app, "w3-binary").await;

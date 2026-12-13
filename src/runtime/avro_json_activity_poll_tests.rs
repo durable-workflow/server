@@ -357,6 +357,7 @@ async fn advertisement_and_digest_follow_the_authenticated_instance() {
     assert!(off_caps.get(avro_json_egress::CAPABILITY).is_none());
     let mut expected_on = off_caps.clone();
     expected_on[avro_json_egress::CAPABILITY] = json!({"supported":true,"version":1});
+    expected_on[avro_json_egress::CAPABILITY_V2] = json!({"supported":true,"version":2});
     assert_eq!(on_caps, expected_on);
     assert_eq!(discover(&on, false).await.status, StatusCode::UNAUTHORIZED);
 

@@ -358,6 +358,40 @@ async fn control_arguments_with_maps_prepare_the_same_bytes_every_time() {
     }
 }
 
+// Server #1794: the blobs prepared from a caller's arguments keep the
+// caller's map order. A sorted map prepares the bytes `encode` writes, and a
+// map-rooted request still lists its values in key order.
+#[cfg(test)]
+#[tokio::test]
+async fn control_arguments_keep_the_callers_map_order() {
+    use crate::codec::{OrderedValue as Ordered, Value as Datum, ValueCodec};
+    let codec = ValueCodec::new().unwrap();
+    let prepare = |blob: String| prepare_control_arguments(Arc::new(Semaphore::new(1)), "notify".into(), blob, "invalid_signal_arguments", true);
+    let entries = |pairs: &[(&str, i64)]| Ordered::Map(pairs.iter().map(|(key, value)| ((*key).to_owned(), Ordered::Long(*value))).collect());
+    let unsorted = entries(&[("b", 1), ("a", 2)]);
+    let command = |arguments: Ordered| Ordered::Map(vec![("arguments".into(), arguments), ("name".into(), Ordered::String("notify".into())),
+        ("validation_errors".into(), Ordered::Array(vec![]))]);
+
+    let blob = codec.encode_ordered_value(&Ordered::Array(vec![unsorted.clone()])).unwrap();
+    let prepared = prepare(blob.clone()).await.unwrap();
+    assert_eq!(prepared.arguments, blob);
+    assert_eq!(prepared.value, codec.encode_ordered_value(&unsorted).unwrap());
+    assert_eq!(prepared.command, codec.encode_ordered_value(&command(Ordered::Array(vec![unsorted.clone()]))).unwrap());
+
+    let rooted = codec.encode_ordered_value(&Ordered::Map(vec![("z".into(), unsorted.clone()), ("a".into(), Ordered::Long(7))])).unwrap();
+    let prepared = prepare(rooted).await.unwrap();
+    let listed = Ordered::Array(vec![Ordered::Long(7), unsorted.clone()]);
+    assert_eq!(prepared.arguments, codec.encode_ordered_value(&listed).unwrap());
+    assert_eq!(prepared.value, prepared.arguments);
+    assert_eq!(prepared.command, codec.encode_ordered_value(&command(listed)).unwrap());
+
+    let sorted = Datum::Array(vec![Datum::Map([("a".to_owned(), Datum::Long(2)), ("b".to_owned(), Datum::Long(1))].into()), Datum::Null]);
+    let prepared = prepare(codec.encode(&sorted).unwrap()).await.unwrap();
+    assert_eq!(prepared.value, codec.encode(&sorted).unwrap());
+    assert_eq!(prepared.command, codec.encode(&Datum::Map([("arguments".to_owned(), sorted.clone()), ("name".to_owned(), Datum::String("notify".into())),
+        ("validation_errors".to_owned(), Datum::Array(vec![]))].into())).unwrap());
+}
+
 // Hydration never reads a record the page does not name. The run's other
 // record holds a sequence that cannot be decoded (SQLite keeps the text in
 // an integer column), so a run-wide read fails where a page-scoped one
@@ -7935,47 +7969,48 @@ pub(super) async fn prepare_control_arguments(
         let _permit = permit;
         let codec = crate::codec::ValueCodec::new()
             .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, invalid))?;
+        use crate::codec::OrderedValue as Ordered;
+        let unreadable = || refuse(StatusCode::UNPROCESSABLE_ENTITY, invalid);
         // PHP's `resolveToArray`: the blob decodes to a list, or to a
-        // non-empty map whose values are the arguments.
-        let (values, arguments) = match codec.decode(&arguments) {
-            Ok(crate::codec::Value::Array(values)) => (values, arguments),
+        // non-empty map whose values, in key order, are the arguments. The
+        // blobs built here from the caller's arguments keep the caller's map
+        // order inside each argument (Server #1794): equal requests still
+        // prepare equal bytes, and the order is the writer's.
+        let (values, arguments, ordered) = match codec.decode(&arguments) {
+            Ok(crate::codec::Value::Array(values)) => {
+                let Ok(Ordered::Array(ordered)) = codec.decode_ordered(&arguments) else { return Err(unreadable()) };
+                (values, arguments, ordered)
+            }
             Ok(crate::codec::Value::Map(entries)) if request && !entries.is_empty() => {
-                let values: Vec<_> = entries.into_values().collect();
+                let Ok(Ordered::Map(mut ordered)) = codec.decode_ordered(&arguments) else { return Err(unreadable()) };
+                ordered.sort_by(|left, right| left.0.cmp(&right.0));
+                let ordered: Vec<_> = ordered.into_iter().map(|(_, value)| value).collect();
                 let encoded = codec
-                    .encode(&crate::codec::Value::Array(values.clone()))
-                    .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, invalid))?;
-                (values, encoded)
+                    .encode_ordered_value(&Ordered::Array(ordered.clone()))
+                    .map_err(|_| unreadable())?;
+                (entries.into_values().collect(), encoded, ordered)
             }
             Ok(_) if request => return Err(super::input_envelope::not_a_list()),
             Err(error) if request => return Err(super::input_envelope::undecodable(&arguments, &error)),
-            _ => return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, invalid)),
+            _ => return Err(unreadable()),
         };
         // `signalValueFromRecord`: no arguments apply as true, one as itself.
-        let value = match values.as_slice() {
-            [] => crate::codec::Value::Boolean(true),
+        let value = match ordered.as_slice() {
+            [] => Ordered::Boolean(true),
             [value] => value.clone(),
-            _ => crate::codec::Value::Array(values.clone()),
+            _ => Ordered::Array(ordered.clone()),
         };
-        let command = crate::codec::Value::Map(std::collections::BTreeMap::from([
-            ("name".into(), crate::codec::Value::String(name)),
-            (
-                "arguments".into(),
-                crate::codec::Value::Array(values.clone()),
-            ),
-            (
-                "validation_errors".into(),
-                crate::codec::Value::Array(vec![]),
-            ),
-        ]));
+        // The record's own keys in key order, as a `Value` map writes them.
+        let command = Ordered::Map(vec![
+            ("arguments".into(), Ordered::Array(ordered)),
+            ("name".into(), Ordered::String(name)),
+            ("validation_errors".into(), Ordered::Array(vec![])),
+        ]);
         Ok(PreparedControlArguments {
             arguments,
             values,
-            value: codec
-                .encode(&value)
-                .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, invalid))?,
-            command: codec
-                .encode(&command)
-                .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, invalid))?,
+            value: codec.encode_ordered_value(&value).map_err(|_| unreadable())?,
+            command: codec.encode_ordered_value(&command).map_err(|_| unreadable())?,
         })
     })
     .await

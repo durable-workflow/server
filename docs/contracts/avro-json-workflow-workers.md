@@ -144,13 +144,17 @@ Implemented as the
 [workflow-worker input admission](avro-json-ingress.md#workflow-worker-input-admission).
 The rules are the activity-worker admission's, applied to every member of
 the request before the task is read. Request digests, including the
-continuation `request_hash`, are taken over the converted body, and
-conversion writes maps in UTF-8 key order. Since
-[#1767](https://github.com/durable-workflow/server/issues/1767), every Native
-encoder does too. One difference from this design: a resend that carries the
-same canonical bytes in the other encoding is the same request, not
+continuation `request_hash`, are taken over the converted body.
+Conversion writes each map's entries in the order of its JSON members
+([map order](avro-json-ingress.md#map-order),
+[#1794](https://github.com/durable-workflow/server/issues/1794)), so the
+stored order is the writer's in either encoding. Up to Native 3.56.0 it
+wrote UTF-8 key order. Values Native builds itself are canonical: since
+[#1767](https://github.com/durable-workflow/server/issues/1767) its encoder
+writes UTF-8 key order. One difference from this design: a resend that
+carries the same bytes in the other encoding is the same request, not
 `409 conflicting_completion`. Only a resend whose values or bytes differ
-conflicts.
+conflicts, and that includes a map in another order.
 
 ## Response rules (W2)
 

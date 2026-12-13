@@ -1120,7 +1120,7 @@ mod tests {
         let signals: Vec<(String, String)> = sqlx::query_as(
             "SELECT payload_codec,arguments FROM workflow_signal_records"
         ).fetch_all(&mut connection).await.unwrap();
-        assert_eq!(signals, [("avro".into(), reverse_blob)]);
+        assert_eq!(signals, [("avro".into(), reverse_blob.clone())]);
 
         let selected = format!("/api/workflows/http-ingress/runs/{}/signal/notify",
             accepted.1["run_id"].as_str().unwrap());
@@ -1134,7 +1134,9 @@ mod tests {
         let stored: (String, String) = sqlx::query_as(
             "SELECT payload_codec,arguments FROM workflow_signal_records WHERE workflow_command_id=?"
         ).bind(fresh.1["command_id"].as_str().unwrap()).fetch_one(&mut connection).await.unwrap();
-        assert_eq!(stored, ("avro".into(), canonical));
+        // The conversion keeps the caller's member order (Server #1794): the
+        // reversed Avro JSON is stored as the reversed binary writer's bytes.
+        assert_eq!(stored, ("avro".into(), reverse_blob));
         drop(connection);
         runtime.close().await;
     }
@@ -1520,14 +1522,19 @@ mod tests {
         let (sorted, reversed) = (binary_envelope(SORTED), binary_envelope(REVERSED));
         let alternate_base64 = binary_envelope(&format!("{}\n{}", &SORTED[..8], &SORTED[8..]));
 
+        // The identity is the stored bytes, and Avro JSON is stored in its
+        // member order (Server #1794): each encoding matches the other in
+        // the same map order and conflicts in the other order.
         for (id, envelope, status, position) in [
             ("one", &json_a, StatusCode::ACCEPTED, 1),
-            ("one", &json_b, StatusCode::OK, 1),
+            ("one", &json_b, StatusCode::CONFLICT, 1),
             ("one", &sorted, StatusCode::OK, 1),
             ("one", &reversed, StatusCode::CONFLICT, 1),
             ("one", &alternate_base64, StatusCode::CONFLICT, 1),
             ("two", &reversed, StatusCode::ACCEPTED, 2),
-            ("two", &json_b, StatusCode::CONFLICT, 2),
+            ("two", &json_b, StatusCode::OK, 2),
+            ("two", &json_a, StatusCode::CONFLICT, 2),
+            ("two", &sorted, StatusCode::CONFLICT, 2),
         ] {
             let body = prepare(
                 &runtime,
@@ -1607,7 +1614,7 @@ mod tests {
         ).bind(task_id).fetch_one(&mut conn).await.unwrap();
         assert_eq!(claim, ("leased".into(), None));
 
-        for (envelope, recorded) in [(&json_a, true), (&json_b, false), (&sorted, false)] {
+        for (envelope, recorded) in [(&json_a, true), (&sorted, false)] {
             let body = prepare(
                 &runtime,
                 Route::WorkflowCompletion,
@@ -1624,17 +1631,21 @@ mod tests {
                 assert_eq!(answer["reason"], "already_completed");
             }
         }
-        let different = prepare(
-            &runtime,
-            Route::WorkflowCompletion,
-            completion(&task, &commands(&sorted, &reversed)),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            runtime.complete_workflow(task_id, different, None, Some("1.20")).await,
-            Err(RuntimeError::Protocol {status: StatusCode::CONFLICT, response}) if response["recorded"] == false
-        ));
+        // Avro JSON keeps its member order (Server #1794), so the reversed
+        // members are the reversed binary's bytes: a different request.
+        for (side_effect, result) in [(&json_b, &json_b), (&sorted, &reversed)] {
+            let different = prepare(
+                &runtime,
+                Route::WorkflowCompletion,
+                completion(&task, &commands(side_effect, result)),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                runtime.complete_workflow(task_id, different, None, Some("1.20")).await,
+                Err(RuntimeError::Protocol {status: StatusCode::CONFLICT, response}) if response["recorded"] == false
+            ));
+        }
         let outputs: Vec<(String,)> =
             sqlx::query_as("SELECT output FROM workflow_runs WHERE id=$1")
                 .bind(run_id)
