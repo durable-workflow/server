@@ -546,7 +546,13 @@ store_methods! {
         assert!(claimed["task"].is_object(), "{claimed}");
         let request = self.workflow_poll_request("count-worker", "counted", name.into(), Some(name), 30, &["workflow"]).await.unwrap();
         self.expire_workflow_poll_binding_for_test(&request).await;
+        // The periodic expired-row sweep would delete the binding itself;
+        // keep it out of the measured poll.
+        use super::poll_sweeps::Kind;
+        let held = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        let previous = self.poll_sweeps.swap_last_for_test(Kind::Workflow, Some(held));
         let (replayed, statements) = super::sql_counts::measure(self.count_poll(name, false)).await;
+        self.poll_sweeps.swap_last_for_test(Kind::Workflow, previous);
         assert_eq!(replayed, claimed, "the duplicate replays the claimed answer");
         assert_eq!(statements.count(DB::QUERY_CACHE_DELETE), 0, "the expired binding is not deleted before its upsert");
         assert_eq!(statements.count(DB::QUERY_CACHE_PUT), 1, "one upsert replaces the expired binding");
