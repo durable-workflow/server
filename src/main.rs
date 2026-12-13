@@ -339,6 +339,11 @@ fn avro_json_update_input(value: Option<&str>) -> Result<bool, &'static str> {
         .map_err(|_| "DW_AVRO_JSON_UPDATE_INPUT_ENABLED must be true, false, 1 or 0")
 }
 
+fn avro_json_message_stream_input(value: Option<&str>) -> Result<bool, &'static str> {
+    avro_json_activity_arguments(value)
+        .map_err(|_| "DW_AVRO_JSON_MESSAGE_STREAM_INPUT_ENABLED must be true, false, 1 or 0")
+}
+
 fn avro_json_activity_worker_input(value: Option<&str>) -> Result<bool, &'static str> {
     avro_json_activity_arguments(value)
         .map_err(|_| "DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED must be true, false, 1 or 0")
@@ -888,6 +893,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
             return Err("DW_AVRO_JSON_UPDATE_INPUT_ENABLED must be text".into());
         }
     };
+    let avro_json_message_stream_input = match env::var("DW_AVRO_JSON_MESSAGE_STREAM_INPUT_ENABLED") {
+        Ok(value) => avro_json_message_stream_input(Some(&value))?,
+        Err(env::VarError::NotPresent) => false,
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err("DW_AVRO_JSON_MESSAGE_STREAM_INPUT_ENABLED must be text".into());
+        }
+    };
     let avro_json_activity_worker_input = match env::var("DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED") {
         Ok(value) => avro_json_activity_worker_input(Some(&value))?,
         Err(env::VarError::NotPresent) => false,
@@ -1020,6 +1032,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .with_avro_json_selected_run_signal_input(avro_json_selected_run_signal_input)
         .with_avro_json_signal_with_start_input(avro_json_signal_with_start_input)
         .with_avro_json_update_input(avro_json_update_input)
+        .with_avro_json_message_stream_input(avro_json_message_stream_input)
         .with_avro_json_activity_worker_input(avro_json_activity_worker_input)
         .with_avro_json_workflow_worker_input(avro_json_workflow_worker_input)
         .with_avro_json_workflow_task_responses(avro_json_workflow_task_responses)
@@ -1241,6 +1254,20 @@ mod startup_tests {
             assert_eq!(
                 avro_json_update_input(Some(invalid)),
                 Err("DW_AVRO_JSON_UPDATE_INPUT_ENABLED must be true, false, 1 or 0"),
+            );
+        }
+    }
+
+    #[test]
+    fn avro_json_message_stream_input_defaults_off_and_requires_an_explicit_setting() {
+        assert!(!avro_json_message_stream_input(None).unwrap());
+        for (value, enabled) in [("true", true), ("1", true), ("false", false), ("0", false)] {
+            assert_eq!(avro_json_message_stream_input(Some(value)).unwrap(), enabled);
+        }
+        for invalid in ["on", "", "yes"] {
+            assert_eq!(
+                avro_json_message_stream_input(Some(invalid)),
+                Err("DW_AVRO_JSON_MESSAGE_STREAM_INPUT_ENABLED must be true, false, 1 or 0"),
             );
         }
     }

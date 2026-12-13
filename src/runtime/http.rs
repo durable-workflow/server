@@ -21,7 +21,7 @@ use super::{Result, Runtime, cancellation::TerminalCommand, refuse, store::capab
 
 use super::avro_json_ingress::{
     ActivityComplete, ActivityFail, ActivityHeartbeat, ActivityWorkerBody, ContinuationComplete, ControlBody,
-    CurrentRun, QueryComplete, ScopeCheckpoint, SelectedRun, SelectedRunUpdate, SignalWithStart, Update,
+    CurrentRun, MessageStreamAppend, QueryComplete, ScopeCheckpoint, SelectedRun, SelectedRunUpdate, SignalWithStart, Update,
     WorkflowTaskComplete, WorkflowWorkerBody,
 };
 
@@ -1570,8 +1570,9 @@ async fn append_message(
     Extension(runtime): Extension<Runtime>,
     request: CommandRequest,
     Path((workflow_id, stream)): Path<(String, String)>,
-    Json(body): Json<Value>,
+    body: ControlBody<MessageStreamAppend>,
 ) -> Result<(StatusCode, Json<Value>)> {
+    let super::memo_json::StartBody(body) = body.0;
     let normalized = super::laravel_rules::normalize(&body);
     let context = request.context(&body, &workflow_id, "message_stream_append", metadata(&[
         ("stream_name", Some(json!(stream))),

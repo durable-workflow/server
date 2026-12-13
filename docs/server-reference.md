@@ -985,6 +985,23 @@ No signal switch covers the update routes, and this switch covers no signal
 route. See the
 [Avro JSON ingress contract](contracts/avro-json-ingress.md#update-admission).
 
+#### Avro JSON message-stream input
+
+From Native Server 3.56.0, `DW_AVRO_JSON_MESSAGE_STREAM_INPUT_ENABLED`, off
+by default, admits an Avro JSON `input` envelope on
+`POST /api/workflows/{id}/message-streams/{stream}/messages`. The same
+identity requirement as the signal switches applies. The `message_id` keys
+the append, so no `request_id` is needed. Malformed, duplicate-name and
+repeated-member input is refused with `422` before anything is written. The
+server converts to the canonical binary envelope before the stream's byte
+identity, so either Avro JSON member order and the canonical binary are one
+message, while a binary writer's other map order under the same
+`message_id` is `409 message_identity_conflict`. When the switch is on and
+authentication is enforced, discovery publishes
+`capabilities.avro_json_message_stream_input_v1`,
+`{"supported": true, "version": 1}`. See the
+[Avro JSON ingress contract](contracts/avro-json-ingress.md#message-stream-append-admission).
+
 #### Paged workflow reads
 
 On the native Rust server, `GET /api/workflows/{id}/runs` returns one page of
@@ -3370,6 +3387,7 @@ replace every Server process that uses it.
 | `DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED` | `false` | Send activity `task.arguments` as an Avro JSON envelope to a worker that registered `avro_json_activity_arguments_v1` and polls with its `registration_token`, falling back to the binary envelope on any bound or authority mismatch. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See the [activity-poll contract](contracts/avro-json-activity-poll.md). |
 | `DW_AVRO_JSON_SIGNAL_INPUT_ENABLED` | `false` | Accept an Avro JSON `input` envelope on the keyed current-run signal route and advertise `capabilities.avro_json_signal_input_v1` in cluster discovery. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
 | `DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED` | `false` | Accept an Avro JSON `input` envelope on the selected-run signal route, `POST /api/workflows/{id}/runs/{runId}/signal/{name}`, and advertise `capabilities.avro_json_selected_run_signal_input_v1` in cluster discovery. Independent of the keyed switch. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
+| `DW_AVRO_JSON_MESSAGE_STREAM_INPUT_ENABLED` | `false` | Accept an Avro JSON `input` envelope on `POST /api/workflows/{id}/message-streams/{stream}/messages` and advertise `capabilities.avro_json_message_stream_input_v1` in cluster discovery. Independent of the other Avro JSON switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON message-stream input](#avro-json-message-stream-input). |
 | `DW_AVRO_JSON_UPDATE_INPUT_ENABLED` | `false` | Accept an Avro JSON `input` envelope on both update routes, `POST /api/workflows/{id}/update/{name}` and `POST /api/workflows/{id}/runs/{runId}/update/{name}`, and advertise `capabilities.avro_json_update_input_v1` in cluster discovery. Independent of the signal switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON update input](#avro-json-update-input). |
 | `DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED` | `false` | Accept an Avro JSON `signal_input` envelope on `POST /api/workflows/{id}/signal-with-start/{name}` and advertise `capabilities.avro_json_signal_with_start_input_v1` in cluster discovery. The start `input` stays binary. Independent of the other signal switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
 | `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED` | `false` | Accept an Avro JSON envelope in the activity completion `result`, the activity failure's `failure.details` and the activity heartbeat `details`, and advertise `capabilities.avro_json_activity_worker_input_v1` in cluster discovery. Stored payloads stay binary. Independent of the other Avro JSON switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON activity-worker input](#avro-json-activity-worker-input). |
