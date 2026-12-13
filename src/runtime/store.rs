@@ -2911,7 +2911,12 @@ where
         // connection, so a poll admitted during a stall never takes the
         // connection held polls leave free (Server #1355).
         let mut admission = self.probe_connection().await?;
-        self.refuse_draining_worker_on(admission.get(), text(&body, "worker_id")?, text(&body, "task_queue")?).await?;
+        // One read of the worker's registration answers every admission
+        // check of this request: the draining refusal, the fence, and a
+        // workflow poll request's queue and build (Server #1683). Each probe
+        // and claim reads it again.
+        let registration = self.poll_registration_on(admission.get(), text(&body, "worker_id")?).await?;
+        Self::refuse_draining_registration(registration.as_ref(), text(&body, "worker_id")?, text(&body, "task_queue")?)?;
         // Laravel's `nullable|integer|min:0|max:60` bounds a requested wait;
         // the configured default is not capped.
         let timeout = match body.get("timeout_seconds") {
@@ -2935,7 +2940,7 @@ where
         // `WorkerPollFence`: the poll belongs to the registration it is
         // admitted under. One that is not fresh is answered at once,
         // uncached, before any replay.
-        let fence = match self.admit_worker_poll_on(admission.get(), text(&body, "worker_id")?, text(&body, "task_queue")?).await? {
+        let fence = match super::worker_poll_fence::admit_registration::<DB>(registration.as_ref(), text(&body, "task_queue")?, self.worker_stale_after_seconds)? {
             super::worker_poll_fence::PollAdmission::Stale => return Ok(super::worker_poll_fence::stale_answer()),
             super::worker_poll_fence::PollAdmission::Fenced(fence) => Some(fence),
             super::worker_poll_fence::PollAdmission::Unregistered => None,
@@ -2957,14 +2962,12 @@ where
             ("workflow", Some(id)) => {
                 let worker_id = text(&body, "worker_id")?;
                 let queue = text(&body, "task_queue")?;
-                let registration = Self::query("SELECT task_queue FROM workflow_worker_registrations WHERE worker_id=$1 AND namespace=$2")
-                    .bind(worker_id).bind(self.namespace.as_ref()).fetch_optional(admission.get()).await?
-                    .ok_or_else(|| refuse(StatusCode::CONFLICT, "worker_not_registered"))?;
-                if DB::string(&registration, "task_queue")? != queue {
+                let row = registration.as_ref().ok_or_else(|| refuse(StatusCode::CONFLICT, "worker_not_registered"))?;
+                if DB::string(row, "task_queue")? != queue {
                     return Err(refuse(StatusCode::CONFLICT, "task_queue_mismatch"));
                 }
-                Some(self.workflow_poll_request_on(admission.get(), worker_id, queue, id,
-                    body.get("poll_request_id").and_then(Value::as_str), default_wait, &["workflow"]).await?)
+                Some(self.workflow_poll_request_for(Some(row), worker_id, queue, id,
+                    body.get("poll_request_id").and_then(Value::as_str), default_wait, &["workflow"])?)
             }
             _ => None,
         };
@@ -3033,6 +3036,7 @@ where
                     // A later probe that cannot get a read slot by the
                     // poll's deadline answers as at its deadline (#1355).
                     let mut reads = None;
+                    let mut checked = None;
                     let current = match &fence {
                         Some(fence) => {
                             #[cfg(all(test, debug_assertions))]
@@ -3044,7 +3048,9 @@ where
                                     .map(|answer| activity_server_time(kind, answer));
                             };
                             let reads = reads.insert(connection);
-                            self.worker_poll_fence_holds(reads.get(), fence, worker_id).await?
+                            let (holds, row) = self.worker_poll_fence_check(reads.get(), fence, worker_id).await?;
+                            checked = row;
+                            holds
                         }
                         None => true,
                     };
@@ -3057,7 +3063,7 @@ where
                             reads = Some(connection);
                         }
                         let reads = reads.as_mut().expect("the probe connection");
-                        self.task_poll_ready(reads.get(), &body, kind, poll_request.as_ref()).await?
+                        self.task_poll_ready(reads.get(), &body, kind, poll_request.as_ref(), checked.as_ref()).await?
                     } else {
                         false
                     };
@@ -3167,8 +3173,8 @@ where
     ) -> Result<(bool, bool)> {
         let mut connection = self.probe_connection().await?;
         let mut read = DB::begin_repeatable_read_on(connection.get()).await?;
-        let current = self.worker_poll_fence_holds(&mut read, fence, worker_id).await?;
-        let ready = current && self.task_poll_ready(&mut read, body, "activity", None).await?;
+        let (current, checked) = self.worker_poll_fence_check(&mut read, fence, worker_id).await?;
+        let ready = current && self.task_poll_ready(&mut read, body, "activity", None, checked.as_ref()).await?;
         read.commit().await?;
         connection.finish().await;
         Ok((current, ready))
@@ -3181,19 +3187,29 @@ where
         body: &Value,
         kind: &str,
         poll_request: Option<&super::workflow_poll_requests::WorkflowPollRequest>,
+        checked: Option<&DB::Row>,
     ) -> Result<bool> {
         let worker_id = text(body, "worker_id")?;
         let queue = text(body, "task_queue")?;
-        // The claim refuses a removed or moved registration.
-        let registration = Self::query(
-            "SELECT task_queue,build_id FROM workflow_worker_registrations WHERE worker_id=$1 AND namespace=$2",
-        )
-        .bind(worker_id)
-        .bind(self.namespace.as_ref())
-        .fetch_optional(&mut *connection)
-        .await?;
+        // The claim refuses a removed or moved registration. The probe's
+        // fence check just read this row on the same connection; reuse it
+        // rather than reading it again (Server #1683).
+        let read;
+        let registration = match checked {
+            Some(row) => Some(row),
+            None => {
+                read = Self::query(
+                    "SELECT task_queue,build_id FROM workflow_worker_registrations WHERE worker_id=$1 AND namespace=$2",
+                )
+                .bind(worker_id)
+                .bind(self.namespace.as_ref())
+                .fetch_optional(&mut *connection)
+                .await?;
+                read.as_ref()
+            }
+        };
         let build = match registration {
-            Some(row) if DB::string(&row, "task_queue")? == queue => worker_build::<DB>(&row)?,
+            Some(row) if DB::string(row, "task_queue")? == queue => worker_build::<DB>(row)?,
             _ => return Ok(true),
         };
         // A concurrent poll with the same request ID may have answered

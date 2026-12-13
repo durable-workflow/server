@@ -237,12 +237,30 @@ store_methods! {
         default_wait: u64,
         kinds: &[&'static str],
     ) -> Result<WorkflowPollRequest> {
-        let build = Self::query("SELECT build_id FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
+        let registration = Self::query("SELECT build_id FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
             .bind(self.namespace.as_ref())
             .bind(worker_id)
             .fetch_optional(connection)
-            .await?
-            .map(|row| DB::optional_string(&row, "build_id"))
+            .await?;
+        self.workflow_poll_request_for(registration.as_ref(), worker_id, queue, id, raw_id, default_wait, kinds)
+    }
+
+    /// [`workflow_poll_request_on`](Self::workflow_poll_request_on) from a
+    /// registration row the caller already read with at least `build_id`
+    /// (a poll's single admission read; Server #1683).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn workflow_poll_request_for(
+        &self,
+        registration: Option<&DB::Row>,
+        worker_id: &str,
+        queue: &str,
+        id: String,
+        raw_id: Option<&str>,
+        default_wait: u64,
+        kinds: &[&'static str],
+    ) -> Result<WorkflowPollRequest> {
+        let build = registration
+            .map(|row| DB::optional_string(row, "build_id"))
             .transpose()?
             .flatten()
             .filter(|build| !build.is_empty());

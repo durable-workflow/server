@@ -39,7 +39,7 @@ macro_rules! fence_registration_sql {
         concat!("SELECT ", $fields, ",(SELECT dw_worker_registration_incarnations.token FROM dw_worker_registration_incarnations WHERE dw_worker_registration_incarnations.namespace=workflow_worker_registrations.namespace AND dw_worker_registration_incarnations.worker_id=workflow_worker_registrations.worker_id AND dw_worker_registration_incarnations.status='active' ORDER BY dw_worker_registration_incarnations.created_at DESC LIMIT 1) AS incarnation_token FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
     };
 }
-const FENCE_ROW: &str = fence_registration_sql!("status,task_queue,build_id,supported_workflow_types,workflow_definition_fingerprints,workflow_command_contracts,supported_activity_types,capabilities,capability_manifest,process_metrics,updated_at,last_heartbeat_at");
+pub(super) const FENCE_ROW: &str = fence_registration_sql!("status,task_queue,build_id,supported_workflow_types,workflow_definition_fingerprints,workflow_command_contracts,supported_activity_types,capabilities,capability_manifest,process_metrics,updated_at,last_heartbeat_at");
 // Only a claim's in-transaction check reads all registration columns. Idle
 // probes and admission keep their original narrower snapshot query.
 pub(super) const FENCE_REGISTRATION: &str = fence_registration_sql!("workflow_worker_registrations.*");
@@ -206,6 +206,18 @@ impl WorkerPollFence {
     }
 }
 
+/// A poll's admission from its registration row (`FENCE_ROW`): none, or one
+/// on another queue, is unregistered; one that is not fresh is stale.
+pub(super) fn admit_registration<DB: Backend>(row: Option<&DB::Row>, queue: &str, stale_after_seconds: i64) -> Result<PollAdmission> {
+    let Some(row) = row.filter(|row| DB::optional_string(row, "task_queue").ok().flatten().as_deref() == Some(queue)) else {
+        return Ok(PollAdmission::Unregistered);
+    };
+    if !WorkerPollFence::fresh::<DB>(row, stale_after_seconds)? {
+        return Ok(PollAdmission::Stale);
+    }
+    Ok(PollAdmission::Fenced(WorkerPollFence::snapshot::<DB>(row)?))
+}
+
 /// `WorkerPollFence::isFresh` for a lease owner, whose registration may be
 /// missing: a missing registration is not fresh. A row that holds no
 /// registration (an outer join's nulls) reads as missing.
@@ -257,14 +269,20 @@ store_methods! {
         worker_id: &str,
         queue: &str,
     ) -> Result<PollAdmission> {
-        let row = Self::query(FENCE_ROW).bind(self.namespace.as_ref()).bind(worker_id).fetch_optional(connection).await?;
-        let Some(row) = row.filter(|row| DB::optional_string(row, "task_queue").ok().flatten().as_deref() == Some(queue)) else {
-            return Ok(PollAdmission::Unregistered);
-        };
-        if !WorkerPollFence::fresh::<DB>(&row, self.worker_stale_after_seconds)? {
-            return Ok(PollAdmission::Stale);
-        }
-        Ok(PollAdmission::Fenced(WorkerPollFence::snapshot::<DB>(&row)?))
+        let row = self.poll_registration_on(connection, worker_id).await?;
+        admit_registration::<DB>(row.as_ref(), queue, self.worker_stale_after_seconds)
+    }
+
+    /// The worker's registration as a poll's admission reads it
+    /// (`FENCE_ROW`): every column the draining refusal, the fence and the
+    /// poll request's key need. A poll reads it once and makes each of those
+    /// admission checks against that one row (Server #1683).
+    pub(super) async fn poll_registration_on(
+        &self,
+        connection: &mut DB::Connection,
+        worker_id: &str,
+    ) -> Result<Option<DB::Row>> {
+        Ok(Self::query(FENCE_ROW).bind(self.namespace.as_ref()).bind(worker_id).fetch_optional(connection).await?)
     }
 
     /// Eager dispatch distinguishes an ordinary admission decline from an
@@ -290,8 +308,21 @@ store_methods! {
         fence: &WorkerPollFence,
         worker_id: &str,
     ) -> Result<bool> {
-        let row = Self::query(FENCE_ROW).bind(self.namespace.as_ref()).bind(worker_id).fetch_optional(connection).await?;
-        fence.holds::<DB>(row.as_ref(), self.worker_stale_after_seconds)
+        Ok(self.worker_poll_fence_check(connection, fence, worker_id).await?.0)
+    }
+
+    /// [`worker_poll_fence_holds`](Self::worker_poll_fence_holds), with the
+    /// registration row it checked. The same probe reads the worker's queue
+    /// and build from that row rather than reading it again (Server #1683).
+    pub(super) async fn worker_poll_fence_check(
+        &self,
+        connection: &mut DB::Connection,
+        fence: &WorkerPollFence,
+        worker_id: &str,
+    ) -> Result<(bool, Option<DB::Row>)> {
+        let row = self.poll_registration_on(connection, worker_id).await?;
+        let holds = fence.holds::<DB>(row.as_ref(), self.worker_stale_after_seconds)?;
+        Ok((holds, row))
     }
 
     /// Return only the current row checked inside this transaction. An
@@ -314,8 +345,10 @@ store_methods! {
         fence: &WorkerPollFence,
         worker_id: &str,
     ) -> Result<bool> {
-        let row = Self::query(FENCE_ROW).bind(self.namespace.as_ref()).bind(worker_id).fetch_optional(&mut **tx).await?;
-        fence.holds::<DB>(row.as_ref(), self.worker_stale_after_seconds)
+        // The transaction's registration snapshot answers a later fence or
+        // registration read in the same transaction (Server #1683).
+        let row = Self::registration_columns(tx, self.namespace.as_ref(), worker_id, FENCE_ROW).await?;
+        fence.holds::<DB>(row.as_deref(), self.worker_stale_after_seconds)
     }
 }
 
