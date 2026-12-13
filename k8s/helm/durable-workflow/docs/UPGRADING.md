@@ -66,6 +66,26 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.2.0 / Server 3.55.0 (native)
+
+Chart 6.2.0 selects [native Server 3.55.0](../../../../docs/releases/3.55.0.md).
+It uses the same database schema as 3.54.1, so an upgrade from chart 6.1.x
+needs no schema step, and the chart's values are unchanged.
+
+- Avro JSON for activity and workflow workers, and strict JSON-only workers,
+  behind five new settings, all off by default:
+  `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED`,
+  `DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED`,
+  `DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED`,
+  `DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED` and
+  `DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED`. Set them through
+  `config.extraEnv`. Native refuses to start with a switch on and the
+  switches it requires off. Turn them on in this order: the input switches,
+  then the response switches, then the strict switches. Turn them off in the
+  reverse order (#1598).
+- Avro maps encode in UTF-8 key order; stored blobs are unchanged (#1767).
+- Fewer MySQL and MariaDB statements per workflow (#1683).
+
 ### Chart 6.1.1 / Server 3.54.1 (native)
 
 Chart 6.1.1 selects [native Server 3.54.1](../../../../docs/releases/3.54.1.md).
