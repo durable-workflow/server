@@ -11,6 +11,16 @@ use sha2::{Digest, Sha256};
 // Distinct from the query task prefix, so query scans never see these rows.
 const POLL_PREFIX: &str = "dw-native-query-poll:";
 
+/// What the caller's transaction already knows of a poll's pending row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingRow {
+    /// Not read in this transaction: retire it.
+    Unknown,
+    /// Read absent (or expired and deleted) in this transaction, under the
+    /// transition lock.
+    Absent,
+}
+
 pub(super) struct PollKeys {
     request_id: String,
     pending: String,
@@ -305,16 +315,20 @@ where
         config: &QueryTaskConfig,
     ) -> Result<()> {
         let mut tx = self.begin().await?;
-        Self::remember_query_answer(&mut tx, keys, response, config).await?;
+        Self::remember_query_answer(&mut tx, keys, response, config, PendingRow::Unknown).await?;
         tx.commit().await?;
         Ok(())
     }
 
+    /// Records the poll's answer and retires its pending row. A caller that
+    /// read the pending row as absent in this transaction skips that delete,
+    /// which would change nothing (Server #1683).
     async fn remember_query_answer(
         tx: &mut Transaction<'_, DB>,
         keys: &PollKeys,
         response: &Value,
         config: &QueryTaskConfig,
+        pending: PendingRow,
     ) -> Result<()> {
         let task_id = response["task"]["query_task_id"].as_str();
         let ttl = match authority::timestamp(&response["task"]["lease_expires_at"]) {
@@ -330,10 +344,12 @@ where
             ttl,
         )
         .await?;
-        Self::query(DB::QUERY_CACHE_DELETE)
-            .bind(&keys.pending)
-            .execute(&mut **tx)
-            .await?;
+        if pending == PendingRow::Unknown {
+            Self::query(DB::QUERY_CACHE_DELETE)
+                .bind(&keys.pending)
+                .execute(&mut **tx)
+                .await?;
+        }
         Ok(())
     }
 
@@ -403,7 +419,9 @@ where
             QueryClaim::Blocked(_) => poll_result(None, "workflow_task_leased"),
             QueryClaim::Empty | QueryClaim::StaleWorker | QueryClaim::Superseded => poll_result(None, "empty"),
         };
-        Self::remember_query_answer(&mut tx, keys, &response, config).await?;
+        // `pending` was read absent above, under this transaction's lock,
+        // and only `try_start_query_poll` writes it.
+        Self::remember_query_answer(&mut tx, keys, &response, config, PendingRow::Absent).await?;
         tx.commit().await?;
         Ok(Some(response))
     }

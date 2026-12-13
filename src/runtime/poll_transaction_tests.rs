@@ -536,6 +536,29 @@ store_methods! {
         tx.rollback().await.unwrap();
     }
 
+    /// Server #1683: an expired workflow poll binding is replaced by one
+    /// upsert, and the request still replays its answer exactly (W9).
+    pub(super) async fn qualify_expired_binding_replaced_in_place(&self) {
+        self.count_worker().await;
+        let name = "counted-expired-binding";
+        self.count_start(name).await;
+        let claimed = self.count_poll(name, false).await;
+        assert!(claimed["task"].is_object(), "{claimed}");
+        let request = self.workflow_poll_request("count-worker", "counted", name.into(), Some(name), 30, &["workflow"]).await.unwrap();
+        self.expire_workflow_poll_binding_for_test(&request).await;
+        let (replayed, statements) = super::sql_counts::measure(self.count_poll(name, false)).await;
+        assert_eq!(replayed, claimed, "the duplicate replays the claimed answer");
+        assert_eq!(statements.count(DB::QUERY_CACHE_DELETE), 0, "the expired binding is not deleted before its upsert");
+        assert_eq!(statements.count(DB::QUERY_CACHE_PUT), 1, "one upsert replaces the expired binding");
+        let binding = Self::query(DB::QUERY_CACHE_GET).bind(&request.keys.binding).fetch_one(&self.pool).await.unwrap();
+        assert!(DB::number(&binding, "expiration").unwrap() > super::store::now().timestamp());
+        assert_eq!(serde_json::from_str::<Value>(&DB::string(&binding, "value").unwrap()).unwrap(), json!({"task_kinds":["workflow"]}));
+        // A further duplicate reads the renewed binding and replays again.
+        assert_eq!(self.count_poll(name, false).await, claimed);
+        Self::query("UPDATE workflow_tasks SET status='completed' WHERE id=$1")
+            .bind(claimed["task"]["task_id"].as_str().unwrap()).execute(&self.pool).await.unwrap();
+    }
+
     pub(super) async fn qualify_query_poll_transactions(&self) {
         self.count_worker().await;
         let workflow_id = "counted-query-workflow";
@@ -571,6 +594,9 @@ store_methods! {
                     "fresh immediate admission reuses its proof under the same lock");
                 if timeout == 0 {
                     assert_eq!(statements.count(DB::QUERY_CACHE_PUT), 2, "current request and remembered answer each use one write");
+                    // Server #1683: the pending row was read absent under the
+                    // same lock, so retiring it would change nothing.
+                    assert_eq!(statements.count(DB::QUERY_CACHE_DELETE), 0, "a fresh immediate answer deletes no pending row");
                 }
                 assert!(claimed["task"].is_object(), "{claimed}");
                 assert_eq!(self.count_get(), if timeout == 0 {1} else {5});
@@ -581,9 +607,14 @@ store_methods! {
                     repeated["task"]["server_time"] = claimed["task"]["server_time"].clone();
                     assert_eq!(repeated, claimed);
                     self.count_reset();
-                    let empty = self.poll_query(json!({"poll_request_id":"counted-query-other","worker_id":"count-worker","task_queue":"counted","timeout_seconds":0}), &config, "1.20").await.unwrap();
+                    let other = json!({"poll_request_id":"counted-query-other","worker_id":"count-worker","task_queue":"counted","timeout_seconds":0});
+                    let (empty, statements) = super::sql_counts::measure(self.poll_query(other.clone(), &config, "1.20")).await;
+                    let empty = empty.unwrap();
                     assert!(empty["task"].is_null());
                     assert_eq!(self.count_get(), 1);
+                    assert_eq!(statements.count(DB::QUERY_CACHE_DELETE), 0, "a fresh empty answer deletes no pending row");
+                    // W9: the duplicate replays the remembered empty answer.
+                    assert_eq!(self.poll_query(other, &config, "1.20").await.unwrap(), empty);
                 }
                 self.finish_query(claimed["task"]["query_task_id"].as_str().unwrap(), json!({"lease_owner":"count-worker",
                     "query_task_attempt":claimed["task"]["query_task_attempt"],"result":7}), false, &config, None).await.unwrap();
@@ -606,6 +637,7 @@ async fn sqlite_workflow_and_query_poll_transaction_counts() {
     store.qualify_claim_history_sequence().await;
     store.qualify_fenced_registration_reuse().await;
     store.qualify_poll_registration_reads().await;
+    store.qualify_expired_binding_replaced_in_place().await;
     store.qualify_query_poll_transactions().await;
     store.qualify_task_offer_key_usage().await;
     store.qualify_exact_update_validation_claim().await;

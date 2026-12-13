@@ -27,8 +27,8 @@ const LEGACY_PREFIX: &str = "dw-native-workflow-poll:";
 
 #[derive(Clone)]
 pub(super) struct WorkflowPollKeys {
-    binding: String,
-    result: String,
+    pub(super) binding: String,
+    pub(super) result: String,
 }
 
 /// A workflow poll's request ID, its keys, its pending window and the
@@ -353,7 +353,14 @@ store_methods! {
             .execute(&mut **tx)
             .await?;
         let (row, result) = Self::workflow_poll_pair_rows(tx, &request.keys).await?;
-        if let Some(bound) = Self::workflow_poll_value(tx, &request.keys.binding, row).await? {
+        // An expired binding is replaced in place: the upsert below sets both
+        // its value and expiration, so deleting it first would only write the
+        // same key twice (Server #1683).
+        let live = match row {
+            Some(row) if DB::number(&row, "expiration")? <= epoch() => None,
+            row => row,
+        };
+        if let Some(bound) = Self::workflow_poll_value(tx, &request.keys.binding, live).await? {
             if bound["task_kinds"] != binding["task_kinds"] {
                 return Err(kinds_conflict(request, bound["task_kinds"].clone()));
             }
