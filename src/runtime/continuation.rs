@@ -113,7 +113,8 @@ fn valid_saved_answer(answer: &Value, task_id: &str, run_id: &str, attempt: &Val
     match decision["outcome"].as_str() {
         Some("declined") => exact_fields(decision, &["version", "outcome", "reason"])
             && matches!(decision["reason"].as_str(), Some("external_payload" | "history_changed"
-                | "workflow_slot_unavailable" | "no_workflow_task" | "dispatch_selected_other_task")),
+                | "workflow_slot_unavailable" | "no_workflow_task" | "dispatch_selected_other_task"
+                | "avro_json_projection")),
         Some("accepted") => {
             let completed = &decision["completion"];
             exact_fields(decision, &["version", "outcome", "workflow_task_id", "workflow_task_attempt", "completion"])
@@ -244,6 +245,11 @@ store_methods! {
         let same_task = leased && selected["task_id"].is_string() && selected["task_id"] == answer["next_task_id"];
         let decline = if external_input { Some("external_payload") }
             else if prefix != Some(json!(true)) { Some("history_changed") }
+            // Server #1598 (W3): the carried claim found the resumed task's
+            // history unreadable for this strict worker and marked it.
+            else if tx.strict_declined_runs.iter().any(|run| *run == DB::string(&task, "workflow_run_id").unwrap_or_default()) {
+                Some("avro_json_projection")
+            }
             else if !leased { Some(if answer.get("workflow_poll").is_none() { "workflow_slot_unavailable" } else { "no_workflow_task" }) }
             else if !same_task { Some("dispatch_selected_other_task") }
             else { None };

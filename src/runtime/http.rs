@@ -2187,12 +2187,24 @@ async fn describe_run(
     Extension(runtime): Extension<Runtime>,
     Path((workflow_id, run_id)): Path<(String, String)>,
 ) -> Result<Json<Value>> {
-    let body = runtime
+    let mut body = runtime
         .describe(&workflow_id, Some(&run_id))
         .await
         .map_err(|error| {
             super::control_plane::Operation::DescribeRun.refusal(error, &workflow_id, Some(&run_id))
         })?;
+    // Server #1598 (W3): a ready workflow task no strict worker will be
+    // offered, while the workflow phase is on.
+    if let Some(limits) = runtime.strict_workflow_limits() {
+        let marked = runtime.strict_workflow_marks(Some(&run_id), None).await?.into_iter()
+            .find_map(|(task_id, payload)| super::avro_json_strict::view(&payload, limits).map(|mut view| {
+                view["task_id"] = json!(task_id);
+                view
+            }));
+        if let Some(view) = marked {
+            body["avro_json_strict"] = json!({"workflow_task": view});
+        }
+    }
     Ok(Json(
         super::control_plane::Operation::DescribeRun.response(body),
     ))
@@ -2407,15 +2419,16 @@ async fn register(
     let strict = super::avro_json_strict::requested(&body["capabilities"]);
     if strict
         && let Some(refusal) = super::avro_json_strict::registration_refusal(
-            runtime.avro_json_strict_activity_workers_enabled(), runtime.auth.anonymous, &body, &raw["capability_manifest"],
+            runtime.strict_phases(), runtime.auth.anonymous, &body, &raw["capability_manifest"],
         )
     {
         return Err(worker_refusal(refusal));
     }
+    let confirmation = super::avro_json_strict::confirmation(runtime.strict_phases(), &body);
     let registered = runtime.register(body, Some(protocol)).await.map_err(worker_refusal)?;
     let mut response = worker_response(registered);
     if strict {
-        response["avro_json_strict"] = super::avro_json_strict::confirmation();
+        response["avro_json_strict"] = confirmation;
     }
     if negotiate && response["registration_token"].is_string()
         && let Some(descriptor) = runtime.task_delivery_descriptor()
@@ -2481,8 +2494,20 @@ fn worker_refusal(error: super::RuntimeError) -> super::RuntimeError {
 /// otherwise as it is. `answer` already has its worker envelope.
 async fn workflow_task_response(
     runtime: &Runtime, headers: &HeaderMap, request: &Value, surface: super::avro_json_workflow_egress::Surface,
-    status: StatusCode, mut answer: Value, page: Option<super::avro_json_workflow_egress::Page>,
+    status: StatusCode, answer: Value, page: Option<super::avro_json_workflow_egress::Page>,
 ) -> Response {
+    use super::avro_json_workflow_egress::Surface;
+    // Server #1598 (W3): a strict workflow worker is never sent binary. Its
+    // polls decline and release in their own loops; here, a history page
+    // asks to be retried, a completion drops a carried poll it cannot
+    // project, and a continuation history answers ineligible.
+    if matches!(surface, Surface::History | Surface::Completion | Surface::ContinuationHistory) {
+        match strict_workflow_requester(runtime, request).await {
+            Ok(false) => {}
+            Ok(true) => return Box::pin(strict_answer(runtime, headers, request, surface, status, answer, page)).await,
+            Err(error) => return worker_refusal(error).into_response(),
+        }
+    }
     let Some(requester) = runtime.workflow_projection_requester(request)
         .filter(|_| super::avro_json_workflow_egress::any_payload(&answer))
     else {
@@ -2491,9 +2516,23 @@ async fn workflow_task_response(
     let Ok(protocol) = request_protocol(headers) else {
         return (status, Json(answer)).into_response();
     };
-    // Measure the final envelope: every capabilities copy as the digest
-    // layer leaves it, less a digest member that layer may add to each.
     let original = answer.clone();
+    let (answer, bounds) = projection_envelope(runtime, headers, answer);
+    match runtime.project_workflow_response(requester, &answer, page, bounds, protocol,
+        super::avro_json_workflow_egress::AUTHORITY_TIMEOUT).await
+    {
+        Ok(bytes) => (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
+        Err(reason) => {
+            runtime.workflow_response_fallbacks().record(surface, reason);
+            (status, Json(original)).into_response()
+        }
+    }
+}
+
+/// The answer as it will be sent, and the bounds its projection is measured
+/// against: every capabilities copy as the digest layer leaves it, less a
+/// digest member that layer may add to each.
+fn projection_envelope(runtime: &Runtime, headers: &HeaderMap, mut answer: Value) -> (Value, super::avro_json_workflow_egress::Bounds) {
     let current = runtime.advertised_projections().capabilities();
     if answer["protocol_version"].is_null() {
         answer["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
@@ -2512,13 +2551,185 @@ async fn workflow_task_response(
     let bounds = super::avro_json_workflow_egress::Bounds::new(
         super::payload_limits::max_payload_bytes(), runtime.structural.payload_bytes, growth,
     );
-    match runtime.project_workflow_response(requester, &answer, page, bounds, protocol,
-        super::avro_json_workflow_egress::AUTHORITY_TIMEOUT).await {
-        Ok(bytes) => (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
-        Err(reason) => {
-            runtime.workflow_response_fallbacks().record(surface, reason);
-            (status, Json(original)).into_response()
+    (answer, bounds)
+}
+
+/// Whether the request's worker (`worker_id`, else `lease_owner`) is a
+/// strict registration that lists workflow types (Server #1598, W3).
+async fn strict_workflow_requester(runtime: &Runtime, request: &Value) -> Result<bool> {
+    let Some(worker) = request["worker_id"].as_str().or_else(|| request["lease_owner"].as_str()) else {
+        return Ok(false);
+    };
+    Ok(runtime.strict_workflow_registration(worker).await?.is_some_and(|registration| registration.workflow))
+}
+
+/// A strict worker's answer with every payload as Avro JSON, or why
+/// nothing can be sent. With the workflow phase off nothing is projected.
+async fn strict_projection(
+    runtime: &Runtime, headers: &HeaderMap, request: &Value, answer: &Value,
+    page: Option<super::avro_json_workflow_egress::Page>,
+) -> std::result::Result<Vec<u8>, super::avro_json_strict::Decline> {
+    use super::avro_json_strict::Decline;
+    if runtime.strict_workflow_limits().is_none() {
+        return Err(Decline::Transient);
+    }
+    let requester = super::avro_json_workflow_egress::Requester::of(request).ok_or(Decline::Transient)?;
+    let protocol = request_protocol(headers).map_err(|_| Decline::Transient)?;
+    let (answer, bounds) = projection_envelope(runtime, headers, answer.clone());
+    if !super::avro_json_workflow_egress::any_payload(&answer) {
+        return serde_json::to_vec(&answer).map_err(|_| Decline::Transient);
+    }
+    runtime.project_workflow_response(requester, &answer, page, bounds, protocol, super::avro_json_strict_workflow::CODEC_WAIT)
+        .await.map_err(super::avro_json_strict_workflow::decline)
+}
+
+/// Returns a task leased in `answer` (a poll answer, or a carried poll's
+/// answer) that a strict worker will not be sent. A lease that is no
+/// longer this one returns when it expires.
+async fn release_strict_task(runtime: &Runtime, answer: &Value, decline: super::avro_json_strict::Decline) {
+    let task = &answer["task"];
+    let owner = task["lease_owner"].as_str().unwrap_or_default();
+    let _ = match task["task_kind"].as_str() {
+        Some("update_validation") => match (task["update_validation_task_id"].as_str(), task["update_validation_attempt"].as_i64()) {
+            (Some(id), Some(attempt)) => runtime.release_strict_validation(id, owner, attempt).await,
+            _ => Ok(false),
+        },
+        Some("query") => match (task["query_task_id"].as_str(), task["query_task_attempt"].as_i64()) {
+            (Some(id), Some(attempt)) => runtime.release_strict_query(id, owner, attempt).await,
+            _ => Ok(false),
+        },
+        _ => match (task["task_id"].as_str(), task["workflow_task_attempt"].as_i64()) {
+            (Some(id), Some(attempt)) => runtime.release_strict_workflow_task(id, owner, attempt, decline).await,
+            _ => Ok(false),
+        },
+    };
+}
+
+/// A strict worker's leased poll answer as Avro JSON, or the decline after
+/// its lease was returned. Nothing binary is sent.
+async fn strict_delivery(
+    runtime: &Runtime, headers: &HeaderMap, request: &Value, answer: Value,
+) -> std::result::Result<Response, super::avro_json_strict::Decline> {
+    let page = super::avro_json_workflow_egress::Page::first(&answer, &["task"]);
+    match strict_projection(runtime, headers, request, &answer, page).await {
+        Ok(bytes) => Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response()),
+        Err(decline) => {
+            runtime.strict_declines().record(decline);
+            release_strict_task(runtime, &answer, decline).await;
+            Err(decline)
         }
+    }
+}
+
+/// A strict worker's history page, completion or continuation history.
+async fn strict_answer(
+    runtime: &Runtime, headers: &HeaderMap, request: &Value, surface: super::avro_json_workflow_egress::Surface,
+    status: StatusCode, mut answer: Value, page: Option<super::avro_json_workflow_egress::Page>,
+) -> Response {
+    use super::avro_json_workflow_egress::Surface;
+    let bytes = |bytes: Vec<u8>| (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response();
+    let decline = match strict_projection(runtime, headers, request, &answer, page).await {
+        Ok(projected) => return bytes(projected),
+        Err(decline) => decline,
+    };
+    runtime.strict_declines().record(decline);
+    match surface {
+        Surface::Completion => {
+            // The completion is committed. A carried poll this worker
+            // cannot read is returned, and the answer is sent without it.
+            if let Some(carried) = answer.get("workflow_poll").and_then(|poll| poll.get("answer"))
+                .filter(|carried| carried["task"].is_object())
+            {
+                release_strict_task(runtime, carried, decline).await;
+            }
+            if let Some(fields) = answer.as_object_mut() {
+                fields.remove("workflow_poll");
+            }
+            match strict_projection(runtime, headers, request, &answer, None).await {
+                Ok(projected) => bytes(projected),
+                Err(_) => worker_refusal(super::avro_json_strict_workflow::retry_later()).into_response(),
+            }
+        }
+        Surface::ContinuationHistory => {
+            // Nothing is written by this probe: the worker does not
+            // speculate, and resumes through an ordinary workflow claim.
+            let ineligible = json!({"task_id": answer["task_id"], "activity_attempt_id": answer["activity_attempt_id"],
+                "continuation": {"version": 1, "eligible": false, "reason": "avro_json_projection"},
+                "protocol_version": super::WORKER_PROTOCOL_VERSION,
+                "server_capabilities": runtime.advertised_projections().capabilities()});
+            (status, Json(ineligible)).into_response()
+        }
+        _ => worker_refusal(super::avro_json_strict_workflow::retry_later()).into_response(),
+    }
+}
+
+/// The poll a strict registration's workflow-side poll is, if it is one,
+/// after its admission: the workflow phase on and the registration's
+/// active token presented. Checked before any claim.
+async fn strict_poll_admission(runtime: &Runtime, body: &Value) -> Result<bool> {
+    if !strict_workflow_requester(runtime, body).await? {
+        return Ok(false);
+    }
+    let token = super::avro_json_egress::registration_token(body);
+    let authority = match (token, body["worker_id"].as_str()) {
+        (Some(token), Some(worker)) if runtime.strict_workflow_limits().is_some() =>
+            Some(runtime.workflow_response_authority(worker, token).await?),
+        _ => None,
+    };
+    super::avro_json_strict_workflow::admission(runtime.strict_workflow_limits().is_some(), token, authority)
+        .map_err(worker_refusal)?;
+    Ok(true)
+}
+
+/// Which workflow-side poll a strict loop repeats.
+#[derive(Clone, Copy)]
+enum StrictPoll<'a> {
+    Workflow { registration: Option<&'a str> },
+    UpdateValidation,
+    Query,
+}
+
+/// A strict workflow-side poll: a leased task whose payloads all project
+/// to Avro JSON, or nothing. A declined delivery is released and the poll
+/// stays open, claiming again (skipping marked tasks), until a task is
+/// delivered or the poll's own wait ends.
+async fn strict_workflow_poll(
+    runtime: &Runtime, headers: &HeaderMap, body: Value, protocol: &str, kind: StrictPoll<'_>, default_wait: u64,
+) -> Result<Response> {
+    let wait = match body.get("timeout_seconds") {
+        None | Some(Value::Null) => default_wait,
+        Some(value) => super::laravel_validation::integer(value).and_then(|t| u64::try_from(t).ok()).unwrap_or(0),
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
+    let mut request = body.clone();
+    loop {
+        let answer = match kind {
+            StrictPoll::Workflow { registration } => {
+                let mut answer = Box::pin(runtime.poll_workflow_tasks(request.clone(), protocol, registration)).await.map_err(worker_refusal)?;
+                if let Some(registration) = registration {
+                    runtime.project_trace_origin(&mut answer, registration).await;
+                }
+                answer
+            }
+            StrictPoll::UpdateValidation => worker_response(Box::pin(runtime.poll_update_validation(request.clone(), protocol)).await.map_err(worker_refusal)?),
+            StrictPoll::Query => Box::pin(runtime.poll_query(request.clone(), protocol)).await?,
+        };
+        if !answer["task"].is_object() {
+            return Ok(Json(answer).into_response());
+        }
+        if let Ok(response) = Box::pin(strict_delivery(runtime, headers, &body, answer)).await {
+            return Ok(response);
+        }
+        // A marked task is skipped by the next claim; any other decline
+        // waits briefly first, so a busy codec is not retried in a loop.
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::sleep(STRICT_TRANSIENT_BACKOFF.min(left)).await;
+        // The claim waits in whole seconds: wait out the fraction first, so
+        // the re-claim's own wait ends at this poll's deadline.
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let whole = remaining.as_secs();
+        tokio::time::sleep(remaining - std::time::Duration::from_secs(whole)).await;
+        request["timeout_seconds"] = json!(whole);
     }
 }
 
@@ -2714,7 +2925,7 @@ async fn prometheus_exposition(
             // namespace-bound credential must never see other tenants' timing.
             if principal.tenant.is_none() && runtime.namespace() == "default" {
                 request_metrics.append_exposition(&mut text);
-                if runtime.avro_json_strict_activity_workers_enabled() {
+                if runtime.strict_metrics_enabled() {
                     runtime.strict_declines().append_exposition(&mut text);
                 }
                 if runtime.avro_json_workflow_task_responses_enabled() {
@@ -2838,18 +3049,31 @@ async fn describe_task_queue(
     Path(task_queue): Path<String>,
 ) -> Result<Json<Value>> {
     let mut answer = runtime.describe_task_queue(&task_queue).await?;
-    // Server #1598: ready activity tasks no strict worker will be offered.
-    if let Some(limits) = runtime.strict_limits() {
-        let mut reasons = serde_json::Map::new();
+    // Server #1598: ready tasks no strict worker will be offered.
+    let count = |marks: Vec<(String, Value)>, limits, reasons: &mut serde_json::Map<String, Value>| {
         let mut count = 0_u64;
-        for (_, payload) in runtime.strict_marks(None, Some(&task_queue)).await? {
+        for (_, payload) in marks {
             if let Some(reason) = super::avro_json_strict::view(&payload, limits).and_then(|view| view["reason"].as_str().map(str::to_owned)) {
                 count += 1;
                 let entry = reasons.entry(reason).or_insert(json!(0));
                 *entry = json!(entry.as_u64().unwrap_or(0) + 1);
             }
         }
-        answer["avro_json_strict"] = json!({"ineligible_ready_activity_tasks": count, "reasons": reasons});
+        count
+    };
+    let mut reasons = serde_json::Map::new();
+    let mut strict = serde_json::Map::new();
+    if let Some(limits) = runtime.strict_limits() {
+        let activities = count(runtime.strict_marks(None, Some(&task_queue)).await?, limits, &mut reasons);
+        strict.insert("ineligible_ready_activity_tasks".into(), json!(activities));
+    }
+    if let Some(limits) = runtime.strict_workflow_limits() {
+        let workflows = count(runtime.strict_workflow_marks(None, Some(&task_queue)).await?, limits, &mut reasons);
+        strict.insert("ineligible_ready_workflow_tasks".into(), json!(workflows));
+    }
+    if !strict.is_empty() {
+        strict.insert("reasons".into(), Value::Object(reasons));
+        answer["avro_json_strict"] = Value::Object(strict);
     }
     Ok(Json(answer))
 }
@@ -3197,6 +3421,12 @@ async fn poll_workflow(
     } else {
         None
     };
+    // Server #1598 (W3): a strict registration is sent Avro JSON or nothing.
+    if Box::pin(strict_poll_admission(&runtime, &body)).await? {
+        let wait = runtime.worker_poll_wait();
+        return Box::pin(strict_workflow_poll(&runtime, &headers, body, protocol,
+            StrictPoll::Workflow { registration: registration.as_deref() }, wait)).await;
+    }
     let request = body.clone();
     let mut answer = runtime.poll_workflow_tasks(body, protocol, registration.as_deref()).await.map_err(worker_refusal)?;
     if let Some(registration) = registration {
@@ -3214,6 +3444,10 @@ async fn poll_update_validation(
 ) -> Result<Response> {
     require_legacy_poll(&headers, &body)?;
     let protocol = request_protocol(&headers)?;
+    if Box::pin(strict_poll_admission(&runtime, &body)).await? {
+        let wait = runtime.worker_poll_wait();
+        return Box::pin(strict_workflow_poll(&runtime, &headers, body, protocol, StrictPoll::UpdateValidation, wait)).await;
+    }
     let request = body.clone();
     let answer = runtime.poll_update_validation(body, protocol).await.map_err(worker_refusal)?;
     Ok(workflow_task_response(&runtime, &headers, &request, super::avro_json_workflow_egress::Surface::UpdateValidation,
@@ -3918,6 +4152,10 @@ async fn poll_query(
     Json(body): Json<Value>,
 ) -> Result<Response> {
     require_legacy_poll(&headers, &body)?;
+    if Box::pin(strict_poll_admission(&runtime, &body)).await? {
+        let wait = runtime.query_poll_wait();
+        return Box::pin(strict_workflow_poll(&runtime, &headers, body, request_protocol(&headers)?, StrictPoll::Query, wait)).await;
+    }
     let request = body.clone();
     let answer = runtime.poll_query(body, request_protocol(&headers)?).await?;
     Ok(workflow_task_response(&runtime, &headers, &request, super::avro_json_workflow_egress::Surface::Query,

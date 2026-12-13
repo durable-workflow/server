@@ -6,8 +6,9 @@ implemented; its contract is the
 [workflow-worker input admission](avro-json-ingress.md#workflow-worker-input-admission),
 which replaces the W1 sections below. W2 is implemented; its contract is
 [Avro JSON workflow-task responses](avro-json-workflow-task-responses.md),
-which replaces the W2 sections below. W3 is not implemented yet. This design
-fixes its names, authority, bounds and failure rules.
+which replaces the W2 sections below. W3 is implemented; its contract is
+[strict-mode phase 2](avro-json-strict-mode.md#phase-2-workflow-workers),
+which replaces the W3 section below.
 
 A workflow worker reads more payloads than an activity worker. It replays
 history, answers queries and validates updates, and its writes carry
@@ -17,7 +18,7 @@ commands with their own payloads. The
 cover only an activity worker's one argument and its three writes. This
 design covers every payload a workflow worker receives or sends. Strict
 workflow workers, which never receive binary, depend on it and are the
-reserved third gate ([strict-mode phase 2](avro-json-strict-mode.md#phase-2-workflow-workers-reserved)).
+third gate ([strict-mode phase 2](avro-json-strict-mode.md#phase-2-workflow-workers)).
 
 ## Gates
 
@@ -235,7 +236,7 @@ Nothing in any gate fails, retries, times out or drops user work:
 - **W2** falls back to binary.
 - **W3** declines delivery. It never fails anything.
 
-## Strict workflow workers (W3, reserved)
+## Strict workflow workers (W3)
 
 W3 is specified when it is scheduled, after W1 and W2 merge. These constraints
 are fixed now so that W1 and W2 do not preclude it:

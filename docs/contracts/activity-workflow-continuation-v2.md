@@ -466,6 +466,7 @@ a stable machine string stored in the receipt.
 | `workflow_slot_unavailable` | The carried workflow poll was not admitted: unregistered, draining, a stale fence, or the worker holds a lease of the other kind. | Nothing is leased. Ordinary polling picks up the resumed task. |
 | `no_workflow_task` | The carrier was admitted but leased nothing, for example because the result resumed no task. | Nothing is leased. Continue polling. |
 | `dispatch_selected_other_task` | The carrier leased a task other than the resumed one. `claim_only` makes this a defensive case. | Process the carried workflow poll answer for the task it leased. |
+| `avro_json_projection` | A strict Avro JSON workflow worker's carrier found history in the resumed task's run that it cannot read as Avro JSON. The task is marked strict-ineligible ([strict mode](avro-json-strict-mode.md)). | Nothing is leased for that task. A binary-capable worker resumes the run. |
 
 v1 reports several conditions, including a flag-bearing prefix at completion,
 as `history_changed`. Its history probe reports

@@ -83,6 +83,7 @@ pub struct Runtime {
     avro_json_workflow_task_responses: bool,
     workflow_response_fallbacks: super::avro_json_workflow_egress::Fallbacks,
     avro_json_strict_activity_workers: bool,
+    avro_json_strict_workflow_workers: bool,
     strict_declines: super::avro_json_strict::Declines,
 }
 
@@ -462,15 +463,48 @@ impl Runtime {
         self
     }
 
-    pub(super) fn avro_json_strict_activity_workers_enabled(&self) -> bool {
-        self.avro_json_strict_activity_workers
-    }
-
     /// The bounds strict decisions use, while strict mode is on.
     pub(super) fn strict_limits(&self) -> Option<super::avro_json_strict::Limits> {
         self.avro_json_strict_activity_workers.then(|| {
             super::avro_json_strict::Limits::new(super::payload_limits::max_payload_bytes(), self.structural.payload_bytes)
         })
+    }
+
+    /// Serve strict Avro JSON workflow workers (Server #1598, W3). Native
+    /// startup turns this on only with the workflow-worker input and
+    /// workflow-task response switches on as well.
+    pub fn with_avro_json_strict_workflow_workers(mut self, enabled: bool) -> Self {
+        self.avro_json_strict_workflow_workers = enabled;
+        let config = enabled.then(|| super::avro_json_strict_workflow::Config::new(
+            self.structural.payload_bytes, self.strict_declines.clone()));
+        let storage = match &*self.storage {
+            Storage::Sqlite(store) => Storage::Sqlite(store.with_strict_workflow(config)),
+            Storage::Postgres(store) => Storage::Postgres(store.with_strict_workflow(config)),
+            Storage::MySql(store) => Storage::MySql(store.with_strict_workflow(config)),
+        };
+        self.storage = Arc::new(storage);
+        self
+    }
+
+    /// The strict phases this server serves.
+    pub(super) fn strict_phases(&self) -> super::avro_json_strict::Phases {
+        super::avro_json_strict::Phases {
+            activity: self.avro_json_strict_activity_workers,
+            workflow: self.avro_json_strict_workflow_workers,
+        }
+    }
+
+    /// The bounds workflow-phase strict decisions use, while that phase is
+    /// on and authentication is enforced.
+    pub(super) fn strict_workflow_limits(&self) -> Option<super::avro_json_strict::Limits> {
+        (self.avro_json_strict_workflow_workers && !self.auth.anonymous).then(|| {
+            super::avro_json_strict::Limits::new(super::payload_limits::max_payload_bytes(), self.structural.payload_bytes)
+        })
+    }
+
+    /// Whether the strict decline counter is exposed: either phase is on.
+    pub(super) fn strict_metrics_enabled(&self) -> bool {
+        self.avro_json_strict_activity_workers || self.avro_json_strict_workflow_workers
     }
 
     pub(super) fn strict_declines(&self) -> &super::avro_json_strict::Declines {
@@ -523,7 +557,8 @@ impl Runtime {
     }
     pub fn with_structural_limits(mut self, limits: super::StructuralLimits) -> Self {
         self.structural = limits;
-        self
+        let enabled = self.avro_json_strict_workflow_workers;
+        self.with_avro_json_strict_workflow_workers(enabled)
     }
     /// Exercise the internal producer before publishing worker protocol support.
     #[cfg(debug_assertions)]
@@ -628,6 +663,10 @@ impl Runtime {
     /// (DW_WORKER_POLL_TIMEOUT).
     pub(super) fn worker_poll_wait(&self) -> u64 {
         u64::try_from(self.queries.worker_poll_timeout_seconds).unwrap_or(0)
+    }
+    /// A query-task poll's default wait (`queryPollTimeoutSeconds`).
+    pub(super) fn query_poll_wait(&self) -> u64 {
+        self.worker_poll_wait().min(u64::try_from(self.queries.poll_timeout_seconds.max(1)).unwrap_or(1))
     }
     /// Immutable configured-token cohort. Database transitions and scheduler
     /// stay shared; configuring credentials does not mutate process state.
@@ -886,6 +925,7 @@ impl Runtime {
             avro_json_workflow_task_responses: false,
             workflow_response_fallbacks: Default::default(),
             avro_json_strict_activity_workers: false,
+            avro_json_strict_workflow_workers: false,
             strict_declines: Default::default(),
         };
         runtime.verify_ready().await?;
@@ -1009,6 +1049,7 @@ impl Runtime {
             avro_json_workflow_task_responses: self.avro_json_workflow_task_responses,
             workflow_response_fallbacks: self.workflow_response_fallbacks.clone(),
             avro_json_strict_activity_workers: self.avro_json_strict_activity_workers,
+            avro_json_strict_workflow_workers: self.avro_json_strict_workflow_workers,
             strict_declines: self.strict_declines.clone(),
         }
     }
@@ -2670,6 +2711,11 @@ impl Runtime {
     delegate!(decline_strict_activity_delivery(task: &Value, token: &str, poll_request_id: Option<&str>, mark: Option<Value>) -> Result<()>);
     delegate!(strict_marks(run_id: Option<&str>, queue: Option<&str>) -> Result<Vec<(String, Value)>>);
     delegate!(strict_registration(worker_id: &str) -> Result<bool>);
+    delegate!(strict_workflow_registration(worker_id: &str) -> Result<Option<super::avro_json_strict_workflow::Registration>>);
+    delegate!(release_strict_workflow_task(task_id: &str, owner: &str, attempt: i64, decline: super::avro_json_strict::Decline) -> Result<bool>);
+    delegate!(release_strict_validation(task_id: &str, owner: &str, attempt: i64) -> Result<bool>);
+    delegate!(release_strict_query(task_id: &str, owner: &str, attempt: i64) -> Result<bool>);
+    delegate!(strict_workflow_marks(run_id: Option<&str>, queue: Option<&str>) -> Result<Vec<(String, Value)>>);
     delegate!(create_worker_session(body: Value, protocol: &str) -> Result<super::worker_sessions::Answer>);
     delegate!(heartbeat_worker_session(session_id: &str, body: Value, protocol: &str) -> Result<super::worker_sessions::Answer>);
     delegate!(close_worker_session(session_id: &str, body: Value, protocol: &str) -> Result<super::worker_sessions::Answer>);

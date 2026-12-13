@@ -839,10 +839,31 @@ where
         let target = tx.claim_only.clone();
         let tasks = self.validation_claim_candidates(tx, task_queue, at, worker.protected_signals,
             target.as_ref().map(|scope| scope.task_id.as_str())).await?;
+        // Server #1598 (W3): a strict worker is offered only a validation
+        // whose history and arguments it can read as Avro JSON.
+        let Ok(strict) = self.strict_workflow_claim(DB::optional_document_row(&row, "capabilities")?.as_ref()) else {
+            return Ok(None);
+        };
         for task in tasks {
             let Some(replay) = self.validation_candidate_replay(tx, &worker, &row, &task, protocol).await? else {
                 continue;
             };
+            if strict.is_some() {
+                let run_id = DB::string(&task, "workflow_run_id")?;
+                let run = Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1")
+                    .bind(&run_id).fetch_one(&mut **tx).await?;
+                let through = DB::number(&run, "last_history_sequence")?;
+                let decline = match self.strict_history_reason(&mut **tx, &run_id, through).await? {
+                    Some(decline) => Some(decline),
+                    None => self.strict_arguments_reason(super::avro_json_strict_workflow::stored_arguments(&DB::string(&task, "arguments")?)).await,
+                };
+                if let Some(decline) = decline {
+                    if let Some(config) = &self.strict_workflow {
+                        config.declines().record(decline);
+                    }
+                    continue;
+                }
+            }
             let attempt = DB::number(&task, "attempt_count")?;
             if let Some(observed) = target.as_ref().and_then(|target| target.observed_attempt)
                 && observed != attempt
