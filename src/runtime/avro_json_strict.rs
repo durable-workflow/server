@@ -61,8 +61,13 @@ pub(super) enum Reason {
     NotInline,
     /// Not one complete inline Value within the depth and count bounds.
     NotValue,
-    /// The binary, the Avro JSON envelope or the response exceeds its bound.
-    OverBudget,
+    /// The binary, the Avro JSON envelope or the response exceeds its bound
+    /// for every worker: raise `DW_V2_LIMIT_PAYLOAD_SIZE_BYTES` or
+    /// `DW_MAX_PAYLOAD_BYTES`.
+    ArgumentsOverBudget,
+    /// The response fits `DW_MAX_PAYLOAD_BYTES` but not the room left after
+    /// the worker's capability-digest headers.
+    ResponseOverBudget,
 }
 
 impl Reason {
@@ -70,7 +75,8 @@ impl Reason {
         match self {
             Self::NotInline => "arguments_not_inline",
             Self::NotValue => "arguments_not_value",
-            Self::OverBudget => "arguments_over_budget",
+            Self::ArgumentsOverBudget => "arguments_over_budget",
+            Self::ResponseOverBudget => "response_over_budget",
         }
     }
 }
@@ -110,7 +116,7 @@ pub(super) fn skips(payload: &Value, current: Limits) -> bool {
     let Some(mark) = payload.get(MARK_KEY).filter(|mark| mark.is_object()) else {
         return false;
     };
-    if mark["reason"] != Reason::OverBudget.label() {
+    if mark["reason"] != Reason::ArgumentsOverBudget.label() && mark["reason"] != Reason::ResponseOverBudget.label() {
         return true;
     }
     let within = |field: &str, current: usize| {
@@ -164,8 +170,12 @@ pub(super) fn registration_refusal(enabled: bool, anonymous: bool, body: &Value,
 }
 
 /// The registration reply's confirmation of strict mode.
+/// The registration reply's confirmation of strict mode. It names the
+/// capability it accepts, because the reply's `capabilities` list echoes the
+/// stored flags on every server, including one that does not know strict
+/// mode: only this member is a confirmation.
 pub(super) fn confirmation() -> Value {
-    json!({"version": 1, "phase": "activity"})
+    json!({"capability": CAPABILITY, "version": 1, "phase": "activity"})
 }
 
 /// A poll admitted under a strict registration: the switch must be on and
@@ -219,7 +229,8 @@ impl Declines {
             Decline::Transient,
             Decline::Deterministic(Reason::NotInline),
             Decline::Deterministic(Reason::NotValue),
-            Decline::Deterministic(Reason::OverBudget),
+            Decline::Deterministic(Reason::ArgumentsOverBudget),
+            Decline::Deterministic(Reason::ResponseOverBudget),
         ] {
             let label = decline.label();
             let _ = writeln!(out, "{METRIC}{{reason=\"{label}\"}} {}", counts.get(label).copied().unwrap_or(0));
@@ -272,7 +283,7 @@ mod tests {
     fn budget_marks_lapse_when_either_bound_grows() {
         let limits = Limits::new(2048, Some(1024));
         assert_eq!(limits, Limits { inline_bytes: 1024, payload_bytes: 2048 });
-        let payload = json!({MARK_KEY: mark(Reason::OverBudget, limits)});
+        let payload = json!({MARK_KEY: mark(Reason::ArgumentsOverBudget, limits)});
         assert!(skips(&payload, limits));
         assert!(skips(&payload, Limits::new(1024, None)));
         assert!(!skips(&payload, Limits::new(4096, Some(1024))));
@@ -281,6 +292,9 @@ mod tests {
         for reason in [Reason::NotInline, Reason::NotValue] {
             assert!(skips(&json!({MARK_KEY: mark(reason, limits)}), Limits::new(1 << 30, None)));
         }
+        let response = json!({MARK_KEY: mark(Reason::ResponseOverBudget, limits)});
+        assert!(skips(&response, limits));
+        assert!(!skips(&response, Limits::new(4096, Some(1024))));
         assert!(!skips(&json!({}), limits));
         assert_eq!(view(&payload, limits), Some(json!({"eligible": false, "reason": "arguments_over_budget"})));
     }
@@ -322,12 +336,13 @@ mod tests {
     fn declines_are_counted_by_reason() {
         let declines = Declines::default();
         declines.record(Decline::Transient);
-        declines.record(Decline::Deterministic(Reason::OverBudget));
-        declines.record(Decline::Deterministic(Reason::OverBudget));
+        declines.record(Decline::Deterministic(Reason::ArgumentsOverBudget));
+        declines.record(Decline::Deterministic(Reason::ArgumentsOverBudget));
         let mut text = String::new();
         declines.append_exposition(&mut text);
         assert!(text.contains("dw_avro_json_strict_declines_total{reason=\"transient\"} 1\n"), "{text}");
         assert!(text.contains("dw_avro_json_strict_declines_total{reason=\"arguments_over_budget\"} 2\n"), "{text}");
         assert!(text.contains("dw_avro_json_strict_declines_total{reason=\"arguments_not_value\"} 0\n"), "{text}");
+        assert!(text.contains("dw_avro_json_strict_declines_total{reason=\"response_over_budget\"} 0\n"), "{text}");
     }
 }

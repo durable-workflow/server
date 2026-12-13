@@ -43,6 +43,18 @@ async fn strict_poll(app: &Router, token: &Value, id: &str) -> (StatusCode, Valu
     answer
 }
 
+/// A held strict poll: how long it took, asserting it answered empty.
+async fn timed_strict_poll(app: &Router, token: &Value, id: &str, seconds: u64) -> std::time::Duration {
+    let started = std::time::Instant::now();
+    let (status, answer) = worker(app, "/api/worker/activity-tasks/poll", json!({"worker_id":"strict",
+        "task_queue":"test","timeout_seconds":seconds,"poll_request_id":id,"registration_token":token})).await;
+    let waited = started.elapsed();
+    assert_eq!((status, &answer["poll_status"]), (StatusCode::OK, &json!("empty")), "{answer}");
+    assert!(answer["task"].is_null(), "{answer}");
+    assert!(waited < std::time::Duration::from_secs(seconds + 5), "held past its wait: {waited:?}");
+    waited
+}
+
 async fn ready_tasks(database: &TestDatabase) -> Vec<(String, String)> {
     text_rows(
         database,
@@ -102,9 +114,16 @@ async fn strict_activity_workers_never_receive_binary_and_roll_back_on_the_same_
 
     let (status, registered) = worker(&app, "/api/worker/register", strict_registration(flags.clone(), json!([]))).await;
     assert_eq!(status, StatusCode::CREATED, "{registered}");
-    assert_eq!(registered["avro_json_strict"], json!({"version": 1, "phase": "activity"}));
+    // The confirmation names the accepted capability. The `capabilities`
+    // list is not a confirmation: every server echoes the stored flags,
+    // including one that has never heard of strict mode.
+    assert_eq!(registered["avro_json_strict"], json!({"capability": STRICT, "version": 1, "phase": "activity"}));
     let token = registered["registration_token"].clone();
     register(&app, "binary", json!(["echo"]), json!(["act"])).await;
+    let (status, ordinary) = worker(&app, "/api/worker/register", json!({"worker_id":"ordinary","task_queue":"other",
+        "runtime":"python","supported_activity_types":["act"],"capabilities":[DELIVERY, ARGUMENTS]})).await;
+    assert_eq!(status, StatusCode::CREATED, "{ordinary}");
+    assert!(ordinary.get("avro_json_strict").is_none(), "only a strict registration is confirmed: {ordinary}");
 
     // Without its own token, a strict poll is refused before any claim.
     let (status, refused) = worker(&app, "/api/worker/activity-tasks/poll",
@@ -170,13 +189,45 @@ async fn strict_activity_workers_never_receive_binary_and_roll_back_on_the_same_
     let (status, completed) = worker(&app, &task_path("complete"), completion).await;
     assert_eq!((status, &completed["recorded"]), (StatusCode::OK, &json!(true)), "{completed}");
 
-    // The marked task waits, ready and unspent, for a binary worker on the
-    // same queue, which receives it as ordinary binary.
-    assert_eq!(strict_poll(&app, &token, "p4").await.1["poll_status"], "empty");
+    // A strict poll on a queue holding only marked tasks is held like any
+    // long poll, then answers empty: a strict worker cannot hot-loop.
+    let waited = timed_strict_poll(&app, &token, "p4", 2).await;
+    assert!(waited >= std::time::Duration::from_millis(1500), "returned after {waited:?}");
+
+    // A poll that declines a fresh task keeps waiting too, rather than
+    // answering at the decline.
+    start(&app, "strict-activities-2").await;
+    let mut scheduled_second = false;
+    while !scheduled_second {
+        let task = poll(&app, "binary", "workflow").await;
+        assert!(task.is_object(), "the second run's workflow task is ready");
+        scheduled_second = task["workflow_id"] == "strict-activities-2";
+        // The first run's resumed task (after its activity completed) keeps
+        // the run open, and its marked task with it, behind a long timer.
+        let commands = if scheduled_second {
+            json!([schedule(&large)])
+        } else {
+            json!([{"type":"start_timer","delay_seconds":3600}])
+        };
+        let finished = finish_task(&app, &task, commands).await;
+        assert_eq!(finished.0, StatusCode::OK, "{}", finished.1);
+    }
+    let waited = timed_strict_poll(&app, &token, "p5", 2).await;
+    assert!(waited >= std::time::Duration::from_millis(1500), "returned after {waited:?}");
+    let text = metrics(&app).await;
+    assert_eq!(declines(&text, "arguments_over_budget"), Some(2), "{text}");
+    assert_eq!(declines(&text, "response_over_budget"), Some(0), "{text}");
+    let (_, queue) = request(&app, "GET", "/api/task-queues/test", Value::Null).await;
+    assert_eq!(queue["avro_json_strict"]["ineligible_ready_activity_tasks"], 2, "{queue}");
+
+    // The marked tasks wait, ready and unspent, for a binary worker on the
+    // same queue, which receives them as ordinary binary.
     let rows = ready_tasks(&database).await;
     assert!(rows.contains(&("ready".to_owned(), "0".to_owned())), "{rows:?}");
-    let binary = poll(&app, "binary", "activity").await;
-    assert_eq!(binary["arguments"], large, "the binary worker receives the marked task");
+    for _ in 0..2 {
+        let binary = poll(&app, "binary", "activity").await;
+        assert_eq!(binary["arguments"], large, "the binary worker receives the marked task");
+    }
     drop(app);
     runtime.close().await;
 

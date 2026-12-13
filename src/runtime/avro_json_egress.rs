@@ -236,12 +236,13 @@ store_methods! {
     /// opted-in worker is a decline here.
     pub(super) async fn project_strict_activity_response(
         &self, answer: &Arc<Value>, token: &str, trace: bool, codec: Arc<Semaphore>, budget: Budget,
+        response_growth: usize,
     ) -> std::result::Result<Vec<u8>, Decline> {
         if !valid_registration_token(token) { return Err(Decline::Transient); }
         let claim = Claim::from_response(answer).ok_or(Decline::Transient)?;
         if !claim.provisional { return Err(Decline::Transient); }
         let blob = binary_arguments(answer, usize::MAX).ok_or(Decline::Deterministic(Reason::NotInline))?;
-        if blob.len() > budget.binary_bytes { return Err(Decline::Deterministic(Reason::OverBudget)); }
+        if blob.len() > budget.binary_bytes { return Err(Decline::Deterministic(Reason::ArgumentsOverBudget)); }
         let claim = &claim;
         let authority = |trace| async move {
             tokio::time::timeout(AUTHORITY_TIMEOUT, self.activity_response_authority(claim, token, Some(blob), trace))
@@ -255,7 +256,7 @@ store_methods! {
         let mut bytes = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let blob = binary_arguments(&response, usize::MAX).ok_or(Decline::Transient)?;
-            render_strict(&response, blob, budget, trace)
+            render_strict(&response, blob, budget, response_growth, trace)
         }).await.map_err(|_| Decline::Transient)??;
         #[cfg(test)]
         if let Ok((encoded, resume)) = AFTER_ENCODE.try_with(Clone::clone) {
@@ -271,8 +272,21 @@ store_methods! {
 }
 
 /// A strict worker's response: the same projection, authority reads and
-/// bounds, classified instead of falling back to binary (Server #1598).
-fn render_strict(answer: &Value, blob: &str, budget: Budget, trace: bool) -> std::result::Result<Vec<u8>, Decline> {
+/// bounds, classified instead of falling back to binary (Server #1598). An
+/// overrun that fits the payload ceiling but not the room the worker's
+/// capability-digest headers leave is `response_over_budget`; any other
+/// overrun is `arguments_over_budget`.
+fn render_strict(
+    answer: &Value, blob: &str, budget: Budget, response_growth: usize, trace: bool,
+) -> std::result::Result<Vec<u8>, Decline> {
+    let over = |fits_without_growth: bool| {
+        Decline::Deterministic(if fits_without_growth && response_growth > 0 {
+            Reason::ResponseOverBudget
+        } else {
+            Reason::ArgumentsOverBudget
+        })
+    };
+    let ceiling = budget.response_bytes.saturating_add(response_growth);
     let codec = ValueCodec::new().map_err(|_| Decline::Transient)?;
     codec.validate_inline_v1_structure(blob).map_err(|_| Decline::Deterministic(Reason::NotValue))?;
     let datum = codec.decode_ordered(blob).map_err(|_| Decline::Deterministic(Reason::NotValue))?;
@@ -281,9 +295,12 @@ fn render_strict(answer: &Value, blob: &str, budget: Budget, trace: bool) -> std
             codec: "avro-json",
             value: Datum(&datum),
         },
-        budget.envelope_bytes.min(budget.response_bytes),
+        budget.envelope_bytes,
     )
-    .ok_or(Decline::Deterministic(Reason::OverBudget))?;
+    .ok_or(Decline::Deterministic(Reason::ArgumentsOverBudget))?;
+    if envelope.len() > budget.response_bytes {
+        return Err(over(envelope.len() <= ceiling));
+    }
     let envelope = String::from_utf8(envelope)
         .ok()
         .and_then(|text| RawValue::from_string(text).ok())
@@ -295,7 +312,8 @@ fn render_strict(answer: &Value, blob: &str, budget: Budget, trace: bool) -> std
         value: &*envelope,
         last: false,
     };
-    render_response(answer, &task, budget.response_bytes, trace).ok_or(Decline::Deterministic(Reason::OverBudget))
+    render_response(answer, &task, budget.response_bytes, trace)
+        .ok_or_else(|| over(render_response(answer, &task, ceiling, trace).is_some()))
 }
 
 fn render(answer: &Value, blob: &str, budget: Budget, trace: bool) -> Option<Vec<u8>> {
@@ -645,11 +663,12 @@ mod tests {
         let blob = codec.encode_ordered_value(&OrderedValue::Array(vec![OrderedValue::Bytes(vec![0xff; 64])])).unwrap();
         schedule(&store, "strict", &blob).await;
         let first = activity_poll(&store, "strict-poll").await;
-        let strict = |answer: Arc<Value>, permits: usize, budget: Budget| {
+        let strict_grown = |answer: Arc<Value>, permits: usize, budget: Budget, growth: usize| {
             let store = &store;
             let token = token.clone();
-            async move { store.project_strict_activity_response(&answer, &token, false, Arc::new(Semaphore::new(permits)), budget).await }
+            async move { store.project_strict_activity_response(&answer, &token, false, Arc::new(Semaphore::new(permits)), budget, growth).await }
         };
+        let strict = |answer: Arc<Value>, permits: usize, budget: Budget| strict_grown(answer, permits, budget, 0);
         // Codec contention is transient.
         assert_eq!(strict(Arc::clone(&first), 0, TEST_BUDGET).await, Err(Decline::Transient));
         // A projection over any bound is deterministic.
@@ -658,7 +677,7 @@ mod tests {
             Budget { envelope_bytes: 64, ..TEST_BUDGET },
             Budget { response_bytes: 512, ..TEST_BUDGET },
         ] {
-            assert_eq!(strict(Arc::clone(&first), 1, budget).await, Err(Decline::Deterministic(Reason::OverBudget)));
+            assert_eq!(strict(Arc::clone(&first), 1, budget).await, Err(Decline::Deterministic(Reason::ArgumentsOverBudget)));
         }
         // A non-inline envelope and a binary that is not a Value.
         let mut external = (*first).clone();
@@ -669,6 +688,11 @@ mod tests {
         assert_eq!(strict(Arc::new(garbage), 1, TEST_BUDGET).await, Err(Decline::Transient),
             "a blob other than the stored arguments fails the authority read");
         let projected = strict(Arc::clone(&first), 1, TEST_BUDGET).await.unwrap();
+        // A response that fits the payload ceiling but not the room left by
+        // the worker's capability-digest headers has its own reason.
+        let tight = Budget { response_bytes: projected.len() - 1, ..TEST_BUDGET };
+        assert_eq!(strict_grown(Arc::clone(&first), 1, tight, 1).await, Err(Decline::Deterministic(Reason::ResponseOverBudget)));
+        assert_eq!(strict(Arc::clone(&first), 1, tight).await, Err(Decline::Deterministic(Reason::ArgumentsOverBudget)));
         let projected: Value = serde_json::from_slice(&projected).unwrap();
         assert_eq!(projected["task"]["arguments"]["codec"], "avro-json");
 
@@ -682,7 +706,7 @@ mod tests {
         // A deterministic decline marks the task it returns.
         let limits = Limits::new(TEST_BUDGET.response_bytes, Some(TEST_BUDGET.binary_bytes));
         store.decline_strict_activity_delivery(&again["task"], &token, Some("strict-poll"),
-            Some(mark(Reason::OverBudget, limits))).await.unwrap();
+            Some(mark(Reason::ArgumentsOverBudget, limits))).await.unwrap();
         let marks = store.strict_marks(None, Some("egress")).await.unwrap();
         assert_eq!(marks.len(), 1);
         assert_eq!(marks[0].1[super::super::avro_json_strict::MARK_KEY]["reason"], "arguments_over_budget");

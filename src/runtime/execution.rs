@@ -445,9 +445,9 @@ impl Runtime {
         );
         let codec = self.signal_codec.clone();
         match &*self.storage {
-            Storage::Sqlite(store) => store.project_strict_activity_response(answer, token, trace, codec, budget).await,
-            Storage::Postgres(store) => store.project_strict_activity_response(answer, token, trace, codec, budget).await,
-            Storage::MySql(store) => store.project_strict_activity_response(answer, token, trace, codec, budget).await,
+            Storage::Sqlite(store) => store.project_strict_activity_response(answer, token, trace, codec, budget, response_growth).await,
+            Storage::Postgres(store) => store.project_strict_activity_response(answer, token, trace, codec, budget, response_growth).await,
+            Storage::MySql(store) => store.project_strict_activity_response(answer, token, trace, codec, budget, response_growth).await,
         }
     }
 
