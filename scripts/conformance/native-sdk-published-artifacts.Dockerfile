@@ -1,11 +1,13 @@
 # Probe image for native-sdk-published-artifacts.sh: the published PHP SDK
-# from Packagist and the published Python SDK from PyPI, at exact versions.
+# from Packagist, the published Python SDK from PyPI and the published `dw`
+# CLI release asset, at exact versions.
 # Fixed TLS toolchains (GHSA-6q48-6c7w-9gw2), pinned by version and digest.
 FROM composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee AS composer
 FROM python:3.13-slim
 
 ARG PHP_SDK_VERSION
 ARG PYTHON_SDK_VERSION
+ARG CLI_VERSION
 COPY bootstrap-patched-pip.sh blocked_roots.py /opt/dw-ci/
 # apt checks package signatures rather than TLS trust. It refreshes the OS CA
 # store, which must then exclude the withdrawn roots before any TLS download.
@@ -29,6 +31,10 @@ RUN mkdir -p /opt/php /opt/python && cd /opt/php \
     && /usr/local/bin/python3 -m venv /opt/python/venv \
     && sh /opt/dw-ci/bootstrap-patched-pip.sh /opt/python/venv/bin/python \
     && pip install --no-cache-dir --report /opt/python/install-report.json "durable-workflow==${PYTHON_SDK_VERSION}"
+# The official CLI: the release's standalone binary for this platform,
+# checked against the release's SHA256SUMS before it is installed.
+COPY native-sdk-cli-install.py /opt/dw-ci/
+RUN python3 /opt/dw-ci/native-sdk-cli-install.py "${CLI_VERSION}" /opt/dw-cli && ln -s /opt/dw-cli/dw /usr/local/bin/dw
 COPY native-sdk-* /fixtures/
 USER 1000:1000
 WORKDIR /fixtures
