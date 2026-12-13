@@ -15,6 +15,28 @@ cross-namespace service catalog and service-call lifecycle. Where this
 contract uses a name from the underlying service-execution contract, the
 underlying contract remains authoritative for shape evolution.
 
+## Native Server status
+
+The native Server does not publish `nexus_contract` yet, and it does not run a
+service call written in workflow code (Server #1746). Its
+`GET /api/cluster/info` therefore reports `capabilities.nexus: false` and
+explains why in `native_unqualified["capabilities.nexus"]`. The parts it does
+serve have their own capability names:
+
+| Capability | Surface |
+|---|---|
+| `service_catalog` | Endpoint, service and operation registration and catalog reads. |
+| `service_execution` | Client execute, describe and cancel of a service call, with admission, idempotent replay and deadline expiry. Workflow-bound handler kinds answer 501 `rust_capability_not_implemented`, and an `activity_execution` call stays `accepted` with its stamped activity execution id. |
+| `nexus_caller_history` | `GET /api/workflows/{workflowId}/nexus-operations` and its per-run form. |
+
+A workflow worker learns whether it can send `start_service_operation` from
+`worker_protocol.server_capabilities.supported_workflow_task_commands`, which
+does not list it on native yet. The rest of this document describes the
+published PHP 2.x Server's contract, which native's `nexus: true` will mean
+once it publishes the manifest.
+
+## Machine-readable contract
+
 The authoritative machine-readable contract is published from
 `GET /api/cluster/info` at `nexus_contract`:
 
@@ -52,7 +74,8 @@ The authoritative machine-readable contract is published from
   `scripts/conformance/native-sdk-published-artifacts.sh --scope nexus`
   drives the service-call surface through the published PHP and Python
   SDK clients and checks native's current refusals. Native does not publish
-  `nexus_contract` or run authored caller workflows yet (Server #1746). If a host reaches
+  `nexus_contract` or run authored caller workflows yet, so it reports
+  `capabilities.nexus: false` (Server #1746). If a host reaches
   this handoff but leaves required cells uncovered, the handoff records
   focused `not_covered` findings with `runnerBlocked=false` rather than
   another runner-blocked ledger row.

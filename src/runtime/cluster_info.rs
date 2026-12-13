@@ -40,6 +40,10 @@ mod build_identity_tests {
     }
 }
 
+/// The caller-history route of outbound service calls, which native serves
+/// without the rest of the Nexus surface (Server #1746).
+pub(super) const NEXUS_CALLER_HISTORY: &str = "nexus_caller_history";
+
 /// PHP's capability map, answered for native. `true` where native serves the
 /// feature; `false` where it does not, including each `*_contract` member
 /// whose manifest document native does not publish.
@@ -78,7 +82,10 @@ pub(super) fn capabilities() -> Value {
         "workflow_activity_result_inspection",
         "service_catalog",
         "service_execution",
-        "nexus",
+        // Server #1746: GET /api/workflows/{id}/nexus-operations, the caller
+        // history of a workflow's outbound service calls. `nexus` itself stays
+        // false until native runs authored calls and publishes `nexus_contract`.
+        NEXUS_CALLER_HISTORY,
         "workflow_streams",
         "message_streams",
         "principal_attribution_contract",
@@ -121,6 +128,10 @@ pub(super) fn capabilities() -> Value {
         "workflow_update_runtime_contract",
     ];
     let mut map = serde_json::Map::new();
+    // Server #1746: PHP's `nexus` meant the whole Nexus surface, with its
+    // `nexus_contract` manifest and authored caller workflows. Native serves
+    // the client service-call routes, not the authored calls, so it says no.
+    map.insert("nexus".into(), Value::Bool(false));
     for name in served {
         map.insert(name.into(), Value::Bool(true));
     }
@@ -227,6 +238,7 @@ pub(super) fn unqualified() -> Value {
         "discovery.diagnostics_query": "Native serves no include=diagnostics view.",
         "discovery.diagnostics_path": "Native serves no include=diagnostics view.",
         "structural_limits.external_payload_transaction_bytes": "Native reads no DW_V2_LIMIT_EXTERNAL_PAYLOAD_TRANSACTION_BYTES.",
+        "capabilities.nexus": "Native runs no service call written in workflow code and publishes no nexus_contract (Server #1746). It serves the client service-call routes, advertised as service_catalog, service_execution and nexus_caller_history.",
         "conformance_manifests": "Native publishes none of PHP's *_contract, platform_conformance_suite, platform_protocol_specs or migration manifests beyond those listed in this document.",
     })
 }
@@ -247,9 +259,13 @@ mod tests {
         // occurrence deadline, update outcome reads, task queue pauses and
         // command request keys, open-run version usage, guarded build
         // retirement, the Prometheus text scrape, signal-with-start,
-        // signal-external, the task-attention workflow list filter and
-        // timeout cleanup.
-        assert_eq!(caps.as_object().unwrap().len(), 71);
+        // signal-external, the task-attention workflow list filter, timeout
+        // cleanup and the Nexus caller history.
+        assert_eq!(caps.as_object().unwrap().len(), 72);
+        // Server #1746: no authored Nexus calls and no nexus_contract, so no
+        // `nexus`; the caller-history route it does serve has its own name.
+        assert_eq!(caps["nexus"], json!(false));
+        assert_eq!(caps[NEXUS_CALLER_HISTORY], json!(true));
         assert_eq!(caps[super::super::timeout_cleanup::CAPABILITY], json!({"supported": true, "version": 1}));
         assert_eq!(caps[super::super::task_attention::VISIBILITY_FILTER_CAPABILITY], json!(true));
         assert_eq!(caps[super::super::external_signals::CAPABILITY], json!(true));
