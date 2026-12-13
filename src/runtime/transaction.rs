@@ -90,6 +90,8 @@ pub(super) struct Transaction<'a, DB: Backend> {
     pub(super) activity_delivery_admission: bool,
     /// A negotiated ordinary poll verified this incarnation in its claim fence.
     pub(super) trace_grant: Option<String>,
+    /// The strict Avro JSON bounds of a strict activity poll (Server #1598).
+    pub(super) strict: Option<super::avro_json_strict::Limits>,
     /// Server #1181: each run's last history sequence this transaction
     /// allocated. Every history write goes through the allocator.
     pub(super) history_sequences: BTreeMap<String, i64>,
@@ -135,6 +137,7 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
             claim_without_history: false,
             activity_delivery_admission: false,
             trace_grant: None,
+            strict: None,
             history_sequences: BTreeMap::new(),
             remembered_events: None,
             fresh_lease_owner: None,

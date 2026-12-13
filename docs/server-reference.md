@@ -2005,6 +2005,35 @@ members refuses `avro-json` with `422 unsupported_payload_codec` and writes
 nothing. The [Avro JSON ingress contract](contracts/avro-json-ingress.md)
 defines the bounds and rollout rules.
 
+#### Strict Avro JSON activity workers
+
+Native Server 3.55.0 and later can serve an activity worker that has no binary
+Avro decoder. The worker registers with the capability `avro_json_strict_v1`
+alongside `avro_json_activity_arguments_v1` and
+`activity_delivery_release_v1`, lists no workflow types, and carries its
+`registration_token` on every activity poll. The server never sends that
+worker binary Avro: each poll returns the task with Avro JSON `arguments`, or
+an ordinary empty answer. This option is off by default. Set
+`DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED=true`, together with
+`DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED=true` and
+`DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED=true`; Native refuses to start
+with the strict switch on and either of the others off.
+
+A registration the server cannot serve this way is refused with
+`409 avro_json_strict_unavailable` and a `detail` naming the reason, and an
+accepted one is confirmed by `"avro_json_strict": {"version": 1, "phase":
+"activity"}` in the reply. A task whose arguments cannot be sent as Avro JSON
+(an external payload, a non-Value binary, or arguments over the payload
+limits) is returned to its queue with no attempt spent and is never offered to
+a strict worker again; binary workers on the same queue still claim it. Such
+tasks are shown as `avro_json_strict` in the run's activity listing and the
+task-queue description, and counted by
+`dw_avro_json_strict_declines_total{reason}` on `/metrics`. Strict mode never
+fails a task. Keep at least one binary-capable worker on any queue where
+arguments may exceed the limits. The
+[strict-mode contract](contracts/avro-json-strict-mode.md) defines the
+refusals, the client rules and rollback.
+
 A worker that negotiated Native's activity delivery admission can receive
 `admission_required: true` on an ordinary remote activity poll. Admit the
 delivery before invoking the callback, or release it during shutdown to return
@@ -3226,6 +3255,7 @@ replace every Server process that uses it.
 | `DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED` | `false` | Accept an Avro JSON `input` envelope on the selected-run signal route, `POST /api/workflows/{id}/runs/{runId}/signal/{name}`, and advertise `capabilities.avro_json_selected_run_signal_input_v1` in cluster discovery. Independent of the keyed switch. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
 | `DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED` | `false` | Accept an Avro JSON `signal_input` envelope on `POST /api/workflows/{id}/signal-with-start/{name}` and advertise `capabilities.avro_json_signal_with_start_input_v1` in cluster discovery. The start `input` stays binary. Independent of the other signal switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
 | `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED` | `false` | Accept an Avro JSON envelope in the activity completion `result`, the activity failure's `failure.details` and the activity heartbeat `details`, and advertise `capabilities.avro_json_activity_worker_input_v1` in cluster discovery. Stored payloads stay binary. Independent of the other Avro JSON switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON activity-worker input](#avro-json-activity-worker-input). |
+| `DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED` | `false` | Serve activity workers registered with `avro_json_strict_v1` without ever sending them binary Avro. Requires `DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED` and `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED`. Accepts `true`, `false`, `1` or `0`; other values, or the switch on without both of those, refuse startup. See [Strict Avro JSON activity workers](#strict-avro-json-activity-workers). |
 | `DW_EXTERNAL_PAYLOAD_COMPLETION_MAX_BYTES` | (unset) | Distinct bytes permitted across immutable upload slots in one leased completion; defaults to `DW_EXTERNAL_PAYLOAD_MAX_BYTES`. |
 | `DW_SERVER_ID` | the host name | Identifier for this Server process, reported as `server_id` in cluster discovery. |
 | `DW_SERVER_KEY` | (unset) | Key that signs schedule list continuation tokens. Unset, native uses `APP_KEY`, then `DW_AUTH_TOKEN`, so tokens stay valid across restarts. Give every replica the same value. |

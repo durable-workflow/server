@@ -79,6 +79,8 @@ pub struct Runtime {
     avro_json_selected_run_signal_input: bool,
     avro_json_signal_with_start_input: bool,
     avro_json_activity_worker_input: bool,
+    avro_json_strict_activity_workers: bool,
+    strict_declines: super::avro_json_strict::Declines,
 }
 
 struct TimerScheduler {
@@ -409,6 +411,44 @@ impl Runtime {
 
     pub(super) fn avro_json_activity_worker_input_enabled(&self) -> bool {
         self.avro_json_activity_worker_input
+    }
+
+    /// Serve strict Avro JSON activity workers (Server #1598). Native
+    /// startup turns this on only with the activity-poll projection and
+    /// activity-worker input switches on as well.
+    pub fn with_avro_json_strict_activity_workers(mut self, enabled: bool) -> Self {
+        self.avro_json_strict_activity_workers = enabled;
+        self
+    }
+
+    pub(super) fn avro_json_strict_activity_workers_enabled(&self) -> bool {
+        self.avro_json_strict_activity_workers
+    }
+
+    /// The bounds strict decisions use, while strict mode is on.
+    pub(super) fn strict_limits(&self) -> Option<super::avro_json_strict::Limits> {
+        self.avro_json_strict_activity_workers.then(|| {
+            super::avro_json_strict::Limits::new(super::payload_limits::max_payload_bytes(), self.structural.payload_bytes)
+        })
+    }
+
+    pub(super) fn strict_declines(&self) -> &super::avro_json_strict::Declines {
+        &self.strict_declines
+    }
+
+    /// A strict worker's arguments as Avro JSON, or why nothing is sent.
+    pub(super) async fn project_strict_activity_poll(
+        &self, answer: &Arc<Value>, token: &str, trace: bool, response_growth: usize,
+    ) -> std::result::Result<Vec<u8>, super::avro_json_strict::Decline> {
+        let budget = super::avro_json_egress::Budget::activity_poll(
+            super::payload_limits::max_payload_bytes(), self.structural.payload_bytes, response_growth,
+        );
+        let codec = self.signal_codec.clone();
+        match &*self.storage {
+            Storage::Sqlite(store) => store.project_strict_activity_response(answer, token, trace, codec, budget).await,
+            Storage::Postgres(store) => store.project_strict_activity_response(answer, token, trace, codec, budget).await,
+            Storage::MySql(store) => store.project_strict_activity_response(answer, token, trace, codec, budget).await,
+        }
     }
 
     pub(super) fn activity_poll_avro_json_token<'a>(&self, body: &'a Value) -> Option<&'a str> {
@@ -801,6 +841,8 @@ impl Runtime {
             avro_json_selected_run_signal_input: false,
             avro_json_signal_with_start_input: false,
             avro_json_activity_worker_input: false,
+            avro_json_strict_activity_workers: false,
+            strict_declines: Default::default(),
         };
         runtime.verify_ready().await?;
         let ring = runtime.offer_keys.as_deref();
@@ -919,6 +961,8 @@ impl Runtime {
             avro_json_selected_run_signal_input: self.avro_json_selected_run_signal_input,
             avro_json_signal_with_start_input: self.avro_json_signal_with_start_input,
             avro_json_activity_worker_input: self.avro_json_activity_worker_input,
+            avro_json_strict_activity_workers: self.avro_json_strict_activity_workers,
+            strict_declines: self.strict_declines.clone(),
         }
     }
     pub(super) fn namespace(&self) -> &str {
@@ -2062,7 +2106,8 @@ impl Runtime {
         };
         if kinds == ["workflow"] {
             let mut answer = self.poll_with_trace_registration(
-                body, "workflow", protocol_version, pages, wait, trace_registration,
+                body, "workflow", protocol_version, pages, wait,
+                super::avro_json_strict::PollGrants::trace(trace_registration),
             ).await.and_then(mark)?;
             if let Some(registration) = trace_registration {
                 self.project_command_trace(&mut answer, registration).await;
@@ -2574,7 +2619,10 @@ impl Runtime {
     }
     #[cfg(test)]
     delegate!(poll(body: Value, kind: &'static str, protocol_version: &str) -> Result<Value>);
-    delegate!(poll_with_trace_registration(body: Value, kind: &'static str, protocol_version: &str, pages: super::history_pages::HistoryPages, default_wait: u64, trace_registration: Option<&str>) -> Result<Value>);
+    delegate!(poll_with_trace_registration(body: Value, kind: &'static str, protocol_version: &str, pages: super::history_pages::HistoryPages, default_wait: u64, grants: super::avro_json_strict::PollGrants<'_>) -> Result<Value>);
+    delegate!(decline_strict_activity_delivery(task: &Value, token: &str, poll_request_id: Option<&str>, mark: Option<Value>) -> Result<()>);
+    delegate!(strict_marks(run_id: Option<&str>, queue: Option<&str>) -> Result<Vec<(String, Value)>>);
+    delegate!(strict_registration(worker_id: &str) -> Result<bool>);
     delegate!(create_worker_session(body: Value, protocol: &str) -> Result<super::worker_sessions::Answer>);
     delegate!(heartbeat_worker_session(session_id: &str, body: Value, protocol: &str) -> Result<super::worker_sessions::Answer>);
     delegate!(close_worker_session(session_id: &str, body: Value, protocol: &str) -> Result<super::worker_sessions::Answer>);

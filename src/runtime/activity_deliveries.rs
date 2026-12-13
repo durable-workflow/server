@@ -244,6 +244,37 @@ store_methods! {
         Ok(response)
     }
 
+    /// Server #1598: return a strict worker's undeliverable delivery to its
+    /// queue exactly as `release` does, discard the poll's receipt so a retry
+    /// with the same request ID polls afresh, and mark the task when the
+    /// decline is deterministic. The worker was sent nothing.
+    pub(crate) async fn decline_strict_activity_delivery(
+        &self, task: &Value, token: &str, poll_request_id: Option<&str>, mark: Option<Value>,
+    ) -> Result<()> {
+        let task_id = text(task, "task_id")?;
+        let body = json!({"activity_attempt_id": task["activity_attempt_id"], "lease_owner": task["lease_owner"],
+            "registration_token": token});
+        let request = Request::parse(&body)?;
+        let mut tx = self.begin().await?;
+        let (row, mut payload, delivery) = self.fenced_activity_delivery(&mut tx, task_id, &body, &request).await?;
+        if delivery.admitted {
+            return Err(refuse(StatusCode::CONFLICT, "activity_delivery_admitted"));
+        }
+        let at = store::now();
+        Self::delivery_activity(&mut tx, &row, &payload, at, false).await?;
+        if let Some(mark) = mark {
+            payload[super::avro_json_strict::MARK_KEY] = mark;
+        }
+        Self::return_activity_delivery(&mut tx, &row, payload, &delivery, "released", at).await?;
+        if let Some(request_id) = poll_request_id {
+            Self::query("DELETE FROM dw_poll_receipts WHERE worker_id=$1 AND kind='activity' AND request_id=$2 AND namespace=$3")
+                .bind(request.owner).bind(request_id).bind(self.namespace.as_ref()).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        self.wake.notify_waiters();
+        Ok(())
+    }
+
     pub(super) async fn return_activity_delivery(
         tx: &mut Transaction<'_, DB>, task: &DB::Row, mut payload: Value,
         delivery: &Delivery, outcome: &str, at: DateTime<Utc>,

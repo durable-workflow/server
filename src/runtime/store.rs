@@ -2895,7 +2895,7 @@ where
         pages: super::history_pages::HistoryPages,
         default_wait: u64,
     ) -> Result<Value> {
-        self.poll_with_trace_registration(body, kind, protocol_version, pages, default_wait, None).await
+        self.poll_with_trace_registration(body, kind, protocol_version, pages, default_wait, Default::default()).await
     }
 
     pub(super) async fn poll_with_trace_registration(
@@ -2905,7 +2905,7 @@ where
         protocol_version: &str,
         pages: super::history_pages::HistoryPages,
         default_wait: u64,
-        trace_registration: Option<&str>,
+        grants: super::avro_json_strict::PollGrants<'_>,
     ) -> Result<Value> {
         // The poll's admission and replay reads share one budgeted probe
         // connection, so a poll admitted during a stall never takes the
@@ -2940,6 +2940,11 @@ where
             super::worker_poll_fence::PollAdmission::Fenced(fence) => Some(fence),
             super::worker_poll_fence::PollAdmission::Unregistered => None,
         };
+        // Server #1598: a strict registration is refused here, before any
+        // replay, unless this poll may serve it without binary Avro.
+        if kind == "activity" && let Some(fence) = fence.as_ref() {
+            super::avro_json_strict::admit_poll(fence, &body, grants.strict)?;
+        }
         if kind == "activity" && body["poll_request_id"].is_string()
             && let Some(fence) = fence.as_ref()
             && let Some(task) = self.replay_activity_poll_read_only_on(admission.get(), &body, fence, true).await?
@@ -3005,7 +3010,7 @@ where
                 && !self.poll_sweeps.is_due(super::poll_sweeps::Kind::Receipts, self.poll_sweep_config.interval));
             let (current, mut claimed) = match (&poll_request, first_activity_fence) {
                 (Some(request), _) if first_probe => {
-                    match self.replay_or_claim(&body, kind, protocol_version, page, request, fence.as_ref(), claim_until, trace_registration).await? {
+                    match self.replay_or_claim(&body, kind, protocol_version, page, request, fence.as_ref(), claim_until, grants).await? {
                         FirstProbe::Replayed(answer) => return replayed_poll(answer, encoding),
                         FirstProbe::Claimed(claimed) => (true, claimed),
                     }
@@ -3016,7 +3021,7 @@ where
                     let claimed = if !current {
                         Err(super::worker_poll_fence::stale_claim())
                     } else if ready || self.poll_sweeps.is_due(super::poll_sweeps::Kind::Receipts, self.poll_sweep_config.interval) {
-                        self.claim(&body, kind, protocol_version, page, None, Some(fence), claim_until, trace_registration).await
+                        self.claim(&body, kind, protocol_version, page, None, Some(fence), claim_until, grants).await
                     } else {
                         Ok(None)
                     };
@@ -3067,7 +3072,7 @@ where
                     let claimed = if !current {
                         Err(super::worker_poll_fence::stale_claim())
                     } else if first_probe || ready {
-                        self.claim(&body, kind, protocol_version, page, poll_request.as_ref(), fence.as_ref(), claim_until, trace_registration).await
+                        self.claim(&body, kind, protocol_version, page, poll_request.as_ref(), fence.as_ref(), claim_until, grants).await
                     } else {
                         Ok(None)
                     };
@@ -3082,7 +3087,7 @@ where
                 && matches!(claimed, Ok(None))
                 && self.recover_abandoned_workflow_leases(text(&body, "task_queue")?).await?
             {
-                claimed = self.claim(&body, kind, protocol_version, page, poll_request.as_ref(), fence.as_ref(), claim_until, trace_registration).await;
+                claimed = self.claim(&body, kind, protocol_version, page, poll_request.as_ref(), fence.as_ref(), claim_until, grants).await;
             }
             let claimed = match claimed {
                 // A fenced poll records stale_worker_registration like any
@@ -3303,12 +3308,12 @@ where
         poll_request: Option<&super::workflow_poll_requests::WorkflowPollRequest>,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
         until: tokio::time::Instant,
-        trace_registration: Option<&str>,
+        grants: super::avro_json_strict::PollGrants<'_>,
     ) -> Result<Option<Value>> {
         // A held poll's claim is a budgeted background transition (Server
         // #1355): it never holds the connection held polls leave free.
         let (queued, mut connection) = self.queue_budgeted_transition(Some(until)).await?;
-        let claimed = self.claim_on(connection.get(), queued, body, kind, protocol_version, page, poll_request, fence, trace_registration).await;
+        let claimed = self.claim_on(connection.get(), queued, body, kind, protocol_version, page, poll_request, fence, grants).await;
         connection.finish().await;
         claimed
     }
@@ -3324,7 +3329,7 @@ where
         page: Option<i64>,
         poll_request: Option<&super::workflow_poll_requests::WorkflowPollRequest>,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
-        trace_registration: Option<&str>,
+        grants: super::avro_json_strict::PollGrants<'_>,
     ) -> Result<Option<Value>> {
         let mut tx = self.begin_on(connection, queued).await?;
         #[cfg(debug_assertions)]
@@ -3337,7 +3342,8 @@ where
             None => None,
         };
         tx.activity_delivery_admission = kind == "activity" && registration.is_some();
-        tx.trace_grant = super::observability_context::granting_incarnation_digest(fence, trace_registration);
+        tx.trace_grant = super::observability_context::granting_incarnation_digest(fence, grants.trace_registration);
+        tx.strict = grants.strict;
         let claimed = self.claim_with_registration(&mut tx, body, kind, protocol_version, page, poll_request, registration).await?;
         tx.commit().await?;
         Ok(claimed)
@@ -3356,11 +3362,11 @@ where
         request: &super::workflow_poll_requests::WorkflowPollRequest,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
         until: tokio::time::Instant,
-        trace_registration: Option<&str>,
+        grants: super::avro_json_strict::PollGrants<'_>,
     ) -> Result<FirstProbe> {
         // A budgeted background transition, as `claim` is (Server #1355).
         let (queued, mut connection) = self.queue_budgeted_transition(Some(until)).await?;
-        let probed = self.replay_or_claim_on(connection.get(), queued, body, kind, protocol_version, page, request, fence, trace_registration).await;
+        let probed = self.replay_or_claim_on(connection.get(), queued, body, kind, protocol_version, page, request, fence, grants).await;
         connection.finish().await;
         probed
     }
@@ -3376,7 +3382,7 @@ where
         page: Option<i64>,
         request: &super::workflow_poll_requests::WorkflowPollRequest,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
-        trace_registration: Option<&str>,
+        grants: super::avro_json_strict::PollGrants<'_>,
     ) -> Result<FirstProbe> {
         let worker_id = text(body, "worker_id")?;
         let queue = text(body, "task_queue")?;
@@ -3392,7 +3398,8 @@ where
             };
             Some(row)
         } else { None };
-        tx.trace_grant = super::observability_context::granting_incarnation_digest(fence, trace_registration);
+        tx.trace_grant = super::observability_context::granting_incarnation_digest(fence, grants.trace_registration);
+        tx.strict = grants.strict;
         let saved = tx.poll_savepoint().await?;
         let claimed = match self.claim_with_registration(&mut tx, body, kind, protocol_version, page, Some(request), registration).await {
             Ok(claimed) => {
@@ -3836,6 +3843,13 @@ where
         if DB::string(&worker, "task_queue")? != queue {
             return Err(refuse(StatusCode::CONFLICT, "task_queue_mismatch"));
         }
+        // Server #1598: only a strict poll claims for a strict registration,
+        // and it skips tasks marked as never deliverable to one.
+        let strict = if kind == "activity" {
+            super::avro_json_strict::claim_registration(DB::optional_document_row(&worker, "capabilities")?.as_ref(), tx.strict)?
+        } else {
+            None
+        };
         self.sweep_poll_receipts(tx).await?;
         // A concurrent duplicate may have leased since this poll began: the
         // binding row, locked here, makes it wait for that one's answer. Only
@@ -3962,6 +3976,9 @@ where
             DB::optional_instant(&task, "lease_expires_at")?;
             let run_id = DB::string(&task, "workflow_run_id")?;
             let mut task_payload = DB::document_row(&task, "payload")?;
+            if strict.is_some_and(|limits| super::avro_json_strict::skips(&task_payload, limits)) {
+                continue;
+            }
             // Server #1282: one live workflow task lease per run, under the
             // transition lock every node shares. Candidate pages are fenced in
             // SQL. A scoped claim selects its task by id, so it checks here.
