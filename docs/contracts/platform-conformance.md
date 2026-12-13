@@ -101,56 +101,83 @@ runners against a native Server.
 `scripts/conformance/native-sdk-published-artifacts.sh --scope SCOPE
 --result-dir DIR` replaces the retired signals/queries, Nexus SDK caller and
 migration runners on a native Server (Server #1741). It starts the published
-native image by digest and drives it only through the published PHP SDK
-(Packagist) and Python SDK (PyPI). Raw HTTP is used only for catalog setup,
-history reads and malformed-body requests. The `Published native SDK coverage`
-workflow (`.github/workflows/published-native-sdk.yml`) runs every scope. Each
-scope writes `<scope>-result.json` (schema
+native image by digest and drives it only through published clients: the PHP
+SDK (Packagist), the Python SDK (PyPI) and the official `dw` CLI. The CLI is
+the standalone release binary at an exact version (`DW_CLI_VERSION`),
+downloaded from the durable-workflow/cli GitHub release and refused unless its
+SHA-256 is the one the release's `SHA256SUMS` lists. Raw HTTP is used only for
+catalog and credential setup, history reads and malformed-body requests. The
+`Published native SDK coverage` workflow
+(`.github/workflows/published-native-sdk.yml`) runs every scope. Each scope
+writes `<scope>-result.json` (schema
 `durable-workflow.server.native-sdk-published-artifacts.result`), with one
-record per check and the exact artifact versions, and exits non-zero on any
-failed check.
+record per check, and exits non-zero on any failed check. The record's
+`artifacts` names the exact Server image, SDK versions, CLI release asset and
+SHA-256, and the Waterline that served the reads.
+
+Every scope also reads its runs through Waterline as an operator would. The
+native image serves Waterline itself (`DW_WATERLINE_ENABLED`; the standalone
+`durableworkflow/waterline` image is deprecated), so the runner turns it on for
+the release under test. It signs in twice: with an `operator` runtime
+credential bound to the scope's namespace, and with the read-only `viewer`
+token. It then reads the run list, the run detail, the history and a query
+through the cookie-authenticated `{path}/api/*`, as the UI does. The operator
+session holds `write_workflows`, `manage_schedules` and
+`pause_activity_dispatch`; the viewer session holds none of them and its
+signal is refused `403 forbidden` without changing history.
 
 - `signals-queries`: PHP and Python SDK workers, each driven by both SDK
-  clients. It covers ordered delivery from two clients, cross-client queries,
+  clients. It covers ordered delivery from three clients (both SDKs and
+  `dw workflow:signal`), queries from both SDKs and `dw workflow:query`,
   signals accepted while no worker runs, and a cold replacement worker that
   replays history and answers the query. Undeclared signals, mistyped signal
   arguments, undeclared queries and an unparseable body are all refused and
-  leave no history. It then completes the original run, refuses a signal to
-  the completed run, and checks that queries on the completed run return the
-  final state. The Rust worker and client directions, and queries after
-  SIGKILL in all nine PHP/Python/Rust directions, are covered by
-  durable-workflow/.github `conformance/polyglot/scripts/sdk-updates.sh` on a
-  native Server.
+  leave no history; `dw workflow:signal` reports the Server's status and
+  reason for an undeclared and a late signal with a non-zero exit. It then
+  completes the original run, refuses a signal to the completed run, and
+  checks that queries on the completed run return the final state.
+  `dw workflow:describe` and `dw workflow:history` read the open and the
+  completed run, and the history matches the Server's. Waterline's run list
+  and run detail show each run's status and history event count, its signal
+  rows in order, its declared signals and queries, and a viewer's query
+  result. The Rust worker and client directions, and queries after SIGKILL in
+  all nine PHP/Python/Rust directions, are covered by durable-workflow/.github
+  `conformance/polyglot/scripts/sdk-updates.sh` on a native Server.
 - `nexus`: the PHP and Python SDK service-call clients against the native
   catalog. It covers catalog reads, admission, idempotent replay of one call
   from the other SDK, describe, durable cancellation, and a call that fails
-  `timed_out` past its operation deadline. Native's current boundary is
-  checked explicitly. Workflow-bound handlers are refused 501
-  `rust_capability_not_implemented`. Authored caller workflows get no service
-  call: the PHP SDK refuses locally (`service_operations_unavailable`), and
-  native refuses the Python SDK's command (`unsupported_workflow_command`).
-  Native authored Nexus support is Server #1746. Rust-involving Nexus
-  directions are covered by the Rust SDK's `tests/nexus/run.sh`.
+  `timed_out` past its operation deadline. `dw service-call:describe` and
+  Waterline's service-call rows (operator and viewer) show the admitted,
+  cancelled and timed-out calls as the SDK clients do, and Waterline's call
+  list has all three. Native's current boundary is checked explicitly.
+  Workflow-bound handlers are refused 501 `rust_capability_not_implemented`.
+  Authored caller workflows get no service call: the PHP SDK refuses locally
+  (`service_operations_unavailable`). Python SDK 2.46.0 and later fail the run
+  with `ServiceOperationsUnavailable`; earlier Python SDKs send the command
+  and native refuses it (`unsupported_workflow_command`). Native authored
+  Nexus support is Server #1746. Rust-involving Nexus directions are covered
+  by the Rust SDK's `tests/nexus/run.sh`.
 - `migration`: in-flight runs written through both SDKs before an upgrade.
   Each run has a signal applied, a signal accepted while no worker ran, and a
   completed run beside it. The scope takes two paths. The first is
   `upgrade-takeover` of a published PHP 2.11.8 SQLite database, run through
   prepare, inspect, queue-inspect, fingerprint, a byte-copy backup with a
-  matching fingerprint, and takeover. The second is `schema-upgrade` of a
-  published native 3.3.2 PostgreSQL database (schema 11), after the current
-  release has refused it with `native_schema_upgrade_required`. An upgrade
-  from 3.0.x or 3.1.x blocks workflow polls for up to an hour (Server #1749),
-  so the source moves back to 3.0.5 when that is fixed. After each upgrade, the
-  current SDK workers replay the original runs, apply the pre-upgrade signal,
-  accept more signals and complete each run once. The runner applies the extra
-  signal before it sends `finish`, because a migrated PHP SDK run that gets
-  both in one task fails replay (Server #1750). The completed run's result
-  and history read back unchanged, and a new run completes. After takeover,
-  PHP 2.11.8 refuses the converted database. The v1-to-v2 Workflow package
-  migration cells in `migration-runtime-scenarios.json` belong to the
-  embedded package and are not part of this runner.
-
-Waterline operator visibility of these runs is not part of this runner.
+  matching fingerprint, and takeover. The second is `schema-upgrade` of the
+  PostgreSQL database of each published native release in
+  `DW_SCHEMA_SOURCE_IMAGE` (3.0.5 and 3.1.0), after the current release has
+  refused it with `native_schema_upgrade_required`. After each upgrade,
+  workflow polls must claim the carried runs within 30 s (Server #1749).
+  `dw workflow:describe` reads each migrated run, and `dw workflow:history`
+  reads the completed run's history exactly as the source server recorded it
+  and each carried run's recorded history as its prefix. The current SDK
+  workers then replay the original runs, apply the pre-upgrade signal, accept
+  more signals and complete each run once; the extra signal and `finish` are
+  sent back to back (Server #1750). The completed run's result reads back
+  unchanged, and a new run completes. Waterline on the upgraded server lists
+  and shows every migrated run and the new run. After takeover, PHP 2.11.8
+  refuses the converted database. The v1-to-v2 Workflow package migration
+  cells in `migration-runtime-scenarios.json` belong to the embedded package
+  and are not part of this runner.
 
 Until Server #1727, the server repo shipped a source-free activity runner at
 `scripts/conformance/activities-published-artifacts.sh`. Host conformance

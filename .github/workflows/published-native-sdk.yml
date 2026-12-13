@@ -1,8 +1,10 @@
 name: Published native SDK coverage
 
 # A published native Server driven through the published PHP and Python SDK
-# packages: signals and queries, the Nexus service-call clients, and the two
-# migration paths onto native (PHP 2.x takeover and native schema-upgrade).
+# packages and the published `dw` CLI: signals and queries, the Nexus
+# service-call clients, and the two migration paths onto native (PHP 2.x
+# takeover and native schema-upgrade). Every scope also reads its runs through
+# the Waterline the native image serves (Server #1785).
 # It replaces the PHP-stack signals/queries, Nexus SDK caller and migration
 # runners that Server #1727 retired (Server #1741).
 
@@ -28,11 +30,15 @@ on:
         type: string
       php_sdk_version:
         description: Exact published PHP SDK version
-        default: '3.53.1'
+        default: '3.54.0'
         type: string
       python_sdk_version:
         description: Exact published Python SDK version
-        default: '2.44.1'
+        default: '2.46.0'
+        type: string
+      cli_version:
+        description: Exact published dw CLI release (its binary is checked against the release's SHA256SUMS)
+        default: '2.20.0'
         type: string
 
 permissions:
@@ -53,11 +59,12 @@ jobs:
         scope: [signals-queries, nexus, migration]
     env:
       # One default artifact tuple for pull-request checks: the native Server
-      # 3.54.1 release index. Dispatch selects its own native release.
-      DW_SERVER_VERSION: ${{ inputs.server_version || '3.54.1' }}
-      DW_SERVER_IMAGE: ${{ inputs.server_image || 'durableworkflow/server@sha256:c31bda01bf2b28d4d6804218240da186a2e410e35c089a267bc393f65e115b2b' }}
-      DW_PHP_SDK_VERSION: ${{ inputs.php_sdk_version || '3.53.1' }}
-      DW_PYTHON_SDK_VERSION: ${{ inputs.python_sdk_version || '2.44.1' }}
+      # 3.56.0 release index. Dispatch selects its own native release.
+      DW_SERVER_VERSION: ${{ inputs.server_version || '3.56.0' }}
+      DW_SERVER_IMAGE: ${{ inputs.server_image || 'durableworkflow/server@sha256:4d0ee7137991f961e5cb584b6a1e6e2e334c70472b7a4d2fe8880a6326b55c60' }}
+      DW_PHP_SDK_VERSION: ${{ inputs.php_sdk_version || '3.54.0' }}
+      DW_PYTHON_SDK_VERSION: ${{ inputs.python_sdk_version || '2.46.0' }}
+      DW_CLI_VERSION: ${{ inputs.cli_version || '2.20.0' }}
       # Migration sources: the last PHP Server release (2.11.8), used only as
       # a takeover source, and the oldest native releases, 3.0.5 and 3.1.0
       # (schema 8), each upgraded with schema-upgrade. Their former workflow
@@ -76,7 +83,8 @@ jobs:
       - name: Check the fixtures compile
         id: validate
         run: |
-          python3 -m py_compile scripts/conformance/native-sdk-published-artifacts.py scripts/conformance/native-sdk-python.py
+          python3 -m py_compile scripts/conformance/native-sdk-published-artifacts.py scripts/conformance/native-sdk-python.py \
+            scripts/conformance/native-sdk-cli-install.py
           php -l scripts/conformance/native-sdk-php.php
 
       - name: Run ${{ matrix.scope }} against the published artifacts

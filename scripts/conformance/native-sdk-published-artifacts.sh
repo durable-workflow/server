@@ -1,38 +1,47 @@
 #!/usr/bin/env bash
-# Published-artifact checks of a native Server through published SDK packages.
+# Published-artifact checks of a native Server through published SDK packages,
+# the published `dw` CLI and the Server's built-in Waterline.
 #
 #   native-sdk-published-artifacts.sh --scope SCOPE --result-dir DIR
 #   native-sdk-published-artifacts.sh --cleanup DIR
 #
 # SCOPE is one of:
 #   signals-queries  Signals and queries across PHP and Python SDK workers and
-#                    clients: ordered delivery from two clients, signals while
-#                    no worker runs, cold-replacement replay, undeclared and
-#                    mistyped requests, and the completed run.
+#                    clients and the CLI: ordered delivery from three clients,
+#                    signals while no worker runs, cold-replacement replay,
+#                    undeclared and mistyped requests, and the completed run.
 #   nexus            The PHP and Python SDK service-call clients against the
 #                    native service catalog: admission, idempotent replay,
 #                    describe, cancel, deadline expiry, and the explicit
 #                    refusals of workflow-bound handlers and of authored caller
-#                    workflows (native does not run them yet).
+#                    workflows (native does not run them yet). The CLI
+#                    describes the same calls.
 #   migration        The two ways onto the native release: upgrade-takeover of a
 #                    PHP 2.x SQLite database and schema-upgrade of each earlier
 #                    native release's PostgreSQL database. In-flight runs written through
 #                    the SDKs before the upgrade resume, are signalled, queried
 #                    and complete afterwards. Workflow polls must claim again
-#                    within 30 s of the upgraded server becoming ready.
+#                    within 30 s of the upgraded server becoming ready. The CLI
+#                    reads the migrated runs unchanged.
+#
+# Every scope also reads its runs through Waterline, which the native image
+# serves itself (DW_WATERLINE_ENABLED): signed in with an operator runtime
+# credential, and with the read-only viewer token.
 #
 # Every artifact is a published one at an exact version: the native image by
-# digest, durable-workflow/sdk from Packagist and durable-workflow from PyPI.
-# Required environment: DW_SERVER_VERSION, DW_SERVER_IMAGE, DW_PHP_SDK_VERSION,
-# DW_PYTHON_SDK_VERSION. The migration scope also needs DW_TAKEOVER_SOURCE_IMAGE
-# (a published PHP 2.x image by digest) and DW_SCHEMA_SOURCE_IMAGE (one or more
-# earlier native releases by digest, separated by spaces).
+# digest, durable-workflow/sdk from Packagist, durable-workflow from PyPI, and
+# the `dw` binary from the durable-workflow/cli GitHub release, checked against
+# that release's SHA256SUMS. Required environment: DW_SERVER_VERSION,
+# DW_SERVER_IMAGE, DW_PHP_SDK_VERSION, DW_PYTHON_SDK_VERSION, DW_CLI_VERSION.
+# The migration scope also needs DW_TAKEOVER_SOURCE_IMAGE (a published PHP 2.x
+# image by digest) and DW_SCHEMA_SOURCE_IMAGE (one or more earlier native
+# releases by digest, separated by spaces).
 #
 # The result is <DIR>/<scope>-result.json. The command exits non-zero when any
 # check fails.
 set -euo pipefail
 
-usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 [[ $# == 4 && "$1" == --scope && "$3" == --result-dir ]] || [[ $# == 2 && "$1" == --cleanup ]] || usage
 mode="$1"
 if [[ "$mode" == --scope ]]; then
@@ -49,7 +58,9 @@ result_dir="$(cd "$result_arg" && pwd)"
 chmod a+rwx "$result_dir"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 run_id="${DW_JOB_RESOURCE_PREFIX:-${GITHUB_RUN_ID:-$(date -u +%s)}-${GITHUB_RUN_ATTEMPT:-$$}-${GITHUB_JOB:-native-sdk}}"
-resource="dw-native-sdk-${run_id}"
+# DW_NATIVE_SDK_RESOURCE names this run's containers, volumes and network on a
+# shared host; CI uses the run-scoped default.
+resource="${DW_NATIVE_SDK_RESOURCE:-dw-native-sdk-${run_id}}"
 postgres_image="${DW_NATIVE_SDK_POSTGRES_IMAGE:-postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826}"
 digest='@sha256:[0-9a-f]{64}$'
 
@@ -72,7 +83,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-for variable in DW_SERVER_VERSION DW_PHP_SDK_VERSION DW_PYTHON_SDK_VERSION; do
+for variable in DW_SERVER_VERSION DW_PHP_SDK_VERSION DW_PYTHON_SDK_VERSION DW_CLI_VERSION; do
   [[ "${!variable:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf '%s must be an exact version.\n' "$variable" >&2; exit 2; }
 done
 [[ "${DW_SERVER_IMAGE:-}" =~ ^(docker.io/)?durableworkflow/server$digest ]] \
@@ -102,6 +113,7 @@ cp "$repo_root/scripts/ci/bootstrap-patched-pip.sh" "$repo_root/scripts/ci/block
 docker build --quiet --tag "$resource-probe:qualification" \
   --file "$context/native-sdk-published-artifacts.Dockerfile" \
   --build-arg PHP_SDK_VERSION="$DW_PHP_SDK_VERSION" --build-arg PYTHON_SDK_VERSION="$DW_PYTHON_SDK_VERSION" \
+  --build-arg CLI_VERSION="$DW_CLI_VERSION" \
   "$context" >/dev/null
 rm -rf "$context"
 docker network create "$resource" >/dev/null
@@ -127,12 +139,19 @@ probe() {
   docker run --rm --init --name "$resource-probe" --network "$resource" --cpus=2 --memory=2g \
     --volume "$result_dir:/result" \
     -e DW_NATIVE_SERVER_URL="$1" -e DW_NATIVE_AUTH_TOKEN=dev-token -e DW_NATIVE_RESULT_DIR=/result \
-    -e DW_SERVER_VERSION -e DW_SERVER_IMAGE -e DW_TAKEOVER_SOURCE_IMAGE -e DW_SCHEMA_SOURCE_IMAGE \
+    -e DW_NATIVE_VIEWER_TOKEN="$viewer_token" -e DW_NATIVE_WATERLINE_PATH=/waterline \
+    -e DW_SERVER_VERSION -e DW_SERVER_IMAGE -e DW_TAKEOVER_SOURCE_IMAGE -e DW_SCHEMA_SOURCE_IMAGE -e DW_CLI_VERSION \
     -e PYTHONUNBUFFERED=1 \
     "$resource-probe:qualification" python3 /fixtures/native-sdk-published-artifacts.py "${@:2}"
 }
 
 native_env=(-e DW_AUTH_DRIVER=token -e DW_AUTH_TOKEN=dev-token -e DW_SERVER_KEY="base64:$(head -c 32 /dev/urandom | base64)")
+# The release under test also serves Waterline, accepts a read-only viewer
+# token, and keeps runtime credentials, so the probe can issue an operator
+# credential. No role token is set, so DW_AUTH_TOKEN keeps its full access.
+viewer_token="viewer-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+target_env=("${native_env[@]}" -e DW_VIEWER_TOKEN="$viewer_token" -e DW_RUNTIME_CREDENTIALS_ENABLED=true
+            -e DW_WATERLINE_ENABLED=true -e DW_WATERLINE_COOKIE_SECURE=false)
 
 start_postgres() {
   docker rm -f -v "$resource-postgres" >/dev/null 2>&1 || true
@@ -166,7 +185,7 @@ if [[ "$scope" != migration ]]; then
   # of four workers are not what these scopes measure.
   start_postgres
   bootstrap_schema "$result_dir/schema-bootstrap.json" "$DW_SERVER_IMAGE"
-  docker run -d --init --name "$resource-server" --network "$resource" --network-alias server "${postgres[@]}" "${native_env[@]}" \
+  docker run -d --init --name "$resource-server" --network "$resource" --network-alias server "${postgres[@]}" "${target_env[@]}" \
     "$DW_SERVER_IMAGE" >/dev/null
   ready "$resource-server"
   probe "http://server:8080" "$scope"
@@ -218,7 +237,7 @@ if [[ "$status" == 0 ]]; then
   fi
   upgrade "${volume[@]}" "${sqlite[@]}" "${queues[@]}" -e DW_UPGRADE_BACKUP_FINGERPRINT="$fingerprint" \
     "$DW_SERVER_IMAGE" upgrade-takeover > "$result_dir/takeover.json"
-  docker run -d --init --name "$resource-server" --network "$resource" --network-alias server "${volume[@]}" "${sqlite[@]}" "${native_env[@]}" \
+  docker run -d --init --name "$resource-server" --network "$resource" --network-alias server "${volume[@]}" "${sqlite[@]}" "${target_env[@]}" \
     "$DW_SERVER_IMAGE" >/dev/null
   ready "$resource-server"
   probe "http://server:8080" migration-verify takeover "$source_release" || status=1
@@ -262,7 +281,7 @@ for schema_source in $DW_SCHEMA_SOURCE_IMAGE; do
     status=1
   fi
   upgrade "${postgres[@]}" -e DW_RUST_EXPERIMENTAL=1 "$DW_SERVER_IMAGE" schema-upgrade > "$result_dir/$leg.json"
-  docker run -d --init --name "$resource-server" --network "$resource" --network-alias server "${postgres[@]}" "${native_env[@]}" "$DW_SERVER_IMAGE" >/dev/null
+  docker run -d --init --name "$resource-server" --network "$resource" --network-alias server "${postgres[@]}" "${target_env[@]}" "$DW_SERVER_IMAGE" >/dev/null
   ready "$resource-server"
   probe "http://server:8080" migration-verify "$leg" "$schema_release" || status=1
   docker logs "$resource-server" > "$result_dir/$leg-native.log" 2>&1 || true
