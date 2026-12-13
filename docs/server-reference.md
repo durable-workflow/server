@@ -1947,6 +1947,53 @@ to apply their grouped outcomes in replay-only mode. Replay-only import
 validates the recorded scheduling marker and restores the reader requirement
 before exposing work from that run.
 
+#### SDK behavior flags
+
+An SDK behavior flag records, inside a run's history, that the SDK changed a
+runtime ordering rule from a given logical workflow turn onward. Workers
+negotiate the reader at protocol 1.24 by offering `sdk_behavior_flags_reader`
+in their registration manifest alongside `workflow_task_turns`. A flagged
+workflow task, query or update validation goes only to a registration whose
+reader offer was acknowledged. Readers ship in Go SDK v0.18.0, PHP SDK 3.54.0,
+Python SDK 2.46.0 and Rust SDK 5.14.0, and later releases.
+
+**When authoring is available.** Release builds through 3.56.0 persist,
+replay, export and import flags, but refuse every proposal. Later release
+builds accept proposals, and discovery advertises the separate
+`sdk_behavior_flags_authoring` capability in
+`worker_protocol.server_capabilities`. A registration response carries it only
+next to the `sdk_behavior_flags_reader` acknowledgement, because only that
+registration may propose. There is no switch: authoring is on whenever the
+server reads flags. A proposal is accepted when all of these hold:
+
+- it is an advancing workflow-task completion at protocol 1.24, not a
+  cancellation-scope checkpoint;
+- the claim is a logical workflow turn, so the run uses tracked turns
+  (`DW_WORKFLOW_TURN_ENROLLMENT=true` for new runs, or a run imported with
+  turns);
+- the claim was made by the worker's live registration, and that registration
+  acknowledged the reader. A replaced registration, even with the same worker
+  ID, can't author on the older claim.
+
+The completion carries `"sdk_behavior_flags": ["<sdk>.<flag>"]`. The server
+records `SdkBehaviorFlagsActivated` inside the emitting turn, before any
+terminal event, returns it as `sdk_behavior_flags_activation`, and repeats it on
+an exact retry. The flags take effect from the next logical turn. Refusals are
+`409` and write nothing:
+
+| Reason | Meaning |
+| --- | --- |
+| `sdk_behavior_flags_reader_required` | The claim wasn't made by the live registration that acknowledged the reader. |
+| `sdk_behavior_flags_unavailable` | The claim isn't a logical turn, the request is a checkpoint, or the server doesn't read flags. |
+| `sdk_behavior_flag_already_active` | A proposed flag is already effective for this turn. |
+
+A malformed set (an empty, padded or repeated ID) is `422
+invalid_sdk_behavior_flags`. Upgrade every worker that serves a flagged run's
+queue to a reader release before an SDK starts proposing. The full contract is
+in the workflow repository's
+[SDK behavior flags](https://github.com/durable-workflow/workflow/blob/main/docs/architecture/sdk-behavior-flags.md)
+guide.
+
 Workflow task polling returns a leased task plus `workflow_task_attempt`. Clients
 must echo both `workflow_task_attempt` and `lease_owner` on workflow-task
 `heartbeat`, `complete`, and `fail` calls. Workflow-task completion supports

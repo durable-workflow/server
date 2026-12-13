@@ -158,7 +158,6 @@ mod cooperative_waits;
 mod cancellation_turn_repair;
 #[path = "execution/scope_checkpoints.rs"]
 mod scope_checkpoints;
-#[cfg(debug_assertions)]
 #[path = "execution/sdk_behavior_flags.rs"]
 mod sdk_behavior_flags;
 #[path = "execution/child_policies.rs"]

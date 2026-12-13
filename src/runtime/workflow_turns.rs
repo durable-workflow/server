@@ -106,8 +106,13 @@ impl Mode {
         }
     }
 
+    /// Server #1784: every release mode that reads flags also accepts a
+    /// proposal, but only from an acknowledged reader registration (the
+    /// completion guard enforces that). The debug fixture keeps a
+    /// replay-only variant so tests can still prove a disabled author.
     pub(super) fn sdk_behavior_flag_authoring(self) -> bool {
         match self {
+            Self::Replay | Self::Rolling { .. } => true,
             #[cfg(debug_assertions)]
             Self::SdkBehaviorFlagsFixture { authoring } => authoring,
             _ => false,
