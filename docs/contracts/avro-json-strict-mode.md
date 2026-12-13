@@ -195,6 +195,7 @@ own Avro JSON response encoding and ingress gate first. Until then a strict
 registration that lists workflow types is refused with
 `workflow_phase_reserved`, and the name
 `DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED` is reserved for that phase.
-Version 1 of `avro_json_strict_v1` covers activity workers only. Phase 2 will
+The [workflow-worker design](avro-json-workflow-workers.md) defines
+those gates and the constraints phase 2 keeps. Version 1 of `avro_json_strict_v1` covers activity workers only. Phase 2 will
 extend the same capability with a new version, so a worker can tell which
 phases the server supports from the registration reply.
