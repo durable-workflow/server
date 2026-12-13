@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "93"
+  version: "94"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -2146,6 +2146,21 @@ components:
             supported: { type: boolean, const: true }
             version: { type: integer, const: 1 }
             receipt_retention_seconds: { type: integer, const: 600 }
+        avro_json_workflow_task_responses_v1:
+          type: object
+          description: >-
+            The authenticated Native instance can send every payload of a
+            workflow-task response as an Avro JSON envelope (codec avro-json)
+            to a worker that registers this flag and presents its
+            registration_token on the request. This covers polls, offers,
+            history pages, carried workflow polls, continuation history and
+            tails, and query and update-validation tasks. Each response
+            converts whole or falls back to binary whole; read codec on every
+            payload. Storage, receipts and history stay binary.
+          required: [supported, version]
+          properties:
+            supported: { type: boolean, const: true }
+            version: { type: integer, const: 1 }
         avro_json_activity_arguments_v1:
           type: object
           description: >-
