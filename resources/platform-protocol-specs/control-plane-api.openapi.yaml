@@ -74,6 +74,9 @@ paths:
         avro_json_signal_with_start_input_v1 covers signal_input, not the
         start input, on the Native-only POST
         /workflows/{workflowId}/signal-with-start/{signalName}.
+        avro_json_update_input_v1 covers input on POST
+        /workflows/{workflowId}/update/{updateName} and POST
+        /workflows/{workflowId}/runs/{runId}/update/{updateName}.
         avro_json_activity_worker_input_v1 covers the activity worker's
         result on complete, failure.details on fail and details on heartbeat
         under /worker/activity-tasks/{taskId}.

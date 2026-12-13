@@ -20,9 +20,9 @@ use super::runtime_credentials::Principal;
 use super::{Result, Runtime, cancellation::TerminalCommand, refuse, store::capabilities};
 
 use super::avro_json_ingress::{
-    ActivityComplete, ActivityFail, ActivityHeartbeat, ActivityWorkerBody, ContinuationComplete, CurrentRun,
-    QueryComplete, ScopeCheckpoint, SelectedRun, SignalBody, SignalWithStart, WorkflowTaskComplete,
-    WorkflowWorkerBody,
+    ActivityComplete, ActivityFail, ActivityHeartbeat, ActivityWorkerBody, ContinuationComplete, ControlBody,
+    CurrentRun, QueryComplete, ScopeCheckpoint, SelectedRun, SelectedRunUpdate, SignalWithStart, Update,
+    WorkflowTaskComplete, WorkflowWorkerBody,
 };
 
 #[derive(Clone)]
@@ -2059,7 +2059,7 @@ async fn signal_current(
     Extension(runtime): Extension<Runtime>,
     request: CommandRequest,
     Path((workflow_id, name)): Path<(String, String)>,
-    body: SignalBody<CurrentRun>,
+    body: ControlBody<CurrentRun>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let super::memo_json::StartBody(mut body) = body.0;
     let trace_parent = runtime.take_command_trace_parent(&mut body);
@@ -2083,7 +2083,7 @@ async fn signal_with_start(
     Extension(runtime): Extension<Runtime>,
     request: CommandRequest,
     Path((workflow_id, name)): Path<(String, String)>,
-    body: SignalBody<SignalWithStart>,
+    body: ControlBody<SignalWithStart>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let super::memo_json::StartBody(mut body) = body.0;
     super::observability_context::take(&mut body);
@@ -2108,8 +2108,9 @@ async fn update_current(
     Extension(runtime): Extension<Runtime>,
     request: CommandRequest,
     Path((workflow_id, name)): Path<(String, String)>,
-    Json(super::memo_json::StartBody(mut body)): Json<super::memo_json::StartBody>,
+    body: ControlBody<Update>,
 ) -> Result<(StatusCode, Json<Value>)> {
+    let super::memo_json::StartBody(mut body) = body.0;
     let trace_parent = runtime.take_command_trace_parent(&mut body);
     let context = update_context(&request, &body, &workflow_id, &name);
     let (status, result) = runtime
@@ -2145,8 +2146,9 @@ async fn update_run(
     Extension(runtime): Extension<Runtime>,
     request: CommandRequest,
     Path((workflow_id, run_id, name)): Path<(String, String, String)>,
-    Json(super::memo_json::StartBody(mut body)): Json<super::memo_json::StartBody>,
+    body: ControlBody<SelectedRunUpdate>,
 ) -> Result<(StatusCode, Json<Value>)> {
+    let super::memo_json::StartBody(mut body) = body.0;
     let trace_parent = runtime.take_command_trace_parent(&mut body);
     let context = update_context(&request, &body, &workflow_id, &name);
     let (status, result) = runtime
@@ -2162,7 +2164,7 @@ async fn signal_run(
     Extension(runtime): Extension<Runtime>,
     request: CommandRequest,
     Path((workflow_id, run_id, name)): Path<(String, String, String)>,
-    body: SignalBody<SelectedRun>,
+    body: ControlBody<SelectedRun>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let super::memo_json::StartBody(mut body) = body.0;
     let trace_parent = runtime.take_command_trace_parent(&mut body);

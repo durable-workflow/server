@@ -78,6 +78,7 @@ pub struct Runtime {
     avro_json_signal_input: bool,
     avro_json_selected_run_signal_input: bool,
     avro_json_signal_with_start_input: bool,
+    avro_json_update_input: bool,
     avro_json_activity_worker_input: bool,
     avro_json_workflow_worker_input: bool,
     avro_json_workflow_task_responses: bool,
@@ -403,6 +404,18 @@ impl Runtime {
 
     pub(super) fn avro_json_signal_with_start_input_enabled(&self) -> bool {
         self.avro_json_signal_with_start_input
+    }
+
+    /// Admit Avro JSON `input` on both update routes, current-run and
+    /// selected-run, under one switch. The routes still refuse anonymous
+    /// callers and unkeyed requests before any conversion.
+    pub fn with_avro_json_update_input(mut self, enabled: bool) -> Self {
+        self.avro_json_update_input = enabled;
+        self
+    }
+
+    pub(super) fn avro_json_update_input_enabled(&self) -> bool {
+        self.avro_json_update_input
     }
 
     /// Admit Avro JSON on the activity-worker write routes (complete, fail
@@ -920,6 +933,7 @@ impl Runtime {
             avro_json_signal_input: false,
             avro_json_selected_run_signal_input: false,
             avro_json_signal_with_start_input: false,
+            avro_json_update_input: false,
             avro_json_activity_worker_input: false,
             avro_json_workflow_worker_input: false,
             avro_json_workflow_task_responses: false,
@@ -1044,6 +1058,7 @@ impl Runtime {
             avro_json_signal_input: self.avro_json_signal_input,
             avro_json_selected_run_signal_input: self.avro_json_selected_run_signal_input,
             avro_json_signal_with_start_input: self.avro_json_signal_with_start_input,
+            avro_json_update_input: self.avro_json_update_input,
             avro_json_activity_worker_input: self.avro_json_activity_worker_input,
             avro_json_workflow_worker_input: self.avro_json_workflow_worker_input,
             avro_json_workflow_task_responses: self.avro_json_workflow_task_responses,

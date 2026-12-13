@@ -299,6 +299,110 @@ instance without the switch refuses with the same `422`
 `unsupported_payload_codec` validation failure and starts nothing. The client can then resend `signal_input` as binary Avro
 under the same `request_id`. Discovery grants no authority.
 
+## Update admission
+
+`DW_AVRO_JSON_UPDATE_INPUT_ENABLED` is a separate Native startup setting. It
+defaults off and accepts the same values as the signal switches. Native
+refuses invalid values at startup. Explicit `true` or `1` admits Avro JSON in
+one body member, `input`, on both update routes:
+
+- `POST /api/workflows/{workflow_id}/update/{update_name}`
+- `POST /api/workflows/{workflow_id}/runs/{run_id}/update/{update_name}`
+
+One switch covers both routes because they are one command with one intent
+rule: the selected run is part of the typed intent, as it is for binary
+input. No signal switch admits an update route, and this switch admits no
+signal route. Native has no update-with-start route, so there is nothing
+else to cover.
+
+When enabled, the routes accept this body:
+
+```json
+{
+  "request_id": "order-42-approve",
+  "wait_for": "accepted",
+  "input": {"codec": "avro-json", "value": {"value": {"durable_workflow.protocol.ArrayValue": {"items": []}}}}
+}
+```
+
+### Ordering and refusals
+
+The keyed signal boundary applies unchanged:
+
+- The caller must authenticate as an operator or admin through the existing
+  route guard. The `none` auth driver gets `403 avro_json_requires_identity`
+  before any conversion.
+- `request_id` is required when `input` is Avro JSON
+  (`422`, "Avro JSON updates require a request ID."). It stays optional for
+  binary updates.
+- `input` must occur once and must be exactly `codec` and `value`. A
+  repeated `input` member is `422 invalid_avro_json_request`. The datum is
+  read with duplicate names visible and checked against the fixed Value
+  schema and the depth, count and byte limits. A duplicate map key, a wrong
+  numeric branch or an extra envelope member is a `422` refusal.
+- Conversion completes before the update transaction. A refusal therefore
+  writes no command, update, intent, validation task or history row.
+- After conversion, the ordinary update path runs on the canonical binary
+  envelope: the update contract check, validators, the run gate
+  (`409 historical_run_command_rejected` for a non-current `{run_id}`) and
+  `wait_for`.
+- The response is the ordinary update response. It never echoes the
+  supplied datum. A completed update's `result_envelope` stays binary Avro.
+
+### Request digests
+
+The existing typed intent decides retries, unchanged. It binds the update
+name, the target and the decoded argument Values, so it is the same in both
+encodings. An Avro JSON update and a binary update with equal typed
+arguments on the same route record the same intent digest.
+
+- A retry with equal typed arguments returns the original receipt with
+  `retained: true`: the same `update_id`, `command_id` and run. The
+  arguments can be Avro JSON in another member order or the canonical
+  binary, and the first request can be either encoding.
+- A retry with a changed typed value is `409 request_id_conflict`. This
+  includes a changed numeric branch, double bits or Unicode code points.
+- A current-run key reused on the selected-run route, or the reverse, is
+  `409 request_id_conflict`, because the target is part of the intent.
+
+Stored update arguments, history and export carry only the canonical binary
+envelope. Update-validation tasks deliver those stored arguments to
+validators. A worker that registered for Avro JSON workflow-task responses
+receives them as Avro JSON, as before.
+
+### Default off
+
+Restart with the switch off to roll back. Stored updates are already binary,
+so no data changes. A binary retry with the same typed arguments under the
+same `request_id` returns the original receipt, and Avro JSON is refused
+again with the ordinary parser's `422` validation failure
+(`unsupported_payload_codec`).
+
+### Discovery
+
+With the switch on and authentication enforced, `GET /api/cluster/info`
+publishes this member under `capabilities`:
+
+```json
+{
+  "avro_json_update_input_v1": {
+    "supported": true,
+    "version": 1
+  }
+}
+```
+
+With the switch off, or with the `none` auth driver, the member is absent and
+nothing else in discovery changes. It is not part of
+`worker_protocol.server_capabilities` and does not change the worker
+capabilities digest.
+
+Version 1 covers `input` on the two update routes above, and it never
+widens. The rollout and authority rules of the keyed signal member apply
+unchanged. An instance without the switch refuses with the `422` validation
+failure and writes nothing, so the client can resend as binary Avro under the
+same `request_id`. Discovery grants no authority.
+
 ## Activity-worker input admission
 
 `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED` is a separate Native startup
