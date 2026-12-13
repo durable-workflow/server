@@ -324,7 +324,6 @@ pub(super) trait Backend: Database {
     const HISTORY_EXTERNAL_PAYLOAD_QUERIES: [[&str; 2]; 2] = history_payload_reference_queries!("h.payload->'result'->'external_payload'->>'reference_id'");
     const ACTIVITY_RESULT_EVENT_SQL: &str = "SELECT id,sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','ActivityStarted','ActivityHeartbeatRecorded','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityTimedOut','ActivityCancelled') AND (payload->>'activity_execution_id'=$2 OR payload->'activity'->>'id'=$3) ORDER BY sequence DESC LIMIT 1";
     const EXTERNAL_PAYLOAD_BYTES: &str = "SELECT CAST(COALESCE(SUM(size_bytes),0) AS BIGINT) FROM runtime_external_payloads WHERE namespace=$1";
-    const VISIBILITY_PAGE: &str = super::visibility::VISIBILITY_PAGE;
     const WORKER_REGISTRATION_SQL: &str = super::store::WORKER_REGISTRATION_SQL;
     const TASK_CANDIDATES_SQL: &str = super::store::TASK_CANDIDATES_SQL;
     const TASK_CANDIDATE_BIND_SETS: usize = 1;
@@ -615,7 +614,6 @@ ORDER BY t.available_order,t.id LIMIT 100
     const ACTIVITY_OPEN_TASK_SQL: &str = "SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='activity' AND status IN ('ready','leased') AND json_extract(payload,'$.activity_execution_id')=$2 ORDER BY id LIMIT 1";
     const LOCAL_ACTIVITY_EXECUTIONS: &str = "SELECT status FROM activity_executions WHERE workflow_run_id IN (SELECT id FROM workflow_runs WHERE namespace=$1) AND json_extract(activity_options,'$.execution_mode')='local'";
     const LOCAL_ACTIVITY_ATTEMPTS: &str = "SELECT p.status FROM activity_attempts p JOIN activity_executions a ON a.id=p.activity_execution_id WHERE p.workflow_run_id IN (SELECT id FROM workflow_runs WHERE namespace=$1) AND json_extract(a.activity_options,'$.execution_mode')='local'";
-    const VISIBILITY_PAGE: &str = super::visibility::SQLITE_VISIBILITY_PAGE;
     type EncodedTime = String;
     type EncodedOptionalTime = Option<String>;
     type EncodedDocument = String;

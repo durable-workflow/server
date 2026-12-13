@@ -152,26 +152,6 @@ fn validation(field: &'static str, message: &'static str) -> RuntimeError {
     }
 }
 
-pub(super) const VISIBILITY_PAGE: &str = "SELECT r.id,r.workflow_instance_id,r.workflow_type,r.queue,r.status,r.compatibility,r.started_at,r.closed_at,COALESCE(r.business_key,i.business_key) AS business_key FROM workflow_runs r JOIN workflow_instances i ON i.id=r.workflow_instance_id LEFT JOIN workflow_run_summaries s ON s.id=r.id AND r.import_source='waterline_v1_projection' WHERE r.namespace=$1 AND i.namespace=$2 AND ($3 IS NULL OR r.workflow_type=$4) AND ($5 IS NULL OR CASE WHEN r.status IN ('pending','running','waiting') THEN 'running' WHEN r.status='completed' THEN 'completed' ELSE 'failed' END=$6 OR r.status=$7) AND ($8 IS NULL OR r.workflow_instance_id LIKE $9 OR COALESCE(r.business_key,i.business_key) LIKE $10) ORDER BY COALESCE(s.sort_timestamp,r.started_at) DESC,r.id DESC LIMIT $11 OFFSET $12";
-
-// Preserve decimal micro/nanosecond ordering across PHP SQL UTC and earlier
-// native RFC3339 UTC strings without SQLite floating-point date conversion.
-// A Waterline v1 projection sorts by its summary's sort time, as PHP's
-// summary-ordered list places it; other runs keep their start time.
-pub(super) const SQLITE_VISIBILITY_PAGE: &str = r#"
-WITH runs AS (
-    SELECT r.id,r.workflow_instance_id,r.workflow_type,r.queue,r.status,r.compatibility,r.started_at,r.closed_at,COALESCE(r.business_key,i.business_key) AS business_key,
-        replace(replace(replace(COALESCE(s.sort_timestamp,r.started_at),'T',' '),'Z',''),'+00:00','') AS _dw_started_utc
-    FROM workflow_runs r JOIN workflow_instances i ON i.id=r.workflow_instance_id
-    LEFT JOIN workflow_run_summaries s ON s.id=r.id AND r.import_source='waterline_v1_projection'
-    WHERE r.namespace=$1 AND i.namespace=$2 AND ($3 IS NULL OR r.workflow_type=$4)
-        AND ($5 IS NULL OR CASE WHEN r.status IN ('pending','running','waiting') THEN 'running' WHEN r.status='completed' THEN 'completed' ELSE 'failed' END=$6 OR r.status=$7)
-        AND ($8 IS NULL OR r.workflow_instance_id LIKE $9 OR COALESCE(r.business_key,i.business_key) LIKE $10)
-)
-SELECT *,rtrim(rtrim(CASE WHEN length(_dw_started_utc)=19 THEN _dw_started_utc||'.0' ELSE _dw_started_utc END,'0'),'.') AS _dw_started_order
-FROM runs ORDER BY _dw_started_order DESC,id DESC LIMIT $11 OFFSET $12
-"#;
-
 /// Text values whose MySQL collation keys one statement reads.
 const COLLATION_BATCH: usize = 64;
 
@@ -303,6 +283,22 @@ impl Statement {
 /// A run's status bucket, as `status_bucket` gives it.
 const STATUS_BUCKET: &str = "CASE WHEN r.status IN ('pending','running','waiting') THEN 'running' WHEN r.status='completed' THEN 'completed' ELSE 'failed' END";
 
+/// The list's status filter: runs whose bucket ([`STATUS_BUCKET`]) or exact
+/// status is `status`, as PHP's index filters them. It is written on
+/// `r.status` alone so the database seeks the `(namespace, status)` index
+/// instead of computing the bucket of every run in the namespace (Server
+/// #1683): a list of running runs then reads the open runs, not the
+/// retained ones. `r.status` is never NULL, so the `failed` bucket, which is
+/// every status the other two buckets leave, is exactly the `NOT IN`.
+fn status_condition(statement: &mut Statement, status: &str) {
+    match status {
+        "running" => statement.push("r.status IN ('pending','running','waiting')"),
+        "completed" => statement.push("r.status='completed'"),
+        "failed" => statement.push("r.status NOT IN ('pending','running','waiting','completed')"),
+        exact => statement.push("r.status=").text(exact),
+    };
+}
+
 impl<DB: Backend> Store<DB>
 where
     for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
@@ -321,31 +317,12 @@ where
     }
 
     async fn visibility_page(&self, filter: &VisibilityFilter, limit: i64, offset: i64) -> Result<Vec<DB::Row>> {
-        if filter.task_attention.is_some() {
-            return self.candidate_page(filter, None, limit, offset).await;
-        }
-        // PHP's index filters cancelled and terminated runs by their exact
-        // status and the other values by status bucket.
-        Ok(Self::query(DB::VISIBILITY_PAGE)
-            .bind(self.namespace.as_ref())
-            .bind(self.namespace.as_ref())
-            .bind(filter.workflow_type.as_deref())
-            .bind(filter.workflow_type.as_deref())
-            .bind(filter.status.as_deref())
-            .bind(filter.status.as_deref())
-            .bind(filter.status.as_deref())
-            .bind(filter.pattern.as_deref())
-            .bind(filter.pattern.as_deref())
-            .bind(filter.pattern.as_deref())
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&self.pool)
-            .await?)
+        self.candidate_page(filter, None, limit, offset).await
     }
 
     /// One page of candidate runs for a structured query, in the list's
     /// order: the filter's runs that satisfy the query's narrowing. The
-    /// statement is `VISIBILITY_PAGE` (or SQLite's form of it) with the
+    /// statement is the plain list's page with the
     /// narrowing added.
     async fn candidate_page(
         &self,
@@ -354,6 +331,18 @@ where
         limit: i64,
         offset: i64,
     ) -> Result<Vec<DB::Row>> {
+        let statement = self.candidate_statement(filter, narrowing, limit, offset);
+        self.fetch_statement(statement).await
+    }
+
+    /// The statement [`candidate_page`](Self::candidate_page) runs.
+    fn candidate_statement(
+        &self,
+        filter: &VisibilityFilter,
+        narrowing: Option<&[Vec<super::visibility_query::Narrowing>]>,
+        limit: i64,
+        offset: i64,
+    ) -> Statement {
         let sqlite = DB::NAME == "SQLite";
         let mut statement = Statement::new(DB::NAME == "MySQL");
         statement.push(if sqlite { "WITH runs AS (SELECT " } else { "SELECT " });
@@ -368,7 +357,7 @@ where
             statement.push(" ORDER BY COALESCE(s.sort_timestamp,r.started_at) DESC,r.id DESC");
         }
         statement.push(" LIMIT ").int(limit).push(" OFFSET ").int(offset);
-        self.fetch_statement(statement).await
+        statement
     }
 
     /// The candidate runs' tables and conditions, as `candidate_page` and a
@@ -379,13 +368,18 @@ where
         filter: &VisibilityFilter,
         narrowing: Option<&[Vec<super::visibility_query::Narrowing>]>,
     ) {
-        statement.push(" FROM workflow_runs r JOIN workflow_instances i ON i.id=r.workflow_instance_id LEFT JOIN workflow_run_summaries s ON s.id=r.id AND r.import_source='waterline_v1_projection' WHERE r.namespace=");
+        // SQLite otherwise drives the list from every instance of the
+        // namespace; its CROSS JOIN, an inner join, keeps the runs first so a
+        // status filter seeks the status index (Server #1683).
+        statement.push(if DB::NAME == "SQLite" { " FROM workflow_runs r CROSS JOIN" } else { " FROM workflow_runs r JOIN" });
+        statement.push(" workflow_instances i ON i.id=r.workflow_instance_id LEFT JOIN workflow_run_summaries s ON s.id=r.id AND r.import_source='waterline_v1_projection' WHERE r.namespace=");
         statement.text(self.namespace.as_ref()).push(" AND i.namespace=").text(self.namespace.as_ref());
         if let Some(workflow_type) = filter.workflow_type.as_deref() {
             statement.push(" AND r.workflow_type=").text(workflow_type);
         }
         if let Some(status) = filter.status.as_deref() {
-            statement.push(" AND (").push(STATUS_BUCKET).push("=").text(status).push(" OR r.status=").text(status).push(")");
+            statement.push(" AND ");
+            status_condition(statement, status);
         }
         if let Some(pattern) = filter.pattern.as_deref() {
             statement.push(" AND (r.workflow_instance_id LIKE ").text(pattern);
@@ -648,6 +642,84 @@ where
     }
 }
 
+/// Server #1683: the list's status filters select exactly the runs the
+/// status bucket does, and a running list seeks the open runs instead of
+/// reading every retained run of the namespace.
+#[cfg(test)]
+store_methods! {
+    pub(super) async fn qualify_list_status_filters(&self) {
+        let statuses = ["pending", "running", "waiting", "completed", "failed", "cancelled", "terminated"];
+        let started = super::store::now() - chrono::Duration::days(1);
+        let mut runs = Vec::new();
+        let mut tx = self.begin().await.unwrap();
+        for index in 0..1200_usize {
+            // Three of each open status; the rest closed, as a retained namespace is.
+            let status = if index < 9 { statuses[index / 3] } else { statuses[3 + index % 4] };
+            let workflow_type = if index % 5 == 4 { "other" } else { "list" };
+            let (run, instance) = (super::store::id(), format!("list-status-{index}"));
+            let at = started + chrono::Duration::milliseconds(index as i64);
+            Self::query("INSERT INTO workflow_instances(id,workflow_class,workflow_type,namespace,current_run_id,run_count,started_at) VALUES ($1,'list',$2,$3,$4,1,$5)")
+                .bind(&instance).bind(workflow_type).bind(self.namespace.as_ref()).bind(&run).bind(DB::bind_time(at))
+                .execute(&mut *tx).await.unwrap();
+            Self::query("INSERT INTO workflow_runs(id,workflow_instance_id,run_number,workflow_class,workflow_type,namespace,status,started_at) VALUES ($1,$2,1,'list',$3,$4,$5,$6)")
+                .bind(&run).bind(&instance).bind(workflow_type).bind(self.namespace.as_ref()).bind(status).bind(DB::bind_time(at))
+                .execute(&mut *tx).await.unwrap();
+            runs.push((index, run, workflow_type, status));
+        }
+        tx.commit().await.unwrap();
+        for table in ["workflow_runs", "workflow_instances"] {
+            let refresh = match DB::NAME { "MySQL" => format!("ANALYZE TABLE {table}"), _ => format!("ANALYZE {table}") };
+            sqlx::query::<DB>(sqlx::AssertSqlSafe(refresh)).fetch_all(&self.pool).await.unwrap();
+        }
+        for filter_status in [None, Some("running"), Some("completed"), Some("failed"), Some("cancelled"), Some("terminated")] {
+            for workflow_type in [None, Some("list")] {
+                let filter = VisibilityFilter { workflow_type: workflow_type.map(str::to_owned), status: filter_status.map(str::to_owned),
+                    pattern: None, visibility: None, task_attention: None, limit: 2000, offset: 0, count: false };
+                let listed: Vec<String> = self.visibility_rows(&filter, 2000).await.unwrap().iter()
+                    .map(|row| DB::string(row, "id").unwrap()).collect();
+                // PHP's index: the status bucket, or the exact status.
+                let expected: Vec<String> = runs.iter().rev()
+                    .filter(|(_, _, kind, status)| workflow_type.is_none_or(|wanted| wanted == *kind)
+                        && filter_status.is_none_or(|wanted| status_bucket(status).unwrap() == wanted || *status == wanted))
+                    .map(|(_, run, _, _)| run.clone()).collect();
+                assert_eq!(listed, expected, "status {filter_status:?}, type {workflow_type:?}");
+            }
+        }
+        let filter = VisibilityFilter { workflow_type: Some("list".into()), status: Some("running".into()), pattern: None,
+            visibility: None, task_attention: None, limit: 201, offset: 0, count: false };
+        let statement = self.candidate_statement(&filter, None, 201, 0);
+        let explain = match DB::NAME { "SQLite" => "EXPLAIN QUERY PLAN ", "MySQL" => "EXPLAIN FORMAT=JSON ", _ => "EXPLAIN " };
+        let mut query = sqlx::query::<DB>(sqlx::AssertSqlSafe(format!("{explain}{}", statement.text)));
+        for bound in statement.binds {
+            query = match bound { Bound::Text(text) => query.bind(text), Bound::Int(number) => query.bind(number) };
+        }
+        let plan: Vec<String> = query.fetch_all(&self.pool).await.unwrap().iter().map(|row| match DB::NAME {
+            "SQLite" => DB::string(row, "detail").unwrap(),
+            "PostgreSQL" => DB::string(row, "QUERY PLAN").unwrap(),
+            _ => DB::string(row, "EXPLAIN").unwrap(),
+        }).collect();
+        fn mysql_reads_all_runs(node: &Value) -> bool {
+            if let Some(table) = node.get("table")
+                && table["table_name"] == "r" && matches!(table["access_type"].as_str(), Some("ALL" | "index"))
+            {
+                return true;
+            }
+            match node {
+                Value::Object(fields) => fields.values().any(mysql_reads_all_runs),
+                Value::Array(values) => values.iter().any(mysql_reads_all_runs),
+                _ => false,
+            }
+        }
+        let reads_all = match DB::NAME {
+            "SQLite" => plan.iter().any(|line| line == "SCAN r" || line.starts_with("SCAN r ")),
+            "PostgreSQL" => plan.iter().any(|line| line.contains("Seq Scan on workflow_runs")),
+            _ => plan.iter().any(|line| mysql_reads_all_runs(&serde_json::from_str(line).unwrap())),
+        };
+        assert!(!reads_all, "the running list reads every retained run: {plan:?}");
+        assert!(plan.iter().any(|line| line.contains("workflow_runs_namespace_status_quota_idx")), "{plan:?}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -696,6 +768,16 @@ mod tests {
         assert_eq!(attributes["Legacy1001"], 1001);
         assert!(!attributes.contains_key("Legacy1002"));
         assert!(!attributes.contains_key("OutsideOnly"));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_list_status_filters_seek_the_status_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::<sqlx::Sqlite>::new(
+            super::super::sqlite::open(directory.path().join("status.sqlite").to_str().unwrap()).await.unwrap(),
+        );
+        store.qualify_list_status_filters().await;
         store.close().await;
     }
 
