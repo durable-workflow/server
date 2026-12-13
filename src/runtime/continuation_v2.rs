@@ -26,10 +26,13 @@ pub(super) const CONTINUATION_PROOF_SQL: &str = "SELECT
     CASE WHEN $4=1 THEN (SELECT id FROM workflow_history_events WHERE workflow_run_id=$5 AND sequence=$6)
          END AS boundary_event_id";
 /// The decline reasons, in the order the Server checks them.
-const DECLINES: [&str; 13] = ["external_payload", "cache_identity_mismatch", "run_not_open", "standalone_activity",
+const DECLINES: [&str; 14] = ["external_payload", "cache_identity_mismatch", "run_not_open", "standalone_activity",
     "cancellation_requested", "parallel_group", super::sdk_behavior_flags::ORDINARY_CLAIM_REQUIRED,
-    "pending_workflow_task", "pending_update", "history_changed",
+    "pending_workflow_task", "pending_update", "history_changed", STRICT_DECLINE,
     "workflow_slot_unavailable", "no_workflow_task", "dispatch_selected_other_task"];
+/// Server #1598 (W3): the carried claim found history in the resumed run
+/// that a strict Avro JSON worker cannot read, and marked its task.
+const STRICT_DECLINE: &str = "avro_json_projection";
 /// The proof's reason, reported by `complete_activity_in`.
 pub(super) const DECLINE_FIELD: &str = "continuation_v2_decline";
 
@@ -316,7 +319,10 @@ store_methods! {
             let leased = answer["workflow_poll"]["leased"] == true;
             let selected = answer["workflow_poll"]["answer"]["task"].clone();
             let same_task = leased && selected["task_id"].is_string() && selected["task_id"] == answer["next_task_id"];
-            let decline = proof.or(if !leased {
+            let run_id = DB::string(&task, "workflow_run_id")?;
+            let decline = proof.or(if tx.strict_declined_runs.contains(&run_id) {
+                Some(STRICT_DECLINE)
+            } else if !leased {
                 Some(if answer.get("workflow_poll").is_none() { "workflow_slot_unavailable" } else { "no_workflow_task" })
             } else if !same_task {
                 Some("dispatch_selected_other_task")
@@ -494,6 +500,10 @@ mod tests {
         let declined = json!({"task_id":"activity","activity_attempt_id":"attempt","outcome":"completed","recorded":true,"reason":null,
             "next_task_id":"workflow","continuation":{"version":2,"outcome":"declined","reason":"pending_update"}});
         assert!(valid_saved_answer(&declined, "activity", "run", &json!("attempt")));
+        // Server #1598 (W3): a strict worker's carried claim marked the task.
+        let mut strict = declined.clone();
+        strict["continuation"]["reason"] = json!("avro_json_projection");
+        assert!(valid_saved_answer(&strict, "activity", "run", &json!("attempt")));
         let mut unknown = declined.clone();
         unknown["continuation"]["reason"] = json!("history_too_large");
         assert!(!valid_saved_answer(&unknown, "activity", "run", &json!("attempt")));
