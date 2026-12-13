@@ -9,6 +9,10 @@
 //! - `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED`: the activity-worker write
 //!   routes: the completion `result`, the failure's `failure.details` and the
 //!   heartbeat `details`.
+//! - `DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED`: the workflow-worker write
+//!   routes: every command payload member on workflow-task completion and
+//!   the cancellation-scope checkpoint, the activity continuation's `result`
+//!   and commands, and the query completion's `result_envelope`.
 //!
 //! The route guard authenticates the caller first. Every other route keeps its
 //! existing parser. The generic normalizer below remains a test seam for
@@ -93,6 +97,304 @@ pub(super) fn advertise(runtime: &Runtime, capabilities: &mut Value) {
     if runtime.avro_json_activity_worker_input_enabled() {
         capabilities[ACTIVITY_WORKER_CAPABILITY] = json!({"supported": true, "version": 1});
     }
+    if runtime.avro_json_workflow_worker_input_enabled() {
+        capabilities[WORKFLOW_WORKER_CAPABILITY] = json!({"supported": true, "version": 1});
+    }
+}
+
+/// The `GET /api/cluster/info` `capabilities` member for the workflow-worker
+/// write routes. Version 1 covers exactly the members of
+/// [`WorkflowWorkerRoute`] and never widens.
+pub(super) const WORKFLOW_WORKER_CAPABILITY: &str = "avro_json_workflow_worker_input_v1";
+
+/// A workflow-worker write route that admits Avro JSON in its payload
+/// members while `DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED` is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WorkflowWorkerRoute {
+    /// `POST /api/worker/workflow-tasks/{task_id}/complete`: each command's
+    /// [`command_payloads::FIELDS`] members.
+    TaskComplete,
+    /// `POST /api/worker/workflow-tasks/{task_id}/cancellation-scopes/checkpoint`:
+    /// the same command members, which the checkpoint applies as a
+    /// completion does.
+    ScopeCheckpoint,
+    /// `POST /api/worker/activity-tasks/{task_id}/continuation/complete`, v1
+    /// and v2: the activity `result` and `continuation.commands` members.
+    ContinuationComplete,
+    /// `POST /api/worker/query-tasks/{task_id}/complete`: `result_envelope`,
+    /// the query result's Avro payload. Its `result` member is plain JSON
+    /// returned to the caller as sent, so it is not a payload member.
+    QueryComplete,
+}
+
+/// Binds a [`WorkflowWorkerBody`] to one route at compile time.
+pub(super) trait AdmittedWorkflowRoute {
+    const ROUTE: WorkflowWorkerRoute;
+}
+
+/// Workflow-task completion commands.
+pub(super) struct WorkflowTaskComplete;
+impl AdmittedWorkflowRoute for WorkflowTaskComplete {
+    const ROUTE: WorkflowWorkerRoute = WorkflowWorkerRoute::TaskComplete;
+}
+
+/// Cancellation-scope checkpoint commands.
+pub(super) struct ScopeCheckpoint;
+impl AdmittedWorkflowRoute for ScopeCheckpoint {
+    const ROUTE: WorkflowWorkerRoute = WorkflowWorkerRoute::ScopeCheckpoint;
+}
+
+/// The activity continuation's result and commands.
+pub(super) struct ContinuationComplete;
+impl AdmittedWorkflowRoute for ContinuationComplete {
+    const ROUTE: WorkflowWorkerRoute = WorkflowWorkerRoute::ContinuationComplete;
+}
+
+/// The query completion's result envelope.
+pub(super) struct QueryComplete;
+impl AdmittedWorkflowRoute for QueryComplete {
+    const ROUTE: WorkflowWorkerRoute = WorkflowWorkerRoute::QueryComplete;
+}
+
+/// One step from the body root towards an admitted payload member.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Step {
+    Member(&'static str),
+    Index(usize),
+    Field(String),
+}
+
+/// An Avro JSON envelope found in an admitted member, and the path to it.
+struct Found<'a> {
+    path: Vec<Step>,
+    raw: &'a RawValue,
+}
+
+impl Found<'_> {
+    /// The validation-error key, as the binary path names the member.
+    fn field(&self) -> String {
+        self.path
+            .iter()
+            .map(|step| match step {
+                Step::Member(name) => (*name).to_owned(),
+                Step::Index(index) => index.to_string(),
+                Step::Field(name) => name.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+}
+
+/// Reads borrowed JSON to PHP's depth, as the body itself is read.
+fn borrowed<'a, T: serde::Deserialize<'a>>(raw: &'a [u8]) -> Option<T> {
+    if payload_limits::depth(raw) > json_body::PHP_MAX_DEPTH {
+        return None;
+    }
+    let mut deserializer = serde_json::Deserializer::from_slice(raw);
+    deserializer.disable_recursion_limit();
+    let value = T::deserialize(&mut deserializer).ok()?;
+    deserializer.end().ok()?;
+    Some(value)
+}
+
+/// An object's members in order, each kept as raw text.
+fn members(raw: &[u8]) -> Option<Vec<(String, &RawValue)>> {
+    borrowed::<ObjectMembers<'_>>(raw).map(|ObjectMembers(members)| members)
+}
+
+fn is_avro_json_envelope(raw: &RawValue) -> bool {
+    raw.get().starts_with('{')
+        && members(raw.get().as_bytes())
+            .is_some_and(|fields| fields.iter().any(|(name, value)| avro_json_codec(name, value)))
+}
+
+/// Every Avro JSON envelope in an admitted member of `route`, or `Err` when
+/// a member on the path to one occurs more than once. Members that hold no
+/// Avro JSON envelope are not inspected further, so a binary request is
+/// never refused here.
+fn workflow_envelopes(bytes: &[u8], route: WorkflowWorkerRoute) -> std::result::Result<Vec<Found<'_>>, ()> {
+    let Some(root) = members(bytes) else { return Ok(Vec::new()) };
+    let mut found = Vec::new();
+    match route {
+        WorkflowWorkerRoute::TaskComplete | WorkflowWorkerRoute::ScopeCheckpoint => {
+            commands(&root, &[Step::Member("commands")], &mut found)?;
+        }
+        WorkflowWorkerRoute::ContinuationComplete => {
+            root_member(&root, "result", &mut found)?;
+            let continuations: Vec<&RawValue> = occurrences(&root, "continuation");
+            let mut nested = Vec::new();
+            for raw in &continuations {
+                if let Some(fields) = raw.get().starts_with('{').then(|| members(raw.get().as_bytes())).flatten() {
+                    commands(&fields, &[Step::Member("continuation"), Step::Member("commands")], &mut nested)?;
+                }
+            }
+            if !nested.is_empty() && continuations.len() != 1 {
+                return Err(());
+            }
+            found.extend(nested);
+        }
+        WorkflowWorkerRoute::QueryComplete => root_member(&root, "result_envelope", &mut found)?,
+    }
+    Ok(found)
+}
+
+fn occurrences<'a>(members: &[(String, &'a RawValue)], name: &str) -> Vec<&'a RawValue> {
+    members.iter().filter(|(member, _)| member == name).map(|(_, raw)| *raw).collect()
+}
+
+/// One payload member of the body root.
+fn root_member<'a>(
+    root: &[(String, &'a RawValue)],
+    name: &'static str,
+    found: &mut Vec<Found<'a>>,
+) -> std::result::Result<(), ()> {
+    let values = occurrences(root, name);
+    if let Some(raw) = values.iter().rev().find(|raw| is_avro_json_envelope(raw)) {
+        if values.len() != 1 {
+            return Err(());
+        }
+        found.push(Found { path: vec![Step::Member(name)], raw });
+    }
+    Ok(())
+}
+
+/// The payload members of each command under the one `commands` member of
+/// `object`. A command's `type` selects its members, so a command holding an
+/// envelope in one of them must name its `type` exactly once.
+fn commands<'a>(
+    object: &[(String, &'a RawValue)],
+    prefix: &[Step],
+    found: &mut Vec<Found<'a>>,
+) -> std::result::Result<(), ()> {
+    let lists = occurrences(object, "commands");
+    let mut nested = Vec::new();
+    for list in &lists {
+        if !list.get().starts_with('[') {
+            continue;
+        }
+        let Some(entries) = borrowed::<Vec<&RawValue>>(list.get().as_bytes()) else {
+            continue;
+        };
+        for (index, command) in entries.into_iter().enumerate() {
+            let Some(fields) = command.get().starts_with('{').then(|| members(command.get().as_bytes())).flatten() else {
+                continue;
+            };
+            let types = occurrences(&fields, "type");
+            let kind = match types.as_slice() {
+                [kind] => serde_json::from_str::<String>(kind.get()).ok(),
+                _ => None,
+            };
+            let admitted = kind.as_deref().and_then(|kind| {
+                command_payloads::FIELDS.iter().find(|(name, _)| *name == kind).map(|(_, members)| *members)
+            });
+            for (name, raw) in &fields {
+                let candidate = command_payloads::FIELDS.iter().any(|(_, members)| members.contains(&name.as_str()));
+                if !candidate || !is_avro_json_envelope(raw) {
+                    continue;
+                }
+                if types.len() > 1 {
+                    return Err(());
+                }
+                if !admitted.is_some_and(|members| members.contains(&name.as_str())) {
+                    // Not a payload member of this command type: the binary
+                    // path answers for it, as it does today.
+                    continue;
+                }
+                if occurrences(&fields, name).len() != 1 {
+                    return Err(());
+                }
+                let mut path = prefix.to_vec();
+                path.extend([Step::Index(index), Step::Field(name.clone())]);
+                nested.push(Found { path, raw });
+            }
+        }
+    }
+    if !nested.is_empty() && lists.len() != 1 {
+        return Err(());
+    }
+    found.extend(nested);
+    Ok(())
+}
+
+/// A workflow-worker body and its exact request bytes. With the switch off
+/// this is exactly the ordinary JSON extractor. With it on, every Avro JSON
+/// envelope in an admitted payload member is converted to the canonical
+/// binary envelope before the handler runs, so validation, request digests,
+/// storage, history and export see only binary Avro.
+pub(super) struct WorkflowWorkerBody<R>(pub(super) Value, pub(super) Bytes, pub(super) PhantomData<fn() -> R>);
+
+impl<S: Send + Sync, R: AdmittedWorkflowRoute> FromRequest<S> for WorkflowWorkerBody<R> {
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &S) -> std::result::Result<Self, Response> {
+        let route = R::ROUTE;
+        let enabled = request.extensions().get::<Runtime>()
+            .is_some_and(Runtime::avro_json_workflow_worker_input_enabled);
+        if !enabled {
+            return json_body::JsonWithBytes::<Value>::from_request(request, state)
+                .await
+                .map(|json_body::JsonWithBytes(body, bytes)| Self(body, bytes, PhantomData))
+                .map_err(IntoResponse::into_response);
+        }
+
+        let (parts, body) = request.into_parts();
+        let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let selected = workflow_envelopes(&bytes, route);
+        if !selected.as_ref().is_ok_and(Vec::is_empty)
+            && parts.extensions.get::<AuthenticatedPrincipal>()
+                .is_none_or(|principal| principal.principal.method == "none")
+        {
+            return Err(refuse(StatusCode::FORBIDDEN, "avro_json_requires_identity").into_response());
+        }
+        let runtime = parts.extensions.get::<Runtime>().cloned();
+        let original = Request::from_parts(parts, Body::from(bytes.clone()));
+        let Json(mut body) = Json::<Value>::from_request(original, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let selected = selected.map_err(|()| invalid_body().into_response())?;
+        if !selected.is_empty() {
+            let runtime = runtime.ok_or_else(|| unavailable().into_response())?;
+            let inputs: Vec<(Vec<Step>, String, Box<RawValue>)> = selected
+                .iter()
+                .map(|found| (found.path.clone(), found.field(), found.raw.to_owned()))
+                .collect();
+            let converted = prepare_payloads(&runtime, inputs).await.map_err(IntoResponse::into_response)?;
+            for (path, normalized) in converted {
+                let mut target = &mut body;
+                for step in &path {
+                    target = match step {
+                        Step::Member(name) => &mut target[*name],
+                        Step::Field(name) => &mut target[name.as_str()],
+                        Step::Index(index) => &mut target[*index],
+                    };
+                }
+                *target = normalized;
+            }
+        }
+        Ok(Self(body, bytes, PhantomData))
+    }
+}
+
+/// Converts every envelope of one request under one codec permit, in
+/// request order. The first refusal ends the request.
+async fn prepare_payloads(
+    runtime: &Runtime,
+    inputs: Vec<(Vec<Step>, String, Box<RawValue>)>,
+) -> Result<Vec<(Vec<Step>, Value)>> {
+    let payload_limit = payload_limits::max_payload_bytes();
+    let permit = runtime.signal_codec.clone().acquire_owned().await.map_err(|_| unavailable())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let codec = ValueCodec::new().map_err(|_| unavailable())?;
+        inputs
+            .into_iter()
+            .map(|(path, field, input)| payload(&input, &field, &codec, payload_limit).map(|value| (path, value)))
+            .collect()
+    })
+    .await
+    .map_err(|_| unavailable())?
 }
 
 /// The `GET /api/cluster/info` `capabilities` member for the activity-worker
@@ -912,6 +1214,120 @@ mod tests {
             assert_eq!(parsed.0, want, "{pointer}");
             assert_eq!(parsed.1, body.as_bytes(), "{pointer}: the original bytes");
         }
+        runtime.close().await;
+    }
+
+    #[tokio::test]
+    async fn workflow_worker_parser_converts_exactly_its_route_members() {
+        use crate::runtime::runtime_credentials::Principal;
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime(dir.path()).await;
+        let envelope = r#"{"value":{"value":null},"codec":"avro-json"}"#;
+        let binary = json!({"codec":"avro","blob":ValueCodec::new().unwrap()
+            .transcode_avro_json(br#"{"value":null}"#, 2048).unwrap()});
+        // Every FIELDS member of its own command type, built from the list so
+        // a payload member added later is covered here too. Then a
+        // payload-named member of a type that has no such member (with and
+        // without other payload members), an unknown type and a plain
+        // failure detail, which stay as sent.
+        let mut entries = Vec::new();
+        let mut admitted = Vec::new();
+        for (index, (kind, members)) in command_payloads::FIELDS.iter().enumerate() {
+            let fields: Vec<String> = members.iter().map(|member| format!(r#""{member}":{envelope}"#)).collect();
+            entries.push(format!(r#"{{"type":"{kind}",{}}}"#, fields.join(",")));
+            admitted.extend(members.iter().map(|member| format!("/commands/{index}/{member}")));
+        }
+        assert_eq!(admitted.len(), 11, "ten command types, eleven members");
+        for extra in [
+            format!(r#"{{"type":"start_timer","result":{envelope}}}"#),
+            format!(r#"{{"type":"complete_workflow","arguments":{envelope}}}"#),
+            format!(r#"{{"type":"schedule_activity","result":{envelope}}}"#),
+            format!(r#"{{"type":"not_a_command","arguments":{envelope}}}"#),
+            format!(r#"{{"type":"fail_workflow","message":"m","details":{envelope}}}"#),
+            format!(r#"{{"result":{envelope}}}"#),
+        ] {
+            entries.push(extra);
+        }
+        let commands = format!("[{}]", entries.join(","));
+        let completion = format!(r#"{{"lease_owner":"w","workflow_task_attempt":1,"result":{envelope},"commands":{commands}}}"#);
+        let continuation = format!(
+            r#"{{"activity_attempt_id":"a","result":{envelope},"result_envelope":{envelope},"commands":[{{"type":"complete_workflow","result":{envelope}}}],
+                "continuation":{{"version":2,"commands":{commands}}},"workflow_poll":{{}}}}"#
+        );
+        let query = format!(r#"{{"lease_owner":"w","result":{envelope},"result_envelope":{envelope}}}"#);
+        async fn parse<R: AdmittedWorkflowRoute>(runtime: Runtime, body: &str) -> std::result::Result<Value, Response> {
+            let mut request = Request::builder().header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_owned())).unwrap();
+            request.extensions_mut().insert(AuthenticatedPrincipal {
+                principal: Principal::role("worker", "token", false),
+            });
+            request.extensions_mut().insert(runtime);
+            WorkflowWorkerBody::<R>::from_request(request, &()).await.map(|WorkflowWorkerBody(parsed, raw, _)| {
+                assert_eq!(raw, body.as_bytes(), "the original bytes");
+                parsed
+            })
+        }
+        let expect = |body: &str, pointers: &[String]| {
+            let mut want: Value = json_body::from_slice(body.as_bytes()).unwrap();
+            for pointer in pointers {
+                *want.pointer_mut(pointer).unwrap() = binary.clone();
+            }
+            want
+        };
+        // Switch off: the ordinary extractor, untouched, on every route.
+        for body in [&completion, &continuation, &query] {
+            assert_eq!(parse::<WorkflowTaskComplete>(runtime.clone(), body).await.unwrap(), expect(body, &[]));
+        }
+        let on = runtime.clone().with_avro_json_workflow_worker_input(true);
+        let in_commands = |prefix: &str| admitted.iter().map(|pointer| format!("{prefix}{pointer}")).collect::<Vec<_>>();
+        for (parsed, body, pointers) in [
+            (parse::<WorkflowTaskComplete>(on.clone(), &completion).await, &completion, in_commands("")),
+            (parse::<ScopeCheckpoint>(on.clone(), &completion).await, &completion, in_commands("")),
+            (parse::<ContinuationComplete>(on.clone(), &continuation).await, &continuation,
+                [vec!["/result".to_owned()], in_commands("/continuation")].concat()),
+            (parse::<QueryComplete>(on.clone(), &query).await, &query, vec!["/result_envelope".to_owned()]),
+        ] {
+            assert_eq!(parsed.unwrap(), expect(body, &pointers), "{body}");
+        }
+        // A member on the path to an envelope that occurs twice is refused.
+        for (route, body) in [
+            ("task", format!(r#"{{"commands":[{{"type":"complete_workflow","result":{envelope},"result":null}}]}}"#)),
+            ("task", format!(r#"{{"commands":[{{"type":"complete_workflow","type":"complete_workflow","result":{envelope}}}]}}"#)),
+            ("task", format!(r#"{{"commands":[{{"type":"complete_workflow","result":{envelope}}}],"commands":[]}}"#)),
+            ("continuation", format!(r#"{{"result":{envelope},"result":null}}"#)),
+            ("continuation", format!(r#"{{"continuation":{{"commands":[{{"type":"complete_workflow","result":{envelope}}}]}},"continuation":{{}}}}"#)),
+            ("continuation", format!(r#"{{"continuation":{{"commands":[{{"type":"complete_workflow","result":{envelope}}}],"commands":[]}}}}"#)),
+            ("query", format!(r#"{{"result_envelope":null,"result_envelope":{envelope}}}"#)),
+        ] {
+            let refused = match route {
+                "task" => parse::<WorkflowTaskComplete>(on.clone(), &body).await,
+                "continuation" => parse::<ContinuationComplete>(on.clone(), &body).await,
+                _ => parse::<QueryComplete>(on.clone(), &body).await,
+            }
+            .unwrap_err();
+            assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            let answer = to_bytes(refused.into_body(), 4096).await.unwrap();
+            assert!(String::from_utf8_lossy(&answer).contains("invalid_avro_json_request"), "{body}");
+        }
+        // Repeated members that hold no Avro JSON keep the ordinary parser's
+        // answer, so a binary request is never refused here.
+        let binary_twice = r#"{"commands":[{"type":"complete_workflow","type":"complete_workflow","result":null,"result":null}],"commands":[]}"#;
+        assert_eq!(parse::<WorkflowTaskComplete>(on.clone(), binary_twice).await.unwrap(), expect(binary_twice, &[]));
+        // A deep but valid datum (50 Values, 200 JSON levels: past
+        // serde_json's default nesting) is admitted as the body itself is read.
+        let deep = format!("{}{{\"value\":null}}{}",
+            r#"{"value":{"durable_workflow.protocol.ArrayValue":{"items":["#.repeat(49), "]}}}".repeat(49));
+        let body = format!(r#"{{"result_envelope":{{"codec":"avro-json","value":{deep}}}}}"#);
+        let parsed = parse::<QueryComplete>(on.clone(), &body).await.unwrap();
+        assert_eq!(parsed["result_envelope"]["codec"], "avro", "{}", parsed["result_envelope"]);
+        // The none driver is refused before any conversion.
+        let mut request = Request::builder().header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(query.clone())).unwrap();
+        request.extensions_mut().insert(AuthenticatedPrincipal { principal: Principal::role("worker", "none", false) });
+        request.extensions_mut().insert(on.clone());
+        let refused = WorkflowWorkerBody::<QueryComplete>::from_request(request, &()).await.err().unwrap();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
         runtime.close().await;
     }
 

@@ -2005,6 +2005,33 @@ members refuses `avro-json` with `422 unsupported_payload_codec` and writes
 nothing. The [Avro JSON ingress contract](contracts/avro-json-ingress.md)
 defines the bounds and rollout rules.
 
+#### Avro JSON workflow-worker input
+
+Native Server 3.55.0 and later can accept an Avro JSON envelope,
+`{"codec": "avro-json", "value": <Value datum>}`, in every payload member a
+workflow worker writes:
+
+- the command payloads (`result`, `arguments`, `entries`, `request_payload`)
+  on `…/workflow-tasks/{id}/complete` and on the cancellation-scope
+  checkpoint;
+- the activity `result` and the command payloads on
+  `…/activity-tasks/{id}/continuation/complete`, versions 1 and 2;
+- `result_envelope` on `…/query-tasks/{id}/complete`.
+
+This option is off by default. Set
+`DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED=true` to turn it on. The worker
+must authenticate; `DW_AUTH_DRIVER=none` gets `403 avro_json_requires_identity`.
+The server converts each envelope to the canonical binary envelope before it
+reads the task, and computes every request digest, including the
+continuation receipt's, over the converted body. Storage, history and export
+therefore hold exactly what a binary worker sending the same value would
+produce. When the switch is on and authentication is enforced, discovery
+publishes `capabilities.avro_json_workflow_worker_input_v1`,
+`{"supported": true, "version": 1}`. With the switch off, every one of these
+members refuses `avro-json` with `422` and writes nothing. The
+[Avro JSON ingress contract](contracts/avro-json-ingress.md#workflow-worker-input-admission)
+lists the members and defines the bounds and rollout rules.
+
 #### Strict Avro JSON activity workers
 
 Native Server 3.55.0 and later can serve an activity worker that has no binary
@@ -3263,6 +3290,7 @@ replace every Server process that uses it.
 | `DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED` | `false` | Accept an Avro JSON `input` envelope on the selected-run signal route, `POST /api/workflows/{id}/runs/{runId}/signal/{name}`, and advertise `capabilities.avro_json_selected_run_signal_input_v1` in cluster discovery. Independent of the keyed switch. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
 | `DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED` | `false` | Accept an Avro JSON `signal_input` envelope on `POST /api/workflows/{id}/signal-with-start/{name}` and advertise `capabilities.avro_json_signal_with_start_input_v1` in cluster discovery. The start `input` stays binary. Independent of the other signal switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
 | `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED` | `false` | Accept an Avro JSON envelope in the activity completion `result`, the activity failure's `failure.details` and the activity heartbeat `details`, and advertise `capabilities.avro_json_activity_worker_input_v1` in cluster discovery. Stored payloads stay binary. Independent of the other Avro JSON switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON activity-worker input](#avro-json-activity-worker-input). |
+| `DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED` | `false` | Accept an Avro JSON envelope in every payload member a workflow worker writes: workflow-task completion and checkpoint commands, the activity continuation's result and commands, and the query completion's `result_envelope`. Advertise `capabilities.avro_json_workflow_worker_input_v1` in cluster discovery. Stored payloads stay binary. Independent of the other Avro JSON switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON workflow-worker input](#avro-json-workflow-worker-input). |
 | `DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED` | `false` | Serve activity workers registered with `avro_json_strict_v1` without ever sending them binary Avro. Requires `DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED` and `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED`. Accepts `true`, `false`, `1` or `0`; other values, or the switch on without both of those, refuse startup. See [Strict Avro JSON activity workers](#strict-avro-json-activity-workers). |
 | `DW_EXTERNAL_PAYLOAD_COMPLETION_MAX_BYTES` | (unset) | Distinct bytes permitted across immutable upload slots in one leased completion; defaults to `DW_EXTERNAL_PAYLOAD_MAX_BYTES`. |
 | `DW_BIND_ADDRESS` | `127.0.0.1:8080` (the native image sets `0.0.0.0:8080`) | Address and port the native HTTP server listens on. |

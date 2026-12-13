@@ -1,9 +1,12 @@
 # Avro JSON for workflow workers (design)
 
 **Status:** design for Server
-[#1598](https://github.com/durable-workflow/server/issues/1598). Nothing here
-is implemented. It fixes the names, authority, bounds and failure rules before
-the work is scheduled, so each gate below can be built and merged on its own.
+[#1598](https://github.com/durable-workflow/server/issues/1598). W1 is
+implemented; its contract is the
+[workflow-worker input admission](avro-json-ingress.md#workflow-worker-input-admission),
+which replaces the W1 sections below. W2 and W3 are not implemented yet. This
+design fixes their names, authority, bounds and failure rules, so each gate
+can be built and merged on its own.
 
 A workflow worker reads more payloads than an activity worker. It replays
 history, answers queries and validates updates, and its writes carry
@@ -106,30 +109,17 @@ section below).
 
 ### What a workflow worker sends (W1)
 
-| Route | Payload members |
-| --- | --- |
-| `POST /api/worker/workflow-tasks/{task_id}/complete` | `commands[*]` members below |
-| `POST /api/worker/activity-tasks/{task_id}/continuation/complete` (v1 and v2) | `result`, and `commands[*]` members below |
-| `POST /api/worker/query-tasks/{task_id}/complete` | `result` |
+Implemented. The
+[workflow-worker input admission](avro-json-ingress.md#workflow-worker-input-admission)
+lists the routes and members. It differs from this design in two places:
 
-The command members are the `command_payloads::FIELDS` list:
-
-| Command | Members |
-| --- | --- |
-| `complete_workflow` | `result` |
-| `schedule_activity` | `arguments` |
-| `start_child_workflow` | `arguments` |
-| `continue_as_new` | `arguments` |
-| `complete_update` | `result` |
-| `record_side_effect` | `result` |
-| `record_local_activity` | `arguments`, `result` |
-| `start_service_operation` | `request_payload` |
-| `upsert_memo` | `entries` |
-| `signal_external_workflow` | `arguments` |
-
-The continuation routes belong here, not to activity-worker input, because
-they carry workflow commands. That section of the ingress contract says so,
-and W1 is the gate it reserves.
+- It also admits the cancellation-scope checkpoint
+  (`…/cancellation-scopes/checkpoint`), whose commands are applied as a
+  completion applies them. A strict worker that checkpoints a side effect
+  would otherwise have to write binary.
+- On query completion it admits `result_envelope`, the query's Avro payload.
+  The `result` member is plain JSON that the caller receives as sent, and it
+  was never binary.
 
 ### Keeping the list complete
 
@@ -148,45 +138,17 @@ Each gate therefore ships an inventory test as its acceptance check:
 
 ## Ingress rules (W1)
 
-W1 reuses the activity-worker admission unchanged in everything but its
-member list:
-
-- The worker-plane guard runs first.
-- Each member on the path to an envelope must occur once. The envelope is
-  exactly `codec` and `value`.
-- The datum is checked against the fixed Value schema with the 64-level and
-  16,384-Value limits.
-- A binary form over `DW_MAX_PAYLOAD_BYTES` is
-  `413 avro_json_payload_too_large`.
-- Codec unavailability is `503 avro_json_codec_unavailable`.
-- Every refusal happens before the task is read, so it records nothing and
-  leaves the lease unchanged.
-
-After conversion, each member is the padded single-object binary with UTF-8
-map key order, and the request follows the binary path unchanged. That
-includes the command normalizer, the payload checks and the continuation
-prefix proof.
-
-Retries need two more rules:
-
-- **Digests are computed after conversion.** Continuation receipts store
-  `request_hash` over the whole body. W1 computes it, and every other request
-  digest, over the converted binary body. Conversion is canonical, so an
-  identical Avro JSON resend matches its first send. A resend that switches
-  encoding is a different request and gets `409 conflicting_completion`, as
-  any changed body does today.
-- **Canonical conversion.** Conversion writes every map's entries in UTF-8
-  key order, so the same value always converts to the same bytes. Since
-  [#1767](https://github.com/durable-workflow/server/issues/1767), every
-  Native encoder does: before it, `encode` wrote maps in a different order on
-  each call, which would have made a retried conversion hash differently.
-
-With the switch off, every listed member refuses an `avro-json` envelope with
-`422 unsupported_payload_codec` and writes nothing. The worker can resend the
-same outcome as binary under the same fence. Discovery publishes
-`avro_json_workflow_worker_input_v1` under `capabilities` only while the
-switch is on and authentication is enforced. Version 1 covers exactly the
-members above and never widens. A new member needs version 2.
+Implemented as the
+[workflow-worker input admission](avro-json-ingress.md#workflow-worker-input-admission).
+The rules are the activity-worker admission's, applied to every member of
+the request before the task is read. Request digests, including the
+continuation `request_hash`, are taken over the converted body, and
+conversion writes maps in UTF-8 key order. Since
+[#1767](https://github.com/durable-workflow/server/issues/1767), every Native
+encoder does too. One difference from this design: a resend that carries the
+same canonical bytes in the other encoding is the same request, not
+`409 conflicting_completion`. Only a resend whose values or bytes differ
+conflicts.
 
 ## Response rules (W2)
 

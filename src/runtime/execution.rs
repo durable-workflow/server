@@ -79,6 +79,7 @@ pub struct Runtime {
     avro_json_selected_run_signal_input: bool,
     avro_json_signal_with_start_input: bool,
     avro_json_activity_worker_input: bool,
+    avro_json_workflow_worker_input: bool,
     avro_json_strict_activity_workers: bool,
     strict_declines: super::avro_json_strict::Declines,
 }
@@ -411,6 +412,19 @@ impl Runtime {
 
     pub(super) fn avro_json_activity_worker_input_enabled(&self) -> bool {
         self.avro_json_activity_worker_input
+    }
+
+    /// Admit Avro JSON on the workflow-worker write routes (workflow-task
+    /// completion and checkpoint commands, the activity continuation and the
+    /// query completion) under their own switch. Authentication still runs
+    /// first, and the `none` driver is refused before any conversion.
+    pub fn with_avro_json_workflow_worker_input(mut self, enabled: bool) -> Self {
+        self.avro_json_workflow_worker_input = enabled;
+        self
+    }
+
+    pub(super) fn avro_json_workflow_worker_input_enabled(&self) -> bool {
+        self.avro_json_workflow_worker_input
     }
 
     /// Serve strict Avro JSON activity workers (Server #1598). Native
@@ -841,6 +855,7 @@ impl Runtime {
             avro_json_selected_run_signal_input: false,
             avro_json_signal_with_start_input: false,
             avro_json_activity_worker_input: false,
+            avro_json_workflow_worker_input: false,
             avro_json_strict_activity_workers: false,
             strict_declines: Default::default(),
         };
@@ -961,6 +976,7 @@ impl Runtime {
             avro_json_selected_run_signal_input: self.avro_json_selected_run_signal_input,
             avro_json_signal_with_start_input: self.avro_json_signal_with_start_input,
             avro_json_activity_worker_input: self.avro_json_activity_worker_input,
+            avro_json_workflow_worker_input: self.avro_json_workflow_worker_input,
             avro_json_strict_activity_workers: self.avro_json_strict_activity_workers,
             strict_declines: self.strict_declines.clone(),
         }
