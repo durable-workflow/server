@@ -28,10 +28,18 @@ later. Results become publishable after calibration sets the noise band.
   the driver's clock. Race time runs from the first start request to the last
   observed close. Workflow time runs from a workflow's start request to its
   observed close. Both sides start workflows through the same pool of 16
-  concurrent starts. Temporal closes are observed through the client's
-  close-event long poll. The native Server has no such long poll, so the load
-  generator lists running race workflows every 50 ms. That can only delay a
-  native close.
+  concurrent starts. Each side then observes each workflow's close through
+  its own long poll, with nothing polled on a timer. Temporal closes come
+  from the client's close-event history long poll. Native closes come from
+  the run's history long poll (`GET /api/workflows/{id}/runs/{run}/history`
+  with `wait_new_event=1`), followed from sequence to sequence until the
+  run's terminal event. The native Server answers that poll only after the
+  history commit, so it can only delay a native close.
+
+  Before Server #1683, the load generator listed running race workflows every
+  50 ms. That list was a large share of the native target database's
+  statement CPU, so native was measured with load that Temporal's side did
+  not carry. Runs from before the change say so in their summary.
 - **Headline.** For each race, the ratio of the slowest native backend's
   median race time to Temporal's (the mean of its two runs). All three
   backends are always reported, and SQLite is never the headline on its own.
