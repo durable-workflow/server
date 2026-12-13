@@ -25,6 +25,7 @@ load generator image (benchmarks/temporal-compare/loadgen/Dockerfile).
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -36,6 +37,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from uuid import uuid4
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -93,11 +95,25 @@ NATIVE_TOKEN = "race-token"
 # Each system starts this many workflows at once, through the same bounded
 # pool on both sides.
 DEFAULT_START_CONCURRENCY = 16
-# The native Server has no long poll for a workflow's close, so the load
-# generator lists running race workflows at this interval. Temporal's client
-# waits on its close-event long poll. The interval can only delay a native
-# close, never a Temporal one.
-DEFAULT_NATIVE_POLL_INTERVAL_MS = 50
+# Each side observes a workflow's close through a per-workflow long poll:
+# Temporal's client waits on its close-event history long poll, and the load
+# generator waits on the native run's history long poll (`wait_new_event=1`)
+# until the run's terminal event. The native Server answers that poll only
+# after the history commit, so it can only delay a native close. (Until Server
+# #1683 the native side listed running workflows every 50 ms, and that list
+# was a large share of the target database's statement CPU.)
+NATIVE_CLOSE_OBSERVATION = "history long poll (wait_new_event) per workflow"
+# The native Server holds a history long poll for DW_WORKER_POLL_TIMEOUT
+# (30 s by default) before answering an empty page.
+NATIVE_HISTORY_POLL_SECONDS = 75
+NATIVE_TERMINAL_EVENTS = {
+    "WorkflowCompleted": "completed",
+    "WorkflowFailed": "failed",
+    "WorkflowCancelled": "cancelled",
+    "WorkflowTerminated": "terminated",
+    "WorkflowTimedOut": "timed_out",
+    "WorkflowContinuedAsNew": "continued_as_new",
+}
 # Provisional until calibration (#1081 stage 2) sets the drift threshold from
 # two weeks of runs.
 DEFAULT_DRIFT_THRESHOLD = 0.10
@@ -710,6 +726,17 @@ def render_prepared_statements(prepared: dict[str, Any]) -> list[str]:
     return lines
 
 
+def close_observation_sentence(config: dict[str, Any]) -> str:
+    """How each side's closes were observed. Runs before Server #1683 listed native workflows."""
+    interval = config.get("native_poll_interval_ms")
+    if interval is not None and not config.get("native_close_observation"):
+        return (f"Temporal closes are observed through its close-event long poll; native closes by listing running workflows every {interval} ms, "
+                "which can only delay a native close, and that list is part of the native database load.")
+    return ("Each side observes each workflow's close through a per-workflow long poll: Temporal's close-event history long poll, "
+            "and the native run's history long poll (`wait_new_event`) up to the run's terminal event. "
+            "The native Server answers only after the history commit, so the poll can only delay a native close.")
+
+
 def render_mysql_statements(races: dict[str, Any]) -> list[str]:
     lines: list[str] = []
     for race, result in races.items():
@@ -810,8 +837,7 @@ def render_summary(summary: dict[str, Any]) -> str:
     lines.extend([
         "",
         "Race time runs from the first start request to the last observed close, on the driver's clock. "
-        f"Temporal closes are observed through its close-event long poll; native closes by listing running workflows every {config['native_poll_interval_ms']} ms, "
-        "which can only delay a native close. Every database keeps default durability (fsync on commit); MySQL refuses connections without TLS.",
+        f"{close_observation_sentence(config)} Every database keeps default durability (fsync on commit); MySQL refuses connections without TLS.",
         "Every rep is in summary.json. A single run is not a publishable claim; calibration (#1081 stage 2) sets the noise band.",
         "",
     ])
@@ -1501,7 +1527,7 @@ def run_command(args: argparse.Namespace) -> int:
         "step_milliseconds": step_ms,
         "warmup_workflows": warmup,
         "start_concurrency": args.start_concurrency,
-        "native_poll_interval_ms": args.native_poll_interval_ms,
+        "native_close_observation": NATIVE_CLOSE_OBSERVATION,
         "drift_threshold": args.drift_threshold,
         "idle_cpu_threshold": args.idle_cpu_threshold,
         "idle_seconds": args.idle_seconds,
@@ -1860,7 +1886,7 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
                 "--address", f"{args.target_address}:{args.temporal_port if system == TEMPORAL else args.native_port}",
                 "--race", race, "--workflows", str(count), "--task-queue", task_queue,
                 "--id-prefix", f"{prefix}-{label}-{name}", "--start-concurrency", str(config["start_concurrency"]),
-                "--native-poll-interval-ms", str(config["native_poll_interval_ms"]), "--timeout", str(args.rep_timeout),
+                "--timeout", str(args.rep_timeout),
             ]
             result = driver_compose.run(*command, timeout=args.rep_timeout + 180, check=False)
             (output / "logs" / f"{label}-{name}.stderr").write_text(result.stderr or "")
@@ -1985,73 +2011,77 @@ def native_race(args: argparse.Namespace) -> dict[str, Any]:
     workflows = [{"id": f"{args.id_prefix}-{index:05d}"} for index in range(args.workflows)]
     errors: list[str] = []
     lock = threading.Lock()
+    starts = threading.Semaphore(args.start_concurrency)
     deadline = time.monotonic() + args.timeout
 
-    def start(item: dict[str, Any]) -> None:
-        item["start_sent"] = time.time()
-        try:
-            status, body = http_json("POST", f"{base}/api/workflows", headers,
-                                     {"workflow_id": item["id"], "workflow_type": workflow_type, "task_queue": args.task_queue})
-        except Exception as error:  # noqa: BLE001
-            status, body = 0, {"exception": repr(error)}
-        if status in (200, 201):
-            item["start_acked"] = time.time()
-        else:
-            with lock:
-                errors.append(f"start {item['id']}: HTTP {status} {json.dumps(body)[:300]}")
+    def error(message: str) -> None:
+        with lock:
+            errors.append(message)
 
-    def running_ids() -> set[str]:
-        ids: set[str] = set()
-        token = None
-        while True:
-            query = f"status=running&workflow_type={workflow_type}&page_size=200"
-            if token:
-                query += f"&next_page_token={token}"
-            status, body = http_json("GET", f"{base}/api/workflows?{query}", headers)
-            if status != 200:
-                raise RuntimeError(f"list running workflows: HTTP {status} {json.dumps(body)[:300]}")
-            for row in body.get("workflows", []):
-                ids.add(str(row.get("workflow_id") or row.get("id")))
-            token = body.get("next_page_token")
-            if not token:
-                return ids
-
-    interval = args.native_poll_interval_ms / 1000
-    with ThreadPoolExecutor(max_workers=args.start_concurrency) as pool:
-        futures = [pool.submit(start, item) for item in workflows]
-        open_items = {item["id"]: item for item in workflows}
-        while open_items and time.monotonic() < deadline:
-            sweep_started = time.monotonic()
-            asked_at = time.time()
+    def one(item: dict[str, Any]) -> None:
+        # As on the Temporal side: the start is bounded by the shared pool,
+        # and the close wait is not.
+        with starts:
+            item["start_sent"] = time.time()
             try:
-                running = running_ids()
-            except Exception as error:  # noqa: BLE001
-                errors.append(str(error))
-                break
-            seen_at = time.time()
-            for workflow_id, item in list(open_items.items()):
-                acked = item.get("start_acked")
-                if acked is not None and acked < asked_at and workflow_id not in running:
-                    item["closed"] = seen_at
-                    del open_items[workflow_id]
-                elif item.get("start_sent") is not None and acked is None and all(f.done() for f in futures):
-                    del open_items[workflow_id]  # the start failed and is already an error
-            remaining = interval - (time.monotonic() - sweep_started)
-            if remaining > 0:
-                time.sleep(remaining)
-        for future in futures:
-            future.result()
-    if open_items:
-        errors.append(f"{len(open_items)} workflows were still running after {args.timeout}s")
-    # After timing: confirm each observed close is a completion.
-    for item in workflows:
-        if item.get("closed") is None:
-            continue
-        status, body = http_json("GET", f"{base}/api/workflows/{item['id']}", headers)
-        item["status"] = str(body.get("status", "")).lower() if status == 200 else f"http-{status}"
+                status, body = http_json("POST", f"{base}/api/workflows", headers,
+                                         {"workflow_id": item["id"], "workflow_type": workflow_type, "task_queue": args.task_queue})
+            except Exception as failure:  # noqa: BLE001
+                status, body = 0, {"exception": repr(failure)}
+            if status not in (200, 201):
+                error(f"start {item['id']}: HTTP {status} {json.dumps(body)[:300]}")
+                return
+            item["start_acked"] = time.time()
+        try:
+            run_id = body.get("run_id") or native_run_id(base, headers, item["id"])
+            item["status"] = native_wait_for_close(base, headers, item["id"], str(run_id), deadline)
+        except Exception as failure:  # noqa: BLE001
+            error(f"{item['id']}: {failure}"[:400])
+            return
+        if item["status"] is None:
+            return
+        item["closed"] = time.time()
         if item["status"] != "completed":
-            errors.append(f"{item['id']} closed as {item['status']}")
-    return race_result("native", args.race, workflows, errors, f"running-workflow list every {args.native_poll_interval_ms} ms")
+            error(f"{item['id']} closed as {item['status']}")
+
+    with ThreadPoolExecutor(max_workers=max(1, len(workflows))) as pool:
+        for future in [pool.submit(one, item) for item in workflows]:
+            future.result()
+    still_open = sum(1 for item in workflows if item.get("start_acked") is not None and item.get("closed") is None)
+    if still_open:
+        errors.append(f"{still_open} workflows were still running after {args.timeout}s")
+    return race_result("native", args.race, workflows, errors, NATIVE_CLOSE_OBSERVATION)
+
+
+def native_run_id(base: str, headers: dict[str, str], workflow_id: str) -> str:
+    status, body = http_json("GET", f"{base}/api/workflows/{workflow_id}", headers)
+    if status != 200 or not body.get("run_id"):
+        raise RuntimeError(f"describe after start: HTTP {status} {json.dumps(body)[:300]}")
+    return str(body["run_id"])
+
+
+def native_wait_for_close(base: str, headers: dict[str, str], workflow_id: str, run_id: str, deadline: float) -> str | None:
+    """Follow one run's history long poll to its terminal event.
+
+    Returns the terminal status, or None if the deadline passed first. Each
+    request waits on the server until the run's history grows past the
+    sequence already read, so a five-step workflow costs one request per
+    history commit rather than a share of a fleet-wide list every 50 ms.
+    """
+    after = 0
+    while time.monotonic() < deadline:
+        token = base64.b64encode(str(after).encode()).decode()
+        query = urllib.parse.urlencode({"wait_new_event": 1, "page_size": 1000, "next_page_token": token})
+        status, body = http_json("GET", f"{base}/api/workflows/{workflow_id}/runs/{run_id}/history?{query}", headers,
+                                 timeout_seconds=NATIVE_HISTORY_POLL_SECONDS)
+        if status != 200:
+            raise RuntimeError(f"history long poll: HTTP {status} {json.dumps(body)[:300]}")
+        for event in body.get("events") or []:
+            after = max(after, int(event["sequence"]))
+            terminal = NATIVE_TERMINAL_EVENTS.get(str(event.get("event_type")))
+            if terminal:
+                return terminal
+    return None
 
 
 def temporal_race(args: argparse.Namespace) -> dict[str, Any]:
@@ -2178,7 +2208,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     run.add_argument("--step-ms", default="20")
     run.add_argument("--warmup-workflows", default="20")
     run.add_argument("--start-concurrency", type=int, default=DEFAULT_START_CONCURRENCY)
-    run.add_argument("--native-poll-interval-ms", type=int, default=DEFAULT_NATIVE_POLL_INTERVAL_MS)
     run.add_argument("--drift-threshold", type=float, default=DEFAULT_DRIFT_THRESHOLD)
     run.add_argument("--idle-cpu-threshold", type=float, default=DEFAULT_IDLE_CPU_THRESHOLD)
     run.add_argument("--idle-seconds", type=int, default=5)
@@ -2216,7 +2245,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     race.add_argument("--task-queue", required=True)
     race.add_argument("--id-prefix", required=True)
     race.add_argument("--start-concurrency", type=int, default=DEFAULT_START_CONCURRENCY)
-    race.add_argument("--native-poll-interval-ms", type=int, default=DEFAULT_NATIVE_POLL_INTERVAL_MS)
     race.add_argument("--timeout", type=int, default=900)
     race.set_defaults(handler=race_command)
 

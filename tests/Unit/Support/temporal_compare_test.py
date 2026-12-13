@@ -8,6 +8,7 @@ The controller tests run the script in dry-run mode, which makes no Vultr call.
 from __future__ import annotations
 
 from argparse import Namespace
+import base64
 import json
 import os
 from pathlib import Path
@@ -358,7 +359,7 @@ class TargetCpuTest(unittest.TestCase):
 
     def test_slot_samples_the_target_and_rewrites_reps_with_their_windows(self):
         config = {"local_stand_in": False, "workers": 1, "warmup_workflows": 0, "workflows": 20, "reps": 2,
-                  "start_concurrency": 1, "native_poll_interval_ms": 50}
+                  "start_concurrency": 1, "native_close_observation": tc.NATIVE_CLOSE_OBSERVATION}
         args = Namespace(target_address="127.0.0.1", native_port=8080, rep_timeout=30)
         record = {"race": "five-steps", "slot": 2, "system": "native-mysql", "reps": [], "warmup": None}
         windows = iter([(1_000.0, 1_010.0), (1_020.0, 1_030.0)])
@@ -445,7 +446,7 @@ class TargetCpuTest(unittest.TestCase):
         config = {
             "races": ["five-steps"], "backends": ["mysql"], "system_order": ["temporal", "native-mysql", "temporal"],
             "workflows": 200, "reps": 2, "workers": 6, "step_milliseconds": 20, "warmup_workflows": 20,
-            "native_poll_interval_ms": 50, "drift_threshold": 0.10, "local_stand_in": False, "idle_preflight_enforced": True,
+            "native_close_observation": tc.NATIVE_CLOSE_OBSERVATION, "drift_threshold": 0.10, "local_stand_in": False, "idle_preflight_enforced": True,
             "target_plan": "vhp-2c-4gb-amd", "driver_plan": "vhp-4c-8gb-amd", "region": "ewr",
         }
         busy = tc.cpu_window(tc.parse_cpu_samples(sampler_log(0.0, 10, busy=180, iowait=4)), 0.0, 11.0, self.names)
@@ -551,7 +552,7 @@ class HeadlineTest(unittest.TestCase):
         config = {
             "races": ["five-steps"], "backends": list(tc.BACKENDS), "system_order": tc.system_order(list(tc.BACKENDS)),
             "workflows": 200, "reps": 3, "workers": 6, "step_milliseconds": 20, "warmup_workflows": 20,
-            "native_poll_interval_ms": 50, "drift_threshold": 0.10, "local_stand_in": True, "idle_preflight_enforced": False,
+            "native_close_observation": tc.NATIVE_CLOSE_OBSERVATION, "drift_threshold": 0.10, "local_stand_in": True, "idle_preflight_enforced": False,
             "target_plan": "vhp-2c-4gb-amd", "driver_plan": "vhp-4c-8gb-amd", "region": "ewr",
         }
         slots = [{key: value for key, value in record.items() if key != "summary"} for record in self.slots()]
@@ -576,6 +577,90 @@ class HeadlineTest(unittest.TestCase):
         result = tc.race_result("native", "five-steps", workflows, [], "list")
         self.assertFalse(result["ok"])
         self.assertIsNone(result["race_seconds"])
+
+
+class NativeCloseObservationTest(unittest.TestCase):
+    """Server #1683: native closes come from a per-workflow history long poll, never a timed list."""
+
+    def serve(self, history_pages):
+        import http.server
+        import threading
+        from urllib.parse import parse_qs, urlparse
+
+        requests = []
+        lock = threading.Lock()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def answer(self, status, body):
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length))
+                with lock:
+                    requests.append(("POST", self.path, None))
+                self.answer(201, {"workflow_id": body["workflow_id"], "run_id": "run-" + body["workflow_id"]})
+
+            def do_GET(self):
+                url = urlparse(self.path)
+                query = parse_qs(url.query)
+                after = int(base64.b64decode(query["next_page_token"][0])) if "next_page_token" in query else None
+                with lock:
+                    requests.append(("GET", url.path, {"after": after, "wait": query.get("wait_new_event", [None])[0]}))
+                if not url.path.endswith("/history"):
+                    return self.answer(500, {"message": "only the history long poll is expected"})
+                pages = history_pages.get(after, [])
+                self.answer(200, {"events": pages, "next_page_token": None})
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server, requests
+
+    def args(self, server, workflows=2):
+        return Namespace(address=f"127.0.0.1:{server.server_address[1]}", race="five-steps", workflows=workflows,
+                         task_queue="q", id_prefix="t", start_concurrency=1, timeout=30)
+
+    def test_follows_each_runs_history_to_its_terminal_event_without_listing(self):
+        history = {
+            0: [{"sequence": 1, "event_type": "WorkflowStarted"}, {"sequence": 2, "event_type": "WorkflowTaskScheduled"}],
+            2: [{"sequence": 3, "event_type": "ActivityCompleted"}],
+            3: [{"sequence": 4, "event_type": "WorkflowCompleted"}],
+        }
+        server, requests = self.serve(history)
+        result = tc.native_race(self.args(server))
+        self.assertTrue(result["ok"], result["errors"])
+        self.assertEqual(2, result["completed"])
+        self.assertEqual(tc.NATIVE_CLOSE_OBSERVATION, result["observation"])
+        polls = [details for method, path, details in requests if method == "GET"]
+        self.assertTrue(all(path.endswith("/history") for method, path, _ in requests if method == "GET"),
+                        "no list, describe or other timed poll")
+        self.assertEqual(6, len(polls), "one long poll per history page, per workflow")
+        self.assertTrue(all(poll["wait"] == "1" for poll in polls))
+        self.assertEqual([0, 0, 2, 2, 3, 3], sorted(poll["after"] for poll in polls), "the cursor follows the last sequence read")
+        self.assertGreater(result["race_seconds"], 0)
+
+    def test_an_unexpected_terminal_event_fails_the_batch(self):
+        server, _ = self.serve({0: [{"sequence": 1, "event_type": "WorkflowFailed"}]})
+        result = tc.native_race(self.args(server, workflows=1))
+        self.assertFalse(result["ok"])
+        self.assertIn("closed as failed", " ".join(result["errors"]))
+        self.assertIsNone(result["race_seconds"])
+
+    def test_summary_names_the_observation_and_keeps_older_runs_honest(self):
+        self.assertIn("history long poll", tc.close_observation_sentence({"native_close_observation": tc.NATIVE_CLOSE_OBSERVATION}))
+        legacy = tc.close_observation_sentence({"native_poll_interval_ms": 50})
+        self.assertIn("listing running workflows every 50 ms", legacy)
+        self.assertIn("native database load", legacy)
 
 
 class GroupCommitSummaryTest(unittest.TestCase):
@@ -739,7 +824,7 @@ class SourceComparisonTest(unittest.TestCase):
         image = self.images["candidate"]["id"]
         record = self.arms[1] | {"native_image": "dw-race/native:candidate", "expected_image_id": image, "reps": []}
         config = self.config | {"local_stand_in": False, "workers": 1, "warmup_workflows": 20, "workflows": 200,
-                                "start_concurrency": 1, "native_poll_interval_ms": 100}
+                                "start_concurrency": 1, "native_close_observation": tc.NATIVE_CLOSE_OBSERVATION}
         args = Namespace(target_address="127.0.0.1", native_port=8080, rep_timeout=30)
         target = Mock()
         target.run.return_value = Namespace(stdout=image)
@@ -854,7 +939,7 @@ class InstanceTransitionsTest(unittest.TestCase):
 
         driver_compose.run.side_effect = driver_run
         config = {**self.config, "local_stand_in": False, "workers": 1, "warmup_workflows": 20,
-                  "start_concurrency": 1, "native_poll_interval_ms": 100}
+                  "start_concurrency": 1, "native_close_observation": tc.NATIVE_CLOSE_OBSERVATION}
         args = Namespace(target_address="127.0.0.1", native_port=8080, rep_timeout=30)
         record = {"race": race, "slot": 1, "system": "native-mysql", "variant": "scoped", "reps": []}
         with (
