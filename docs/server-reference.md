@@ -1961,8 +1961,8 @@ reader offer was acknowledged. Readers ship in Go SDK v0.18.0, PHP SDK 3.54.0,
 Python SDK 2.46.0 and Rust SDK 5.14.0, and later releases.
 
 **When authoring is available.** Release builds through 3.56.0 persist,
-replay, export and import flags, but refuse every proposal. Later release
-builds accept proposals, and discovery advertises the separate
+replay, export and import flags, but refuse every proposal. Release builds
+from 3.57.0 accept proposals, and discovery advertises the separate
 `sdk_behavior_flags_authoring` capability in
 `worker_protocol.server_capabilities`. A registration response carries it only
 next to the `sdk_behavior_flags_reader` acknowledgement, because only that
@@ -2138,7 +2138,7 @@ requires `DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED=true`, and startup is
 refused without it. The profile is advertised only when worker authentication
 is enforced, in the worker `server_capabilities`, as
 `{"supported": true, "version": 1}` under
-`avro_json_workflow_task_responses_v1` and, from the release after 3.56.0,
+`avro_json_workflow_task_responses_v1` and, from 3.57.0,
 `{"supported": true, "version": 2}` under
 `avro_json_workflow_task_responses_v2`.
 
@@ -3042,7 +3042,7 @@ The session document has this shape:
                    "read_system_health": true, "read_dashboard": true, "read_workers": true,
                    "manage_schedules": true, "pause_activity_dispatch": true,
                    "read_service_catalog": true, "read_version_usage": true, "admin": false},
-  "server": {"version": "3.56.0", "build": "release"},
+  "server": {"version": "3.57.0", "build": "release"},
   "ui": {"base_path": "/waterline", "api_base_path": "/waterline/api", "csrf_header": "X-DW-CSRF-Token",
          "environment": {"name": "production", "color": "red"}}
 }
