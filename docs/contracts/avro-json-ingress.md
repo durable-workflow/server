@@ -403,6 +403,101 @@ unchanged. An instance without the switch refuses with the `422` validation
 failure and writes nothing, so the client can resend as binary Avro under the
 same `request_id`. Discovery grants no authority.
 
+## Message-stream append admission
+
+`DW_AVRO_JSON_MESSAGE_STREAM_INPUT_ENABLED` is a separate Native startup
+setting. It defaults off and accepts the same values as the other Avro JSON
+switches. Native refuses invalid values at startup. Explicit `true` or `1`
+admits Avro JSON in one body member, `input`, of one route:
+`POST /api/workflows/{workflow_id}/message-streams/{stream_name}/messages`.
+No other switch admits this route, and this switch admits no other route.
+
+When enabled, the route accepts this body:
+
+```json
+{
+  "message_id": "order-42-line-1",
+  "input": {"codec": "avro-json", "value": {"value": {"durable_workflow.protocol.MapValue": {"entries": {}}}}}
+}
+```
+
+### Ordering and refusals
+
+- The caller must authenticate as an operator or admin through the existing
+  route guard. The `none` auth driver gets `403 avro_json_requires_identity`
+  before any conversion.
+- No `request_id` is required. The append is keyed by its `message_id`,
+  which the ordinary append rules require, as they do for binary input.
+- `input` must occur once and must be exactly `codec` and `value`. A
+  repeated `input` member is `422 invalid_avro_json_request`. The datum is
+  read with duplicate names visible and checked against the fixed Value
+  schema and the depth, count and byte limits. A duplicate map key, a wrong
+  numeric branch or an extra envelope member is a `422` refusal.
+- These refusals happen before the route runs. They write nothing: no item,
+  no delivery and not the stream's `malformed_count`, which the ordinary path
+  raises for a refused binary append.
+- After conversion, the ordinary append path runs on the canonical binary
+  envelope: the append rules, the run gate, the stream lock, the identity
+  check, storage and delivery to the current run as the runtime-reserved
+  signal.
+- The response is the ordinary append response. It contains no payload.
+
+### Message identity
+
+The stream keeps its byte identity, unchanged: `message_id` plus
+`payload_hash`, the SHA-256 of `codec`, a zero byte and `blob`. Conversion
+happens first, so the hash covers the canonical binary:
+
+- Avro JSON in either member order and the canonical binary are one
+  message. A retry answers `200` with `duplicate: true` and the original
+  position, and nothing is delivered again.
+- A binary writer's other map order, such as published PHP 2.11.8's reversed
+  frame, has different bytes. Under the same `message_id` it is
+  `409 message_identity_conflict`, in either direction. The first position,
+  payload and delivery stay bound.
+
+This is the rule Security approved for exact-envelope surfaces in #1598.
+Cross-encoding equality with arbitrary historical binary bytes would need a
+separate compatibility decision. Existing hashes are never recomputed.
+
+Stored items, the delivered signal, history and export carry only the
+canonical binary envelope.
+
+### Default off
+
+Restart with the switch off to roll back. Stored items are already binary,
+so no data changes. A canonical binary retry under the same `message_id` is
+still a duplicate, and Avro JSON is refused again with the ordinary parser's
+`422` (`unsupported_payload_codec`), which records a malformed input as it
+does today.
+
+### Discovery
+
+With the switch on and authentication enforced, `GET /api/cluster/info`
+publishes this member under `capabilities`:
+
+```json
+{
+  "avro_json_message_stream_input_v1": {
+    "supported": true,
+    "version": 1
+  }
+}
+```
+
+With the switch off, or with the `none` auth driver, the member is absent and
+nothing else in discovery changes. It is not part of
+`worker_protocol.server_capabilities` and does not change the worker
+capabilities digest.
+
+Version 1 covers `input` on the append route only, and it never widens. It
+does not cover the run-scoped durable stream route,
+`POST /api/workflows/{workflow_id}/runs/{run_id}/streams/{stream_name}/items`,
+whose items carry their own `payload` and `payload_codec` fields rather
+than a workflow payload envelope. An instance without the
+switch refuses with `422` and stores nothing, so the client can resend as
+binary Avro under the same `message_id`. Discovery grants no authority.
+
 ## Activity-worker input admission
 
 `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED` is a separate Native startup

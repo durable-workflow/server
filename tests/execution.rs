@@ -231,6 +231,8 @@ mod avro_json_selected_run_signal_input;
 mod avro_json_signal_with_start_input;
 #[path = "execution/avro_json_update_input.rs"]
 mod avro_json_update_input;
+#[path = "execution/avro_json_message_stream_input.rs"]
+mod avro_json_message_stream_input;
 #[path = "execution/avro_json_activity_worker_input.rs"]
 mod avro_json_activity_worker_input;
 #[path = "execution/avro_json_workflow_worker_input.rs"]
