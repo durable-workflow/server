@@ -122,7 +122,7 @@ read it: the key at its first position, with its last value. Avro JSON cannot
 repeat a member, so converting it back gives the map without the repeat.
 
 Native has projected maps in stored order since this projection shipped
-(Native 3.56.0). Until #1794 this contract said UTF-8 key order, which the
+(Native 3.55.0). Until #1794 this contract said UTF-8 key order, which the
 projection never wrote. Version 2 records the promise. Native writes in
 UTF-8 key order only the values it builds itself, such as memos and failure
 records.
