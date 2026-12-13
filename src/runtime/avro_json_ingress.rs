@@ -1,4 +1,4 @@
-//! Avro JSON ingress. Each admitted signal route has its own default-off
+//! Avro JSON ingress. Each admitted route family has its own default-off
 //! startup switch and its own cluster discovery member:
 //!
 //! - `DW_AVRO_JSON_SIGNAL_INPUT_ENABLED`: the keyed current-run signal route.
@@ -6,6 +6,8 @@
 //!   route.
 //! - `DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED`: `signal_input` on the
 //!   signal-with-start route. The start `input` stays binary.
+//! - `DW_AVRO_JSON_UPDATE_INPUT_ENABLED`: `input` on the two update routes,
+//!   current-run and selected-run.
 //! - `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED`: the activity-worker write
 //!   routes: the completion `result`, the failure's `failure.details` and the
 //!   heartbeat `details`.
@@ -16,8 +18,7 @@
 //!
 //! The route guard authenticates the caller first. Every other route keeps its
 //! existing parser. The generic normalizer below remains a test seam for
-//! stream, workflow-task completion and update identity until those routes
-//! pass their own review (Server #1598).
+//! stream and workflow-task completion identity (Server #1598).
 
 use super::{
     Result, Runtime, RuntimeError, command_payloads,
@@ -38,10 +39,12 @@ use serde_json::Map;
 use serde_json::{Value, json, value::RawValue};
 use std::marker::PhantomData;
 
-/// A signal route that admits Avro JSON behind its own startup switch. Each
-/// route has its own discovery member, and no member covers another route.
+/// A control-plane route that admits Avro JSON in one payload member behind
+/// its own startup switch. Each signal route has its own discovery member.
+/// The two update routes share one switch and one member. No member covers
+/// a route outside its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SignalRoute {
+pub(super) enum ControlRoute {
     /// `POST /api/workflows/{workflow_id}/signal/{signal_name}`
     Current,
     /// `POST /api/workflows/{workflow_id}/runs/{run_id}/signal/{signal_name}`
@@ -49,10 +52,15 @@ pub(super) enum SignalRoute {
     /// `POST /api/workflows/{workflow_id}/signal-with-start/{signal_name}`,
     /// `signal_input` only.
     SignalWithStart,
+    /// `POST /api/workflows/{workflow_id}/update/{update_name}`
+    Update,
+    /// `POST /api/workflows/{workflow_id}/runs/{run_id}/update/{update_name}`
+    SelectedRunUpdate,
 }
 
-impl SignalRoute {
-    const ALL: [Self; 3] = [Self::Current, Self::SelectedRun, Self::SignalWithStart];
+impl ControlRoute {
+    const ALL: [Self; 5] =
+        [Self::Current, Self::SelectedRun, Self::SignalWithStart, Self::Update, Self::SelectedRunUpdate];
 
     /// The `GET /api/cluster/info` `capabilities` member for this route.
     /// Version 1 of a member never covers any other route.
@@ -61,15 +69,24 @@ impl SignalRoute {
             Self::Current => "avro_json_signal_input_v1",
             Self::SelectedRun => "avro_json_selected_run_signal_input_v1",
             Self::SignalWithStart => "avro_json_signal_with_start_input_v1",
+            Self::Update | Self::SelectedRunUpdate => UPDATE_CAPABILITY,
         }
     }
 
-    /// The body member that carries the signal arguments. On
+    /// The body member that carries the command arguments. On
     /// signal-with-start, `input` is the start input, which stays binary.
     const fn field(self) -> &'static str {
         match self {
-            Self::Current | Self::SelectedRun => "input",
+            Self::Current | Self::SelectedRun | Self::Update | Self::SelectedRunUpdate => "input",
             Self::SignalWithStart => "signal_input",
+        }
+    }
+
+    /// The refusal of an Avro JSON request without a `request_id`.
+    const fn unkeyed(self) -> &'static str {
+        match self {
+            Self::Current | Self::SelectedRun | Self::SignalWithStart => "Avro JSON signals require a request ID.",
+            Self::Update | Self::SelectedRunUpdate => "Avro JSON updates require a request ID.",
         }
     }
 
@@ -78,9 +95,14 @@ impl SignalRoute {
             Self::Current => runtime.avro_json_signal_input_enabled(),
             Self::SelectedRun => runtime.avro_json_selected_run_signal_input_enabled(),
             Self::SignalWithStart => runtime.avro_json_signal_with_start_input_enabled(),
+            Self::Update | Self::SelectedRunUpdate => runtime.avro_json_update_input_enabled(),
         }
     }
 }
+
+/// The `GET /api/cluster/info` `capabilities` member for both update routes.
+/// Version 1 covers `input` on exactly those two routes and never widens.
+pub(super) const UPDATE_CAPABILITY: &str = "avro_json_update_input_v1";
 
 /// Advertise only where a route can admit Avro JSON: its switch is on and
 /// authentication is enforced. The `none` driver is refused before any
@@ -89,7 +111,7 @@ pub(super) fn advertise(runtime: &Runtime, capabilities: &mut Value) {
     if runtime.auth.anonymous {
         return;
     }
-    for route in SignalRoute::ALL {
+    for route in ControlRoute::ALL {
         if route.enabled(runtime) {
             capabilities[route.capability()] = json!({"supported": true, "version": 1});
         }
@@ -545,35 +567,47 @@ async fn prepare_payload(runtime: &Runtime, input: Box<RawValue>, field: String)
     .map_err(|_| unavailable())?
 }
 
-/// Binds a [`SignalBody`] extractor to one route at compile time, so a
+/// Binds a [`ControlBody`] extractor to one route at compile time, so a
 /// handler can only consult its own route's switch.
 pub(super) trait AdmittedRoute {
-    const ROUTE: SignalRoute;
+    const ROUTE: ControlRoute;
 }
 
 /// The keyed current-run signal route.
 pub(super) struct CurrentRun;
 impl AdmittedRoute for CurrentRun {
-    const ROUTE: SignalRoute = SignalRoute::Current;
+    const ROUTE: ControlRoute = ControlRoute::Current;
 }
 
 /// The selected-run signal route.
 pub(super) struct SelectedRun;
 impl AdmittedRoute for SelectedRun {
-    const ROUTE: SignalRoute = SignalRoute::SelectedRun;
+    const ROUTE: ControlRoute = ControlRoute::SelectedRun;
 }
 
 /// The signal-with-start route's `signal_input`.
 pub(super) struct SignalWithStart;
 impl AdmittedRoute for SignalWithStart {
-    const ROUTE: SignalRoute = SignalRoute::SignalWithStart;
+    const ROUTE: ControlRoute = ControlRoute::SignalWithStart;
 }
 
-/// A signal body. With the route's startup switch off this is exactly the
-/// ordinary `StartBody` extractor.
-pub(super) struct SignalBody<R = CurrentRun>(pub(super) StartBody, PhantomData<fn() -> R>);
+/// The current-run update route.
+pub(super) struct Update;
+impl AdmittedRoute for Update {
+    const ROUTE: ControlRoute = ControlRoute::Update;
+}
 
-impl<S: Send + Sync, R: AdmittedRoute> FromRequest<S> for SignalBody<R> {
+/// The selected-run update route.
+pub(super) struct SelectedRunUpdate;
+impl AdmittedRoute for SelectedRunUpdate {
+    const ROUTE: ControlRoute = ControlRoute::SelectedRunUpdate;
+}
+
+/// A signal or update body. With the route's startup switch off this is
+/// exactly the ordinary `StartBody` extractor.
+pub(super) struct ControlBody<R = CurrentRun>(pub(super) StartBody, PhantomData<fn() -> R>);
+
+impl<S: Send + Sync, R: AdmittedRoute> FromRequest<S> for ControlBody<R> {
     type Rejection = Response;
 
     async fn from_request(request: Request, state: &S) -> std::result::Result<Self, Response> {
@@ -607,9 +641,7 @@ impl<S: Send + Sync, R: AdmittedRoute> FromRequest<S> for SignalBody<R> {
                 return Err(invalid_body().into_response());
             }
             if body.0["request_id"].as_str().is_none_or(|key| key.trim().is_empty()) {
-                return Err(command_payloads::invalid(
-                    "request_id", "Avro JSON signals require a request ID.",
-                ).into_response());
+                return Err(command_payloads::invalid("request_id", route.unkeyed()).into_response());
             }
             let runtime = runtime.ok_or_else(|| unavailable().into_response())?;
             let normalized = prepare_signal_input(&runtime, input.to_owned(), route.field())
@@ -1128,8 +1160,8 @@ mod tests {
             principal: Principal::role("operator", "token", false),
         });
         request.extensions_mut().insert(runtime.clone().with_avro_json_signal_input(true));
-        let SignalBody::<CurrentRun>(StartBody(parsed), _) =
-            SignalBody::from_request(request, &()).await.unwrap();
+        let ControlBody::<CurrentRun>(StartBody(parsed), _) =
+            ControlBody::from_request(request, &()).await.unwrap();
         let codec = ValueCodec::new().unwrap();
         let binary = codec.transcode_avro_json(br#"{"value":null}"#, 2048).unwrap();
         expected["input"] = json!({"codec":"avro","blob":binary});
@@ -1159,13 +1191,13 @@ mod tests {
         let mut keyed_only = Request::builder().header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.as_slice())).unwrap();
         keyed_only.extensions_mut().insert(runtime.clone().with_avro_json_signal_input(true));
-        let SignalBody::<SignalWithStart>(StartBody(untouched), _) =
-            SignalBody::from_request(keyed_only, &()).await.unwrap();
+        let ControlBody::<SignalWithStart>(StartBody(untouched), _) =
+            ControlBody::from_request(keyed_only, &()).await.unwrap();
         assert_eq!(untouched, expected);
 
         request.extensions_mut().insert(runtime.clone().with_avro_json_signal_with_start_input(true));
-        let SignalBody::<SignalWithStart>(StartBody(parsed), _) =
-            SignalBody::from_request(request, &()).await.unwrap();
+        let ControlBody::<SignalWithStart>(StartBody(parsed), _) =
+            ControlBody::from_request(request, &()).await.unwrap();
         let codec = ValueCodec::new().unwrap();
         let binary = codec.transcode_avro_json(br#"{"value":null}"#, 2048).unwrap();
         // The start input is left for the ordinary start parser to refuse.
