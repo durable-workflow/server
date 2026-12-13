@@ -300,9 +300,16 @@ the workflow task:
 - **Continuation v1 history.** A history that cannot be projected answers
   `{"continuation": {"version": 1, "eligible": false, "reason":
   "avro_json_projection"}}`, and the worker resumes through an ordinary poll.
-- **Continuation v2.** If the resumed run's workflow task was marked by the
-  carried claim, the continuation declines with reason `avro_json_projection`
-  inside its write transaction, and the activity result is recorded as usual.
+- **Continuation completion (v1 and v2).** If the resumed run's workflow task
+  was marked by the carried claim, the continuation declines with reason
+  `avro_json_projection` inside its write transaction, and the activity result
+  is recorded as usual. This happens, for example, when the activity's own
+  result fits the inline bound as binary but not as Avro JSON.
+- **The v2 boundary.** A strict worker cannot carry an activity poll on a
+  completion, and admitting its activity records `ActivityStarted` after any
+  tail it cached. Before a v2 continuation it reads `history_through_sequence`
+  and `history_last_event_id` from the continuation history, which is sent as
+  Avro JSON. A v2 request with the cached boundary declines `history_changed`.
 - **Offers and sessions** are refused at registration, as in phase 1.
 
 ### Visibility

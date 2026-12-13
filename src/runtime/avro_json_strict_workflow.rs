@@ -368,6 +368,37 @@ mod tests {
         assert_eq!(marks.checked_through("run", limits), 0);
     }
 
+    /// The store's own refusal: with the workflow phase off, nothing is
+    /// claimed for a stored strict registration, whichever route reaches the
+    /// claim. HTTP admission refuses such a poll first; this is the layer
+    /// behind it. With the phase on, the same row is claimed.
+    #[tokio::test]
+    async fn nothing_is_claimed_for_a_strict_registration_with_the_phase_off() {
+        use super::super::store::Store;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("strict-claim.sqlite");
+        let off = Store::<sqlx::Sqlite>::new(super::super::sqlite::open(path.to_str().unwrap()).await.unwrap());
+        off.register(json!({"worker_id":"strict","task_queue":"strict","runtime":"php",
+            "supported_workflow_types":["echo"],"supported_activity_types":[],
+            "capabilities":[super::super::avro_json_strict::CAPABILITY, egress::CAPABILITY]}),
+            &super::super::QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+        let input = json!({"codec":"avro","blob":ValueCodec::new().unwrap().encode(&Payload::Array(vec![])).unwrap()});
+        off.start(json!({"workflow_id":"strict-run","workflow_type":"echo","task_queue":"strict","input":input}),
+            Default::default(), None, None).await.unwrap();
+        let poll = json!({"worker_id":"strict","task_queue":"strict","timeout_seconds":0});
+        let answer = off.poll(poll.clone(), "workflow", "1.20").await.unwrap();
+        assert!(answer["task"].is_null(), "{answer}");
+        let task: (String, i64, Option<String>) = sqlx::query_as(
+            "SELECT status,attempt_count,lease_owner FROM workflow_tasks WHERE task_type='workflow'")
+            .fetch_one(&off.pool).await.unwrap();
+        assert_eq!(task, ("ready".to_owned(), 0, None));
+        let on = off.with_strict_workflow(Some(Config::new(None, Declines::default())));
+        let answer = on.poll(poll, "workflow", "1.20").await.unwrap();
+        assert_eq!(answer["task"]["workflow_id"], "strict-run", "{answer}");
+        assert_eq!(answer["task"]["workflow_task_attempt"], 1, "{answer}");
+        off.close().await;
+    }
+
     #[test]
     fn projection_failures_map_to_declines() {
         assert_eq!(decline(egress::Reason::Authority), Decline::Transient);

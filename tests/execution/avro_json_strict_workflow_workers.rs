@@ -531,6 +531,201 @@ async fn response_over_budget(app: &Router, strict: &Worker, binary: &Worker) {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+/// Activity-phase flags a strict worker that also runs activities needs.
+const ARGUMENTS: &str = "avro_json_activity_arguments_v1";
+const DELIVERY: &str = "activity_delivery_release_v1";
+/// The structural inline bound of the continuation test: a result of 2500
+/// bytes above 0x7f fits as binary, but its Avro JSON (two bytes of UTF-8
+/// each) does not.
+const INLINE_LIMIT: usize = 4096;
+
+/// One registration that is a strict activity worker and a strict, sticky
+/// workflow worker: the only kind that can send a continuation v2 request.
+async fn register_strict_both(app: &Router) -> Worker {
+    let mut body = registration("w3-both", &["sticky_execution", "sticky_history_suffix", DELIVERY, ARGUMENTS, RESPONSES, STRICT],
+        json!(["act"]));
+    let entry = json!({"supported":true,"minimum_protocol_version":"1.18"});
+    body["build_id"] = json!("build-1");
+    body["capability_manifest"] = json!({"local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
+        "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},"sticky_execution":entry,
+        "sticky_history_suffix":{"supported":true,"minimum_protocol_version":"1.18","version":1}});
+    let (status, body) = post(app, "/api/worker/register", body).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["avro_json_strict"], json!({"capability":STRICT,"version":2,"phase":"workflow","phases":["activity","workflow"]}));
+    Worker { id: "w3-both".to_owned(), token: body["registration_token"].as_str().unwrap().to_owned() }
+}
+
+/// A continuation request of `version` (1 or 2) from the strict worker: it
+/// claims the run's first workflow task, schedules an activity and seeds its
+/// sticky cache with the tail, then claims and admits the activity through a
+/// strict activity poll and completes it with `result` and a
+/// `complete_workflow` command, carrying its workflow poll. Returns the
+/// request's path and body, its answer and the run. Every response is
+/// checked by the walker.
+async fn strict_continuation(app: &Router, strict: &Worker, workflow: &str, version: i64, result: &Payload)
+    -> (String, Value, Value, Value)
+{
+    let started = start(app, workflow, envelope(Payload::Array(vec![value("start-input")]))).await;
+    let task = strict_claim(app, strict, "workflow", workflow, 2).await;
+    let sticky = |task: &Value, through: &Value| json!({"worker_id":strict.id,"workflow_id":task["workflow_id"],
+        "run_id":task["run_id"],"build_id":"build-1","ttl_seconds":300,"history_last_sequence":through});
+    let mut body = completion(&task, json!([{"type":"schedule_activity","activity_type":"act",
+        "arguments":avro_json(&Payload::Array(vec![value("activity-input")]))}]));
+    body["registration_token"] = json!(strict.token);
+    body["sticky_cache"] = sticky(&task, &task["history_last_sequence"]);
+    body["continuation_tail"] = json!({"version":2});
+    let (status, seeded) = post(app, &task_path(&task, "complete"), body).await;
+    assert_eq!(status, StatusCode::OK, "{seeded}");
+    assert_eq!(seeded["recorded"], true, "{seeded}");
+    assert_json(&seeded, 1, "seeded continuation tail");
+    let seeded_through = seeded["continuation_tail"]["last_sequence"].as_i64().unwrap();
+
+    let (status, answer) = post(app, "/api/worker/activity-tasks/poll", json!({"worker_id":strict.id,"task_queue":QUEUE,
+        "timeout_seconds":2,"poll_request_id":format!("{workflow}-activity"),"registration_token":strict.token})).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["task"]["workflow_id"], workflow, "{answer}");
+    assert_json(&answer, 1, "strict activity poll");
+    let activity = answer["task"].clone();
+    let fence = json!({"lease_owner":strict.id,"activity_attempt_id":activity["activity_attempt_id"],
+        "registration_token":strict.token});
+    let (status, admitted) = post(app, &format!("/api/worker/activity-tasks/{}/admit", activity["task_id"].as_str().unwrap()),
+        fence.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{admitted}");
+    // Admission records `ActivityStarted` after the seeded tail, and a
+    // strict worker cannot carry its activity poll on the completion. Its
+    // boundary is therefore read from the continuation history, which is
+    // itself sent as Avro JSON.
+    let (status, history) = post(app, &format!("/api/worker/activity-tasks/{}/continuation/history",
+        activity["task_id"].as_str().unwrap()), fence.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(history["continuation"]["eligible"], true, "{history}");
+    assert_json(&history, 2, "continuation history");
+    let through = history["history_through_sequence"].clone();
+    assert_eq!(through.as_i64(), Some(seeded_through + 1), "{history}");
+    let last = history["history_last_event_id"].clone();
+
+    let mut body = fence;
+    body["result"] = avro_json(result);
+    body["workflow_poll"] = json!({"worker_id":strict.id,"task_queue":QUEUE,"poll_request_id":format!("{workflow}-carried"),
+        "timeout_seconds":0});
+    let commands = json!([{"type":"complete_workflow","result":avro_json(&value("workflow-result"))}]);
+    body["continuation"] = if version == 2 {
+        json!({"version":2,"history_through_sequence":through,"history_last_event_id":last,
+            "sticky_cache":sticky(&activity, &through),"commands":commands})
+    } else {
+        json!({"version":1,"history_through_sequence":through,"history_last_event_id":last,"commands":commands})
+    };
+    let path = format!("/api/worker/activity-tasks/{}/continuation/complete", activity["task_id"].as_str().unwrap());
+    let (status, done) = post(app, &path, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["recorded"], true, "{done}");
+    assert_eq!(done["continuation"]["version"], version, "{done}");
+    (path, body, done, started["run_id"].clone())
+}
+
+/// A resend of a continuation returns the stored decision and records
+/// nothing more.
+async fn resend(app: &Router, path: &str, body: Value, done: &Value) {
+    let (status, again) = post(app, path, body).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!((&again["recorded"], &again["continuation"]["outcome"], &again["continuation"]["reason"]),
+        (&json!(false), &done["continuation"]["outcome"], &done["continuation"]["reason"]), "{again}");
+    assert_json(&again, 0, "resent continuation");
+}
+
+/// Continuation v1 and v2 from a worker that is both a strict activity
+/// worker and a strict workflow worker. When the resumed run's history
+/// converts, the continuation is accepted (with an Avro JSON tail in v2).
+/// When the activity's own result does not fit the inline bound as Avro
+/// JSON, the carried claim marks the resumed task, the continuation declines
+/// with `avro_json_projection` and the result is recorded; the task stays
+/// ready, unspent and visible for a binary-capable worker. Nothing binary
+/// is sent.
+#[tokio::test]
+async fn avro_json_strict_continuation_converts_or_declines() {
+    let database = TestDatabase::new().await;
+    // The structural bound goes first: the strict workflow phase reads it
+    // when it is turned on.
+    let runtime = database.open().await.unwrap()
+        .with_structural_limits(durable_workflow_server::runtime::StructuralLimits {
+            payload_bytes: Some(INLINE_LIMIT), ..Default::default() })
+        .with_avro_json_activity_poll(true).with_avro_json_activity_worker_input(true)
+        .with_avro_json_strict_activity_workers(true)
+        .with_avro_json_workflow_worker_input(true).with_avro_json_workflow_task_responses(true)
+        .with_avro_json_strict_workflow_workers(true);
+    let app = router(runtime.clone());
+    let strict = register_strict_both(&app).await;
+    // A binary-capable worker of the same build, which resumes declined runs.
+    let mut body = registration("w3-continuation-binary", &[], json!(["act"]));
+    body["build_id"] = json!("build-1");
+    let (status, body) = post(&app, "/api/worker/register", body).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let binary = Worker { id: "w3-continuation-binary".to_owned(),
+        token: body["registration_token"].as_str().unwrap_or_default().to_owned() };
+    let wide = Payload::Bytes(vec![0xff; 2500]);
+    assert!(envelope(wide.clone())["blob"].as_str().unwrap().len() < INLINE_LIMIT);
+    assert!(avro_json(&wide).to_string().len() > INLINE_LIMIT);
+
+    for version in [2, 1] {
+        // Converts: accepted, and the run completes.
+        let workflow = format!("w3-v{version}-convert");
+        let (path, body, done, run) = Box::pin(strict_continuation(&app, &strict, &workflow, version, &value("activity-result"))).await;
+        assert_eq!(done["continuation"]["outcome"], "accepted", "{done}");
+        assert_eq!(done["continuation"]["completion"]["run_id"], run, "{done}");
+        assert_eq!(done["continuation"]["completion"]["run_status"], "completed", "{done}");
+        if version == 2 {
+            assert!(done["continuation_tail"]["history_events"].is_array(), "{done}");
+            assert_json(&done["continuation_tail"], 2, "accepted continuation tail");
+        }
+        assert_json(&done, usize::from(version == 2) * 2, "accepted continuation");
+        resend(&app, &path, body, &done).await;
+        let view = describe_run(&app, &workflow, &run).await;
+        assert_eq!(view["status"], "completed", "{view}");
+        let (status, export) = request(&app, "GET", &format!("/api/workflows/{workflow}/runs/{}/history/export",
+            run.as_str().unwrap()), Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{export}");
+        assert!(!export.to_string().contains("avro-json"), "{export}");
+
+        // Declines: the result converts on the way in and is stored as
+        // binary within the bound, but its Avro JSON exceeds the inline
+        // bound, so the resumed run's history is unreadable as Avro JSON.
+        let workflow = format!("w3-v{version}-decline");
+        let before = declines(&metrics(&app).await, "history_over_budget");
+        let (path, body, done, run) = Box::pin(strict_continuation(&app, &strict, &workflow, version, &wide)).await;
+        assert_eq!(done["continuation"], json!({"version":version,"outcome":"declined","reason":"avro_json_projection"}), "{done}");
+        assert!(done["next_task_id"].is_string(), "{done}");
+        assert!(done.get("continuation_tail").is_none(), "{done}");
+        assert!(done.pointer("/workflow_poll/answer/task").is_none_or(Value::is_null), "nothing was leased: {done}");
+        assert_json(&done, 0, "declined continuation");
+        assert!(declines(&metrics(&app).await, "history_over_budget") > before);
+        resend(&app, &path, body, &done).await;
+        let view = describe_run(&app, &workflow, &run).await;
+        assert_eq!(view["avro_json_strict"]["workflow_task"], json!({"eligible":false,"reason":"history_over_budget",
+            "task_id":done["next_task_id"]}), "{view}");
+        let queue = queue_view(&app).await;
+        assert_eq!(queue["avro_json_strict"]["ineligible_ready_workflow_tasks"], 1, "{queue}");
+        assert_eq!(queue["avro_json_strict"]["reasons"]["history_over_budget"], 1, "{queue}");
+        // The strict worker is not offered the marked task; its poll is
+        // held for its wait and answers empty.
+        let (status, answer) = poll(&app, &strict, "workflow", 1).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert!(answer["task"].is_null(), "{answer}");
+        // The binary-capable worker resumes the run with the task's first
+        // attempt.
+        let (status, answer) = poll(&app, &binary, "workflow", 2).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let task = answer["task"].clone();
+        assert_eq!((&task["task_id"], &task["workflow_task_attempt"]), (&done["next_task_id"], &json!(1)), "{answer}");
+        let (status, body) = post(&app, &task_path(&task, "complete"), completion(&task, json!([{"type":"complete_workflow",
+            "result":envelope(Payload::Null)}]))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let view = describe_run(&app, &workflow, &run).await;
+        assert_eq!(view["status"], "completed", "{view}");
+    }
+    drop(app);
+    runtime.close().await;
+}
+
 #[tokio::test]
 async fn avro_json_strict_workflow_workers_are_never_sent_binary() {
     let database = TestDatabase::new().await;
