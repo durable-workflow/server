@@ -96,13 +96,30 @@ CPU, including the sampler's own share. The raw lines are in
 compares the Native MySQL five-step idle median with the 30% that
 per-instance locking needs (`docs/design/writer-lock-narrowing.md`).
 
-For each Native MySQL slot, the harness also resets
-`performance_schema.events_statements_summary_by_digest` after the warmup.
-After the last rep it records `mysql_statements`: the top statements by total
-latency, with calls, lock time and rows examined, and the deltas of InnoDB
-row-lock waits and fsync counters. This uses MySQL 8.0's default
-`performance_schema` and changes no setting or schema. If any of these
-diagnostics is unavailable, the rep is still kept.
+For each Native MySQL slot, the harness also resets MySQL's statement
+summaries after the warmup. After the last rep it records `mysql_statements`:
+
+- **Text-protocol statements**, from
+  `performance_schema.events_statements_summary_by_digest`: the top
+  statements by total latency, with calls, lock time, CPU time and rows
+  examined. Native sends only transaction control this way: `COMMIT`,
+  `BEGIN`, savepoints and `SET TRANSACTION`.
+- **Prepared statements** (`prepared`): every read and write Native runs is a
+  server-side prepared statement. MySQL records their executions as
+  `statement/com/Execute` without a digest, so they are not in the digest
+  table. The harness sums `performance_schema.prepared_statements_instances`
+  by statement text across connections and keeps the top 15 by total time
+  and the top 15 by CPU time, each with calls, CPU, lock time, rows
+  examined, affected and sent, and executions without an index. It also
+  keeps the totals, the share of `statement/com/Execute` they cover, the
+  statement totals per command, and the checkpoint triggers'
+  executions from `events_statements_summary_by_program`.
+- The deltas of InnoDB row-lock waits and fsync counters.
+
+The reset turns on MySQL's `events_statements_cpu` consumer, which is off by
+default, so statement CPU time is recorded. It changes no schema and no
+durability setting. If any of these diagnostics is unavailable, the rep is
+still kept.
 
 ## Run it on Vultr
 

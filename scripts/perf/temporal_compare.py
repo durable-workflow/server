@@ -658,6 +658,58 @@ def _digest_cell(text: Any, limit: int = 100) -> str:
     return "`" + text.replace("`", "'").replace("|", "\\|") + "`"
 
 
+def _seconds(value: Any) -> str:
+    return _fmt(None if value is None else float(value))
+
+
+def render_prepared_statements(prepared: dict[str, Any]) -> list[str]:
+    totals = prepared.get("totals", {})
+    total_seconds = totals.get("total_seconds") or 0
+    commands = "; ".join(
+        f"{row['command'].removeprefix('statement/')} {int(row['calls'])} calls, {_seconds(row.get('total_seconds'))} s, "
+        f"{_seconds(row.get('cpu_seconds'))} s CPU"
+        for row in prepared.get("commands", [])[:6]
+    )
+    lines = [
+        "",
+        "Prepared statements (Native's reads and writes over the binary protocol, which the digest table does not hold): "
+        f"{_fmt(None if totals.get('calls') is None else int(totals['calls']))} executions of "
+        f"{_fmt(None if totals.get('statements') is None else int(totals['statements']))} statements, "
+        f"{_seconds(totals.get('total_seconds'))} s total, {_seconds(totals.get('cpu_seconds'))} s CPU, "
+        f"{_fmt(None if totals.get('rows_examined') is None else int(totals['rows_examined']))} rows examined; "
+        f"{_pct(totals.get('coverage'))} of `statement/com/Execute`.",
+    ]
+    if commands:
+        lines.extend(["", f"By command: {commands}."])
+    header = [
+        "| Prepared statement | Calls | Total s | Share | Mean ms | CPU s | Lock s | Rows examined | Rows affected | Rows sent | No index |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+
+    def row_line(row: dict[str, Any]) -> str:
+        calls, seconds = int(row.get("calls") or 0), float(row.get("total_seconds") or 0)
+        return (
+            f"| {_digest_cell(row.get('statement'), 160)} | {calls} | {_fmt(seconds)} | "
+            f"{_pct(seconds / total_seconds if total_seconds else None)} | {_fmt(seconds * 1000 / calls if calls else None)} | "
+            f"{_seconds(row.get('cpu_seconds'))} | {_seconds(row.get('lock_seconds'))} | "
+            + " | ".join(_fmt(None if row.get(key) is None else int(row[key]))
+                         for key in ("rows_examined", "rows_affected", "rows_sent", "no_index_used"))
+            + " |"
+        )
+
+    for title, key, limit in (("by total time", "by_total_time", 15), ("by CPU time", "by_cpu_time", 10)):
+        if prepared.get(key):
+            lines.extend(["", f"Top prepared statements {title}:", "", *header])
+            lines.extend(row_line(row) for row in prepared[key][:limit])
+    if prepared.get("triggers"):
+        lines.extend(["", "| Trigger | Calls | Total s | CPU s |", "| --- | ---: | ---: | ---: |"])
+        lines.extend(
+            f"| `{row.get('trigger')}` | {int(row.get('calls') or 0)} | {_seconds(row.get('total_seconds'))} | {_seconds(row.get('cpu_seconds'))} |"
+            for row in prepared["triggers"]
+        )
+    return lines
+
+
 def render_mysql_statements(races: dict[str, Any]) -> list[str]:
     lines: list[str] = []
     for race, result in races.items():
@@ -676,16 +728,18 @@ def render_mysql_statements(races: dict[str, Any]) -> list[str]:
                 f"({delta.get('Innodb_row_lock_time', 'n/a')} ms); "
                 f"redo log fsyncs {delta.get('Innodb_os_log_fsyncs', 'n/a')}; data fsyncs {delta.get('Innodb_data_fsyncs', 'n/a')}.",
                 "",
-                "| Statement digest | Calls | Total s | Share | Mean ms | Lock s | Rows examined |",
-                "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+                "| Statement digest | Calls | Total s | Share | Mean ms | Lock s | CPU s | Rows examined |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
             ])
             for row in digests.get("statements", [])[:10]:
                 calls, seconds = row.get("calls") or 0, row.get("total_seconds") or 0
                 lines.append(
                     f"| {_digest_cell(row.get('digest'))} | {calls} | {_fmt(float(seconds))} | "
                     f"{_pct(seconds / total_seconds if total_seconds else None)} | {_fmt(seconds * 1000 / calls if calls else None)} | "
-                    f"{_fmt(float(row.get('lock_seconds') or 0))} | {row.get('rows_examined', 'n/a')} |"
+                    f"{_fmt(float(row.get('lock_seconds') or 0))} | {_seconds(row.get('cpu_seconds'))} | {row.get('rows_examined', 'n/a')} |"
                 )
+            if digests.get("prepared"):
+                lines.extend(render_prepared_statements(digests["prepared"]))
     return lines
 
 
@@ -1174,8 +1228,25 @@ def attach_target_cpu(record: dict[str, Any], text: str, names: dict[str, str], 
 # Statement digests for the Native MySQL slots (#1683): the top statements by
 # total latency, with lock time, over the timed reps only. performance_schema
 # and its digest consumer are on by default in MySQL 8.0; resetting the
-# summary after the warmup changes no setting or schema.
-MYSQL_DIGEST_RESET = "TRUNCATE TABLE performance_schema.events_statements_summary_by_digest"
+# summaries after the warmup changes no schema and no durability setting.
+#
+# Native sends its reads and writes as server-side prepared statements
+# (COM_STMT_EXECUTE). MySQL records those as `statement/com/Execute` without a
+# digest, so the digest summary holds only text-protocol statements: COMMIT,
+# BEGIN, savepoints and SET TRANSACTION. The DML is in
+# prepared_statements_instances, one row per statement per connection, which
+# the harness sums by statement text. Native's pool keeps its prepared
+# statements cached for the connection's life (src/statement_cache.rs), so the
+# instances outlive the reps; the per-command totals give the coverage.
+# The reset also turns on the statement CPU consumer (off by default) for this
+# server's lifetime, so every summary reports CPU time next to wall time.
+MYSQL_DIGEST_RESET = (
+    "UPDATE performance_schema.setup_consumers SET ENABLED='YES' WHERE NAME='events_statements_cpu'; "
+    "TRUNCATE TABLE performance_schema.events_statements_summary_by_digest; "
+    "TRUNCATE TABLE performance_schema.prepared_statements_instances; "
+    "TRUNCATE TABLE performance_schema.events_statements_summary_by_program; "
+    "TRUNCATE TABLE performance_schema.events_statements_summary_global_by_event_name"
+)
 # Com_* counters are not in performance_schema.global_status on MySQL 8.0;
 # the COMMIT digest counts commits instead.
 MYSQL_STATUS_NAMES = ("Innodb_row_lock_waits", "Innodb_row_lock_time", "Innodb_data_fsyncs",
@@ -1188,14 +1259,44 @@ MYSQL_STATUS = (
 MYSQL_DIGEST_LIMIT = 15
 MYSQL_DIGESTS = (
     "SELECT JSON_OBJECT('digest', LEFT(DIGEST_TEXT, 400), 'calls', COUNT_STAR, "
-    "'total_seconds', SUM_TIMER_WAIT / 1e12, 'lock_seconds', SUM_LOCK_TIME / 1e12, "
+    "'total_seconds', SUM_TIMER_WAIT / 1e12, 'lock_seconds', SUM_LOCK_TIME / 1e12, 'cpu_seconds', SUM_CPU_TIME / 1e12, "
     "'max_seconds', MAX_TIMER_WAIT / 1e12, 'rows_examined', SUM_ROWS_EXAMINED, "
     "'rows_affected', SUM_ROWS_AFFECTED, 'rows_sent', SUM_ROWS_SENT) "
     "FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME = 'durable_workflow' "
     f"ORDER BY SUM_TIMER_WAIT DESC LIMIT {MYSQL_DIGEST_LIMIT}; "
     "SELECT JSON_OBJECT('totals', JSON_OBJECT('calls', SUM(COUNT_STAR), 'total_seconds', SUM(SUM_TIMER_WAIT) / 1e12, "
-    "'lock_seconds', SUM(SUM_LOCK_TIME) / 1e12)) "
+    "'lock_seconds', SUM(SUM_LOCK_TIME) / 1e12, 'cpu_seconds', SUM(SUM_CPU_TIME) / 1e12)) "
     "FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME = 'durable_workflow'"
+)
+MYSQL_PREPARED_LIMIT = 15
+_PREPARED_COLUMNS = (
+    "'statement', LEFT(SQL_TEXT, 600), 'calls', SUM(COUNT_EXECUTE), "
+    "'total_seconds', SUM(SUM_TIMER_EXECUTE) / 1e12, 'cpu_seconds', SUM(SUM_CPU_TIME) / 1e12, "
+    "'lock_seconds', SUM(SUM_LOCK_TIME) / 1e12, 'max_seconds', MAX(MAX_TIMER_EXECUTE) / 1e12, "
+    "'rows_examined', SUM(SUM_ROWS_EXAMINED), 'rows_affected', SUM(SUM_ROWS_AFFECTED), 'rows_sent', SUM(SUM_ROWS_SENT), "
+    "'no_index_used', SUM(SUM_NO_INDEX_USED), 'tmp_tables', SUM(SUM_CREATED_TMP_TABLES), "
+    "'sort_rows', SUM(SUM_SORT_ROWS), 'reprepares', SUM(COUNT_REPREPARE), 'connections', COUNT(*)"
+)
+_PREPARED_FROM = (
+    "FROM performance_schema.prepared_statements_instances WHERE OWNER_OBJECT_TYPE IS NULL "
+    "GROUP BY SQL_TEXT HAVING SUM(COUNT_EXECUTE) > 0"
+)
+MYSQL_PREPARED = (
+    f"SELECT JSON_OBJECT('by', 'time', {_PREPARED_COLUMNS}) {_PREPARED_FROM} "
+    f"ORDER BY SUM(SUM_TIMER_EXECUTE) DESC LIMIT {MYSQL_PREPARED_LIMIT}; "
+    f"SELECT JSON_OBJECT('by', 'cpu', {_PREPARED_COLUMNS}) {_PREPARED_FROM} "
+    f"ORDER BY SUM(SUM_CPU_TIME) DESC LIMIT {MYSQL_PREPARED_LIMIT}; "
+    "SELECT JSON_OBJECT('prepared_totals', JSON_OBJECT('statements', COUNT(DISTINCT SQL_TEXT), 'calls', SUM(COUNT_EXECUTE), "
+    "'total_seconds', SUM(SUM_TIMER_EXECUTE) / 1e12, 'cpu_seconds', SUM(SUM_CPU_TIME) / 1e12, "
+    "'rows_examined', SUM(SUM_ROWS_EXAMINED), 'rows_affected', SUM(SUM_ROWS_AFFECTED))) "
+    "FROM performance_schema.prepared_statements_instances WHERE OWNER_OBJECT_TYPE IS NULL; "
+    "SELECT JSON_OBJECT('command', EVENT_NAME, 'calls', COUNT_STAR, 'total_seconds', SUM_TIMER_WAIT / 1e12, "
+    "'cpu_seconds', SUM_CPU_TIME / 1e12) FROM performance_schema.events_statements_summary_global_by_event_name "
+    "WHERE COUNT_STAR > 0 AND EVENT_NAME LIKE 'statement/%' ORDER BY SUM_TIMER_WAIT DESC LIMIT 12; "
+    "SELECT JSON_OBJECT('trigger', OBJECT_NAME, 'calls', COUNT_STAR, 'total_seconds', SUM_TIMER_WAIT / 1e12, "
+    "'cpu_seconds', SUM_CPU_TIME / 1e12, 'rows_examined', SUM_ROWS_EXAMINED) "
+    "FROM performance_schema.events_statements_summary_by_program "
+    "WHERE OBJECT_TYPE = 'TRIGGER' AND OBJECT_SCHEMA = 'durable_workflow' AND COUNT_STAR > 0 ORDER BY SUM_TIMER_WAIT DESC LIMIT 10"
 )
 
 
@@ -1224,6 +1325,35 @@ def reset_mysql_digests(compose: "Compose") -> dict[str, int] | None:
         return None
 
 
+def _numbers(row: dict[str, Any]) -> dict[str, Any]:
+    """JSON_OBJECT renders SUM() as a decimal; keep text fields and make the rest floats."""
+    return {key: value if isinstance(value, str) or value is None else float(value) for key, value in row.items()}
+
+
+def read_mysql_prepared(compose: "Compose") -> dict[str, Any] | None:
+    """Prepared-statement executions since the reset: Native's reads and writes."""
+    try:
+        rows = mysql_json_rows(compose, MYSQL_PREPARED)
+    except (RuntimeError, subprocess.SubprocessError, OSError, ValueError, KeyError, IndexError) as error:
+        log(f"MySQL prepared statements could not be read: {error}")
+        return None
+    ranked = {"time": [], "cpu": []}
+    for row in rows:
+        if "statement" in row:
+            ranked[row.pop("by")].append(_numbers(row))
+    totals = next((row["prepared_totals"] for row in rows if "prepared_totals" in row), {})
+    commands = [_numbers(row) for row in rows if "command" in row]
+    executions = next((row["calls"] for row in commands if row["command"] == "statement/com/Execute"), None)
+    totals = _numbers(totals)
+    return {
+        "by_total_time": ranked["time"],
+        "by_cpu_time": ranked["cpu"],
+        "totals": totals | {"coverage": totals["calls"] / executions if executions and totals.get("calls") is not None else None},
+        "commands": commands,
+        "triggers": [_numbers(row) for row in rows if "trigger" in row],
+    }
+
+
 def read_mysql_digests(compose: "Compose", before: dict[str, int]) -> dict[str, Any] | None:
     """Top statements by total latency since the reset, and status counter deltas."""
     try:
@@ -1238,6 +1368,7 @@ def read_mysql_digests(compose: "Compose", before: dict[str, int]) -> dict[str, 
         "statements": statements,
         "totals": {key: None if value is None else float(value) for key, value in totals.items()},
         "status_delta": {name: after[name] - before[name] for name in after if name in before},
+        "prepared": read_mysql_prepared(compose),
     }
 
 
