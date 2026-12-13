@@ -245,3 +245,111 @@ async fn avro_json_signal_with_start_input_is_default_off_and_rolls_back_on_the_
     runtime.close().await;
     database.remove().await;
 }
+
+/// The signal commands' intent digests, by workflow id.
+async fn signal_intents(database: &TestDatabase) -> Vec<(String, String)> {
+    let query = |id: &str, digest: &str| format!(
+        "SELECT {id},{digest} FROM dw_command_intents i JOIN workflow_commands c ON c.id=i.command_id \
+         WHERE c.command_type='signal' ORDER BY 1"
+    );
+    text_rows(
+        database,
+        &query("c.workflow_instance_id", "i.intent_digest"),
+        &query("c.workflow_instance_id::text", "i.intent_digest::text"),
+        &query("CAST(c.workflow_instance_id AS CHAR)", "CAST(i.intent_digest AS CHAR)"),
+    )
+    .await
+}
+
+/// Each run's stored start input, by workflow id.
+async fn start_inputs(database: &TestDatabase) -> Vec<(String, String)> {
+    text_rows(
+        database,
+        "SELECT workflow_instance_id,arguments FROM workflow_runs ORDER BY 1",
+        "SELECT workflow_instance_id::text,arguments::text FROM workflow_runs ORDER BY 1",
+        "SELECT CAST(workflow_instance_id AS CHAR),CAST(arguments AS CHAR) FROM workflow_runs ORDER BY 1",
+    )
+    .await
+}
+
+/// Server #1598: the signal-with-start `request_id` key binds the signal
+/// name, the typed signal arguments and the workflow type, and not the start
+/// half. That is the binary rule (Server #1133), the embedded
+/// `WorkflowStub::signalWithStart` rule for plain intakes, and what the PHP,
+/// Python and Rust SDKs document. This pins it in both encodings: the intent
+/// digest is the same whatever the encoding and start input, and a retry
+/// with another start input returns the original receipts without applying
+/// that input.
+#[tokio::test]
+async fn the_intake_key_excludes_the_start_half_in_both_encodings() {
+    let database = TestDatabase::new().await;
+    let forward = arguments(A, B);
+    let reverse = arguments(B, A);
+    let canonical = ValueCodec::new()
+        .unwrap()
+        .transcode_avro_json(forward.as_bytes(), 32 * 1024)
+        .unwrap();
+    let other_start = envelope(Payload::Array(vec![Payload::Long(7)])).to_string();
+    let runtime = database
+        .open()
+        .await
+        .unwrap()
+        .with_avro_json_signal_with_start_input(true);
+    let app = router(runtime.clone());
+    let route = |workflow: &str| format!("/api/workflows/{workflow}/signal-with-start/notify");
+
+    // Two instances, one per encoding, each with its own start input.
+    let json_first = post(&app, &route("intake-json"),
+        intake(Some("json-key"), "echo", &start_input(), &avro_json(&forward))).await;
+    assert_eq!(json_first.0, StatusCode::CREATED, "{}", json_first.1);
+    let binary_first = post(&app, &route("intake-binary"),
+        intake(Some("binary-key"), "echo", &other_start, &binary(&canonical))).await;
+    assert_eq!(binary_first.0, StatusCode::CREATED, "{}", binary_first.1);
+
+    // The intent digest is encoding- and start-independent: the two intakes
+    // carry different start inputs in different encodings, and equal digests.
+    let intents = signal_intents(&database).await;
+    assert_eq!(intents.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["intake-binary", "intake-json"]);
+    assert_eq!(intents[0].1, intents[1].1, "{intents:?}");
+    let inputs = start_inputs(&database).await;
+    let admitted = table_counts(&database).await;
+
+    // Each key retried in the other encoding, with the other start input,
+    // another task queue, timeouts and policies: the original receipts, and
+    // the start input of the first request stays the run's input.
+    let swapped = |key: &str, input: &str, signal: &str| {
+        let mut body: Value = serde_json::from_str(&intake(Some(key), "echo", input, "null")).unwrap();
+        body["task_queue"] = json!("elsewhere");
+        body["duplicate_policy"] = json!("fail");
+        body["closed_run_policy"] = json!("start_new_run");
+        body["execution_timeout_seconds"] = json!(60);
+        // Keep the caller's raw signal member order.
+        body.to_string().replacen(r#""signal_input":null"#, &format!(r#""signal_input":{signal}"#), 1)
+    };
+    assert_retained(&post(&app, &route("intake-json"), swapped("json-key", &other_start, &binary(&canonical))).await,
+        &json_first.1, "binary retry with another start");
+    assert_retained(&post(&app, &route("intake-binary"), swapped("binary-key", &start_input(), &avro_json(&reverse))).await,
+        &binary_first.1, "Avro JSON retry with another start");
+    assert_eq!(start_inputs(&database).await, inputs);
+    assert_eq!(table_counts(&database).await, admitted);
+
+    // The signal half still decides a conflict, whatever the start half.
+    let changed = arguments(A, &B.replace("9007199254740993", "9007199254740992"));
+    let conflict = post(&app, &route("intake-json"), swapped("json-key", &other_start, &avro_json(&changed))).await;
+    assert_refused(&conflict, StatusCode::CONFLICT, "request_id_conflict", "changed signal, other start");
+    assert_eq!(conflict.1["conflict"], json!(["arguments"]), "{}", conflict.1);
+    assert_eq!(table_counts(&database).await, admitted);
+    drop(app);
+    runtime.close().await;
+
+    // Rollback: the binary route keeps the same rule on the same rows.
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    assert_retained(&post(&app, &route("intake-binary"), swapped("binary-key", &start_input(), &binary(&canonical))).await,
+        &binary_first.1, "binary retry after rollback");
+    assert_eq!(start_inputs(&database).await, inputs);
+    assert_eq!(table_counts(&database).await, admitted);
+    drop(app);
+    runtime.close().await;
+    database.remove().await;
+}

@@ -231,6 +231,42 @@ names the signal-with-start operation.
   Reusing the `request_id` on the keyed signal route is
   `409 request_id_conflict`.
 
+#### Why the start half stays outside the key
+
+Server #1598 reviewed whether the key should also bind the start input. It
+should not, for plain intakes, in either encoding:
+
+- **It is the binary rule.** The signal-with-start route (Server #1133) keys
+  plain intakes on the signal name, the typed signal arguments and the
+  workflow type. `request_id` is the signal's command key (Server #934). The
+  start is the condition for admitting that signal, not a second keyed
+  command.
+- **It is the embedded rule.** Embedded `WorkflowStub::signalWithStart`
+  compares a plain retained intake by its signal intent only. It uses its
+  atomic digest, which includes the start arguments and options, only for
+  protected intakes. Native matches both cases: a protected intake also binds
+  the start frame by its bytes.
+- **It is what the SDKs document.** The PHP, Python and Rust clients each say
+  that a retry with the same key, signal name, arguments and workflow type
+  returns the original receipt. Each generates the key once per call, so its
+  own retries resend the same start half. The Go SDK has no signal-with-start
+  client.
+- **The start half often does not apply.** Under `use-existing`, the
+  default, an open run ignores the start input and records
+  `returned_existing_active`. A retry is also answered before any run gate,
+  so a key that also bound the start input would decide nothing that the
+  original admission used.
+- **Retained digests stay valid.** Binding the start input now would change
+  the digest of every intake admitted before the change. Their binary retries
+  would then conflict. Existing identities are never reinterpreted.
+
+The answer shows when a retry's start half was not applied. It carries
+`retained: true` with the original `start_command_id` and `start_outcome`,
+and the run keeps the start input of the first request. Because the start
+half is outside the key, the digest is the same in both encodings: an Avro
+JSON intake and a binary intake with equal typed signal arguments record the
+same intent digest, whatever their start inputs.
+
 Restart with the switch off to roll back. Stored signals and start inputs are
 already binary, so no data changes. A binary retry with the same typed signal
 arguments under the same `request_id` returns the original receipts.

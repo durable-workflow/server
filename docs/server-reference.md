@@ -1105,7 +1105,12 @@ that matches all three returns the original start and signal receipts, with
 the run closed or continued as new, and even with `start_new_run`, it starts
 nothing. The start half is not part of the key: a retry with a different
 start `input`, `task_queue`, timeouts, `duplicate_policy` or
-`closed_run_policy` also returns the original receipts, unchanged. A
+`closed_run_policy` also returns the original receipts, unchanged, and the
+run keeps the first request's input. This is embedded signal-with-start's
+rule for plain intakes, and the PHP, Python and Rust SDKs document it. It
+applies to an Avro JSON `signal_input` too, so the digest does not depend on
+the encoding ([why](contracts/avro-json-ingress.md#why-the-start-half-stays-outside-the-key)).
+A protected intake also binds its start frame. A
 different signal name, signal arguments or workflow type, or a key a plain
 signal already used, is `409 request_id_conflict` with `conflict` naming the
 part (`name`, `arguments`, `workflow_type` or `operation`). Concurrent
