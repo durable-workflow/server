@@ -344,6 +344,18 @@ fn avro_json_workflow_worker_input(value: Option<&str>) -> Result<bool, &'static
         .map_err(|_| "DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED must be true, false, 1 or 0")
 }
 
+/// `DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED` (Server #1598, W2). A
+/// worker that reads Avro JSON must also be able to write it, so the switch
+/// is refused unless workflow-worker input is on.
+fn avro_json_workflow_task_responses(value: Option<&str>, workflow_worker_input: bool) -> Result<bool, &'static str> {
+    let enabled = avro_json_activity_arguments(value)
+        .map_err(|_| "DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED must be true, false, 1 or 0")?;
+    if enabled && !workflow_worker_input {
+        return Err("DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED requires DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED");
+    }
+    Ok(enabled)
+}
+
 /// `DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED` (Server #1598). Strict
 /// workers read only `task.arguments` and write only through activity-worker
 /// input, so the switch is refused unless both of those switches are on.
@@ -863,6 +875,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
             return Err("DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED must be text".into());
         }
     };
+    let avro_json_workflow_task_responses = match env::var("DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED") {
+        Ok(value) => avro_json_workflow_task_responses(Some(&value), avro_json_workflow_worker_input)?,
+        Err(env::VarError::NotPresent) => false,
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err("DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED must be text".into());
+        }
+    };
     let avro_json_strict_activity_workers = match env::var("DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED") {
         Ok(value) => avro_json_strict_activity_workers(
             Some(&value), avro_json_activity_arguments, avro_json_activity_worker_input,
@@ -966,6 +985,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .with_avro_json_signal_with_start_input(avro_json_signal_with_start_input)
         .with_avro_json_activity_worker_input(avro_json_activity_worker_input)
         .with_avro_json_workflow_worker_input(avro_json_workflow_worker_input)
+        .with_avro_json_workflow_task_responses(avro_json_workflow_task_responses)
         .with_avro_json_strict_activity_workers(avro_json_strict_activity_workers)
         .with_activity_failure_causes(activity_failure_causes)
         .with_observability_context(matches!(env::var("DW_OBSERVABILITY_CONTEXT_ENABLED").as_deref(), Ok("1" | "true")));
@@ -1095,6 +1115,22 @@ mod startup_tests {
             assert!(avro_json_strict_activity_workers(Some("true"), arguments, input).unwrap_err().contains("requires"));
             assert!(!avro_json_strict_activity_workers(Some("false"), arguments, input).unwrap());
         }
+    }
+
+    #[test]
+    fn avro_json_workflow_task_responses_defaults_off_and_requires_workflow_worker_input() {
+        assert!(!avro_json_workflow_task_responses(None, false).unwrap());
+        for (value, enabled) in [("true", true), ("1", true), ("false", false), ("0", false)] {
+            assert_eq!(avro_json_workflow_task_responses(Some(value), true).unwrap(), enabled);
+        }
+        for invalid in ["on", "", "yes", "TRUE "] {
+            assert_eq!(
+                avro_json_workflow_task_responses(Some(invalid), true),
+                Err("DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED must be true, false, 1 or 0"),
+            );
+        }
+        assert!(avro_json_workflow_task_responses(Some("true"), false).unwrap_err().contains("requires"));
+        assert!(!avro_json_workflow_task_responses(Some("false"), false).unwrap());
     }
 
     #[test]

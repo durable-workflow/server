@@ -814,8 +814,9 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
         response = typed_refusal_envelope(response, route, worker).await;
     }
     let mut response = finish_answer(response, worker, header, version).await;
-    if worker && response.status().is_success() && runtime.avro_json_activity_poll_enabled() {
-        response.extensions_mut().insert(super::capabilities_digest::AdvertiseActivityArguments);
+    let advertise = runtime.advertised_projections();
+    if worker && response.status().is_success() && advertise != Default::default() {
+        response.extensions_mut().insert(advertise);
     }
     response
 }
@@ -1506,9 +1507,7 @@ async fn cluster(
     let mut control_capabilities = super::cluster_info::capabilities();
     super::avro_json_ingress::advertise(&runtime, &mut control_capabilities);
     let mut worker_capabilities = capabilities();
-    if runtime.avro_json_activity_poll_enabled() {
-        super::avro_json_egress::advertise(&mut worker_capabilities);
-    }
+    runtime.advertised_projections().apply(&mut worker_capabilities);
     if runtime.workflow_turn_negotiation() {
         worker_capabilities[super::workflow_turns::CAPABILITY] = super::workflow_turns::descriptor();
         worker_capabilities[super::workflow_turns::CHILD_INPUT_CAPABILITY] = super::workflow_turns::descriptor();
@@ -2341,9 +2340,13 @@ async fn task_history(
     Path(task_id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Result<Json<Value>> {
+) -> Result<Response> {
     let pages = runtime.history_pages();
-    runtime.task_history(&task_id, body, pages, request_protocol(&headers)?).await.map(Json)
+    let request = body.clone();
+    let answer = runtime.task_history(&task_id, body, pages, request_protocol(&headers)?).await?;
+    let page = super::avro_json_workflow_egress::Page::requested(&task_id, &request);
+    Ok(workflow_task_response(&runtime, &headers, &request, super::avro_json_workflow_egress::Surface::History,
+        StatusCode::OK, answer, page).await)
 }
 
 async fn register(
@@ -2470,6 +2473,62 @@ fn worker_refusal(error: super::RuntimeError) -> super::RuntimeError {
             response: worker_response(response),
         },
         other => other,
+    }
+}
+
+/// A workflow-task response, with every payload as Avro JSON when the
+/// requester asked for it and holds its authority (Server #1598, W2), and
+/// otherwise as it is. `answer` already has its worker envelope.
+async fn workflow_task_response(
+    runtime: &Runtime, headers: &HeaderMap, request: &Value, surface: super::avro_json_workflow_egress::Surface,
+    status: StatusCode, mut answer: Value, page: Option<super::avro_json_workflow_egress::Page>,
+) -> Response {
+    let Some(requester) = runtime.workflow_projection_requester(request)
+        .filter(|_| super::avro_json_workflow_egress::any_payload(&answer))
+    else {
+        return (status, Json(answer)).into_response();
+    };
+    let Ok(protocol) = request_protocol(headers) else {
+        return (status, Json(answer)).into_response();
+    };
+    // Measure the final envelope: every capabilities copy as the digest
+    // layer leaves it, less a digest member that layer may add to each.
+    let original = answer.clone();
+    let current = runtime.advertised_projections().capabilities();
+    if answer["protocol_version"].is_null() {
+        answer["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
+    }
+    answer["server_capabilities"] = current.clone();
+    let mut copies = 1;
+    for carried in ["workflow_poll", "activity_poll"] {
+        if let Some(carried) = answer.get_mut(carried).and_then(|poll| poll.get_mut("answer"))
+            .filter(|carried| carried.get("server_capabilities").is_some())
+        {
+            carried["server_capabilities"] = current.clone();
+            copies += 1;
+        }
+    }
+    let growth = copies * super::capabilities_digest::response_growth_per_copy(headers);
+    let bounds = super::avro_json_workflow_egress::Bounds::new(
+        super::payload_limits::max_payload_bytes(), runtime.structural.payload_bytes, growth,
+    );
+    match runtime.project_workflow_response(requester, &answer, page, bounds, protocol,
+        super::avro_json_workflow_egress::AUTHORITY_TIMEOUT).await {
+        Ok(bytes) => (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
+        Err(reason) => {
+            runtime.workflow_response_fallbacks().record(surface, reason);
+            (status, Json(original)).into_response()
+        }
+    }
+}
+
+/// Which surface a leased poll answer is, by its task's kind.
+fn poll_surface(answer: &Value) -> super::avro_json_workflow_egress::Surface {
+    use super::avro_json_workflow_egress::Surface;
+    match answer["task"]["task_kind"].as_str() {
+        Some("update_validation") => Surface::UpdateValidation,
+        Some("query") => Surface::Query,
+        _ => Surface::WorkflowPoll,
     }
 }
 
@@ -2657,6 +2716,9 @@ async fn prometheus_exposition(
                 request_metrics.append_exposition(&mut text);
                 if runtime.avro_json_strict_activity_workers_enabled() {
                     runtime.strict_declines().append_exposition(&mut text);
+                }
+                if runtime.avro_json_workflow_task_responses_enabled() {
+                    runtime.workflow_response_fallbacks().append_exposition(&mut text);
                 }
             }
             (
@@ -3085,11 +3147,21 @@ async fn worker_offer(runtime: Runtime, headers: HeaderMap, body: Value, kind: &
     let definitive = status == StatusCode::CONFLICT && matches!(answer["reason"].as_str(),
         Some("task_offer_expired" | "task_offer_unclaimable" | "task_offer_lease_ended"
             | "task_offer_conflict" | "worker_registration_lost_authority"));
-    let mut response = (status, Json(answer)).into_response();
     if definitive {
+        let mut response = (status, Json(answer)).into_response();
         response.extensions_mut().insert(ExactTaskOfferRefusal);
+        return Ok(response);
     }
-    Ok(response)
+    if kind == "activity" || !answer["task"].is_object() {
+        return Ok((status, Json(answer)).into_response());
+    }
+    let page = super::avro_json_workflow_egress::Page::first(&answer, &["task"]);
+    let surface = match kind {
+        "query" => super::avro_json_workflow_egress::Surface::Query,
+        "update_validation" => super::avro_json_workflow_egress::Surface::UpdateValidation,
+        _ => poll_surface(&answer),
+    };
+    Ok(workflow_task_response(&runtime, &headers, &body, surface, status, answer, page).await)
 }
 
 macro_rules! task_offer_endpoint {
@@ -3116,7 +3188,7 @@ async fn poll_workflow(
     Extension(runtime): Extension<Runtime>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Result<Json<Value>> {
+) -> Result<Response> {
     require_legacy_poll(&headers, &body)?;
     let protocol = request_protocol(&headers)?;
     poll_rules(&body, WORKFLOW_POLL_RULES)?;
@@ -3125,25 +3197,27 @@ async fn poll_workflow(
     } else {
         None
     };
+    let request = body.clone();
     let mut answer = runtime.poll_workflow_tasks(body, protocol, registration.as_deref()).await.map_err(worker_refusal)?;
     if let Some(registration) = registration {
         runtime.project_trace_origin(&mut answer, &registration).await;
     }
-    Ok(Json(answer))
+    let page = super::avro_json_workflow_egress::Page::first(&answer, &["task"]);
+    let surface = poll_surface(&answer);
+    Ok(workflow_task_response(&runtime, &headers, &request, surface, StatusCode::OK, answer, page).await)
 }
 
 async fn poll_update_validation(
     Extension(runtime): Extension<Runtime>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Result<Json<Value>> {
+) -> Result<Response> {
     require_legacy_poll(&headers, &body)?;
     let protocol = request_protocol(&headers)?;
-    runtime
-        .poll_update_validation(body, protocol)
-        .await
-        .map(|body| Json(worker_response(body)))
-        .map_err(worker_refusal)
+    let request = body.clone();
+    let answer = runtime.poll_update_validation(body, protocol).await.map_err(worker_refusal)?;
+    Ok(workflow_task_response(&runtime, &headers, &request, super::avro_json_workflow_egress::Surface::UpdateValidation,
+        StatusCode::OK, worker_response(answer), None).await)
 }
 
 async fn approve_update_validation(
@@ -3215,9 +3289,7 @@ async fn poll_activity(
         if answer["protocol_version"].is_null() {
             answer["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
         }
-        let mut worker_capabilities = capabilities();
-        super::avro_json_egress::advertise(&mut worker_capabilities);
-        answer["server_capabilities"] = worker_capabilities;
+        answer["server_capabilities"] = runtime.advertised_projections().capabilities();
     }
     let answer = std::sync::Arc::new(answer);
     let growth = super::capabilities_digest::activity_poll_response_growth(&headers);
@@ -3238,9 +3310,7 @@ async fn strict_activity_delivery(
     if answer["protocol_version"].is_null() {
         answer["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
     }
-    let mut worker_capabilities = capabilities();
-    super::avro_json_egress::advertise(&mut worker_capabilities);
-    answer["server_capabilities"] = worker_capabilities;
+    answer["server_capabilities"] = runtime.advertised_projections().capabilities();
     let answer = std::sync::Arc::new(answer);
     let growth = super::capabilities_digest::activity_poll_response_growth(headers);
     let decline = match token {
@@ -3369,7 +3439,7 @@ async fn complete_workflow(
     Path(task_id): Path<String>,
     headers: HeaderMap,
     WorkflowWorkerBody(mut body, _, _): WorkflowWorkerBody<WorkflowTaskComplete>,
-) -> Result<Json<Value>> {
+) -> Result<Response> {
     // A carried request uses the standalone poll's normalization. Do not
     // recursively normalize its identity as part of the authored completion.
     let activity_poll = body.as_object_mut().and_then(|fields| fields.remove("activity_poll"));
@@ -3378,7 +3448,8 @@ async fn complete_workflow(
     if let Some(poll) = activity_poll { body["activity_poll"] = poll; }
     if let Some(poll) = workflow_poll { body["workflow_poll"] = poll; }
     let attempt = body["workflow_task_attempt"].clone();
-    runtime
+    let requester = requester_of(&body);
+    let answer = runtime
         .complete_workflow(&task_id, body, Some(request.principal().clone()), headers.get("x-durable-workflow-protocol-version").and_then(|value| value.to_str().ok()))
         .await
         .map_err(|error| {
@@ -3389,8 +3460,22 @@ async fn complete_workflow(
                 attempt,
                 "Workflow task not found.",
             )
-        })
-        .map(|body| Json(worker_response(body)))
+        })?;
+    Ok(completion_response(&runtime, &headers, &requester, worker_response(answer)).await)
+}
+
+/// The fields of a completion request a projection reads: the presented
+/// registration token and the lease owner.
+fn requester_of(body: &Value) -> Value {
+    json!({"lease_owner": body["lease_owner"], "registration_token": body["registration_token"]})
+}
+
+/// A completion's answer: a carried workflow poll's page can be shortened,
+/// and a continuation tail is projected with it.
+async fn completion_response(runtime: &Runtime, headers: &HeaderMap, requester: &Value, answer: Value) -> Response {
+    let page = super::avro_json_workflow_egress::Page::first(&answer, &["workflow_poll", "answer", "task"]);
+    workflow_task_response(runtime, headers, requester, super::avro_json_workflow_egress::Surface::Completion,
+        StatusCode::OK, answer, page).await
 }
 
 /// The completion request's checks before the runtime, shared by the
@@ -3541,9 +3626,10 @@ async fn complete_activity(
     Path(task_id): Path<String>,
     headers: HeaderMap,
     ActivityWorkerBody(body, _, _): ActivityWorkerBody<ActivityComplete>,
-) -> Result<Json<Value>> {
+) -> Result<Response> {
     let attempt = body["activity_attempt_id"].clone();
-    runtime
+    let requester = requester_of(&body);
+    let answer = runtime
         .complete_activity(&task_id, body, request_protocol(&headers)?)
         .await
         .map_err(|error| {
@@ -3554,8 +3640,8 @@ async fn complete_activity(
                 attempt,
                 "Activity task not found.",
             )
-        })
-        .map(|body| Json(worker_response(body)))
+        })?;
+    Ok(completion_response(&runtime, &headers, &requester, worker_response(answer)).await)
 }
 
 /// POST …/continuation/history (Server #1078): the run's history for a
@@ -3563,14 +3649,17 @@ async fn complete_activity(
 async fn continuation_history(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Result<Json<Value>> {
+) -> Result<Response> {
     let attempt = body["activity_attempt_id"].clone();
-    runtime
+    let requester = requester_of(&body);
+    let answer = runtime
         .continuation_history(&task_id, body)
         .await
-        .map_err(|error| completion_refusal(error, &task_id, "activity_attempt_id", attempt, "Activity task not found."))
-        .map(|body| Json(worker_response(body)))
+        .map_err(|error| completion_refusal(error, &task_id, "activity_attempt_id", attempt, "Activity task not found."))?;
+    Ok(workflow_task_response(&runtime, &headers, &requester, super::avro_json_workflow_egress::Surface::ContinuationHistory,
+        StatusCode::OK, worker_response(answer), None).await)
 }
 
 /// POST …/continuation/complete (Server #1078): the activity result,
@@ -3581,8 +3670,9 @@ async fn complete_activity_continuation(
     Path(task_id): Path<String>,
     headers: HeaderMap,
     WorkflowWorkerBody(body, _, _): WorkflowWorkerBody<ContinuationComplete>,
-) -> Result<Json<Value>> {
+) -> Result<Response> {
     let protocol = request_protocol(&headers)?;
+    let requester = requester_of(&body);
     // Server #1181: version 2 has its own request member and transaction.
     if super::continuation_v2::requested(&body) {
         let continuation = super::continuation_v2::parse(body.get("continuation")).map_err(worker_refusal)?;
@@ -3593,10 +3683,10 @@ async fn complete_activity_continuation(
         completion_checks(&task_id, &headers, json!({"lease_owner": owner, "workflow_task_attempt": 1,
             "commands": continuation.commands, "sticky_cache": continuation.sticky_cache}))?;
         let attempt = body["activity_attempt_id"].clone();
-        return runtime.complete_activity_continuation_v2(&task_id, body, continuation,
+        let answer = runtime.complete_activity_continuation_v2(&task_id, body, continuation,
             Some(request.principal().clone()), protocol).await
-            .map_err(|error| continuation_refusal(error, &task_id, attempt))
-            .map(|body| Json(worker_response(body)));
+            .map_err(|error| continuation_refusal(error, &task_id, attempt))?;
+        return Ok(completion_response(&runtime, &headers, &requester, worker_response(answer)).await);
     }
     let continuation = super::continuation::parse(body.get("continuation").cloned()).map_err(worker_refusal)?;
     if !body["workflow_poll"].is_object() {
@@ -3606,10 +3696,10 @@ async fn complete_activity_continuation(
     completion_checks(&task_id, &headers, json!({"lease_owner": owner,
         "workflow_task_attempt": 1, "commands": continuation.commands}))?;
     let attempt = body["activity_attempt_id"].clone();
-    runtime.complete_activity_continuation(&task_id, body, continuation,
+    let answer = runtime.complete_activity_continuation(&task_id, body, continuation,
         Some(request.principal().clone()), protocol).await
-        .map_err(|error| continuation_refusal(error, &task_id, attempt))
-        .map(|body| Json(worker_response(body)))
+        .map_err(|error| continuation_refusal(error, &task_id, attempt))?;
+    Ok(completion_response(&runtime, &headers, &requester, worker_response(answer)).await)
 }
 
 /// A continuation's refusal, in the activity completion's shape.
@@ -3826,9 +3916,12 @@ async fn poll_query(
     Extension(runtime): Extension<Runtime>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Result<Json<Value>> {
+) -> Result<Response> {
     require_legacy_poll(&headers, &body)?;
-    runtime.poll_query(body, request_protocol(&headers)?).await.map(Json)
+    let request = body.clone();
+    let answer = runtime.poll_query(body, request_protocol(&headers)?).await?;
+    Ok(workflow_task_response(&runtime, &headers, &request, super::avro_json_workflow_egress::Surface::Query,
+        StatusCode::OK, answer, None).await)
 }
 async fn complete_query(
     Extension(runtime): Extension<Runtime>,

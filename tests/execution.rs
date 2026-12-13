@@ -233,6 +233,8 @@ mod avro_json_signal_with_start_input;
 mod avro_json_activity_worker_input;
 #[path = "execution/avro_json_workflow_worker_input.rs"]
 mod avro_json_workflow_worker_input;
+#[path = "execution/avro_json_workflow_task_responses.rs"]
+mod avro_json_workflow_task_responses;
 #[path = "execution/avro_json_strict_activity_workers.rs"]
 mod avro_json_strict_activity_workers;
 

@@ -2032,6 +2032,33 @@ members refuses `avro-json` with `422` and writes nothing. The
 [Avro JSON ingress contract](contracts/avro-json-ingress.md#workflow-worker-input-admission)
 lists the members and defines the bounds and rollout rules.
 
+#### Avro JSON workflow-task responses
+
+Native Server 3.55.0 and later can send a workflow worker every payload of
+its workflow-task responses as Avro JSON. That covers:
+
+- workflow polls and offers, `…/history` pages and carried workflow polls;
+- the continuation v1 history and the v2 `continuation_tail`;
+- query tasks and update-validation tasks.
+
+This option is off by default. Set
+`DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED=true` to turn it on. It also
+requires `DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED=true`, and startup is
+refused without it. The profile is advertised only when worker authentication
+is enforced, as `{"supported": true, "version": 1}` under
+`avro_json_workflow_task_responses_v1` in the worker `server_capabilities`.
+
+A worker opts in by registering that flag. It then sends its
+`registration_token` on each poll, history, continuation and completion
+request.
+
+Each response converts whole, or falls back to the ordinary binary response
+and is counted in `dw_avro_json_workflow_task_fallbacks_total{surface,reason}`.
+A history page that would exceed `DW_MAX_PAYLOAD_BYTES` is read again with
+fewer events instead, and its next-page token continues from there. Stored
+rows, receipts and history stay binary. See the
+[workflow-task response contract](contracts/avro-json-workflow-task-responses.md).
+
 #### Strict Avro JSON activity workers
 
 Native Server 3.55.0 and later can serve an activity worker that has no binary
@@ -3291,6 +3318,7 @@ replace every Server process that uses it.
 | `DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED` | `false` | Accept an Avro JSON `signal_input` envelope on `POST /api/workflows/{id}/signal-with-start/{name}` and advertise `capabilities.avro_json_signal_with_start_input_v1` in cluster discovery. The start `input` stays binary. Independent of the other signal switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
 | `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED` | `false` | Accept an Avro JSON envelope in the activity completion `result`, the activity failure's `failure.details` and the activity heartbeat `details`, and advertise `capabilities.avro_json_activity_worker_input_v1` in cluster discovery. Stored payloads stay binary. Independent of the other Avro JSON switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON activity-worker input](#avro-json-activity-worker-input). |
 | `DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED` | `false` | Accept an Avro JSON envelope in every payload member a workflow worker writes: workflow-task completion and checkpoint commands, the activity continuation's result and commands, and the query completion's `result_envelope`. Advertise `capabilities.avro_json_workflow_worker_input_v1` in cluster discovery. Stored payloads stay binary. Independent of the other Avro JSON switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON workflow-worker input](#avro-json-workflow-worker-input). |
+| `DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED` | `false` | Send every payload of a workflow-task response as Avro JSON to a worker that registered `avro_json_workflow_task_responses_v1` and sends its `registration_token`, falling back to binary for the whole response on any authority, payload or bound mismatch. History pages over the response bound are shortened instead. Requires `DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED`. Accepts `true`, `false`, `1` or `0`; other values, or `true` without workflow-worker input, refuse startup. See [Avro JSON workflow-task responses](#avro-json-workflow-task-responses). |
 | `DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED` | `false` | Serve activity workers registered with `avro_json_strict_v1` without ever sending them binary Avro. Requires `DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED` and `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED`. Accepts `true`, `false`, `1` or `0`; other values, or the switch on without both of those, refuse startup. See [Strict Avro JSON activity workers](#strict-avro-json-activity-workers). |
 | `DW_EXTERNAL_PAYLOAD_COMPLETION_MAX_BYTES` | (unset) | Distinct bytes permitted across immutable upload slots in one leased completion; defaults to `DW_EXTERNAL_PAYLOAD_MAX_BYTES`. |
 | `DW_BIND_ADDRESS` | `127.0.0.1:8080` (the native image sets `0.0.0.0:8080`) | Address and port the native HTTP server listens on. |

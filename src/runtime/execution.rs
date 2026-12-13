@@ -80,6 +80,8 @@ pub struct Runtime {
     avro_json_signal_with_start_input: bool,
     avro_json_activity_worker_input: bool,
     avro_json_workflow_worker_input: bool,
+    avro_json_workflow_task_responses: bool,
+    workflow_response_fallbacks: super::avro_json_workflow_egress::Fallbacks,
     avro_json_strict_activity_workers: bool,
     strict_declines: super::avro_json_strict::Declines,
 }
@@ -425,6 +427,31 @@ impl Runtime {
 
     pub(super) fn avro_json_workflow_worker_input_enabled(&self) -> bool {
         self.avro_json_workflow_worker_input
+    }
+
+    /// Project workflow-task responses to Avro JSON for registrations that
+    /// ask (Server #1598, W2). Never under the `none` driver.
+    pub fn with_avro_json_workflow_task_responses(mut self, enabled: bool) -> Self {
+        self.avro_json_workflow_task_responses = enabled;
+        self
+    }
+
+    pub(super) fn avro_json_workflow_task_responses_enabled(&self) -> bool {
+        self.avro_json_workflow_task_responses && !self.auth.anonymous
+    }
+
+    /// The opt-in response projections every worker answer advertises.
+    pub(super) fn advertised_projections(&self) -> super::capabilities_digest::Advertise {
+        super::capabilities_digest::Advertise {
+            activity_arguments: self.avro_json_activity_poll_enabled(),
+            workflow_task_responses: self.avro_json_workflow_task_responses_enabled(),
+        }
+    }
+
+    delegate!(workflow_response_authority(worker_id: &str, token: &str) -> Result<bool>);
+
+    pub(super) fn workflow_response_fallbacks(&self) -> &super::avro_json_workflow_egress::Fallbacks {
+        &self.workflow_response_fallbacks
     }
 
     /// Serve strict Avro JSON activity workers (Server #1598). Native
@@ -856,6 +883,8 @@ impl Runtime {
             avro_json_signal_with_start_input: false,
             avro_json_activity_worker_input: false,
             avro_json_workflow_worker_input: false,
+            avro_json_workflow_task_responses: false,
+            workflow_response_fallbacks: Default::default(),
             avro_json_strict_activity_workers: false,
             strict_declines: Default::default(),
         };
@@ -977,6 +1006,8 @@ impl Runtime {
             avro_json_signal_with_start_input: self.avro_json_signal_with_start_input,
             avro_json_activity_worker_input: self.avro_json_activity_worker_input,
             avro_json_workflow_worker_input: self.avro_json_workflow_worker_input,
+            avro_json_workflow_task_responses: self.avro_json_workflow_task_responses,
+            workflow_response_fallbacks: self.workflow_response_fallbacks.clone(),
             avro_json_strict_activity_workers: self.avro_json_strict_activity_workers,
             strict_declines: self.strict_declines.clone(),
         }

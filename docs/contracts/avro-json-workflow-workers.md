@@ -4,9 +4,10 @@
 [#1598](https://github.com/durable-workflow/server/issues/1598). W1 is
 implemented; its contract is the
 [workflow-worker input admission](avro-json-ingress.md#workflow-worker-input-admission),
-which replaces the W1 sections below. W2 and W3 are not implemented yet. This
-design fixes their names, authority, bounds and failure rules, so each gate
-can be built and merged on its own.
+which replaces the W1 sections below. W2 is implemented; its contract is
+[Avro JSON workflow-task responses](avro-json-workflow-task-responses.md),
+which replaces the W2 sections below. W3 is not implemented yet. This design
+fixes its names, authority, bounds and failure rules.
 
 A workflow worker reads more payloads than an activity worker. It replays
 history, answers queries and validates updates, and its writes carry
@@ -151,6 +152,24 @@ same canonical bytes in the other encoding is the same request, not
 conflicts.
 
 ## Response rules (W2)
+
+Implemented as [Avro JSON workflow-task responses](avro-json-workflow-task-responses.md).
+Deviations from the rules below:
+
+- **Generic conversion.** Every `{"codec":"avro","blob":…}` envelope outside
+  `server_capabilities` and a carried activity poll is converted, not a fixed
+  member list, so a payload added later is converted too. A bare frame in a
+  payload member is converted as well. For example, an `ActivityFailed`
+  event's `activity.exception.details` is stored bare. A bare frame anywhere
+  else sends the response binary.
+- **Completions are surfaces.** A completion that carries a workflow poll or
+  a `continuation_tail` is projected as one response.
+- **Shrinking.** It applies to every first page, carried ones included, and
+  to `…/history` pages. It does not apply to a workflow-turn sticky suffix,
+  which falls back.
+- **Authority.** It is the registration row (flag, fresh, active token), read
+  before and after conversion. It is not a claim-time capability snapshot.
+
 
 ### Registration
 

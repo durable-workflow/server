@@ -37,9 +37,43 @@ const MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Top level, a carried poll, and its `answer`.
 const MAX_DEPTH: usize = 3;
 
-/// Set by the worker guard after authentication and a successful reply.
-#[derive(Clone, Copy)]
-pub(super) struct AdvertiseActivityArguments;
+/// Set by the worker guard after authentication and a successful reply:
+/// the opt-in response projections this server offers its workers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Advertise {
+    pub(super) activity_arguments: bool,
+    pub(super) workflow_task_responses: bool,
+}
+
+impl Advertise {
+    fn any(self) -> bool {
+        self.activity_arguments || self.workflow_task_responses
+    }
+
+    /// Adds each advertised descriptor, always in the same order, so the
+    /// advertised document has one text and one digest.
+    pub(super) fn apply(self, capabilities: &mut Value) {
+        if self.activity_arguments {
+            super::avro_json_egress::advertise(capabilities);
+        }
+        if self.workflow_task_responses {
+            super::avro_json_workflow_egress::advertise(capabilities);
+        }
+    }
+
+    /// The worker capabilities with every advertised descriptor.
+    pub(super) fn capabilities(self) -> Value {
+        let mut capabilities = super::store::capabilities();
+        self.apply(&mut capabilities);
+        capabilities
+    }
+}
+
+/// How much one capabilities copy can grow after a handler measured its
+/// response: a digest miss adds one member to each copy.
+pub(super) fn response_growth_per_copy(headers: &HeaderMap) -> usize {
+    activity_poll_response_growth(headers)
+}
 
 pub(super) fn digest(text: &str) -> String {
     let hash = Sha256::digest(text.as_bytes());
@@ -68,21 +102,17 @@ pub(super) async fn elide(request: Request, next: Next) -> Response {
         .then(|| held_digest(request.headers()).map(str::to_owned))
         .flatten();
     let response = next.run(request).await;
-    let advertise = worker && response.extensions().get::<AdvertiseActivityArguments>().is_some();
-    if held.is_some() || advertise {
+    let advertise = if worker { response.extensions().get::<Advertise>().copied().unwrap_or_default() } else { Advertise::default() };
+    if held.is_some() || advertise.any() {
         rewrite(response, held.as_deref(), advertise).await
     } else {
         response
     }
 }
 
-async fn rewrite(response: Response, held: Option<&str>, advertise: bool) -> Response {
-    let mut capabilities = super::store::capabilities();
-    let base = capabilities.to_string();
-    let advertised = advertise.then(|| {
-        super::avro_json_egress::advertise(&mut capabilities);
-        capabilities.to_string()
-    });
+async fn rewrite(response: Response, held: Option<&str>, advertise: Advertise) -> Response {
+    let base = super::store::capabilities().to_string();
+    let advertised = advertise.any().then(|| advertise.capabilities().to_string());
     let current = advertised.as_deref().unwrap_or(&base);
     let current_digest = held.map(|_| digest(current));
     let json = response
@@ -116,8 +146,8 @@ async fn rewrite(response: Response, held: Option<&str>, advertise: bool) -> Res
         None => current.to_owned(),
     };
     let rewritten = std::str::from_utf8(&bytes).ok().and_then(|text| {
-        if advertise {
-            replace_advertised(text, &base, current, &replacement)
+        if advertise.any() {
+            replace_advertised(text, &base, current, &replacement, advertise)
         } else {
             replace(text, current, &replacement, 1)
         }
@@ -149,7 +179,7 @@ fn replace(text: &str, current: &str, replacement: &str, depth: usize) -> Option
 
 /// Advertise only in the worker envelope and the two carry-answer envelopes.
 /// Preserve distinct negotiated objects in full even if the common digest matches.
-fn replace_advertised(text: &str, base: &str, current: &str, replacement: &str) -> Option<String> {
+fn replace_advertised(text: &str, base: &str, current: &str, replacement: &str, advertise: Advertise) -> Option<String> {
     let capabilities = |name: &str, raw: &str| {
         if name != "server_capabilities" {
             return None;
@@ -159,7 +189,7 @@ fn replace_advertised(text: &str, base: &str, current: &str, replacement: &str) 
         }
         let mut distinct: Value = serde_json::from_str(raw).ok()?;
         distinct.as_object()?;
-        super::avro_json_egress::advertise(&mut distinct);
+        advertise.apply(&mut distinct);
         Some(distinct.to_string())
     };
     edit_members(text, |name, raw| match name {
@@ -220,6 +250,7 @@ mod tests {
             "other":{"answer":{"server_capabilities":base}}});
         let projected = replace_advertised(
             &reply.to_string(), &base.to_string(), &current.to_string(), &json!(current_digest).to_string(),
+            Advertise { activity_arguments: true, workflow_task_responses: false },
         ).unwrap();
         let projected: Value = serde_json::from_str(&projected).unwrap();
         assert_eq!(projected["server_capabilities"], current_digest);

@@ -378,9 +378,15 @@ fn append_origin(bytes: &mut Vec<u8>, parent: &str, limit: usize) -> bool {
 }
 
 #[derive(Serialize)]
-struct Envelope<'a> {
+pub(super) struct Envelope<'a> {
     codec: &'static str,
     value: Datum<'a>,
+}
+
+impl<'a> Envelope<'a> {
+    pub(super) fn avro_json(datum: &'a OrderedValue) -> Self {
+        Self { codec: "avro-json", value: Datum(datum) }
+    }
 }
 
 struct Replace<'a, T: ?Sized> {
@@ -486,7 +492,7 @@ impl io::Write for Output {
     }
 }
 
-fn bounded_json(body: &impl Serialize, limit: usize) -> Option<Vec<u8>> {
+pub(super) fn bounded_json(body: &impl Serialize, limit: usize) -> Option<Vec<u8>> {
     let mut output = Output {
         bytes: Vec::new(),
         limit,
