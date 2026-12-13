@@ -374,6 +374,15 @@ class TargetCpuTest(unittest.TestCase):
                     return Namespace(stdout=json.dumps({"digest": "SELECT `engine` FROM ...", "calls": 4, "total_seconds": 2.0,
                                                         "lock_seconds": 1.5, "rows_examined": 4}) + "\n"
                                      + json.dumps({"totals": {"calls": 4, "total_seconds": "2.0", "lock_seconds": 1.5}}) + "\n")
+                if arguments[-1] == tc.MYSQL_PREPARED:
+                    insert = {"statement": "INSERT INTO workflow_history_events(id) VALUES (?)", "calls": 6, "total_seconds": 0.6,
+                              "cpu_seconds": 0.2, "rows_examined": 0, "rows_affected": 6}
+                    return Namespace(stdout="".join(json.dumps(row) + "\n" for row in (
+                        {"by": "time"} | insert, {"by": "cpu"} | insert,
+                        {"prepared_totals": {"statements": 1, "calls": 6, "total_seconds": 0.6, "cpu_seconds": 0.2}},
+                        {"command": "statement/com/Execute", "calls": 8, "total_seconds": 0.7, "cpu_seconds": 0.3},
+                        {"trigger": "dw_child_summary_history_insert", "calls": 6, "total_seconds": 0.01, "cpu_seconds": 0.01},
+                    )))
                 return Namespace(stdout="1\t1\tON\n")
             return Namespace(stdout="")
 
@@ -419,8 +428,13 @@ class TargetCpuTest(unittest.TestCase):
             first = json.loads((output / "reps" / "five-steps-2-native-mysql-rep1.json").read_text())
             self.assertEqual(9, len(first["target_cpu"]["intervals"]))
             self.assertIn(" procs_running ", (output / "cpu" / "five-steps-2-native-mysql-target.log").read_text())
-        self.assertEqual([tc.MYSQL_DIGEST_RESET, tc.MYSQL_STATUS, tc.MYSQL_DIGESTS, tc.MYSQL_STATUS], sql[-4:])
+        self.assertEqual([tc.MYSQL_DIGEST_RESET, tc.MYSQL_STATUS, tc.MYSQL_DIGESTS, tc.MYSQL_STATUS, tc.MYSQL_PREPARED], sql[-5:])
         statements = record["mysql_statements"]
+        prepared = statements["prepared"]
+        self.assertEqual(["INSERT INTO workflow_history_events(id) VALUES (?)"], [row["statement"] for row in prepared["by_total_time"]])
+        self.assertEqual(6.0, prepared["by_cpu_time"][0]["rows_affected"])
+        self.assertEqual(0.75, prepared["totals"]["coverage"])
+        self.assertEqual("dw_child_summary_history_insert", prepared["triggers"][0]["trigger"])
         self.assertEqual({"Innodb_row_lock_waits": 2, "Questions": 0}, statements["status_delta"])
         self.assertEqual(2.0, statements["totals"]["total_seconds"])
         summary = tc.system_summary(record["reps"])
@@ -444,6 +458,18 @@ class TargetCpuTest(unittest.TestCase):
                             "total_seconds": 30.0, "lock_seconds": 25.0, "rows_examined": 3000}],
             "totals": {"calls": 90000.0, "total_seconds": 120.0, "lock_seconds": 26.0},
             "status_delta": {"Innodb_row_lock_waits": 2900, "Innodb_row_lock_time": 24000, "Innodb_os_log_fsyncs": 3000},
+            "prepared": {
+                "by_total_time": [{"statement": "UPDATE workflow_tasks SET status='leased' WHERE id=?", "calls": 2000.0, "total_seconds": 4.0,
+                                   "cpu_seconds": 1.0, "lock_seconds": 0.0, "rows_examined": 2000.0, "rows_affected": 2000.0,
+                                   "rows_sent": 0.0, "no_index_used": 0.0}],
+                "by_cpu_time": [{"statement": "SELECT r.id FROM workflow_runs r WHERE r.namespace=?", "calls": 100.0, "total_seconds": 2.0,
+                                 "cpu_seconds": 1.8, "lock_seconds": 0.0, "rows_examined": 50000.0, "rows_affected": 0.0,
+                                 "rows_sent": 400.0, "no_index_used": 100.0}],
+                "totals": {"statements": 200.0, "calls": 60000.0, "total_seconds": 40.0, "cpu_seconds": 20.0,
+                           "rows_examined": 90000.0, "coverage": 1.0},
+                "commands": [{"command": "statement/com/Execute", "calls": 60000.0, "total_seconds": 40.0, "cpu_seconds": 20.0}],
+                "triggers": [{"trigger": "dw_child_summary_task_update", "calls": 6000.0, "total_seconds": 0.3, "cpu_seconds": 0.2}],
+            },
         }
         summary = tc.build_summary(config, {"hosts": {}}, slots, [])
         markdown = tc.render_summary(summary)
@@ -453,7 +479,11 @@ class TargetCpuTest(unittest.TestCase):
         self.assertIn("| five-steps | 0 | temporal | 0 | n/a |", markdown)
         self.assertIn("**#1683 gate:** during Native MySQL five-steps the target was 8.0% idle at the median", markdown)
         self.assertIn("which is below the 30% idle CPU", markdown)
-        self.assertIn("| `SELECT 'engine' FROM 'dw_server_schema' WHERE ... FOR UPDATE` | 3000 | 30.000 | 25.0% | 10.000 | 25.000 | 3000 |", markdown)
+        self.assertIn("| `SELECT 'engine' FROM 'dw_server_schema' WHERE ... FOR UPDATE` | 3000 | 30.000 | 25.0% | 10.000 | 25.000 | n/a | 3000 |", markdown)
+        self.assertIn("60000 executions of 200 statements, 40.000 s total, 20.000 s CPU, 90000 rows examined; 100.0% of `statement/com/Execute`.", markdown)
+        self.assertIn("| `UPDATE workflow_tasks SET status='leased' WHERE id=?` | 2000 | 4.000 | 10.0% | 2.000 | 1.000 | 0.000 | 2000 | 2000 | 0 | 0 |", markdown)
+        self.assertIn("| `SELECT r.id FROM workflow_runs r WHERE r.namespace=?` | 100 | 2.000 | 5.0% | 20.000 | 1.800 | 0.000 | 50000 | 0 | 400 | 100 |", markdown)
+        self.assertIn("| `dw_child_summary_task_update` | 6000 | 0.300 | 0.200 |", markdown)
         self.assertIn("90000 statements, 120.000 s total latency, 26.000 s lock time. InnoDB row lock waits: 2900 (24000 ms); redo log fsyncs 3000", markdown)
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
