@@ -219,6 +219,9 @@ pub(super) struct Store<DB: Backend> {
     /// Server #1477: admit `failure.causes` on remote activity failure
     /// reports. Reader restrictions on retained chains apply regardless.
     pub(super) activity_failure_causes: bool,
+    /// Server #1598 (W3): strict Avro JSON workflow workers, while
+    /// `DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED` is on.
+    pub(super) strict_workflow: Option<super::avro_json_strict_workflow::Config>,
     pub(super) workflow_turn_mode: super::workflow_turns::Mode,
     /// The scheduler holds its own Store clone before the fixture is enabled.
     #[cfg(debug_assertions)]
@@ -454,6 +457,7 @@ where
                 Ok("1" | "true")
             ),
             activity_failure_causes: false,
+            strict_workflow: None,
             workflow_turn_mode: super::workflow_turns::Mode::Disabled,
             #[cfg(debug_assertions)]
             grouped_timeout_fixture: Default::default(),
@@ -503,6 +507,7 @@ where
             default_history_retention_days: self.default_history_retention_days,
             ordered_condition_wait_authoring: self.ordered_condition_wait_authoring,
             activity_failure_causes: self.activity_failure_causes,
+            strict_workflow: self.strict_workflow.clone(),
             workflow_turn_mode: self.workflow_turn_mode,
             #[cfg(debug_assertions)]
             grouped_timeout_fixture: self.grouped_timeout_fixture.clone(),
@@ -539,6 +544,12 @@ where
     pub(super) fn with_ordered_condition_wait_authoring(&self, enabled: bool) -> Self {
         let mut store = self.in_namespace(&self.namespace);
         store.ordered_condition_wait_authoring = enabled;
+        store
+    }
+
+    pub(super) fn with_strict_workflow(&self, config: Option<super::avro_json_strict_workflow::Config>) -> Self {
+        let mut store = self.in_namespace(&self.namespace);
+        store.strict_workflow = config;
         store
     }
 
@@ -3885,10 +3896,16 @@ where
         }
         // Server #1598: only a strict poll claims for a strict registration,
         // and it skips tasks marked as never deliverable to one.
-        let strict = if kind == "activity" {
-            super::avro_json_strict::claim_registration(DB::optional_document_row(&worker, "capabilities")?.as_ref(), tx.strict)?
-        } else {
-            None
+        let strict = match kind {
+            "activity" => super::avro_json_strict::claim_registration(DB::optional_document_row(&worker, "capabilities")?.as_ref(), tx.strict)?,
+            // Server #1598 (W3): every workflow claim for a strict
+            // registration checks the run's history first, whichever route
+            // claims. With the workflow phase off nothing is claimed for it.
+            "workflow" => match self.strict_workflow_claim(DB::optional_document_row(&worker, "capabilities")?.as_ref()) {
+                Ok(limits) => limits,
+                Err(()) => return Ok(None),
+            },
+            _ => None,
         };
         self.sweep_poll_receipts(tx).await?;
         // A concurrent duplicate may have leased since this poll began: the
@@ -4038,6 +4055,21 @@ where
                 continue;
             }
             let mut run = Self::run_row(tx, &run_id).await?;
+            // Server #1598 (W3): a strict worker never leases a task whose
+            // history it could not read. An ineligible task is marked and left
+            // ready for a binary-capable worker.
+            if kind == "workflow" && let Some(limits) = strict
+                && let Some(decline) = Box::pin(self.strict_history_reason(&mut **tx, &run_id, DB::number(&run, "last_history_sequence")?)).await?
+            {
+                if let super::avro_json_strict::Decline::Deterministic(reason) = decline {
+                    Self::mark_strict_workflow_task(tx, &DB::string(&task, "id")?, &task_payload, reason, limits).await?;
+                    tx.strict_declined_runs.push(run_id.clone());
+                }
+                if let Some(config) = &self.strict_workflow {
+                    config.declines().record(decline);
+                }
+                continue;
+            }
             let claim_time = now();
             let mut verified = None;
             if let Some(expected) = tx.claim_only.as_ref().and_then(|target| target.eligibility_digest) {

@@ -56,7 +56,7 @@ impl<'a> PollGrants<'a> {
 
 /// Why a deterministic decline will not change on retry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Reason {
+pub(crate) enum Reason {
     /// An external reference or any other envelope that is not inline binary.
     NotInline,
     /// Not one complete inline Value within the depth and count bounds.
@@ -66,8 +66,18 @@ pub(super) enum Reason {
     /// `DW_MAX_PAYLOAD_BYTES`.
     ArgumentsOverBudget,
     /// The response fits `DW_MAX_PAYLOAD_BYTES` but not the room left after
-    /// the worker's capability-digest headers.
+    /// the worker's capability-digest headers, or (workflow phase) the first
+    /// response cannot fit even when shortened to one history event.
     ResponseOverBudget,
+    /// Workflow phase: a history payload is an external payload reference or
+    /// another non-inline envelope.
+    HistoryNotInline,
+    /// Workflow phase: a history payload is not one complete inline Value.
+    HistoryNotValue,
+    /// Workflow phase: a history payload's binary or Avro JSON envelope
+    /// exceeds the inline bound, or one converted event exceeds
+    /// `DW_MAX_PAYLOAD_BYTES`.
+    HistoryOverBudget,
 }
 
 impl Reason {
@@ -77,13 +87,21 @@ impl Reason {
             Self::NotValue => "arguments_not_value",
             Self::ArgumentsOverBudget => "arguments_over_budget",
             Self::ResponseOverBudget => "response_over_budget",
+            Self::HistoryNotInline => "history_not_inline",
+            Self::HistoryNotValue => "history_not_value",
+            Self::HistoryOverBudget => "history_over_budget",
         }
+    }
+
+    /// A budget reason lapses once either bound grows.
+    const fn budget(self) -> bool {
+        matches!(self, Self::ArgumentsOverBudget | Self::ResponseOverBudget | Self::HistoryOverBudget)
     }
 }
 
 /// Why a strict poll delivered nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Decline {
+pub(crate) enum Decline {
     /// A later poll may succeed: the task returns to its queue unmarked.
     Transient,
     /// The task is marked and never offered to a strict worker again.
@@ -116,7 +134,9 @@ pub(super) fn skips(payload: &Value, current: Limits) -> bool {
     let Some(mark) = payload.get(MARK_KEY).filter(|mark| mark.is_object()) else {
         return false;
     };
-    if mark["reason"] != Reason::ArgumentsOverBudget.label() && mark["reason"] != Reason::ResponseOverBudget.label() {
+    let budget = [Reason::ArgumentsOverBudget, Reason::ResponseOverBudget, Reason::HistoryOverBudget]
+        .iter().any(|reason| reason.budget() && mark["reason"] == reason.label());
+    if !budget {
         return true;
     }
     let within = |field: &str, current: usize| {
@@ -147,17 +167,44 @@ fn route_unsupported() -> RuntimeError {
     }
 }
 
+/// Which strict phases this server serves: the activity phase
+/// (`DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED`) and the workflow phase
+/// (`DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Phases {
+    pub(super) activity: bool,
+    pub(super) workflow: bool,
+}
+
+/// Whether a registration body lists workflow types: a workflow-phase
+/// registration.
+pub(super) fn lists_workflow_types(body: &Value) -> bool {
+    body["supported_workflow_types"].as_array().is_some_and(|types| !types.is_empty())
+}
+
+/// Whether a registration body needs the activity phase: it lists activity
+/// types, or it lists no workflow types (a phase 1 registration).
+fn needs_activity_phase(body: &Value) -> bool {
+    !lists_workflow_types(body) || body["supported_activity_types"].as_array().is_some_and(|types| !types.is_empty())
+}
+
 /// The registration refusal for a strict request, if any. Checked before
 /// anything is written.
-pub(super) fn registration_refusal(enabled: bool, anonymous: bool, body: &Value, manifest: &Value) -> Option<RuntimeError> {
+pub(super) fn registration_refusal(phases: Phases, anonymous: bool, body: &Value, manifest: &Value) -> Option<RuntimeError> {
     let has = |flag: &str| body["capabilities"].as_array().is_some_and(|flags| flags.iter().any(|value| value == flag));
-    let detail = if !enabled {
+    let workflows = lists_workflow_types(body);
+    let activities = needs_activity_phase(body);
+    let detail = if !phases.activity && !phases.workflow {
         "strict_switch_off"
     } else if anonymous {
         "identity_required"
-    } else if body["supported_workflow_types"].as_array().is_some_and(|types| !types.is_empty()) {
+    } else if workflows && !phases.workflow {
         "workflow_phase_reserved"
-    } else if !has(super::avro_json_egress::CAPABILITY) || !has(super::activity_deliveries::CAPABILITY) {
+    } else if activities && !phases.activity {
+        "strict_switch_off"
+    } else if activities && (!has(super::avro_json_egress::CAPABILITY) || !has(super::activity_deliveries::CAPABILITY)) {
+        "missing_capability"
+    } else if workflows && !has(super::avro_json_workflow_egress::CAPABILITY) {
         "missing_capability"
     } else if has("task_delivery_offers") {
         "task_delivery_offers_unsupported"
@@ -169,13 +216,20 @@ pub(super) fn registration_refusal(enabled: bool, anonymous: bool, body: &Value,
     Some(unavailable(detail))
 }
 
-/// The registration reply's confirmation of strict mode.
 /// The registration reply's confirmation of strict mode. It names the
 /// capability it accepts, because the reply's `capabilities` list echoes the
 /// stored flags on every server, including one that does not know strict
-/// mode: only this member is a confirmation.
-pub(super) fn confirmation() -> Value {
-    json!({"capability": CAPABILITY, "version": 1, "phase": "activity"})
+/// mode: only this member is a confirmation. With the workflow phase on it
+/// is version 2: `phase` is the phase this registration is served under and
+/// `phases` lists every phase this server serves.
+pub(super) fn confirmation(phases: Phases, body: &Value) -> Value {
+    if !phases.workflow {
+        return json!({"capability": CAPABILITY, "version": 1, "phase": "activity"});
+    }
+    let served: Vec<&str> = [("activity", phases.activity), ("workflow", true)].into_iter()
+        .filter_map(|(phase, on)| on.then_some(phase)).collect();
+    let phase = if lists_workflow_types(body) { "workflow" } else { "activity" };
+    json!({"capability": CAPABILITY, "version": 2, "phase": phase, "phases": served})
 }
 
 /// A poll admitted under a strict registration: the switch must be on and
@@ -223,7 +277,7 @@ impl Declines {
 
     pub(super) fn append_exposition(&self, out: &mut String) {
         let counts = self.0.lock().unwrap_or_else(|error| error.into_inner()).clone();
-        let _ = writeln!(out, "# HELP {METRIC} Activity polls from strict Avro JSON workers that delivered nothing, by reason.");
+        let _ = writeln!(out, "# HELP {METRIC} Tasks a strict Avro JSON worker was not sent, by reason.");
         let _ = writeln!(out, "# TYPE {METRIC} counter");
         for decline in [
             Decline::Transient,
@@ -231,6 +285,9 @@ impl Declines {
             Decline::Deterministic(Reason::NotValue),
             Decline::Deterministic(Reason::ArgumentsOverBudget),
             Decline::Deterministic(Reason::ResponseOverBudget),
+            Decline::Deterministic(Reason::HistoryNotInline),
+            Decline::Deterministic(Reason::HistoryNotValue),
+            Decline::Deterministic(Reason::HistoryOverBudget),
         ] {
             let label = decline.label();
             let _ = writeln!(out, "{METRIC}{{reason=\"{label}\"}} {}", counts.get(label).copied().unwrap_or(0));
@@ -289,36 +346,77 @@ mod tests {
         assert!(!skips(&payload, Limits::new(4096, Some(1024))));
         assert!(!skips(&payload, Limits::new(2048, Some(2048))));
         assert!(!skips(&payload, Limits::new(4096, Some(2048))));
-        for reason in [Reason::NotInline, Reason::NotValue] {
+        for reason in [Reason::NotInline, Reason::NotValue, Reason::HistoryNotInline, Reason::HistoryNotValue] {
             assert!(skips(&json!({MARK_KEY: mark(reason, limits)}), Limits::new(1 << 30, None)));
         }
         let response = json!({MARK_KEY: mark(Reason::ResponseOverBudget, limits)});
         assert!(skips(&response, limits));
         assert!(!skips(&response, Limits::new(4096, Some(1024))));
         assert!(!skips(&json!({}), limits));
+        let history = json!({MARK_KEY: mark(Reason::HistoryOverBudget, limits)});
+        assert!(skips(&history, limits));
+        assert!(!skips(&history, Limits::new(4096, Some(1024))));
         assert_eq!(view(&payload, limits), Some(json!({"eligible": false, "reason": "arguments_over_budget"})));
     }
 
     #[test]
     fn registration_names_the_first_unmet_condition() {
+        let activity = Phases { activity: true, workflow: false };
+        let both = Phases { activity: true, workflow: true };
+        let workflow_only = Phases { activity: false, workflow: true };
+        let off = Phases::default();
         let flags = json!([super::super::avro_json_egress::CAPABILITY, super::super::activity_deliveries::CAPABILITY, CAPABILITY]);
         let ok = json!({"capabilities": flags, "supported_workflow_types": []});
         let detail = |error: Option<RuntimeError>| match error {
             Some(RuntimeError::Protocol { response, .. }) => response["detail"].as_str().map(str::to_owned),
             _ => None,
         };
-        assert_eq!(detail(registration_refusal(true, false, &ok, &json!({}))), None);
-        assert_eq!(detail(registration_refusal(false, false, &ok, &json!({}))).as_deref(), Some("strict_switch_off"));
-        assert_eq!(detail(registration_refusal(true, true, &ok, &json!({}))).as_deref(), Some("identity_required"));
+        assert_eq!(detail(registration_refusal(activity, false, &ok, &json!({}))), None);
+        assert_eq!(detail(registration_refusal(off, false, &ok, &json!({}))).as_deref(), Some("strict_switch_off"));
+        assert_eq!(detail(registration_refusal(activity, true, &ok, &json!({}))).as_deref(), Some("identity_required"));
         let workflows = json!({"capabilities": flags, "supported_workflow_types": ["echo"]});
-        assert_eq!(detail(registration_refusal(true, false, &workflows, &json!({}))).as_deref(), Some("workflow_phase_reserved"));
+        assert_eq!(detail(registration_refusal(activity, false, &workflows, &json!({}))).as_deref(), Some("workflow_phase_reserved"));
         let missing = json!({"capabilities": [CAPABILITY], "supported_workflow_types": []});
-        assert_eq!(detail(registration_refusal(true, false, &missing, &json!({}))).as_deref(), Some("missing_capability"));
+        assert_eq!(detail(registration_refusal(activity, false, &missing, &json!({}))).as_deref(), Some("missing_capability"));
         let offers = json!({"capabilities": [super::super::avro_json_egress::CAPABILITY,
             super::super::activity_deliveries::CAPABILITY, CAPABILITY, "task_delivery_offers"], "supported_workflow_types": []});
-        assert_eq!(detail(registration_refusal(true, false, &offers, &json!({}))).as_deref(), Some("task_delivery_offers_unsupported"));
+        assert_eq!(detail(registration_refusal(activity, false, &offers, &json!({}))).as_deref(), Some("task_delivery_offers_unsupported"));
         let sessions = json!({"worker_sessions": {"supported": true}});
-        assert_eq!(detail(registration_refusal(true, false, &ok, &sessions)).as_deref(), Some("worker_sessions_unsupported"));
+        assert_eq!(detail(registration_refusal(activity, false, &ok, &sessions)).as_deref(), Some("worker_sessions_unsupported"));
+
+        // The workflow phase: the workflow-task response flag, and the
+        // activity phase only for a registration that also lists activities.
+        let workflow_flags = json!([super::super::avro_json_workflow_egress::CAPABILITY, CAPABILITY]);
+        let strict_workflow = json!({"capabilities": workflow_flags, "supported_workflow_types": ["echo"]});
+        assert_eq!(detail(registration_refusal(workflow_only, false, &strict_workflow, &json!({}))), None);
+        assert_eq!(detail(registration_refusal(both, false, &strict_workflow, &json!({}))), None);
+        assert_eq!(detail(registration_refusal(workflow_only, false, &ok, &json!({}))).as_deref(), Some("strict_switch_off"));
+        let without_flag = json!({"capabilities": [CAPABILITY], "supported_workflow_types": ["echo"]});
+        assert_eq!(detail(registration_refusal(both, false, &without_flag, &json!({}))).as_deref(), Some("missing_capability"));
+        let mixed = json!({"capabilities": workflow_flags, "supported_workflow_types": ["echo"], "supported_activity_types": ["act"]});
+        assert_eq!(detail(registration_refusal(workflow_only, false, &mixed, &json!({}))).as_deref(), Some("strict_switch_off"));
+        assert_eq!(detail(registration_refusal(both, false, &mixed, &json!({}))).as_deref(), Some("missing_capability"));
+        let mixed_flags = json!([super::super::avro_json_workflow_egress::CAPABILITY, super::super::avro_json_egress::CAPABILITY,
+            super::super::activity_deliveries::CAPABILITY, CAPABILITY]);
+        let mixed = json!({"capabilities": mixed_flags, "supported_workflow_types": ["echo"], "supported_activity_types": ["act"]});
+        assert_eq!(detail(registration_refusal(both, false, &mixed, &json!({}))), None);
+        let offers = json!({"capabilities": [super::super::avro_json_workflow_egress::CAPABILITY, CAPABILITY, "task_delivery_offers"],
+            "supported_workflow_types": ["echo"]});
+        assert_eq!(detail(registration_refusal(both, false, &offers, &json!({}))).as_deref(), Some("task_delivery_offers_unsupported"));
+    }
+
+    #[test]
+    fn confirmation_names_the_phases_this_server_serves() {
+        let workflows = json!({"supported_workflow_types": ["echo"]});
+        let activities = json!({"supported_workflow_types": []});
+        assert_eq!(confirmation(Phases { activity: true, workflow: false }, &activities),
+            json!({"capability": CAPABILITY, "version": 1, "phase": "activity"}));
+        assert_eq!(confirmation(Phases { activity: true, workflow: true }, &workflows),
+            json!({"capability": CAPABILITY, "version": 2, "phase": "workflow", "phases": ["activity", "workflow"]}));
+        assert_eq!(confirmation(Phases { activity: true, workflow: true }, &activities),
+            json!({"capability": CAPABILITY, "version": 2, "phase": "activity", "phases": ["activity", "workflow"]}));
+        assert_eq!(confirmation(Phases { activity: false, workflow: true }, &workflows),
+            json!({"capability": CAPABILITY, "version": 2, "phase": "workflow", "phases": ["workflow"]}));
     }
 
     #[test]

@@ -9,8 +9,8 @@ worker that cannot. **The server never sends a strict worker binary Avro.**
 It sends Avro JSON, or it sends nothing.
 
 This contract defines strict mode in two phases. Phase 1 covers activity-only
-workers. Phase 2, workflow workers, is reserved: it needs Avro JSON responses
-on every workflow-task surface first.
+workers. Phase 2 covers workflow workers, which read every workflow-task
+surface as Avro JSON.
 
 ## Capability and authority
 
@@ -19,8 +19,9 @@ A worker opts in with the flat registration capability
 for a registration only when all three gates hold, as for every other Avro
 JSON projection:
 
-1. **Server switch.** `DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED` is a
-   Native startup setting and defaults off. It accepts `true`, `false`, `1` or
+1. **Server switch.** `DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED` (phase 1)
+   is a Native startup setting and defaults off. Phase 2 has its own switch,
+   described [below](#phase-2-workflow-workers). It accepts `true`, `false`, `1` or
    `0`. Other values refuse startup. Turning it on also requires
    `DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED` and
    `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED`. Native refuses to start with
@@ -47,10 +48,10 @@ the unmet condition in `detail`:
 
 | `detail` | Condition |
 | --- | --- |
-| `strict_switch_off` | `DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED` is off. |
+| `strict_switch_off` | The switch of a phase the registration needs is off: phase 1 for a registration that lists activity types or no workflow types, phase 2 for one that lists workflow types. With both off, every strict registration gets this. |
 | `identity_required` | The `none` auth driver. |
-| `workflow_phase_reserved` | The registration lists workflow types. Phase 2 is not available. |
-| `missing_capability` | The flags omit `avro_json_activity_arguments_v1` or `activity_delivery_release_v1`. Strict delivery uses the provisional-delivery projection only. |
+| `workflow_phase_reserved` | The registration lists workflow types and phase 2 is off. |
+| `missing_capability` | The registration needs phase 1 and its flags omit `avro_json_activity_arguments_v1` or `activity_delivery_release_v1` (strict delivery uses the provisional-delivery projection only), or it lists workflow types and its flags omit `avro_json_workflow_task_responses_v1`. |
 | `task_delivery_offers_unsupported` | The flags include `task_delivery_offers`. Offer delivery sends binary. |
 | `worker_sessions_unsupported` | The manifest declares `worker_sessions` supported. Session-bound delivery has no Avro JSON projection. |
 
@@ -63,7 +64,11 @@ admits Avro JSON on every route an activity worker writes (`result`,
 
 An accepted strict registration reply carries the confirmation
 `"avro_json_strict": {"capability": "avro_json_strict_v1", "version": 1,
-"phase": "activity"}`.
+"phase": "activity"}`. With phase 2 on, the confirmation is version 2 and
+names the registration's phase and every phase the server serves:
+`{"capability": "avro_json_strict_v1", "version": 2, "phase": "workflow",
+"phases": ["activity", "workflow"]}`. `phase` is `workflow` when the
+registration lists workflow types, otherwise `activity`.
 
 **A strict client must not poll unless its registration reply carries this
 confirmation** with `capability` equal to `avro_json_strict_v1`. The reply's
@@ -204,16 +209,125 @@ may also send plain JSON heartbeat details, which are not a binary payload.
   delivery and stopping (the last client rule) covers a client that does
   not check.
 
-## Phase 2: workflow workers (reserved)
+## Phase 2: workflow workers
 
-A strict workflow worker would read history pages (start input, activity
-results, signal, update and child payloads, memo), query and update
-arguments, and would write workflow-task completions. Each surface needs its
-own Avro JSON response encoding and ingress gate first. Until then a strict
-registration that lists workflow types is refused with
-`workflow_phase_reserved`, and the name
-`DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED` is reserved for that phase.
-The [workflow-worker design](avro-json-workflow-workers.md) defines
-those gates and the constraints phase 2 keeps. Version 1 of `avro_json_strict_v1` covers activity workers only. Phase 2 will
-extend the same capability with a new version, so a worker can tell which
-phases the server supports from the registration reply.
+`DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED` serves a strict registration
+that lists workflow types. It defaults off and accepts `true`, `false`, `1` or
+`0`. Native refuses to start with it on unless
+`DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED` admits Avro JSON on every
+workflow-worker write and `DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED`
+projects every workflow-task response. The
+[workflow-task response contract](avro-json-workflow-task-responses.md) and the
+[workflow-worker input admission](avro-json-ingress.md#workflow-worker-input-admission)
+define those encodings. Phase 2 replaces their binary fallback for a strict
+registration only.
+
+A phase 2 registration carries `avro_json_strict_v1` and
+`avro_json_workflow_task_responses_v1`. If it also lists activity types, it
+needs phase 1 and that phase's flags too. It is confirmed with version 2 and
+`phase: "workflow"`, and the phase 1 client rule applies unchanged: do not
+poll without the confirmation.
+
+### Admission
+
+Every workflow, update-validation and query poll from a phase 2 registration
+is admitted before any claim:
+
+- With phase 2 off: `409 avro_json_strict_unavailable`, `detail:
+  "strict_switch_off"`.
+- Without a `registration_token`: `422
+  avro_json_strict_registration_token_required`.
+- With a token that is not the registration's active one: `409`, as for any
+  stale registration.
+
+History, completion and continuation requests carry the same token, as in the
+workflow-task response contract.
+
+### Checked at claim
+
+A workflow task is checked when it is claimed for a strict worker, before the
+lease is returned. The check reads the run's history through the task's last
+history sequence, page by page, and asks of every payload in it whether it
+converts to Avro JSON within the inline bound. A strict worker therefore never
+holds a lease whose later history page it cannot read. The server remembers,
+per run and per set of bounds, the highest history sequence already checked,
+so a later claim on the same run reads only the new events. That record is
+held in memory: after a restart the first claim on a run checks its whole
+history again.
+
+Query and update-validation tasks are checked the same way at claim, with
+their own arguments added. A history check that fails deterministically marks
+the workflow task:
+
+| `reason` | Cause |
+| --- | --- |
+| `history_not_inline` | A history payload is an external payload reference or another non-inline envelope. |
+| `history_not_value` | A history payload is not a complete inline Value, for example a protected frame. |
+| `history_over_budget` | A history payload, or one history event, exceeds the inline bound or the history page budget. |
+| `arguments_not_inline`, `arguments_not_value`, `arguments_over_budget` | The same causes in a query's or update's arguments. |
+| `response_over_budget` | The poll answer, shortened to its smallest first page, still exceeds `DW_MAX_PAYLOAD_BYTES`. |
+
+### Declining
+
+- **Deterministic, at claim.** The workflow task is marked strict-ineligible
+  with its `reason`, its sticky binding is cleared, and the claim moves on to
+  the next task. Nothing is leased and no attempt is spent. Later strict
+  claims skip it. It stays ready for any binary-capable workflow worker on the
+  queue, which claims it as its next ordinary attempt. Budget marks lapse
+  when an operator raises the bounds, as in phase 1.
+- **Queries and update validations** that fail the check are skipped and
+  counted, with no mark: each is short-lived and is answered by a
+  binary-capable worker or ends at its own deadline, which is its ordinary
+  outcome with no worker to serve it.
+- **After the claim.** If the leased answer cannot be projected (codec
+  contention, a registration replaced during encoding, or a response over
+  budget), the lease is returned with its attempt count restored and no lost
+  lease counted. A deterministic reason also marks the task.
+- **The poll stays open.** As in phase 1, a declined strict poll claims again,
+  skipping marked tasks, until it delivers a task or its own wait ends, and
+  waits briefly after a transient decline. Nothing in any answer is binary.
+
+### Other surfaces
+
+- **History pages.** A strict worker's `…/history` page is shortened to fit,
+  as for any opted-in worker. If it still cannot be projected, the request is
+  refused with `503 avro_json_strict_unavailable` (`detail:
+  "projection_unavailable"`) and the worker retries the page. The claim-time
+  check makes this a transient condition.
+- **Completions.** The completion commits first. If its carried
+  `workflow_poll` answer cannot be projected, that task is returned as above
+  and the reply is sent without `workflow_poll`; the worker polls as usual.
+- **Continuation v1 history.** A history that cannot be projected answers
+  `{"continuation": {"version": 1, "eligible": false, "reason":
+  "avro_json_projection"}}`, and the worker resumes through an ordinary poll.
+- **Continuation v2.** If the resumed run's workflow task was marked by the
+  carried claim, the continuation declines with reason `avro_json_projection`
+  inside its write transaction, and the activity result is recorded as usual.
+- **Offers and sessions** are refused at registration, as in phase 1.
+
+### Visibility
+
+- **Describe.** `GET /api/workflows/{id}/runs/{runId}` carries
+  `"avro_json_strict": {"workflow_task": {"eligible": false, "reason": "…",
+  "task_id": "…"}}` for a marked ready workflow task.
+- **Task-queue diagnostics.** `GET /api/task-queues/{name}` adds
+  `ineligible_ready_workflow_tasks` and counts their reasons with the activity
+  reasons.
+- **Metric.** `dw_avro_json_strict_declines_total{reason}` counts every phase
+  2 decline, including skipped queries and update validations. It is shown
+  when either phase's switch is on.
+
+### Writes
+
+A strict workflow worker writes Avro JSON through the
+[workflow-worker input admission](avro-json-ingress.md#workflow-worker-input-admission).
+Stored rows, receipts and history stay binary.
+
+### Rollback
+
+Restart with `DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED` off on the same
+rows. A stored phase 2 registration's polls are refused with
+`strict_switch_off` before any claim. Marks stay on their tasks and are
+ignored, so binary workers claim every task as before. A new phase 2
+registration is refused with `workflow_phase_reserved`, or `strict_switch_off`
+when phase 1 is also off.

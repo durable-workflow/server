@@ -1532,6 +1532,27 @@ where
             let Some(projection) = self.query_replay_projection(tx, &task, &worker, reader).await? else {
                 continue;
             };
+            // Server #1598 (W3): a strict worker is offered only a query whose
+            // history and arguments it can read as Avro JSON. Another worker
+            // answers the rest; a query only strict workers could answer
+            // ends at its own deadline.
+            match self.strict_workflow_claim(Some(&capabilities)) {
+                Err(()) => continue,
+                Ok(Some(_)) => {
+                    let through = task["last_history_sequence"].as_i64().unwrap_or(0);
+                    let decline = match self.strict_history_reason(&mut **tx, run_id, through).await? {
+                        Some(decline) => Some(decline),
+                        None => self.strict_arguments_reason(json!({"arguments": task["query_arguments"]})).await,
+                    };
+                    if let Some(decline) = decline {
+                        if let Some(config) = &self.strict_workflow {
+                            config.declines().record(decline);
+                        }
+                        continue;
+                    }
+                }
+                Ok(None) => {}
+            }
             if self.query_has_live_lease(&mut **tx, &task, config).await? {
                 let existing_owner = task["lease_owner"].as_str().unwrap_or("");
                 // A live lease belongs to the poll request that claimed it. As in
@@ -1872,6 +1893,33 @@ where
         self.query_outcome(task_id, &body, failed, config, true, protected_result)
             .await?
             .ok_or_else(|| refuse(StatusCode::SERVICE_UNAVAILABLE, "query_outcome_unavailable"))
+    }
+
+    /// Server #1598 (W3): returns a strict worker's query lease that could
+    /// not be projected: pending again with no attempt spent. `false` when
+    /// the lease is no longer this one.
+    pub(super) async fn release_strict_query(&self, task_id: &str, owner: &str, attempt: i64) -> Result<bool> {
+        let cache_key = key(task_id)?;
+        let mut tx = self.begin().await?;
+        let Some(row) = Self::query(DB::QUERY_CACHE_GET).bind(&cache_key).fetch_optional(&mut *tx).await? else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        let mut task = Self::cached_query(&row, task_id, self.namespace.as_ref())?;
+        if task["status"] != "leased" || task["lease_owner"] != owner || task["query_task_attempt"] != attempt {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let fields = task.as_object_mut().expect("native query task");
+        fields.insert("status".into(), json!("pending"));
+        fields.insert("query_task_attempt".into(), json!(attempt.saturating_sub(1)));
+        for field in ["lease_owner", "lease_expires_at", "registration_incarnation", "poll_request_id"] {
+            fields.shift_remove(field);
+        }
+        Self::put_query(&mut tx, &cache_key, &task, authority::expiration(&task)?).await?;
+        tx.commit().await?;
+        self.wake.notify_waiters();
+        Ok(true)
     }
 
     pub(super) async fn release_unsupported_query_patch(

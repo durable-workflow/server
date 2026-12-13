@@ -2065,7 +2065,8 @@ Native Server 3.55.0 and later can serve an activity worker that has no binary
 Avro decoder. The worker registers with the capability `avro_json_strict_v1`
 alongside `avro_json_activity_arguments_v1` and
 `activity_delivery_release_v1`, lists no workflow types, and carries its
-`registration_token` on every activity poll. The server never sends that
+`registration_token` on every activity poll. Workflow workers are covered
+[below](#strict-avro-json-workflow-workers). The server never sends that
 worker binary Avro: each poll returns the task with Avro JSON `arguments`, or
 an ordinary empty answer. This option is off by default. Set
 `DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED=true`, together with
@@ -2076,7 +2077,8 @@ with the strict switch on and either of the others off.
 A registration the server cannot serve this way is refused with
 `409 avro_json_strict_unavailable` and a `detail` naming the reason. An
 accepted one is confirmed by `"avro_json_strict": {"capability":
-"avro_json_strict_v1", "version": 1, "phase": "activity"}` in the reply. A
+"avro_json_strict_v1", "version": 1, "phase": "activity"}` in the reply
+(version 2, adding `phases`, when strict workflow workers are also on). A
 strict worker must not poll without that confirmation; the reply's
 `capabilities` list echoes stored flags on any server and is not one. A task
 whose arguments cannot be sent as Avro JSON (an external payload, a non-Value
@@ -2094,6 +2096,37 @@ the response past `DW_MAX_PAYLOAD_BYTES`. Strict mode never fails a task. Keep
 at least one binary-capable worker on any queue where arguments may exceed the
 limits. The [strict-mode contract](contracts/avro-json-strict-mode.md) defines
 the refusals, the client rules and rollback.
+
+#### Strict Avro JSON workflow workers
+
+Native Server 3.55.0 and later can also serve a workflow worker that has no
+binary Avro decoder. This option is off by default. Set
+`DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED=true`, together with
+`DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED=true` and
+`DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED=true`; Native refuses to start
+with the strict switch on and either of the others off.
+
+The worker registers `avro_json_strict_v1` with
+`avro_json_workflow_task_responses_v1`, lists its workflow types, and sends its
+`registration_token` on every poll, history, continuation and completion
+request. An accepted registration is confirmed with `"avro_json_strict":
+{"capability": "avro_json_strict_v1", "version": 2, "phase": "workflow",
+"phases": […]}`. A strict worker must not poll without it.
+
+Every workflow, update-validation and query task it receives is Avro JSON, or
+nothing. When a workflow task is claimed for it, the server first checks that
+every payload in the run's history converts. A run whose history holds an
+external payload, a protected or other non-Value frame, or an event over the
+bounds is marked strict-ineligible (`history_not_inline`, `history_not_value`
+or `history_over_budget`) and left ready for a binary-capable workflow worker
+on the queue, with no attempt spent. Queries and update validations it cannot
+read are left to other workers. A task whose first response cannot fit is
+returned with no attempt spent and marked `response_over_budget`. Marked tasks
+are shown as `avro_json_strict` on the run's description and the task-queue
+description, and counted by `dw_avro_json_strict_declines_total{reason}`.
+Strict mode never fails a task: keep at least one binary-capable workflow
+worker on any queue where history may hold such payloads. See
+[strict-mode phase 2](contracts/avro-json-strict-mode.md#phase-2-workflow-workers).
 
 A worker that negotiated Native's activity delivery admission can receive
 `admission_required: true` on an ordinary remote activity poll. Admit the
@@ -3320,6 +3353,7 @@ replace every Server process that uses it.
 | `DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED` | `false` | Accept an Avro JSON envelope in every payload member a workflow worker writes: workflow-task completion and checkpoint commands, the activity continuation's result and commands, and the query completion's `result_envelope`. Advertise `capabilities.avro_json_workflow_worker_input_v1` in cluster discovery. Stored payloads stay binary. Independent of the other Avro JSON switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON workflow-worker input](#avro-json-workflow-worker-input). |
 | `DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED` | `false` | Send every payload of a workflow-task response as Avro JSON to a worker that registered `avro_json_workflow_task_responses_v1` and sends its `registration_token`, falling back to binary for the whole response on any authority, payload or bound mismatch. History pages over the response bound are shortened instead. Requires `DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED`. Accepts `true`, `false`, `1` or `0`; other values, or `true` without workflow-worker input, refuse startup. See [Avro JSON workflow-task responses](#avro-json-workflow-task-responses). |
 | `DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED` | `false` | Serve activity workers registered with `avro_json_strict_v1` without ever sending them binary Avro. Requires `DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED` and `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED`. Accepts `true`, `false`, `1` or `0`; other values, or the switch on without both of those, refuse startup. See [Strict Avro JSON activity workers](#strict-avro-json-activity-workers). |
+| `DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED` | `false` | Serve workflow workers registered with `avro_json_strict_v1` and `avro_json_workflow_task_responses_v1` without ever sending them binary Avro; tasks they cannot read are marked and left to binary-capable workers. Requires `DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED` and `DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED`. Accepts `true`, `false`, `1` or `0`; other values, or the switch on without both of those, refuse startup. See [Strict Avro JSON workflow workers](#strict-avro-json-workflow-workers). |
 | `DW_EXTERNAL_PAYLOAD_COMPLETION_MAX_BYTES` | (unset) | Distinct bytes permitted across immutable upload slots in one leased completion; defaults to `DW_EXTERNAL_PAYLOAD_MAX_BYTES`. |
 | `DW_BIND_ADDRESS` | `127.0.0.1:8080` (the native image sets `0.0.0.0:8080`) | Address and port the native HTTP server listens on. |
 | `DW_WORKFLOW_TURN_ENROLLMENT` | `false` | Admit new runs using logical workflow turns and let operators stage and activate workflow patches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [staged workflow patches](native-crate.md#staged-workflow-patches). |
