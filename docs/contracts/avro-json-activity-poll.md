@@ -20,9 +20,18 @@ be enforced.
   "avro_json_activity_arguments_v1": {
     "supported": true,
     "version": 1
+  },
+  "avro_json_activity_arguments_v2": {
+    "supported": true,
+    "version": 2
   }
 }
 ```
+
+Both members name the same projection. Version 2, since
+[#1794](https://github.com/durable-workflow/server/issues/1794), is the
+promise that maps arrive in their stored order ([map order](#map-order)).
+Version 1 stays advertised for workers that already list it.
 
 A discovery-driven worker treats an absent or malformed member, a value of
 `supported` other than literal `true`, or an unknown version as unavailable.
@@ -43,9 +52,11 @@ is withdrawn.
 ## Worker registration and polling
 
 A worker that supports both argument encodings includes
-`avro_json_activity_arguments_v1` and `activity_delivery_release_v1` in the
-flat `capabilities` array in `POST /api/worker/register`. The first flag
-requests the alternate argument representation. The second requests the
+`avro_json_activity_arguments_v2` (or `avro_json_activity_arguments_v1`) and
+`activity_delivery_release_v1` in the flat `capabilities` array in
+`POST /api/worker/register`. The first flag requests the alternate argument
+representation; either version grants the same projection. List version 2
+only when its descriptor is advertised. The second requests the
 existing provisional delivery and admission contract. Use the
 `registration_token` from that registration in the JSON body of
 `POST /api/worker/activity-tasks/poll`, with the same worker identity, queue,
@@ -103,6 +114,18 @@ their existing representations. Protected frames and external references
 remain opaque. Activity arguments in storage and poll receipts remain binary.
 History, export, replay, and request payload admission keep their existing
 contracts. The profile grants no Avro JSON ingress.
+
+## Map order
+
+Each map's members are written in the order of the stored binary's entries,
+at every depth. The arguments are stored as the workflow worker wrote them,
+in binary or Avro JSON ([ingress map order](avro-json-ingress.md#map-order)),
+so an activity sees the order its caller wrote. Converting the members back
+to binary in the order received gives the stored bytes. A repeated stored key
+is read at its first position with its last value.
+
+Native has written stored order since this projection shipped. Version 2
+records the promise.
 
 ## Bounds and binary fallback
 

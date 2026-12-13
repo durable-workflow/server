@@ -62,19 +62,24 @@ impl ValueCodec {
     /// Encodes a value with its map entries in the order given, under the
     /// public single-object header.
     pub fn encode_ordered_value(&self, value: &OrderedValue) -> Result<String, CodecError> {
-        // Written directly in the protocol Value's Avro binary layout: a deep
-        // value costs one small frame per level, where Apache's datum writer
-        // over the binding schema needs far more stack than a 511-level
-        // request leaves.
-        let mut bytes = Vec::with_capacity(64);
-        bytes.extend_from_slice(&MARKER);
-        bytes.extend_from_slice(&VALUE_FINGERPRINT);
-        write_value(value, &mut bytes)?;
-        // The layout is checked against Apache's writer and PHP's published
-        // bytes in tests; reading it back here would cost a deep value more
-        // stack than writing it.
-        Ok(STANDARD.encode(bytes))
+        Ok(STANDARD.encode(ordered_frame(value)?))
     }
+}
+
+/// A protocol Value frame with every map's entries in the order given.
+pub(super) fn ordered_frame(value: &OrderedValue) -> Result<Vec<u8>, CodecError> {
+    // Written directly in the protocol Value's Avro binary layout: a deep
+    // value costs one small frame per level, where Apache's datum writer
+    // over the binding schema needs far more stack than a 511-level
+    // request leaves.
+    let mut bytes = Vec::with_capacity(64);
+    bytes.extend_from_slice(&MARKER);
+    bytes.extend_from_slice(&VALUE_FINGERPRINT);
+    write_value(value, &mut bytes)?;
+    // The layout is checked against Apache's writer and PHP's published
+    // bytes in tests; reading it back here would cost a deep value more
+    // stack than writing it.
+    Ok(bytes)
 }
 
 /// Avro's zig-zag variable-length long.

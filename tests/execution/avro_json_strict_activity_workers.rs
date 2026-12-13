@@ -10,6 +10,8 @@ use durable_workflow_server::runtime::StructuralLimits;
 
 const STRICT: &str = "avro_json_strict_v1";
 const ARGUMENTS: &str = "avro_json_activity_arguments_v1";
+/// Server #1794: the same projection, named for its map-order promise.
+const ARGUMENTS_V2: &str = "avro_json_activity_arguments_v2";
 const DELIVERY: &str = "activity_delivery_release_v1";
 const WORKFLOW: &str = "strict-activities";
 /// Small enough for the binary to fit, too small for the Avro JSON of the
@@ -112,6 +114,12 @@ async fn strict_activity_workers_never_receive_binary_and_roll_back_on_the_same_
     drop(anonymous);
     assert_eq!(table_counts(&database).await, empty);
 
+    // The version 2 projection flag serves a strict worker as version 1 does.
+    // The registration below replaces this one.
+    let (status, registered) = worker(&app, "/api/worker/register",
+        strict_registration(json!([DELIVERY, ARGUMENTS_V2, STRICT]), json!([]))).await;
+    assert_eq!(status, StatusCode::CREATED, "{registered}");
+    assert_eq!(registered["avro_json_strict"], json!({"capability": STRICT, "version": 1, "phase": "activity"}));
     let (status, registered) = worker(&app, "/api/worker/register", strict_registration(flags.clone(), json!([]))).await;
     assert_eq!(status, StatusCode::CREATED, "{registered}");
     // The confirmation names the accepted capability. The `capabilities`

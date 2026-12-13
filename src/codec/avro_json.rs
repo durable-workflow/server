@@ -1,12 +1,13 @@
 //! Bounded Avro JSON reader for the compiled protocol Value schema.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::HashSet;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 use super::{
-    Value, ValueCodec, ordered,
+    OrderedValue as Value, ValueCodec,
     validation::{INLINE_V1_MAX_DEPTH, INLINE_V1_MAX_VALUES},
+    wire_order,
 };
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -34,7 +35,9 @@ pub enum AvroJsonError {
 }
 
 impl ValueCodec {
-    /// Transcodes a raw Avro JSON Value datum to a canonical base64 Avro single-object blob.
+    /// Transcodes a raw Avro JSON Value datum to a base64 Avro single-object blob.
+    /// Each map's entries are written in the order its JSON members were sent
+    /// (Server #1794), so the stored order is the writer's in either encoding.
     /// The caller supplies the ordinary payload byte limit for both input and output.
     pub fn transcode_avro_json(
         &self,
@@ -53,9 +56,9 @@ impl ValueCodec {
             return Err(AvroJsonError::InvalidDatum);
         }
 
-        // The ordered writer emits map members in decoded UTF-8 key order. Check the
-        // padded size before allocating the base64 string.
-        let binary = ordered::encode(&value).map_err(|_| AvroJsonError::Encode)?;
+        // Map entries keep their member order. Check the padded size before
+        // allocating the base64 string.
+        let binary = wire_order::ordered_frame(&value).map_err(|_| AvroJsonError::Encode)?;
         match base64::encoded_len(binary.len(), true) {
             Some(size) if size <= max_payload_bytes => Ok(STANDARD.encode(binary)),
             _ => Err(AvroJsonError::OutputSize),
@@ -167,16 +170,19 @@ impl<'a> Reader<'a> {
         Ok(items)
     }
 
-    fn map(&mut self, depth: usize) -> Result<BTreeMap<String, Value>, AvroJsonError> {
+    /// Map entries in member order. A repeated key is refused.
+    fn map(&mut self, depth: usize) -> Result<Vec<(String, Value)>, AvroJsonError> {
         self.expect(b'{')?;
-        let mut entries = BTreeMap::new();
+        let mut entries = Vec::new();
+        let mut keys = HashSet::new();
         if !self.take(b'}') {
             loop {
-                let Entry::Vacant(entry) = entries.entry(self.string()?) else {
+                let key = self.string()?;
+                if !keys.insert(key.clone()) {
                     return Err(AvroJsonError::DuplicateMapKey);
-                };
+                }
                 self.expect(b':')?;
-                entry.insert(self.value(depth)?);
+                entries.push((key, self.value(depth)?));
                 if self.take(b'}') {
                     break;
                 }
@@ -286,35 +292,30 @@ mod tests {
     const PAYLOAD_LIMIT: usize = 2 * 1024 * 1024;
     const NULL: &str = r#"{"value":null}"#;
 
-    #[test]
-    fn shared_value_vectors_match_the_published_php_binary_writer() {
-        #[derive(serde::Deserialize)]
-        struct Fixture {
-            valid: Vec<Valid>,
-            invalid: Vec<Invalid>,
-        }
-        #[derive(serde::Deserialize)]
-        struct Valid {
-            id: String,
-            avro_json: String,
-            wire_base64: String,
-        }
-        #[derive(serde::Deserialize)]
-        struct Invalid {
-            id: String,
-            avro_json: String,
-            error: String,
-        }
-        let fixture: Fixture = serde_json::from_str(include_str!(
-            "../../tests/Fixtures/Codec/avro-json-value-v1.json"
-        ))
-        .unwrap();
-        let codec = ValueCodec::new().unwrap();
-        for case in fixture.valid {
-            let actual = codec.transcode_avro_json(case.avro_json.as_bytes(), PAYLOAD_LIMIT);
-            assert_eq!(actual, Ok(case.wire_base64), "{}", case.id);
-        }
-        for case in fixture.invalid {
+    #[derive(serde::Deserialize)]
+    struct Fixture {
+        valid: Vec<Valid>,
+        invalid: Vec<Invalid>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Valid {
+        id: String,
+        avro_json: String,
+        wire_base64: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Invalid {
+        id: String,
+        avro_json: String,
+        error: String,
+    }
+
+    fn fixture(text: &str) -> Fixture {
+        serde_json::from_str(text).unwrap()
+    }
+
+    fn assert_refusals(codec: &ValueCodec, fixture: &Fixture) {
+        for case in &fixture.invalid {
             let expected = match case.error.as_str() {
                 "invalid_datum" => AvroJsonError::InvalidDatum,
                 "duplicate_map_key" => AvroJsonError::DuplicateMapKey,
@@ -326,6 +327,65 @@ mod tests {
             let actual = codec.transcode_avro_json(case.avro_json.as_bytes(), PAYLOAD_LIMIT);
             assert_eq!(actual, Err(expected), "{}", case.id);
         }
+    }
+
+    /// The v2 vectors (Server #1794) pin the bytes: every map is written in
+    /// the order of its JSON members.
+    #[test]
+    fn shared_value_vectors_match_the_member_order_binary_writer() {
+        let fixture = fixture(include_str!("../../tests/Fixtures/Codec/avro-json-value-v2.json"));
+        let codec = ValueCodec::new().unwrap();
+        for case in &fixture.valid {
+            let actual = codec.transcode_avro_json(case.avro_json.as_bytes(), PAYLOAD_LIMIT);
+            assert_eq!(actual.as_ref(), Ok(&case.wire_base64), "{}", case.id);
+        }
+        assert_refusals(&codec, &fixture);
+    }
+
+    /// The v1 vectors pinned UTF-8 key order. Their values still hold: each
+    /// conversion decodes to the value of the v1 bytes, and only a map whose
+    /// members were not already in key order has other bytes.
+    #[test]
+    fn v1_vectors_keep_their_values() {
+        let fixture = fixture(include_str!("../../tests/Fixtures/Codec/avro-json-value-v1.json"));
+        let codec = ValueCodec::new().unwrap();
+        let mut reordered = Vec::new();
+        for case in &fixture.valid {
+            let actual = codec.transcode_avro_json(case.avro_json.as_bytes(), PAYLOAD_LIMIT).unwrap();
+            assert_eq!(codec.decode(&actual).unwrap(), codec.decode(&case.wire_base64).unwrap(), "{}", case.id);
+            if actual != case.wire_base64 {
+                reordered.push(case.id.as_str());
+            }
+        }
+        assert_eq!(reordered, ["nested-map-reversed"]);
+        assert_refusals(&codec, &fixture);
+    }
+
+    /// Server #1794: the stored order is the writer's. A map's members keep
+    /// their order at every depth, and a projection of the stored bytes
+    /// converts back to the same bytes.
+    #[test]
+    fn map_members_keep_their_order_at_every_depth() {
+        let codec = ValueCodec::new().unwrap();
+        let long = |n: i64| format!(r#"{{"value":{{"durable_workflow.protocol.LongValue":{{"long":{n}}}}}}}"#);
+        let map = |body: String| format!(r#"{{"value":{{"durable_workflow.protocol.MapValue":{{"entries":{{{body}}}}}}}}}"#);
+        let inner = map(format!(r#""z":{},"m":{},"a":{}"#, long(1), long(2), long(3)));
+        let datum = format!(r#"{{"value":{{"durable_workflow.protocol.ArrayValue":{{"items":[{}]}}}}}}"#,
+            map(format!(r#""b":{inner},"a":{}"#, long(4))));
+        let blob = codec.transcode_avro_json(datum.as_bytes(), PAYLOAD_LIMIT).unwrap();
+        let ordered = |entries: Vec<(&str, Value)>| Value::Map(entries.into_iter().map(|(key, value)| (key.to_owned(), value)).collect());
+        let expected = Value::Array(vec![ordered(vec![
+            ("b", ordered(vec![("z", Value::Long(1)), ("m", Value::Long(2)), ("a", Value::Long(3))])),
+            ("a", Value::Long(4)),
+        ])]);
+        assert_eq!(codec.decode_ordered(&blob).unwrap(), expected);
+        assert_eq!(blob, codec.encode_ordered_value(&expected).unwrap());
+        // The same members in another order are other bytes of the same value.
+        let sorted = format!(r#"{{"value":{{"durable_workflow.protocol.ArrayValue":{{"items":[{}]}}}}}}"#,
+            map(format!(r#""a":{},"b":{}"#, long(4), map(format!(r#""a":{},"m":{},"z":{}"#, long(3), long(2), long(1))))));
+        let other = codec.transcode_avro_json(sorted.as_bytes(), PAYLOAD_LIMIT).unwrap();
+        assert_ne!(other, blob);
+        assert_eq!(codec.decode(&other).unwrap(), codec.decode(&blob).unwrap());
     }
 
     #[test]

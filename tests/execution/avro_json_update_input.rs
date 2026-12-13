@@ -2,7 +2,8 @@
 //! on both update routes, current-run and selected-run, under one switch. It
 //! defaults off, refuses anonymous, unkeyed, malformed and repeated-member
 //! requests before any write, keeps the typed-intent retry rule in both
-//! encodings, stores canonical binary and rolls back on the same rows.
+//! encodings, stores binary in the caller's map order (Server #1794) and rolls
+//! back on the same rows.
 //! Cluster discovery advertises its own member only while it is on and
 //! authentication is enforced. No signal switch widens to the update routes,
 //! and the update switch does not widen to a signal route.
@@ -168,6 +169,12 @@ async fn avro_json_update_input_is_default_off_and_rolls_back_on_the_same_rows()
         .unwrap()
         .transcode_avro_json(forward.as_bytes(), 32 * 1024)
         .unwrap();
+    // Server #1794: the reversed members keep their order in the stored bytes.
+    let reversed = ValueCodec::new()
+        .unwrap()
+        .transcode_avro_json(reverse.as_bytes(), 32 * 1024)
+        .unwrap();
+    assert_ne!(reversed, canonical);
 
     // Unset: the ordinary parser refuses the envelope on both routes and
     // nothing is written. No signal switch widens to the update routes.
@@ -226,7 +233,7 @@ async fn avro_json_update_input_is_default_off_and_rolls_back_on_the_same_rows()
     assert_refused(&historical, StatusCode::CONFLICT, "historical_run_command_rejected", "historical run");
     assert_eq!(table_counts(&database).await, empty);
 
-    // Admitted on each route: canonical binary is stored.
+    // Admitted on each route: the binary in the caller's map order is stored.
     let first = post(&app, &current(), body(Some(KEY), &avro_json(&forward))).await;
     assert_eq!(first.0, StatusCode::ACCEPTED, "{}", first.1);
     assert_eq!(first.1["retained"], false, "{}", first.1);
@@ -239,7 +246,8 @@ async fn avro_json_update_input_is_default_off_and_rolls_back_on_the_same_rows()
     // typed intent as the Avro JSON one on the same route.
     let binary_first = post(&app, &current(), binary("binary-key", &canonical)).await;
     assert_eq!(binary_first.0, StatusCode::ACCEPTED, "{}", binary_first.1);
-    let stored = vec![("avro".to_owned(), canonical.clone()); 3];
+    let stored = vec![("avro".to_owned(), canonical.clone()), ("avro".to_owned(), reversed.clone()),
+        ("avro".to_owned(), canonical.clone())];
     assert_eq!(stored_updates(&database).await, stored);
     let intents = update_intents(&database).await;
     let digest = |answer: &Value| intents.iter().find(|(id, _)| answer["command_id"] == json!(id))
@@ -249,7 +257,8 @@ async fn avro_json_update_input_is_default_off_and_rolls_back_on_the_same_rows()
     assert_ne!(digest(&first), digest(&on_run), "the selected run is part of the intent: {intents:?}");
     let admitted = table_counts(&database).await;
 
-    // Typed intent decides retries, in either encoding and member order.
+    // Typed intent decides retries, in either encoding and member order. A
+    // retry keeps the first request's stored bytes.
     assert_retained(&post(&app, &current(), body(Some(KEY), &avro_json(&reverse))).await, &first, "reordered map");
     assert_retained(&post(&app, &current(), binary(KEY, &canonical)).await, &first, "canonical binary");
     assert_retained(&post(&app, &current(), body(Some("binary-key"), &avro_json(&forward))).await,

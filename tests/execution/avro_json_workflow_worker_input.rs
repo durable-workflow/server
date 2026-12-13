@@ -8,10 +8,12 @@
 //!
 //! It defaults off and refuses the `none` driver before any conversion. One
 //! run is driven twice through every member, once in Avro JSON and once in
-//! binary, and the two store the same payload bytes. Malformed, oversized
+//! binary with every map written in the same order, and the two store the
+//! same payload bytes: the writer's map order (Server #1794). Malformed, oversized
 //! and repeated-member input is refused with no write, request digests are
 //! taken after conversion, and the switch rolls back on the same rows.
 use super::*;
+use durable_workflow_server::codec::OrderedValue;
 use std::collections::BTreeMap;
 
 const CAPABILITY: &str = "avro_json_workflow_worker_input_v1";
@@ -34,7 +36,7 @@ impl Mode {
 }
 
 /// The Avro JSON datum for a value. `reverse` writes every map's entries in
-/// reverse key order, which must convert to the same canonical bytes.
+/// reverse key order, which the conversion keeps.
 fn datum(value: &Payload, reverse: bool) -> Value {
     let branch = |name: &str, field: &str, inner: Value| {
         json!({"value": {format!("durable_workflow.protocol.{name}"): {field: inner}}})
@@ -58,16 +60,31 @@ fn datum(value: &Payload, reverse: bool) -> Value {
     }
 }
 
-/// The canonical binary blob of a value, through the Avro JSON conversion.
-fn canonical(value: &Payload) -> String {
-    ValueCodec::new().unwrap().transcode_avro_json(datum(value, false).to_string().as_bytes(), 2 * 1024 * 1024).unwrap()
+/// A value with every map's entries in reverse key order.
+fn reversed(value: &Payload) -> OrderedValue {
+    match value {
+        Payload::Null => OrderedValue::Null,
+        Payload::Boolean(flag) => OrderedValue::Boolean(*flag),
+        Payload::Long(number) => OrderedValue::Long(*number),
+        Payload::Double(number) => OrderedValue::Double(*number),
+        Payload::Bytes(bytes) => OrderedValue::Bytes(bytes.clone()),
+        Payload::String(text) => OrderedValue::String(text.clone()),
+        Payload::Array(items) => OrderedValue::Array(items.iter().map(reversed).collect()),
+        Payload::Map(entries) => OrderedValue::Map(entries.iter().rev().map(|(key, item)| (key.clone(), reversed(item))).collect()),
+    }
+}
+
+/// The binary blob a binary worker writes with its maps in reverse key
+/// order, the order the Avro JSON worker sends its members in.
+fn stored(value: &Payload) -> String {
+    ValueCodec::new().unwrap().encode_ordered_value(&reversed(value)).unwrap()
 }
 
 /// A payload member in the mode's encoding.
 fn payload(mode: Mode, value: &Payload) -> Value {
     match mode {
         Mode::Json => json!({"codec": "avro-json", "value": datum(value, true)}),
-        Mode::Binary => json!({"codec": "avro", "blob": canonical(value)}),
+        Mode::Binary => json!({"codec": "avro", "blob": stored(value)}),
     }
 }
 
@@ -269,7 +286,7 @@ async fn scenario(app: &Router, mode: Mode) -> (Vec<Stored>, Value) {
     assert_eq!(status, StatusCode::OK, "{done}");
     assert_eq!(done["continuation"]["outcome"], "accepted", "{done}");
     // The receipt's digest is taken after conversion: an exact resend in
-    // the same encoding, and one carrying the same canonical bytes in the
+    // the same encoding, and one carrying the same bytes in the
     // other encoding, both return the committed decision.
     let (status, retry) = post(app, &path, body.clone()).await;
     assert_eq!((status, &retry["recorded"], &retry["continuation"]), (StatusCode::OK, &json!(false), &done["continuation"]), "{retry}");
@@ -302,7 +319,8 @@ async fn scenario(app: &Router, mode: Mode) -> (Vec<Stored>, Value) {
     complete(app, &task, json!([{"type":"complete_update","update_id":update["update_id"],
         "result":payload(mode, &value("update-result"))}])).await;
 
-    // A query: its result envelope reaches the caller as canonical binary.
+    // A query: its result envelope reaches the caller as binary, in the
+    // writer's map order.
     let query_path = format!("/api/workflows/{main}/runs/{}/query/state", main_run["run_id"].as_str().unwrap());
     let waiting = {
         let app = app.clone();
@@ -323,7 +341,7 @@ async fn scenario(app: &Router, mode: Mode) -> (Vec<Stored>, Value) {
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, answer) = waiting.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{answer}");
-    assert_eq!(answer["result_envelope"], json!({"codec":"avro","blob":canonical(&value("query-result"))}), "{answer}");
+    assert_eq!(answer["result_envelope"], json!({"codec":"avro","blob":stored(&value("query-result"))}), "{answer}");
 
     // A second update, then continue-as-new.
     let (status, update) = request(app, "POST", &format!("/api/workflows/{main}/update/set"),
@@ -447,7 +465,7 @@ impl Targets {
             json!(self.worker), json!(self.worker));
         let continuation = |result: &str, command: &str| format!(
             r#"{{{activity},"result":{result},{poll},"continuation":{{"version":1,"history_through_sequence":1,"history_last_event_id":"x","commands":[{command}]}}}}"#);
-        let binary = json!({"codec":"avro","blob":canonical(&Payload::Long(1))}).to_string();
+        let binary = json!({"codec":"avro","blob":stored(&Payload::Long(1))}).to_string();
         vec![
             (task_path(task, "complete"), format!(r#"{{{who},"commands":[{{"type":"complete_workflow","result":{envelope}}}]}}"#), "commands.0.result"),
             (task_path(task, "complete"), format!(r#"{{{who},"commands":[{{"type":"record_side_effect","result":{envelope}}}]}}"#), "commands.0.result"),

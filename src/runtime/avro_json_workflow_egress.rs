@@ -23,6 +23,12 @@ use std::{
 
 /// The flat registration flag, and the server capability that answers it.
 pub(super) const CAPABILITY: &str = "avro_json_workflow_task_responses_v1";
+/// The same projection, named for its map-order promise (Server #1794): each
+/// map's members are in the order of the stored binary's entries, so a worker
+/// that re-encodes members in the order received gets the stored order back.
+/// Version 1 projects the same way; this flag is how a worker knows it can
+/// rely on it.
+pub(super) const CAPABILITY_V2: &str = "avro_json_workflow_task_responses_v2";
 const METRIC: &str = "dw_avro_json_workflow_task_fallbacks_total";
 pub(super) const AUTHORITY_TIMEOUT: Duration = Duration::from_millis(100);
 /// The base64 text every binary Avro Value frame starts with: the
@@ -38,11 +44,17 @@ const BARE_MEMBERS: [&str; 7] = ["arguments", "result", "output", "payload", "de
 
 pub(super) fn advertise(capabilities: &mut Value) {
     capabilities[CAPABILITY] = json!({"supported": true, "version": 1});
+    capabilities[CAPABILITY_V2] = json!({"supported": true, "version": 2});
+}
+
+/// Whether a flat capability flag asks for the projection, in either version.
+pub(super) fn is_flag(flag: &Value) -> bool {
+    flag == CAPABILITY || flag == CAPABILITY_V2
 }
 
 /// Whether a registration's flat capability flags ask for the projection.
 pub(super) fn requested(flags: &Value) -> bool {
-    flags.as_array().is_some_and(|flags| flags.iter().any(|flag| flag == CAPABILITY))
+    flags.as_array().is_some_and(|flags| flags.iter().any(is_flag))
 }
 
 /// The response a projection is decided for, as the fallback metric names it.

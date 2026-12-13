@@ -51,7 +51,7 @@ the unmet condition in `detail`:
 | `strict_switch_off` | The switch of a phase the registration needs is off: phase 1 for a registration that lists activity types or no workflow types, phase 2 for one that lists workflow types. With both off, every strict registration gets this. |
 | `identity_required` | The `none` auth driver. |
 | `workflow_phase_reserved` | The registration lists workflow types and phase 2 is off. |
-| `missing_capability` | The registration needs phase 1 and its flags omit `avro_json_activity_arguments_v1` or `activity_delivery_release_v1` (strict delivery uses the provisional-delivery projection only), or it lists workflow types and its flags omit `avro_json_workflow_task_responses_v1`. |
+| `missing_capability` | The registration needs phase 1 and its flags omit `activity_delivery_release_v1` or both versions of the activity-argument flag, `avro_json_activity_arguments_v1` and `_v2` (strict delivery uses the provisional-delivery projection only), or it lists workflow types and its flags omit both `avro_json_workflow_task_responses_v1` and `_v2`. |
 | `task_delivery_offers_unsupported` | The flags include `task_delivery_offers`. Offer delivery sends binary. |
 | `worker_sessions_unsupported` | The manifest declares `worker_sessions` supported. Session-bound delivery has no Avro JSON projection. |
 
@@ -192,6 +192,26 @@ may also send plain JSON heartbeat details, which are not a binary payload.
   the delivery with `POST …/release`, which needs no payload, and stop
   polling.
 
+## Map order
+
+A strict worker reads and writes only Avro JSON, so map order is the order
+of JSON members both ways
+([#1794](https://github.com/durable-workflow/server/issues/1794)). Its writes
+are stored in their member order, and every projection writes each map's
+members in stored order
+([ingress](avro-json-ingress.md#map-order),
+[responses](avro-json-workflow-task-responses.md#map-order)). A strict
+worker whose maps keep insertion order therefore replays a side-effect or
+local-activity result in the order it first saw, and it sees the same order
+as a binary worker of the same run.
+
+Strict mode adds no version of its own for this. Its confirmation stays
+version 1 (activity phase) or 2 (workflow phase). A strict worker that
+relies on the order lists the version 2 projection flags and checks that the
+registration reply's `server_capabilities` advertise them. A server older
+than #1794 does not know those flags: it refuses a strict registration that
+lists only them with `missing_capability`, so the worker never polls it.
+
 ## Rollout and rollback
 
 - Default off. With the switch off, a registration that asks for strict mode
@@ -223,7 +243,7 @@ define those encodings. Phase 2 replaces their binary fallback for a strict
 registration only.
 
 A phase 2 registration carries `avro_json_strict_v1` and
-`avro_json_workflow_task_responses_v1`. If it also lists activity types, it
+`avro_json_workflow_task_responses_v2` (or `_v1`). If it also lists activity types, it
 needs phase 1 and that phase's flags too. It is confirmed with version 2 and
 `phase: "workflow"`, and the phase 1 client rule applies unchanged: do not
 poll without the confirmation.

@@ -1,10 +1,11 @@
 //! Server #1598: `DW_AVRO_JSON_MESSAGE_STREAM_INPUT_ENABLED` admits Avro JSON
 //! `input` on the message-stream append route under its own switch. It
 //! defaults off, refuses anonymous, malformed and repeated-member requests
-//! before any write, and converts before the stream's byte identity, so equal
-//! Avro JSON orders and the canonical binary are one message while a binary
-//! writer's other map order stays a different one. Storage, delivery,
-//! history and export see only canonical binary, and it rolls back on the
+//! before any write, and converts before the stream's byte identity. The
+//! conversion keeps each map's member order (Server #1794), so Avro JSON and
+//! binary with the same map order are one message, and either encoding in
+//! the other order is a different one. Storage, delivery, history and export
+//! see only binary, and it rolls back on the
 //! same rows. Cluster discovery advertises its own member only while it is
 //! on and authentication is enforced. No other switch widens to the route.
 use super::*;
@@ -20,7 +21,7 @@ const OTHER_CAPABILITIES: [&str; 4] = [
 const WORKFLOW: &str = "avro-stream";
 const ROUTE: &str = "/api/workflows/avro-stream/message-streams/orders/messages";
 // Published PHP 2.11.8 wrote these frames for the same map in two wire
-// orders. The first is the canonical transcode of either Avro JSON order.
+// orders. Each is the transcode of the Avro JSON members in the same order.
 const SORTED: &str = "wwHioz3/VYAiNw4EAmEEAgJiBAQA";
 const REVERSED: &str = "wwHioz3/VYAiNw4EAmIEBAJhBAIA";
 const A: &str = r#""a":{"value":{"durable_workflow.protocol.LongValue":{"long":1}}}"#;
@@ -160,8 +161,9 @@ async fn avro_json_message_stream_input_is_default_off_and_rolls_back_on_the_sam
     let database = TestDatabase::new().await;
     let forward = map(A, B);
     let reverse = map(B, A);
-    let canonical = ValueCodec::new().unwrap().transcode_avro_json(forward.as_bytes(), 32 * 1024).unwrap();
-    assert_eq!(canonical, SORTED);
+    let codec = ValueCodec::new().unwrap();
+    assert_eq!(codec.transcode_avro_json(forward.as_bytes(), 32 * 1024).unwrap(), SORTED);
+    assert_eq!(codec.transcode_avro_json(reverse.as_bytes(), 32 * 1024).unwrap(), REVERSED);
 
     // Unset: the ordinary parser refuses the envelope, and no other Avro
     // JSON switch widens to this route. No item is written.
@@ -218,7 +220,7 @@ async fn avro_json_message_stream_input_is_default_off_and_rolls_back_on_the_sam
     assert_eq!(malformed(&database).await, refused_binary);
     assert!(items(&database).await.is_empty());
 
-    // Admitted: the canonical binary is stored, hashed and delivered.
+    // Admitted: the binary in the same map order is stored, hashed and delivered.
     let first = post(&app, append("m1", &avro_json(&forward))).await;
     assert_eq!(first.0, StatusCode::ACCEPTED, "{}", first.1);
     assert_eq!((first.1["position"].clone(), first.1["run_id"].clone()), (json!(1), json!(run)), "{}", first.1);
@@ -226,17 +228,18 @@ async fn avro_json_message_stream_input_is_default_off_and_rolls_back_on_the_sam
     assert_eq!(items(&database).await, stored);
     let admitted = table_counts(&database).await;
 
-    // The stream's byte identity sees only the canonical binary: the other
-    // Avro JSON order and the canonical binary are the same message, and a
-    // binary writer's other map order is a conflict. The first position and
-    // delivery stay bound.
-    assert_duplicate(&post(&app, append("m1", &avro_json(&reverse))).await, 1, "reordered map");
-    assert_duplicate(&post(&app, append("m1", &binary(SORTED))).await, 1, "canonical binary");
+    // The stream's byte identity is the stored bytes, in the writer's map
+    // order in either encoding: the same order is the same message, and the
+    // other order is a conflict. The first position and delivery stay bound.
+    assert_duplicate(&post(&app, append("m1", &avro_json(&forward))).await, 1, "exact Avro JSON");
+    assert_duplicate(&post(&app, append("m1", &binary(SORTED))).await, 1, "binary in the same order");
+    assert_conflict(&post(&app, append("m1", &avro_json(&reverse))).await, 1, "reordered Avro JSON");
     assert_conflict(&post(&app, append("m1", &binary(REVERSED))).await, 1, "reversed-order binary");
     // The reverse direction: a binary writer's order first, then Avro JSON.
     let second = post(&app, append("m2", &binary(REVERSED))).await;
     assert_eq!((second.0, second.1["position"].clone()), (StatusCode::ACCEPTED, json!(2)), "{}", second.1);
-    assert_conflict(&post(&app, append("m2", &avro_json(&forward))).await, 2, "Avro JSON after reversed binary");
+    assert_conflict(&post(&app, append("m2", &avro_json(&forward))).await, 2, "sorted Avro JSON after reversed binary");
+    assert_duplicate(&post(&app, append("m2", &avro_json(&reverse))).await, 2, "Avro JSON in the binary's order");
     assert_duplicate(&post(&app, append("m2", &binary(REVERSED))).await, 2, "exact reversed binary");
     let stored = [stored, vec![("m2".to_owned(), format!("2 avro {REVERSED} {}", hash(REVERSED)))]].concat();
     assert_eq!(items(&database).await, stored);
@@ -256,8 +259,8 @@ async fn avro_json_message_stream_input_is_default_off_and_rolls_back_on_the_sam
     drop(app);
     runtime.close().await;
 
-    // Rollback: restart with the switch off. The canonical binary retry is
-    // still the same message, and Avro JSON is refused again.
+    // Rollback: restart with the switch off. The binary retry is still the
+    // same message, and Avro JSON is refused again.
     let runtime = database.open().await.unwrap().with_avro_json_message_stream_input(false);
     let app = router(runtime.clone());
     assert_eq!(discovery(&app).await, off);
