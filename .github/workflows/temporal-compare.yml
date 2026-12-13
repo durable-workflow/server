@@ -6,14 +6,15 @@ run-name: >-
       github.event_name == 'workflow_dispatch' && 'Temporal Compare manual' ||
       (vars.DW_TEMPORAL_COMPARE_ENABLED == '' || vars.DW_TEMPORAL_COMPARE_ENABLED == 'false') &&
         'Temporal Compare disabled' ||
-      github.event.schedule == '43 22 * * 0' && 'Temporal Compare weekly' ||
-      'Temporal Compare nightly' }}
+      'Temporal Compare weekly' }}
 
-# Server #1081. The Sunday matrix replaces Sunday's nightly and leaves time
-# for two serial, bounded jobs before the 07:17 UTC soak.
+# Server #1081. A weekly Sunday matrix, both plans, leaves time for two
+# serial, bounded jobs before the 07:17 UTC soak. The Monday-to-Saturday
+# nightly ended on 2026-12-15: host CPU generations vary from night to night,
+# so daily absolute times were mostly noise, and the backend ratios a week
+# apart are enough. Experiments use manual dispatch.
 on:
   schedule:
-    - cron: "43 22 * * 1-6"
     - cron: "43 22 * * 0"
   workflow_dispatch:
     inputs:
@@ -122,41 +123,6 @@ jobs:
               ;;
             "schedule:43 22 * * 0")
               plans='["vhp-2c-4gb-amd","vhp-1c-2gb-amd"]'
-              ;;
-            "schedule:43 22 * * 1-6")
-              prior=$(gh api --method GET --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/workflows/temporal-compare.yml/runs" \
-                -f event=schedule -f status=success -f branch=main -f head_sha="$GITHUB_SHA" -F per_page=100)
-              prior_nightlies=$(printf '%s' "$prior" | jq -er '
-                if length == 0 or any(.[]; (.workflow_runs | type) != "array") then
-                  error("Missing workflow run history")
-                else
-                  [.[].workflow_runs[] | select((.id | tostring) != env.GITHUB_RUN_ID and
-                    .event == "schedule" and .conclusion == "success" and
-                    .head_branch == "main" and .head_sha == env.GITHUB_SHA and
-                    .display_title == "Temporal Compare nightly") | .id]
-                  | if any(.[]; type != "number") then error("Invalid workflow run ID")
-                    else sort | map(tostring) | join("\n") end
-                end')
-              plans='["vhp-2c-4gb-amd"]'
-              # A successful planner may have skipped provisioning because the
-              # opt-in expired. Require evidence that the race job itself ran.
-              while IFS= read -r run_id; do
-                [[ -n "$run_id" ]] || break
-                jobs=$(gh api --method GET --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" \
-                  -f filter=all -F per_page=100)
-                completed_races=$(printf '%s' "$jobs" | jq -er '
-                  if length == 0 or any(.[]; (.jobs | type) != "array") then
-                    error("Missing workflow job history")
-                  else
-                    [.[].jobs[] | select(.name == "Temporal comparison race on vhp-2c-4gb-amd"
-                      and .conclusion == "success")] | length
-                  end')
-                if (( completed_races > 0 )); then
-                  plans='[]'
-                  printf 'Skipped nightly race on unchanged main SHA %s.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
-                  break
-                fi
-              done <<< "$prior_nightlies"
               ;;
             *)
               printf 'Unexpected Temporal Compare trigger.\n' >&2

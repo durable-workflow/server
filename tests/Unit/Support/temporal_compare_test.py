@@ -1190,8 +1190,9 @@ class WorkflowTest(unittest.TestCase):
         text = WORKFLOW.read_text()
         on_block = text.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
         self.assertIn("  workflow_dispatch:", on_block)
-        self.assertIn('cron: "43 22 * * 1-6"', on_block)
         self.assertIn('cron: "43 22 * * 0"', on_block)
+        # Server #1081: the Monday-to-Saturday nightly ended on 2026-12-15.
+        self.assertEqual(1, on_block.count("cron:"))
         for trigger in ("pull_request", "pull_request_target", "push:", "workflow_run"):
             self.assertNotIn(trigger, on_block)
         self.assertIn("permissions:\n  contents: read\n", text)
@@ -1279,47 +1280,11 @@ class WorkflowTest(unittest.TestCase):
         self.assertNotEqual(0, result.returncode)
         self.assertIsNone(plans)
 
-    def test_nightly_skips_only_an_earlier_successful_nightly_for_the_same_sha(self):
-        success = {
-            "id": 1, "event": "schedule", "conclusion": "success",
-            "head_branch": "main", "head_sha": "candidate",
-            "display_title": "Temporal Compare nightly",
-        }
-        other_runs = [
-            {**success, "id": 42},
-            {**success, "head_sha": "older"},
-            {**success, "head_branch": "other"},
-            {**success, "conclusion": "failure"},
-            {**success, "event": "workflow_dispatch"},
-            {**success, "display_title": "Temporal Compare weekly"},
-            {**success, "display_title": "Temporal Compare disabled"},
-        ]
-        for runs in ([], other_runs):
-            result, plans, _ = self.run_planner("schedule", "43 22 * * 1-6", [{"workflow_runs": runs}])
-            self.assertEqual(0, result.returncode, result.stderr)
-            self.assertEqual(["vhp-2c-4gb-amd"], plans)
-        history = [{"workflow_runs": other_runs}, {"workflow_runs": [success]}]
-        job = {"name": "Temporal comparison race on vhp-2c-4gb-amd", "conclusion": "success"}
-        result, plans, summary = self.run_planner(
-            "schedule", "43 22 * * 1-6", history, jobs={"1": [{"jobs": [job]}]},
-        )
+    def test_scheduled_opt_in_stops_at_exclusive_utc_date(self):
+        result, plans, summary = self.run_planner("schedule", "43 22 * * 0", opt_in="2026-12-01")
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual([], plans)
-        self.assertIn("Skipped nightly race on unchanged main SHA candidate", summary)
-
-        result, plans, _ = self.run_planner(
-            "schedule", "43 22 * * 1-6", history,
-            jobs={"1": [{"jobs": [{**job, "conclusion": "skipped"}]}]},
-        )
-        self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual(["vhp-2c-4gb-amd"], plans)
-
-    def test_scheduled_opt_in_stops_at_exclusive_utc_date(self):
-        for cron in ("43 22 * * 1-6", "43 22 * * 0"):
-            result, plans, summary = self.run_planner("schedule", cron, opt_in="2026-12-01")
-            self.assertEqual(0, result.returncode, result.stderr)
-            self.assertEqual([], plans)
-            self.assertIn("ended at 2026-12-01 00:00 UTC", summary)
+        self.assertIn("ended at 2026-12-01 00:00 UTC", summary)
 
         result, plans, _ = self.run_planner("schedule", "43 22 * * 0", opt_in="2026-12-02")
         self.assertEqual(0, result.returncode, result.stderr)
@@ -1332,11 +1297,11 @@ class WorkflowTest(unittest.TestCase):
             self.assertIsNone(plans)
 
     def test_invalid_schedule_or_unavailable_run_history_does_not_emit_plans(self):
+        # The retired nightly cron is now an unexpected trigger too.
         for schedule, history in (
             ("unexpected", None),
             ("43 22 * * 1-6", None),
-            ("43 22 * * 1-6", []),
-            ("43 22 * * 1-6", [{}]),
+            ("43 22 * * 1-6", [{"workflow_runs": []}]),
         ):
             with self.subTest(schedule=schedule, history=history):
                 result, plans, _ = self.run_planner("schedule", schedule, history)
