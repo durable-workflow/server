@@ -331,6 +331,30 @@ fn a_history_page_reads_only_its_own_signal_records() {
     assert!(page_signal_ids(&[]).is_empty());
 }
 
+// Server #1767: a signal's or update's stored value and command embed the
+// caller's arguments. A map-valued argument must encode to the same bytes on
+// every preparation, so a retried request names the same content-addressed
+// external object instead of registering a second one.
+#[cfg(test)]
+#[tokio::test]
+async fn control_arguments_with_maps_prepare_the_same_bytes_every_time() {
+    use crate::codec::{Value as Datum, ValueCodec};
+    let codec = ValueCodec::new().unwrap();
+    let map = Datum::Map((0..16).map(|index| (format!("field-{index}"), Datum::Long(index))).collect());
+    for arguments in [Datum::Array(vec![map.clone()]), Datum::Array(vec![map.clone(), Datum::Null])] {
+        let blob = codec.encode(&arguments).unwrap();
+        let first = prepare_control_arguments(Arc::new(Semaphore::new(1)), "notify".into(), blob.clone(), "invalid_signal_arguments", true)
+            .await
+            .unwrap();
+        for _ in 0..32 {
+            let again = prepare_control_arguments(Arc::new(Semaphore::new(1)), "notify".into(), blob.clone(), "invalid_signal_arguments", true)
+                .await
+                .unwrap();
+            assert_eq!((&again.value, &again.command), (&first.value, &first.command));
+        }
+    }
+}
+
 // Hydration never reads a record the page does not name. The run's other
 // record holds a sequence that cannot be decoded (SQLite keeps the text in
 // an integer column), so a run-wide read fails where a page-scoped one

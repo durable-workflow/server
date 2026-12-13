@@ -15,7 +15,7 @@ mod wire_order;
 pub use wire_order::OrderedValue;
 
 use apache_avro::{
-    GenericSingleObjectReader, GenericSingleObjectWriter, Schema, types::Value as Datum,
+    GenericSingleObjectReader, Schema, types::Value as Datum,
 };
 use base64::{
     Engine, alphabet,
@@ -181,12 +181,12 @@ impl ValueCodec {
         Ok(Self { schema, reader })
     }
 
+    /// Encodes a value as a single-object frame with every map's entries in
+    /// UTF-8 key order. The bytes are canonical: equal values always encode
+    /// identically. Readers accept map entries in any order, so blobs stored
+    /// by earlier servers, which wrote maps in hash order, stay valid.
     pub fn encode(&self, value: &Value) -> Result<String, CodecError> {
-        let datum = to_datum(value)?;
-        let mut bytes = Vec::new();
-        GenericSingleObjectWriter::new_with_capacity(self.schema, 0)?
-            .write_value_ref(&datum, &mut bytes)?;
-        Ok(STANDARD.encode(bytes))
+        Ok(STANDARD.encode(wire_order::canonical_frame(value)?))
     }
 
     pub(crate) fn encode_ordered(&self, value: &Value) -> Result<String, CodecError> {
@@ -334,6 +334,112 @@ mod tests {
                 handle.join().unwrap();
             }
         });
+    }
+
+    /// A value whose maps have many entries at several depths, the shape
+    /// #1767 found encoded differently on every call.
+    fn multi_entry_maps() -> Value {
+        let entries = |depth: i64| -> BTreeMap<String, Value> {
+            (0..12)
+                .map(|index| (format!("k{index}"), Value::Long(index * 1_000 + depth)))
+                .chain([
+                    ("é".into(), Value::String("λ".into())),
+                    ("Z".into(), Value::Bytes(vec![0, 255])),
+                    ("".into(), Value::Null),
+                ])
+                .collect()
+        };
+        let mut inner = entries(2);
+        inner.insert("list".into(), Value::Array(vec![Value::Map(entries(3)), Value::Double(-0.0)]));
+        let mut outer = entries(1);
+        outer.insert("nested".into(), Value::Map(inner));
+        Value::Array(vec![Value::Map(outer), Value::Map(entries(4))])
+    }
+
+    #[test]
+    fn encoding_the_same_value_always_gives_the_same_bytes() {
+        let codec = ValueCodec::new().unwrap();
+        let value = multi_entry_maps();
+        let first = codec.encode(&value).unwrap();
+        for _ in 0..64 {
+            assert_eq!(codec.encode(&value).unwrap(), first);
+            assert_eq!(ValueCodec::new().unwrap().encode(&value).unwrap(), first);
+        }
+        // Equal values built in a different insertion order encode equally.
+        let Value::Array(items) = &value else { unreachable!() };
+        let reversed: BTreeMap<String, Value> = match &items[1] {
+            Value::Map(entries) => entries.iter().rev().map(|(key, item)| (key.clone(), item.clone())).collect(),
+            _ => unreachable!(),
+        };
+        assert_eq!(codec.encode(&Value::Map(reversed)).unwrap(), codec.encode(&items[1]).unwrap());
+        // The canonical order is the memo writer's: UTF-8 key order through
+        // Apache's schema-aware serde writer.
+        assert_eq!(codec.encode_ordered(&value).unwrap(), first);
+        assert_eq!(codec.decode(&first).unwrap(), value);
+    }
+
+    #[test]
+    fn canonical_bytes_are_pinned_and_hash_ordered_blobs_still_decode() {
+        let codec = ValueCodec::new().unwrap();
+        // Published PHP's bytes for this memo map, in UTF-8 key order.
+        let value = Value::Map(BTreeMap::from([
+            ("binary".into(), Value::Bytes(b"same".to_vec())),
+            ("double".into(), Value::Double(7.0)),
+            ("invalid_binary".into(), Value::Bytes(vec![255, 0])),
+            ("long".into(), Value::Long(7)),
+            (
+                "nested".into(),
+                Value::Map(BTreeMap::from([
+                    ("alpha".into(), Value::Long(1)),
+                    ("beta".into(), Value::Long(2)),
+                ])),
+            ),
+            ("text".into(), Value::String("same".into())),
+        ]));
+        assert_eq!(
+            codec.encode(&value).unwrap(),
+            "wwHioz3/VYAiNw4MDGJpbmFyeQgIc2FtZQxkb3VibGUGAAAAAAAAHEAcaW52YWxpZF9iaW5hcnkIBP8ACGxvbmcEDgxuZXN0ZWQOBAphbHBoYQQCCGJldGEEBAAIdGV4dAoIc2FtZQA="
+        );
+        // Blobs written by the earlier hash-ordered writer stay readable and
+        // decode to the same value, whatever order their entries are in.
+        let value = multi_entry_maps();
+        let datum = to_datum(&value).unwrap();
+        for _ in 0..16 {
+            let mut bytes = Vec::new();
+            apache_avro::GenericSingleObjectWriter::new_with_capacity(codec.schema, 0)
+                .unwrap()
+                .write_value_ref(&datum, &mut bytes)
+                .unwrap();
+            assert_eq!(codec.decode(&STANDARD.encode(&bytes)).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn canonical_writer_matches_apache_s_writer_where_order_cannot_differ() {
+        let codec = ValueCodec::new().unwrap();
+        let many: Vec<Value> = (0..200).map(|index| Value::Long(index * 1_000_003 - 7)).collect();
+        for value in [
+            Value::Null,
+            Value::Boolean(false),
+            Value::Long(i64::MIN),
+            Value::Long(i64::MAX),
+            Value::Double(-0.0),
+            Value::Double(1.5e300),
+            Value::Bytes(vec![]),
+            Value::Bytes(vec![7; 300]),
+            Value::String("λ ключ 🙂".into()),
+            Value::Array(vec![]),
+            Value::Array(many),
+            Value::Map(BTreeMap::new()),
+            Value::Map(BTreeMap::from([("only".into(), Value::Array(vec![Value::Map(BTreeMap::from([("x".into(), Value::Null)]))]))])),
+        ] {
+            let mut bytes = Vec::new();
+            apache_avro::GenericSingleObjectWriter::new_with_capacity(codec.schema, 0)
+                .unwrap()
+                .write_value_ref(&to_datum(&value).unwrap(), &mut bytes)
+                .unwrap();
+            assert_eq!(codec.encode(&value).unwrap(), STANDARD.encode(&bytes), "{value:?}");
+        }
     }
 
     #[test]

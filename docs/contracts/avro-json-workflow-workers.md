@@ -175,10 +175,11 @@ Retries need two more rules:
   identical Avro JSON resend matches its first send. A resend that switches
   encoding is a different request and gets `409 conflicting_completion`, as
   any changed body does today.
-- **Canonical conversion.** Conversion must use `encode_ordered`, never
-  `encode`. [#1767](https://github.com/durable-workflow/server/issues/1767)
-  shows that `encode` writes maps in a different order on every call. That
-  would make a retried conversion hash differently.
+- **Canonical conversion.** Conversion writes every map's entries in UTF-8
+  key order, so the same value always converts to the same bytes. Since
+  [#1767](https://github.com/durable-workflow/server/issues/1767), every
+  Native encoder does: before it, `encode` wrote maps in a different order on
+  each call, which would have made a retried conversion hash differently.
 
 With the switch off, every listed member refuses an `avro-json` envelope with
 `422 unsupported_payload_codec` and writes nothing. The worker can resend the

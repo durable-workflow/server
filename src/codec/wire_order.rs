@@ -6,7 +6,7 @@
 //! each map as an array of key/value records, as PHP's `ValueDatumWriter`
 //! does. The binary layout is identical; Apache still owns every primitive,
 //! block and union, and the public schema still validates and frames.
-use super::{CodecError, CompleteInput, VALUE_FINGERPRINT, VALUE_SCHEMA, ValueCodec, php_base64};
+use super::{CodecError, CompleteInput, VALUE_FINGERPRINT, VALUE_SCHEMA, Value, ValueCodec, php_base64};
 use apache_avro::{
     Schema, reader::datum::GenericDatumReader, types::Value as Datum,
 };
@@ -136,6 +136,68 @@ fn write_value(value: &OrderedValue, out: &mut Vec<u8>) -> Result<(), CodecError
                 for (key, item) in entries {
                     write_bytes(key.as_bytes(), out);
                     write_value(item, out)?;
+                }
+            }
+            write_long(0, out);
+        }
+    }
+    Ok(())
+}
+
+/// A protocol Value frame with every map's entries in UTF-8 key order, the
+/// order a `BTreeMap<String, _>` iterates in. Equal values always give equal
+/// bytes, so a stored blob is reproducible across encodes, retries and
+/// servers.
+pub(super) fn canonical_frame(value: &Value) -> Result<Vec<u8>, CodecError> {
+    let mut bytes = Vec::with_capacity(64);
+    bytes.extend_from_slice(&MARKER);
+    bytes.extend_from_slice(&VALUE_FINGERPRINT);
+    write_canonical(value, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// [`write_value`] for a [`Value`], whose maps are already key-ordered.
+fn write_canonical(value: &Value, out: &mut Vec<u8>) -> Result<(), CodecError> {
+    match value {
+        Value::Null => write_long(0, out),
+        Value::Boolean(flag) => {
+            write_long(1, out);
+            out.push(u8::from(*flag));
+        }
+        Value::Long(number) => {
+            write_long(2, out);
+            write_long(*number, out);
+        }
+        Value::Double(number) if !number.is_finite() => return Err(CodecError::NonFiniteDouble),
+        Value::Double(number) => {
+            write_long(3, out);
+            out.extend_from_slice(&number.to_le_bytes());
+        }
+        Value::Bytes(bytes) => {
+            write_long(4, out);
+            write_bytes(bytes, out);
+        }
+        Value::String(text) => {
+            write_long(5, out);
+            write_bytes(text.as_bytes(), out);
+        }
+        Value::Array(items) => {
+            write_long(6, out);
+            if !items.is_empty() {
+                write_long(items.len() as i64, out);
+                for item in items {
+                    write_canonical(item, out)?;
+                }
+            }
+            write_long(0, out);
+        }
+        Value::Map(entries) => {
+            write_long(7, out);
+            if !entries.is_empty() {
+                write_long(entries.len() as i64, out);
+                for (key, item) in entries {
+                    write_bytes(key.as_bytes(), out);
+                    write_canonical(item, out)?;
                 }
             }
             write_long(0, out);

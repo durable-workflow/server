@@ -273,8 +273,8 @@ async fn avro_json_activity_worker_input_is_default_off_and_rolls_back_on_the_sa
 
     // Failure details: the stored failure carries the exact canonical binary
     // details, as the binary worker's does. The failure record is itself an
-    // Avro map, which the encoder writes in no fixed member order on either
-    // path, so the two records are compared decoded.
+    // Avro map, which the encoder writes in UTF-8 key order (Server #1767),
+    // so the two stored records are byte for byte the same.
     let failed = post(&app, &path(&json_fail, "fail"), fail_body(&json_fail, &avro_json(&reverse))).await;
     assert_status(&failed, StatusCode::OK, "Avro JSON failure");
     assert_eq!(failed.1["recorded"], true, "{}", failed.1);
@@ -282,8 +282,8 @@ async fn avro_json_activity_worker_input_is_default_off_and_rolls_back_on_the_sa
     assert_eq!(failed.1["recorded"], true, "{}", failed.1);
     let exceptions = failed_exceptions(&database).await;
     assert_eq!(exceptions.len(), 2);
+    assert_eq!(exceptions[0].1, exceptions[1].1, "the same stored failure bytes");
     let decoded: Vec<Payload> = exceptions.iter().map(|(_, blob)| codec.decode(blob).unwrap()).collect();
-    assert_eq!(decoded[0], decoded[1], "the same stored failure");
     let Payload::Map(failure) = &decoded[0] else { panic!("a failure record: {:?}", decoded[0]) };
     assert_eq!(failure.get("details"), Some(&Payload::String(canonical.clone())));
     assert_eq!(failure.get("details_payload_codec"), Some(&Payload::String("avro".into())));
