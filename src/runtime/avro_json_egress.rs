@@ -693,6 +693,9 @@ mod tests {
         let tight = Budget { response_bytes: projected.len() - 1, ..TEST_BUDGET };
         assert_eq!(strict_grown(Arc::clone(&first), 1, tight, 1).await, Err(Decline::Deterministic(Reason::ResponseOverBudget)));
         assert_eq!(strict(Arc::clone(&first), 1, tight).await, Err(Decline::Deterministic(Reason::ArgumentsOverBudget)));
+        // An overrun the digest headers do not explain stays an arguments overrun.
+        let short = Budget { response_bytes: projected.len() - 64, ..TEST_BUDGET };
+        assert_eq!(strict_grown(Arc::clone(&first), 1, short, 1).await, Err(Decline::Deterministic(Reason::ArgumentsOverBudget)));
         let projected: Value = serde_json::from_slice(&projected).unwrap();
         assert_eq!(projected["task"]["arguments"]["codec"], "avro-json");
 
