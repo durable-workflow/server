@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "96"
+  version: "97"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -174,7 +174,7 @@ x-durable-workflow-cancellation-scope-admission:
   minimum_protocol_version: "1.20"
   status: unfrozen_candidate_membership_only
   required_backend_role: CancellationScopeAdmission
-  scope_execution_capability: false
+  scope_execution_capability: cancellation_scopes
   checks: [before_payload_resolution, under_run_lock_before_admission]
   unknown_scope: { status: 409, reason: operation_scope_not_recorded, recorded: false }
   unknown_local_scope: { status: 409, reason: local_activity_scope_not_recorded, recorded: false }
@@ -185,7 +185,7 @@ x-durable-workflow-cancellation-scope-opening:
   minimum_protocol_version: "1.20"
   status: unfrozen_candidate_opening_only
   required_backend_role: CancellationScopeTaskBridge
-  scope_execution_capability: false
+  scope_execution_capability: cancellation_scopes
   authority: [authenticated_namespace, original_capable_workflow_claim, fresh_worker_registration]
   lock_order: [run, task, worker_registration]
   claim_released: false
@@ -202,6 +202,48 @@ x-durable-workflow-cancellation-scope-opening:
       slots: ordinary_workflow_command_payload_slots
       allowance: shares_existing_workflow_claim_budget
   replay: identical_parent_and_shield_reuses_canonical_history_identity
+x-durable-workflow-cancellation-scope-execution:
+  status: stable
+  version: 1
+  issue: https://github.com/durable-workflow/server/issues/1800
+  contract: docs/contracts/cancellation-scope-execution.md
+  minimum_protocol_version: "1.20"
+  worker_capability: cooperative_cancellation
+  server_capability: cancellation_scopes
+  request_command:
+    type: request_scope_cancellation
+    fields:
+      scope_id: { required: true, refuses: [root] }
+      reason: { required: false, max_characters: 1000, nullable: true }
+      cleanup_timeout_seconds: { required: false, minimum: 1, maximum: 3600, default: 30 }
+    sequence: next_authored_sequence
+    history: [CancellationScopeRequested_when_scope_has_no_request, ScopeCancellationRequested]
+    step_event_schema: durable-workflow.scope-cancellation-request/v1
+    request_outcomes: [accepted, existing]
+    resume_task: { resume_source_kind: cancellation_scope_request, when: run_open_without_ready_or_leased_workflow_task }
+    refusals:
+      invalid_fields: { status: 422, reason: invalid_scope_cancellation_request }
+      names_cancellation_scope_id: { status: 409, reason: invalid_cancellation_scope_command }
+      protocol_or_claim: { status: 409, reason: cancellation_scope_membership_unavailable }
+      root_scope: { status: 409, reason: root_scope_requires_run_cancellation }
+      unknown_scope: { status: 409, reason: operation_scope_not_recorded }
+      expired_authority: { status: 409, reason: cancellation_scope_authority_expired }
+      in_checkpoint: { status: 409, reason: invalid_cancellation_scope_checkpoint_commands }
+  member_kinds: [activity, timer, child_workflow]
+  refused_member_kinds: [signal_wait, condition_wait, local_activity]
+  scoped_abandon_activity: { status: 409, reason: cancellation_scope_activity_abandon_not_supported }
+  child_members:
+    fields: [sequence, child_call_id, child_workflow_instance_id, child_workflow_run_id, cancellation_policy, descriptor_hash]
+    run: latest_child_run_started_before_preparation
+  child_delivery:
+    receipt_schema: durable-workflow.scoped-child-cancellation/v1
+    events: [ChildCancellationRequested, ChildCancellationResolved]
+    request_outcomes: [accepted, already_terminal, abandoned]
+    child_request_context: durable-workflow.cancellation-context/v1
+    ready: { try_cancel: on_receipt, abandon: on_receipt, wait_cancellation_completed: on_resolution, already_terminal: on_resolution }
+    not_ready: { status: 409, delivered: false, reason: cancellation_scope_child_completion_not_established }
+    competing_child_root: { status: 409, reason: cancellation_scope_child_request_refused, recorded: false }
+  competing_roots: { event: CancellationScopeRequestConflicted, reason: cancellation_root_conflict, recorded: once_per_parent_and_incoming_root }
 x-durable-workflow-cooperative-cancellation-contract:
   status: stable
   minimum_protocol_version: "1.20"
@@ -273,7 +315,7 @@ x-durable-workflow-prepared-local-activity-contract:
     later_limits: may_shorten_current_authority_without_rewriting_snapshot
     whole_run_cancellation: still_fences_scoped_cleanup
     hosting_claim: renewable_interval_separate_from_subtree_deadline
-    scope_execution_capability: false
+    scope_execution_capability: cancellation_scopes
   cancellation: original_root_identity_and_deadline_without_releasing_cleanup_claim
   stop_acknowledgement: original_supervisor_reports_only_after_callback_is_stopped_and_joined
   expired_callback_stop: unknown_until_original_supervisor_reports_join

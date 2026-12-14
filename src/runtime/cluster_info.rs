@@ -102,6 +102,9 @@ pub(super) fn capabilities() -> Value {
         "prometheus_text_metrics",
         // Server #1134: workflow code signals another workflow durably.
         super::external_signals::CAPABILITY,
+        // Server #1800: workflow code cancels a scope; worker
+        // server_capabilities carries the version 1 contract.
+        super::cancellation_scopes::CAPABILITY,
     ];
     // Manifests PHP publishes beside these flags; native publishes none of them.
     let unpublished = [
@@ -260,8 +263,9 @@ mod tests {
         // command request keys, open-run version usage, guarded build
         // retirement, the Prometheus text scrape, signal-with-start,
         // signal-external, the task-attention workflow list filter, timeout
-        // cleanup and the Nexus caller history.
-        assert_eq!(caps.as_object().unwrap().len(), 72);
+        // cleanup, the Nexus caller history and cancellation scopes.
+        assert_eq!(caps.as_object().unwrap().len(), 73);
+        assert_eq!(caps[super::super::cancellation_scopes::CAPABILITY], json!(true));
         // Server #1746: no authored Nexus calls and no nexus_contract, so no
         // `nexus`; the caller-history route it does serve has its own name.
         assert_eq!(caps["nexus"], json!(false));
