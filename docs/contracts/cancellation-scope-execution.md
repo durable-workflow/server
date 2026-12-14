@@ -1,0 +1,189 @@
+# Cancellation scope execution
+
+Workflow code can open a cancellation scope, request its cancellation, and
+have the cancellation reach the scope's activities, timers and child
+workflows while the workflow keeps running (Server #1800). The design note
+is `docs/design/cancellation-scope-execution.md`. This contract describes
+what Native serves and advertises.
+
+## Discovery
+
+Worker `server_capabilities` carry this block: registration, poll and
+worker-route envelopes, and cluster info `worker_protocol.server_capabilities`.
+Cluster info also sets the flag `capabilities.cancellation_scopes: true`.
+
+```json
+"cancellation_scopes": {
+  "supported": true,
+  "version": 1,
+  "minimum_protocol_version": "1.20",
+  "worker_capability": "cooperative_cancellation",
+  "request_command": "request_scope_cancellation",
+  "routes": ["open", "checkpoint", "prepare", "deliver"],
+  "member_kinds": ["activity", "timer", "child_workflow"],
+  "refused_member_kinds": ["signal_wait", "condition_wait", "local_activity"],
+  "activity_cancellation_policies": ["try_cancel", "wait_cancellation_completed"],
+  "child_cancellation_policies": ["try_cancel", "wait_cancellation_completed", "abandon"],
+  "child_request_context": "durable-workflow.cancellation-context/v1",
+  "competing_roots": "conflict_recorded"
+}
+```
+
+`request_scope_cancellation` is also listed in
+`supported_workflow_task_commands`. A server without this block refuses the
+command with `unsupported_workflow_command` and refuses a scoped
+`start_child_workflow`. An SDK checks the block before it lets workflow code
+cancel a scope or start a child inside one. Every route and command below
+needs worker protocol 1.20 and a claim from a worker that registered
+`cooperative_cancellation`.
+
+## Scopes and members
+
+- `POST /api/worker/workflow-tasks/{task}/cancellation-scopes/open` records
+  `CancellationScopeOpened` at the next authored sequence, with
+  `parent_scope_id` (default `root`) and `shield_parent`. Replay returns the
+  same scope.
+- `schedule_activity`, `start_timer` and `start_child_workflow` join a scope
+  through `cancellation_scope_id`. The scope must be opened before the
+  command's sequence (`operation_scope_not_recorded`).
+- A scoped activity with `cancellation_policy: abandon` is refused with 409
+  `cancellation_scope_activity_abandon_not_supported`.
+- A scoped child records the scope on `ChildWorkflowScheduled` and
+  `ChildRunStarted`. Its `cancellation_policy` (default `abandon`) decides
+  what the scope's cancellation does to it.
+- Signal and condition waits cannot join a scope. Local activities cannot
+  name one (`invalid_cancellation_scope_command`).
+
+## The `request_scope_cancellation` command
+
+```json
+{"type": "request_scope_cancellation", "scope_id": "01JB…", "reason": "customer withdrew", "cleanup_timeout_seconds": 30}
+```
+
+| Field | Rule |
+| --- | --- |
+| `scope_id` | Required. A scope of this run opened before the batch. Not `root`. |
+| `reason` | Optional string of at most 1000 characters, or null. |
+| `cleanup_timeout_seconds` | Optional integer from 1 to 3600. Default 30. |
+
+Refusals record nothing:
+
+| Condition | Answer |
+| --- | --- |
+| Another field, or a field of the wrong type or range | 422 `invalid_scope_cancellation_request` |
+| The command also names `cancellation_scope_id` | 409 `invalid_cancellation_scope_command` |
+| Protocol below 1.20, or a claim without `cooperative_cancellation` | 409 `cancellation_scope_membership_unavailable` |
+| `scope_id` is `root` | 409 `root_scope_requires_run_cancellation` |
+| The scope is unknown or not yet opened | 409 `operation_scope_not_recorded` |
+| The scope's or the run's authority has expired | 409 `cancellation_scope_authority_expired` |
+| Inside a scope prefix checkpoint | 409 `invalid_cancellation_scope_checkpoint_commands` |
+
+The command takes the next authored sequence. The completion appends:
+
+1. `CancellationScopeRequested` (schema
+   `durable-workflow.cancellation-scope-request/v1`), only if the scope holds
+   no request yet. Its `parent_scope_id` is null and its `cancellation` is a
+   `durable-workflow.scoped-cancellation-context/v1`. The root context is a
+   new `cancellation-context/v1` whose requester is
+   `{"type": "workflow", "id": <instance id>, "label": "Workflow"}` and
+   whose source is `workflow`.
+2. `ScopeCancellationRequested` (schema
+   `durable-workflow.scope-cancellation-request/v1`) at the command's
+   `sequence`. It carries `workflow_run_id`, `scope_id`, `request_outcome`
+   (`accepted`, or `existing` when the scope already held a request),
+   `request_id`, `request_history_event_id`, `reason`,
+   `cleanup_timeout_seconds` and the completing `task` snapshot.
+
+An accepted request raises the run's scope recovery horizon. If the run stays
+open with no ready or leased workflow task, the completion creates one with
+`resume_source_kind: "cancellation_scope_request"`, `resume_source_id` (the
+request event), `workflow_command_id` (the request id) and `scope_id`, and
+lists it in `created_task_ids`. A batch that also closes the run or continues
+it as new creates no task.
+
+Replay matches the command to `ScopeCancellationRequested` at its sequence. A
+different scope at that sequence is a nondeterminism error.
+
+## Delivery
+
+Delivery is the existing protocol. On a later task the SDK calls `prepare` at
+the await the cancellation interrupts, with the scope's `request_id`, and
+then `deliver` at the same boundary.
+
+- **Preparation** (`CancellationScopeDeliveryPrepared`,
+  `…-preparation/v5`) freezes `activity_members`, `timer_members`,
+  `child_members` and the unshielded `descendant_members`. Each child member
+  is `sequence`, `child_call_id`, `child_workflow_instance_id`,
+  `child_workflow_run_id` (from the latest `ChildRunStarted`),
+  `cancellation_policy` and `descriptor_hash`. The hash is SHA-256 over PHP's
+  `json_encode` of `[scope_id, ChildWorkflowScheduled event id, sequence,
+  child_call_id, child instance, child run, policy, parent_close_policy,
+  child_workflow_type, last ChildRunStarted event id, parallel group path]`,
+  as in the engine's `ScopedChildCancellation::members`.
+- **Activities** are fenced with `ActivityCancelled`
+  (`activity-scope-cancellation/v1`). An activity leased for provisional
+  delivery and not yet admitted is cancelled with a null attempt. Its admit
+  or release is then refused.
+- **Timers** are fenced with `TimerCancelled`
+  (`scoped-timer-cancellation/v1`). A timer that has already fired is
+  reported with `fenced: false`.
+- **Children.** The parent records `ChildCancellationRequested` once per
+  child, with no `workflow_command_id` and a `cancellation_scope` block of
+  schema `durable-workflow.scoped-child-cancellation/v1` that names the
+  preparation and the frozen member. `request_outcome` is one of:
+  - `accepted`: `try_cancel` or `wait_cancellation_completed` with an open
+    child. The child records `CooperativeCancellationRequested` from a
+    workflow-sourced `request_cancellation` command, and gets a workflow
+    task if it has none.
+  - `already_terminal`: the child had closed.
+  - `abandoned`: the `abandon` policy. The child keeps running.
+
+  A child that holds a request under another root is refused with
+  `cancellation_scope_child_request_refused`, and nothing is written. Once
+  the child has closed, the parent records `ChildCancellationResolved` with
+  `child_status`, `child_terminal_history_event_id` and
+  `child_terminal_event_type`.
+- **Child context.** The child receives a `cancellation-context/v1`. Its
+  root is the scope request's root, and its lineage is the scope lineage's
+  first entry per run, followed by the child. Its cleanup deadline is the
+  earlier of the scope's deadline and the preparation's authority. The
+  engine sends a v2 context with the scope origin instead. The parent's
+  receipt keeps the full scope origin.
+- **Barrier.** `CancellationScopeDelivered` is recorded once every member
+  is ready. `try_cancel` and `abandon` children are ready when their receipt
+  is recorded. A `wait_cancellation_completed` child, or one that was
+  `already_terminal`, needs its resolution. Until then `deliver` answers 409
+  with `delivered: false` and `reason:
+  "cancellation_scope_child_completion_not_established"`, with the receipts
+  recorded so far. The child's close resolves the parent's child call and
+  wakes the parent, and the SDK delivers again.
+- The `deliver` response lists `child_cancellations`, one per frozen child:
+  `child_call_id`, `child_workflow_run_id`, `history_event_id`,
+  `resolution_history_event_id`, `request_id`, `policy` and `ready`. A
+  repeated delivery answers the same receipts from history.
+
+## Nested scopes and competing roots
+
+Preparing a scope requests every unshielded descendant scope that has no
+request, under the prepared scope's root. A descendant that already holds a
+request under another root keeps it. The server records
+`CancellationScopeRequestConflicted` once (`reason:
+"cancellation_root_conflict"`, `accepted_cancellation`,
+`incoming_cancellation`), and the descendant entry names that event as its
+`propagation_history_event_id`. Run cancellation and deadline-triggered
+timeout cleanup reach scopes the same way, so a scope that workflow code
+already cancelled no longer fails a run cancellation.
+
+## Continue-as-new, updates and run cancellation
+
+- Scopes belong to one run. A continued run starts with none.
+- An update handler may request a scope's cancellation in the completion
+  that carries its `complete_update` or `fail_update`.
+- Run cancellation keeps its authority over every scope. The run's
+  execution and run deadlines cap every scope request.
+
+## Versioning
+
+This is `cancellation_scopes` version 1. The worker protocol stays 1.20. The
+worker OpenAPI document declares it in
+`x-durable-workflow-cancellation-scope-execution`.

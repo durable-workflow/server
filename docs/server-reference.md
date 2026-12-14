@@ -640,6 +640,7 @@ curl "$SERVER/api/workflows/order-42/runs/abc123/history" \
 | `record_version_marker` | No | Record a version marker |
 | `upsert_search_attributes` | No | Update search attributes |
 | `signal_external_workflow` | No | Signal another workflow in the namespace (native) |
+| `request_scope_cancellation` | No | Cancel a cancellation scope of this run (native) |
 
 Retry and timeout fields are scoped to the command layer they control.
 `schedule_activity` accepts activity `retry_policy`,
@@ -667,6 +668,22 @@ role an HTTP signal needs; the power is namespace-scoped, as in Temporal. The
 `workflow-signal:` `request_id` prefix is reserved for these deliveries, and
 HTTP signals that use it are refused with `422 request_id_reserved`. See the
 [signal-external contract](contracts/signal-external-workflow.md).
+
+`request_scope_cancellation` (native, advertised as
+`server_capabilities.cancellation_scopes` version 1 and
+`capabilities.cancellation_scopes`) cancels a cancellation scope that the
+worker opened earlier in the run through `…/cancellation-scopes/open`. It
+takes a `scope_id`, an optional `reason` and an optional
+`cleanup_timeout_seconds` (1 to 3600, default 30). Activities, timers and
+child workflows join a scope with `cancellation_scope_id`. The completion
+records the scope's request and `ScopeCancellationRequested` at the command's
+sequence, and leaves the run a workflow task. On that task the SDK prepares
+and delivers the cancellation through `…/cancellation-scopes/prepare` and
+`…/deliver`. Delivery fences the scope's activities and timers and asks its
+child workflows to cancel, under each child's `cancellation_policy`. The
+workflow keeps running. Signal and condition waits, local activities and
+scoped `abandon` activities stay refused. See the
+[cancellation scope execution contract](contracts/cancellation-scope-execution.md).
 
 ## API Overview
 

@@ -629,18 +629,6 @@ impl Runtime {
     pub fn with_group_input_rollout(self) -> Self {
         self.with_workflow_turn_mode(super::workflow_turns::Mode::Rolling { group_input_authoring: true })
     }
-    /// Server #1800: admit workflow-authored scope cancellation and scoped
-    /// child workflows before the capability is advertised.
-    #[cfg(debug_assertions)]
-    pub fn with_cancellation_scope_execution(mut self) -> Self {
-        let storage = match &*self.storage {
-            Storage::Sqlite(store) => Storage::Sqlite(store.with_cancellation_scope_execution()),
-            Storage::Postgres(store) => Storage::Postgres(store.with_cancellation_scope_execution()),
-            Storage::MySql(store) => Storage::MySql(store.with_cancellation_scope_execution()),
-        };
-        self.storage = Arc::new(storage);
-        self
-    }
     fn with_workflow_turn_mode(mut self, mode: super::workflow_turns::Mode) -> Self {
         let storage = match &*self.storage {
             Storage::Sqlite(store) => Storage::Sqlite(store.with_workflow_turn_mode(mode)),

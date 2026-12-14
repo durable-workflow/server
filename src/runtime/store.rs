@@ -230,9 +230,6 @@ pub(super) struct Store<DB: Backend> {
     /// `DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED` is on.
     pub(super) strict_workflow: Option<super::avro_json_strict_workflow::Config>,
     pub(super) workflow_turn_mode: super::workflow_turns::Mode,
-    /// Server #1800: workflow-authored scope cancellation and scoped child
-    /// workflows, before the capability is advertised.
-    pub(super) cancellation_scope_execution: bool,
     /// The scheduler holds its own Store clone before the fixture is enabled.
     #[cfg(debug_assertions)]
     pub(super) grouped_timeout_fixture: Arc<std::sync::atomic::AtomicBool>,
@@ -503,7 +500,6 @@ where
             activity_failure_causes: false,
             strict_workflow: None,
             workflow_turn_mode: super::workflow_turns::Mode::Disabled,
-            cancellation_scope_execution: false,
             #[cfg(debug_assertions)]
             grouped_timeout_fixture: Default::default(),
             workflow_task_lease_seconds: 60,
@@ -554,7 +550,6 @@ where
             activity_failure_causes: self.activity_failure_causes,
             strict_workflow: self.strict_workflow.clone(),
             workflow_turn_mode: self.workflow_turn_mode,
-            cancellation_scope_execution: self.cancellation_scope_execution,
             #[cfg(debug_assertions)]
             grouped_timeout_fixture: self.grouped_timeout_fixture.clone(),
             workflow_task_lease_seconds: self.workflow_task_lease_seconds,
@@ -5249,17 +5244,11 @@ where
         for (index, command) in commands.iter().enumerate() {
             // `cancellation_scope_id` is checked by the scope admission guard
             // after ownership, before PHP's normalizer reads field scopes.
-            // Native records activity and timer membership, and child
-            // membership with scope execution (Server #1800), so a scoped
-            // wait keeps its field refusal.
+            // Native records activity, timer and child membership
+            // (Server #1800), so a scoped wait keeps its field refusal.
             let unscoped;
             let scoped = command.get("cancellation_scope_id").is_some();
-            let field_refused = match command["type"].as_str() {
-                Some("start_child_workflow") => !self.cancellation_scope_execution,
-                Some("open_signal_wait" | "open_condition_wait") => true,
-                _ => false,
-            };
-            let command = if scoped && !field_refused {
+            let command = if scoped && !matches!(command["type"].as_str(), Some("open_signal_wait" | "open_condition_wait")) {
                 let mut stripped = command.clone();
                 if let Some(fields) = stripped.as_object_mut() {
                     fields.remove("cancellation_scope_id");
@@ -5388,7 +5377,7 @@ where
                 super::external_signals::COMMAND => {
                     super::external_signals::validate(command)?;
                 }
-                super::cancellation_scopes::REQUEST_COMMAND if self.cancellation_scope_execution => {
+                super::cancellation_scopes::REQUEST_COMMAND => {
                     super::cancellation_scopes::request_command(command)?;
                 }
                 super::wait_timeouts::RESOLVE_CONDITION_WAIT => {
@@ -8526,6 +8515,13 @@ fn capabilities_template() -> Value {
         .as_array_mut()
         .expect("commands")
         .push(json!(super::external_signals::COMMAND));
+    // Server #1800: workflow code cancels a scope; delivery reaches its
+    // activities, timers and child workflows.
+    value["supported_workflow_task_commands"]
+        .as_array_mut()
+        .expect("commands")
+        .push(json!(super::cancellation_scopes::REQUEST_COMMAND));
+    value[super::cancellation_scopes::CAPABILITY] = super::cancellation_scopes::capability();
     value["typed_search_attributes"] = json!({"supported":true,
         "minimum_worker_protocol_version":super::search_attribute_upserts::MINIMUM_PROTOCOL_VERSION,
         "worker_capability":super::search_attribute_upserts::CAPABILITY,

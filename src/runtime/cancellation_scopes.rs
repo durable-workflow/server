@@ -45,6 +45,19 @@ const CONFLICT_EVENT: &str = "CancellationScopeRequestConflicted";
 const DEFAULT_CLEANUP_SECONDS: i64 = 30;
 const MAX_CLEANUP_SECONDS: i64 = 3600;
 const MAX_REASON_CHARACTERS: usize = 1000;
+/// Server #1800: the advertised scope execution capability.
+pub(super) const CAPABILITY: &str = "cancellation_scopes";
+
+/// `server_capabilities.cancellation_scopes`, version 1.
+pub(super) fn capability() -> Value {
+    json!({"supported": true, "version": 1, "minimum_protocol_version": "1.20", "worker_capability": "cooperative_cancellation",
+        "request_command": REQUEST_COMMAND, "routes": ["open", "checkpoint", "prepare", "deliver"],
+        "member_kinds": ["activity", "timer", "child_workflow"],
+        "refused_member_kinds": ["signal_wait", "condition_wait", "local_activity"],
+        "activity_cancellation_policies": ["try_cancel", "wait_cancellation_completed"],
+        "child_cancellation_policies": ["try_cancel", "wait_cancellation_completed", "abandon"],
+        "child_request_context": "durable-workflow.cancellation-context/v1", "competing_roots": "conflict_recorded"})
+}
 use super::memo_limits::COMMAND_BATCH_SIZE as SPAN_LIMIT;
 /// The command types whose `cancellation_scope_id` records membership.
 const MEMBER_COMMANDS: &[&str] = &["schedule_activity", "start_timer", "start_child_workflow", "open_signal_wait", "open_condition_wait"];
@@ -2415,15 +2428,6 @@ store_methods! {
         let task = Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(&activity_task).fetch_one(&mut **tx).await?;
         payload["task"] = Self::task_snapshot(&task)?;
         Ok((payload, activity_task))
-    }
-
-    /// Server #1800: a store that runs workflow-authored scope cancellation
-    /// and scoped children before the capability is advertised.
-    #[cfg(debug_assertions)]
-    pub(super) fn with_cancellation_scope_execution(&self) -> Self {
-        let mut store = self.in_namespace(&self.namespace);
-        store.cancellation_scope_execution = true;
-        store
     }
 
     /// `CancellationScopeDescendants::request`: records a request for every

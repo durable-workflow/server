@@ -2,13 +2,13 @@ use super::*;
 
 // Server #1800: workflow code requests a cancellation scope's cancellation
 // with `request_scope_cancellation`, and delivery reaches the scope's
-// activities, timers and child workflows. Behind the debug-only switch
-// until the capability is advertised.
+// activities, timers and child workflows. Advertised as
+// `server_capabilities.cancellation_scopes` version 1.
 
 const PROTOCOL: &str = "1.20";
 
 async fn scoped_app(database: &TestDatabase) -> Router {
-    router(database.open().await.unwrap().with_cancellation_scope_execution())
+    router(database.open().await.unwrap())
 }
 
 async fn register_scope_workers(app: &Router) {
@@ -91,20 +91,28 @@ fn requested(history: &Value) -> Value {
     step[0]["payload"].clone()
 }
 
+/// Discovery: the version 1 block and the command, on registration.
 #[tokio::test]
-async fn without_the_switch_scope_cancellation_stays_unsupported() {
+async fn scope_execution_is_advertised() {
     let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
-    register_scope_workers(&app).await;
-    let run = start(&app, "scope-switch-off").await;
-    let task = claim(&app, "scope-worker", "test").await;
-    let scope = open_scope(&app, &task, 1, "root").await;
-    let (status, body) = complete(&app, &task, json!([cancel(&scope)])).await;
-    assert_eq!((status, &body["reason"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("unsupported_workflow_command")), "{body}");
-    let (status, body) = complete(&app, &task, json!([child(&scope, "try_cancel")])).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-    assert!(events_of(&history, "ChildWorkflowScheduled").is_empty() && events_of(&history, "ScopeCancellationRequested").is_empty());
+    let app = scoped_app(&database).await;
+    let (status, body) = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id": "scope-worker", "task_queue": "test",
+        "runtime": "php", "supported_workflow_types": ["echo"], "supported_activity_types": [],
+        "capabilities": ["cooperative_cancellation"]}), PROTOCOL).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let capabilities = &body["server_capabilities"];
+    assert_eq!(capabilities["cancellation_scopes"], json!({"supported": true, "version": 1, "minimum_protocol_version": "1.20",
+        "worker_capability": "cooperative_cancellation", "request_command": "request_scope_cancellation",
+        "routes": ["open", "checkpoint", "prepare", "deliver"], "member_kinds": ["activity", "timer", "child_workflow"],
+        "refused_member_kinds": ["signal_wait", "condition_wait", "local_activity"],
+        "activity_cancellation_policies": ["try_cancel", "wait_cancellation_completed"],
+        "child_cancellation_policies": ["try_cancel", "wait_cancellation_completed", "abandon"],
+        "child_request_context": "durable-workflow.cancellation-context/v1", "competing_roots": "conflict_recorded"}));
+    assert!(capabilities["supported_workflow_task_commands"].as_array().unwrap().contains(&json!("request_scope_cancellation")));
+    let (status, info) = request(&app, "GET", "/api/cluster/info", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{info}");
+    assert_eq!(info["capabilities"]["cancellation_scopes"], true, "{info}");
+    assert_eq!(info["worker_protocol"]["server_capabilities"]["cancellation_scopes"], capabilities["cancellation_scopes"], "{info}");
 }
 
 /// The acceptance path: a scope holds an activity, a timer and a child;
