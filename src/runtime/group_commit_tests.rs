@@ -333,11 +333,15 @@ store_methods! {
         let writer = {
             let store = store.in_namespace(&store.namespace);
             let retried = retried.clone();
+            // It reads under the writer lock: the commit handoff hands the
+            // queue on before the retry's COMMIT returns, and the database
+            // lock orders the writer after it.
             tokio::spawn(async move {
-                let turn = store.queue_transition().await.unwrap();
-                let seen = store.completions(&retried).await;
-                drop(turn);
-                seen
+                let mut tx = store.begin().await.unwrap();
+                let row = Self::query("SELECT COUNT(*) AS n FROM dw_task_completions WHERE task_id=$1")
+                    .bind(&retried).fetch_one(&mut *tx).await.unwrap();
+                tx.rollback().await.unwrap();
+                DB::number(&row, "n").unwrap()
             })
         };
         tokio::time::timeout(Duration::from_secs(5), async {
