@@ -283,6 +283,39 @@ a baseline slot that reports the block or a variant slot that lacks it.
      storage, `sync_binlog=1` on slow disks) and whose workers keep the queue
      non-empty.
 
+## Decision: off by default
+
+The paid A/B/B/A run on main
+([run 49345219732](https://github.com/durable-workflow/server/actions/runs/49345219732),
+Native `ae576286`) used `vhp-2c-4gb-amd`, an AMD EPYC-Rome target, MySQL 8.0.46,
+and 3 reps of 200 workflows in each of the four slots:
+
+| Workload | Wall, baseline → group commit | p95 workflow | Target CPU-seconds per rep | Commits by members (two batch slots) |
+| --- | --- | --- | --- | --- |
+| five-steps | 98.92 → 96.86 s (**0.979**) | 87.0 → 83.7 s (0.961) | 130.2 → 126.1 (−3%) | [595, 383, 301, 334], [476, 445, 286, 344] |
+| five-local-steps | 23.65 → 21.51 s (**0.910**) | 15.1 → 14.2 s (0.936) | 30.9 → 29.6 (−4%) | [202, 113, 48, 7], [188, 102, 48, 16] |
+
+**Why it stays off:**
+- It never costs CPU, and both workloads now group. five-local-steps grouped
+  nothing in the v2-only experiment.
+- The gate is a 10% wall-time gain on both plans. five-steps gained 2% and
+  five-local-steps 9%.
+- The one-core plan cannot be measured: the paired harness accepts only the
+  reviewed two-core MySQL workload.
+
+**When to turn it on.** Use it on a MySQL or MariaDB deployment where both of
+these hold:
+- each `COMMIT` is slow, for example on network storage, with `sync_binlog=1`
+  on slow disks, or with semi-synchronous replication;
+- workers keep the writer queue busy, with many concurrent workflow-task and
+  activity completions.
+
+Then check `group_commit.commits_by_members_1_to_4` in operator metrics:
+- If most commits carry one turn, the queue is rarely contended. Grouping does
+  not help there, so turn it off.
+- `groups_rolled_back` and `members_retried_alone` should stay near zero. If
+  they don't, a member kind is reaching transitions of its own; report it.
+
 **Rollback** is unsetting `DW_MYSQL_GROUP_COMMIT` and restarting. There is no
 schema change, and histories are identical, because each member is the same
 transition that would otherwise have run alone.
