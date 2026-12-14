@@ -75,12 +75,13 @@ const INVALID_COMMANDS: &str = "invalid_cancellation_scope_checkpoint_commands";
 
 /// Commands that cannot be part of a retained-claim prefix: a terminal
 /// command, a wait (it closes a turn) and a local report (it reconstructs an
-/// executed callback). Selection cancellation also belongs to completion.
+/// executed callback). Selection cancellation and a scope cancellation request
+/// (Server #1800) also belong to completion.
 fn excluded(command: &Value) -> bool {
     matches!(
         command["type"].as_str(),
         Some("record_local_activity" | "open_condition_wait" | "open_signal_wait" | "complete_workflow" | "fail_workflow"
-            | "continue_as_new" | super::selection_cancellation::COMMAND)
+            | "continue_as_new" | super::selection_cancellation::COMMAND | super::cancellation_scopes::REQUEST_COMMAND)
     )
 }
 

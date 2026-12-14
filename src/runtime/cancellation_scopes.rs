@@ -34,6 +34,17 @@ const DELIVERY_SCHEMA: &str = "durable-workflow.cancellation-scope-delivery/v1";
 const SCOPED_CONTEXT_SCHEMA: &str = "durable-workflow.scoped-cancellation-context/v1";
 const ACTIVITY_SCOPE_SCHEMA: &str = "durable-workflow.activity-scope-cancellation/v1";
 const TIMER_SCOPE_SCHEMA: &str = "durable-workflow.scoped-timer-cancellation/v1";
+const CHILD_SCOPE_SCHEMA: &str = "durable-workflow.scoped-child-cancellation/v1";
+/// Server #1800: workflow code requests a scope's cancellation.
+pub(super) const REQUEST_COMMAND: &str = "request_scope_cancellation";
+/// The command's step event, at its authored sequence.
+pub(super) const REQUEST_STEP_EVENT: &str = "ScopeCancellationRequested";
+const REQUEST_STEP_SCHEMA: &str = "durable-workflow.scope-cancellation-request/v1";
+const CONFLICT_EVENT: &str = "CancellationScopeRequestConflicted";
+/// `CancellationScopeRequests::request`'s default and bounds.
+const DEFAULT_CLEANUP_SECONDS: i64 = 30;
+const MAX_CLEANUP_SECONDS: i64 = 3600;
+const MAX_REASON_CHARACTERS: usize = 1000;
 use super::memo_limits::COMMAND_BATCH_SIZE as SPAN_LIMIT;
 /// The command types whose `cancellation_scope_id` records membership.
 const MEMBER_COMMANDS: &[&str] = &["schedule_activity", "start_timer", "start_child_workflow", "open_signal_wait", "open_condition_wait"];
@@ -50,6 +61,8 @@ const STEP_EVENTS: &[&str] = &[
     "VersionMarkerRecorded", "TimerScheduled", "TimerFired", "TimerCancelled",
     // Native's signal-external command owns its sequence (Server #1134).
     "ExternalSignalRequested",
+    // Native's scope cancellation request owns its sequence (Server #1800).
+    "ScopeCancellationRequested",
 ];
 /// `CooperativeCancellationDelivery::RESOLUTION_TYPES`.
 const RESOLUTION_EVENTS: &[&str] = &[
@@ -405,6 +418,59 @@ fn for_descendant(parent: &Value, request_id: &str, run: &RunFacts, scope_id: &s
     context
 }
 
+/// A validated `request_scope_cancellation` command (Server #1800).
+pub(super) struct ScopeCancellationRequest {
+    pub(super) scope_id: String,
+    pub(super) reason: Option<String>,
+    pub(super) cleanup_timeout_seconds: i64,
+}
+
+/// The command's own fields, before anything is written: a scope id, an
+/// optional reason and an optional cleanup budget, and nothing else. A
+/// scope id that names no earlier scope is the membership guard's refusal.
+pub(super) fn request_command(command: &Value) -> Result<ScopeCancellationRequest> {
+    let invalid = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_scope_cancellation_request");
+    let fields = command.as_object().ok_or_else(invalid)?;
+    if fields.keys().any(|field| !matches!(field.as_str(), "type" | "scope_id" | "reason" | "cleanup_timeout_seconds")) {
+        return Err(invalid());
+    }
+    let scope_id = command["scope_id"].as_str().filter(|scope| !scope.trim().is_empty() && scope.chars().count() <= 255)
+        .ok_or_else(invalid)?.to_owned();
+    let reason = match command.get("reason") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(reason)) if reason.chars().count() <= MAX_REASON_CHARACTERS => Some(reason.clone()),
+        Some(_) => return Err(invalid()),
+    };
+    let cleanup_timeout_seconds = match command.get("cleanup_timeout_seconds") {
+        None | Some(Value::Null) => DEFAULT_CLEANUP_SECONDS,
+        Some(seconds) => seconds.as_i64().filter(|seconds| (1..=MAX_CLEANUP_SECONDS).contains(seconds)).ok_or_else(invalid)?,
+    };
+    Ok(ScopeCancellationRequest { scope_id, reason, cleanup_timeout_seconds })
+}
+
+/// `CancellationScopeRequests::directContext` with the workflow as the
+/// requester: a new root at this run, its one lineage entry addressed to
+/// the scope, and the command's cleanup budget from now.
+fn direct_context(run: &RunFacts, scope_id: &str, request_id: &str, request: &ScopeCancellationRequest) -> Value {
+    let requested_at = now();
+    let deadline = iso(requested_at + chrono::Duration::seconds(request.cleanup_timeout_seconds));
+    let root = json!({"schema": "durable-workflow.cancellation-context/v1", "request_id": request_id, "root_request_id": request_id,
+        "root_workflow_instance_id": run.instance, "root_workflow_run_id": run.id, "parent_request_id": null,
+        "reason": request.reason, "requester": {"type": "workflow", "id": run.instance, "label": "Workflow"}, "source": "workflow",
+        "requested_at": iso(requested_at), "cleanup_deadline_at": deadline,
+        "lineage": [{"request_id": request_id, "workflow_instance_id": run.instance, "workflow_run_id": run.id}]});
+    json!({"schema": SCOPED_CONTEXT_SCHEMA, "root_context": root, "lineage": [{"request_id": request_id,
+        "workflow_instance_id": run.instance, "workflow_run_id": run.id, "scope_id": scope_id, "cleanup_deadline_at": deadline}]})
+}
+
+/// The request a scope holds after `request`: its event, or the conflict
+/// event that kept it, and whether this call created it.
+pub(super) struct Accepted {
+    event_id: String,
+    request_id: String,
+    created: bool,
+}
+
 /// `CancellationScopeRequests::authority`: the earliest of the run's
 /// deadlines, its request's budget and every requested ancestor's budget.
 #[derive(Clone, Copy, Debug)]
@@ -561,10 +627,70 @@ fn timer_members(events: &[Event], scope_id: &str) -> Result<Vec<Value>> {
     Ok(members)
 }
 
-/// Native delivers activity and timer members only.
+/// `ScopedChildCancellation::members`: each child of the scope, at its
+/// latest run started before preparation, with its descriptor hash.
+fn child_members(events: &[Event], run: &RunFacts, scope_id: &str) -> Result<Vec<Value>> {
+    let invalid = || no("cancellation_scope_child_history_invalid");
+    let text = |value: &Value| value.as_str().is_some_and(|text| !text.trim().is_empty());
+    let mut members = Vec::new();
+    let mut calls = BTreeSet::new();
+    let mut sequences = BTreeSet::new();
+    for event in events.iter().filter(|event| event.kind == "ChildWorkflowScheduled") {
+        let payload: &Value = &event.payload;
+        let descriptor = payload.get("child_workflow").cloned().unwrap_or_else(|| json!({}));
+        if !descriptor.is_object() {
+            return Err(invalid());
+        }
+        let nested = descriptor["cancellation_scope_id"].as_str().unwrap_or(ROOT);
+        let address = payload["cancellation_scope_id"].as_str().unwrap_or(nested);
+        if address != scope_id && nested != scope_id {
+            continue;
+        }
+        if address != scope_id || (descriptor.get("cancellation_scope_id").is_some() && nested != scope_id) {
+            return Err(no("cancellation_scope_delivery_membership_mismatch"));
+        }
+        let sequence = payload["sequence"].as_i64().filter(|sequence| *sequence >= 1).ok_or_else(invalid)?;
+        let policy = payload.get("cancellation_policy").cloned().unwrap_or(json!("abandon"));
+        let (call, instance) = (&payload["child_call_id"], &payload["child_workflow_instance_id"]);
+        let mut child_run = payload["child_workflow_run_id"].clone();
+        if !text(call) || !text(instance) || !text(&child_run) || child_run == run.id.as_str()
+            || !policy.as_str().is_some_and(|policy| matches!(policy, "try_cancel" | "wait_cancellation_completed" | "abandon"))
+            || !calls.insert(call.as_str().unwrap_or_default().to_owned()) || !sequences.insert(sequence)
+        {
+            return Err(invalid());
+        }
+        // A retried child is selected only from history committed before
+        // preparation, never from its mutable call row.
+        let mut last_started = Value::Null;
+        for started in events.iter().filter(|candidate| candidate.kind == "ChildRunStarted" && candidate.payload["sequence"] == sequence) {
+            let next: &Value = &started.payload;
+            if started.sequence <= event.sequence || next["child_call_id"] != *call || next["child_workflow_instance_id"] != *instance
+                || !text(&next["child_workflow_run_id"]) || next["child_workflow_run_id"] == run.id.as_str()
+                || next.get("cancellation_scope_id").is_some_and(|scope| scope != address)
+                || next.get("cancellation_policy").is_some_and(|next| *next != policy)
+            {
+                return Err(invalid());
+            }
+            child_run = next["child_workflow_run_id"].clone();
+            last_started = json!(started.id);
+        }
+        let field = |key: &str| payload.get(key).cloned().unwrap_or(Value::Null);
+        let hash = descriptor_hash(
+            &[json!(scope_id), json!(event.id), json!(sequence), call.clone(), instance.clone(), child_run.clone(), policy.clone(),
+                field("parent_close_policy"), field("child_workflow_type"), last_started],
+            Some(&parallel_path_json(payload)),
+        );
+        members.push(json!({"sequence": sequence, "child_call_id": call, "child_workflow_instance_id": instance,
+            "child_workflow_run_id": child_run, "cancellation_policy": policy, "descriptor_hash": hash}));
+    }
+    Ok(members)
+}
+
+/// Native delivers activity, timer and child members; a scope holding a
+/// signal or condition wait is refused.
 fn refuse_other_members(events: &[Event], scope_id: &str) -> Result<()> {
     let other = events.iter().any(|event| {
-        matches!(event.kind.as_str(), "SignalWaitOpened" | "ConditionWaitOpened" | "ChildWorkflowScheduled")
+        matches!(event.kind.as_str(), "SignalWaitOpened" | "ConditionWaitOpened")
             && membership(event).as_deref() == Some(scope_id)
     });
     if other { Err(no("cancellation_scope_delivery_unavailable")) } else { Ok(()) }
@@ -581,11 +707,7 @@ fn descendant_members(events: &[Event], scopes: &[Scope], run: &RunFacts, scope_
         let (Some(request), Some(context), Some(parent)) = (request, context, parent) else {
             return Err(no("cancellation_scope_descendant_request_history_invalid"));
         };
-        if context["root_context"]["root_request_id"] != parent["root_context"]["root_request_id"]
-            || request.payload["parent_scope_id"] != scope.parent.as_str()
-        {
-            return Err(no("cancellation_scope_descendant_request_history_invalid"));
-        }
+        let propagation = propagation(events, run, scope, request, &context, &parent)?;
         let mut deadline = authority_deadline;
         for ancestor in ancestry(scopes, &scope.id)? {
             if let Some(ceiling) = accepted(events, &ancestor)?.and_then(|event| context_deadline(&event.payload["cancellation"])) {
@@ -595,11 +717,36 @@ fn descendant_members(events: &[Event], scopes: &[Scope], run: &RunFacts, scope_
         refuse_other_members(events, &scope.id)?;
         members.push(json!({"scope_id": scope.id, "parent_scope_id": scope.parent, "scope_history_event_id": scope.event_id,
             "request_history_event_id": request.id, "request_id": context_request(&context),
-            "propagation_history_event_id": request.id, "authority_deadline_at": iso(deadline), "cancellation": context,
+            "propagation_history_event_id": propagation, "authority_deadline_at": iso(deadline), "cancellation": context,
             "activity_members": activity_members(events, &scope.id)?, "timer_members": timer_members(events, &scope.id)?,
-            "wait_members": [], "child_members": []}));
+            "wait_members": [], "child_members": child_members(events, run, &scope.id)?}));
     }
     Ok(members)
+}
+
+/// `CancellationScopeDescendants::propagation`: the event that carried the
+/// parent's request to the descendant. That is its own request when the
+/// roots agree, else the conflict recorded when a competing root arrived.
+fn propagation(events: &[Event], run: &RunFacts, scope: &Scope, request: &Event, accepted: &Value, parent: &Value) -> Result<String> {
+    let invalid = || no("cancellation_scope_descendant_request_history_invalid");
+    let parent_root = &parent["root_context"]["root_request_id"];
+    if accepted["root_context"]["root_request_id"] == *parent_root {
+        if request.payload["parent_scope_id"] != scope.parent.as_str() {
+            return Err(invalid());
+        }
+        return Ok(request.id.clone());
+    }
+    events.iter()
+        .find(|event| {
+            let incoming = &event.payload["incoming_cancellation"];
+            event.kind == CONFLICT_EVENT && event.payload["scope_id"] == scope.id.as_str()
+                && event.payload["parent_scope_id"] == scope.parent.as_str()
+                && incoming["root_context"]["root_request_id"] == *parent_root
+                && event.payload["accepted_cancellation"] == *accepted
+                && *incoming == for_descendant(parent, context_request(incoming).unwrap_or_default(), run, &scope.id)
+        })
+        .map(|event| event.id.clone())
+        .ok_or_else(invalid)
 }
 
 /// A descendant's parent context; a root parent has none here, since a
@@ -717,6 +864,21 @@ pub(super) fn guard_reason(commands: &[Value], protocol_supported: bool) -> (Opt
         }
     }
     (reason, unavailable)
+}
+
+/// Server #1800: a request names a scope other than root, opened before
+/// the batch. Scopes open through their own route, never inside a batch.
+fn request_refusal(scopes: &[Scope], requests: &[&Value], start: i64) -> Option<&'static str> {
+    requests.iter().find_map(|request| {
+        let scope = request["scope_id"].as_str().unwrap_or_default();
+        if scope == ROOT {
+            Some("root_scope_requires_run_cancellation")
+        } else if !recorded_before(scopes, scope, start) {
+            Some("operation_scope_not_recorded")
+        } else {
+            None
+        }
+    })
 }
 
 /// A delivery boundary named by a worker.
@@ -856,6 +1018,7 @@ struct Reference {
     authority_deadline_at: String,
     activity_members: Vec<Value>,
     timer_members: Vec<Value>,
+    child_members: Vec<Value>,
 }
 
 fn reference(events: &[Event], scopes: &[Scope], run: &RunFacts, scope_id: &str, preparation_id: Option<&str>) -> Result<Option<Reference>> {
@@ -909,6 +1072,7 @@ fn reference(events: &[Event], scopes: &[Scope], run: &RunFacts, scope_id: &str,
         authority_deadline_at: snapshot["authority_deadline_at"].as_str().unwrap_or_default().to_owned(),
         activity_members: list("activity_members"),
         timer_members: list("timer_members"),
+        child_members: list("child_members"),
     }))
 }
 
@@ -932,6 +1096,7 @@ fn earlier(events: &[Event], scopes: &[Scope], run: &RunFacts, current: &Referen
             || original.context != current.context
             || original.activity_members != current.activity_members
             || original.timer_members != current.timer_members
+            || original.child_members != current.child_members
         {
             return Err(no("cancellation_scope_descendant_delivery_membership_mismatch"));
         }
@@ -1046,6 +1211,12 @@ fn receipts(events: &[Event], reference: &Reference, delivery: &Event) -> Result
         receipt["activity_execution_id"] = execution.clone();
         result.activities.push(receipt);
     }
+    for member in &reference.child_members {
+        let receipt = child_receipt(&prefix, reference, member, "ChildCancellationRequested")?
+            .ok_or_else(|| no("cancellation_scope_child_delivery_not_established"))?;
+        let resolved = child_receipt(&prefix, reference, member, "ChildCancellationResolved")?;
+        result.children.push(child_cancellation(member, receipt, resolved));
+    }
     Ok(result)
 }
 
@@ -1053,6 +1224,84 @@ fn receipts(events: &[Event], reference: &Reference, delivery: &Event) -> Result
 struct Receipts {
     activities: Vec<Value>,
     timers: Vec<Value>,
+    children: Vec<Value>,
+}
+
+/// `ScopedChildCancellationDelivery::receipt`: the parent's one receipt of
+/// a kind for a frozen child under this preparation.
+fn child_receipt<'a>(events: &'a [Event], reference: &Reference, member: &Value, kind: &str) -> Result<Option<&'a Event>> {
+    let mut matching = events.iter().filter(|event| {
+        event.kind == kind && event.command_id.is_none() && event.payload["sequence"] == member["sequence"]
+            && event.payload["cancellation_scope"]["schema"] == CHILD_SCOPE_SCHEMA
+            && event.payload["cancellation_scope"]["preparation_history_event_id"] == reference.event_id.as_str()
+    });
+    let first = matching.next();
+    if matching.next().is_some() || first.is_some_and(|event| event.payload["cancellation_scope"]["member"] != *member) {
+        return Err(no("cancellation_scope_child_delivery_not_established"));
+    }
+    Ok(first)
+}
+
+/// The child receipt `PortableCancellationScopeDelivery` answers.
+fn child_cancellation(member: &Value, receipt: &Event, resolved: Option<&Event>) -> Value {
+    let policy = member["cancellation_policy"].as_str().unwrap_or_default();
+    json!({"child_call_id": member["child_call_id"], "child_workflow_run_id": member["child_workflow_run_id"],
+        "history_event_id": receipt.id, "resolution_history_event_id": resolved.map(|event| event.id.clone()),
+        "request_id": receipt.payload["child_request_id"], "policy": policy,
+        "ready": policy != "wait_cancellation_completed" || resolved.is_some()})
+}
+
+/// `ScopedChildCancellationDelivery::assertReady` for one reference: each
+/// child has its receipt, and a waited or already closed one its
+/// resolution after it.
+fn children_ready(events: &[Event], reference: &Reference) -> Result<()> {
+    for member in &reference.child_members {
+        let receipt = child_receipt(events, reference, member, "ChildCancellationRequested")?
+            .ok_or_else(|| no("cancellation_scope_child_delivery_not_established"))?;
+        if member["cancellation_policy"] != "wait_cancellation_completed" && receipt.payload["request_outcome"] != "already_terminal" {
+            continue;
+        }
+        let resolved = child_receipt(events, reference, member, "ChildCancellationResolved")?;
+        if resolved.is_none_or(|resolved| resolved.sequence <= receipt.sequence) {
+            return Err(no("cancellation_scope_child_completion_not_established"));
+        }
+    }
+    Ok(())
+}
+
+/// The fields a scoped child receipt and its resolution share
+/// (`ScopedChildCancellationDelivery::base`).
+fn child_base(run_id: &str, reference: &Reference, member: &Value) -> Value {
+    let origin = &reference.context;
+    json!({"sequence": member["sequence"], "policy": member["cancellation_policy"], "parent_request_id": context_request(origin),
+        "root_request_id": origin["root_context"]["root_request_id"], "cleanup_deadline_at": last_lineage(origin)["cleanup_deadline_at"],
+        "child_workflow_instance_id": member["child_workflow_instance_id"], "child_workflow_run_id": member["child_workflow_run_id"],
+        "cancellation_scope": {"schema": CHILD_SCOPE_SCHEMA, "workflow_run_id": run_id, "scope_id": reference.scope_id,
+            "request_id": reference.request_id, "preparation_history_event_id": reference.event_id,
+            "authority_deadline_at": reference.authority_deadline_at, "cancellation": origin, "member": member}})
+}
+
+/// The `cancellation-context/v1` a scoped child receives as its parent's
+/// request (a Native divergence: the engine sends v2 with the scope
+/// origin). Its root is the scope's root, its lineage the scope lineage's
+/// first entry for each run, and its deadline the earlier of the scope's
+/// and the preparation's authority.
+fn child_parent_context(origin: &Value, authority_deadline_at: &str) -> Value {
+    let root = &origin["root_context"];
+    let mut lineage: Vec<Value> = Vec::new();
+    for entry in origin["lineage"].as_array().into_iter().flatten() {
+        if lineage.iter().all(|seen| seen["workflow_run_id"] != entry["workflow_run_id"]) {
+            lineage.push(json!({"request_id": entry["request_id"], "workflow_instance_id": entry["workflow_instance_id"],
+                "workflow_run_id": entry["workflow_run_id"]}));
+        }
+    }
+    let deadline = [context_deadline(origin), instant(&json!(authority_deadline_at))].into_iter().flatten().min();
+    let parent_request = if lineage.len() > 1 { lineage[lineage.len() - 2]["request_id"].clone() } else { Value::Null };
+    json!({"schema": "durable-workflow.cancellation-context/v1", "request_id": lineage.last().map_or(Value::Null, |last| last["request_id"].clone()),
+        "root_request_id": root["root_request_id"], "root_workflow_instance_id": root["root_workflow_instance_id"],
+        "root_workflow_run_id": root["root_workflow_run_id"], "parent_request_id": parent_request, "reason": root["reason"],
+        "requester": root["requester"], "source": root["source"], "requested_at": root["requested_at"],
+        "cleanup_deadline_at": deadline.map(iso), "lineage": lineage})
 }
 
 /// The refusal shapes of the open and delivery routes.
@@ -1522,6 +1771,7 @@ store_methods! {
                     Ok(receipts) => {
                         Self::scope_extend(&mut response, "timer_cancellations", receipts.timers);
                         Self::scope_extend(&mut response, "activity_cancellations", receipts.activities);
+                        Self::scope_extend(&mut response, "child_cancellations", receipts.children);
                     }
                     Err(error) => return Self::scope_partial(response, error),
                 }
@@ -1542,6 +1792,12 @@ store_methods! {
                         receipt["activity_execution_id"] = member["activity_execution_id"].clone();
                         Self::scope_extend(&mut response, "activity_cancellations", vec![receipt]);
                     }
+                    Err(error) => return Self::scope_partial(response, error),
+                }
+            }
+            for member in &reference.child_members {
+                match Box::pin(self.scoped_child_delivery(tx, task_id, run_id, owner, attempt, reference, member)).await {
+                    Ok(receipt) => Self::scope_extend(&mut response, "child_cancellations", vec![receipt]),
                     Err(error) => return Self::scope_partial(response, error),
                 }
             }
@@ -1655,7 +1911,7 @@ store_methods! {
             payload["activity_members"] = json!(activity_members(&events, scope_id)?);
             payload["timer_members"] = json!(timer_members(&events, scope_id)?);
             payload["wait_members"] = json!([]);
-            payload["child_members"] = json!([]);
+            payload["child_members"] = json!(child_members(&events, &facts, scope_id)?);
             payload["descendant_members"] = json!(descendant_members(&events, &scopes, &facts, scope_id, authority_deadline)?);
             if events.iter().any(|event| {
                 matches!(event.kind.as_str(), "ActivityCancelled" | "TimerCancelled" | "SignalWaitCancelled" | "ConditionWaitCancelled")
@@ -1711,6 +1967,7 @@ store_methods! {
         let own = reference(events, scopes, facts, preparation.payload["scope_id"].as_str().unwrap_or_default(), Some(&preparation.id))?
             .ok_or_else(|| no("cancellation_scope_preparation_reference_invalid"))?;
         Self::timers_ready(tx, events, facts, &own).await?;
+        children_ready(events, &own)?;
         for member in preparation.payload["descendant_members"].as_array().into_iter().flatten() {
             let scope_id = member["scope_id"].as_str().unwrap_or_default();
             let descendant = reference(events, scopes, facts, scope_id, Some(&preparation.id))?
@@ -1720,6 +1977,7 @@ store_methods! {
                 || member["authority_deadline_at"] != descendant.authority_deadline_at.as_str()
                 || member["activity_members"].as_array() != Some(&descendant.activity_members)
                 || member["timer_members"].as_array() != Some(&descendant.timer_members)
+                || member["child_members"].as_array() != Some(&descendant.child_members)
             {
                 return Err(no("cancellation_scope_descendant_delivery_membership_mismatch"));
             }
@@ -1734,8 +1992,106 @@ store_methods! {
                 Self::activity_ready(tx, events, facts, &descendant.context, activity["sequence"].as_i64().unwrap_or_default()).await?;
             }
             Self::timers_ready(tx, events, facts, &descendant).await?;
+            children_ready(events, &descendant)?;
         }
         Ok(())
+    }
+
+    /// `ScopedChildCancellationDelivery::request` for one frozen child: asks
+    /// an open child to cancel unless its policy abandons it, records the
+    /// parent's receipt once, and its resolution once the child has closed.
+    #[allow(clippy::too_many_arguments)]
+    async fn scoped_child_delivery(&self, tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str, owner: &str, attempt: i64,
+        reference: &Reference, member: &Value) -> Result<Value>
+    {
+        let claim = Self::scope_claim(tx, task_id, run_id, owner, attempt).await?;
+        let (_, facts) = Self::scope_run(tx, run_id).await?;
+        let events = Self::scope_events(tx, run_id).await?;
+        let scopes = scopes(&events, run_id)?;
+        let expired = |events: &[Event], scopes: &[Scope]| -> Result<bool> {
+            let at = now();
+            Ok(!authority(&facts, events, scopes, &reference.scope_id)?.active
+                || context_deadline(&reference.context).is_none_or(|deadline| at >= deadline)
+                || instant(&json!(reference.authority_deadline_at)).is_none_or(|deadline| at >= deadline))
+        };
+        if expired(&events, &scopes)? {
+            return Err(no("cancellation_scope_authority_expired"));
+        }
+        let policy = member["cancellation_policy"].as_str().unwrap_or_default().to_owned();
+        let child_run = member["child_workflow_run_id"].as_str().unwrap_or_default().to_owned();
+        let child_instance = member["child_workflow_instance_id"].as_str().unwrap_or_default().to_owned();
+        let child = Self::query("SELECT workflow_instance_id,namespace FROM workflow_runs WHERE id=$1")
+            .bind(&child_run).fetch_optional(&mut **tx).await?;
+        let parent_namespace = DB::string(&claim, "namespace")?;
+        match &child {
+            Some(child) if DB::string(child, "workflow_instance_id")? == child_instance && DB::string(child, "namespace")? == parent_namespace => {}
+            _ => return Err(no("cancellation_scope_child_target_mismatch")),
+        }
+        let terminal_sql = "SELECT id,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('WorkflowCompleted','WorkflowFailed','WorkflowCancelled','WorkflowTerminated') ORDER BY sequence LIMIT 1";
+        let mut terminal = Self::query(terminal_sql).bind(&child_run).fetch_optional(&mut **tx).await?;
+        let base = child_base(run_id, reference, member);
+        let snapshot = Self::task_snapshot(&claim)?;
+        let receipt = child_receipt(&events, reference, member, "ChildCancellationRequested")?.cloned();
+        let receipt = match receipt {
+            Some(receipt) => receipt.payload.as_ref().clone(),
+            None => {
+                let mut outcome = if policy == "abandon" { "abandoned" } else { "already_terminal" };
+                let mut context = Value::Null;
+                if policy != "abandon" && terminal.is_none() {
+                    let parent = child_parent_context(&reference.context, &reference.authority_deadline_at);
+                    let caller = json!({"caller": {"type": "workflow", "label": "Workflow"},
+                        "auth": {"status": "not_applicable", "method": "none"},
+                        "workflow": {"parent_instance_id": facts.instance, "parent_run_id": run_id, "sequence": member["sequence"],
+                            "child_call_id": member["child_call_id"], "cancellation_scope_id": reference.scope_id}});
+                    let boundary = super::child_cancellation::ChildBoundary { child_instance: child_instance.clone(),
+                        child_run: child_run.clone(), policy: policy.clone() };
+                    Self::request_scoped_child_cancellation(tx, &boundary, &parent, &caller).await?;
+                    context = Self::current_cancellation_context(tx, &child_run).await?.unwrap_or(Value::Null);
+                    outcome = "accepted";
+                    terminal = Self::query(terminal_sql).bind(&child_run).fetch_optional(&mut **tx).await?;
+                }
+                let events = Self::scope_events(tx, run_id).await?;
+                if expired(&events, &scopes)? {
+                    return Err(no("cancellation_scope_authority_expired"));
+                }
+                let mut payload = base.clone();
+                payload["child_request_id"] = context["request_id"].clone();
+                payload["child_root_request_id"] = context["root_request_id"].clone();
+                payload["child_cleanup_deadline_at"] = context["cleanup_deadline_at"].clone();
+                payload["child_cancellation"] = context;
+                payload["request_outcome"] = json!(outcome);
+                payload["rejection_reason"] = Value::Null;
+                payload["task"] = snapshot.clone();
+                Self::append_returning(tx, run_id, "ChildCancellationRequested", payload.clone(), Some(task_id), None).await?;
+                payload
+            }
+        };
+        let events = Self::scope_events(tx, run_id).await?;
+        let requested = child_receipt(&events, reference, member, "ChildCancellationRequested")?
+            .ok_or_else(|| no("cancellation_scope_child_delivery_not_established"))?.clone();
+        let mut resolved = child_receipt(&events, reference, member, "ChildCancellationResolved")?.cloned();
+        if policy != "abandon" && resolved.is_none()
+            && let Some(terminal) = &terminal
+        {
+            if expired(&events, &scopes)? {
+                return Err(no("cancellation_scope_authority_expired"));
+            }
+            let kind = DB::string(terminal, "event_type")?;
+            let mut payload = base;
+            payload["child_request_id"] = receipt["child_request_id"].clone();
+            payload["child_root_request_id"] = receipt["child_root_request_id"].clone();
+            payload["child_cleanup_deadline_at"] = receipt["child_cleanup_deadline_at"].clone();
+            payload["child_status"] = json!(super::child_cancellation::child_status(&kind));
+            payload["child_terminal_history_event_id"] = json!(DB::string(terminal, "id")?);
+            payload["child_terminal_event_type"] = json!(kind);
+            payload["reason"] = DB::document_row(terminal, "payload")?["reason"].clone();
+            payload["task"] = snapshot;
+            Self::append_returning(tx, run_id, "ChildCancellationResolved", payload, Some(task_id), None).await?;
+            let events = Self::scope_events(tx, run_id).await?;
+            resolved = child_receipt(&events, reference, member, "ChildCancellationResolved")?.cloned();
+        }
+        tx.summary_changed(run_id);
+        Ok(child_cancellation(member, &requested, resolved.as_ref()))
     }
 
     /// `ScopedActivityDeliveryPolicy::assertReady` for one sequence.
@@ -2061,45 +2417,145 @@ store_methods! {
         Ok((payload, activity_task))
     }
 
+    /// Server #1800: a store that runs workflow-authored scope cancellation
+    /// and scoped children before the capability is advertised.
+    #[cfg(debug_assertions)]
+    pub(super) fn with_cancellation_scope_execution(&self) -> Self {
+        let mut store = self.in_namespace(&self.namespace);
+        store.cancellation_scope_execution = true;
+        store
+    }
+
     /// `CancellationScopeDescendants::request`: records a request for every
     /// unshielded descendant not yet requested, with its parent's context.
     pub(super) async fn request_scope_descendants(&self, tx: &mut Transaction<'_, DB>, run_id: &str, scope_id: &str) -> Result<()> {
         let events = Self::scope_events(tx, run_id).await?;
         let scopes = scopes(&events, run_id)?;
         for scope in descendants(&scopes, scope_id)? {
-            self.request_scope(tx, run_id, &scope.id, &scope.parent).await?;
+            Box::pin(self.request_scope(tx, run_id, &scope.id, Some(&scope.parent), None)).await?;
         }
         Ok(())
     }
 
-    /// `CancellationScopeRequests::request` with a parent: the scope's
-    /// accepted request, bounding live claims to the cleanup lease and
-    /// leaving a workflow task when the run has none open.
-    async fn request_scope(&self, tx: &mut Transaction<'_, DB>, run_id: &str, scope_id: &str, parent_scope_id: &str) -> Result<()> {
+    /// Server #1800: `request_scope_cancellation` at `sequence`. A scope's
+    /// first request is a direct one from the workflow; a scope that
+    /// already holds a request keeps it. The step event always records
+    /// which, so replay finds one event at the command's sequence.
+    pub(super) async fn request_scope_cancellation(&self, tx: &mut Transaction<'_, DB>, run_id: &str, task: &DB::Row, command: &Value,
+        sequence: i64) -> Result<()>
+    {
+        let request = request_command(command)?;
+        let task_id = DB::string(task, "id")?;
+        let accepted = Box::pin(self.request_scope(tx, run_id, &request.scope_id, None, Some(&request))).await?;
+        let payload = json!({"schema": REQUEST_STEP_SCHEMA, "workflow_run_id": run_id, "sequence": sequence, "scope_id": request.scope_id,
+            "request_outcome": if accepted.created { "accepted" } else { "existing" }, "request_id": accepted.request_id,
+            "request_history_event_id": accepted.event_id, "reason": request.reason,
+            "cleanup_timeout_seconds": request.cleanup_timeout_seconds});
+        Self::append(tx, run_id, REQUEST_STEP_EVENT, payload, Some(&task_id), None).await?;
+        tx.summary_changed(run_id);
+        Ok(())
+    }
+
+    /// Server #1800: after a completion that requested a scope's
+    /// cancellation and left the run open, a workflow task to deliver it,
+    /// unless one is already ready or leased (`CancellationScopeRequests`
+    /// leaves one when the run has none open).
+    pub(super) async fn scope_request_resume(tx: &mut Transaction<'_, DB>, run_id: &str, task_id: &str, queue: &str)
+        -> Result<Option<String>>
+    {
+        let mut requested = None;
+        for row in Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND workflow_task_id=$2 AND event_type='ScopeCancellationRequested' ORDER BY sequence")
+            .bind(run_id).bind(task_id).fetch_all(&mut **tx).await?
+        {
+            let payload = DB::document_row(&row, "payload")?;
+            if payload["request_outcome"] == "accepted" {
+                requested = Some(payload);
+            }
+        }
+        let Some(requested) = requested else {
+            return Ok(None);
+        };
+        let open = Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
+            .bind(run_id).fetch_one(&mut **tx).await?;
+        if open > 0 {
+            return Ok(None);
+        }
+        let task = Self::create_task(tx, run_id, queue, "workflow", json!({"resume_source_kind": "cancellation_scope_request",
+            "resume_source_id": requested["request_history_event_id"], "workflow_command_id": requested["request_id"],
+            "scope_id": requested["scope_id"]})).await?;
+        tx.summary_changed(run_id);
+        Ok(Some(task))
+    }
+
+    /// `CancellationScopeRequests::request`: with a parent, the scope
+    /// inherits that parent's accepted context; without one, a direct
+    /// request from the workflow (Server #1800). A scope keeps its first
+    /// request. A different inherited root records
+    /// `CancellationScopeRequestConflicted` once instead. A new request
+    /// bounds live claims to the cleanup lease and leaves a workflow task
+    /// when the run has none open.
+    async fn request_scope(&self, tx: &mut Transaction<'_, DB>, run_id: &str, scope_id: &str, parent_scope_id: Option<&str>,
+        direct: Option<&ScopeCancellationRequest>) -> Result<Accepted>
+    {
         let open = Self::query("SELECT id,status,lease_expires_at FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') ORDER BY id")
             .bind(run_id).fetch_all(&mut **tx).await?;
         let (run, facts) = Self::scope_run(tx, run_id).await?;
         let events = Self::scope_events(tx, run_id).await?;
         let scopes = scopes(&events, run_id)?;
         assert_scope(&scopes, scope_id)?;
-        if find(&scopes, scope_id).is_none_or(|scope| scope.parent != parent_scope_id) {
-            return Err(no("cancellation_scope_parent_mismatch"));
-        }
-        let parent = if parent_scope_id == ROOT {
-            run_context(&events, &facts).map(scoped_from_run)
-        } else {
-            context(&events, &scopes, run_id, parent_scope_id)?
-        }
-        .ok_or_else(|| no("cancellation_scope_parent_request_unavailable"))?;
-        if let Some(existing) = accepted(&events, scope_id)? {
-            if existing.payload["cancellation"]["root_context"]["root_request_id"] == parent["root_context"]["root_request_id"] {
-                return Ok(());
+        let parent = match parent_scope_id {
+            None => None,
+            Some(parent_scope_id) => {
+                if find(&scopes, scope_id).is_none_or(|scope| scope.parent != parent_scope_id) {
+                    return Err(no("cancellation_scope_parent_mismatch"));
+                }
+                let parent = if parent_scope_id == ROOT {
+                    run_context(&events, &facts).map(scoped_from_run)
+                } else {
+                    context(&events, &scopes, run_id, parent_scope_id)?
+                };
+                Some(parent.ok_or_else(|| no("cancellation_scope_parent_request_unavailable"))?)
             }
-            // A run takes one request, so a competing root cannot arrive.
-            return Err(no("cancellation_scope_request_conflict_unavailable"));
+        };
+        if let Some(existing) = accepted(&events, scope_id)? {
+            let existing_request = existing.payload["request_id"].as_str().unwrap_or_default().to_owned();
+            let kept = Accepted { event_id: existing.id.clone(), request_id: existing_request.clone(), created: false };
+            let (Some(parent), Some(parent_scope_id)) = (parent, parent_scope_id) else {
+                return Ok(kept);
+            };
+            let existing_context = context(&events, &scopes, run_id, scope_id)?.ok_or_else(|| no("cancellation_scope_request_history_invalid"))?;
+            if existing_context["root_context"]["root_request_id"] == parent["root_context"]["root_request_id"] {
+                return Ok(kept);
+            }
+            // A competing root: the accepted request stays, and the conflict
+            // is recorded once per parent and incoming root.
+            for conflict in events.iter().filter(|event| {
+                event.kind == CONFLICT_EVENT && event.payload["scope_id"] == scope_id && event.payload["parent_scope_id"] == parent_scope_id
+                    && event.payload["incoming_cancellation"]["root_context"]["root_request_id"] == parent["root_context"]["root_request_id"]
+            }) {
+                let incoming = &conflict.payload["incoming_cancellation"];
+                let incoming_request = context_request(incoming).unwrap_or_default();
+                if conflict.payload["accepted_cancellation"] != existing_context
+                    || *incoming != for_descendant(&parent, incoming_request, &facts, scope_id)
+                {
+                    return Err(no("cancellation_scope_request_history_invalid"));
+                }
+                return Ok(Accepted { event_id: conflict.id.clone(), request_id: existing_request, created: false });
+            }
+            let incoming = for_descendant(&parent, &id(), &facts, scope_id);
+            let payload = json!({"schema": REQUEST_SCHEMA, "workflow_run_id": run_id, "scope_id": scope_id, "parent_scope_id": parent_scope_id,
+                "reason": "cancellation_root_conflict", "accepted_cancellation": existing_context, "incoming_cancellation": incoming});
+            let event_id = Self::append_returning(tx, run_id, CONFLICT_EVENT, payload, None, None).await?;
+            Self::scope_progress(tx, run_id).await?;
+            tx.summary_changed(run_id);
+            return Ok(Accepted { event_id, request_id: existing_request, created: false });
         }
         let request_id = id();
-        let incoming = for_descendant(&parent, &request_id, &facts, scope_id);
+        let incoming = match (&parent, direct) {
+            (Some(parent), _) => for_descendant(parent, &request_id, &facts, scope_id),
+            (None, Some(direct)) => direct_context(&facts, scope_id, &request_id, direct),
+            (None, None) => return Err(no("cancellation_scope_parent_request_unavailable")),
+        };
         let current = authority(&facts, &events, &scopes, scope_id)?;
         let incoming_deadline = context_deadline(&incoming);
         if !current.active || incoming_deadline.is_none_or(|deadline| now() >= deadline) {
@@ -2131,7 +2587,7 @@ store_methods! {
                 "resume_source_id": event_id, "workflow_command_id": request_id, "scope_id": scope_id})).await?;
         }
         tx.summary_changed(run_id);
-        Ok(())
+        Ok(Accepted { event_id, request_id, created: true })
     }
 
     /// `guardCancellationScopeAdmission`: a completion naming a scope needs
@@ -2139,11 +2595,32 @@ store_methods! {
     pub(super) async fn cancellation_scope_admission(tx: &mut Transaction<'_, DB>, task: &DB::Row, body: &Value, commands: &[Value],
         protocol: Option<&str>) -> Result<()>
     {
-        if !commands.iter().any(|command| command.get("cancellation_scope_id").is_some()) {
+        let requests: Vec<&Value> = commands.iter().filter(|command| command["type"] == REQUEST_COMMAND).collect();
+        if requests.is_empty() && !commands.iter().any(|command| command.get("cancellation_scope_id").is_some()) {
             return Ok(());
         }
-        let (mut reason, unavailable) = guard_reason(commands, protocol.is_some_and(protocol_supported));
-        if reason.is_none() {
+        let (mut reason, mut unavailable) = guard_reason(commands, protocol.is_some_and(protocol_supported));
+        // Server #1800: a request delivers through a cooperative claim.
+        if reason.is_none() && !requests.is_empty() && !Self::claim_supports_cancellation(task)? {
+            reason = Some("cancellation_scope_membership_unavailable");
+            unavailable.push("cooperative_cancellation");
+        }
+        if reason.is_none() && !requests.is_empty() {
+            let run_id = DB::string(task, "workflow_run_id")?;
+            let events = Self::scope_events(tx, &run_id).await?;
+            let scopes = scopes(&events, &run_id)?;
+            let next = Self::authored_sequence(tx, &run_id).await? + 1;
+            reason = request_refusal(&scopes, &requests, next);
+        }
+        // Server #1800: scope delivery cannot abandon an activity, so a
+        // scoped one is refused before it exists, not when it is delivered.
+        if reason.is_none() && commands.iter().any(|command| {
+            command["type"] == "schedule_activity" && command["cancellation_policy"] == "abandon"
+                && command["cancellation_scope_id"].as_str().is_some_and(|scope| scope != ROOT)
+        }) {
+            reason = Some("cancellation_scope_activity_abandon_not_supported");
+        }
+        if reason.is_none() && commands.iter().any(|command| command.get("cancellation_scope_id").is_some()) {
             let run_id = DB::string(task, "workflow_run_id")?;
             let events = Self::scope_events(tx, &run_id).await?;
             let scopes = scopes(&events, &run_id)?;
