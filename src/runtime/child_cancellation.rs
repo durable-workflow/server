@@ -77,7 +77,7 @@ fn descendant(parent: &Value, request_id: &str, instance: &str, run: &str) -> Va
         "cleanup_deadline_at": parent["cleanup_deadline_at"], "lineage": lineage})
 }
 
-fn child_status(event_type: &str) -> &'static str {
+pub(super) fn child_status(event_type: &str) -> &'static str {
     match event_type {
         "WorkflowCompleted" => "completed",
         "WorkflowFailed" => "failed",
@@ -99,7 +99,7 @@ where
     usize: ColumnIndex<DB::Row>,
 {
     /// The cancellation context of a run's current request, if any.
-    async fn current_cancellation_context(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Option<Value>> {
+    pub(super) async fn current_cancellation_context(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Option<Value>> {
         let run = Self::query("SELECT cancellation_request_command_id FROM workflow_runs WHERE id=$1")
             .bind(run_id).fetch_one(&mut **tx).await?;
         let Some(request_id) = DB::optional_string(&run, "cancellation_request_command_id")? else {
@@ -243,6 +243,27 @@ where
         super::selections::merge(&mut payload, &sibling.metadata);
         payload[super::group_cancellation::CAUSE] = cause.clone();
         Self::append(tx, parent_run, "ChildCancellationRequested", payload, None, None).await
+    }
+
+    /// Server #1800: a scope delivery asks an open child to cancel under
+    /// the scope's request, as the workflow that started it. A child that
+    /// already holds a request under another root is refused before
+    /// anything is written; one under the same root keeps its request.
+    pub(super) async fn request_scoped_child_cancellation(
+        tx: &mut Transaction<'_, DB>,
+        boundary: &ChildBoundary,
+        parent: &Value,
+        caller: &Value,
+    ) -> Result<()> {
+        let existing = Self::current_cancellation_context(tx, &boundary.child_run).await?;
+        if existing.is_some_and(|existing| existing["root_request_id"] != parent["root_request_id"]) {
+            return Err(refuse(StatusCode::CONFLICT, "cancellation_scope_child_request_refused"));
+        }
+        let result = Self::request_child_cancellation_from_parent(tx, boundary, parent, Some(caller), Arc::new(Semaphore::new(1))).await?;
+        if result.outcome != "accepted" {
+            return Err(refuse(StatusCode::CONFLICT, "cancellation_scope_child_request_refused"));
+        }
+        Ok(())
     }
 
     /// `ParentClosePolicyEnforcer::enforce`: once a parent closes, each child

@@ -449,6 +449,11 @@ where
             .bind(parallel.get("parallel_group_path").map(DB::document)).execute(&mut **tx).await?;
         let mut scheduled = json!({"sequence":sequence,"workflow_link_id":call,"child_call_id":call,"child_workflow_instance_id":child_instance,"child_workflow_run_id":child_run,"child_workflow_class":workflow_type,"child_workflow_type":workflow_type,"parent_close_policy":policies.parent_close,"cancellation_policy":policies.cancellation,"retry_policy":retry_policy,"timeout_policy":authored_timeout_policy});
         super::selections::merge(&mut scheduled, &parallel);
+        // Server #1800: a scoped child names its scope on both events, as
+        // the engine's `ScopedChildCancellation::members` reads them.
+        if let Some(scope) = command.get("cancellation_scope_id").filter(|scope| scope.is_string()) {
+            scheduled["cancellation_scope_id"] = scope.clone();
+        }
         let mut started = scheduled.clone();
         if let Some(identifier) = requested {
             scheduled["requested_child_id"] = json!(identifier);

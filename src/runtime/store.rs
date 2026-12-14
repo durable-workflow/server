@@ -51,6 +51,8 @@ const TASK_SNAPSHOT_EVENTS: &[&str] = &[
     "MemoUpserted",
     "MessageCursorAdvanced",
     "SearchAttributesUpserted",
+    // Native's scope cancellation request (Server #1800).
+    "ScopeCancellationRequested",
     "SelectionOperationCancelled",
     "SideEffectRecorded",
     "SignalApplied",
@@ -228,6 +230,9 @@ pub(super) struct Store<DB: Backend> {
     /// `DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED` is on.
     pub(super) strict_workflow: Option<super::avro_json_strict_workflow::Config>,
     pub(super) workflow_turn_mode: super::workflow_turns::Mode,
+    /// Server #1800: workflow-authored scope cancellation and scoped child
+    /// workflows, before the capability is advertised.
+    pub(super) cancellation_scope_execution: bool,
     /// The scheduler holds its own Store clone before the fixture is enabled.
     #[cfg(debug_assertions)]
     pub(super) grouped_timeout_fixture: Arc<std::sync::atomic::AtomicBool>,
@@ -498,6 +503,7 @@ where
             activity_failure_causes: false,
             strict_workflow: None,
             workflow_turn_mode: super::workflow_turns::Mode::Disabled,
+            cancellation_scope_execution: false,
             #[cfg(debug_assertions)]
             grouped_timeout_fixture: Default::default(),
             workflow_task_lease_seconds: 60,
@@ -548,6 +554,7 @@ where
             activity_failure_causes: self.activity_failure_causes,
             strict_workflow: self.strict_workflow.clone(),
             workflow_turn_mode: self.workflow_turn_mode,
+            cancellation_scope_execution: self.cancellation_scope_execution,
             #[cfg(debug_assertions)]
             grouped_timeout_fixture: self.grouped_timeout_fixture.clone(),
             workflow_task_lease_seconds: self.workflow_task_lease_seconds,
@@ -2120,7 +2127,7 @@ where
         let activities = DB::optional_number(&run, "authored_activity_sequence")?.unwrap_or(0);
         let timers = DB::optional_number(&run, "authored_timer_sequence")?.unwrap_or(0);
         let children = DB::optional_number(&run, "authored_child_sequence")?.unwrap_or(0);
-        let wait = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('SignalWaitOpened','ConditionWaitOpened','VersionMarkerRecorded','MemoUpserted','SideEffectRecorded','SearchAttributesUpserted','ExternalSignalRequested') ORDER BY sequence DESC LIMIT 1")
+        let wait = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('SignalWaitOpened','ConditionWaitOpened','VersionMarkerRecorded','MemoUpserted','SideEffectRecorded','SearchAttributesUpserted','ExternalSignalRequested','ScopeCancellationRequested') ORDER BY sequence DESC LIMIT 1")
             .bind(run_id).fetch_optional(&mut **tx).await?;
         let wait_sequence = wait
             .map(|row| DB::document_row(&row, "payload"))
@@ -2188,7 +2195,7 @@ where
         .map(|row| DB::number(&row, "sequence"))
         .transpose()?
         .unwrap_or(0);
-        let wait = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('SignalWaitOpened','ConditionWaitOpened','VersionMarkerRecorded','MemoUpserted','SideEffectRecorded','SearchAttributesUpserted','ExternalSignalRequested') ORDER BY sequence DESC LIMIT 1")
+        let wait = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('SignalWaitOpened','ConditionWaitOpened','VersionMarkerRecorded','MemoUpserted','SideEffectRecorded','SearchAttributesUpserted','ExternalSignalRequested','ScopeCancellationRequested') ORDER BY sequence DESC LIMIT 1")
             .bind(run_id).fetch_optional(&mut **tx).await?;
         let wait_sequence = wait
             .map(|row| DB::document_row(&row, "payload"))
@@ -5242,13 +5249,17 @@ where
         for (index, command) in commands.iter().enumerate() {
             // `cancellation_scope_id` is checked by the scope admission guard
             // after ownership, before PHP's normalizer reads field scopes.
-            // Native records activity and timer membership only, so a scoped
-            // child or wait keeps its field refusal.
+            // Native records activity and timer membership, and child
+            // membership with scope execution (Server #1800), so a scoped
+            // wait keeps its field refusal.
             let unscoped;
             let scoped = command.get("cancellation_scope_id").is_some();
-            let command = if scoped
-                && !matches!(command["type"].as_str(), Some("start_child_workflow" | "open_signal_wait" | "open_condition_wait"))
-            {
+            let field_refused = match command["type"].as_str() {
+                Some("start_child_workflow") => !self.cancellation_scope_execution,
+                Some("open_signal_wait" | "open_condition_wait") => true,
+                _ => false,
+            };
+            let command = if scoped && !field_refused {
                 let mut stripped = command.clone();
                 if let Some(fields) = stripped.as_object_mut() {
                     fields.remove("cancellation_scope_id");
@@ -5377,6 +5388,9 @@ where
                 super::external_signals::COMMAND => {
                     super::external_signals::validate(command)?;
                 }
+                super::cancellation_scopes::REQUEST_COMMAND if self.cancellation_scope_execution => {
+                    super::cancellation_scopes::request_command(command)?;
+                }
                 super::wait_timeouts::RESOLVE_CONDITION_WAIT => {
                     reject_fields(command, &["type", "condition_wait_id", "satisfied", "input_receipt_sequence", "competing_resolution_event_id"])?;
                     super::wait_timeouts::ConditionDecision::parse(command)?;
@@ -5485,7 +5499,7 @@ where
         }
         // PHP admits cancellation scopes before it guards worker-session
         // commands, and guards both before validating streams.
-        Self::cancellation_scope_admission(&mut tx, &task, &body, commands, protocol).await?;
+        Box::pin(Self::cancellation_scope_admission(&mut tx, &task, &body, commands, protocol)).await?;
         self.guard_worker_session_commands(&mut tx, &task, task_id, &body, protocol, commands).await?;
         // .github#232: explicit group failure policies, before anything changes.
         self.guard_parallel_group_policies(&mut tx, &task, commands).await?;
@@ -5846,6 +5860,9 @@ where
             if let Some(successor) = Self::resume_undelivered_cancellation(&mut tx, &run_id, &task, &queue).await? {
                 created.push(successor);
             }
+            if let Some(successor) = Box::pin(Self::scope_request_resume(&mut tx, &run_id, task_id, &queue)).await? {
+                created.push(successor);
+            }
             // PHP reports the run's next message task with the tasks the
             // commands created.
             let attempted = task_payload["workflow_signal_id"].as_str().or_else(|| task_payload["resume_source_id"].as_str())
@@ -6024,6 +6041,11 @@ where
                 let mut turn = start_turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 turn.get_or_insert(started.turn);
             }
+        } else if command["type"] == super::cancellation_scopes::REQUEST_COMMAND {
+            // Server #1800: one authored sequence; the scope's request and
+            // the step event commit with the turn.
+            sequence += 1;
+            Box::pin(self.request_scope_cancellation(tx, run_id, task, command, sequence)).await?;
         } else if command["type"] == super::external_signals::COMMAND {
             // Server #1134: one authored sequence, delivered and resolved in
             // this transaction; the sender's next turn reads the outcome.

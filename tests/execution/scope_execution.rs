@@ -1,0 +1,401 @@
+use super::*;
+
+// Server #1800: workflow code requests a cancellation scope's cancellation
+// with `request_scope_cancellation`, and delivery reaches the scope's
+// activities, timers and child workflows. Behind the debug-only switch
+// until the capability is advertised.
+
+const PROTOCOL: &str = "1.20";
+
+async fn scoped_app(database: &TestDatabase) -> Router {
+    router(database.open().await.unwrap().with_cancellation_scope_execution())
+}
+
+async fn register_scope_workers(app: &Router) {
+    for (worker, queue, workflows) in [("scope-worker", "test", json!(["echo"])), ("child-worker", "kids", json!(["child"]))] {
+        let (status, body) = request_protocol(app, "POST", "/api/worker/register", json!({"worker_id": worker, "task_queue": queue,
+            "runtime": "php", "supported_workflow_types": workflows, "supported_activity_types": ["act"],
+            "capabilities": ["cooperative_cancellation"]}), PROTOCOL).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+}
+
+async fn claim(app: &Router, worker: &str, queue: &str) -> Value {
+    let (status, body) = request_protocol(app, "POST", "/api/worker/workflow-tasks/poll",
+        json!({"worker_id": worker, "task_queue": queue, "timeout_seconds": 0}), PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["task"].clone()
+}
+
+fn owned(task: &Value, extra: Value) -> Value {
+    let mut body = json!({"lease_owner": task["lease_owner"], "workflow_task_attempt": task["workflow_task_attempt"]});
+    for (key, value) in extra.as_object().unwrap() {
+        body[key] = value.clone();
+    }
+    body
+}
+
+async fn task_call(app: &Router, task: &Value, route: &str, extra: Value) -> (StatusCode, Value) {
+    request_protocol(app, "POST", &format!("/api/worker/workflow-tasks/{}/{route}", task["task_id"].as_str().unwrap()),
+        owned(task, extra), PROTOCOL).await
+}
+
+async fn open_scope(app: &Router, task: &Value, sequence: i64, parent: &str) -> String {
+    let (status, body) = task_call(app, task, "cancellation-scopes/open", json!({"sequence": sequence, "parent_scope_id": parent})).await;
+    assert_eq!((status, &body["opened"]), (StatusCode::OK, &json!(true)), "{body}");
+    body["scope_id"].as_str().unwrap().to_owned()
+}
+
+async fn complete(app: &Router, task: &Value, commands: Value) -> (StatusCode, Value) {
+    task_call(app, task, "complete", json!({"commands": commands})).await
+}
+
+fn activity(scope: &str) -> Value {
+    json!({"type": "schedule_activity", "activity_type": "act", "queue": "test", "cancellation_scope_id": scope,
+        "arguments": envelope(Payload::Array(vec![]))})
+}
+
+fn timer(scope: &str) -> Value {
+    json!({"type": "start_timer", "delay_seconds": 3600, "cancellation_scope_id": scope})
+}
+
+fn child(scope: &str, policy: &str) -> Value {
+    json!({"type": "start_child_workflow", "workflow_type": "child", "queue": "kids", "cancellation_policy": policy,
+        "arguments": envelope(Payload::Array(vec![Payload::Long(1)])), "cancellation_scope_id": scope})
+}
+
+fn cancel(scope: &str) -> Value {
+    json!({"type": "request_scope_cancellation", "scope_id": scope, "reason": "customer withdrew", "cleanup_timeout_seconds": 300})
+}
+
+fn events_of<'a>(history: &'a Value, kind: &str) -> Vec<&'a Value> {
+    history.as_array().unwrap().iter().filter(|event| event["event_type"] == kind).collect()
+}
+
+/// History event ids by type, from the export bundle.
+async fn ids(app: &Router, workflow: &Value, run: &Value, kind: &str) -> Vec<Value> {
+    let (status, bundle) = request(app, "GET", &format!("/api/workflows/{}/runs/{}/history/export",
+        workflow.as_str().unwrap(), run.as_str().unwrap()), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{bundle}");
+    bundle["history_events"].as_array().unwrap().iter().filter(|event| event["type"] == kind).map(|event| event["id"].clone()).collect()
+}
+
+fn boundary(scope: &str, request: &Value, sequence: i64, kind: &str) -> Value {
+    json!({"scope_id": scope, "request_id": request, "sequence": sequence, "call_kind": kind})
+}
+
+/// The scope's request from its step event.
+fn requested(history: &Value) -> Value {
+    let step = events_of(history, "ScopeCancellationRequested");
+    assert_eq!(step.len(), 1, "{history}");
+    step[0]["payload"].clone()
+}
+
+#[tokio::test]
+async fn without_the_switch_scope_cancellation_stays_unsupported() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register_scope_workers(&app).await;
+    let run = start(&app, "scope-switch-off").await;
+    let task = claim(&app, "scope-worker", "test").await;
+    let scope = open_scope(&app, &task, 1, "root").await;
+    let (status, body) = complete(&app, &task, json!([cancel(&scope)])).await;
+    assert_eq!((status, &body["reason"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("unsupported_workflow_command")), "{body}");
+    let (status, body) = complete(&app, &task, json!([child(&scope, "try_cancel")])).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    assert!(events_of(&history, "ChildWorkflowScheduled").is_empty() && events_of(&history, "ScopeCancellationRequested").is_empty());
+}
+
+/// The acceptance path: a scope holds an activity, a timer and a child;
+/// workflow code cancels it, delivery reaches all three, and the parent
+/// continues at the next authored sequence.
+#[tokio::test]
+async fn a_cancelled_scope_reaches_its_activity_timer_and_child_and_the_parent_continues() {
+    let database = TestDatabase::new().await;
+    let app = scoped_app(&database).await;
+    register_scope_workers(&app).await;
+    let run = start(&app, "scope-execution").await;
+    let first = claim(&app, "scope-worker", "test").await;
+    let scope = open_scope(&app, &first, 1, "root").await;
+    let (status, completed) = complete(&app, &first, json!([activity(&scope), timer(&scope), child(&scope, "try_cancel"), cancel(&scope)])).await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let step = requested(&history);
+    assert_eq!((step["sequence"].clone(), step["scope_id"].clone(), step["request_outcome"].clone(), step["reason"].clone(),
+        step["cleanup_timeout_seconds"].clone(), step["schema"].clone()),
+        (json!(5), json!(scope), json!("accepted"), json!("customer withdrew"), json!(300),
+            json!("durable-workflow.scope-cancellation-request/v1")));
+    let request = events_of(&history, "CancellationScopeRequested");
+    assert_eq!(request.len(), 1);
+    let request = request[0];
+    assert_eq!((ids(&app, &run["workflow_id"], &run["run_id"], "CancellationScopeRequested").await[0].clone(),
+        request["payload"]["parent_scope_id"].clone(), request["payload"]["request_id"].clone()),
+        (step["request_history_event_id"].clone(), Value::Null, step["request_id"].clone()));
+    let context = &request["payload"]["cancellation"];
+    assert_eq!(context["schema"], "durable-workflow.scoped-cancellation-context/v1");
+    assert_eq!((context["root_context"]["requester"].clone(), context["root_context"]["source"].clone(),
+        context["root_context"]["root_request_id"].clone(), context["lineage"][0]["scope_id"].clone()),
+        (json!({"type": "workflow", "id": "scope-execution", "label": "Workflow"}), json!("workflow"), step["request_id"].clone(), json!(scope)));
+    let scheduled = events_of(&history, "ChildWorkflowScheduled");
+    assert_eq!((scheduled[0]["payload"]["cancellation_scope_id"].clone(), events_of(&history, "ChildRunStarted")[0]["payload"]["cancellation_scope_id"].clone()),
+        (json!(scope), json!(scope)));
+
+    // The completion left the parent a task to deliver the request.
+    let resume = claim(&app, "scope-worker", "test").await;
+    assert!(completed["created_task_ids"].as_array().unwrap().contains(&resume["task_id"]), "{completed} {resume}");
+    let child_run = scheduled[0]["payload"]["child_workflow_run_id"].clone();
+    let at = boundary(&scope, &step["request_id"], 4, "child");
+    let (status, prepared) = task_call(&app, &resume, "cancellation-scopes/prepare", at.clone()).await;
+    assert_eq!((status, &prepared["prepared"]), (StatusCode::OK, &json!(true)), "{prepared}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let preparation = &events_of(&history, "CancellationScopeDeliveryPrepared")[0]["payload"];
+    let members = &preparation["child_members"];
+    assert_eq!(members.as_array().map(Vec::len), Some(1), "{preparation}");
+    assert_eq!((members[0]["sequence"].clone(), members[0]["child_workflow_run_id"].clone(), members[0]["cancellation_policy"].clone()),
+        (json!(4), child_run.clone(), json!("try_cancel")));
+    assert!(members[0]["descriptor_hash"].as_str().is_some_and(|hash| hash.len() == 64));
+    assert_eq!((preparation["activity_members"].as_array().map(Vec::len), preparation["timer_members"].as_array().map(Vec::len)),
+        (Some(1), Some(1)));
+
+    let (status, delivered) = task_call(&app, &resume, "cancellation-scopes/deliver", at.clone()).await;
+    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+    assert_eq!(delivered["activity_cancellations"][0]["fenced"], true, "{delivered}");
+    assert_eq!(delivered["timer_cancellations"][0]["fenced"], true, "{delivered}");
+    let receipt = &delivered["child_cancellations"][0];
+    assert_eq!((receipt["child_workflow_run_id"].clone(), receipt["policy"].clone(), receipt["ready"].clone()),
+        (child_run.clone(), json!("try_cancel"), json!(true)), "{delivered}");
+
+    // The child holds a v1 request under the scope's root, with a task.
+    let child_history = run_history(&app, &json!(scheduled[0]["payload"]["child_workflow_instance_id"]), &child_run).await;
+    let child_request = events_of(&child_history, "CooperativeCancellationRequested");
+    assert_eq!(child_request.len(), 1, "{child_history}");
+    let child_context = &child_request[0]["payload"]["cancellation"];
+    assert_eq!((child_context["schema"].clone(), child_context["root_request_id"].clone(), child_context["parent_request_id"].clone(),
+        child_context["request_id"].clone()),
+        (json!("durable-workflow.cancellation-context/v1"), step["request_id"].clone(), step["request_id"].clone(), receipt["request_id"].clone()));
+    assert_eq!(child_context["lineage"].as_array().map(Vec::len), Some(2));
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let parent_receipt = &events_of(&history, "ChildCancellationRequested")[0]["payload"];
+    assert_eq!((parent_receipt["request_outcome"].clone(), parent_receipt["cancellation_scope"]["schema"].clone()),
+        (json!("accepted"), json!("durable-workflow.scoped-child-cancellation/v1")));
+    assert!(events_of(&history, "ActivityCancelled").len() == 1 && events_of(&history, "TimerCancelled").len() == 1);
+
+    // A repeated delivery answers the same receipts and writes nothing.
+    let count = history.as_array().unwrap().len();
+    let (status, again) = task_call(&app, &resume, "cancellation-scopes/deliver", at).await;
+    assert_eq!((status, &again["history_event_id"]), (StatusCode::OK, &delivered["history_event_id"]), "{again}");
+    assert_eq!(again["child_cancellations"], delivered["child_cancellations"]);
+    assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await.as_array().unwrap().len(), count);
+
+    // The parent continues at the next authored sequence.
+    let (status, body) = complete(&app, &resume, json!([{"type": "record_side_effect", "result": envelope(Payload::Long(7))},
+        {"type": "complete_workflow", "result": envelope(Payload::Long(1))}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    assert_eq!(events_of(&history, "SideEffectRecorded")[0]["payload"]["sequence"], 6, "{history}");
+    assert_eq!(events_of(&history, "WorkflowCompleted").len(), 1);
+}
+
+#[tokio::test]
+async fn a_scope_request_is_refused_before_anything_is_written() {
+    let database = TestDatabase::new().await;
+    let app = scoped_app(&database).await;
+    register_scope_workers(&app).await;
+    let run = start(&app, "scope-refusals").await;
+    let task = claim(&app, "scope-worker", "test").await;
+    let scope = open_scope(&app, &task, 1, "root").await;
+    let before = run_history(&app, &run["workflow_id"], &run["run_id"]).await.as_array().unwrap().len();
+    let mut cases = vec![
+        (json!({"type": "request_scope_cancellation", "scope_id": scope, "extra": 1}), StatusCode::UNPROCESSABLE_ENTITY, "invalid_scope_cancellation_request"),
+        (json!({"type": "request_scope_cancellation", "scope_id": scope, "cleanup_timeout_seconds": 0}), StatusCode::UNPROCESSABLE_ENTITY, "invalid_scope_cancellation_request"),
+        (json!({"type": "request_scope_cancellation", "scope_id": scope, "reason": "x".repeat(1001)}), StatusCode::UNPROCESSABLE_ENTITY, "invalid_scope_cancellation_request"),
+        (json!({"type": "request_scope_cancellation"}), StatusCode::UNPROCESSABLE_ENTITY, "invalid_scope_cancellation_request"),
+        (json!({"type": "request_scope_cancellation", "scope_id": "root"}), StatusCode::CONFLICT, "root_scope_requires_run_cancellation"),
+        (json!({"type": "request_scope_cancellation", "scope_id": "missing"}), StatusCode::CONFLICT, "operation_scope_not_recorded"),
+        (json!({"type": "request_scope_cancellation", "scope_id": scope, "cancellation_scope_id": scope}), StatusCode::CONFLICT, "invalid_cancellation_scope_command"),
+    ];
+    let mut abandoned = activity(&scope);
+    abandoned["cancellation_policy"] = json!("abandon");
+    abandoned["schedule_to_close_timeout"] = json!(60);
+    cases.push((abandoned, StatusCode::CONFLICT, "cancellation_scope_activity_abandon_not_supported"));
+    for (command, status, reason) in cases {
+        let (answered, body) = complete(&app, &task, json!([command])).await;
+        assert_eq!((answered, body["reason"].as_str()), (status, Some(reason)), "{command} {body}");
+    }
+    // An older protocol cannot request a scope.
+    let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
+        owned(&task, json!({"commands": [cancel(&scope)]})), "1.19").await;
+    assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some("cancellation_scope_membership_unavailable")), "{body}");
+    // A scope prefix checkpoint cannot carry one.
+    let (status, body) = task_call(&app, &task, "cancellation-scopes/checkpoint",
+        json!({"checkpoint_id": "with-request", "start_sequence": 2, "commands": [cancel(&scope)]})).await;
+    assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some("invalid_cancellation_scope_checkpoint_commands")), "{body}");
+    assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await.as_array().unwrap().len(), before);
+}
+
+/// A second request keeps the first, and a run cancellation that reaches a
+/// directly cancelled scope records a conflict instead of failing.
+#[tokio::test]
+async fn a_cancelled_scope_keeps_its_request_and_records_a_competing_root() {
+    let database = TestDatabase::new().await;
+    let app = scoped_app(&database).await;
+    register_scope_workers(&app).await;
+    let run = start(&app, "scope-conflict").await;
+    let first = claim(&app, "scope-worker", "test").await;
+    let outer = open_scope(&app, &first, 1, "root").await;
+    let inner = open_scope(&app, &first, 2, &outer).await;
+    let (status, body) = complete(&app, &first, json!([timer(&outer), timer(&inner), cancel(&inner)])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let second = claim(&app, "scope-worker", "test").await;
+    let (status, body) = complete(&app, &second, json!([cancel(&inner)])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["created_task_ids"], json!([]), "{body}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let steps = events_of(&history, "ScopeCancellationRequested");
+    assert_eq!((steps[0]["payload"]["sequence"].clone(), steps[1]["payload"]["sequence"].clone()), (json!(5), json!(6)));
+    assert_eq!((steps[1]["payload"]["request_outcome"].clone(), steps[1]["payload"]["request_id"].clone()),
+        (json!("existing"), steps[0]["payload"]["request_id"].clone()));
+
+    // The run's request reaches the outer scope and conflicts at the inner.
+    let (status, body) = request(&app, "POST", &format!("/api/workflows/scope-conflict/runs/{}/request-cancellation",
+        run["run_id"].as_str().unwrap()), json!({"reason": "shutting down", "cleanup_timeout_seconds": 300})).await;
+    assert!(status.is_success(), "{status} {body}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let conflicts = events_of(&history, "CancellationScopeRequestConflicted");
+    assert_eq!(conflicts.len(), 1, "{history}");
+    let conflict = &conflicts[0]["payload"];
+    assert_eq!((conflict["scope_id"].clone(), conflict["parent_scope_id"].clone(), conflict["reason"].clone(),
+        conflict["accepted_cancellation"]["root_context"]["root_request_id"].clone()),
+        (json!(inner), json!(outer), json!("cancellation_root_conflict"), steps[0]["payload"]["request_id"].clone()));
+    assert_eq!(events_of(&history, "CancellationScopeRequested").len(), 2);
+
+    // Preparing the outer scope freezes the inner one through the conflict.
+    let resume = claim(&app, "scope-worker", "test").await;
+    let outer_request = events_of(&history, "CancellationScopeRequested").into_iter()
+        .find(|event| event["payload"]["scope_id"] == json!(outer)).unwrap()["payload"]["request_id"].clone();
+    let at = boundary(&outer, &outer_request, 3, "timer");
+    let (status, prepared) = task_call(&app, &resume, "cancellation-scopes/prepare", at.clone()).await;
+    assert_eq!((status, &prepared["prepared"]), (StatusCode::OK, &json!(true)), "{prepared}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let preparation = &events_of(&history, "CancellationScopeDeliveryPrepared")[0]["payload"];
+    assert_eq!(preparation["descendant_members"][0]["propagation_history_event_id"],
+        ids(&app, &run["workflow_id"], &run["run_id"], "CancellationScopeRequestConflicted").await[0], "{preparation}");
+    let (status, delivered) = task_call(&app, &resume, "cancellation-scopes/deliver", at).await;
+    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+    assert_eq!(delivered["timer_cancellations"].as_array().map(Vec::len), Some(2), "{delivered}");
+}
+
+/// A child that waits for its cancellation holds the delivery until it
+/// closes; the next delivery records its resolution.
+#[tokio::test]
+async fn a_waited_child_holds_delivery_until_it_closes() {
+    let database = TestDatabase::new().await;
+    let app = scoped_app(&database).await;
+    register_scope_workers(&app).await;
+    let run = start(&app, "scope-waited-child").await;
+    let first = claim(&app, "scope-worker", "test").await;
+    let scope = open_scope(&app, &first, 1, "root").await;
+    let (status, body) = complete(&app, &first, json!([child(&scope, "wait_cancellation_completed"), cancel(&scope)])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let step = requested(&history);
+    let resume = claim(&app, "scope-worker", "test").await;
+    let at = boundary(&scope, &step["request_id"], 2, "child");
+    let (status, prepared) = task_call(&app, &resume, "cancellation-scopes/prepare", at.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    let (status, held) = task_call(&app, &resume, "cancellation-scopes/deliver", at.clone()).await;
+    assert_eq!((status, &held["delivered"], &held["reason"]),
+        (StatusCode::CONFLICT, &json!(false), &json!("cancellation_scope_child_completion_not_established")), "{held}");
+    assert_eq!(held["child_cancellations"][0]["ready"], false, "{held}");
+
+    // The child honours the request and closes.
+    let child_task = claim(&app, "child-worker", "kids").await;
+    let (status, body) = complete(&app, &child_task, json!([{"type": "complete_workflow", "result": envelope(Payload::Long(2))}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, delivered) = task_call(&app, &resume, "cancellation-scopes/deliver", at).await;
+    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+    let receipt = &delivered["child_cancellations"][0];
+    assert_eq!(receipt["ready"], true, "{delivered}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let resolved = events_of(&history, "ChildCancellationResolved");
+    assert_eq!(resolved.len(), 1, "{history}");
+    // The child's own outcome, whatever it made of the request.
+    let child = events_of(&history, "ChildWorkflowScheduled")[0]["payload"].clone();
+    let child_history = run_history(&app, &child["child_workflow_instance_id"], &child["child_workflow_run_id"]).await;
+    let terminal = child_history.as_array().unwrap().last().unwrap()["event_type"].clone();
+    assert_eq!((ids(&app, &run["workflow_id"], &run["run_id"], "ChildCancellationResolved").await[0].clone(),
+        resolved[0]["payload"]["child_terminal_event_type"].clone()), (receipt["resolution_history_event_id"].clone(), terminal));
+}
+
+/// A child under `abandon` keeps running; its receipt is ready at once.
+#[tokio::test]
+async fn an_abandoned_child_is_left_running() {
+    let database = TestDatabase::new().await;
+    let app = scoped_app(&database).await;
+    register_scope_workers(&app).await;
+    let run = start(&app, "scope-abandoned-child").await;
+    let first = claim(&app, "scope-worker", "test").await;
+    let scope = open_scope(&app, &first, 1, "root").await;
+    let (status, body) = complete(&app, &first, json!([child(&scope, "abandon"), cancel(&scope)])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let step = requested(&history);
+    let resume = claim(&app, "scope-worker", "test").await;
+    let at = boundary(&scope, &step["request_id"], 2, "child");
+    assert_eq!(task_call(&app, &resume, "cancellation-scopes/prepare", at.clone()).await.0, StatusCode::OK);
+    let (status, delivered) = task_call(&app, &resume, "cancellation-scopes/deliver", at).await;
+    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+    assert_eq!((delivered["child_cancellations"][0]["ready"].clone(), delivered["child_cancellations"][0]["request_id"].clone()),
+        (json!(true), Value::Null));
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    assert_eq!(events_of(&history, "ChildCancellationRequested")[0]["payload"]["request_outcome"], "abandoned");
+    let child_run = events_of(&history, "ChildWorkflowScheduled")[0]["payload"].clone();
+    let child_history = run_history(&app, &child_run["child_workflow_instance_id"], &child_run["child_workflow_run_id"]).await;
+    assert!(events_of(&child_history, "CooperativeCancellationRequested").is_empty());
+}
+
+/// An activity leased for provisional delivery and not yet admitted is
+/// fenced with no attempt: its admit and release are refused afterwards and
+/// it never starts.
+#[tokio::test]
+async fn a_provisionally_delivered_activity_is_fenced_before_it_starts() {
+    let database = TestDatabase::new().await;
+    let app = scoped_app(&database).await;
+    let (status, worker) = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id": "scope-worker",
+        "task_queue": "test", "runtime": "rust", "supported_workflow_types": ["echo"], "supported_activity_types": ["act"],
+        "capabilities": ["cooperative_cancellation", "activity_delivery_release_v1"]}), PROTOCOL).await;
+    assert_eq!(status, StatusCode::CREATED, "{worker}");
+    let run = start(&app, "scope-provisional").await;
+    let first = claim(&app, "scope-worker", "test").await;
+    let scope = open_scope(&app, &first, 1, "root").await;
+    let (status, body) = complete(&app, &first, json!([activity(&scope), cancel(&scope)])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, polled) = request_protocol(&app, "POST", "/api/worker/activity-tasks/poll", json!({"worker_id": "scope-worker",
+        "task_queue": "test", "timeout_seconds": 0, "registration_token": worker["registration_token"]}), PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{polled}");
+    let leased = polled["task"].clone();
+    assert_eq!(leased["admission_required"], true, "{polled}");
+
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let step = requested(&history);
+    let resume = claim(&app, "scope-worker", "test").await;
+    let at = boundary(&scope, &step["request_id"], 2, "activity");
+    assert_eq!(task_call(&app, &resume, "cancellation-scopes/prepare", at.clone()).await.0, StatusCode::OK);
+    let (status, delivered) = task_call(&app, &resume, "cancellation-scopes/deliver", at).await;
+    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+    assert_eq!(delivered["activity_cancellations"][0]["fenced"], true, "{delivered}");
+
+    let fence = json!({"lease_owner": leased["lease_owner"], "activity_attempt_id": leased["activity_attempt_id"],
+        "registration_token": worker["registration_token"]});
+    for route in ["admit", "release"] {
+        let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/activity-tasks/{}/{route}",
+            leased["task_id"].as_str().unwrap()), fence.clone(), PROTOCOL).await;
+        assert!(status.is_client_error(), "{route}: {status} {body}");
+    }
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let cancelled = events_of(&history, "ActivityCancelled");
+    assert_eq!(cancelled.len(), 1, "{history}");
+    assert!(cancelled[0]["payload"]["activity_attempt_id"].is_null(), "{history}");
+    assert!(events_of(&history, "ActivityStarted").is_empty(), "{history}");
+}
