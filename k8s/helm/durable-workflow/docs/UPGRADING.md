@@ -66,6 +66,24 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.5.0 / Server 3.58.0 (native)
+
+Chart 6.5.0 selects [native Server 3.58.0](../../../../docs/releases/3.58.0.md).
+It uses the same database schema as 3.57.0, so an upgrade from chart 6.4.x
+needs no schema step, and the chart's values are unchanged.
+
+- A fix: an update completed after the wait its worker saw had resolved is
+  refused with `409 update_queued_behind_wake` and delivered again after the
+  wake, instead of being recorded after the resolution (#1811).
+- A fix: offloaded update and side-effect results are accepted when external
+  storage is on without payload protection (#1802).
+- Cancellation scopes run on Native and are advertised as
+  `cancellation_scopes` version 1 (#1800).
+- Held history long polls read the database far less (#1798).
+- A new MySQL and MariaDB setting, `DW_MYSQL_GROUP_COMMIT`, off by default,
+  set through `config.extraEnv`. The release notes say when to turn it on
+  (#1683).
+
 ### Chart 6.4.0 / Server 3.57.0 (native)
 
 Chart 6.4.0 selects [native Server 3.57.0](../../../../docs/releases/3.57.0.md).
