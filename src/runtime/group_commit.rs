@@ -230,10 +230,11 @@ store_methods! {
     /// One turn on the turn it won: the ordinary transition, unchanged.
     async fn lone(&self, ticket: Ticket<Queued>, queued: Queued) {
         let Queued { namespace, turn, polling, reply } = queued;
-        let slot = Arc::new(Mutex::new(Some(TransitionPermit::Grouping { _ticket: ticket })));
+        let slot = Arc::new(Mutex::new(Some(TransitionPermit::Grouping { _ticket: Box::new(ticket) })));
         let mut store = self.in_namespace(&namespace);
         store.reserved_permit = Some(slot.clone());
-        let result = store.run_alone(turn, &polling).await;
+        // Boxed: the ordinary paths are large futures (debug stacks).
+        let result = Box::pin(store.run_alone(turn, &polling)).await;
         // A turn refused before it began never used its place; release it
         // even if a clone of the store outlives this call.
         drop(slot.lock().expect("reserved permit").take());
@@ -343,7 +344,7 @@ store_methods! {
             *anchor = ticket.anchor();
             ticket
         };
-        let mut transaction = match self.begin_with_permit(TransitionPermit::Grouping { _ticket: ticket }).await {
+        let mut transaction = match self.begin_with_permit(TransitionPermit::Grouping { _ticket: Box::new(ticket) }).await {
             Ok(transaction) => transaction,
             Err(_) => {
                 for queued in work {

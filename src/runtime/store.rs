@@ -216,7 +216,9 @@ pub(super) const TRANSITION_QUEUE_DEADLINE: Duration = Duration::from_secs(30);
 /// place at the head of the writer FIFO (Server #1683).
 pub(super) enum TransitionPermit {
     Exclusive { _guard: tokio::sync::OwnedMutexGuard<()> },
-    Grouping { _ticket: super::writer_queue::Ticket<super::group_commit::Queued> },
+    /// Boxed: a permit lives in every transaction, and debug-build futures
+    /// copy transactions often (test threads have 2 MiB stacks).
+    Grouping { _ticket: Box<super::writer_queue::Ticket<super::group_commit::Queued>> },
 }
 
 pub(super) struct Store<DB: Backend> {
@@ -737,7 +739,7 @@ where
         }
         let deadline = self.transition_deadline(until);
         let queued = if let Some(group) = &self.grouped_transitions {
-            TransitionPermit::Grouping { _ticket: group.exclusive(deadline).await? }
+            TransitionPermit::Grouping { _ticket: Box::new(group.exclusive(deadline).await?) }
         } else {
             let guard = tokio::time::timeout_at(deadline, self.transitions.clone().lock_owned())
                 .await.map_err(|_| super::RuntimeError::TransitionQueueTimeout)?;
@@ -5241,14 +5243,16 @@ where
         // Its carriers are admitted before it queues; one that cannot be
         // admitted takes the ordinary path, which refuses in the usual order.
         if self.grouped_transitions.is_some() && checkpoint.is_none() && signal.is_none() && external.is_empty()
-            && let Ok(carriers) = self.admit_completion_carriers(&body, polling).await
+            && let Ok(carriers) = Box::pin(self.admit_completion_carriers(&body, polling)).await
         {
             let turn = super::group_commit::WorkflowTaskTurn { task_id: task_id.to_owned(), body, transition_codec, worker,
                 limits, carriers };
-            return self.submit_grouped(super::group_commit::Turn::WorkflowTask(turn), super::group_commit::Polling::of(polling)).await;
+            return Box::pin(self.submit_grouped(super::group_commit::Turn::WorkflowTask(turn), super::group_commit::Polling::of(polling))).await;
         }
-        self.complete_or_checkpoint_in(task_id, body, transition_codec, external, worker, polling,
-            limits, checkpoint, signal, None, None, false, None).await.map(|(_, answer)| answer)
+        // Boxed: this future is large, and every caller would hold it inline
+        // (debug test threads have 2 MiB stacks).
+        Box::pin(self.complete_or_checkpoint_in(task_id, body, transition_codec, external, worker, polling,
+            limits, checkpoint, signal, None, None, false, None)).await.map(|(_, answer)| answer)
     }
 
     /// Reuse the ordinary completion validators and mutations while the
@@ -6578,7 +6582,7 @@ where
         // its commit.
         if self.grouped_transitions.is_some() && external.is_none() && prefix.is_none() {
             let turn = super::group_commit::ActivityTurn { task_id: task_id.to_owned(), body, result, workflow_poll };
-            return self.submit_grouped(super::group_commit::Turn::Activity(turn), super::group_commit::Polling::of(polling)).await;
+            return Box::pin(self.submit_grouped(super::group_commit::Turn::Activity(turn), super::group_commit::Polling::of(polling))).await;
         }
         let mut tx = self.begin().await?;
         let prefix = prefix.map(|(through, last_event_id)| super::continuation::Prefix::V1(through, last_event_id));

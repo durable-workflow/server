@@ -312,11 +312,11 @@ store_methods! {
         // are admitted before the turn queues; a turn whose carriers cannot
         // be admitted takes the ordinary path, which refuses in order.
         if self.grouped_transitions.is_some() && external.is_none() && command_external.is_empty()
-            && let Ok(nested_carriers) = self.admit_completion_carriers(&command_body, polling).await
+            && let Ok(nested_carriers) = Box::pin(self.admit_completion_carriers(&command_body, polling)).await
         {
             let turn = V2Turn { task_id: task_id.to_owned(), preflight, continuation, result, command_body,
                 transition_codec, worker, limits, nested_carriers };
-            return self.submit_grouped(super::group_commit::Turn::V2(turn), super::group_commit::Polling::of(polling)).await;
+            return Box::pin(self.submit_grouped(super::group_commit::Turn::V2(turn), super::group_commit::Polling::of(polling))).await;
         }
         let tx = self.begin().await?;
         let (tx, staged) = self.stage_v2_turn(tx, task_id, preflight, continuation, external, result,
