@@ -342,8 +342,15 @@ where
             gate.resume.notified().await;
         }
         self.inner.commit().await?;
-        if !changed_runs.is_empty() && let Some(wakes) = self.history_wakes {
-            wakes.committed(changed_runs.keys());
+        // Server #1683: each changed run's newest allocated sequence lets a
+        // held history poll answer without reading the run again. A run
+        // whose history grew wakes its readers even if its summary did not
+        // change.
+        if let Some(wakes) = self.history_wakes
+            && (!changed_runs.is_empty() || !self.history_sequences.is_empty())
+        {
+            let grown = self.history_sequences.keys().filter(|run_id| !changed_runs.contains_key(*run_id));
+            wakes.committed(changed_runs.keys().chain(grown), &self.history_sequences);
         }
         Ok(())
     }

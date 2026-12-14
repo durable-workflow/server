@@ -3540,6 +3540,19 @@ mod tests {
         }).await.expect("bounded MySQL v2 step statement qualification");
     }
 
+    // Server #1683: held history polls share one timed read on this backend.
+    #[tokio::test]
+    #[ignore = "requires the existing disposable mysql source suite"]
+    async fn qualification_shared_history_reads() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let db = Database::new().await;
+            let store = super::super::store::Store::new(MySqlStorage::open(db.options.clone()).await.unwrap().into_pool());
+            store.qualify_shared_history_reads().await;
+            store.close().await;
+            db.remove().await;
+        }).await.expect("bounded MySQL shared history read qualification");
+    }
+
     #[tokio::test]
     #[ignore = "requires the existing disposable mysql source suite"]
     async fn qualification_commit_handoff_and_history_allocation() {
