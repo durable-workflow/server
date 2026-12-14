@@ -221,6 +221,36 @@ EOF
     env -u VULTR_API_KEY python3 -I "$(dirname "${BASH_SOURCE[0]}")/temporal_compare.py" check --instance-worker \
       || fail_input "Instance-transition worker preflight failed before provisioning."
   fi
+  # A variant switch the selected Native source never reads only warns at
+  # startup, so every variant slot would race the baseline (Server #1683).
+  # Fetch that exact commit's crate source, without credentials, and refuse
+  # before any VM exists unless it reads the experiment's switch.
+  if (( GROUP_COMMIT_ABBA || INSTANCE_TRANSITION_ABBA )); then
+    variant_experiment=group-commit
+    if (( INSTANCE_TRANSITION_ABBA )); then
+      variant_experiment=instance-transitions
+    fi
+    variant_source="$(mktemp -d)"
+    if ! (
+      cd "$variant_source"
+      git init --quiet
+      git remote add origin "${DW_RACE_SERVER_REPOSITORY:-https://github.com/durable-workflow/server.git}"
+      git sparse-checkout set --no-cone /src/ /rust/src/ >/dev/null
+      env -u VULTR_API_KEY -u GH_TOKEN -u GITHUB_TOKEN git -c credential.helper= fetch --quiet --depth=1 origin "$SERVER_REF"
+      git checkout --quiet --detach FETCH_HEAD
+      test "$(git rev-parse HEAD)" = "$SERVER_REF"
+    ); then
+      rm -rf "$variant_source"
+      fail_input "Could not fetch Native source $SERVER_REF to check the $variant_experiment switch."
+    fi
+    variant_status=0
+    env -u VULTR_API_KEY python3 -I "$(dirname "${BASH_SOURCE[0]}")/temporal_compare.py" check \
+      --variant-source "$variant_source" --experiment "$variant_experiment" || variant_status=$?
+    rm -rf "$variant_source"
+    if (( variant_status != 0 )); then
+      fail_input "Native source $SERVER_REF does not read the $variant_experiment switch; refusing before provisioning."
+    fi
+  fi
 fi
 
 WORK_DIR="$(mktemp -d)"

@@ -975,7 +975,102 @@ class InstanceTransitionsTest(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("ssh-keygen") and shutil.which("bash"), "needs bash, jq and ssh-keygen")
+def commit_native_source(repository: Path, files: dict[str, str], message: str) -> str:
+    """Commit a stand-in Native crate tree and return its full SHA."""
+    git = ["git", "-C", str(repository), "-c", "user.name=Test", "-c", "user.email=test@example.invalid"]
+    for path in repository.iterdir():
+        if path.name != ".git":
+            shutil.rmtree(path) if path.is_dir() else path.unlink()
+    for name, text in files.items():
+        (repository / name).parent.mkdir(parents=True, exist_ok=True)
+        (repository / name).write_text(text)
+    subprocess.run([*git, "add", "--all"], check=True)
+    subprocess.run([*git, "commit", "--quiet", "--allow-empty", "-m", message], check=True)
+    return subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+
+class VariantSourceTest(unittest.TestCase):
+    def source(self, files: dict[str, str]) -> Path:
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name, text in files.items():
+            (directory / name).parent.mkdir(parents=True, exist_ok=True)
+            (directory / name).write_text(text)
+        return directory
+
+    def test_compose_files_set_the_switch_the_guard_checks(self):
+        for experiment, (name, compose) in tc.VARIANT_SWITCHES.items():
+            with self.subTest(experiment=experiment):
+                self.assertIn(f"{name}:", compose.read_text())
+
+    def test_accepts_only_a_source_that_reads_the_selected_switch(self):
+        reads = self.source({"src/runtime/store.rs": 'let on = std::env::var("DW_EXPERIMENTAL_V2_GROUP_COMMIT").as_deref() == Ok("1");\n'})
+        self.assertEqual([], tc.variant_switch_errors(reads, "group-commit"))
+        self.assertEqual(["src/runtime/store.rs"], tc.variant_switch_readers(reads, "DW_EXPERIMENTAL_V2_GROUP_COMMIT"))
+        errors = tc.variant_switch_errors(reads, "instance-transitions")
+        self.assertEqual(1, len(errors))
+        self.assertIn("never reads DW_NATIVE_INSTANCE_TRANSITIONS", errors[0])
+
+    def test_a_name_registered_or_mentioned_without_a_read_is_refused(self):
+        # The audit's registration, a comment and a test's set_var are not reads.
+        mentioned = self.source({
+            "src/config_audit.rs": 'Setting { name: "DW_NATIVE_INSTANCE_TRANSITIONS", legacy: None, disposition: Honored },\n',
+            "src/runtime/mod.rs": '// DW_NATIVE_INSTANCE_TRANSITIONS=1 enables it.\nstd::env::set_var("DW_NATIVE_INSTANCE_TRANSITIONS", "1");\n',
+            "docs/locking.md": 'std::env::var("DW_NATIVE_INSTANCE_TRANSITIONS")\n',
+        })
+        self.assertTrue(tc.variant_switch_errors(mentioned, "instance-transitions"))
+
+    def test_reads_the_former_rust_crate_layout_and_refuses_a_tree_without_a_crate(self):
+        legacy = self.source({"rust/src/runtime/scoped.rs": 'std::env::var_os( "DW_NATIVE_INSTANCE_TRANSITIONS" )\n'})
+        self.assertEqual([], tc.variant_switch_errors(legacy, "instance-transitions"))
+        empty = self.source({"README.md": "no crate\n"})
+        self.assertIn("no Native crate source", tc.variant_switch_errors(empty, "group-commit")[0])
+
+    def test_check_command_reports_the_readers_and_refuses_a_missing_switch(self):
+        reads = self.source({"src/runtime/scoped.rs": 'std::env::var("DW_NATIVE_INSTANCE_TRANSITIONS")\n'})
+        script = ROOT / "scripts/perf/temporal_compare.py"
+        command = [sys.executable, "-I", str(script), "check", "--variant-source", str(reads), "--experiment"]
+        passed = subprocess.run([*command, "instance-transitions"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(0, passed.returncode, passed.stderr)
+        self.assertIn("DW_NATIVE_INSTANCE_TRANSITIONS is read by src/runtime/scoped.rs", passed.stdout)
+        refused = subprocess.run([*command, "group-commit"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(2, refused.returncode)
+        self.assertIn("never reads DW_EXPERIMENTAL_V2_GROUP_COMMIT", refused.stderr)
+
+    def test_run_refuses_a_paired_source_without_its_switch_before_writing_output(self):
+        source = self.source({"src/main.rs": "fn main() {}\n"})
+        output = Path(self.enterContext(tempfile.TemporaryDirectory())) / "out"
+        argv = ["run", "--output", str(output), "--native-source", str(source), "--backends", "mysql",
+                "--reps", "3", "--workflows", "200", "--target-docker-host", "ssh://perf@10.0.0.2",
+                "--target-bind", "10.0.0.2", "--target-address", "10.0.0.2", "--group-commit-abba"]
+        args = tc.parse_args(argv)
+        with self.assertRaises(SystemExit) as refused:
+            tc.run_command(args)
+        self.assertIn("never reads DW_EXPERIMENTAL_V2_GROUP_COMMIT", str(refused.exception))
+        self.assertFalse(output.exists())
+
+
 class ControllerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # A local stand-in for the Server repository: one commit reads both
+        # variant switches, a later one (like main) reads neither.
+        cls.repository_directory = tempfile.TemporaryDirectory()
+        repository = Path(cls.repository_directory.name)
+        subprocess.run(["git", "init", "--quiet", str(repository)], check=True)
+        cls.VARIANT_SHA = commit_native_source(repository, {
+            "src/runtime/writer_queue.rs": 'std::env::var("DW_EXPERIMENTAL_V2_GROUP_COMMIT")\n',
+            "src/runtime/scoped_transitions.rs": 'std::env::var("DW_NATIVE_INSTANCE_TRANSITIONS")\n',
+        }, "variants")
+        cls.MAIN_SHA = commit_native_source(repository, {
+            "src/config_audit.rs": '"DW_EXPERIMENTAL_V2_GROUP_COMMIT"\n',
+            "README.md": "main\n",
+        }, "main")
+        cls.REPOSITORY = repository
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.repository_directory.cleanup()
+
     def run_controller(self, mode: str = "race", *, controller: Path = CONTROLLER, **env) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as directory:
             base = {
@@ -993,6 +1088,7 @@ class ControllerTest(unittest.TestCase):
                     "GITHUB_RUN_ID": "42",
                     "GITHUB_RUN_ATTEMPT": "1",
                     "DW_RACE_ARTIFACT_DIR": directory,
+                    "DW_RACE_SERVER_REPOSITORY": str(self.REPOSITORY),
                     **env,
                 },
                 text=True, capture_output=True, timeout=60,
@@ -1062,7 +1158,7 @@ class ControllerTest(unittest.TestCase):
 
     def test_group_commit_experiment_is_manual_and_bounded(self):
         experiment = {"DW_RACE_GROUP_COMMIT_ABBA": "1", "GITHUB_EVENT_NAME": "workflow_dispatch",
-                      "DW_RACE_SERVER_REF": "b" * 40, "DW_RACE_BACKENDS": "mysql",
+                      "DW_RACE_SERVER_REF": self.VARIANT_SHA, "DW_RACE_BACKENDS": "mysql",
                       "DW_RACE_REPS": "3", "DW_RACE_MAX_VM_MINUTES": "120"}
         result = self.run_controller(**experiment)
         output = result.stdout + result.stderr
@@ -1084,9 +1180,31 @@ class ControllerTest(unittest.TestCase):
             self.assertIn(expected, refused.stderr)
             self.assertNotIn("POST /vpcs", refused.stderr)
 
+    def test_paired_experiment_refuses_a_source_without_its_switch_before_provisioning(self):
+        # Server #1683: runs 49192979354 and 49192996633 raced main, which
+        # reads neither switch, and paid for baseline-only slots.
+        for flag, experiment in (("DW_RACE_GROUP_COMMIT_ABBA", "group-commit"),
+                                 ("DW_RACE_INSTANCE_TRANSITION_ABBA", "instance-transitions")):
+            for ref, expected in ((self.MAIN_SHA, f"does not read the {experiment} switch"),
+                                  ("c" * 40, f"Could not fetch Native source {'c' * 40}")):
+                with self.subTest(experiment=experiment, ref=ref):
+                    refused = self.run_controller(**{flag: "1"}, GITHUB_EVENT_NAME="workflow_dispatch",
+                                                  DW_RACE_SERVER_REF=ref, DW_RACE_BACKENDS="mysql",
+                                                  DW_RACE_REPS="3", DW_RACE_MAX_VM_MINUTES="120")
+                    output = refused.stdout + refused.stderr
+                    self.assertEqual(2, refused.returncode, output)
+                    self.assertIn(expected, refused.stderr)
+                    self.assertNotIn("POST /vpcs", output)
+                    self.assertNotIn("POST /instances", output)
+        accepted = self.run_controller(DW_RACE_GROUP_COMMIT_ABBA="1", GITHUB_EVENT_NAME="workflow_dispatch",
+                                       DW_RACE_SERVER_REF=self.VARIANT_SHA, DW_RACE_BACKENDS="mysql",
+                                       DW_RACE_REPS="3", DW_RACE_MAX_VM_MINUTES="120")
+        self.assertEqual(0, accepted.returncode, accepted.stderr)
+        self.assertIn("DW_EXPERIMENTAL_V2_GROUP_COMMIT is read by src/runtime/writer_queue.rs", accepted.stdout)
+
     def test_instance_transition_experiment_keeps_the_manual_and_spend_gates(self):
         experiment = {"DW_RACE_INSTANCE_TRANSITION_ABBA": "1", "GITHUB_EVENT_NAME": "workflow_dispatch",
-                      "DW_RACE_SERVER_REF": "b" * 40, "DW_RACE_BACKENDS": "mysql",
+                      "DW_RACE_SERVER_REF": self.VARIANT_SHA, "DW_RACE_BACKENDS": "mysql",
                       "DW_RACE_REPS": "3", "DW_RACE_MAX_VM_MINUTES": "120"}
         result = self.run_controller(**experiment)
         self.assertEqual(0, result.returncode, result.stderr)
@@ -1105,7 +1223,7 @@ class ControllerTest(unittest.TestCase):
 
     def test_instance_transition_admits_only_the_proven_remote_arm_on_its_own(self):
         experiment = {"DW_RACE_INSTANCE_TRANSITION_ABBA": "1", "GITHUB_EVENT_NAME": "workflow_dispatch",
-                      "DW_RACE_SERVER_REF": "b" * 40, "DW_RACE_BACKENDS": "mysql",
+                      "DW_RACE_SERVER_REF": self.VARIANT_SHA, "DW_RACE_BACKENDS": "mysql",
                       "DW_RACE_REPS": "3", "DW_RACE_MAX_VM_MINUTES": "120"}
         result = self.run_controller(**experiment, DW_RACE_RACES="five-steps")
         self.assertEqual(0, result.returncode, result.stderr)
@@ -1163,7 +1281,7 @@ class ControllerTest(unittest.TestCase):
     def test_instance_transition_replaces_only_one_busy_target_after_verified_deletion(self):
         experiment = {
             "DW_RACE_INSTANCE_TRANSITION_ABBA": "1", "GITHUB_EVENT_NAME": "workflow_dispatch",
-            "DW_RACE_SERVER_REF": "b" * 40, "DW_RACE_BACKENDS": "mysql",
+            "DW_RACE_SERVER_REF": self.VARIANT_SHA, "DW_RACE_BACKENDS": "mysql",
             "DW_RACE_REPS": "3", "DW_RACE_MAX_VM_MINUTES": "120",
         }
         for busy, status in (("1", 0), ("2", 2)):
