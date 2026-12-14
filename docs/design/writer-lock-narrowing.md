@@ -7,6 +7,11 @@ Analysis only: nothing here changes production code. Source references are to
 sketched instance locks for #325, and on three measured experiments since:
 #1454 (commit grouping), #1488/#1489 (scoped writers) and #1502 (fewer reads).
 
+**Update, 2026-12-14.** Measured on the ported prototypes, per-instance
+locking (H) was 12.9% slower on `vhp-2c-4gb-amd` and used 15% more CPU, so H
+stops for #1683. Group commit was 5.2% faster with 4% less CPU and became the
+implementation track: see [MySQL group commit](mysql-group-commit.md).
+
 ## Summary
 
 - The global writer lock currently guarantees **54 invariants**. Fourteen
