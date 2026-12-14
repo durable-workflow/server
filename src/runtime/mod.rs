@@ -228,6 +228,8 @@ mod local_write_tests;
 mod continuation_v2_tests;
 #[cfg(test)]
 mod run_snapshot_tests;
+#[cfg(test)]
+mod history_wait_tests;
 mod run_snapshot;
 mod schema;
 pub mod schema_upgrade;

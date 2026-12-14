@@ -197,6 +197,11 @@ fn poll_pause_id<'a>(
 /// turn on the transition queue, and never less than the pool's acquisition
 /// deadline (Server #1355).
 pub(super) const POLL_CLAIM_MARGIN: Duration = Duration::from_secs(2);
+/// How often a held history poll reads for commits made on another node.
+const HISTORY_PROBE_INTERVAL: Duration = Duration::from_secs(1);
+/// Runs per statement of the shared timed history read (Server #1683).
+const HISTORY_PROBE_BATCH: usize = 32;
+pub(super) const HISTORY_PROBE_BATCH_SQL: &str = "SELECT id,last_history_sequence FROM workflow_runs WHERE id IN ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)";
 
 /// How long a transition waits its turn on the transition queue before it is
 /// refused with HTTP 503 `storage_unavailable` (`transition_queue_timeout`).
@@ -209,7 +214,7 @@ pub(super) struct Store<DB: Backend> {
     pub(super) pool: Pool<DB>,
     transitions: Arc<Mutex<()>>,
     pub(super) wake: Arc<Notify>,
-    history_wakes: Arc<super::history_waits::HistoryWakes>,
+    pub(super) history_wakes: Arc<super::history_waits::HistoryWakes>,
     pub(super) namespace: Arc<str>,
     pub(super) memo_codec: Arc<Semaphore>,
     pub(super) memo_size_limit: Option<usize>,
@@ -1459,28 +1464,96 @@ where
         use tokio::time::{Instant, sleep_until};
         let deadline = Instant::now() + Duration::from_secs(wait_seconds);
         let wait = self.history_wakes.subscribe(run_id);
+        // The first read checks the run's scope. Later ones run only when
+        // what this process knows cannot answer (Server #1683).
+        let mut checked = Instant::now();
+        let mut commits = wait.state().commits;
+        if self.history_probe(workflow_id, run_id).await? > after_sequence {
+            return Ok(());
+        }
         loop {
-            // Capture the notification before the probe to cover a commit
-            // that lands between the read and entering the wait.
+            // Capture the notification before reading the state to cover a
+            // commit that lands between the read and entering the wait.
             let changed = wait.notify.notified();
-            let row = Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1 AND workflow_instance_id=$2 AND namespace=$3")
-                .bind(run_id)
-                .bind(workflow_id)
-                .bind(self.namespace.as_ref())
-                .fetch_optional(&self.pool)
-                .await?
-                .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "run_not_found"))?;
-            let now = Instant::now();
-            if DB::number(&row, "last_history_sequence")? > after_sequence || now >= deadline {
+            let state = wait.state();
+            // A sequence a commit allocated, or the shared timed read saw,
+            // is committed, so the page read that follows returns it.
+            if state.answers(after_sequence) {
                 return Ok(());
             }
-            // The indexed probe releases its connection before sleeping.
-            // Timed probes also observe commits made on another node.
+            // A commit on this node whose sequence is not known here, or a
+            // row the shared read did not find, is read directly. That read
+            // also refuses a run that is gone.
+            if state.commits != commits || state.missing {
+                checked = Instant::now();
+                commits = state.commits;
+                if self.history_probe(workflow_id, run_id).await? > after_sequence {
+                    return Ok(());
+                }
+            }
+            // The page read that follows the deadline reads the run anyway.
+            if Instant::now() >= deadline {
+                return Ok(());
+            }
+            // Timed reads observe commits made on another node. The read
+            // shared by every held poll on this process stands in for this
+            // poll's own once it started after this poll's last read.
             tokio::select! {
                 _ = changed => {},
-                _ = sleep_until((now + Duration::from_secs(1)).min(deadline)) => {},
+                _ = sleep_until((checked + HISTORY_PROBE_INTERVAL).min(deadline)) => {
+                    if Instant::now() < deadline {
+                        checked = self.shared_history_probe(checked).await?;
+                    }
+                },
             }
         }
+    }
+
+    /// The run's committed history sequence, read on its own. The indexed
+    /// read releases its connection before the poll sleeps.
+    async fn history_probe(&self, workflow_id: &str, run_id: &str) -> Result<i64> {
+        let row = Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1 AND workflow_instance_id=$2 AND namespace=$3")
+            .bind(run_id)
+            .bind(workflow_id)
+            .bind(self.namespace.as_ref())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "run_not_found"))?;
+        DB::number(&row, "last_history_sequence")
+    }
+
+    /// Server #1683: one timed read of every run a held history poll waits
+    /// on in this process. It returns when the read that answers for the
+    /// caller started: one that started after `since`, or a new one.
+    /// Each run's readers are woken if its sequence rose or its row is gone.
+    async fn shared_history_probe(&self, since: tokio::time::Instant) -> Result<tokio::time::Instant> {
+        let mut last = self.history_wakes.timed().await;
+        // Strictly after: a read that started with the caller's own last one
+        // is the read the caller already has.
+        if let Some(started) = *last
+            && started > since
+        {
+            return Ok(started);
+        }
+        let started = tokio::time::Instant::now();
+        let runs = self.history_wakes.waited_runs();
+        let mut found = std::collections::HashMap::with_capacity(runs.len());
+        if !runs.is_empty() {
+            let mut connection = self.pool.acquire().await?;
+            for chunk in runs.chunks(HISTORY_PROBE_BATCH) {
+                // Unused places repeat the chunk's first run.
+                let mut query = Self::query(HISTORY_PROBE_BATCH_SQL);
+                for index in 0..HISTORY_PROBE_BATCH {
+                    query = query.bind(chunk.get(index).unwrap_or(&chunk[0]).as_str());
+                }
+                for row in query.fetch_all(&mut *connection).await? {
+                    found.insert(DB::string(&row, "id")?, DB::number(&row, "last_history_sequence")?);
+                }
+            }
+        }
+        self.history_wakes.observed(&runs, &found);
+        *last = Some(started);
+        Ok(started)
     }
 
     pub(crate) async fn signal(
