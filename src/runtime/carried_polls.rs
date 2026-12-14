@@ -186,18 +186,23 @@ store_methods! {
     /// A completion's carried polls, admitted before it queues for the
     /// writer lock, as an ordinary workflow-task completion admits them
     /// (Server #1683). Each claim re-checks its fence inside the transaction.
-    pub(super) async fn admit_completion_carriers(&self, body: &Value, config: Config<'_>) -> Result<Carriers> {
-        let activity = body.get("activity_poll").cloned();
-        let workflow = body.get("workflow_poll").cloned();
-        if activity.is_none() && workflow.is_none() {
-            return Ok((None, None));
-        }
-        let owner = super::text(body, "lease_owner")?;
-        if !paired_owners_match(activity.as_ref(), workflow.as_ref(), owner) {
-            return Ok((None, None));
-        }
-        Ok((self.admit_activity_carrier(activity, owner, config.protocol).await?,
-            self.admit_workflow_carrier(workflow, owner, config).await?))
+    /// Boxed where it is built, like the other group-commit entry points.
+    pub(super) fn admit_completion_carriers<'a>(
+        &'a self, body: &'a Value, config: Config<'a>,
+    ) -> super::group_commit::BoxedTurn<'a, Carriers> {
+        Box::pin(async move {
+            let activity = body.get("activity_poll").cloned();
+            let workflow = body.get("workflow_poll").cloned();
+            if activity.is_none() && workflow.is_none() {
+                return Ok((None, None));
+            }
+            let owner = super::text(body, "lease_owner")?;
+            if !paired_owners_match(activity.as_ref(), workflow.as_ref(), owner) {
+                return Ok((None, None));
+            }
+            Ok((self.admit_activity_carrier(activity, owner, config.protocol).await?,
+                self.admit_workflow_carrier(workflow, owner, config).await?))
+        })
     }
 
     pub(super) async fn admit_activity_carrier(

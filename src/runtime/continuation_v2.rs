@@ -312,33 +312,46 @@ store_methods! {
         // are admitted before the turn queues; a turn whose carriers cannot
         // be admitted takes the ordinary path, which refuses in order.
         if self.grouped_transitions.is_some() && external.is_none() && command_external.is_empty()
-            && let Ok(nested_carriers) = Box::pin(self.admit_completion_carriers(&command_body, polling)).await
+            && let Ok(nested_carriers) = self.admit_completion_carriers(&command_body, polling).await
         {
             let turn = V2Turn { task_id: task_id.to_owned(), preflight, continuation, result, command_body,
                 transition_codec, worker, limits, nested_carriers };
-            return Box::pin(self.submit_grouped(super::group_commit::Turn::V2(turn), super::group_commit::Polling::of(polling))).await;
+            return self.submit_grouped(super::group_commit::Turn::V2(turn), super::group_commit::Polling::of(polling)).await;
         }
         let tx = self.begin().await?;
-        let (tx, staged) = self.stage_v2_turn(tx, task_id, preflight, continuation, external, result,
+        let (tx, staged) = self.stage_v2_turn(tx, task_id.to_owned(), preflight, continuation, external, result,
             command_body, command_external, transition_codec, worker, polling, limits, None).await?;
         self.commit_v2_turn(tx, staged, polling).await
     }
 
     /// A queued v2 turn as an ordinary transition of its own.
-    pub(super) async fn run_v2_alone(&self, turn: V2Turn, polling: super::carried_polls::Config<'_>) -> Result<Value> {
-        let tx = self.begin().await?;
-        let (tx, staged) = self.stage_v2_member(tx, turn, polling).await?;
-        self.commit_v2_turn(tx, staged, polling).await
+    ///
+    /// The group-commit paths build and box each future where they call it,
+    /// so a queued turn costs no more stack than an ordinary one.
+    pub(super) fn run_v2_alone<'a>(
+        &'a self, turn: V2Turn, polling: super::carried_polls::Config<'a>,
+    ) -> super::group_commit::BoxedTurn<'a, Value> {
+        Box::pin(async move {
+            let tx = self.begin().await?;
+            let (tx, staged) = self.stage_v2_member(tx, turn, polling).await?;
+            self.commit_v2_boxed(tx, staged, polling).await
+        })
+    }
+
+    fn commit_v2_boxed<'a>(
+        &'a self, tx: Transaction<'a, DB>, staged: StagedAnswer, polling: super::carried_polls::Config<'a>,
+    ) -> super::group_commit::BoxedTurn<'a, Value> {
+        Box::pin(self.commit_v2_turn(tx, staged, polling))
     }
 
     /// A queued v2 turn staged on `tx`, which the caller commits.
-    pub(super) async fn stage_v2_member<'tx>(
-        &self, tx: Transaction<'tx, DB>, turn: V2Turn, polling: super::carried_polls::Config<'_>,
-    ) -> Result<(Transaction<'tx, DB>, StagedAnswer)> {
+    pub(super) fn stage_v2_member<'a, 'tx: 'a>(
+        &'a self, tx: Transaction<'tx, DB>, turn: V2Turn, polling: super::carried_polls::Config<'a>,
+    ) -> super::group_commit::BoxedTurn<'a, (Transaction<'tx, DB>, StagedAnswer)> {
         let V2Turn { task_id, preflight, continuation, result, command_body, transition_codec, worker, limits,
             nested_carriers } = turn;
-        self.stage_v2_turn(tx, &task_id, preflight, continuation, None, result, command_body, Default::default(),
-            transition_codec, worker, polling, limits, Some(nested_carriers)).await
+        Box::pin(self.stage_v2_turn(tx, task_id, preflight, continuation, None, result, command_body, Default::default(),
+            transition_codec, worker, polling, limits, Some(nested_carriers)))
     }
 
     pub(super) async fn commit_v2_turn(
@@ -389,7 +402,7 @@ store_methods! {
     /// Delivery and wakeups use the caller's commit boundary.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn stage_v2_turn<'tx>(
-        &self, mut tx: Transaction<'tx, DB>, task_id: &str, preflight: TurnPreflight, continuation: Request,
+        &self, mut tx: Transaction<'tx, DB>, task_id: String, preflight: TurnPreflight, continuation: Request,
         external: Option<super::external_resolution::PreparedExternal>, result: String,
         command_body: Value, command_external: super::external_resolution::PreparedCommands,
         transition_codec: std::sync::Arc<tokio::sync::Semaphore>,
@@ -397,6 +410,9 @@ store_methods! {
         polling: super::carried_polls::Config<'_>, limits: super::memo_limits::StructuralLimits,
         nested_carriers: Option<super::carried_polls::Carriers>,
     ) -> Result<(Transaction<'tx, DB>, StagedAnswer)> {
+        // Owned, so a queued turn's caller can box this future where it
+        // builds it (Server #1683; debug test threads have 2 MiB stacks).
+        let task_id = task_id.as_str();
         let TurnPreflight { body, hash, owner, workflow_poll, activity_poll } = preflight;
         let task = self.task_row(&mut tx, task_id).await?;
         if let Some(mut answer) = Self::continuation_v2_receipt(&task, &hash)? {

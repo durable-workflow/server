@@ -5225,34 +5225,62 @@ where
     /// A workflow task completion, or with `checkpoint` a cancellation scope
     /// prefix checkpoint: the same validation and Server guards, then Core's
     /// checkpoint instead of the completion (`mutateWorkflowTaskCommands`).
+    ///
+    /// Not an `async fn`: the completion's future is built and boxed here,
+    /// so neither this call nor its callers hold it in a poll frame (debug
+    /// test threads have 2 MiB stacks).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn complete_or_checkpoint(
-        &self,
-        task_id: &str,
+    pub(crate) fn complete_or_checkpoint<'a>(
+        &'a self,
+        task_id: &'a str,
         body: Value,
         transition_codec: Arc<Semaphore>,
         external: super::external_resolution::PreparedCommands,
         worker: Option<super::runtime_credentials::Principal>,
-        polling: super::carried_polls::Config<'_>,
+        polling: super::carried_polls::Config<'a>,
         limits: super::memo_limits::StructuralLimits,
-        checkpoint: Option<&super::scope_checkpoint::Checkpoint>,
-        signal: Option<&super::signal_payloads::ResolvedSignal>,
-    ) -> Result<Value> {
+        checkpoint: Option<&'a super::scope_checkpoint::Checkpoint>,
+        signal: Option<&'a super::signal_payloads::ResolvedSignal>,
+    ) -> super::group_commit::BoxedTurn<'a, Value> {
         // MySQL group commit (Server #1683): an ordinary completion with no
         // external payload or resolved signal can share its commit.
         // Its carriers are admitted before it queues; one that cannot be
         // admitted takes the ordinary path, which refuses in the usual order.
-        if self.grouped_transitions.is_some() && checkpoint.is_none() && signal.is_none() && external.is_empty()
-            && let Ok(carriers) = Box::pin(self.admit_completion_carriers(&body, polling)).await
-        {
-            let turn = super::group_commit::WorkflowTaskTurn { task_id: task_id.to_owned(), body, transition_codec, worker,
-                limits, carriers };
-            return Box::pin(self.submit_grouped(super::group_commit::Turn::WorkflowTask(turn), super::group_commit::Polling::of(polling))).await;
+        if self.grouped_transitions.is_some() && checkpoint.is_none() && signal.is_none() && external.is_empty() {
+            return Box::pin(async move {
+                match self.admit_completion_carriers(&body, polling).await {
+                    Ok(carriers) => {
+                        let turn = super::group_commit::WorkflowTaskTurn { task_id: task_id.to_owned(), body,
+                            transition_codec, worker, limits, carriers };
+                        self.submit_grouped(super::group_commit::Turn::WorkflowTask(turn),
+                            super::group_commit::Polling::of(polling)).await
+                    }
+                    Err(_) => self.complete_ordinarily(task_id, body, transition_codec, external, worker, polling,
+                        limits, None, None).await,
+                }
+            });
         }
-        // Boxed: this future is large, and every caller would hold it inline
-        // (debug test threads have 2 MiB stacks).
+        self.complete_ordinarily(task_id, body, transition_codec, external, worker, polling, limits, checkpoint, signal)
+    }
+
+    /// [`complete_or_checkpoint`](Self::complete_or_checkpoint)'s ordinary
+    /// transition, built and boxed here.
+    #[allow(clippy::too_many_arguments)]
+    fn complete_ordinarily<'a>(
+        &'a self,
+        task_id: &'a str,
+        body: Value,
+        transition_codec: Arc<Semaphore>,
+        external: super::external_resolution::PreparedCommands,
+        worker: Option<super::runtime_credentials::Principal>,
+        polling: super::carried_polls::Config<'a>,
+        limits: super::memo_limits::StructuralLimits,
+        checkpoint: Option<&'a super::scope_checkpoint::Checkpoint>,
+        signal: Option<&'a super::signal_payloads::ResolvedSignal>,
+    ) -> super::group_commit::BoxedTurn<'a, Value> {
+        use futures_util::FutureExt;
         Box::pin(self.complete_or_checkpoint_in(task_id, body, transition_codec, external, worker, polling,
-            limits, checkpoint, signal, None, None, false, None)).await.map(|(_, answer)| answer)
+            limits, checkpoint, signal, None, None, false, None).map(|result| result.map(|(_, answer)| answer)))
     }
 
     /// Reuse the ordinary completion validators and mutations while the
@@ -6582,7 +6610,7 @@ where
         // its commit.
         if self.grouped_transitions.is_some() && external.is_none() && prefix.is_none() {
             let turn = super::group_commit::ActivityTurn { task_id: task_id.to_owned(), body, result, workflow_poll };
-            return Box::pin(self.submit_grouped(super::group_commit::Turn::Activity(turn), super::group_commit::Polling::of(polling))).await;
+            return self.submit_grouped(super::group_commit::Turn::Activity(turn), super::group_commit::Polling::of(polling)).await;
         }
         let mut tx = self.begin().await?;
         let prefix = prefix.map(|(through, last_event_id)| super::continuation::Prefix::V1(through, last_event_id));

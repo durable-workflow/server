@@ -113,7 +113,7 @@ store_methods! {
                 let request = continuation_v2::parse(fixture.body.get("continuation")).unwrap();
                 let result = super::envelope(&fixture.body, "result").unwrap();
                 let member = group.begin_group_member(Arc::default()).await.unwrap();
-                let outcome = self.stage_v2_turn(member, &fixture.task_id, preflight, request, None, result,
+                let outcome = self.stage_v2_turn(member, fixture.task_id.clone(), preflight, request, None, result,
                     fixture.command.clone(), BTreeMap::new(), codec.clone(), None, polling, Default::default(), None).await;
                 if index == 1 {
                     assert!(matches!(outcome, Err(super::RuntimeError::Refused { reason: "lease_owner_mismatch", .. })));

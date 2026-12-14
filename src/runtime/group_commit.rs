@@ -62,6 +62,9 @@ pub(super) struct GroupCommit {
     counts: Mutex<BTreeMap<Arc<str>, Counts>>,
 }
 
+/// A turn's boxed future (see `run_alone`).
+pub(super) type BoxedTurn<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>>;
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) struct Counts {
     /// Commits by how many joinable turns each carried. A turn that ran
@@ -205,54 +208,66 @@ impl Member {
 store_methods! {
     /// Queue a joinable turn and answer it once its commit, or its group's,
     /// is durable.
-    pub(super) async fn submit_grouped(&self, turn: Turn, polling: Polling) -> Result<Value> {
-        let group = self.grouped_transitions.clone().expect("group commit is on");
-        let (reply, answered) = oneshot::channel();
-        let queued = Queued { namespace: self.namespace.clone(), turn, polling, reply };
-        let admitted = group.queue.enqueue(Some(queued), self.transition_deadline(None))
-            .enter(MAX_MEMBERS, |first, next| first.namespace == next.namespace && !next.reply.is_closed())
-            .await.ok_or(RuntimeError::TransitionQueueTimeout)?;
-        if let Admission::Owner { ticket, mut work } = admitted {
-            #[cfg(test)]
-            self.test_transitions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if work.len() == 1 {
-                self.lone(ticket, work.pop().expect("admitted turn")).await;
-            } else {
-                // The group outlives the request that leads it: the other
-                // members' answers do not depend on its client.
-                let store = self.in_namespace(&self.namespace);
-                tokio::spawn(async move { store.lead(ticket, work).await });
+    ///
+    /// Boxed where it is built (see `run_alone`).
+    pub(super) fn submit_grouped(&self, turn: Turn, polling: Polling) -> BoxedTurn<'_, Value> {
+        Box::pin(async move {
+            let group = self.grouped_transitions.clone().expect("group commit is on");
+            let (reply, answered) = oneshot::channel();
+            let queued = Queued { namespace: self.namespace.clone(), turn, polling, reply };
+            let admitted = group.queue.enqueue(Some(queued), self.transition_deadline(None))
+                .enter(MAX_MEMBERS, |first, next| first.namespace == next.namespace && !next.reply.is_closed())
+                .await.ok_or(RuntimeError::TransitionQueueTimeout)?;
+            if let Admission::Owner { ticket, mut work } = admitted {
+                #[cfg(test)]
+                self.test_transitions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if work.len() == 1 {
+                    self.lone(ticket, work.pop().expect("admitted turn")).await?;
+                } else {
+                    // The group outlives the request that leads it: the other
+                    // members' answers do not depend on its client.
+                    let store = self.in_namespace(&self.namespace);
+                    tokio::spawn(async move { store.lead(ticket, work).await });
+                }
             }
-        }
-        answered.await.unwrap_or_else(|_| Err(unavailable()))
+            answered.await.unwrap_or_else(|_| Err(unavailable()))
+        })
     }
 
     /// One turn on the turn it won: the ordinary transition, unchanged.
-    async fn lone(&self, ticket: Ticket<Queued>, queued: Queued) {
-        let Queued { namespace, turn, polling, reply } = queued;
-        let slot = Arc::new(Mutex::new(Some(TransitionPermit::Grouping { _ticket: Box::new(ticket) })));
-        let mut store = self.in_namespace(&namespace);
-        store.reserved_permit = Some(slot.clone());
-        // Boxed: the ordinary paths are large futures (debug stacks).
-        let result = Box::pin(store.run_alone(turn, &polling)).await;
-        // A turn refused before it began never used its place; release it
-        // even if a clone of the store outlives this call.
-        drop(slot.lock().expect("reserved permit").take());
-        if result.is_ok() && let Some(group) = &self.grouped_transitions {
-            group.count(&namespace, |counts| counts.commits_by_members[0] += 1);
-        }
-        let _ = reply.send(result);
+    fn lone(&self, ticket: Ticket<Queued>, queued: Queued) -> BoxedTurn<'_, ()> {
+        Box::pin(async move {
+            let Queued { namespace, turn, polling, reply } = queued;
+            let slot = Arc::new(Mutex::new(Some(TransitionPermit::Grouping { _ticket: Box::new(ticket) })));
+            let mut store = self.in_namespace(&namespace);
+            store.reserved_permit = Some(slot.clone());
+            let result = store.run_alone(turn, &polling).await;
+            // A turn refused before it began never used its place; release it
+            // even if a clone of the store outlives this call.
+            drop(slot.lock().expect("reserved permit").take());
+            if result.is_ok() && let Some(group) = &self.grouped_transitions {
+                group.count(&namespace, |counts| counts.commits_by_members[0] += 1);
+            }
+            let _ = reply.send(result);
+            Ok(())
+        })
     }
 
     /// The ordinary transition for a turn: its own `begin()`, commit and
     /// delivery, exactly as with the switch off.
-    async fn run_alone(&self, turn: Turn, polling: &Polling) -> Result<Value> {
+    ///
+    /// Each kind's future is built and boxed here, not in the caller's poll
+    /// frame, so a grouped path costs no more stack than the ordinary one
+    /// (debug test threads have 2 MiB stacks).
+    fn run_alone<'a>(&'a self, turn: Turn, polling: &'a Polling) -> BoxedTurn<'a, Value> {
         match turn {
-            Turn::V2(turn) => self.run_v2_alone(turn, polling.config()).await,
-            Turn::WorkflowTask(turn) => self.complete_or_checkpoint_in(&turn.task_id, turn.body, turn.transition_codec,
-                Default::default(), turn.worker, polling.config(), turn.limits, None, None, None, None, false, Some(turn.carriers))
-                .await.map(|(_, answer)| answer),
-            Turn::Activity(turn) => {
+            Turn::V2(turn) => Box::pin(self.run_v2_alone(turn, polling.config())),
+            Turn::WorkflowTask(turn) => Box::pin(async move {
+                self.complete_or_checkpoint_in(&turn.task_id, turn.body, turn.transition_codec, Default::default(),
+                    turn.worker, polling.config(), turn.limits, None, None, None, None, false, Some(turn.carriers))
+                    .await.map(|(_, answer)| answer)
+            }),
+            Turn::Activity(turn) => Box::pin(async move {
                 let mut tx = self.begin().await?;
                 let mut response = self.complete_activity_in(&mut tx, &turn.task_id, turn.body, None, turn.result,
                     turn.workflow_poll, None, None).await?;
@@ -260,33 +275,34 @@ store_methods! {
                 super::carried_polls::refresh_workflow_clock(&mut response);
                 self.wake.notify_waiters();
                 Ok(response)
-            }
+            }),
         }
     }
 
     /// Stage one member on its savepoint. The transaction to release comes
     /// back with the answer; `None` keeps nothing (a replay).
-    async fn stage_member<'tx>(
-        &self, tx: Transaction<'tx, DB>, turn: Turn, polling: &Polling,
-    ) -> Result<(Option<Transaction<'tx, DB>>, Staged)> {
+    /// Boxed per kind, as [`run_alone`](Self::run_alone) is.
+    fn stage_member<'a, 'tx: 'a>(
+        &'a self, tx: Transaction<'tx, DB>, turn: Turn, polling: &'a Polling,
+    ) -> BoxedTurn<'a, (Option<Transaction<'tx, DB>>, Staged)> {
         match turn {
-            Turn::V2(turn) => {
+            Turn::V2(turn) => Box::pin(async move {
                 let (tx, staged) = self.stage_v2_member(tx, turn, polling.config()).await?;
                 let keep = matches!(staged, super::continuation_v2::StagedAnswer::Recorded(_));
                 Ok((keep.then_some(tx), Staged::V2(staged)))
-            }
-            Turn::WorkflowTask(turn) => {
+            }),
+            Turn::WorkflowTask(turn) => Box::pin(async move {
                 let (tx, answer) = self.complete_or_checkpoint_in(&turn.task_id, turn.body, turn.transition_codec,
                     Default::default(), turn.worker, polling.config(), turn.limits, None, None, Some(tx), None, true,
                     Some(turn.carriers)).await?;
                 Ok((tx, Staged::WorkflowTask(answer)))
-            }
-            Turn::Activity(turn) => {
+            }),
+            Turn::Activity(turn) => Box::pin(async move {
                 let mut tx = tx;
                 let response = self.complete_activity_in(&mut tx, &turn.task_id, turn.body, None, turn.result,
                     turn.workflow_poll, None, None).await?;
                 Ok((Some(tx), Staged::Activity(response)))
-            }
+            }),
         }
     }
 
@@ -489,7 +505,9 @@ store_methods! {
         for (ticket, queued) in retries {
             group.count(&self.namespace, |counts| counts.members_retried_alone += 1);
             match ticket.enter(1, |_, _| false).await {
-                Some(Admission::Owner { ticket, .. }) => self.lone(ticket, queued).await,
+                Some(Admission::Owner { ticket, .. }) => {
+                    let _ = self.lone(ticket, queued).await;
+                }
                 _ => {
                     let _ = queued.reply.send(Err(RuntimeError::TransitionQueueTimeout));
                 }
