@@ -2853,7 +2853,10 @@ impl Runtime {
                 .iter().enumerate()
                 .filter(|(_, command)| command["type"] == "complete_update")
             {
-                if let Some(prepared) = external.get(&(index, "result")).filter(|prepared| prepared.protected) {
+                // A verified reference, protected or not, was validated when
+                // it was prepared; its size takes the inline result's budget
+                // (Server #1802).
+                if let Some(prepared) = external.get(&(index, "result")) {
                     if prepared.reference.size_bytes > super::queries::RESULT_BYTES as i64 {
                         return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "update_result_exceeds_budget"));
                     }

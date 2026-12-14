@@ -618,7 +618,9 @@ fn side_effect_result(
     if !codec.is_null() && codec != "avro" {
         return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "unsupported_payload_codec"));
     }
-    if let Some(prepared) = external.filter(|prepared| prepared.protected) {
+    // A verified reference is stored as the reference, protected or not
+    // (Server #1802).
+    if let Some(prepared) = external {
         return Ok(prepared.stored());
     }
     match &command["result"] {

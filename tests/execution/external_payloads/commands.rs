@@ -356,6 +356,14 @@ async fn protected_update_retains_external_argument_and_result_references() {
         json!({"worker_id":worker,"task_queue":workflow,"timeout_seconds":5})).await;
     assert_eq!(status, StatusCode::OK, "{polled}");
     let task = &polled["task"];
+    // A protected update keeps a protected result, by reference too
+    // (Server #1802); the refusal claims nothing.
+    let plain = upload(&app, &argument("plain result")).await;
+    let (status, body) = json_request(&app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
+        "worker-token", json!({"lease_owner":worker,"workflow_task_attempt":task["workflow_task_attempt"],
+            "commands":[{"type":"complete_update","update_id":update_id,"result":{"codec":"avro","external_payload":plain}}]})).await;
+    assert_eq!((status, body["reason"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!("protected_update_result_required")), "{body}");
+    assert_eq!(unclaimed(&database).await, 1);
     let result = upload(&app, fixture["update_result"]["blob"].as_str().unwrap()).await;
     let envelope = json!({"codec":"avro","external_payload":result});
     let (status, body) = json_request(&app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
@@ -367,7 +375,7 @@ async fn protected_update_retains_external_argument_and_result_references() {
     assert_eq!(status, StatusCode::OK, "{outcome}");
     assert_eq!(outcome["result_envelope"], envelope);
     assert!(outcome["result"].is_null());
-    assert_eq!(unclaimed(&database).await, 0);
+    assert_eq!(unclaimed(&database).await, 1, "only the refused plain result is unclaimed");
     let path = format!("/api/workflows/{workflow}/runs/{}/history", receipt["run_id"].as_str().unwrap());
     let (status, history) = json_request(&app, "GET", &path, "operator-token", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{history}");
@@ -408,11 +416,6 @@ async fn protected_side_effect_retains_one_verified_reference_across_completion_
             {"type":"record_side_effect","result":{"codec":"avro","external_payload":reference}},
             {"type":"open_signal_wait","signal_name":"advance"}
         ])));
-    let plain = upload(&app, &argument("ordinary side effect")).await;
-    let (status, body) = complete(&plain).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert_eq!(unclaimed(&database).await, 1);
-
     let original = fixture["side_effect_result"]["blob"].as_str().unwrap();
     let reference = upload(&app, original).await;
     for recorded in [true, false] {
@@ -423,7 +426,7 @@ async fn protected_side_effect_retains_one_verified_reference_across_completion_
             assert_eq!(body["reason"], "already_completed");
         }
     }
-    assert_eq!(unclaimed(&database).await, 1, "only the protected result is retained");
+    assert_eq!(unclaimed(&database).await, 0, "the protected result is retained");
     let (status, signaled) = json_request(&app, "POST", &format!("/api/workflows/{workflow}/signal/advance"),
         "operator-token", json!({"input":fixture["signal_input"]})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{signaled}");
@@ -809,4 +812,154 @@ async fn an_inline_signal_value_follows_the_namespace_threshold() {
         }
     }
     runtime.close().await;
+}
+
+/// Server #1802: a worker without payload protection offloads a large update
+/// result. The completion is admitted with the verified reference, as a
+/// workflow result is, rather than refused as `invalid_payload_envelope` on
+/// every retry. The caller, the stored outcome, replay and the history export
+/// each return the reference. Its size still takes the update result budget.
+#[tokio::test]
+async fn an_unprotected_update_result_reference_is_stored_and_answered_by_reference() {
+    let temp = tempfile::tempdir().unwrap();
+    let (database, runtime, app) = setup(ExternalPayloadConfig::default(), &temp.path().join("objects")).await;
+    let workflow = "plain-update-result";
+    let worker = "plain-update-worker";
+    waiting_run(&app, workflow, json!({"worker_id":worker,"task_queue":workflow,
+        "runtime":"php","supported_workflow_types":["echo"],"supported_activity_types":[],"capabilities":["workflow_updates"],
+        "workflow_command_contracts":{"echo":{"updates":["u"],"update_validators":[],"signals":["s"],
+            "update_contracts":[{"name":"u","parameters":string_parameter()}]}}})).await;
+    let caller = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            json_request(&app, "POST", &format!("/api/workflows/{workflow}/update/u"), "operator-token",
+                json!({"input":{"codec":"avro","blob":argument("in")},"wait_for":"completed","wait_timeout_seconds":10})).await
+        })
+    };
+    let task = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let task = poll_task(&app, worker, workflow).await;
+            if task.is_object() {
+                break task;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("update workflow task");
+    let update_id = events(&json!({"events":task["history_events"]}), "UpdateAccepted")[0]["payload"]["update_id"].clone();
+
+    // Over the update result budget, by reference as inline: refused, and
+    // nothing claimed.
+    let oversized = upload(&app, &argument(&"o".repeat(300 * 1024))).await;
+    let (status, body) = complete(&app, &task, json!([{"type":"complete_update","update_id":update_id,
+        "result":{"codec":"avro","external_payload":oversized}}])).await;
+    assert_eq!((status, body["reason"].clone()), (StatusCode::PAYLOAD_TOO_LARGE, json!("update_result_exceeds_budget")), "{body}");
+    assert_eq!(unclaimed(&database).await, 1);
+
+    let blob = argument(&"r".repeat(30 * 1024));
+    let reference = upload(&app, &blob).await;
+    let envelope = json!({"codec":"avro","external_payload":reference});
+    let (status, body) = complete(&app, &task, json!([{"type":"complete_update","update_id":update_id,"result":envelope}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(unclaimed(&database).await, 1, "the result reference is claimed; the oversized one is not");
+
+    let (status, answer) = caller.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!((answer["update_status"].clone(), answer["result_envelope"].clone()), (json!("completed"), envelope.clone()), "{answer}");
+    assert!(answer["result"].is_null(), "{answer}");
+    let (status, outcome) = json_request(&app, "GET", &format!("/api/workflows/{workflow}/updates/{}", update_id.as_str().unwrap()),
+        "operator-token", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{outcome}");
+    assert_eq!(outcome["result_envelope"], envelope, "{outcome}");
+
+    // Replay: the next workflow task's history carries the reference.
+    let (status, body) = json_request(&app, "POST", &format!("/api/workflows/{workflow}/signal/s"), "operator-token",
+        json!({"input":[]})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let replay = poll_task(&app, worker, workflow).await;
+    assert_eq!(replay["run_id"], task["run_id"], "{replay}");
+    let replayed = json!({"events":replay["history_events"]});
+    let completed = events(&replayed, "UpdateCompleted");
+    assert_eq!(completed.len(), 1, "{replay}");
+    assert_eq!(completed[0]["payload"]["result"], envelope);
+
+    let history = format!("/api/workflows/{workflow}/runs/{}/history", task["run_id"].as_str().unwrap());
+    for path in [history.clone(), format!("{history}/export")] {
+        let (status, exported) = json_request(&app, "GET", &path, "operator-token", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {exported}");
+        let held = exported["events"].as_array().or(exported["history_events"].as_array()).expect("events")
+            .iter().filter(|event| event["event_type"] == "UpdateCompleted" || event["type"] == "UpdateCompleted").collect::<Vec<_>>();
+        assert_eq!(held.len(), 1, "{path}: {exported}");
+        assert_eq!(held[0]["payload"]["result"], envelope, "{path}");
+    }
+    let path = format!("/api/external-payloads/v1/{}", reference["reference_id"].as_str().unwrap());
+    let (status, _, bytes) = request(&app, "GET", &path, "worker-token", "default", Some(&reference), Body::empty()).await;
+    assert_eq!((status, bytes.as_slice()), (StatusCode::OK, blob.as_bytes()));
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// Server #1802: a side effect recorded by an unprotected reference keeps
+/// the reference, alone, across a completion retry, replay, export and
+/// retention, as a protected one does. `payload_codec` may name Avro.
+#[tokio::test]
+async fn an_unprotected_side_effect_result_reference_is_recorded_replayed_and_retained() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("objects");
+    let (database, runtime, app) = setup(ExternalPayloadConfig::default(), &root).await;
+    let worker = "plain-effect-worker";
+    let workflow = "plain-external-effect";
+    let (status, body) = json_request(&app, "POST", "/api/worker/register", "worker-token",
+        json!({"worker_id":worker,"task_queue":workflow,"runtime":"rust",
+            "supported_workflow_types":["echo"],"supported_activity_types":[]})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, run) = json_request(&app, "POST", "/api/workflows", "operator-token",
+        json!({"workflow_id":workflow,"workflow_type":"echo","task_queue":workflow,"input":[]})).await;
+    assert_eq!(status, StatusCode::CREATED, "{run}");
+    let task = poll_task(&app, worker, workflow).await;
+    let blob = argument(&"e".repeat(30 * 1024));
+    let reference = upload(&app, &blob).await;
+    let envelope = json!({"codec":"avro","external_payload":reference});
+    for recorded in [true, false] {
+        let (status, body) = complete(&app, &task, json!([
+            {"type":"record_side_effect","payload_codec":"avro","result":envelope},
+            {"type":"open_signal_wait","signal_name":"advance"},
+        ])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["recorded"], recorded, "{body}");
+    }
+    assert_eq!(unclaimed(&database).await, 0);
+    let (status, signaled) = json_request(&app, "POST", &format!("/api/workflows/{workflow}/signal/advance"),
+        "operator-token", json!({"input":[]})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{signaled}");
+    let replay = poll_task(&app, worker, workflow).await;
+    let replayed = json!({"events":replay["history_events"]});
+    let recorded = events(&replayed, "SideEffectRecorded");
+    assert_eq!(recorded.len(), 1, "{replay}");
+    assert_eq!(recorded[0]["payload"]["result"], envelope);
+    let (status, body) = complete(&app, &replay, json!([{"type":"complete_workflow","result":{"codec":"avro","blob":argument("done")}}])).await;
+    assert_eq!((status, body["run_status"].clone()), (StatusCode::OK, json!("completed")), "{body}");
+
+    let history = format!("/api/workflows/{workflow}/runs/{}/history", run["run_id"].as_str().unwrap());
+    for path in [history.clone(), format!("{history}/export")] {
+        let (status, exported) = json_request(&app, "GET", &path, "operator-token", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {exported}");
+        let held = exported["events"].as_array().or(exported["history_events"].as_array()).expect("events")
+            .iter().filter(|event| event["event_type"] == "SideEffectRecorded" || event["type"] == "SideEffectRecorded").collect::<Vec<_>>();
+        assert_eq!(held.len(), 1, "{path}: {exported}");
+        assert_eq!(held[0]["payload"]["result"], envelope, "{path}");
+    }
+    let path = format!("/api/external-payloads/v1/{}", reference["reference_id"].as_str().unwrap());
+    let (status, _, bytes) = request(&app, "GET", &path, "worker-token", "default", Some(&reference), Body::empty()).await;
+    assert_eq!((status, bytes.as_slice()), (StatusCode::OK, blob.as_bytes()));
+
+    let (status, pass) = super::retention::ns_request(&app, "POST", "/api/system/retention/pass",
+        "default", json!({"run_ids":[run["run_id"]]})).await;
+    assert_eq!(status, StatusCode::OK, "{pass}");
+    assert_eq!((pass["results"][0]["outcome"].clone(), pass["results"][0]["external_payloads_deleted"].clone()),
+        (json!("pruned"), json!(1)), "{pass}");
+    assert!(!super::retention::object(&root, &reference).exists());
+    runtime.close().await;
+    database.remove().await;
 }

@@ -1438,7 +1438,12 @@ where
             .execute(&mut **tx)
             .await?;
         } else {
-            let result = if let Some(external) = external.filter(|payload| payload.protected) {
+            let result = if let Some(external) = external {
+                // A protected update's result stays protected, by reference
+                // too; an unprotected update's may be either (Server #1802).
+                if protected && !external.protected {
+                    return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "protected_update_result_required"));
+                }
                 Self::claim_external_for(tx, &DB::string(run, "namespace")?, &external.reference, &external.uri).await?;
                 external.stored()
             } else {
