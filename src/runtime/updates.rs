@@ -32,6 +32,21 @@ pub(super) fn protected_update_arguments(arguments: &str) -> bool {
 
 const PROTECTED_UPDATE_FAILURE_TYPES: [&str; 1] = ["update_argument_decode_failed"];
 
+/// Server #1811: the history an update task was delivered, as the run's last
+/// history sequence when the task was leased. Kept in the task's claim.
+pub(super) const CLAIM_HISTORY_CUT: &str = "workflow_update_claim_history_sequence";
+/// Server #1811: an update completion refused because a wait resolved after
+/// the history its task was delivered, as `update_queued_behind_signal` is
+/// refused for an earlier signal.
+pub(super) const QUEUED_BEHIND_WAKE: &str = "update_queued_behind_wake";
+/// The wait resolutions other writers recorded after a claim's history cut.
+/// The event types are `CooperativeCancellationDelivery::RESOLUTION_TYPES`.
+const RESOLUTION_AFTER_CUT_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND (workflow_task_id IS NULL OR workflow_task_id<>$3) AND event_type IN ('ActivityCompleted','ActivityFailed','ActivityCancelled','ActivityTimedOut','TimerFired','TimerCancelled','ConditionWaitSatisfied','ConditionWaitTimedOut','SignalApplied','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','SelectionResolved','SelectionOperationCancelled') ORDER BY sequence";
+
+fn carries_update(payload: &Value) -> bool {
+    payload["resume_source_kind"] == "workflow_update"
+}
+
 fn protected_update_failure_type(exception_type: Option<&str>) -> Option<&str> {
     exception_type.filter(|kind| PROTECTED_UPDATE_FAILURE_TYPES.contains(kind))
 }
@@ -1380,6 +1395,12 @@ where
         {
             return Err(refuse(StatusCode::CONFLICT, "update_queued_behind_signal"));
         }
+        // Server #1811: nor after a wait that resolved since the history its
+        // task was delivered. The completion path releases such a task
+        // first; this covers every other path that applies an update.
+        if failure.is_none() && Self::update_behind_wake(tx, &run_id, task).await?.is_some() {
+            return Err(refuse(StatusCode::CONFLICT, QUEUED_BEHIND_WAKE));
+        }
         // Read the cursor here: a signal applied earlier in this completion
         // may have moved it.
         let previous = DB::number(
@@ -1500,6 +1521,120 @@ where
             }), Some(&task_id), None).await?;
         }
         Ok(())
+    }
+
+    /// Server #1811: the first wait resolution recorded after the history an
+    /// update task was delivered, by any writer but the task itself. Its
+    /// worker applied the update at a wait open in that history. Recording
+    /// the application after the resolution would say the update ran after
+    /// the wait closed, and replay (Go's `bindWorkflowUpdates`) refuses that
+    /// history. A claim from before the cut was recorded is not fenced.
+    pub(super) async fn update_behind_wake(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        task: &DB::Row,
+    ) -> Result<Option<i64>> {
+        let payload = DB::document_row(task, "payload")?;
+        let Some(cut) = payload[super::cooperative::CLAIM_KEY][CLAIM_HISTORY_CUT].as_i64() else {
+            return Ok(None);
+        };
+        if !carries_update(&payload) {
+            return Ok(None);
+        }
+        let events = Self::query(RESOLUTION_AFTER_CUT_SQL)
+            .bind(run_id)
+            .bind(cut)
+            .bind(DB::string(task, "id")?)
+            .fetch_all(&mut **tx)
+            .await?;
+        for event in &events {
+            // A receipt-ordered condition's timer fire leaves its wait open
+            // until a workflow task decides the outcome.
+            if DB::string(event, "event_type")? == "TimerFired"
+                && super::wait_timeouts::uses_condition_input_order(&DB::document_row(event, "payload")?)
+            {
+                continue;
+            }
+            return Ok(Some(DB::number(event, "sequence")?));
+        }
+        Ok(None)
+    }
+
+    /// Server #1811: whether an update task waits behind another workflow
+    /// task of its run. That is a task holding a lease, which may record a
+    /// wait's resolution, or a ready task that resumes a resolution already
+    /// in history. A ready signal task does not count: its signal is not
+    /// applied yet, so the wait it resumes is still open in history. Nor does
+    /// the timer of a receipt-ordered condition, whose wait stays open. An
+    /// update claimed before such a task ran would see a resolved wait that
+    /// no workflow task has consumed, and could not apply at an open wait.
+    /// A lease without an expiry never fences, as in Server #1282.
+    pub(super) async fn update_waits_behind_wake<'e, E>(executor: E, run_id: &str, task_id: &str) -> Result<bool>
+    where
+        E: Executor<'e, Database = DB>,
+    {
+        let tasks = Self::query("SELECT status,lease_expires_at,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') AND id<>$2")
+            .bind(run_id).bind(task_id).fetch_all(executor).await?;
+        for task in &tasks {
+            let payload = DB::optional_document_row(task, "payload")?.unwrap_or(Value::Null);
+            if carries_update(&payload) {
+                continue;
+            }
+            let waits = if DB::string(task, "status")? == "leased" {
+                DB::optional_instant(task, "lease_expires_at")?.is_some()
+            } else {
+                payload["resume_source_kind"] != "workflow_signal"
+                    && !super::wait_timeouts::uses_condition_input_order(&payload)
+            };
+            if waits {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Server #1811: whether the task writes the run's open logical turn.
+    pub(super) async fn writes_open_turn<'e, E>(executor: E, run_id: &str, task_id: &str) -> Result<bool>
+    where
+        E: Executor<'e, Database = DB>,
+    {
+        Ok(Self::query("SELECT turn_sequence FROM dw_workflow_turns WHERE workflow_run_id=$1 AND writing_task_id=$2 AND open_guard=1")
+            .bind(run_id).bind(task_id).fetch_optional(executor).await?.is_some())
+    }
+
+    /// Server #1811: returns an update task whose completion came after a
+    /// wait resolved to polling, unchanged, with no failure recorded, and
+    /// closes the logical turn it opened, which recorded nothing. The run's
+    /// pending workflow task then takes the next turn, and the update is
+    /// delivered again after it with the resolution in its history.
+    /// Answers the refusal its worker gets: nothing was recorded.
+    pub(super) async fn release_update_behind_wake(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        task: &DB::Row,
+        attempt: &Value,
+        resolved: i64,
+    ) -> Result<Value> {
+        use super::workflow_turns::{CLAIM_CURSOR_KEY, CLAIM_ORDINAL, CLAIM_SNAPSHOT};
+        let task_id = DB::string(task, "id")?;
+        let mut payload = DB::document_row(task, "payload")?;
+        let turn = payload[CLAIM_ORDINAL].as_i64();
+        if let Some(map) = payload.as_object_mut() {
+            for key in [super::cooperative::CLAIM_KEY, "_server_poll_request_id", CLAIM_ORDINAL, CLAIM_SNAPSHOT, CLAIM_CURSOR_KEY] {
+                map.remove(key);
+            }
+        }
+        Self::release_workflow_reader_lease(tx, &task_id, run_id, &payload, QUEUED_BEHIND_WAKE).await?;
+        Self::query("UPDATE workflow_run_waits SET task_status='ready',updated_at=$1 WHERE workflow_run_id=$2 AND task_id=$3 AND kind='update' AND status='open'")
+            .bind(DB::bind_time(now())).bind(run_id).bind(&task_id).execute(&mut **tx).await?;
+        if let Some(ordinal) = turn {
+            Self::advance_workflow_turn(tx, run_id, ordinal, &task_id).await?;
+        }
+        Ok(json!({"task_id":task_id,"workflow_task_attempt":attempt.as_i64().map_or(Value::Null, Value::from),
+            "error":"A wait resolved after the history this update task was delivered. The update is delivered again after that resolution.",
+            "reason":QUEUED_BEHIND_WAKE,"protocol_version":super::WORKER_PROTOCOL_VERSION,
+            "server_capabilities":super::store::capabilities(),"recorded":false,"run_id":run_id,"task_status":"ready",
+            "resolved_sequence":resolved}))
     }
 
     /// `validateUpdateCommands`: each update command in a completion names a

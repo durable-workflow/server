@@ -4213,6 +4213,18 @@ where
             {
                 continue;
             }
+            // Server #1811: an update waits for the run's pending workflow
+            // task, so its claim never ends at a resolved wait that no task
+            // has consumed. An update task that writes the open logical turn
+            // is exempt: the pending task cannot claim until that turn closes,
+            // and its failure closes the turn (`fail_workflow_task`).
+            if kind == "workflow" && update_task(&task_payload)
+                && Self::update_waits_behind_wake(&mut **tx, &run_id, &DB::string(&task, "id")?).await?
+                && !(self.workflow_turn_mode.records()
+                    && Self::writes_open_turn(&mut **tx, &run_id, &DB::string(&task, "id")?).await?)
+            {
+                continue;
+            }
             if kind == "workflow" && !Self::workflow_history_supported(&mut **tx, &worker, &run_id).await? {
                 // An accepted offer names this task. Say why it cannot be
                 // claimed when the run's resolution clock is the gate.
@@ -4371,6 +4383,12 @@ where
                     "capabilities":DB::optional_document_row(&worker,"capabilities")?.unwrap_or(json!([])),
                     "updated_at":DB::instant(&worker,"updated_at")?,"last_heartbeat_at":DB::instant(&worker,"last_heartbeat_at")?,
                     "task_id":task_id,"run_id":run_id,"lease_owner":worker_id,"attempt":attempt});
+            }
+            // Server #1811: the history an update task is delivered, which
+            // its completion is checked against.
+            if kind == "workflow" && update_task(&task_payload) {
+                task_payload[super::cooperative::CLAIM_KEY][super::updates::CLAIM_HISTORY_CUT] =
+                    json!(DB::number(&run, "last_history_sequence")?);
             }
             if kind == "activity" && let Some(grant) = &tx.trace_grant {
                 task_payload[super::cooperative::CLAIM_KEY][super::observability_context::ACTIVITY_GRANT] = json!(grant);
@@ -5144,6 +5162,19 @@ where
                 }
                 payload["workflow_task_retry_of"] = json!(task_id);
                 payload["workflow_task_retry_after_error"] = json!(message);
+                // Server #1811: a failed update task that waits behind the
+                // run's pending workflow task closes its turn, which recorded
+                // nothing, instead of handing it to its retry. Otherwise the
+                // pending task could never claim, and the retry would fail on
+                // the same unconsumed resolution every time.
+                let close_turn = turn.is_some() && update_task(&payload)
+                    && Self::update_waits_behind_wake(&mut *tx, &run_id, task_id).await?;
+                if close_turn && let Some(map) = payload.as_object_mut() {
+                    use super::workflow_turns::{CLAIM_CURSOR_KEY, CLAIM_ORDINAL, CLAIM_SNAPSHOT};
+                    for key in [CLAIM_ORDINAL, CLAIM_SNAPSHOT, CLAIM_CURSOR_KEY] {
+                        map.remove(key);
+                    }
+                }
                 let next = id();
                 // As PHP in poll mode, a task is dispatched to pollers when it is created.
                 let created = now();
@@ -5161,7 +5192,11 @@ where
                     .bind(&next).bind(DB::bind_time(available_at)).bind(DB::bind_time(created)).bind(DB::bind_time(created)).bind(DB::bind_time(created)).bind(DB::bind_time(created))
                     .bind(DB::document(&payload)).bind(DB::bind_time(created)).bind(task_id).execute(&mut *tx).await?;
                 if let Some(ordinal) = turn {
-                    Self::transfer_workflow_turn(&mut tx, &run_id, ordinal, task_id, &next).await?;
+                    if close_turn {
+                        Self::advance_workflow_turn(&mut tx, &run_id, ordinal, task_id).await?;
+                    } else {
+                        Self::transfer_workflow_turn(&mut tx, &run_id, ordinal, task_id, &next).await?;
+                    }
                 }
                 next_task_id = Some(next);
             }
@@ -5707,6 +5742,21 @@ where
         } else {
             self.close_expired_run(tx, &run, &task, &body["workflow_task_attempt"]).await?
         };
+        // Server #1811: an update completed at a wait that resolved after the
+        // history its task was delivered is not recorded. The task returns to
+        // polling, behind the run's pending workflow task, and its worker
+        // applies the update again against the newer history.
+        if commands.iter().any(|command| command["type"] == "complete_update")
+            && let Some(resolved) = Self::update_behind_wake(&mut tx, &run_id, &task).await?
+        {
+            if deferred {
+                return Err(refuse(StatusCode::CONFLICT, super::updates::QUEUED_BEHIND_WAKE));
+            }
+            let response = Self::release_update_behind_wake(&mut tx, &run_id, &task, &body["workflow_task_attempt"], resolved).await?;
+            tx.commit().await?;
+            self.wake.notify_waiters();
+            return Err(super::RuntimeError::Protocol { status: StatusCode::CONFLICT, response });
+        }
         // Server #1201: a completion that first notices the work deadline
         // enters timeout cleanup before its commands apply, so the outcome
         // does not depend on whether the idle wake ran first.
