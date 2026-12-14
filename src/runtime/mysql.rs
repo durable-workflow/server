@@ -3506,6 +3506,22 @@ mod tests {
         }).await.expect("bounded MySQL transition queue qualification");
     }
 
+    // Server #1683: group commit on this backend: every joinable kind in
+    // one group, per-member fencing, a lost group retried alone, a member
+    // needing its own transition retried behind its group, and wakes and
+    // replies only after COMMIT.
+    #[tokio::test]
+    #[ignore = "requires the existing disposable mysql source suite"]
+    async fn qualification_group_commit() {
+        tokio::time::timeout(Duration::from_secs(180), async {
+            let db = Database::new().await;
+            let store = super::super::store::Store::new(MySqlStorage::open(db.options.clone()).await.unwrap().into_pool());
+            store.qualify_group_commit().await;
+            store.close().await;
+            db.remove().await;
+        }).await.expect("bounded MySQL group commit qualification");
+    }
+
     // Server #1181 (#1079 controls) on this backend: remembered history
     // follows every write and both savepoints rewind it, and a registration
     // replaced after a v2 continuation's admission declines it.
@@ -3518,6 +3534,8 @@ mod tests {
             store.qualify_remembered_history().await;
             // Server #1683: the run snapshot's invalidation rules.
             store.qualify_run_snapshot().await;
+            store.qualify_v2_staged_group().await;
+            store.qualify_v2_grouped_admission().await;
             store.close().await;
             let runtime = super::super::Runtime::open_mysql(db.options.clone(), "test-token".into()).await.unwrap();
             super::super::execution::continuation_atomic_tests::qualify_registration_replaced_after_admission(&runtime).await;

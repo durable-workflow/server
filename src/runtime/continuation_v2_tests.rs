@@ -11,11 +11,28 @@ const RUN_ROWS: usize = 4;
 /// And its registration reads, incarnation token included.
 const REGISTRATIONS: usize = 1;
 
+pub(super) struct GroupCommitGate {
+    pub(super) controls: Arc<super::commit_handoff_tests::CommitGate>,
+    pub(super) abort: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct SeededTurn {
+    pub(super) task_id: String,
+    pub(super) run_id: String,
+    pub(super) body: Value,
+    pub(super) command: Value,
+}
+
+pub(super) fn fixture_polling() -> super::carried_polls::Config<'static> {
+    super::carried_polls::Config { protocol: Some("1.20"), pages: Default::default(), default_wait: 30 }
+}
+
 store_methods! {
     /// One v2 step after `prior` side-effect events, measured. The worker
     /// and its queue are named after the workflow, so each step's carried
     /// activity lease is its own.
-    async fn measured_v2_step(&self, workflow: &str, prior: usize) -> (Value, super::sql_counts::Counts) {
+    pub(super) async fn seed_v2_turn(&self, workflow: &str, prior: usize) -> SeededTurn {
         use crate::codec::{Value as Payload, ValueCodec};
         let entry = json!({"supported":true,"minimum_protocol_version":"1.18"});
         self.register(json!({"worker_id":workflow,"task_queue":workflow,"runtime":"php","build_id":"build-1",
@@ -27,7 +44,7 @@ store_methods! {
             &super::QueryTaskConfig::default(), Some("1.20")).await.unwrap();
         let codec = ValueCodec::new().unwrap();
         let empty = json!({"codec":"avro","blob":codec.encode(&Payload::Array(vec![])).unwrap()});
-        let polling = super::carried_polls::Config { protocol: Some("1.20"), pages: Default::default(), default_wait: 30 };
+        let polling = fixture_polling();
         self.start(json!({"workflow_id":workflow,"workflow_type":"echo","task_queue":workflow,"input":empty}),
             BTreeMap::new(), None, None).await.unwrap();
         let task = self.poll(json!({"worker_id":workflow,"task_queue":workflow,"timeout_seconds":0}), "workflow", "1.20")
@@ -59,14 +76,155 @@ store_methods! {
         let mut command_body = json!({"lease_owner":workflow,"workflow_task_attempt":1,"commands":request.commands,
             "sticky_cache":request.sticky_cache,"continuation_tail":{"version":2}});
         command_body["activity_poll"] = body["activity_poll"].clone();
-        let result = super::envelope(&body, "result").unwrap();
-        let (answer, counts) = super::sql_counts::measure(self.complete_activity_continuation_v2(activity["task_id"].as_str().unwrap(),
-            body, request, None, result, command_body, BTreeMap::new(), Arc::new(tokio::sync::Semaphore::new(1)), None, polling,
-            Default::default())).await;
+        SeededTurn { task_id: activity["task_id"].as_str().unwrap().to_owned(), run_id: activity["run_id"].as_str().unwrap().to_owned(),
+            body, command: command_body }
+    }
+
+    async fn measured_v2_step(&self, workflow: &str, prior: usize) -> (Value, super::sql_counts::Counts) {
+        let seed = self.seed_v2_turn(workflow, prior).await;
+        let request = continuation_v2::parse(seed.body.get("continuation")).unwrap();
+        let result = super::envelope(&seed.body, "result").unwrap();
+        let (answer, counts) = super::sql_counts::measure(self.complete_activity_continuation_v2(&seed.task_id,
+            seed.body, request, None, result, seed.command, BTreeMap::new(), Arc::new(tokio::sync::Semaphore::new(1)), None,
+            fixture_polling(), Default::default())).await;
         let answer = answer.unwrap();
         assert_eq!(answer["continuation"]["outcome"], "accepted", "{answer}");
         assert_eq!(answer["activity_poll"]["leased"], true, "{answer}");
         (answer, counts)
+    }
+
+    pub(super) async fn qualify_v2_staged_group(&self) {
+        let polling = fixture_polling();
+        let codec = Arc::new(tokio::sync::Semaphore::new(1));
+        for interrupt in [false, true] {
+            let mut jobs = Vec::new();
+            for index in 0..3 {
+                let fixture = self.seed_v2_turn(&format!("staged-{interrupt}-{index}"), 0).await;
+                let mut supplied = fixture.body.clone();
+                if index == 1 {
+                    supplied["lease_owner"] = json!("different-fixture-owner");
+                }
+                let preflight = self.v2_preflight(supplied, polling).await.unwrap();
+                jobs.push((fixture, preflight));
+            }
+            let mut group = self.begin().await.unwrap();
+            let mut fixtures = Vec::new();
+            for (index, (fixture, preflight)) in jobs.into_iter().enumerate() {
+                let request = continuation_v2::parse(fixture.body.get("continuation")).unwrap();
+                let result = super::envelope(&fixture.body, "result").unwrap();
+                let member = group.begin_group_member(Arc::default()).await.unwrap();
+                let outcome = self.stage_v2_turn(member, fixture.task_id.clone(), preflight, request, None, result,
+                    fixture.command.clone(), BTreeMap::new(), codec.clone(), None, polling, Default::default(), None).await;
+                if index == 1 {
+                    assert!(matches!(outcome, Err(super::RuntimeError::Refused { reason: "lease_owner_mismatch", .. })));
+                } else {
+                    let (member, staged) = outcome.unwrap();
+                    let continuation_v2::StagedAnswer::Recorded(answer) = staged else { panic!("expected fresh write") };
+                    assert_eq!(answer["continuation"]["outcome"], "accepted", "{answer}");
+                    member.commit().await.unwrap();
+                }
+                fixtures.push(fixture);
+            }
+            for fixture in &fixtures {
+                assert_eq!(self.staged_v2_receipt_count(&fixture.task_id).await, 0);
+            }
+            if interrupt {
+                drop(group);
+            } else {
+                group.commit().await.unwrap();
+            }
+            for (index, fixture) in fixtures.into_iter().enumerate() {
+                assert_eq!(self.staged_v2_receipt_count(&fixture.task_id).await, i64::from(!interrupt && index != 1));
+                if index == 1 { continue; }
+                let request = continuation_v2::parse(fixture.body.get("continuation")).unwrap();
+                let result = super::envelope(&fixture.body, "result").unwrap();
+                let retried = self.complete_activity_continuation_v2(&fixture.task_id, fixture.body, request, None, result,
+                    fixture.command, BTreeMap::new(), codec.clone(), None, polling, Default::default()).await.unwrap();
+                assert_eq!(retried["continuation"]["outcome"], "accepted", "{retried}");
+                assert_eq!(retried["recorded"], interrupt, "{retried}");
+            }
+        }
+    }
+
+    pub(super) async fn qualify_v2_grouped_admission(&self) {
+        let mut store = self.in_namespace(&self.namespace);
+        let group = Arc::new(super::group_commit::GroupCommit::default());
+        store.grouped_transitions = Some(group.clone());
+        let queue = group.queue.clone();
+        for abort in [false, true] {
+            let mut fixtures = Vec::new();
+            for index in 0..3 {
+                fixtures.push(store.seed_v2_turn(&format!("fifo-{abort}-{index}"), 0).await);
+            }
+            // An exact retry must see the first member's receipt only after
+            // that member has run. It cannot record another continuation.
+            let retry_index = fixtures.len();
+            fixtures.push(fixtures[0].clone());
+            let ids: Vec<_> = fixtures.iter().map(|fixture| fixture.task_id.clone()).collect();
+            let holder = store.queue_transition().await.unwrap();
+            let gate = Arc::new(super::commit_handoff_tests::CommitGate::default());
+            *store.test_group_commit_gate.lock().unwrap() = Some(GroupCommitGate { controls: gate.clone(), abort });
+            let mut tasks = Vec::new();
+            for (index, fixture) in fixtures.into_iter().enumerate() {
+                let scoped = store.in_namespace(&store.namespace);
+                tasks.push(tokio::spawn(async move {
+                    let request = continuation_v2::parse(fixture.body.get("continuation")).unwrap();
+                    let result = super::envelope(&fixture.body, "result").unwrap();
+                    let mut body = fixture.body;
+                    if index == 1 {
+                        body["lease_owner"] = json!("different-fixture-owner");
+                    }
+                    scoped.complete_activity_continuation_v2(&fixture.task_id, body, request, None, result,
+                        fixture.command, BTreeMap::new(), Arc::new(tokio::sync::Semaphore::new(1)), None,
+                        fixture_polling(), Default::default()).await
+                }));
+                // Admit the retries in a known FIFO order without any sleep
+                // or added linger in the shipped queue.
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while queue.pending() < index + 2 {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                }).await.unwrap();
+            }
+            drop(holder);
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified()).await.unwrap();
+            for (task, id) in tasks.iter().zip(&ids) {
+                assert!(!task.is_finished(), "all replies wait for the shared commit");
+                assert_eq!(store.staged_v2_receipt_count(id).await, 0);
+            }
+            gate.resume.notify_one();
+            let mut first = None;
+            for (index, (task, id)) in tasks.into_iter().zip(ids).enumerate() {
+                let outcome = task.await.unwrap();
+                if abort {
+                    assert!(matches!(outcome, Err(super::RuntimeError::Refused { reason: "storage_unavailable", .. })));
+                } else if index == 1 {
+                    assert!(matches!(outcome, Err(super::RuntimeError::Refused { reason: "lease_owner_mismatch", .. })));
+                } else {
+                    let answer = outcome.unwrap();
+                    assert_eq!(answer["continuation"]["outcome"], "accepted", "{answer}");
+                    assert_eq!(answer["recorded"], index != retry_index, "{answer}");
+                    let next = answer["activity_poll"]["answer"]["task"]["task_id"].as_str().unwrap();
+                    if index == 0 {
+                        first = Some((answer["continuation"].clone(), next.to_owned()));
+                    } else if index == retry_index {
+                        let (continuation, task_id) = first.as_ref().unwrap();
+                        assert_eq!(&answer["continuation"], continuation);
+                        assert_eq!(next, task_id);
+                    }
+                }
+                assert_eq!(store.staged_v2_receipt_count(&id).await, i64::from(!abort && index != 1));
+            }
+            // The seeding completions committed alone; one group of two wrote.
+            assert_eq!(group.counts(&store.namespace).commits_by_members[1..], [1, 0, 0]);
+            assert_eq!(group.counts("another-namespace").commits_by_members, [0; 4]);
+        }
+    }
+
+    async fn staged_v2_receipt_count(&self, task_id: &str) -> i64 {
+        let row = Self::query("SELECT COUNT(*) AS n FROM dw_task_completions WHERE task_id=$1")
+            .bind(task_id).fetch_one(&self.pool).await.unwrap();
+        DB::number(&row, "n").unwrap()
     }
 
     pub(super) async fn qualify_v2_statement_counts(&self) {
@@ -244,5 +402,24 @@ async fn sqlite_v2_step_probes_activations_once() {
     store.workflow_turn_mode = super::workflow_turns::Mode::Replay;
     let (_, counts) = store.measured_v2_step("v2-probes", 0).await;
     Store::<sqlx::Sqlite>::assert_run_snapshot_reads(&counts, true);
+    store.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_v2_staged_group_retains_refusal_isolation_and_visibility() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("v2-staged-group.sqlite");
+    let store = Store::<sqlx::Sqlite>::new(super::sqlite::open(file.to_str().unwrap()).await.unwrap());
+    store.qualify_v2_staged_group().await;
+    store.close().await;
+}
+
+
+#[tokio::test]
+async fn sqlite_fifo_group_commit_releases_replies_only_after_success() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("v2-fifo-group.sqlite");
+    let store = Store::<sqlx::Sqlite>::new(super::sqlite::open(file.to_str().unwrap()).await.unwrap());
+    store.qualify_v2_grouped_admission().await;
     store.close().await;
 }

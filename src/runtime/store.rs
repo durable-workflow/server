@@ -212,9 +212,29 @@ pub(super) const HISTORY_PROBE_BATCH_SQL: &str = "SELECT id,last_history_sequenc
 /// as a pool timeout (Server #1355).
 pub(super) const TRANSITION_QUEUE_DEADLINE: Duration = Duration::from_secs(30);
 
+/// A writer's turn: the transition mutex, or with MySQL group commit on its
+/// place at the head of the writer FIFO (Server #1683).
+pub(super) enum TransitionPermit {
+    Exclusive { _guard: tokio::sync::OwnedMutexGuard<()> },
+    /// Boxed: a permit lives in every transaction, and debug-build futures
+    /// copy transactions often (test threads have 2 MiB stacks).
+    Grouping { _ticket: Box<super::writer_queue::Ticket<super::group_commit::Queued>> },
+}
+
 pub(super) struct Store<DB: Backend> {
     pub(super) pool: Pool<DB>,
     transitions: Arc<Mutex<()>>,
+    /// `DW_MYSQL_GROUP_COMMIT` (Server #1683): the writer FIFO and its counts.
+    pub(super) grouped_transitions: Option<Arc<super::group_commit::GroupCommit>>,
+    /// A group-commit member's store: any transition of its own is refused.
+    pub(super) group_member: bool,
+    /// A turn already won on the writer FIFO, used by the next transition
+    /// this store (or a clone) begins: a lone or retried group member.
+    pub(super) reserved_permit: Option<Arc<std::sync::Mutex<Option<TransitionPermit>>>>,
+    /// Debug builds: the pool a group member's store reads through, which
+    /// panics on use because no member may read outside its transaction.
+    #[cfg(debug_assertions)]
+    pub(super) group_audit_pool: Arc<std::sync::OnceLock<Pool<DB>>>,
     pub(super) wake: Arc<Notify>,
     pub(super) history_wakes: Arc<super::history_waits::HistoryWakes>,
     pub(super) namespace: Arc<str>,
@@ -283,6 +303,10 @@ pub(super) struct Store<DB: Backend> {
     pub(super) test_transitions: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     pub(super) test_continuation_gate: Arc<std::sync::Mutex<Option<Arc<super::commit_handoff_tests::CommitGate>>>>,
+    #[cfg(test)]
+    pub(super) test_group_commit_gate: Arc<std::sync::Mutex<Option<super::continuation_v2_tests::GroupCommitGate>>>,
+    #[cfg(test)]
+    pub(super) test_group_fault: Arc<std::sync::Mutex<Option<super::group_commit_tests::GroupFault>>>,
     /// Holds a v2 continuation between poll admission and its transaction.
     #[cfg(test)]
     pub(super) test_admission_gate: Arc<std::sync::Mutex<Option<Arc<super::commit_handoff_tests::CommitGate>>>>,
@@ -486,6 +510,11 @@ where
         Self {
             pool,
             transitions: Arc::default(),
+            grouped_transitions: (DB::GROUP_COMMIT && super::group_commit::requested()).then(Arc::default),
+            group_member: false,
+            reserved_permit: None,
+            #[cfg(debug_assertions)]
+            group_audit_pool: Arc::default(),
             wake: Arc::new(Notify::new()),
             history_wakes: Arc::default(),
             namespace: "default".into(),
@@ -532,6 +561,10 @@ where
             #[cfg(test)]
             test_continuation_gate: Arc::default(),
             #[cfg(test)]
+            test_group_commit_gate: Arc::default(),
+            #[cfg(test)]
+            test_group_fault: Arc::default(),
+            #[cfg(test)]
             test_admission_gate: Arc::default(),
         }
     }
@@ -539,6 +572,11 @@ where
         Self {
             pool: self.pool.clone(),
             transitions: self.transitions.clone(),
+            grouped_transitions: self.grouped_transitions.clone(),
+            group_member: self.group_member,
+            reserved_permit: self.reserved_permit.clone(),
+            #[cfg(debug_assertions)]
+            group_audit_pool: self.group_audit_pool.clone(),
             wake: self.wake.clone(),
             history_wakes: self.history_wakes.clone(),
             namespace: namespace.into(),
@@ -577,6 +615,10 @@ where
             test_transitions: self.test_transitions.clone(),
             #[cfg(test)]
             test_continuation_gate: self.test_continuation_gate.clone(),
+            #[cfg(test)]
+            test_group_commit_gate: self.test_group_commit_gate.clone(),
+            #[cfg(test)]
+            test_group_fault: self.test_group_fault.clone(),
             #[cfg(test)]
             test_admission_gate: self.test_admission_gate.clone(),
         }
@@ -676,7 +718,7 @@ where
     /// it is reported as `transition_queue_timeout`, not as a pool timeout.
     /// A timed-out waiter never abandons FIFO and continues to the database
     /// anyway.
-    pub(super) async fn queue_transition(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+    pub(super) async fn queue_transition(&self) -> Result<TransitionPermit> {
         self.queue_transition_until(None).await
     }
 
@@ -688,17 +730,31 @@ where
     pub(super) async fn queue_transition_until(
         &self,
         until: Option<tokio::time::Instant>,
-    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
-        let now = tokio::time::Instant::now();
-        let deadline = now + self.transition_queue_deadline;
-        let floor = now + self.pool.options().get_acquire_timeout();
-        let deadline = until.map_or(deadline, |until| until.max(floor).min(deadline));
-        let queued = tokio::time::timeout_at(deadline, self.transitions.clone().lock_owned())
-            .await
-            .map_err(|_| super::RuntimeError::TransitionQueueTimeout)?;
+    ) -> Result<TransitionPermit> {
+        if self.group_member {
+            return Err(super::group_commit::boundary());
+        }
+        if let Some(permit) = self.reserved_permit.as_ref().and_then(|slot| slot.lock().expect("reserved permit").take()) {
+            return Ok(permit);
+        }
+        let deadline = self.transition_deadline(until);
+        let queued = if let Some(group) = &self.grouped_transitions {
+            TransitionPermit::Grouping { _ticket: Box::new(group.exclusive(deadline).await?) }
+        } else {
+            let guard = tokio::time::timeout_at(deadline, self.transitions.clone().lock_owned())
+                .await.map_err(|_| super::RuntimeError::TransitionQueueTimeout)?;
+            TransitionPermit::Exclusive { _guard: guard }
+        };
         #[cfg(test)]
         self.test_transitions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(queued)
+    }
+
+    pub(super) fn transition_deadline(&self, until: Option<tokio::time::Instant>) -> tokio::time::Instant {
+        let now = tokio::time::Instant::now();
+        let deadline = now + self.transition_queue_deadline;
+        let floor = now + self.pool.options().get_acquire_timeout();
+        until.map_or(deadline, |until| until.max(floor).min(deadline))
     }
 
     pub(super) async fn begin(&self) -> Result<Transaction<'static, DB>> {
@@ -707,6 +763,10 @@ where
         // keeps the pool's acquisition deadline: a pool that has no free
         // connection then is a real pool timeout.
         let queued = self.queue_transition().await?;
+        self.begin_with_permit(queued).await
+    }
+
+    pub(super) async fn begin_with_permit(&self, queued: TransitionPermit) -> Result<Transaction<'static, DB>> {
         DB::begin(&self.pool)
             .await
             .map(|inner| {
@@ -726,7 +786,7 @@ where
     pub(super) async fn queue_budgeted_transition(
         &self,
         until: Option<tokio::time::Instant>,
-    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, super::probe_connections::ProbeConnection<DB>)> {
+    ) -> Result<(TransitionPermit, super::probe_connections::ProbeConnection<DB>)> {
         let queued = self.queue_transition_until(until).await?;
         let connection = self.budgeted_connection(&self.transition_slot).await?;
         Ok((queued, connection))
@@ -736,7 +796,7 @@ where
     pub(super) async fn begin_on<'c>(
         &self,
         connection: &'c mut DB::Connection,
-        queued: tokio::sync::OwnedMutexGuard<()>,
+        queued: TransitionPermit,
     ) -> Result<Transaction<'c, DB>> {
         let inner = DB::begin_on(connection).await?;
         Ok(Transaction::new(inner, self.history_budget, self.workflow_turn_mode.enrollment(self.worker_stale_after_seconds),
@@ -3482,7 +3542,7 @@ where
     async fn claim_on(
         &self,
         connection: &mut DB::Connection,
-        queued: tokio::sync::OwnedMutexGuard<()>,
+        queued: TransitionPermit,
         body: &Value,
         kind: &str,
         protocol_version: &str,
@@ -3535,7 +3595,7 @@ where
     async fn replay_or_claim_on(
         &self,
         connection: &mut DB::Connection,
-        queued: tokio::sync::OwnedMutexGuard<()>,
+        queued: TransitionPermit,
         body: &Value,
         kind: &str,
         protocol_version: &str,
@@ -4914,13 +4974,13 @@ where
     /// shaped as `waiting_for_history` (Server #794). Completions, failures
     /// and history waits all use it. A run still inside its deadlines gets its
     /// transaction back unchanged.
-    pub(super) async fn close_expired_run(
+    pub(super) async fn close_expired_run<'tx>(
         &self,
-        mut tx: Transaction<'static, DB>,
+        mut tx: Transaction<'tx, DB>,
         run: &DB::Row,
         task: &DB::Row,
         attempt: &Value,
-    ) -> Result<Transaction<'static, DB>> {
+    ) -> Result<Transaction<'tx, DB>> {
         let expired = [DB::optional_instant(run, "execution_deadline_at")?, DB::optional_instant(run, "run_deadline_at")?]
             .into_iter()
             .flatten()
@@ -5165,27 +5225,74 @@ where
     /// A workflow task completion, or with `checkpoint` a cancellation scope
     /// prefix checkpoint: the same validation and Server guards, then Core's
     /// checkpoint instead of the completion (`mutateWorkflowTaskCommands`).
+    ///
+    /// Not an `async fn`: the completion's future is built and boxed here,
+    /// so neither this call nor its callers hold it in a poll frame (debug
+    /// test threads have 2 MiB stacks).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn complete_or_checkpoint(
-        &self,
-        task_id: &str,
+    pub(crate) fn complete_or_checkpoint<'a>(
+        &'a self,
+        task_id: &'a str,
         body: Value,
         transition_codec: Arc<Semaphore>,
         external: super::external_resolution::PreparedCommands,
         worker: Option<super::runtime_credentials::Principal>,
-        polling: super::carried_polls::Config<'_>,
+        polling: super::carried_polls::Config<'a>,
         limits: super::memo_limits::StructuralLimits,
-        checkpoint: Option<&super::scope_checkpoint::Checkpoint>,
-        signal: Option<&super::signal_payloads::ResolvedSignal>,
-    ) -> Result<Value> {
-        self.complete_or_checkpoint_in(task_id, body, transition_codec, external, worker, polling,
-            limits, checkpoint, signal, None, None).await.map(|(_, answer)| answer)
+        checkpoint: Option<&'a super::scope_checkpoint::Checkpoint>,
+        signal: Option<&'a super::signal_payloads::ResolvedSignal>,
+    ) -> super::group_commit::BoxedTurn<'a, Value> {
+        // MySQL group commit (Server #1683): an ordinary completion with no
+        // external payload or resolved signal can share its commit.
+        // Its carriers are admitted before it queues; one that cannot be
+        // admitted takes the ordinary path, which refuses in the usual order.
+        if self.grouped_transitions.is_some() && checkpoint.is_none() && signal.is_none() && external.is_empty() {
+            return Box::pin(async move {
+                match self.admit_completion_carriers(&body, polling).await {
+                    Ok(carriers) => {
+                        let turn = super::group_commit::WorkflowTaskTurn { task_id: task_id.to_owned(), body,
+                            transition_codec, worker, limits, carriers };
+                        self.submit_grouped(super::group_commit::Turn::WorkflowTask(turn),
+                            super::group_commit::Polling::of(polling)).await
+                    }
+                    Err(_) => self.complete_ordinarily(task_id, body, transition_codec, external, worker, polling,
+                        limits, None, None).await,
+                }
+            });
+        }
+        self.complete_ordinarily(task_id, body, transition_codec, external, worker, polling, limits, checkpoint, signal)
+    }
+
+    /// [`complete_or_checkpoint`](Self::complete_or_checkpoint)'s ordinary
+    /// transition, built and boxed here.
+    #[allow(clippy::too_many_arguments)]
+    fn complete_ordinarily<'a>(
+        &'a self,
+        task_id: &'a str,
+        body: Value,
+        transition_codec: Arc<Semaphore>,
+        external: super::external_resolution::PreparedCommands,
+        worker: Option<super::runtime_credentials::Principal>,
+        polling: super::carried_polls::Config<'a>,
+        limits: super::memo_limits::StructuralLimits,
+        checkpoint: Option<&'a super::scope_checkpoint::Checkpoint>,
+        signal: Option<&'a super::signal_payloads::ResolvedSignal>,
+    ) -> super::group_commit::BoxedTurn<'a, Value> {
+        use futures_util::FutureExt;
+        Box::pin(self.complete_or_checkpoint_in(task_id, body, transition_codec, external, worker, polling,
+            limits, checkpoint, signal, None, None, false, None).map(|result| result.map(|(_, answer)| answer)))
     }
 
     /// Reuse the ordinary completion validators and mutations while the
     /// caller retains the enclosing atomic transition (Server #1078).
+    ///
+    /// With `grouped` (Server #1683), `transaction` is a group-commit
+    /// member's savepoint and the completion keeps every ordinary rule: the
+    /// deadline close, timeout cleanup and SDK behavior flags. It hands the
+    /// transaction back instead of committing it, or `None` for a replay,
+    /// which keeps nothing.
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn complete_or_checkpoint_in(
+    pub(super) async fn complete_or_checkpoint_in<'tx>(
         &self,
         task_id: &str,
         body: Value,
@@ -5196,9 +5303,11 @@ where
         limits: super::memo_limits::StructuralLimits,
         checkpoint: Option<&super::scope_checkpoint::Checkpoint>,
         signal: Option<&super::signal_payloads::ResolvedSignal>,
-        transaction: Option<Transaction<'static, DB>>,
+        transaction: Option<Transaction<'tx, DB>>,
         continuation_after: Option<i64>,
-    ) -> Result<(Option<Transaction<'static, DB>>, Value)> {
+        grouped: bool,
+        admitted: Option<super::carried_polls::Carriers>,
+    ) -> Result<(Option<Transaction<'tx, DB>>, Value)> {
         use super::sdk_behavior_flags as flags;
 
         let protocol = polling.protocol;
@@ -5219,7 +5328,7 @@ where
             super::continuation_tail::parse(member.as_ref(), &body)?
         } else { None };
         let sdk_flags = flags::proposal(&body, self.workflow_turn_mode.reads_sdk_behavior_flags()
-            && protocol == Some(super::workflow_turns::PROTOCOL_VERSION) && checkpoint.is_none() && transaction.is_none())?;
+            && protocol == Some(super::workflow_turns::PROTOCOL_VERSION) && checkpoint.is_none() && (grouped || transaction.is_none()))?;
         // A confirmation or a flag activation can advance a turn on its own.
         // Checkpoints still require commands of their own.
         let confirmation = super::condition_resolution_clock::confirmation(Some(&body))?;
@@ -5409,7 +5518,10 @@ where
                 }
             }
         }
-        let carriers = if activity_poll.is_some() || workflow_poll.is_some() {
+        // Carriers a queued turn admitted before its turn (Server #1683).
+        let carriers = if let Some(admitted) = admitted {
+            admitted
+        } else if activity_poll.is_some() || workflow_poll.is_some() {
             let owner = text(&body, "lease_owner")?;
             if super::carried_polls::paired_owners_match(activity_poll.as_ref(), workflow_poll.as_ref(), owner) {
                 (self.admit_activity_carrier(activity_poll, owner, protocol).await?,
@@ -5417,7 +5529,8 @@ where
             } else { (None, None) }
         } else { (None, None) };
         let (activity_poll, workflow_poll) = carriers;
-        let deferred = transaction.is_some();
+        debug_assert!(!grouped || transaction.is_some(), "a grouped completion stages on its member");
+        let deferred = transaction.is_some() && !grouped;
         let mut tx = match transaction { Some(tx) => tx, None => self.begin().await? };
         let task = self.task_row(&mut tx, task_id).await?;
         if DB::string(&task, "task_type")? != "workflow" {
@@ -5956,7 +6069,7 @@ where
             receipt[flags::RECEIPT_ACTIVATION] = payload.clone();
         }
         Self::record_completion(&mut tx, task_id, &json!({COMPLETION_RECEIPT: receipt})).await?;
-        let transaction = if deferred { Some(tx) } else {
+        let transaction = if deferred || grouped { Some(tx) } else {
             tx.commit().await?;
             self.wake.notify_waiters();
             None
@@ -6493,6 +6606,12 @@ where
             Some(prepared) => prepared.stored(),
             None => envelope(&body, "result")?,
         };
+        // MySQL group commit (Server #1683): a plain completion can share
+        // its commit.
+        if self.grouped_transitions.is_some() && external.is_none() && prefix.is_none() {
+            let turn = super::group_commit::ActivityTurn { task_id: task_id.to_owned(), body, result, workflow_poll };
+            return self.submit_grouped(super::group_commit::Turn::Activity(turn), super::group_commit::Polling::of(polling)).await;
+        }
         let mut tx = self.begin().await?;
         let prefix = prefix.map(|(through, last_event_id)| super::continuation::Prefix::V1(through, last_event_id));
         let mut response = self.complete_activity_in(&mut tx, task_id, body, external.as_ref(), result, workflow_poll, prefix, None).await?;

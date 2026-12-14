@@ -266,7 +266,7 @@ store_methods! {
             let mut completion = command_body;
             completion["workflow_task_attempt"] = selected["workflow_task_attempt"].clone();
             let (held, completed) = self.complete_or_checkpoint_in(workflow_task, completion, transition_codec,
-                command_external, worker, polling, limits, None, None, Some(tx), Some(through)).await?;
+                command_external, worker, polling, limits, None, None, Some(tx), Some(through), false, None).await?;
             tx = held.expect("nested completion retains its transition");
             tx.release_continuation().await?;
             answer.as_object_mut().expect("completion object").remove("workflow_poll");
