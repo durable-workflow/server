@@ -1631,6 +1631,28 @@ async fn poll_with_timeout(app: &Router, worker: &str, kind: &str, timeout_secon
     body["task"].clone()
 }
 
+/// Enables local external storage for `default` under `root` and uploads
+/// `blob`, as a worker offloading a payload does; returns the
+/// `{codec, external_payload}` envelope that names it.
+async fn offloaded(app: &Router, root: &std::path::Path, blob: &str) -> Value {
+    use sha2::Digest;
+    let (status, body) = request(app, "PUT", "/api/namespaces/default/external-storage",
+        json!({"driver":"local","enabled":true,"threshold_bytes":1024 * 1024,"config":{"uri":format!("file://{}",root.display())}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sha256: String = sha2::Sha256::digest(blob.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+    let response = app.clone().oneshot(Request::builder().method("POST").uri("/api/external-payloads/v1")
+        .header("authorization", "Bearer test-token").header("x-namespace", "default")
+        .header("content-type", "application/octet-stream")
+        .header("x-durable-workflow-payload-codec", "avro")
+        .header("x-durable-workflow-payload-size", blob.len().to_string())
+        .header("x-durable-workflow-payload-sha256", sha256)
+        .body(Body::from(blob.to_owned())).unwrap()).await.unwrap();
+    let status = response.status();
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    json!({"codec":"avro","external_payload":body["reference"]})
+}
+
 fn completion(task: &Value, commands: Value) -> Value {
     json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],"commands":commands})
 }

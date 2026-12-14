@@ -803,3 +803,43 @@ async fn avro_json_strict_workflow_workers_are_never_sent_binary() {
     drop(app);
     runtime.close().await;
 }
+
+/// Server #1802: a side effect recorded by reference by a binary worker
+/// without payload protection. A strict worker is never sent the reference:
+/// its claim declines the run as `history_not_inline`, and the binary worker
+/// replays it with the reference unchanged.
+#[tokio::test]
+async fn a_strict_worker_declines_an_offloaded_side_effect_result() {
+    let database = TestDatabase::new().await;
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = database.open().await.unwrap().with_avro_json_workflow_worker_input(true)
+        .with_avro_json_workflow_task_responses(true).with_avro_json_strict_workflow_workers(true);
+    let app = router(runtime.clone());
+    let (strict, _) = register_strict(&app, "w3-offload-strict").await;
+    let binary = register_binary(&app, "w3-offload-binary").await;
+    start(&app, "w3-offloaded", envelope(Payload::Long(1))).await;
+    let (status, answer) = poll(&app, &binary, "workflow", 2).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let task = answer["task"].clone();
+    assert_eq!(task["workflow_id"], "w3-offloaded", "{answer}");
+    let reference = offloaded(&app, temp.path(), &ValueCodec::new().unwrap().encode(&handler("effect")).unwrap()).await;
+    complete(&app, &binary, &task, json!([{"type":"record_side_effect","result":reference},
+        {"type":"open_signal_wait","signal_name":"note"}])).await;
+    let (status, body) = request(&app, "POST", "/api/workflows/w3-offloaded/signal/note",
+        json!({"input":envelope(handler("wake"))})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let before = declines(&metrics(&app).await, "history_not_inline");
+    let (status, answer) = poll(&app, &strict, "workflow", 1).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(answer["task"].is_null(), "{answer}");
+    assert_eq!(declines(&metrics(&app).await, "history_not_inline"), before + 1);
+    let (status, answer) = poll(&app, &binary, "workflow", 2).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["task"]["workflow_id"], "w3-offloaded", "{answer}");
+    let recorded = answer["task"]["history_events"].as_array().unwrap().iter()
+        .find(|event| event["event_type"] == "SideEffectRecorded").expect("side effect").clone();
+    assert_eq!(recorded["payload"]["result"], reference, "{recorded}");
+    drop(app);
+    runtime.close().await;
+    database.remove().await;
+}

@@ -791,3 +791,34 @@ async fn avro_json_workflow_task_responses_project_maps_in_stored_order() {
     runtime.close().await;
     database.remove().await;
 }
+
+/// Server #1802: a side effect a worker without payload protection recorded
+/// by reference. The reference stays a reference, so a granted worker's next
+/// response falls back to binary whole, counted as `not_inline`, and
+/// carries the reference unchanged for the worker to fetch.
+#[tokio::test]
+async fn an_offloaded_side_effect_result_falls_back_whole() {
+    let database = TestDatabase::new().await;
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = database.open().await.unwrap().with_avro_json_workflow_worker_input(true)
+        .with_avro_json_workflow_task_responses(true);
+    let app = router(runtime.clone());
+    let worker = register_worker(&app, "w2-offloaded", &[FLAG]).await;
+    start_on(&app, "w2-offloaded-run", "echo", &worker).await;
+    let task = claim(&app, &worker, "w2-offloaded-run").await;
+    let reference = offloaded(&app, temp.path(), &ValueCodec::new().unwrap().encode(&value("effect")).unwrap()).await;
+    complete(&app, &worker, &task, json!([{"type":"record_side_effect","result":reference},
+        {"type":"open_signal_wait","signal_name":"note"}])).await;
+    signal(&app, "w2-offloaded-run", arguments("wake")).await;
+    let before = fallbacks(&metrics(&app).await, "workflow_poll", "not_inline");
+    let answer = poll_with(&app, &worker, "workflow", true, json!({})).await;
+    assert_eq!(answer["task"]["workflow_id"], "w2-offloaded-run", "{answer}");
+    assert_binary(&answer, "offloaded side effect");
+    let events = &answer["task"]["history_events"];
+    let recorded = events.as_array().unwrap().iter().find(|event| event["event_type"] == "SideEffectRecorded").expect("side effect");
+    assert_eq!(recorded["payload"]["result"], reference, "{recorded}");
+    assert_eq!(fallbacks(&metrics(&app).await, "workflow_poll", "not_inline"), before + 1);
+    drop(app);
+    runtime.close().await;
+    database.remove().await;
+}

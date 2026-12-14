@@ -5392,7 +5392,9 @@ where
                 "complete_update" => {
                     reject_fields(command, &["type", "update_id", "result"])?;
                     text(command, "update_id")?;
-                    if !external.get(&(index, "result")).is_some_and(|prepared| prepared.protected) {
+                    // A verified reference, protected or not, as on
+                    // `complete_workflow` (Server #1802).
+                    if !external.contains_key(&(index, "result")) {
                         envelope(command, "result")?;
                     }
                 }
