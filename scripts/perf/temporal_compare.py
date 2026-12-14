@@ -69,12 +69,48 @@ INSTANCE_TRANSITIONS_COMPOSE = HARNESS / "instance-transitions-target.compose.ym
 INSTANCE_TRANSITIONS_ORDER = ("baseline", "scoped", "scoped", "baseline")
 INSTANCE_IDLE_REPS = 5
 INSTANCE_METRICS = ("activity_continuations_committed", "local_completions_committed")
+# The environment switch each paired experiment's compose file sets on the
+# target. A paired run refuses a Native source that never reads its switch:
+# the unknown name is only a startup warning, so every variant slot would
+# otherwise run the baseline and the run would spend its VM hours on nothing
+# (Server #1683, runs 49192979354 and 49192996633).
+VARIANT_SWITCHES = {
+    "group-commit": ("DW_EXPERIMENTAL_V2_GROUP_COMMIT", GROUP_COMMIT_COMPOSE),
+    "instance-transitions": ("DW_NATIVE_INSTANCE_TRANSITIONS", INSTANCE_TRANSITIONS_COMPOSE),
+}
+# Native's crate root moved from rust/src to src; either layout is searched.
+VARIANT_SOURCE_ROOTS = ("src", "rust/src")
 # Published PHP worker for negotiated v2 and local activities (first qualified
 # in #1435 at 3.38.0). Native 3.50 requires the registration token that SDK
 # 3.49.0 and later send, so both race workers use 3.50.0.
 INSTANCE_PHP_WORKER_PIN = ("3.50.0", "9672bfb0d8046341b6709510db8e44a9c50deec1")
 # The paired build uses the shared remote and local workflow entrypoint.
 INSTANCE_PHP_WORKER_ENTRYPOINT_SHA256 = "b3934b1f337b80722f25c60b9a08e231155a1baf236ca251a3965f89b1df1f66"
+
+
+def variant_switch_readers(source: Path, name: str) -> list[str]:
+    """Rust files under the source's crate root that read `name` from the environment."""
+    read = re.compile(r"env::var(?:_os)?\(\s*\"" + re.escape(name) + r"\"\s*\)")
+    readers = []
+    for root in VARIANT_SOURCE_ROOTS:
+        directory = source / root
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.rglob("*.rs")):
+            if path.is_file() and read.search(path.read_text(encoding="utf-8", errors="replace")):
+                readers.append(path.relative_to(source).as_posix())
+    return readers
+
+
+def variant_switch_errors(source: Path, experiment: str) -> list[str]:
+    """Refusals for a paired experiment whose Native source cannot select its variant."""
+    name, _ = VARIANT_SWITCHES[experiment]
+    if not any((source / root).is_dir() for root in VARIANT_SOURCE_ROOTS):
+        return [f"{source} has no Native crate source ({' or '.join(VARIANT_SOURCE_ROOTS)})"]
+    if not variant_switch_readers(source, name):
+        return [f"the Native source never reads {name}, so every {experiment} variant slot would run the baseline; "
+                "dispatch the experiment branch's exact SHA as server_ref"]
+    return []
 
 
 class InstanceTransitionPreflightError(RuntimeError):
@@ -1493,6 +1529,13 @@ def run_command(args: argparse.Namespace) -> int:
         raise SystemExit("The paired Native experiment needs a separate target, a source build, MySQL, a reviewed workload selection, 3 reps and 200 workflows.")
     baseline_source = Path(args.baseline_native_source).resolve() if source_pair else None
     native_source = Path(args.native_source).resolve() if args.native_source else None
+    experiment = ("group-commit" if args.group_commit_abba else
+                  "instance-transitions" if args.instance_transition_abba else None)
+    if experiment:
+        assert native_source is not None
+        switch_errors = variant_switch_errors(native_source, experiment)
+        if switch_errors:
+            raise SystemExit("; ".join(switch_errors))
     if baseline_source:
         base_sha = clean_source_revision(baseline_source)
         candidate_sha = clean_source_revision(native_source)
@@ -2139,6 +2182,19 @@ def race_command(args: argparse.Namespace) -> int:
 
 
 def check_command(args: argparse.Namespace) -> int:
+    if args.variant_source:
+        if not args.experiment:
+            print("--variant-source needs --experiment.", file=sys.stderr)
+            return 2
+        errors = variant_switch_errors(Path(args.variant_source), args.experiment)
+        for error in errors:
+            print(f"Variant source preflight refused: {error}", file=sys.stderr)
+        if errors:
+            return 2
+        name, _ = VARIANT_SWITCHES[args.experiment]
+        readers = ", ".join(variant_switch_readers(Path(args.variant_source), name))
+        print(f"Variant source preflight passed: {name} is read by {readers}.")
+        return 0
     if args.instance_worker:
         try:
             version = verify_instance_worker(php_worker_directory(paired=True) / COMPOSER_LOCK,
@@ -2250,6 +2306,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     check = commands.add_parser("check", help="verify pins without starting anything")
     check.add_argument("--instance-worker", action="store_true", help="verify the selected paired PHP worker before provisioning")
+    check.add_argument("--variant-source", default=None, help="Native checkout a paired experiment would build")
+    check.add_argument("--experiment", choices=tuple(VARIANT_SWITCHES), default=None,
+                       help="the paired experiment whose environment switch --variant-source must read")
     check.set_defaults(handler=check_command)
 
     summarize = commands.add_parser("summarize", help="rebuild the summary from rep files")
