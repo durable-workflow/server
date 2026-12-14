@@ -368,7 +368,9 @@ async fn an_unknown_await_is_refused_before_any_child_and_the_capability_is_adve
 
 // An update accepted while the parent's task is claimed gets its own task
 // at that task's completion. It does not replay the workflow, so it cannot
-// stand in for the start turn: the parent gets both.
+// stand in for the start turn: the parent gets both. The update is delivered
+// after the start turn, so its history never ends at a start no task has
+// consumed (Server #1811).
 #[tokio::test]
 async fn an_update_task_does_not_replace_the_start_turn() {
     let database = TestDatabase::new().await;
@@ -381,15 +383,15 @@ async fn an_update_task_does_not_replace_the_start_turn() {
     assert!(status.is_success(), "{update}");
     let (status, body) = finish_task(&app, &first, json!([child(Some("started"))])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let mut turns = Vec::new();
-    for _ in 0..2 {
-        turns.push(poll(&app, "worker", "workflow").await);
-    }
-    let root: Vec<&Value> = turns.iter().filter(|task| task["workflow_update_id"].is_null()).collect();
-    assert_eq!(root.len(), 1, "one root start turn beside the update task: {turns:?}");
-    assert_eq!(events(root[0], "ChildRunStarted").len(), 1, "{}", root[0]);
-    assert!(turns.iter().any(|task| task["workflow_update_id"].is_string()), "the update task remains: {turns:?}");
+    let root = poll(&app, "worker", "workflow").await;
+    assert!(root["workflow_update_id"].is_null(), "the root start turn first: {root}");
+    assert_eq!(events(&root, "ChildRunStarted").len(), 1, "{root}");
+    assert_eq!(poll(&app, "worker", "workflow").await, Value::Null, "the update waits for the start turn");
     assert_eq!(parent_tasks(&database, &started["run_id"]).await, 3, "the claim, the update task and the turn");
+    let (status, body) = finish_task(&app, &root, json!([{"type":"open_signal_wait","signal_name":"finish"}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let delivered = poll(&app, "worker", "workflow").await;
+    assert_eq!(delivered["workflow_update_id"], update["update_id"], "the update task remains: {delivered}");
     runtime.close().await;
     database.remove().await;
 }

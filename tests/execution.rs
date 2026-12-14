@@ -204,6 +204,8 @@ mod retry_message_tasks;
 mod signal_applied_values;
 #[path = "execution/update_admission.rs"]
 mod update_admission;
+#[path = "execution/update_wake_order.rs"]
+mod update_wake_order;
 
 #[path = "execution/worker_pressure.rs"]
 mod worker_pressure;

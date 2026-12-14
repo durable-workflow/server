@@ -277,13 +277,21 @@ async fn a_child_resolves_while_its_parent_has_an_update_task() {
     let finished = finish_task(&app, &child,
         json!([{"type":"complete_workflow","result":envelope(Payload::Long(1))}])).await;
     assert_eq!(finished.0, StatusCode::OK, "{}", finished.1);
-    let mut tasks = [poll(&app, "update-worker", "workflow").await, poll(&app, "update-worker", "workflow").await];
-    tasks.sort_by_key(|task| task["workflow_update_id"].is_null());
-    let [update_task, resume] = tasks;
-    assert_eq!(update_task["workflow_update_id"], accepted.1["update_id"], "{update_task}");
+    // The resolution gets its own resume task. The update waits for it, so
+    // the update's history never ends at a resolution no task consumed
+    // (Server #1811).
+    let resume = poll(&app, "update-worker", "workflow").await;
     assert_eq!(resume["resume_source_kind"], "child_workflow_run", "{resume}");
+    assert_eq!(poll(&app, "update-worker", "workflow").await, Value::Null);
+    let waiting = finish_task(&app, &resume, json!([{"type":"open_signal_wait","signal_name":"finish"}])).await;
+    assert_eq!(waiting.0, StatusCode::OK, "{}", waiting.1);
+    let update_task = poll(&app, "update-worker", "workflow").await;
+    assert_eq!(update_task["workflow_update_id"], accepted.1["update_id"], "{update_task}");
     complete_update(&app, &update_task, &accepted.1["update_id"], 6).await;
-    let completed = finish_task(&app, &resume,
+    assert_eq!(finish_signal(&app, "update-parent").await.0, StatusCode::ACCEPTED);
+    let signalled = poll(&app, "update-worker", "workflow").await;
+    assert_eq!(signalled["resume_source_kind"], "workflow_signal", "{signalled}");
+    let completed = finish_task(&app, &signalled,
         json!([{"type":"complete_workflow","result":envelope(Payload::Long(1))}])).await;
     assert_eq!(completed.0, StatusCode::OK, "{}", completed.1);
     let types = event_types(&run_history(&app, &parent["workflow_id"], &parent["run_id"]).await);
