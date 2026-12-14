@@ -3,6 +3,7 @@ use super::{Result, RuntimeError, worker_poll_fence::{PollAdmission, WorkerPollF
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
+#[derive(Clone)]
 pub(super) struct ActivityPoll {
     body: Value,
     fence: WorkerPollFence,
@@ -131,6 +132,9 @@ fn workflow_shape(poll: &Value, owner: &str) -> bool {
         && super::history_pages::requested(poll).is_ok()
 }
 
+/// A completion's admitted activity and workflow carriers.
+pub(super) type Carriers = (Option<ActivityPoll>, Option<WorkflowPoll>);
+
 pub(super) fn paired_owners_match(activity: Option<&Value>, workflow: Option<&Value>, owner: &str) -> bool {
     activity.into_iter().chain(workflow).all(|poll| poll["worker_id"].as_str() == Some(owner))
 }
@@ -177,6 +181,23 @@ store_methods! {
         // Return original lease/deadline fields. The caller adds only its
         // fresh response clock; neither receipt replay nor caching renews it.
         Ok(Some(response))
+    }
+
+    /// A completion's carried polls, admitted before it queues for the
+    /// writer lock, as an ordinary workflow-task completion admits them
+    /// (Server #1683). Each claim re-checks its fence inside the transaction.
+    pub(super) async fn admit_completion_carriers(&self, body: &Value, config: Config<'_>) -> Result<Carriers> {
+        let activity = body.get("activity_poll").cloned();
+        let workflow = body.get("workflow_poll").cloned();
+        if activity.is_none() && workflow.is_none() {
+            return Ok((None, None));
+        }
+        let owner = super::text(body, "lease_owner")?;
+        if !paired_owners_match(activity.as_ref(), workflow.as_ref(), owner) {
+            return Ok((None, None));
+        }
+        Ok((self.admit_activity_carrier(activity, owner, config.protocol).await?,
+            self.admit_workflow_carrier(workflow, owner, config).await?))
     }
 
     pub(super) async fn admit_activity_carrier(

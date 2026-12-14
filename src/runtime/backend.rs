@@ -290,6 +290,9 @@ pub(super) trait Backend: Database {
     // snapshot already is one; MySQL overrides it.
     const REPEATABLE_READ_SNAPSHOT_BEGIN: &str = Self::READ_SNAPSHOT_BEGIN;
     const COMMIT_HANDOFF: bool = false;
+    /// Whether `DW_MYSQL_GROUP_COMMIT` applies (Server #1683): MySQL and
+    /// MariaDB only. PostgreSQL and SQLite ignore the switch.
+    const GROUP_COMMIT: bool = false;
     /// Whether a savepoint that is kept is released at once (Server #1683).
     /// PostgreSQL's savepoint is a subtransaction that lasts until released,
     /// and SQLite's statement costs no round trip. MySQL and MariaDB drop
@@ -884,6 +887,7 @@ impl Backend for MySql {
         connection.set_reply_timeout(None);
     }
     const COMMIT_HANDOFF: bool = true;
+    const GROUP_COMMIT: bool = true;
     const RELEASES_SAVEPOINTS: bool = false;
     const HISTORY_SEQUENCE_MAX: i64 = u32::MAX as i64;
     const HISTORY_ADVANCE_RETURNS_ROW: bool = false;

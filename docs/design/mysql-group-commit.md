@@ -59,13 +59,27 @@ A transition can join a group only if all of these hold:
 
 A member that turns out to need its own transition, because it reaches
 `begin()` or a probe connection, is rolled back to its savepoint and retried
-alone. The audit below makes that a bug in debug builds, so the rule is
-enforced rather than assumed.
+alone. Its store refuses every transition of its own.
 
 **Pool-read audit.** In debug and test builds, a member's store uses an audit
-pool whose acquire hook panics. Every grouped path in the execution suite and
-the qualifications therefore proves rule 1. Release builds use the ordinary
-pool.
+pool whose first connection panics. Every grouped path in the execution suite
+and the qualifications therefore proves rule 1. Release builds use the
+ordinary pool.
+
+The audit's first finding was in the v2 path that the paid experiment
+measured. The nested workflow-task completion admitted its carried activity
+poll with two pool reads while it held the writer lock:
+`refuse_draining_worker` and `admit_carried_worker_poll`.
+
+A joinable turn now admits its carried polls before it queues, as an ordinary
+workflow-task completion always has. The claim inside the transaction still
+re-checks the admitted fence (W5), so admission outside the lock stays safe.
+A turn whose carriers cannot be admitted takes the ordinary path instead,
+which refuses in the usual order.
+
+**A lone turn.** A turn that finds nobody behind it runs the ordinary
+transition, unchanged, on the queue position it won. It has no savepoint and
+no extra statement. Its carriers were already admitted.
 
 ## Window, size and admission
 
@@ -110,7 +124,9 @@ pool.
   savepoint, so its writes join the group, and it keeps its refusal as its
   answer.
 - **A member that needs its own transition** is rolled back to its savepoint
-  and retried alone right after the group. It keeps its queue position.
+  and retried alone right after the group. It keeps its queue position: its
+  retry is queued directly behind the group before the group's `COMMIT`
+  gives up the head of the queue.
 
 **A lost group.** The group is lost if any of these happens:
 
@@ -136,8 +152,20 @@ is retried alone, once, in queue order, each in its own transaction.
 The server does not retry: the client's retry replays from the receipt if the
 commit landed.
 
-A member without writes, whose savepoint was rolled back, keeps its own
-answer whatever happens to the group.
+**When an answer stands alone.** A member keeps its own answer whatever
+happens to the group only if both of these hold:
+
+- it wrote nothing;
+- no earlier member had released writes when it ran.
+
+A later member reads the earlier members' uncommitted writes, and in series
+it would have run after their commit. For example, the exact repeat of a
+completion replays the receipt an earlier member just wrote. If the group then
+fails, that replay would describe a write that never happened.
+
+So a dependent member is treated like a member with writes: answered
+`storage_unavailable` after a failed `COMMIT`, or retried alone after a lost
+group.
 
 ## Fencing and lease checks per member
 
@@ -203,6 +231,7 @@ writes. If the group is rolled back or `COMMIT` fails, nothing is published.
 ```json
 "group_commit": {
   "enabled": true,
+  "max_members": 4,
   "commits_by_members_1_to_4": [n1, n2, n3, n4],
   "members_retried_alone": 0,
   "groups_rolled_back": 0
@@ -210,15 +239,19 @@ writes. If the group is rolled back or `COMMIT` fails, nothing is published.
 ```
 
 `commits_by_members_1_to_4[k]` counts the durable commits that carried `k+1`
-grouped members. The block reports `enabled: false` and zero counts when the
-switch is off or the backend ignores it. The paired harness reads
-`group_commit.commits_by_members_1_to_4`.
+joinable turns with writes. A joinable turn that ran alone, as a lone turn or
+a retry, counts as a commit of one. The block is present only while the
+switch is on, so its absence also tells an operator that grouping is off. The
+paired harness reads `group_commit.commits_by_members_1_to_4`, and it refuses
+a baseline slot that reports the block or a variant slot that lacks it.
 
 ## Qualification
 
 - **Execution suite.** `tests/execution` runs on SQLite, PostgreSQL, MySQL and
   MariaDB with the switch on and off. On PostgreSQL and SQLite the switch must
-  be inert.
+  be inert. In CI, the MySQL 8.4 cell of `shared-server-fixtures.yml` runs
+  every native test and source qualification with the switch on. MySQL 8.0 and
+  MariaDB 10.11 keep it off.
 - **Source qualifications on MySQL and MariaDB:**
   - a member refusal does not affect the others;
   - a lost group retries every member alone;

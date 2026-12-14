@@ -82,6 +82,15 @@ for (const [family, labels, kind, tests] of [
   });
 }
 
+test('MySQL 8.4 runs the native tests with group commit on, and the other MySQL images with it off', () => {
+  const block = job('mysql-native-execution');
+  assert.equal([...block.matchAll(/^ {12}group_commit: 'true'$/gm)].length, 1);
+  assert.match(block, /- label: mysql-8\.4\n(?: {12}.*\n)*? {12}group_commit: 'true'\n/);
+  assert.match(block, /^ {6}DW_MYSQL_GROUP_COMMIT: \$\{\{ matrix\.group_commit \|\| 'false' \}\}$/m);
+  const run = steps(block).find(step => step.name === 'Start the MySQL database and run the native tests');
+  assert.match(run.text, /^ {12}-e DW_MYSQL_GROUP_COMMIT \\$/m);
+});
+
 test('MySQL 8.4 and PostgreSQL 16 keep the images the retired PHP matrix cells used', () => {
   assert.ok(job('mysql-native-execution').includes('          - label: mysql-8.4\n            image: ghcr.io/durable-workflow/ci-mysql@sha256:679e7e924f38a3cbb62a3d7df32924b83f7321a602d3f9f967c01b3df18495d6\n'));
   assert.ok(job('postgres-native-execution').includes('          - label: postgres-16\n            image: ghcr.io/durable-workflow/ci-postgres@sha256:f1c3376c26f2609ab9f29f71f824103fe2fcd8ee0346485cb6122a4f93df6f94\n'));

@@ -75,7 +75,7 @@ INSTANCE_METRICS = ("activity_continuations_committed", "local_completions_commi
 # otherwise run the baseline and the run would spend its VM hours on nothing
 # (Server #1683, runs 49192979354 and 49192996633).
 VARIANT_SWITCHES = {
-    "group-commit": ("DW_EXPERIMENTAL_V2_GROUP_COMMIT", GROUP_COMMIT_COMPOSE),
+    "group-commit": ("DW_MYSQL_GROUP_COMMIT", GROUP_COMMIT_COMPOSE),
     "instance-transitions": ("DW_NATIVE_INSTANCE_TRANSITIONS", INSTANCE_TRANSITIONS_COMPOSE),
 }
 # Native's crate root moved from rust/src to src; either layout is searched.
@@ -438,11 +438,13 @@ def valid_group_counts(counts: Any) -> bool:
             and all(type(count) is int and count >= 0 for count in counts))
 
 
-def grouping_evidence_present(arm: dict[str, Any], race: str) -> bool:
+def grouping_evidence_present(arm: dict[str, Any]) -> bool:
+    # Group commit joins workflow-task completions (local-activity markers
+    # included) as well as v2 continuations, so both races must group.
     if arm["variant"] != "batch":
         return True
     counts = arm.get("commits_by_members_1_to_4")
-    return valid_group_counts(counts) and (race != "five-steps" or any(counts[1:]))
+    return valid_group_counts(counts) and any(counts[1:])
 
 
 def summarize_group_commit_race(arms: list[dict[str, Any]], race: str,
@@ -454,8 +456,8 @@ def summarize_group_commit_race(arms: list[dict[str, Any]], race: str,
         arm["summary"] = system_summary(arm["reps"])
         if arm["summary"]["clean_reps"] != config["reps"]:
             reasons.append(f"slot {arm['slot']} did not complete every repetition")
-        if not grouping_evidence_present(arm, race):
-            reasons.append(f"slot {arm['slot']} lacks grouped continuation evidence")
+        if not grouping_evidence_present(arm):
+            reasons.append(f"slot {arm['slot']} lacks grouped commit evidence")
     variants = {}
     for variant in ("baseline", "batch"):
         medians = [arm["summary"]["median_race_seconds"] for arm in arms if arm["variant"] == variant]
@@ -1816,7 +1818,7 @@ def read_native_metrics(target: DockerHost, compose: Compose, project: str) -> d
 
 
 def read_group_counts(target: DockerHost, compose: Compose, variant: str, project: str) -> list[int] | None:
-    grouped = read_native_metrics(target, compose, project).get("experimental_v2_group_commit")
+    grouped = read_native_metrics(target, compose, project).get("group_commit")
     if (grouped is not None) != (variant == "batch"):
         raise RuntimeError("target did not reflect the selected commit grouping mode")
     if grouped is None:

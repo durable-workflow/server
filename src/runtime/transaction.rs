@@ -1,12 +1,53 @@
 //! Commit derived run summaries after all authoritative mutations in a transition.
-use super::{Result, backend::Backend, store::Store};
+use super::{Result, backend::Backend, store::{Store, TransitionPermit}};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::{
     collections::BTreeMap,
     ops::{Deref, DerefMut},
     sync::Arc,
 };
-use tokio::sync::OwnedMutexGuard;
+
+/// What a group-commit member's commit left for the group (Server #1683):
+/// whether its savepoint was released, so its writes stand or fall with the
+/// group, and the runs and history sequences the group's commit must wake.
+#[derive(Default)]
+pub(super) struct MemberEffects {
+    inner: std::sync::Mutex<Effects>,
+}
+
+#[derive(Default)]
+struct Effects {
+    released: bool,
+    woken: std::collections::BTreeSet<String>,
+    sequences: BTreeMap<String, i64>,
+}
+
+impl MemberEffects {
+    pub(super) fn released(&self) -> bool {
+        self.inner.lock().expect("member effects").released
+    }
+
+    /// Adds this member's runs to `woken` and raises each run's sequence in
+    /// `sequences` to the newest any member allocated.
+    pub(super) fn merge_into(&self, woken: &mut std::collections::BTreeSet<String>, sequences: &mut BTreeMap<String, i64>) {
+        let effects = self.inner.lock().expect("member effects");
+        woken.extend(effects.woken.iter().cloned());
+        for (run_id, sequence) in &effects.sequences {
+            let newest = sequences.entry(run_id.clone()).or_insert(*sequence);
+            *newest = (*newest).max(*sequence);
+        }
+    }
+
+    fn record(&self, woken: std::collections::BTreeSet<String>, sequences: BTreeMap<String, i64>) {
+        let mut effects = self.inner.lock().expect("member effects");
+        effects.released = true;
+        effects.woken.extend(woken);
+        for (run_id, sequence) in sequences {
+            let newest = effects.sequences.entry(run_id).or_insert(sequence);
+            *newest = (*newest).max(sequence);
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct RunTags {
@@ -109,8 +150,10 @@ pub(super) struct Transaction<'a, DB: Backend> {
     /// transaction already made, while they are still current.
     pub(super) snapshot: super::run_snapshot::Snapshot<DB>,
     history_wakes: Option<Arc<super::history_waits::HistoryWakes>>,
+    /// A group-commit member hands its wakes to the group (Server #1683).
+    group: Option<Arc<MemberEffects>>,
     // An implicit failure drops the database transaction before this guard.
-    _queue_guard: Option<OwnedMutexGuard<()>>,
+    _queue_guard: Option<TransitionPermit>,
     #[cfg(test)]
     pub(super) commit_gate: Option<std::sync::Arc<super::commit_handoff_tests::CommitGate>>,
 }
@@ -120,7 +163,7 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
         inner: sqlx::Transaction<'a, DB>,
         history_budget: super::history_budget::Config,
         workflow_turn_enrollment: super::workflow_turns::Enrollment,
-        queue_guard: Option<OwnedMutexGuard<()>>,
+        queue_guard: Option<TransitionPermit>,
         history_wakes: Option<Arc<super::history_waits::HistoryWakes>>,
     ) -> Self {
         // Only a transition holding the transition lock keeps a snapshot.
@@ -147,6 +190,7 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
             fresh_lease_owner: None,
             snapshot,
             history_wakes,
+            group: None,
             _queue_guard: queue_guard,
             #[cfg(test)]
             commit_gate: None,
@@ -209,6 +253,20 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
     pub(super) async fn rollback(self) -> Result<()> {
         self.inner.rollback().await?;
         Ok(())
+    }
+
+    /// One group-commit member (Server #1683): a savepoint of this
+    /// transaction, which holds the writer lock for every member. The member
+    /// keeps its own run snapshot, as an ordinary transition does. Its commit
+    /// releases the savepoint and hands its wakes to `effects`; nothing is
+    /// published until the group commits.
+    pub(super) async fn begin_group_member(&mut self, effects: Arc<MemberEffects>) -> Result<Transaction<'_, DB>> {
+        use sqlx::Acquire;
+        let child = self.inner.begin().await?;
+        let mut member = Transaction::new(child, self.history_budget, self.workflow_turn_enrollment, None, None);
+        member.snapshot = super::run_snapshot::Snapshot::new(super::run_snapshot::configured());
+        member.group = Some(effects);
+        Ok(member)
     }
 }
 
@@ -345,13 +403,23 @@ where
         // Server #1683: each changed run's newest allocated sequence lets a
         // held history poll answer without reading the run again. A run
         // whose history grew wakes its readers even if its summary did not
-        // change.
-        if let Some(wakes) = self.history_wakes
+        // change. A group member's commit only released its savepoint, so
+        // its wakes wait for the group's commit.
+        if let Some(group) = &self.group {
+            let woken = changed_runs.into_keys().chain(self.history_sequences.keys().cloned()).collect();
+            group.record(woken, std::mem::take(&mut self.history_sequences));
+        } else if let Some(wakes) = self.history_wakes
             && (!changed_runs.is_empty() || !self.history_sequences.is_empty())
         {
             let grown = self.history_sequences.keys().filter(|run_id| !changed_runs.contains_key(*run_id));
             wakes.committed(changed_runs.keys().chain(grown), &self.history_sequences);
         }
         Ok(())
+    }
+
+    /// One trivial statement, which surfaces a failure that an earlier
+    /// member's queued savepoint rollback left on the connection.
+    pub(super) async fn probe(&mut self) -> Result<()> {
+        Self::control(self, "SELECT 1").await
     }
 }

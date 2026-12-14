@@ -675,10 +675,10 @@ class GroupCommitSummaryTest(unittest.TestCase):
                 record = slot(race, index, "native-mysql", [seconds] * 3)
                 record["variant"] = variant
                 if variant == "batch":
-                    record["commits_by_members_1_to_4"] = [0, 0, 0, 0] if race == "five-local-steps" else [2, 8, 0, 1]
+                    record["commits_by_members_1_to_4"] = [5, 6, 1, 0] if race == "five-local-steps" else [2, 8, 0, 1]
                 self.slots.append(record)
 
-    def test_separate_ratios_keep_the_local_negative_control(self):
+    def test_each_race_has_its_own_ratio(self):
         summary = tc.group_commit_summary(self.config, {}, self.slots, [])
         self.assertTrue(summary["usable"])
         self.assertFalse(summary["publishable"])
@@ -696,7 +696,7 @@ class GroupCommitSummaryTest(unittest.TestCase):
         self.assertIsNone(remote["batch_to_baseline"])
         self.assertIn("both variants need two positive race medians", remote["reasons"])
         self.assertIn("batch exceeded the drift threshold", remote["reasons"])
-        self.assertIn("slot 1 lacks grouped continuation evidence", remote["reasons"])
+        self.assertIn("slot 1 lacks grouped commit evidence", remote["reasons"])
 
     def test_warmup_groups_do_not_qualify_singleton_only_timed_repetitions(self):
         counts = tc.group_counts_delta([2, 1, 1, 0], [40, 1, 1, 0])
@@ -706,8 +706,19 @@ class GroupCommitSummaryTest(unittest.TestCase):
         self.assertFalse(summary["usable"])
         remote = summary["races"]["five-steps"]
         self.assertIsNone(remote["batch_to_baseline"])
-        self.assertIn("slot 1 lacks grouped continuation evidence", remote["reasons"])
+        self.assertIn("slot 1 lacks grouped commit evidence", remote["reasons"])
         self.assertEqual(1.0, summary["races"]["five-local-steps"]["batch_to_baseline"])
+
+    def test_local_steps_must_group_too(self):
+        # Workflow-task completions, local-activity markers included, join
+        # groups, so a five-local-steps batch slot that never grouped did
+        # not run the variant.
+        self.slots[5]["commits_by_members_1_to_4"] = [40, 0, 0, 0]
+        summary = tc.group_commit_summary(self.config, {}, self.slots, [])
+        local = summary["races"]["five-local-steps"]
+        self.assertIsNone(local["batch_to_baseline"])
+        self.assertIn("slot 1 lacks grouped commit evidence", local["reasons"])
+        self.assertEqual(0.75, summary["races"]["five-steps"]["batch_to_baseline"])
 
     def test_rejects_a_counter_that_decreased_during_measurement(self):
         with self.assertRaisesRegex(RuntimeError, "counts decreased"):
@@ -719,7 +730,7 @@ class GroupCommitSummaryTest(unittest.TestCase):
         native = "c" * 64
         compose.run.return_value = Namespace(stdout=native + "\n")
         target.run.return_value = Namespace(stdout=json.dumps({
-            "operator_metrics": {"experimental_v2_group_commit": {"commits_by_members_1_to_4": [4, 3, 2, 1]}},
+            "operator_metrics": {"group_commit": {"enabled": True, "commits_by_members_1_to_4": [4, 3, 2, 1]}},
         }))
         self.assertEqual([4, 3, 2, 1], tc.read_group_counts(target, compose, "batch", "target-mysql"))
         compose.run.assert_called_once_with("ps", "-q", "native-mysql")
@@ -1003,9 +1014,9 @@ class VariantSourceTest(unittest.TestCase):
                 self.assertIn(f"{name}:", compose.read_text())
 
     def test_accepts_only_a_source_that_reads_the_selected_switch(self):
-        reads = self.source({"src/runtime/store.rs": 'let on = std::env::var("DW_EXPERIMENTAL_V2_GROUP_COMMIT").as_deref() == Ok("1");\n'})
+        reads = self.source({"src/runtime/store.rs": 'let on = std::env::var("DW_MYSQL_GROUP_COMMIT").as_deref() == Ok("1");\n'})
         self.assertEqual([], tc.variant_switch_errors(reads, "group-commit"))
-        self.assertEqual(["src/runtime/store.rs"], tc.variant_switch_readers(reads, "DW_EXPERIMENTAL_V2_GROUP_COMMIT"))
+        self.assertEqual(["src/runtime/store.rs"], tc.variant_switch_readers(reads, "DW_MYSQL_GROUP_COMMIT"))
         errors = tc.variant_switch_errors(reads, "instance-transitions")
         self.assertEqual(1, len(errors))
         self.assertIn("never reads DW_NATIVE_INSTANCE_TRANSITIONS", errors[0])
@@ -1034,7 +1045,7 @@ class VariantSourceTest(unittest.TestCase):
         self.assertIn("DW_NATIVE_INSTANCE_TRANSITIONS is read by src/runtime/scoped.rs", passed.stdout)
         refused = subprocess.run([*command, "group-commit"], capture_output=True, text=True, timeout=60)
         self.assertEqual(2, refused.returncode)
-        self.assertIn("never reads DW_EXPERIMENTAL_V2_GROUP_COMMIT", refused.stderr)
+        self.assertIn("never reads DW_MYSQL_GROUP_COMMIT", refused.stderr)
 
     def test_run_refuses_a_paired_source_without_its_switch_before_writing_output(self):
         source = self.source({"src/main.rs": "fn main() {}\n"})
@@ -1045,7 +1056,7 @@ class VariantSourceTest(unittest.TestCase):
         args = tc.parse_args(argv)
         with self.assertRaises(SystemExit) as refused:
             tc.run_command(args)
-        self.assertIn("never reads DW_EXPERIMENTAL_V2_GROUP_COMMIT", str(refused.exception))
+        self.assertIn("never reads DW_MYSQL_GROUP_COMMIT", str(refused.exception))
         self.assertFalse(output.exists())
 
 
@@ -1058,11 +1069,11 @@ class ControllerTest(unittest.TestCase):
         repository = Path(cls.repository_directory.name)
         subprocess.run(["git", "init", "--quiet", str(repository)], check=True)
         cls.VARIANT_SHA = commit_native_source(repository, {
-            "src/runtime/writer_queue.rs": 'std::env::var("DW_EXPERIMENTAL_V2_GROUP_COMMIT")\n',
+            "src/runtime/writer_queue.rs": 'std::env::var("DW_MYSQL_GROUP_COMMIT")\n',
             "src/runtime/scoped_transitions.rs": 'std::env::var("DW_NATIVE_INSTANCE_TRANSITIONS")\n',
         }, "variants")
         cls.MAIN_SHA = commit_native_source(repository, {
-            "src/config_audit.rs": '"DW_EXPERIMENTAL_V2_GROUP_COMMIT"\n',
+            "src/config_audit.rs": '"DW_MYSQL_GROUP_COMMIT"\n',
             "README.md": "main\n",
         }, "main")
         cls.REPOSITORY = repository
@@ -1200,7 +1211,7 @@ class ControllerTest(unittest.TestCase):
                                        DW_RACE_SERVER_REF=self.VARIANT_SHA, DW_RACE_BACKENDS="mysql",
                                        DW_RACE_REPS="3", DW_RACE_MAX_VM_MINUTES="120")
         self.assertEqual(0, accepted.returncode, accepted.stderr)
-        self.assertIn("DW_EXPERIMENTAL_V2_GROUP_COMMIT is read by src/runtime/writer_queue.rs", accepted.stdout)
+        self.assertIn("DW_MYSQL_GROUP_COMMIT is read by src/runtime/writer_queue.rs", accepted.stdout)
 
     def test_instance_transition_experiment_keeps_the_manual_and_spend_gates(self):
         experiment = {"DW_RACE_INSTANCE_TRANSITION_ABBA": "1", "GITHUB_EVENT_NAME": "workflow_dispatch",

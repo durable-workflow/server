@@ -655,6 +655,9 @@ pub const NATIVE_HONORED: &[Setting] = &[
     Setting { name: "DW_V2_LIMIT_HISTORY_TRANSACTION_ROWS", legacy: Some("WORKFLOW_V2_LIMIT_HISTORY_TRANSACTION_ROWS"), disposition: Honored },
     // Server #1683: the per-transaction run snapshot, on unless `0`/`false`.
     Setting { name: "DW_TRANSITION_RUN_SNAPSHOT", legacy: None, disposition: Honored },
+    // Server #1683: MySQL and MariaDB group commit, on when `1` or `true`
+    // (group_commit.rs). PostgreSQL and SQLite ignore it.
+    Setting { name: "DW_MYSQL_GROUP_COMMIT", legacy: None, disposition: Honored },
     // Server #1477: remote activity failure cause chains (main.rs).
     Setting { name: "DW_ACTIVITY_FAILURE_CAUSES_ENABLED", legacy: None, disposition: Honored },
     // The history budget's warning and fan-out thresholds (history_budget.rs).
