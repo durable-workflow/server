@@ -1384,6 +1384,8 @@ where
 
     /// `POST /api/system/retention/pass`: the report, and whether any run failed.
     pub(super) async fn retention_pass(&self, limit: i64, run_ids: Vec<String>) -> Result<(Value, bool)> {
+        // Candidates come from the run summaries (Server #1683).
+        self.run_summaries_settled().await;
         // A general pass also reclaims closed workflow streams past their own
         // retention (Server #774), at most `limit` streams and `limit` * 100
         // items. The report is the run pass's; a stream failure leaves its

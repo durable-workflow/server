@@ -491,6 +491,8 @@ store_methods! {
             }
             *last = Some(Instant::now());
         }
+        // Candidates come from the run summaries (Server #1683).
+        self.run_summaries_settled().await;
         let mut report = empty_report(request, false);
         let at = now();
         let existing = self.repair_task_ids(request, at).await?;

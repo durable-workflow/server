@@ -605,6 +605,14 @@ async fn child_group_projection_failure_rolls_back_all_starts_and_original_lease
 async fn installed_child_checkpoint_guards_summary_reuse_after_reopen() {
     for damage in [None, Some("checkpoint"), Some("wait"), Some("summary"), Some("run")] {
         let database = TestDatabase::new().await;
+        // `DW_ASYNC_RUN_SUMMARY` (Server #1683) projects summaries after
+        // commit and never takes the barrier fast path this test proves.
+        let deferred = std::env::var("DW_ASYNC_RUN_SUMMARY")
+            .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+        if deferred && !matches!(database, TestDatabase::Sqlite(_)) {
+            database.remove().await;
+            return;
+        }
         let runtime = database.open().await.unwrap();
         let app = router(runtime.clone());
         workers(&app).await;
