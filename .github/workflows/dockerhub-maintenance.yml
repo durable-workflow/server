@@ -1,0 +1,52 @@
+name: Docker Hub maintenance
+
+# Keeps the durableworkflow/server Docker Hub page in step with DOCKERHUB.md,
+# and applies the tag retention policy in docs/dockerhub-tag-retention.md.
+# Retention defaults to a dry run; deleting needs action retention-apply and
+# confirm "delete". Credentials go only to hub.docker.com.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - DOCKERHUB.md
+      - DOCKERHUB.short.txt
+  workflow_dispatch:
+    inputs:
+      action:
+        description: overview, retention-plan or retention-apply
+        required: true
+        default: retention-plan
+        type: choice
+        options: [overview, retention-plan, retention-apply]
+      confirm:
+        description: Type "delete" to let retention-apply delete tags
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dockerhub-maintenance
+  cancel-in-progress: false
+
+jobs:
+  hub:
+    name: ${{ github.event_name == 'push' && 'overview' || inputs.action }}
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Unit tests
+        run: python3 -m unittest tests/Unit/Support/dockerhub_maintenance_test.py
+      - name: Run
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          ACTION: ${{ github.event_name == 'push' && 'overview' || inputs.action }}
+          CONFIRM: ${{ inputs.confirm }}
+        run: python3 -I scripts/ci/dockerhub_maintenance.py "$ACTION" --confirm "$CONFIRM"
