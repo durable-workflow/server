@@ -288,6 +288,11 @@ store_methods! {
     async fn replay_legacy_workflow_poll_in(
         &self, tx: &mut Transaction<'_, DB>, request: &WorkflowPollRequest, worker_id: &str, queue: &str,
     ) -> Result<Option<Value>> {
+        // With no former-spelling row live, none of this request's can be
+        // (Server #1683): the one probe replaces a read per legacy key.
+        if !Self::legacy_workflow_polls_live(tx).await? {
+            return Ok(None);
+        }
         for keys in &request.legacy_keys {
             let mut legacy = request.legacy(keys);
             let Some(row) = Self::query(DB::QUERY_CACHE_GET).bind(&legacy.keys.result).fetch_optional(&mut **tx).await? else { continue; };
@@ -309,12 +314,24 @@ store_methods! {
     async fn workflow_poll_normalization_ready(
         tx: &mut Transaction<'_, DB>, request: &WorkflowPollRequest,
     ) -> Result<()> {
-        if request.keys.binding.starts_with(PREFIX)
-            && Self::query(DB::WORKFLOW_POLL_LEGACY_ACTIVE).bind(epoch()).fetch_optional(&mut **tx).await?.is_some()
-        {
+        if request.keys.binding.starts_with(PREFIX) && Self::legacy_workflow_polls_live(tx).await? {
             return Err(normalization_pending(&request.id));
         }
         Ok(())
+    }
+
+    /// Whether any former-spelling workflow poll row is still live. Only a
+    /// legacy replay writes such a row, and only after finding a live one,
+    /// so once none is live none can become live: a `false` answers the
+    /// rest of the transaction without another read (Server #1683). A
+    /// `true` is read again, because rows expire while the transaction runs.
+    async fn legacy_workflow_polls_live(tx: &mut Transaction<'_, DB>) -> Result<bool> {
+        if tx.legacy_workflow_polls_live == Some(false) {
+            return Ok(false);
+        }
+        let live = Self::query(DB::WORKFLOW_POLL_LEGACY_ACTIVE).bind(epoch()).fetch_optional(&mut **tx).await?.is_some();
+        tx.legacy_workflow_polls_live = Some(live);
+        Ok(live)
     }
 
     /// At the start of a poll: bind the request ID to its kind set, then
@@ -637,6 +654,34 @@ store_methods! {
         assert!(Self::query(DB::QUERY_CACHE_GET).bind(key).fetch_optional(&self.pool).await.unwrap().is_none());
         self.qualify_workflow_poll_pair_writes().await;
         self.qualify_workflow_poll_pair_reads().await;
+        self.qualify_legacy_workflow_poll_probe().await;
+    }
+
+    /// Server #1683: with no former-spelling row live, a poll reads no
+    /// legacy key and probes once per transaction; with one live, every
+    /// legacy key is read and the normalization fence still refuses.
+    #[cfg(test)]
+    async fn qualify_legacy_workflow_poll_probe(&self) {
+        let request = self.workflow_poll_request_for(None, "probe-worker", "probe-queue", "probe-id".into(), Some(" probe-id"), 30, &["workflow"]).unwrap();
+        assert_eq!(request.legacy_keys.len(), 1);
+        let mut tx = self.begin().await.unwrap();
+        let (replayed, counts) = super::sql_counts::measure(self.replay_workflow_poll_in(&mut tx, &request, "probe-worker", "probe-queue")).await;
+        assert_eq!(replayed.unwrap(), None);
+        assert_eq!(counts.count(DB::QUERY_CACHE_GET), 0, "no legacy key is read while none is live");
+        assert_eq!(counts.count(DB::WORKFLOW_POLL_LEGACY_ACTIVE), 1, "one probe answers the replay and the fence");
+        let (lease, counts) = super::sql_counts::measure(self.deliverable_workflow_lease(&mut tx, &request, "probe-worker", "probe-queue", None)).await;
+        assert_eq!(lease.unwrap(), None);
+        assert_eq!(counts.count(DB::WORKFLOW_POLL_LEGACY_ACTIVE), 0, "the transaction keeps the answer");
+        tx.rollback().await.unwrap();
+
+        // Another request's live former-spelling row keeps the fence.
+        let mut tx = self.begin().await.unwrap();
+        Self::put_workflow_poll_row(&mut tx, &format!("{LEGACY_PREFIX}other-request"), &json!({"task":null}), 60).await.unwrap();
+        let (replayed, counts) = super::sql_counts::measure(self.replay_workflow_poll_in(&mut tx, &request, "probe-worker", "probe-queue")).await;
+        assert!(matches!(replayed, Err(RuntimeError::Protocol { ref response, .. }) if response["reason"] == "workflow_poll_normalization_pending"));
+        assert_eq!(counts.count(DB::QUERY_CACHE_GET), 1, "each legacy key is read while one is live");
+        assert_eq!(counts.count(DB::WORKFLOW_POLL_LEGACY_ACTIVE), 2, "a live answer is read again");
+        tx.rollback().await.unwrap();
     }
 
     #[cfg(test)]
