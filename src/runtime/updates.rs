@@ -706,6 +706,14 @@ where
                         super::update_validation::Validation::Failed(status, failure) => {
                             Ok((status, validation_response(failure, wait_for, context.as_ref(), name)))
                         }
+                        // The run closed before the validator decided (#1817):
+                        // admit the update again, as a fresh one. A closed run
+                        // rejects it as any update sent to a closed run.
+                        super::update_validation::Validation::RunClosed => {
+                            Box::pin(self.admit_update(workflow_id, selected_run, name, body, prepared, context, codec,
+                                limits, external, None, bridge, trace_parent))
+                                .await
+                        }
                     };
                 }
             }

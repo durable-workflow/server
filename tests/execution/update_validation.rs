@@ -406,6 +406,75 @@ async fn validation_routes_time_out_and_fence_like_php() {
     assert_eq!((status, body["reason"].clone()), (StatusCode::CONFLICT, json!("update_validator_worker_unavailable")));
 }
 
+/// Wait until `count` validation tasks are open, so a close finds them.
+async fn open_validations(database: &TestDatabase, count: i64) {
+    for _ in 0..400 {
+        if task_retry::rows(database, "SELECT COUNT(*) FROM workflow_update_validation_tasks WHERE status IN ('pending','leased')").await == count {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("expected {count} open validation tasks");
+}
+
+/// The answer an update sent to a closed run gets (`run_not_active`, 409).
+fn assert_closed_run_rejection(status: StatusCode, body: &Value) {
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["outcome"], "rejected_not_active", "{body}");
+    assert_eq!(body["reason"], "run_not_active", "{body}");
+    assert_eq!(body["update_status"], "rejected", "{body}");
+}
+
+// Server #1817: a terminate or cancel settles the run's open validation
+// tasks in the transaction that closes it. The caller gets the answer an
+// update sent to a closed run gets, no worker is offered a validation of
+// the closed run, and a worker still holding a lease finds the task
+// already settled.
+#[tokio::test]
+async fn closing_a_run_settles_its_open_validations() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    validating_worker(&app, "closer", "q-close", Some(json!(["approve_me"])), true).await;
+
+    // Terminated before any worker claims the validation.
+    let started = waiting_run(&app, "terminated-unclaimed", "q-close", "closer").await;
+    let pending = send_update(&app, "terminated-unclaimed", "approve_me", update_body(1, Some("t1")));
+    open_validations(&database, 1).await;
+    let (status, body) = request(&app, "POST", "/api/workflows/terminated-unclaimed/terminate", json!({"reason":"stop"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, closed) = tokio::time::timeout(Duration::from_secs(5), pending).await.expect("the caller wakes").unwrap();
+    assert_closed_run_rejection(status, &closed);
+    open_validations(&database, 0).await;
+    let (status, polled) = request(&app, "POST", "/api/worker/update-validation-tasks/poll",
+        json!({"worker_id":"closer","task_queue":"q-close","timeout_seconds":0})).await;
+    assert_eq!(status, StatusCode::OK, "{polled}");
+    assert!(polled["task"].is_null(), "{polled}");
+    let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+    let kinds: Vec<_> = history.as_array().unwrap().iter().map(|event| event["event_type"].as_str().unwrap()).collect();
+    assert_eq!(kinds[kinds.len() - 2..], ["WorkflowTerminated", "UpdateRejected"], "{kinds:?}");
+    // A retry is answered from the recorded rejection.
+    let (status, retried) = request(&app, "POST", "/api/workflows/terminated-unclaimed/update/approve_me", update_body(1, Some("t1"))).await;
+    assert_closed_run_rejection(status, &retried);
+    assert_eq!(retried["update_id"], closed["update_id"], "{retried}");
+
+    // Cancelled while a worker holds the validation lease.
+    let started = waiting_run(&app, "cancelled-leased", "q-close", "closer").await;
+    let pending = send_update(&app, "cancelled-leased", "approve_me", update_body(2, Some("c1")));
+    let task = poll_validation(&app, "closer", "q-close").await;
+    let id = task["update_validation_task_id"].as_str().unwrap().to_owned();
+    let (status, body) = request(&app, "POST", "/api/workflows/cancelled-leased/cancel", json!({"reason":"stop"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, closed) = tokio::time::timeout(Duration::from_secs(5), pending).await.expect("the caller wakes").unwrap();
+    assert_closed_run_rejection(status, &closed);
+    let (status, body) = complete(&app, &id, "approve", json!({"lease_owner":"closer","update_validation_attempt":1})).await;
+    assert_eq!((status, body["reason"].clone()), (StatusCode::CONFLICT, json!("duplicate_update_validation_completion")), "{body}");
+    let (_, described) = request(&app, "GET", "/api/workflows/cancelled-leased", Value::Null).await;
+    assert_eq!(described["status"], "cancelled", "{described}");
+    let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+    assert!(events(&history, "UpdateAccepted").is_empty(), "{history}");
+    assert_eq!(events(&history, "UpdateRejected").len(), 1, "{history}");
+}
+
 #[tokio::test]
 async fn expired_validation_leases_are_claimed_again() {
     let database = TestDatabase::new().await;
