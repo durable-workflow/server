@@ -472,8 +472,15 @@ store_methods! {
         if committed {
             let mut woken = BTreeSet::new();
             let mut sequences = BTreeMap::new();
+            let mut summaries = BTreeSet::new();
             for member in &members {
                 member.effects.merge_into(&mut woken, &mut sequences);
+                member.effects.merge_summaries_into(&mut summaries);
+            }
+            // Deferred run summaries (`DW_ASYNC_RUN_SUMMARY`) are projected
+            // only once the group's COMMIT made their outbox rows durable.
+            if !summaries.is_empty() {
+                self.run_summaries.enqueue(summaries);
             }
             if !woken.is_empty() {
                 self.history_wakes.committed(&woken, &sequences);

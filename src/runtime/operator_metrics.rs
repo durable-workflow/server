@@ -261,6 +261,8 @@ where
 
     /// `OperatorMetrics::snapshot` for this namespace.
     pub(super) async fn operator_metrics_snapshot(&self, config: &MetricsConfig) -> Result<Value> {
+        // Run figures come from the run summaries (Server #1683).
+        self.run_summaries_settled().await;
         let now = now();
         let attention = self.task_attention_metrics().await?;
         let mut runs = self.run_metrics(now).await?;
@@ -362,6 +364,7 @@ where
         bounded: bool,
         types: Option<&[String]>,
     ) -> Result<Value> {
+        self.run_summaries_settled().await;
         let now = now();
         let mut metrics = self.operator_metrics_snapshot(config).await?;
         if bounded {

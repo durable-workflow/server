@@ -203,6 +203,17 @@ impl TimerScheduler {
                         if healthy.swap(success,Ordering::Relaxed) && !success {
                             eprintln!("runtime_scheduler_storage_unavailable");
                         }
+                        // Server #1683: run summaries a crash left in the
+                        // outbox, on the first tick after start and then
+                        // every sweep interval while DW_ASYNC_RUN_SUMMARY is on.
+                        let swept = match &*storage {
+                            Storage::Sqlite(store) => { let store = store.for_maintenance(); if store.run_summaries.sweep_due() { Some(store.sweep_run_summary_outbox().await) } else { None } },
+                            Storage::Postgres(store) => { let store = store.for_maintenance(); if store.run_summaries.sweep_due() { Some(store.sweep_run_summary_outbox().await) } else { None } },
+                            Storage::MySql(store) => { let store = store.for_maintenance(); if store.run_summaries.sweep_due() { Some(store.sweep_run_summary_outbox().await) } else { None } },
+                        };
+                        if let Some(Err(error)) = swept {
+                            eprintln!("run_summary_sweep_failed: {error}");
+                        }
                     }
                 }
             }

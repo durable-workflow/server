@@ -237,6 +237,9 @@ pub(super) struct Store<DB: Backend> {
     pub(super) group_audit_pool: Arc<std::sync::OnceLock<Pool<DB>>>,
     pub(super) wake: Arc<Notify>,
     pub(super) history_wakes: Arc<super::history_waits::HistoryWakes>,
+    /// `DW_ASYNC_RUN_SUMMARY` (Server #1683): the projector's queue and the
+    /// repair sweep, shared by every namespace store of this node.
+    pub(super) run_summaries: Arc<super::async_run_summary::RunSummaries<DB>>,
     pub(super) namespace: Arc<str>,
     pub(super) memo_codec: Arc<Semaphore>,
     pub(super) memo_size_limit: Option<usize>,
@@ -517,6 +520,9 @@ where
             group_audit_pool: Arc::default(),
             wake: Arc::new(Notify::new()),
             history_wakes: Arc::default(),
+            run_summaries: Arc::new(super::async_run_summary::RunSummaries::new(
+                DB::ASYNC_SUMMARY_BEGIN.is_some() && super::async_run_summary::requested(),
+            )),
             namespace: "default".into(),
             memo_codec: Arc::new(Semaphore::new(1)),
             memo_size_limit: Some(262_144),
@@ -579,6 +585,7 @@ where
             group_audit_pool: self.group_audit_pool.clone(),
             wake: self.wake.clone(),
             history_wakes: self.history_wakes.clone(),
+            run_summaries: self.run_summaries.clone(),
             namespace: namespace.into(),
             memo_codec: self.memo_codec.clone(),
             memo_size_limit: self.memo_size_limit,
@@ -772,7 +779,19 @@ where
             .map(|inner| {
                 Transaction::new(inner, self.history_budget, self.workflow_turn_mode.enrollment(self.worker_stale_after_seconds),
                     Some(queued), Some(self.history_wakes.clone()))
+                    .deferring_summaries(self.deferred_summaries())
             })
+    }
+
+    /// The node's run-summary projector when `DW_ASYNC_RUN_SUMMARY` applies
+    /// (Server #1683). Its first use gives it the maintenance pool, so the
+    /// projector never takes a request or probe connection.
+    fn deferred_summaries(&self) -> Option<Arc<super::async_run_summary::RunSummaries<DB>>> {
+        if !self.run_summaries.enabled() {
+            return None;
+        }
+        self.run_summaries.configure(|| (self.maintenance_pool.clone().unwrap_or_else(|| self.pool.clone()), self.history_budget));
+        Some(self.run_summaries.clone())
     }
     /// A background transition (Server #1355): its turn on the transition
     /// queue first, giving up at `until`, then the budget's transition slot
@@ -800,7 +819,8 @@ where
     ) -> Result<Transaction<'c, DB>> {
         let inner = DB::begin_on(connection).await?;
         Ok(Transaction::new(inner, self.history_budget, self.workflow_turn_mode.enrollment(self.worker_stale_after_seconds),
-            Some(queued), Some(self.history_wakes.clone())))
+            Some(queued), Some(self.history_wakes.clone()))
+            .deferring_summaries(self.deferred_summaries()))
     }
 
     /// [`begin_read`](Self::begin_read) on a connection the caller holds.
@@ -1310,6 +1330,14 @@ where
     /// connection (Server #1075), even below session REPEATABLE READ. Errors
     /// and cancellation drop the transaction and return its connection.
     pub(crate) async fn describe_with(&self, workflow_id: &str, run_id: Option<&str>, stale_after: Option<i64>) -> Result<Value> {
+        // The wait fields come from the run summary: on this node, wait for
+        // a projection still queued (`DW_ASYNC_RUN_SUMMARY`, Server #1683).
+        if stale_after.is_some() {
+            match run_id {
+                Some(run_id) => self.run_summary_settled(run_id).await,
+                None => self.run_summaries_settled().await,
+            }
+        }
         let mut tx = self.begin_repeatable_read().await?;
         let described = self.describe_in(&mut tx, workflow_id, run_id, stale_after).await?;
         tx.commit().await?;

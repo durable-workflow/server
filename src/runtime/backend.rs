@@ -293,6 +293,12 @@ pub(super) trait Backend: Database {
     /// Whether `DW_MYSQL_GROUP_COMMIT` applies (Server #1683): MySQL and
     /// MariaDB only. PostgreSQL and SQLite ignore the switch.
     const GROUP_COMMIT: bool = false;
+    /// How the run-summary projector begins its transaction when
+    /// `DW_ASYNC_RUN_SUMMARY` applies (Server #1683), or `None` where the
+    /// switch is ignored. READ COMMITTED reads the run without shared locks
+    /// and sees each newer committed summary version. SQLite's projector
+    /// would be a second writer, so it keeps the inline projection.
+    const ASYNC_SUMMARY_BEGIN: Option<&'static str> = None;
     /// Whether a savepoint that is kept is released at once (Server #1683).
     /// PostgreSQL's savepoint is a subtransaction that lasts until released,
     /// and SQLite's statement costs no round trip. MySQL and MariaDB drop
@@ -754,6 +760,7 @@ impl Encode<'_, Postgres> for PostgresDocument {
 
 impl Backend for Postgres {
     const COMMIT_HANDOFF: bool = true;
+    const ASYNC_SUMMARY_BEGIN: Option<&'static str> = Some("BEGIN ISOLATION LEVEL READ COMMITTED");
     const HISTORY_SEQUENCE_MAX: i64 = i32::MAX as i64;
     const TASK_CANDIDATES_SQL: &str = super::postgres::TASK_CANDIDATES_SQL;
     const FIRST_TASK_CANDIDATES_SQL: &str = super::postgres::FIRST_TASK_CANDIDATES_SQL;
@@ -888,6 +895,9 @@ impl Backend for MySql {
     }
     const COMMIT_HANDOFF: bool = true;
     const GROUP_COMMIT: bool = true;
+    // One begin for the next transaction only: the session keeps its level.
+    const ASYNC_SUMMARY_BEGIN: Option<&'static str> =
+        Some("SET TRANSACTION ISOLATION LEVEL READ COMMITTED; START TRANSACTION");
     const RELEASES_SAVEPOINTS: bool = false;
     const HISTORY_SEQUENCE_MAX: i64 = u32::MAX as i64;
     const HISTORY_ADVANCE_RETURNS_ROW: bool = false;

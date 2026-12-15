@@ -196,6 +196,8 @@ where
         revision: Option<super::history_export::Revision>,
     ) -> Result<(super::history_export::Rows, Vec<(String, Value, Option<Value>)>)> {
         use super::history_export as export;
+        // The export carries the run summary (Server #1683).
+        self.run_summary_settled(run_id).await;
         let mut tx = self.begin_repeatable_read().await?;
         let run = Self::query(export::RUN_SQL)
             .bind(workflow_id)

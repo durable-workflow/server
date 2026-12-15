@@ -75,6 +75,8 @@ where
         let run_id = requested_run
             .or(current_id.as_deref())
             .ok_or_else(missing)?;
+        // The observation's counters come from the run summary (Server #1683).
+        self.run_summary_settled(run_id).await;
         let row = Self::query("SELECT id,workflow_instance_id,namespace,workflow_class,workflow_type,run_number,status,closed_reason,business_key,visibility_labels,compatibility,connection,queue,started_at,closed_at,archived_at,details_pruned_at,created_at,updated_at,execution_deadline_at,run_deadline_at FROM workflow_runs WHERE id=$1 AND workflow_instance_id=$2 AND namespace=$3")
             .bind(run_id).bind(workflow).bind(self.namespace.as_ref()).fetch_optional(&self.pool).await?.ok_or_else(missing)?;
         if DB::string(&row, "id")? != run_id
