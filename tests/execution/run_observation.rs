@@ -406,6 +406,7 @@ async fn run_observation_reads_current_and_selected_metadata_without_hydration_o
         ("observation-named", "observation-named-run"),
     ] {
         let original = namespaces::start_scoped(&app, namespace, name).await;
+        summaries_settled(&database).await;
         database.execute("DELETE FROM workflow_run_summaries").await;
         let run = original["run_id"].as_str().unwrap();
         if namespace == "default" {

@@ -41,6 +41,8 @@ pub(super) const NEWEST_VERSION: &str = "SELECT MAX(id) FROM dw_run_summary_outb
 const APPLIED: &str = "DELETE FROM dw_run_summary_outbox WHERE run_id=$1 AND id<=$2";
 const SWEEP_ALL: &str = "SELECT run_id,id FROM dw_run_summary_outbox WHERE id<=$1 ORDER BY id LIMIT $2";
 const OUTBOX_HIGH: &str = "SELECT MAX(id) FROM dw_run_summary_outbox";
+const RUN_PENDING: &str = "SELECT id FROM dw_run_summary_outbox WHERE run_id=$1 AND id<=$2 LIMIT 1";
+const ANY_PENDING: &str = "SELECT id FROM dw_run_summary_outbox WHERE id<=$1 LIMIT 1";
 /// The upgrade fence (G1), read without its lock: the marker row is the
 /// writer lock, so the projector only checks that no upgrade flipped it.
 const MYSQL_MARKER: &str = "SELECT COUNT(*) FROM dw_server_schema WHERE engine='rust-development' AND version=IF(VERSION() LIKE '%MariaDB%',$1,$2)";
@@ -372,14 +374,46 @@ store_methods! {
         }
     }
 
-    /// A reader on this node waits for the run's queued projection.
+    /// A reader waits for the run's projections committed before it
+    /// started: this node's queue first, then any other node's, through the
+    /// outbox rows still in the database. Both waits share [`SETTLE_WAIT`].
     pub(super) async fn run_summary_settled(&self, run_id: &str) {
         self.run_summaries.settle(Some(run_id)).await;
+        self.outbox_settled(Some(run_id)).await;
     }
 
-    /// A list or operator reader on this node waits for every projection
-    /// queued before it started.
+    /// A list or operator reader waits for every projection committed
+    /// before it started, on any node.
     pub(super) async fn run_summaries_settled(&self) {
         self.run_summaries.settle(None).await;
+        self.outbox_settled(None).await;
+    }
+
+    /// Poll, at most [`SETTLE_WAIT`], until no outbox row (of `run_id`, or of
+    /// any run) that existed when the wait began remains. Rows committed
+    /// later never extend it, so a busy node does not hold its readers.
+    /// The wait is best effort: an error ends it, and the read goes on.
+    async fn outbox_settled(&self, run_id: Option<&str>) {
+        if !self.run_summaries.enabled() {
+            return;
+        }
+        let high = match run_id {
+            Some(run_id) => Self::query(NEWEST_VERSION).bind(run_id).fetch_one(&self.pool).await,
+            None => Self::query(OUTBOX_HIGH).fetch_one(&self.pool).await,
+        };
+        let Some(high) = high.ok().and_then(|row| sqlx::Row::try_get::<Option<i64>, _>(&row, 0).ok().flatten()) else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + SETTLE_WAIT;
+        while std::time::Instant::now() < deadline {
+            let pending = match run_id {
+                Some(run_id) => Self::query(RUN_PENDING).bind(run_id).bind(high).fetch_optional(&self.pool).await,
+                None => Self::query(ANY_PENDING).bind(high).fetch_optional(&self.pool).await,
+            };
+            if !matches!(pending, Ok(Some(_))) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }

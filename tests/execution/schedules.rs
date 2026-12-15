@@ -196,15 +196,11 @@ async fn manual_schedule_preserves_paused_skip_original_authored_run_and_deleted
     assert_eq!(triggered.1["schedule_id"], schedule);
     // The open scheduled run has its run summary, as every run does. With
     // `DW_ASYNC_RUN_SUMMARY` the projector writes it just after the commit.
-    let mut unsummarized = i64::MAX;
-    for _ in 0..40 {
-        unsummarized = task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_runs r WHERE NOT EXISTS (SELECT 1 FROM workflow_run_summaries s WHERE s.id=r.id)").await;
-        if unsummarized == 0 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    assert_eq!(unsummarized, 0);
+    summaries_settled(&database).await;
+    assert_eq!(
+        task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_runs r WHERE NOT EXISTS (SELECT 1 FROM workflow_run_summaries s WHERE s.id=r.id)").await,
+        0
+    );
     complete_original(&app, "schedule-worker", schedule, &triggered.1).await;
     let active = request(&app, "GET", &path, Value::Null).await;
     assert_eq!(active.0, StatusCode::OK);

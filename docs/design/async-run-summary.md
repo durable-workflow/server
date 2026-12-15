@@ -63,11 +63,13 @@ Why this is correct:
 | Reader | Behaviour |
 | --- | --- |
 | Visibility and list queries (`/workflows`, search attributes, counts) | **Unaffected.** They read `workflow_runs`. The summary is joined only for Waterline-imported runs, which are never projected asynchronously. |
-| Run describe (`wait_kind`, `wait_reason`), run observation, history export, run diagnostics on the committing node | Wait for that run's queued projection, bounded at 1 s, then read. On one node this gives read-your-writes. |
-| Waterline operator views (liveness, waits, repair attention) on the committing node | Wait for the projector to drain what was queued when the request started, bounded at 1 s. |
-| The same readers on another node, Prometheus aggregates, and anything reading the table directly | See the last applied projection, never a mixed or older one (the guard). |
-| Retention planning | Selects closed runs from the summary, so lag only delays pruning. A run is reported closed only after it closed. |
-| Repair pass | Uses the summary only to pick candidates, and re-projects inline before it acts, as today. |
+| Run describe (`wait_kind`, `wait_reason`), run observation, history export, run diagnostics, on any node | Wait, bounded at 1 s in all, for the run's projections committed before the read began: first this node's queue, which a waiting reader also starts at once, then any outbox rows another node left for the run. Rows committed after the read began never extend the wait. This gives read-your-writes across nodes. |
+| Waterline operator views, Prometheus metrics, the retention pass, an operator's repair pass, a workflow's repair | Wait the same way for every projection committed before the request began. |
+| The maintenance loop's own throttled repair pass, and anything reading the table directly | See the last applied projection, never a mixed or older one (the guard). The loop's pass does not wait, so timers are not held up. |
+| Retention planning | Selects closed runs from the summary after the wait above. A run is reported closed only after it closed. |
+| Repair | Uses the summary only to pick candidates, and re-projects inline before it acts, as today. |
+
+A projection that cannot finish within the bound (a node that crashed with rows in the outbox, or a fan-out of a hundred children projected at once) leaves the reader with the last applied summary, and the sweep repairs it.
 
 **Worst-case staleness:**
 - **Normal operation:** the projector lets queued runs gather for up to 100 ms, then projects them in one transaction, plus at most one maintenance turn holding the maintenance connection. A reader on the committing node ends the gathering at once. Gathering lets one projector commit serve several transitions: on a busy node the projector otherwise commits about once per transition, and each of its commits competes with the writers' commits for the log fsync.

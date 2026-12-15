@@ -337,6 +337,7 @@ async fn the_metrics_credential_reads_only_the_scrape_of_its_own_namespace() {
     assert_eq!(scrape_with(&app, Some(METRICS_TOKEN), None, Some("2")).await.0, StatusCode::OK);
     assert_eq!(scrape_with(&app, Some(METRICS_TOKEN), None, Some("3")).await.0, StatusCode::BAD_REQUEST);
 
+    summaries_settled(&database).await;
     // The server-wide metrics token reads either namespace, labeled by it.
     let default_text = scraped(&app).await;
     assert_eq!(backlog(&default_text, "dw_task_queue_due_tasks", "workflow"), Some(1.0));

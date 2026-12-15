@@ -508,6 +508,7 @@ async fn one_and_full_batch_child_barriers_have_bounded_wait_inventory() {
             admitted.1["created_task_ids"].as_array().unwrap().len(),
             size
         );
+        summaries_settled(&database).await;
         let summary = observation(&app, &run).await;
         assert_eq!(summary["summary_state"], "observed", "{summary}");
         assert_eq!(summary["history_fan_out"], size);
@@ -607,9 +608,7 @@ async fn installed_child_checkpoint_guards_summary_reuse_after_reopen() {
         let database = TestDatabase::new().await;
         // `DW_ASYNC_RUN_SUMMARY` (Server #1683) projects summaries after
         // commit and never takes the barrier fast path this test proves.
-        let deferred = std::env::var("DW_ASYNC_RUN_SUMMARY")
-            .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"));
-        if deferred && !matches!(database, TestDatabase::Sqlite(_)) {
+        if async_run_summary() && !matches!(database, TestDatabase::Sqlite(_)) {
             database.remove().await;
             return;
         }

@@ -491,8 +491,12 @@ store_methods! {
             }
             *last = Some(Instant::now());
         }
-        // Candidates come from the run summaries (Server #1683).
-        self.run_summaries_settled().await;
+        // Candidates come from the run summaries (Server #1683). An
+        // operator's pass waits for pending projections; the maintenance
+        // loop's throttled pass does not hold up timers for them.
+        if !request.respect_throttle {
+            self.run_summaries_settled().await;
+        }
         let mut report = empty_report(request, false);
         let at = now();
         let existing = self.repair_task_ids(request, at).await?;

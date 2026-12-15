@@ -168,6 +168,7 @@ async fn run_observation_timers_follow_real_fire_across_cold_nodes_and_namespace
     }
     for (namespace, run, wait, before) in originals {
         let fired = wait_for_fire(&app_a, namespace, &run, deadline).await;
+        summaries_settled(&database).await;
         let resumed_summary = observe(&app_b, namespace, &run).await;
         assert_eq!(resumed_summary["liveness_state"], "workflow_task_ready");
         assert_eq!(resumed_summary["history_event_count"], 4);

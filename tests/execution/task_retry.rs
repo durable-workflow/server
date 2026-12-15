@@ -19,6 +19,8 @@ async fn report(app: &Router, task: &Value, body: Value) -> (StatusCode, Value) 
 }
 
 pub(super) async fn rows(database: &TestDatabase, sql: &'static str) -> i64 {
+    // Counted after the projections of what the test did before it.
+    summaries_settled(database).await;
     match database {
         TestDatabase::Sqlite(dir) => {
             let pool = sqlx::SqlitePool::connect(&format!(
