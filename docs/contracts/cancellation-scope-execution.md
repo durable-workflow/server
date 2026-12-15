@@ -52,7 +52,9 @@ needs worker protocol 1.20 and a claim from a worker that registered
   `ChildRunStarted`. Its `cancellation_policy` (default `abandon`) decides
   what the scope's cancellation does to it.
 - Signal and condition waits cannot join a scope. Local activities cannot
-  name one (`invalid_cancellation_scope_command`).
+  name one (`invalid_cancellation_scope_command`). A scope's shielded cleanup
+  may still record a local activity, outside the scope, including while the
+  run holds a cancellation request (Server #1821).
 
 ## The `request_scope_cancellation` command
 
