@@ -308,19 +308,31 @@ store_methods! {
         polling: super::carried_polls::Config<'_>, limits: super::memo_limits::StructuralLimits,
     ) -> Result<Value> {
         let preflight = self.v2_preflight(body, polling).await?;
-        // MySQL group commit (Server #1683). The nested completion's carriers
-        // are admitted before the turn queues; a turn whose carriers cannot
-        // be admitted takes the ordinary path, which refuses in order.
-        if self.grouped_transitions.is_some() && external.is_none() && command_external.is_empty()
-            && let Ok(nested_carriers) = self.admit_completion_carriers(&command_body, polling).await
-        {
-            let turn = V2Turn { task_id: task_id.to_owned(), preflight, continuation, result, command_body,
-                transition_codec, worker, limits, nested_carriers };
-            return self.submit_grouped(super::group_commit::Turn::V2(turn), super::group_commit::Polling::of(polling)).await;
-        }
+        // Server #1683: the nested completion's carried polls are admitted
+        // before the turn takes the writer lock, as an ordinary workflow-task
+        // completion admits its own, so the lock is never held across their
+        // pool reads. Each claim re-checks the admitted fence inside the
+        // transaction, and the nested completion's task guard re-checks the
+        // owner's registration. A carrier that cannot be admitted here is
+        // admitted again in its usual place, so it refuses in the usual order.
+        // A turn with external payloads never runs the nested completion.
+        let admitted = if external.is_none() && command_external.is_empty() {
+            self.admit_completion_carriers(&command_body, polling).await.ok()
+        } else {
+            None
+        };
+        let nested_carriers = match admitted {
+            // MySQL group commit: an admitted turn joins the writer FIFO.
+            Some(nested_carriers) if self.grouped_transitions.is_some() => {
+                let turn = V2Turn { task_id: task_id.to_owned(), preflight, continuation, result, command_body,
+                    transition_codec, worker, limits, nested_carriers };
+                return self.submit_grouped(super::group_commit::Turn::V2(turn), super::group_commit::Polling::of(polling)).await;
+            }
+            admitted => admitted,
+        };
         let tx = self.begin().await?;
         let (tx, staged) = self.stage_v2_turn(tx, task_id.to_owned(), preflight, continuation, external, result,
-            command_body, command_external, transition_codec, worker, polling, limits, None).await?;
+            command_body, command_external, transition_codec, worker, polling, limits, nested_carriers).await?;
         self.commit_v2_turn(tx, staged, polling).await
     }
 

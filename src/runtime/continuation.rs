@@ -216,6 +216,15 @@ store_methods! {
         body.as_object_mut().expect("validated request object").remove("continuation");
         let raw_poll = body.as_object_mut().and_then(|fields| fields.remove("workflow_poll"));
         let workflow_poll = self.admit_workflow_carrier(raw_poll, &owner, polling).await?;
+        let external_input = external.is_some() || !command_external.is_empty();
+        // Server #1683: the nested completion's carried polls, admitted before
+        // the writer lock as in `complete_activity_continuation_v2`. One that
+        // cannot be admitted here is admitted again in its usual place.
+        let nested_carriers = if external_input {
+            None
+        } else {
+            self.admit_completion_carriers(&command_body, polling).await.ok()
+        };
         let mut tx = self.begin().await?;
         let task = self.task_row(&mut tx, task_id).await?;
         if let Some(answer) = Self::continuation_receipt(&task, &hash)? {
@@ -226,7 +235,6 @@ store_methods! {
         }
         let receipt_body = body.clone();
         let (through, last_id) = (continuation.through, continuation.last_event_id.as_str());
-        let external_input = external.is_some() || !command_external.is_empty();
         let prefix = if external_input { None } else { Some(Prefix::V1(through, last_id)) };
         let saved = tx.continuation_savepoint().await?;
         let mut answer = self.complete_activity_in(&mut tx, task_id, body, external.as_ref(), result.clone(), workflow_poll.clone(),
@@ -266,7 +274,7 @@ store_methods! {
             let mut completion = command_body;
             completion["workflow_task_attempt"] = selected["workflow_task_attempt"].clone();
             let (held, completed) = self.complete_or_checkpoint_in(workflow_task, completion, transition_codec,
-                command_external, worker, polling, limits, None, None, Some(tx), Some(through), false, None).await?;
+                command_external, worker, polling, limits, None, None, Some(tx), Some(through), false, nested_carriers).await?;
             tx = held.expect("nested completion retains its transition");
             tx.release_continuation().await?;
             answer.as_object_mut().expect("completion object").remove("workflow_poll");
