@@ -29,3 +29,9 @@ tag, pass `--keep <tag>` to `scripts/ci/dockerhub_maintenance.py`. GHCR
 
 The page text comes from `DOCKERHUB.md` and `DOCKERHUB.short.txt`. A push to
 `main` that changes either file updates Docker Hub.
+
+**Credentials.** The workflow uses `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`.
+As of 2026-12-15 that token is scoped Read & Write. That's enough for the
+overview sync and `retention-plan`, but `retention-apply` gets HTTP 403 on
+delete. Until a token with Delete scope replaces it, run `retention-plan` and
+delete the listed tags in the Docker Hub UI.
