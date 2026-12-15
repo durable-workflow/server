@@ -219,3 +219,76 @@ async fn scope_cancellation_cleanup_records_a_local_activity_before_root_cleanup
     runtime.close().await;
     database.remove().await;
 }
+
+/// Server #1824: a run cancellation that arrives while the worker runs a
+/// local activity inside its claim is delivered at that call's
+/// `local_activity` boundary, the next sequence, which the call has not yet
+/// authored. Native holds no attempt for it, so the delivery cancels
+/// nothing; the worker stops its own callback, then records its shielded
+/// cleanup after the boundary and closes the run cancelled.
+#[tokio::test]
+async fn a_request_during_a_local_activity_is_delivered_at_its_boundary() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    register(&app, "local-boundary").await;
+    let run = start(&app, "local-boundary-root").await;
+    let first = claim(&app, "local-boundary").await;
+    let pending = request_cancellation(&app, &run, 300).await;
+
+    // The boundary must be the next sequence, and must not name a remote
+    // activity's sequence.
+    let (status, refused) = task_call(&app, &first, "deliver-cancellation",
+        json!({"request_id": pending["request_id"], "sequence": 2, "call_kind": "local_activity"})).await;
+    assert_eq!((status, refused["reason"].as_str()), (StatusCode::CONFLICT, Some("cancellation_delivery_sequence_mismatch")), "{refused}");
+    let (status, delivered) = task_call(&app, &first, "deliver-cancellation",
+        json!({"request_id": pending["request_id"], "sequence": 1, "call_kind": "local_activity"})).await;
+    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+    assert_eq!((&delivered["sequence"], &delivered["call_kind"]), (&json!(1), &json!("local_activity")), "{delivered}");
+    // A repeated delivery after a lost reply answers the same boundary.
+    let (status, repeated) = task_call(&app, &first, "deliver-cancellation",
+        json!({"request_id": pending["request_id"], "sequence": 1, "call_kind": "local_activity"})).await;
+    assert_eq!((status, &repeated["delivered"]), (StatusCode::OK, &json!(true)), "{repeated}");
+
+    let (status, body) = complete(&app, &first, json!([cleanup("cleanup.release"), done()])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["run_status"], "cancelled", "{body}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    assert_eq!(types(&history), ["StartAccepted", "WorkflowStarted", "CooperativeCancellationRequested",
+        "CooperativeCancellationDelivered", "ActivityScheduled", "ActivityStarted", "ActivityCompleted",
+        "WorkflowCancelled"], "{history}");
+    let delivery = history.as_array().unwrap().iter().find(|event| event["event_type"] == "CooperativeCancellationDelivered").unwrap();
+    assert_eq!((&delivery["payload"]["sequence"], &delivery["payload"]["call_kind"]), (&json!(1), &json!("local_activity")), "{delivery}");
+    // The cleanup takes the sequence after the delivery boundary.
+    assert!(local_events(&history).iter().all(|event| event["payload"]["sequence"] == 2), "{history}");
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// A `local_activity` boundary at an authored sequence must have a local
+/// activity's shape: a remote activity there is a shape mismatch, and a
+/// local activity recorded before the request is not eligible.
+#[tokio::test]
+async fn a_local_activity_boundary_must_name_a_local_activity_open_at_the_request() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    register(&app, "local-shape").await;
+    let run = start(&app, "local-shape-root").await;
+    let first = claim(&app, "local-shape").await;
+    let remote = json!({"type": "schedule_activity", "activity_type": "remote.work", "arguments": {"codec": "avro", "blob": EMPTY}});
+    let (status, body) = complete(&app, &first, json!([cleanup("local.before"), remote])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let pending = request_cancellation(&app, &run, 300).await;
+    let resumed = claim(&app, "local-shape").await;
+    let (status, refused) = task_call(&app, &resumed, "deliver-cancellation",
+        json!({"request_id": pending["request_id"], "sequence": 2, "call_kind": "local_activity"})).await;
+    assert_eq!((status, refused["reason"].as_str()), (StatusCode::CONFLICT, Some("cancellation_delivery_shape_mismatch")), "{refused}");
+    let (status, refused) = task_call(&app, &resumed, "deliver-cancellation",
+        json!({"request_id": pending["request_id"], "sequence": 1, "call_kind": "local_activity"})).await;
+    assert_eq!((status, refused["reason"].as_str()), (StatusCode::CONFLICT, Some("cancellation_delivery_not_eligible")), "{refused}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    assert!(!types(&history).contains(&"CooperativeCancellationDelivered".to_owned()), "{history}");
+    runtime.close().await;
+    database.remove().await;
+}

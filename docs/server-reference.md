@@ -694,6 +694,23 @@ Once the request's cleanup deadline has passed, every completion is refused.
 A local activity cannot join a scope, so a scope's shielded cleanup records it
 outside the scope, at the run's next authored sequence.
 
+A request that arrives while the worker runs a local activity inside its
+claim is delivered at that call's `local_activity` boundary: the next
+sequence, which the call has not yet authored. Native holds no attempt for a
+local activity, so the delivery cancels nothing; the worker stops its own
+callback and records its cleanup after the boundary. A `local_activity`
+boundary at an authored sequence must name a local activity that had not
+resolved before the request.
+
+A workflow task completion is fenced before its commands are judged. Once the
+transport rules pass (a well-formed `lease_owner`, `workflow_task_attempt` and
+command list), a completion whose claim the ownership guard refuses gets the
+guard's 409, such as `workflow_task_attempt_mismatch`, `task_not_leased`,
+`run_closed` or `lease_credential_mismatch`, even when its commands or
+payloads would also be refused with 422. So a stale owner learns that its
+claim was lost. The current owner, presenting its registration token, still
+gets the 422.
+
 ## API Overview
 
 ### System

@@ -155,6 +155,8 @@ mod signal_rejection;
 mod cooperative_waits;
 #[path = "execution/cooperative_local_cleanup.rs"]
 mod cooperative_local_cleanup;
+#[path = "execution/stale_claim_refusal_order.rs"]
+mod stale_claim_refusal_order;
 #[cfg(debug_assertions)]
 #[path = "execution/cancellation_turn_repair.rs"]
 mod cancellation_turn_repair;

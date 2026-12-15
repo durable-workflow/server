@@ -188,6 +188,12 @@ fn matches_call_shape(call_kind: &str, event_type: &str, payload: &Value) -> boo
                 && payload["execution_mode"] != "local"
                 && payload["local_activity"] != true
         }
+        // `WorkflowStepHistory::LOCAL_ACTIVITY`: the same events, marked local.
+        "local_activity" => {
+            matches!(event_type, "ActivityScheduled" | "ActivityRetryScheduled" | "ActivityCompleted"
+                | "ActivityFailed" | "ActivityCancelled" | "ActivityTimedOut")
+                && (payload["execution_mode"] == "local" || payload["local_activity"] == true)
+        }
         "timer" => {
             matches!(event_type, "TimerScheduled" | "TimerFired" | "TimerCancelled")
                 // `isPureTimerEvent`: a wait's timeout timer belongs to the wait.
@@ -333,7 +339,7 @@ where
                 .filter(|span| (1..=PARALLEL_SPAN_LIMIT).contains(span) && sequence.checked_add(*span).is_some())
                 .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_cancellation_delivery"))?,
         };
-        if !matches!(call_kind, "timer" | "child" | "parallel" | "selection_handle" | "condition" | "signal" | "activity") {
+        if !matches!(call_kind, "timer" | "child" | "parallel" | "selection_handle" | "condition" | "signal" | "activity" | "local_activity") {
             return Err(refuse(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "cancellation_delivery_boundary_not_available",
@@ -519,6 +525,16 @@ where
             if sequence < next {
                 waits.extend(Self::cancel_activity_member(&mut tx, &run_id, request_id, sequence).await.map_err(refusal)?);
             }
+        } else if call_kind == "local_activity" {
+            // A local activity runs inside the worker's own claim, and Native
+            // records it only when that claim completes (`record_local_activity`).
+            // So the boundary is the next sequence, which the call has not yet
+            // authored, or a recorded local activity that resolved after the
+            // request. Native holds no attempt to stop: the worker stops its
+            // own callback, as PHP's `validateCallBoundary` expects.
+            Self::validate_call_boundary(&mut tx, &run_id, sequence, call_kind, sequence < next, request_sequence)
+                .await
+                .map_err(refusal)?;
         } else if matches!(call_kind, "condition" | "signal") {
             if sequence < next {
                 Self::validate_wait_cancellation_boundary(&mut tx, &run_id, sequence, call_kind, request_sequence)
