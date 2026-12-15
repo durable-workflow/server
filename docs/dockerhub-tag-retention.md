@@ -27,11 +27,14 @@ Deleting a tag breaks `docker pull` for anyone pinned to it. To keep a specific
 tag, pass `--keep <tag>` to `scripts/ci/dockerhub_maintenance.py`. GHCR
 (`ghcr.io/durable-workflow/server`) is unaffected by this policy.
 
-The page text comes from `DOCKERHUB.md` and `DOCKERHUB.short.txt`. A push to
-`main` that changes either file updates Docker Hub.
+The page text comes from `DOCKERHUB.md` and `DOCKERHUB.short.txt`. Editing a
+repository's description also needs Delete scope, so with the current token
+the `overview` action gets HTTP 403. After changing either file, paste it into
+Docker Hub through the browser helper. Once a token with Delete scope is
+stored, dispatch `overview` instead.
 
 **Credentials.** The workflow uses `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`.
-As of 2026-12-15 that token is scoped Read & Write. That's enough for the
-overview sync and `retention-plan`, but `retention-apply` gets HTTP 403 on
+As of 2026-12-15 that token is scoped Read & Write. That's enough for
+`retention-plan`, but `retention-apply` gets HTTP 403 on
 delete. Until a token with Delete scope replaces it, run `retention-plan` and
 delete the listed tags in the Docker Hub UI.

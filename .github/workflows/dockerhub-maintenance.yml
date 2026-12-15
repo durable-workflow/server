@@ -1,16 +1,11 @@
 name: Docker Hub maintenance
 
-# Keeps the durableworkflow/server Docker Hub page in step with DOCKERHUB.md,
+# Pushes DOCKERHUB.md to the durableworkflow/server Docker Hub page on dispatch,
 # and applies the tag retention policy in docs/dockerhub-tag-retention.md.
 # Retention defaults to a dry run; deleting needs action retention-apply and
 # confirm "delete". Credentials go only to hub.docker.com.
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - DOCKERHUB.md
-      - DOCKERHUB.short.txt
   workflow_dispatch:
     inputs:
       action:
@@ -33,7 +28,7 @@ concurrency:
 
 jobs:
   hub:
-    name: ${{ github.event_name == 'push' && 'overview' || inputs.action }}
+    name: ${{ inputs.action }}
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -47,6 +42,6 @@ jobs:
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-          ACTION: ${{ github.event_name == 'push' && 'overview' || inputs.action }}
+          ACTION: ${{ inputs.action }}
           CONFIRM: ${{ inputs.confirm }}
         run: python3 -I scripts/ci/dockerhub_maintenance.py "$ACTION" --confirm "$CONFIRM"
