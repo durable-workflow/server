@@ -84,16 +84,16 @@ trap 'exit 143' TERM
 for variable in DW_SERVER_VERSION DW_PHP_SDK_VERSION DW_PYTHON_SDK_VERSION DW_CLI_VERSION; do
   [[ "${!variable:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf '%s must be an exact version.\n' "$variable" >&2; exit 2; }
 done
-[[ "${DW_SERVER_IMAGE:-}" =~ ^(docker.io/)?durableworkflow/server$digest ]] \
-  || { printf '%s\n' 'DW_SERVER_IMAGE must be durableworkflow/server@sha256:<digest>.' >&2; exit 2; }
+[[ "${DW_SERVER_IMAGE:-}" =~ ^ghcr\.io/durable-workflow/server$digest ]] \
+  || { printf '%s\n' 'DW_SERVER_IMAGE must be ghcr.io/durable-workflow/server@sha256:<digest>.' >&2; exit 2; }
 if [[ "$scope" == migration ]]; then
-  [[ "${DW_TAKEOVER_SOURCE_IMAGE:-}" =~ ^(docker.io/)?durableworkflow/server$digest ]] \
-    || { printf '%s\n' 'DW_TAKEOVER_SOURCE_IMAGE must be durableworkflow/server@sha256:<digest>.' >&2; exit 2; }
+  [[ "${DW_TAKEOVER_SOURCE_IMAGE:-}" =~ ^ghcr\.io/durable-workflow/server$digest ]] \
+    || { printf '%s\n' 'DW_TAKEOVER_SOURCE_IMAGE must be ghcr.io/durable-workflow/server@sha256:<digest>.' >&2; exit 2; }
   [[ -n "${DW_SCHEMA_SOURCE_IMAGE// /}" ]] \
     || { printf '%s\n' 'DW_SCHEMA_SOURCE_IMAGE must name at least one earlier native image.' >&2; exit 2; }
   for schema_source in $DW_SCHEMA_SOURCE_IMAGE; do
-    [[ "$schema_source" =~ ^(docker.io/)?durableworkflow/server$digest ]] \
-      || { printf '%s\n' 'Each DW_SCHEMA_SOURCE_IMAGE entry must be durableworkflow/server@sha256:<digest>.' >&2; exit 2; }
+    [[ "$schema_source" =~ ^ghcr\.io/durable-workflow/server$digest ]] \
+      || { printf '%s\n' 'Each DW_SCHEMA_SOURCE_IMAGE entry must be ghcr.io/durable-workflow/server@sha256:<digest>.' >&2; exit 2; }
   done
 fi
 

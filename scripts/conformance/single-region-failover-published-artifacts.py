@@ -23,6 +23,8 @@ import urllib.error
 import urllib.request
 
 
+# CI pulls the Server from GHCR; its digests equal the Docker Hub copy users pull.
+SERVER_REPOSITORY = "ghcr.io/durable-workflow/server"
 SCHEMA = "durable-workflow.v2.single-region-failover.result"
 PLATFORM_CONFORMANCE_SUITE_SCHEMA = "durable-workflow.v2.platform-conformance.suite"
 TOKEN = os.environ.get("DW_AUTH_TOKEN", "failover-rehearsal-token")
@@ -1023,7 +1025,7 @@ def inspect_native_server(image: str, metadata: dict[str, Any]) -> dict[str, Any
     labels = config.get("Labels") or {}
     require(config.get("Entrypoint") == ["/usr/local/bin/durable-workflow-server"], "native image entrypoint mismatch")
     require(metadata.get("Os") == "linux" and metadata.get("Architecture") in {"amd64", "arm64"}, "unsupported native image platform")
-    require(re.fullmatch(r"(?:docker\.io/|index\.docker\.io/)?durableworkflow/server@sha256:[0-9a-f]{64}", image) is not None, "native image must be an exact public repository digest")
+    require(re.fullmatch(re.escape(SERVER_REPOSITORY) + r"@sha256:[0-9a-f]{64}", image) is not None, "native image must be an exact public repository digest")
     canonical = lambda value: re.sub(r"^(?:docker\.io/|index\.docker\.io/)", "", value)
     require(canonical(image) in {canonical(value) for value in metadata.get("RepoDigests", [])}, "native image digest is not bound to inspected config")
     require(labels.get("org.opencontainers.image.source") == "https://github.com/durable-workflow/server", "native image source repository mismatch")
@@ -1059,8 +1061,8 @@ def inspect_native_server(image: str, metadata: dict[str, Any]) -> dict[str, Any
     if "@" in requested:
         require(requested == canonical(image), "requested native image digest mismatch")
     else:
-        require(requested == "durableworkflow/server:" + version, "requested native registry tag mismatch")
-    manifest("durableworkflow/server:" + version, image.split("@", 1)[1])
+        require(requested == SERVER_REPOSITORY + ":" + version, "requested native registry tag mismatch")
+    manifest(SERVER_REPOSITORY + ":" + version, image.split("@", 1)[1])
     tag_ref = "refs/tags/" + tag
     tag_commit = command(["git", "rev-parse", "--verify", tag_ref + "^{commit}"], timeout=30).stdout.strip()
     require(tag_commit == revision, "checked-out native Git tag commit mismatch")
@@ -1131,7 +1133,7 @@ def inspect_published_server() -> dict[str, Any]:
         and bool(labels.get("dev.durable-workflow.workflow.version"))
         and re.fullmatch(r"2\.[0-9]+\.[0-9]+(?:-rc\.[1-9][0-9]*)?", str(labels.get("dev.durable-workflow.release.tag", ""))) is not None
         and labels.get("org.opencontainers.image.version") == labels.get("dev.durable-workflow.release.tag")
-        and requested == (resolved if "@" in requested else "durableworkflow/server:" + str(labels.get("dev.durable-workflow.release.tag")))
+        and requested == (resolved if "@" in requested else SERVER_REPOSITORY + ":" + str(labels.get("dev.durable-workflow.release.tag")))
     )
     require(native != php, "unknown or contradictory server implementation identity")
     require(native, "the rehearsal runs the Native topology; PHP Server 2.x images are not supported")

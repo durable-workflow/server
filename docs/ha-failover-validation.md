@@ -205,7 +205,7 @@ Run it from a clean host with Docker Engine, Docker Compose v2, Python 3.11 or
 newer, and public registry access:
 
 ```bash
-DW_SERVER_IMAGE=durableworkflow/server:<released-version> \
+DW_SERVER_IMAGE=ghcr.io/durable-workflow/server:<released-version> \
   scripts/conformance/single-region-failover-published-artifacts.sh \
   --result-dir ./failover-result
 ```
@@ -245,7 +245,7 @@ through a mounted socket, set `DW_FAILOVER_CONNECT_HOST` to the Docker host
 gateway hostname or IP:
 
 ```bash
-DW_SERVER_IMAGE=durableworkflow/server:<released-version> \
+DW_SERVER_IMAGE=ghcr.io/durable-workflow/server:<released-version> \
 DW_FAILOVER_CONNECT_HOST=host.docker.internal \
   scripts/conformance/single-region-failover-published-artifacts.sh \
   --result-dir ./failover-result

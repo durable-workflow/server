@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       server_image:
-        description: Exact public durableworkflow/server tag or digest
+        description: Exact public ghcr.io/durable-workflow/server tag or digest
         required: false
   schedule:
     - cron: "17 4 * * 3"

@@ -7,12 +7,12 @@ Usage: single-region-failover-published-artifacts.sh [--result-dir DIR] [--keep-
 
 Runs the bounded single-region failover rehearsal using public container
 artifacts only. DW_SERVER_IMAGE is required and must name a concrete public
-durableworkflow/server tag or digest. The runner pulls every image, resolves it
+ghcr.io/durable-workflow/server tag or digest. The runner pulls every image, resolves it
 to an immutable repository digest, rejects Compose builds and source mounts,
 and writes single-region-failover-result.json.
 
 Required:
-  DW_SERVER_IMAGE                 Public durableworkflow/server tag or digest.
+  DW_SERVER_IMAGE                 Public ghcr.io/durable-workflow/server tag or digest.
 
 Optional exact supporting artifacts:
   DW_FAILOVER_MYSQL_SOURCE_IMAGE  Defaults to mysql:8.0.42.
@@ -99,8 +99,8 @@ server_image="${DW_SERVER_IMAGE:-}"
 [[ -n "$server_image" ]] || emit_preflight_failure 'DW_SERVER_IMAGE is required; local and implicit server images are forbidden'
 
 case "$server_image" in
-  durableworkflow/server:*|durableworkflow/server@sha256:*|docker.io/durableworkflow/server:*|docker.io/durableworkflow/server@sha256:*|index.docker.io/durableworkflow/server:*|index.docker.io/durableworkflow/server@sha256:*) ;;
-  *) emit_preflight_failure "server image must use the public durableworkflow/server repository: $server_image" ;;
+  ghcr.io/durable-workflow/server:*|ghcr.io/durable-workflow/server@sha256:*) ;;
+  *) emit_preflight_failure "server image must use the public ghcr.io/durable-workflow/server repository: $server_image" ;;
 esac
 
 if [[ "$server_image" =~ (^|[:/@._-])(latest|current|head|local|dev|snapshot)([:/@._-]|$) ]]; then

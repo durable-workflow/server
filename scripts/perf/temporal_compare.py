@@ -1777,8 +1777,8 @@ def build_images(driver: DockerHost, target: DockerHost, images: dict[str, dict[
         built["native"] = build_native_source(driver, images, prefix, native_source,
                                               provenance.get("native_source_sha", "source")[:12], cargo_jobs)
     else:
-        if not re.fullmatch(r"durableworkflow/server@sha256:[0-9a-f]{64}", native_image or ""):
-            raise RuntimeError("--native-image must be an exact durableworkflow/server@sha256 digest")
+        if not re.fullmatch(r"ghcr\.io/durable-workflow/server@sha256:[0-9a-f]{64}", native_image or ""):
+            raise RuntimeError("--native-image must be an exact ghcr.io/durable-workflow/server@sha256 digest")
         built["native"] = native_image
         driver.run("pull", "-q", native_image, timeout=900)
     copy_native_image(driver, target, built["native"])
@@ -2280,7 +2280,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     run.add_argument("--temporal-port", type=int, default=7233)
     run.add_argument("--native-port", type=int, default=8080)
     run.add_argument("--native-source", default=None, help="Server checkout to build Dockerfile.native from")
-    run.add_argument("--native-image", default=None, help="exact durableworkflow/server@sha256 image instead of a source build")
+    run.add_argument("--native-image", default=None, help="exact ghcr.io/durable-workflow/server@sha256 image instead of a source build")
     run.add_argument("--cargo-build-jobs", type=int, default=4)
     paired = run.add_mutually_exclusive_group()
     paired.add_argument("--group-commit-abba", action="store_true", help="run the separate Native MySQL commit batching experiment")

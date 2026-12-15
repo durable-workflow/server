@@ -69,6 +69,41 @@ for pattern in "${file_patterns[@]}"; do
   done < <(git grep -n -I -F -e "$pattern" -- "${pathspec[@]}" || true)
 done
 
+# --- CI image registry guard (begin) ---------------------------------------
+# Our CI and automation pull Durable Workflow images from GHCR
+# (ghcr.io/durable-workflow/<name>), so Docker Hub pull counts reflect outside
+# users and CI is not rate-limited. Docker Hub stays the documented public
+# address. Any Docker Hub reference to an image GHCR also publishes fails here
+# unless its file is in scripts/ci/dockerhub-image-allowlist.txt: release
+# push and Docker Hub verification paths, and reader-facing files that CI
+# overrides through an image variable. Waterline is not on GHCR yet, so it is
+# not matched.
+dockerhub_ci_image='(^|[^A-Za-z0-9._/])((docker|index\.docker|registry-1\.docker)\.io/)?durableworkflow\\?/(server|sample-app-devcontainer)([^A-Za-z0-9_-]|$)'
+dockerhub_ci_scope=(
+  .github
+  scripts
+  ':(glob)**/*compose*.yml'
+  ':(glob)**/*compose*.yaml'
+  ':(glob)**/Dockerfile*'
+  ':(exclude,glob)**/*.md'
+)
+dockerhub_ci_allow=()
+if [[ -f scripts/ci/dockerhub-image-allowlist.txt ]]; then
+  while IFS= read -r allowed || [[ -n "$allowed" ]]; do
+    allowed="${allowed%%#*}"
+    allowed="${allowed//[[:space:]]/}"
+    if [[ -n "$allowed" ]]; then
+      dockerhub_ci_allow+=(":(exclude,literal)$allowed")
+    fi
+  done < scripts/ci/dockerhub-image-allowlist.txt
+fi
+while IFS=: read -r file line _; do
+  [[ -n "${file:-}" ]] || continue
+  printf 'public-boundary: CI pulls Durable Workflow images from ghcr.io/durable-workflow, not Docker Hub, at %s:%s\n' "$file" "$line" >&2
+  status=1
+done < <(git grep -n -I -E -e "$dockerhub_ci_image" -- "${dockerhub_ci_scope[@]}" "${dockerhub_ci_allow[@]}" || true)
+# --- CI image registry guard (end) -----------------------------------------
+
 if [[ -n "${PUBLIC_BOUNDARY_GIT_RANGE:-}" ]]; then
   read -r -a rev_args <<< "$PUBLIC_BOUNDARY_GIT_RANGE"
 else

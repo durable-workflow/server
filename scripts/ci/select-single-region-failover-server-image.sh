@@ -31,4 +31,4 @@ if [ -z "$release_tag" ]; then
     exit 1
 fi
 
-printf 'durableworkflow/server:%s\n' "$release_tag"
+printf 'ghcr.io/durable-workflow/server:%s\n' "$release_tag"

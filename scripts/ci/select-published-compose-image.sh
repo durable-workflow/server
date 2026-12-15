@@ -8,6 +8,11 @@
 # does the smoke run the Compose file with the current latest release
 # instead. Any other unpublished, unreadable or malformed default fails.
 #
+# Users copy the file, so it names Docker Hub; CI pulls the same tag from
+# ghcr.io/durable-workflow/server, which carries identical digests, so Docker
+# Hub pull counts stay those of outside users. The Docker Hub tag lookup below
+# is a registry API read, not a pull.
+#
 # Env: EVENT_NAME, INPUT_SERVER_IMAGE, GITHUB_ENV; COMPOSE_FILE and CURL
 # override the file and the curl command.
 set -euo pipefail
@@ -33,11 +38,13 @@ if ! status="$("$curl_bin" -sS -o /dev/null -w '%{http_code}' --connect-timeout 
   "https://hub.docker.com/v2/repositories/durableworkflow/server/tags/${default#durableworkflow/server:}" 2>/dev/null)"; then
   fail "the Docker Hub lookup for $default did not complete."
 fi
+ghcr=ghcr.io/durable-workflow/server
 if [[ "$status" = 200 ]]; then
-  printf 'Smoking the Compose default %s.\n' "$default"
+  printf 'Smoking the Compose default %s from %s.\n' "$default" "$ghcr"
+  printf 'DW_SERVER_IMAGE=%s:%s\n' "$ghcr" "${default#durableworkflow/server:}" >> "$GITHUB_ENV"
 elif [[ "$status" = 404 ]] && [[ "${EVENT_NAME:-}" = pull_request ]]; then
-  printf '::notice::%s is not published yet; smoking the Compose file with durableworkflow/server:latest.\n' "$default"
-  printf 'DW_SERVER_IMAGE=durableworkflow/server:latest\n' >> "$GITHUB_ENV"
+  printf '::notice::%s is not published yet; smoking the Compose file with %s:latest.\n' "$default" "$ghcr"
+  printf 'DW_SERVER_IMAGE=%s:latest\n' "$ghcr" >> "$GITHUB_ENV"
 else
   fail "$default is not available to smoke (Docker Hub answered ${status:-nothing}, event ${EVENT_NAME:-unknown})."
 fi

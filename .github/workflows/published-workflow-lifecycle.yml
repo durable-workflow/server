@@ -76,7 +76,7 @@ jobs:
         id: validate
         run: |
           set -euo pipefail
-          [[ "$DW_SERVER_IMAGE" =~ ^(docker.io/)?durableworkflow/server@sha256:[0-9a-f]{64}$ ]]
+          [[ "$DW_SERVER_IMAGE" =~ ^ghcr\.io/durable-workflow/server@sha256:[0-9a-f]{64}$ ]]
           for variable in \
             DW_SERVER_VERSION DW_WORKFLOW_PHP_VERSION DW_PHP_SDK_VERSION \
             DW_PYTHON_SDK_VERSION DW_RUST_SDK_VERSION DW_CLI_VERSION DW_WATERLINE_VERSION; do

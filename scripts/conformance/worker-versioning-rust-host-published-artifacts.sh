@@ -17,7 +17,7 @@ if [[ "${DW_WV_MIXED_COHORTS:-0}" == 1 ]]; then
     [[ "${!variable:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
   done
 fi
-[[ "${DW_SERVER_IMAGE:-}" =~ ^(docker.io/)?durableworkflow/server@sha256:[0-9a-f]{64}$ ]]
+[[ "${DW_SERVER_IMAGE:-}" =~ ^ghcr\.io/durable-workflow/server@sha256:[0-9a-f]{64}$ ]]
 mkdir -p "$2"
 result_dir="$(cd "$2" && pwd)"
 mode="$1"

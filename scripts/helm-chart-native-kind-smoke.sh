@@ -120,7 +120,13 @@ PY
 "${kubectl_bin}" -n "${namespace}" rollout status deploy/durable-workflow-mysql --timeout=180s
 
 values="${work_dir}/values.yaml"
+# CI pulls the Server from GHCR; the chart's default stays the Docker Hub
+# image users install, with the same tags and digests.
 cat >"${values}" <<EOF
+image:
+  registry: ghcr.io
+  repository: durable-workflow/server
+
 externalDatabase:
   connection: mysql
   host: mysql.${namespace}.svc.cluster.local
@@ -353,7 +359,7 @@ spec:
     spec:
       containers:
         - name: server
-          image: docker.io/durableworkflow/server:2.11.8
+          image: ghcr.io/durable-workflow/server:2.11.8
 YAML
 "${helm_bin}" install "${stub_release}" "${stub_chart}" --namespace "${namespace}" >/dev/null
 expect_refusal "upgrade of a PHP release with an empty runtime" "runs the PHP 2.x Server" \

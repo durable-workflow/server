@@ -4,7 +4,7 @@
 # native Server image (SQLite), with workers on a published SDK. Nothing here
 # builds product source.
 #
-#   SERVER_IMAGE=durableworkflow/server@sha256:... PHP_SDK_VERSION=3.31.0 \
+#   SERVER_IMAGE=ghcr.io/durable-workflow/server@sha256:... PHP_SDK_VERSION=3.31.0 \
 #     [WORKER_SDK=php|python|rust PYTHON_SDK_VERSION=... RUST_SDK_VERSION=...] \
 #     scripts/conformance/timeout-cleanup/run.sh [evidence-dir]
 #

@@ -1,0 +1,35 @@
+# Files allowed to name Durable Workflow images on Docker Hub. Read by
+# scripts/check-public-boundary.sh, which otherwise refuses a Docker Hub
+# reference in CI code: CI pulls these images from ghcr.io/durable-workflow.
+# One repository-relative path per line; # starts a comment.
+# Release push, promotion and Docker Hub verification.
+.github/workflows/native-release.yml
+.github/workflows/native-github-release.yml
+Dockerfile.native
+scripts/ci/check-native-release-tags.sh
+scripts/ci/guard-unpublished-release-images.sh
+scripts/ci/native-registry-absence.sh
+scripts/ci/native_alias_evidence.py
+scripts/ci/native_sbom_policy.py
+scripts/ci/promote-release-image-rolling-tags.sh
+scripts/ci/resolve-release-image-rolling-tags.sh
+scripts/ci/validate-release-image-publish.sh
+scripts/ci/verify-published-release-recovery.sh
+scripts/ci/verify-release-exact-images.sh
+scripts/ci/verify-release-protocol-catalog.sh
+scripts/ci/write-release-image-publish-evidence.sh
+# Reader-facing files users copy, and the checks that read their Docker Hub
+# defaults; CI overrides the image (DW_SERVER_IMAGE, image.registry).
+docker-compose.published.yml
+Dockerfile.deploy
+scripts/ci/check-docs-release-audit.sh
+scripts/ci/select-published-compose-image.sh
+scripts/ci/verify-native-release-dispatch.sh
+scripts/smoke-small-cluster.sh
+scripts/ci/test_helm_chart_release.py
+scripts/ci/test_helm_runtime_modes.py
+scripts/ci/test-source-release.mjs
+# Not pulls: the public distribution identity recorded in evidence, and the
+# Docker Hub tag-list API read that picks the newest release.
+scripts/conformance/distribution_identities.py
+scripts/conformance/replay-published-artifacts.sh

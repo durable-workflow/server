@@ -8,7 +8,7 @@ function observations() {
   return {
     schema:'durable-workflow.conformance.mixed-worker-versioning', version:1, outcome:'pass',
     worker_execution:'managed_php_python_rust_workers', local_product_source_checkouts_used:false,
-    artifact_versions:versions, server_image:`durableworkflow/server@sha256:${'a'.repeat(64)}`,
+    artifact_versions:versions, server_image:`ghcr.io/durable-workflow/server@sha256:${'a'.repeat(64)}`,
     registry_packages:{ php:{ version:'2.2.4', dist:{ url:'https://api.github.com/repos/durable-workflow/sdk-php/zipball/published', reference:'published' } },
       python:{ metadata:{ version:'2.5.0' }, download_info:{ archive_info:{ hashes:{ sha256:'b'.repeat(64) } } } },
       rust:{ version:'3.4.0', source:'registry+https://github.com/rust-lang/crates.io-index', checksum:'c'.repeat(64) } },

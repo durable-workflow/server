@@ -46,7 +46,7 @@ jobs:
       # One default artifact tuple for pull-request checks: the native Server
       # 3.53.0 release index. Dispatch selects its own native release.
       DW_SERVER_VERSION: ${{ inputs.server_version || '3.53.0' }}
-      DW_SERVER_IMAGE: ${{ inputs.server_image || 'durableworkflow/server@sha256:99ade010fea78b0d7110270597c0546fd6b257d8e315f0aa684114c27c1925c8' }}
+      DW_SERVER_IMAGE: ${{ inputs.server_image || 'ghcr.io/durable-workflow/server@sha256:99ade010fea78b0d7110270597c0546fd6b257d8e315f0aa684114c27c1925c8' }}
       DW_RUST_SDK_VERSION: ${{ inputs.rust_sdk_version || '5.12.1' }}
       DW_RUST_SDK_PREVIOUS_VERSION: ${{ inputs.rust_sdk_previous_version || '5.11.1' }}
       DW_PHP_SDK_VERSION: ${{ inputs.php_sdk_version || '3.52.0' }}

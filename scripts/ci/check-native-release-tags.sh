@@ -699,8 +699,8 @@ for status in ahead identical; do
   env -i PATH="$PATH" "${ok_dispatch[@]}" DISPATCH_REF=refs/tags/native-3.0.2 COMPARE_STATUS=$status bash "$dispatch" >/dev/null \
     || fail "the dispatch verifier must accept a release commit main contains ($status)."
 done
-# The published Compose smoke's image: one official default, smoked as is
-# when Docker Hub has it; latest only for a pull request whose default is not
+# The published Compose smoke's image: one official default, pulled from GHCR
+# when Docker Hub lists it; latest only for a pull request whose default is not
 # published yet; anything else fails.
 select=scripts/ci/select-published-compose-image.sh
 printf '#!/usr/bin/env bash\nprintf "%%s" "${HUB_STATUS:-200}"\nexit "${CURL_EXIT:-0}"\n' > "$dispatch_scratch/curl"
@@ -713,8 +713,8 @@ selected() { # event, compose file [, VAR=value ...] -> the selected image, "def
   sed -n 's/^DW_SERVER_IMAGE=//p' "$dispatch_scratch/github_env" | grep . || echo default
 }
 want_image() { [[ "$2" = "$3" ]] || fail "$1: expected '$3', got '$2'."; }
-want_image "published default" "$(selected pull_request "$(compose_for 3.0.2)")" default
-want_image "unpublished default on a pull request" "$(selected pull_request "$(compose_for 3.0.3)" HUB_STATUS=404)" "durableworkflow/server:latest"
+want_image "published default" "$(selected pull_request "$(compose_for 3.0.2)")" "ghcr.io/durable-workflow/server:3.0.2"
+want_image "unpublished default on a pull request" "$(selected pull_request "$(compose_for 3.0.3)" HUB_STATUS=404)" "ghcr.io/durable-workflow/server:latest"
 want_image "unpublished default on dispatch" "$(selected workflow_dispatch "$(compose_for 3.0.3)" HUB_STATUS=404)" FAILED
 want_image "Docker Hub error" "$(selected pull_request "$(compose_for 3.0.3)" HUB_STATUS=503)" FAILED
 want_image "Docker Hub unreachable" "$(selected pull_request "$(compose_for 3.0.3)" HUB_STATUS=000)" FAILED

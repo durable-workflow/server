@@ -1296,7 +1296,7 @@ def latest_crates_io_version(package: str, override: str | None) -> str:
 
 
 server_version = selected_docker_tag()
-server_image = env("DW_SERVER_IMAGE") or f"durableworkflow/server:{server_version}"
+server_image = env("DW_SERVER_IMAGE") or f"ghcr.io/durable-workflow/server:{server_version}"
 cli_version, cli_install_url = github_release(
     "durable-workflow/cli",
     env("DW_CLI_VERSION"),
@@ -1440,7 +1440,7 @@ PY
 # (Server #1727).
 if [[ ! -f "$published_compose_file" \
   || ! "$server_version" =~ ^3\.[0-9]+\.[0-9]+$ \
-  || ! "$server_image" =~ ^(docker.io/)?durableworkflow/server@sha256:[0-9a-f]{64}$ \
+  || ! "$server_image" =~ ^ghcr\.io/durable-workflow/server@sha256:[0-9a-f]{64}$ \
   || ! "${DW_REPLAY_PHP_RUNNER_IMAGE:-}" =~ ^ghcr.io/durable-workflow/sample-app-devcontainer@sha256:[0-9a-f]{64}$ \
   || ! "${DW_WORKFLOW_LIFECYCLE_MYSQL_IMAGE:-}" =~ ^(docker.io/library/)?mysql@sha256:[0-9a-f]{64}$ ]]; then
   blocked_result "Replay requires a native Server 3.x release, the published Native Compose file and digest-pinned Native, MySQL and PHP tooling images"

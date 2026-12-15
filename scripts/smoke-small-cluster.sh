@@ -28,9 +28,11 @@ NAMESPACE_HEADER="X-Namespace: default"
 CONTROL_PLANE_HEADER="X-Durable-Workflow-Control-Plane-Version: 2"
 WORKER_PROTOCOL_HEADER="X-Durable-Workflow-Protocol-Version: 1.0"
 OUTPUT_DIR="${DW_SMALL_CLUSTER_OUTPUT_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/dw-small-cluster.XXXXXX")}"
-# Without DW_SMALL_CLUSTER_IMAGE, smoke docker-compose.published.yml's default.
+# Without DW_SMALL_CLUSTER_IMAGE, smoke docker-compose.published.yml's default
+# release, pulled from GHCR (same digests as the Docker Hub tag users copy).
 if [[ -z "${DW_SMALL_CLUSTER_IMAGE:-}" ]]; then
-  DW_SMALL_CLUSTER_IMAGE="$(sed -n 's/^x-server-image: &server-image \${DW_SERVER_IMAGE:-\(durableworkflow\/server:[0-9.]*\)}$/\1/p' "$ROOT_DIR/docker-compose.published.yml")"
+  default_version="$(sed -n 's/^x-server-image: &server-image \${DW_SERVER_IMAGE:-durableworkflow\/server:\([0-9.]*\)}$/\1/p' "$ROOT_DIR/docker-compose.published.yml")"
+  DW_SMALL_CLUSTER_IMAGE="${default_version:+ghcr.io/durable-workflow/server:$default_version}"
 fi
 : "${DW_SMALL_CLUSTER_IMAGE:?Set DW_SMALL_CLUSTER_IMAGE to the Native Server image to smoke}"
 PREDECESSOR_IMAGE="${DW_SMALL_CLUSTER_PREDECESSOR_IMAGE:-}"
