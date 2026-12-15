@@ -112,6 +112,9 @@ pub(super) struct Transaction<'a, DB: Backend> {
     pub(super) run_tags: BTreeMap<String,RunTags>,
     summaries: BTreeMap<String, Option<ChildSummaryChange>>,
     pub(super) workflow_poll_replayed: Option<String>,
+    /// Whether a former-spelling workflow poll row was live when this
+    /// transaction last looked; `Some(false)` is final (Server #1683).
+    pub(super) legacy_workflow_polls_live: Option<bool>,
     pub(super) history_budget: super::history_budget::Config,
     /// The write transaction uses the same admission policy for starts and retries.
     pub(super) workflow_turn_enrollment: super::workflow_turns::Enrollment,
@@ -177,6 +180,7 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
             run_tags: BTreeMap::new(),
             summaries: BTreeMap::new(),
             workflow_poll_replayed: None,
+            legacy_workflow_polls_live: None,
             history_budget,
             workflow_turn_enrollment,
             activity_start_to_close_default: None,
@@ -316,6 +320,8 @@ where
         self.run_tags = saved.run_tags;
         self.summaries = saved.summaries;
         self.workflow_poll_replayed = saved.workflow_poll_replayed;
+        // A rolled-back delete can make a legacy poll row live again.
+        self.legacy_workflow_polls_live = None;
         self.history_budget = saved.history_budget;
         self.meter = saved.meter;
         self.scope_history = saved.scope_history;
@@ -352,6 +358,8 @@ where
         Self::control(self, "ROLLBACK TO SAVEPOINT dw_poll_claim").await?;
         self.summaries = saved.summaries;
         self.workflow_poll_replayed = saved.workflow_poll_replayed;
+        // A rolled-back delete can make a legacy poll row live again.
+        self.legacy_workflow_polls_live = None;
         self.history_sequences = saved.history_sequences;
         self.remembered_events = saved.remembered_events;
         self.scope_history = None;
