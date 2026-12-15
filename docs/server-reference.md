@@ -685,6 +685,15 @@ workflow keeps running. Signal and condition waits, local activities and
 scoped `abandon` activities stay refused. See the
 [cancellation scope execution contract](contracts/cancellation-scope-execution.md).
 
+While a run holds a cooperative cancellation request, a workflow task
+completion may carry only cleanup commands: `schedule_activity`,
+`start_timer`, `record_local_activity`, `record_side_effect`,
+`complete_workflow` and `fail_workflow`. Any other command is refused with
+`422 cancellation_cleanup_command_not_available`, and nothing is recorded.
+Once the request's cleanup deadline has passed, every completion is refused.
+A local activity cannot join a scope, so a scope's shielded cleanup records it
+outside the scope, at the run's next authored sequence.
+
 ## API Overview
 
 ### System
