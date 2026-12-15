@@ -28,6 +28,10 @@ pub(super) fn supports_protected_updates(capabilities: &Value) -> bool {
 const CONTRACT_FIELD: &str = "update_validators";
 const TERMINAL: [&str; 4] = ["approved", "rejected", "failed", "timed_out"];
 pub(super) const VALIDATOR_REJECTED: &str = "update_validator_rejected";
+/// The reason a run's close settles its open validation tasks with (#1817):
+/// the reason a fresh update on a closed run is rejected with.
+const RUN_CLOSED: &str = "run_not_active";
+const RUN_CLOSED_MESSAGE: &str = "The workflow run closed before the validator decided.";
 const TIMEOUT_MESSAGE: &str = "Synchronous update validation did not complete before the acceptance deadline.";
 const NOT_ADVERTISED: &str = "Worker registration does not advertise synchronous update validation.";
 
@@ -214,6 +218,10 @@ pub(super) enum Validation {
     Rejected { failure: Value, validation_errors: Value },
     /// Anything else: answer with this status and body, recording nothing.
     Failed(StatusCode, Value),
+    /// The run closed before the validator decided (#1817). An update is
+    /// admitted again, as a fresh one, and gets the answer for a closed run;
+    /// a protected signal gets the stale-validation answer.
+    RunClosed,
 }
 
 /// The command a caller asked to validate.
@@ -417,6 +425,10 @@ where
             Validation::Approved { .. } => Err(super::signal_payloads::stale_validation()),
             Validation::Rejected { .. } => Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_signal_arguments")),
             Validation::Failed(status, _) => Err(refuse(status, "protected_signal_validation_failed")),
+            // The validated run closed first (#1817): the caller revalidates
+            // against the instance's current run, as when the run moves on
+            // during validation.
+            Validation::RunClosed => Err(super::signal_payloads::stale_validation()),
         }
     }
 
@@ -513,6 +525,9 @@ where
             return Ok(Validation::Approved { task_id, input_hash: DB::string(task, "input_hash")? });
         }
         let reason = DB::optional_string(task, "rejection_reason")?.unwrap_or_else(|| "update_validation_failed".into());
+        if status == "failed" && reason == RUN_CLOSED {
+            return Ok(Validation::RunClosed);
+        }
         let message = DB::optional_string(task, "rejection_message")?.unwrap_or_else(|| "Synchronous update validation failed.".into());
         let errors = validation_errors(&DB::optional_document_row(task, "validation_errors")?.unwrap_or(Value::Null));
         let mut failure = broker_failure(request.workflow_id, request.run_id, request.name, &reason, &message, errors.clone(), &task_id, false);
@@ -530,6 +545,20 @@ where
             _ => StatusCode::CONFLICT,
         };
         Ok(Validation::Failed(http, failure))
+    }
+
+    /// Settle a closing run's open validation tasks in the transaction that
+    /// closes it (#1817). No worker is offered a validation of a closed run;
+    /// a waiting caller wakes to the closed-run answer; a worker that still
+    /// holds a lease gets `duplicate_update_validation_completion`, as for
+    /// any settled task.
+    pub(super) async fn settle_closed_run_validations(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<()> {
+        let at = now();
+        Self::query("UPDATE workflow_update_validation_tasks SET status='failed',rejection_reason=$1,rejection_message=$2,failed_at=$3,lease_expires_at=NULL,updated_at=$4 WHERE workflow_run_id=$5 AND status IN ('pending','leased')")
+            .bind(RUN_CLOSED).bind(RUN_CLOSED_MESSAGE).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(run_id)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
     }
 
     /// `markTimedOut`: the reason names what was still missing.

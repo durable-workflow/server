@@ -661,7 +661,10 @@ async fn protected_signal_waits_for_the_leased_validator_and_rechecks_the_run() 
     })).await;
     assert_eq!(status, StatusCode::CREATED, "{successor}");
     assert_ne!(successor["run_id"], started["run_id"]);
-    assert_eq!(complete_signal_validation(&app, &task, "validator", None).await.0, StatusCode::OK);
+    // The terminate settled the validation (#1817), so the late approval
+    // finds it decided.
+    let (status, late) = complete_signal_validation(&app, &task, "validator", None).await;
+    assert_eq!((status, late["reason"].clone()), (StatusCode::CONFLICT, json!("duplicate_update_validation_completion")), "{late}");
     let (status, body) = stale.await.unwrap();
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["reason"], "protected_signal_validation_stale");

@@ -48,6 +48,8 @@ where
                 "update_closure_requires_terminal_run",
             ));
         }
+        // Every close comes through here: settle its open validations too.
+        Self::settle_closed_run_validations(tx, run_id).await?;
         let reason = DB::optional_string(run, "closed_reason")?.unwrap_or(status);
         let workflow = DB::string(run, "workflow_instance_id")?;
         let mut cursor = DB::number(run, "message_cursor_position")?;
