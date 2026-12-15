@@ -27,7 +27,7 @@ export function mixedVersioningPasses(report, versions) {
       assert.ok(/^\d+\.\d+\.\d+$/.test(versions[name] ?? ''));
       assert.equal(report.artifact_versions[name], versions[name]);
     }
-    assert.ok(/^durableworkflow\/server@sha256:[a-f0-9]{64}$/.test(report.server_image));
+    assert.ok(/^ghcr\.io\/durable-workflow\/server@sha256:[a-f0-9]{64}$/.test(report.server_image));
     const packages = report.registry_packages;
     assert.equal(packages.php.version, versions['sdk-php']);
     assert.ok(packages.php.dist?.url && packages.php.dist.reference);

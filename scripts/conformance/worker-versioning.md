@@ -30,7 +30,7 @@ To run against your own disposable published Server stack:
 export DW_RUST_SDK_VERSION=<exact-crate-version>
 export DW_RUST_SDK_PREVIOUS_VERSION=<exact-previous-crate-version>
 export DW_SERVER_VERSION=<exact-server-version>
-export DW_SERVER_IMAGE=durableworkflow/server@sha256:<image-digest>
+export DW_SERVER_IMAGE=ghcr.io/durable-workflow/server@sha256:<image-digest>
 export DW_WV_SERVER_URL=http://<isolated-server>:8080
 export DW_WV_AUTH_TOKEN=<test-token>
 export DW_WV_NAMESPACE=rust-worker-versioning

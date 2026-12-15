@@ -49,6 +49,38 @@ git rm --quiet --cached .claude/settings.json
 rm -r .claude nested
 check 0 claude-local-settings-removed ''
 
+# CI pulls Durable Workflow images from GHCR; Docker Hub references fail in
+# workflows, CI scripts, Compose files and Dockerfiles, except allow-listed
+# release and reader-facing files.
+hub="durableworkflow"
+guard_case() { # expected label path content
+  mkdir -p "$(dirname "$3")"
+  printf '%s\n' "$4" > "$3"
+  git add -f "$3"
+  check "$1" "$2" ''
+  git rm --quiet --cached "$3"
+  rm "$3"
+}
+guard_case 1 hub-workflow-digest .github/workflows/ci.yml "image: $hub/server@sha256:$(printf 'a%.0s' {1..64})"
+guard_case 1 hub-workflow-qualified .github/workflows/ci.yml "image: docker.io/$hub/server:3.58.0"
+guard_case 1 hub-script-variable scripts/run.sh "image=\"$hub/server:\${version}\""
+guard_case 1 hub-script-escaped scripts/check.mjs "assert.match(image, /^$hub\\/server@/);"
+guard_case 1 hub-devcontainer-image scripts/ci/scan.py "IMAGE = '$hub/sample-app-devcontainer:main'"
+guard_case 1 hub-compose nested/docker-compose.ci.yml "image: \${DW_SERVER_IMAGE:-$hub/server:3.58.0}"
+guard_case 1 hub-dockerfile nested/Dockerfile "FROM $hub/server:3.58.0"
+guard_case 0 ghcr-workflow .github/workflows/ci.yml "image: ghcr.io/durable-workflow/server:3.58.0"
+guard_case 0 hub-waterline-not-on-ghcr .github/workflows/ci.yml "image: $hub/waterline:2.25.8"
+guard_case 0 hub-markdown scripts/README.md "docker pull $hub/server:3.58.0"
+guard_case 0 hub-outside-ci-scope docs/install.txt "docker pull $hub/server:3.58.0"
+mkdir -p scripts/ci
+cp "$repository/scripts/ci/dockerhub-image-allowlist.txt" scripts/ci/
+git add -f scripts/ci/dockerhub-image-allowlist.txt
+guard_case 0 hub-allow-listed-compose docker-compose.published.yml "x-server-image: &server-image \${DW_SERVER_IMAGE:-$hub/server:3.58.0}"
+guard_case 0 hub-allow-listed-release .github/workflows/native-release.yml "DOCKERHUB_IMAGE: $hub/server"
+guard_case 1 hub-not-allow-listed .github/workflows/native-release-copy.yml "DOCKERHUB_IMAGE: $hub/server"
+git rm --quiet --cached scripts/ci/dockerhub-image-allowlist.txt
+rm -r scripts
+
 # Construct the forbidden metadata marker without placing it in public source.
 marker="$(printf '\x4c\x6f\x6f\x70\x2d\x49\x44\x3a')"
 git commit --quiet --allow-empty -m "$marker synthetic metadata test"

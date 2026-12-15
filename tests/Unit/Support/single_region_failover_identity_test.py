@@ -17,7 +17,7 @@ MANIFEST_RAW = json.dumps({"mediaType": "application/vnd.oci.image.manifest.v1+j
 MANIFEST_DIGEST = "sha256:" + hashlib.sha256(MANIFEST_RAW.encode()).hexdigest()
 INDEX_RAW = json.dumps({"mediaType": "application/vnd.oci.image.index.v1+json", "manifests": [
     {"digest": MANIFEST_DIGEST, "platform": {"os": "linux", "architecture": "amd64"}}]})
-IMAGE = "durableworkflow/server@sha256:" + hashlib.sha256(INDEX_RAW.encode()).hexdigest()
+IMAGE = "ghcr.io/durable-workflow/server@sha256:" + hashlib.sha256(INDEX_RAW.encode()).hexdigest()
 SOURCE = "b" * 40
 REPOSITORY = "https://github.com/durable-workflow/server"
 WORKFLOW = REPOSITORY + "/.github/workflows/native-release.yml"
@@ -27,7 +27,7 @@ class PublishedIdentityTest(unittest.TestCase):
     def setUp(self) -> None:
         self.environment = mock.patch.dict(os.environ, {
             "DW_FAILOVER_SERVER_IMAGE": IMAGE,
-            "DW_FAILOVER_SERVER_IMAGE_REQUESTED": "durableworkflow/server:3.1.0",
+            "DW_FAILOVER_SERVER_IMAGE_REQUESTED": "ghcr.io/durable-workflow/server:3.1.0",
             "GH": "gh",
         })
         self.environment.start()
@@ -153,30 +153,29 @@ class PublishedIdentityTest(unittest.TestCase):
 
     def test_native_tag_request_cannot_select_an_otherwise_recognized_php_image(self):
         self.legacy_php()
-        os.environ["DW_FAILOVER_SERVER_IMAGE_REQUESTED"] = "durableworkflow/server:3.1.0"
+        os.environ["DW_FAILOVER_SERVER_IMAGE_REQUESTED"] = "ghcr.io/durable-workflow/server:3.1.0"
         with self.assertRaisesRegex(AssertionError, "implementation identity"):
             self.inspect()
         self.assertEqual(1, len(self.commands))
 
     def test_php_requested_tag_and_digest_are_refused_under_every_public_alias(self):
-        for prefix in ("", "docker.io/", "index.docker.io/"):
-            for reference in ("durableworkflow/server:2.11.8", IMAGE):
-                with self.subTest(prefix=prefix, reference=reference):
-                    self.legacy_php()
-                    os.environ["DW_FAILOVER_SERVER_IMAGE_REQUESTED"] = prefix + reference
-                    with self.assertRaisesRegex(AssertionError, "Native topology"):
-                        self.inspect()
+        for reference in ("ghcr.io/durable-workflow/server:2.11.8", IMAGE):
+            with self.subTest(reference=reference):
+                self.legacy_php()
+                os.environ["DW_FAILOVER_SERVER_IMAGE_REQUESTED"] = reference
+                with self.assertRaisesRegex(AssertionError, "Native topology"):
+                    self.inspect()
 
     def test_php_wrong_requested_tag_is_refused_before_execution(self):
         self.legacy_php()
-        os.environ["DW_FAILOVER_SERVER_IMAGE_REQUESTED"] = "durableworkflow/server:2.11.7"
+        os.environ["DW_FAILOVER_SERVER_IMAGE_REQUESTED"] = "ghcr.io/durable-workflow/server:2.11.7"
         with self.assertRaisesRegex(AssertionError, "implementation identity"):
             self.inspect()
         self.assertEqual(1, len(self.commands))
 
     def test_php_wrong_requested_digest_is_refused_before_execution(self):
         self.legacy_php()
-        os.environ["DW_FAILOVER_SERVER_IMAGE_REQUESTED"] = "docker.io/durableworkflow/server@sha256:" + "e" * 64
+        os.environ["DW_FAILOVER_SERVER_IMAGE_REQUESTED"] = "ghcr.io/durable-workflow/server@sha256:" + "e" * 64
         with self.assertRaisesRegex(AssertionError, "implementation identity"):
             self.inspect()
         self.assertEqual(1, len(self.commands))
@@ -218,7 +217,7 @@ class PublishedIdentityTest(unittest.TestCase):
     def test_exact_digest_request_still_requires_the_live_version_tag(self):
         os.environ["DW_FAILOVER_SERVER_IMAGE_REQUESTED"] = IMAGE
         self.assertEqual("3.1.0", self.inspect()["native_server_identity"]["registry_tag"])
-        self.assertTrue(any(args[-1] == "durableworkflow/server:3.1.0" for args, _ in self.commands))
+        self.assertTrue(any(args[-1] == "ghcr.io/durable-workflow/server:3.1.0" for args, _ in self.commands))
 
     def test_native_identity_phase_does_not_pass_recovery_cells(self):
         services = {name: {"image": IMAGE} for name in sorted(runner.NATIVE_SERVICES)}
@@ -244,8 +243,10 @@ def rejection(name, mutate):
 
 
 for name, mutate in [
-    ("mutable_image", lambda t: os.environ.update(DW_FAILOVER_SERVER_IMAGE="durableworkflow/server:3.1.0")),
+    ("mutable_image", lambda t: os.environ.update(DW_FAILOVER_SERVER_IMAGE="ghcr.io/durable-workflow/server:3.1.0")),
     ("other_repository", lambda t: os.environ.update(DW_FAILOVER_SERVER_IMAGE="other/server@sha256:" + "a" * 64)),
+    # CI pulls the Server from GHCR; the Docker Hub copy is for outside users.
+    ("docker_hub_repository", lambda t: os.environ.update(DW_FAILOVER_SERVER_IMAGE=IMAGE.replace("ghcr.io/durable-workflow/", "durableworkflow/"))),
     ("unbound_config", lambda t: t.metadata.update(RepoDigests=[])),
     ("invalid_local_image_id", lambda t: t.metadata.update(Id="tag")),
     ("unrelated_local_image_id", lambda t: t.metadata.update(Id="sha256:" + "e" * 64)),
@@ -262,8 +263,8 @@ for name, mutate in [
     ("missing_build_run", lambda t: t.metadata["Config"]["Labels"].pop("dev.durable-workflow.release.run-id")),
     ("native_with_php_authority", lambda t: t.metadata["Config"]["Labels"].update({"dev.durable-workflow.package.authority": "composer.lock"})),
     ("native_with_php_package", lambda t: t.metadata["Config"]["Labels"].update({"dev.durable-workflow.workflow.package": "durable-workflow/workflow"})),
-    ("wrong_requested_tag", lambda t: os.environ.update(DW_FAILOVER_SERVER_IMAGE_REQUESTED="durableworkflow/server:3.2.0")),
-    ("wrong_requested_digest", lambda t: os.environ.update(DW_FAILOVER_SERVER_IMAGE_REQUESTED="durableworkflow/server@sha256:" + "e" * 64)),
+    ("wrong_requested_tag", lambda t: os.environ.update(DW_FAILOVER_SERVER_IMAGE_REQUESTED="ghcr.io/durable-workflow/server:3.2.0")),
+    ("wrong_requested_digest", lambda t: os.environ.update(DW_FAILOVER_SERVER_IMAGE_REQUESTED="ghcr.io/durable-workflow/server@sha256:" + "e" * 64)),
     ("moved_registry_tag", lambda t: setattr(t, "live_raw", t.live_raw + " ")),
     ("missing_local_git_tag", lambda t: setattr(t, "local_peel", "")),
     ("moved_local_git_tag", lambda t: setattr(t, "local_peel", "e" * 40)),

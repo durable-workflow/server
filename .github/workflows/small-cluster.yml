@@ -60,8 +60,8 @@ jobs:
           DW_SMALL_CLUSTER_LB_PORT: "0"
           DW_SMALL_CLUSTER_SERVER_A_PORT: "0"
           DW_SMALL_CLUSTER_SERVER_B_PORT: "0"
-        # The selector sets DW_SERVER_IMAGE only for a manual or fallback image;
-        # otherwise the smoke runs the published Compose default.
+        # The selector sets DW_SERVER_IMAGE: a manual image, or the published
+        # Compose default (or the fallback) pulled from GHCR.
         run: DW_SMALL_CLUSTER_IMAGE="${DW_SERVER_IMAGE:-}" scripts/smoke-small-cluster.sh
 
       - name: Clean up small cluster stack
@@ -86,8 +86,8 @@ jobs:
       DW_SMALL_CLUSTER_COMPOSE_PROJECT: small-cluster-rolling-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.database }}
       # The newest published patch pair within one Native minor line. Patch
       # releases share a schema, so replicas are replaced one at a time.
-      DW_SMALL_CLUSTER_PREDECESSOR_IMAGE: ${{ inputs.predecessor_image || 'durableworkflow/server:3.52.0@sha256:634738962ae7e75148a8d069e94cdac36cc25689e2ffffee5252cffa42c790dc' }}
-      DW_SMALL_CLUSTER_IMAGE: ${{ inputs.successor_image || 'durableworkflow/server:3.52.1@sha256:a933ee93807c941d1c353c574f8000cfac68ca24a934fe08a7d313e878a8d7e4' }}
+      DW_SMALL_CLUSTER_PREDECESSOR_IMAGE: ${{ inputs.predecessor_image || 'ghcr.io/durable-workflow/server:3.52.0@sha256:634738962ae7e75148a8d069e94cdac36cc25689e2ffffee5252cffa42c790dc' }}
+      DW_SMALL_CLUSTER_IMAGE: ${{ inputs.successor_image || 'ghcr.io/durable-workflow/server:3.52.1@sha256:a933ee93807c941d1c353c574f8000cfac68ca24a934fe08a7d313e878a8d7e4' }}
 
     steps:
       - name: Checkout server

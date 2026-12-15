@@ -13,7 +13,7 @@ a product source checkout.
 Required environment:
   DW_PHP_SDK_VERSION                  Exact Packagist durable-workflow/sdk version.
   DW_SERVER_VERSION                   Exact public server image version.
-  DW_SERVER_IMAGE                     Exact durableworkflow/server image tag or digest.
+  DW_SERVER_IMAGE                     Exact ghcr.io/durable-workflow/server image tag or digest.
   DW_PHP_SDK_CONFORMANCE_SERVER_URL   Reachable public server endpoint.
 
 Optional environment:
@@ -1020,22 +1020,19 @@ if [[ "$validate_definitions" != true ]]; then
   fi
   # A digest may follow the exact release tag; Docker then pulls the digest.
   server_image_valid=false
-  if [[ "$server_image" == "durableworkflow/server:${server_version}" \
-    || "$server_image" == "docker.io/durableworkflow/server:${server_version}" ]]; then
+  if [[ "$server_image" == "ghcr.io/durable-workflow/server:${server_version}" ]]; then
     server_image_valid=true
   elif [[ "$server_image" == *@* ]]; then
     server_image_ref="${server_image%@*}"
     server_image_digest="${server_image##*@}"
     if [[ "$server_image_digest" =~ ^sha256:[0-9a-fA-F]{64}$ ]] \
-      && [[ "$server_image_ref" == durableworkflow/server \
-        || "$server_image_ref" == docker.io/durableworkflow/server \
-        || "$server_image_ref" == "durableworkflow/server:${server_version}" \
-        || "$server_image_ref" == "docker.io/durableworkflow/server:${server_version}" ]]; then
+      && [[ "$server_image_ref" == ghcr.io/durable-workflow/server \
+        || "$server_image_ref" == "ghcr.io/durable-workflow/server:${server_version}" ]]; then
       server_image_valid=true
     fi
   fi
   if [[ "$server_image_valid" != true ]]; then
-    write_failure runner conformance_harness preflight 'DW_SERVER_IMAGE must be the exact requested durableworkflow/server tag or a digest pin.'
+    write_failure runner conformance_harness preflight 'DW_SERVER_IMAGE must be the exact requested ghcr.io/durable-workflow/server tag or a digest pin.'
     exit_after_setup_failure
   fi
 fi

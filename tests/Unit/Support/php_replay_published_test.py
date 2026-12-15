@@ -13,7 +13,7 @@ gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 from php_sdk_replay_scenarios import REQUIRED_PHP_REPLAY_SCENARIOS
 
-IMAGE = 'durableworkflow/server@sha256:' + 'a' * 64
+IMAGE = 'ghcr.io/durable-workflow/server@sha256:' + 'a' * 64
 
 
 class PublishedPhpReplayTest(unittest.TestCase):
@@ -90,7 +90,9 @@ class PublishedPhpReplayTest(unittest.TestCase):
                         DW_REPLAY_PHP_RUNNER_IMAGE='ghcr.io/durable-workflow/sample-app-devcontainer@sha256:' + 'b' * 64)
             for key, value in [('DW_SERVER_VERSION', 'latest'),
                                ('DW_PHP_SDK_VERSION', '^3.11'),
-                               ('DW_SERVER_IMAGE', 'durableworkflow/server:3.3.0'),
+                               ('DW_SERVER_IMAGE', 'ghcr.io/durable-workflow/server:3.3.0'),
+                               # CI pulls the Server from GHCR, not Docker Hub.
+                               ('DW_SERVER_IMAGE', 'durableworkflow/server@sha256:' + 'a' * 64),
                                ('DW_REPLAY_PHP_RUNNER_IMAGE', 'ghcr.io/foreign/tool@sha256:' + 'b' * 64),
                                ('DW_WORKFLOW_LIFECYCLE_MYSQL_IMAGE', 'mysql:latest'),
                                ('DW_PHP_SDK_CONFORMANCE_CONDITION_WAITS', 'true'),

@@ -61,7 +61,7 @@ jobs:
       # One default artifact tuple for pull-request checks: the native Server
       # 3.56.0 release index. Dispatch selects its own native release.
       DW_SERVER_VERSION: ${{ inputs.server_version || '3.56.0' }}
-      DW_SERVER_IMAGE: ${{ inputs.server_image || 'durableworkflow/server@sha256:4d0ee7137991f961e5cb584b6a1e6e2e334c70472b7a4d2fe8880a6326b55c60' }}
+      DW_SERVER_IMAGE: ${{ inputs.server_image || 'ghcr.io/durable-workflow/server@sha256:4d0ee7137991f961e5cb584b6a1e6e2e334c70472b7a4d2fe8880a6326b55c60' }}
       DW_PHP_SDK_VERSION: ${{ inputs.php_sdk_version || '3.54.0' }}
       DW_PYTHON_SDK_VERSION: ${{ inputs.python_sdk_version || '2.46.0' }}
       DW_CLI_VERSION: ${{ inputs.cli_version || '2.20.0' }}
@@ -70,10 +70,10 @@ jobs:
       # (schema 8), each upgraded with schema-upgrade. Their former workflow
       # poll receipts held every workflow poll for up to an hour after the
       # upgrade until Server #1749.
-      DW_TAKEOVER_SOURCE_IMAGE: durableworkflow/server@sha256:3848d5d5cd1b23bd2881e3fdecea64cc44b72e6fb812e577c2db6d0872d065dd
+      DW_TAKEOVER_SOURCE_IMAGE: ghcr.io/durable-workflow/server@sha256:3848d5d5cd1b23bd2881e3fdecea64cc44b72e6fb812e577c2db6d0872d065dd
       DW_SCHEMA_SOURCE_IMAGE: >-
-        durableworkflow/server@sha256:3cb6e5bf8ec766ac2abd933369b40a77af62794b6d7b921ce21d3fb263e88b72
-        durableworkflow/server@sha256:651253bdfd23c78c9ca64f1ab2a40463fce11162e728419703d74f9e45cf9f21
+        ghcr.io/durable-workflow/server@sha256:3cb6e5bf8ec766ac2abd933369b40a77af62794b6d7b921ce21d3fb263e88b72
+        ghcr.io/durable-workflow/server@sha256:651253bdfd23c78c9ca64f1ab2a40463fce11162e728419703d74f9e45cf9f21
       DW_JOB_RESOURCE_PREFIX: ${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.scope }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
