@@ -35,7 +35,7 @@ class RetentionPlanTest(unittest.TestCase):
         tags = [tag("3.1.0", 90), tag("3.1.1", 89), tag("3.1.2", 88), tag("3.2.0", 80)]
         delete, kept = self.plan(tags, keep_newest=0)
         self.assertEqual(delete, {"3.1.0", "3.1.1"})
-        self.assertTrue({"3.1.2", "3.2.0"} <= kept)
+        self.assertLessEqual({"3.1.2", "3.2.0"}, kept)
 
     def test_recent_native_patches_are_kept(self):
         tags = [tag("3.5.0", 3), tag("3.5.1", 2), tag("3.5.2", 1)]
@@ -57,7 +57,7 @@ class RetentionPlanTest(unittest.TestCase):
         tags = [tag("3.0.0-rc.1", 100), tag("3.0.0", 90), tag("3.1.0-rc.1", 100), tag("3.2.0-rc.1", 1), tag("3.2.0", 1)]
         delete, kept = self.plan(tags)
         self.assertEqual(delete, {"3.0.0-rc.1"})
-        self.assertTrue({"3.1.0-rc.1", "3.2.0-rc.1"} <= kept)
+        self.assertLessEqual({"3.1.0-rc.1", "3.2.0-rc.1"}, kept)
 
     def test_explicit_keep_wins(self):
         tags = [tag("0.2.2", 300), tag("0.2.701", 200)]
