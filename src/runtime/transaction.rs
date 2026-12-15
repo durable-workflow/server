@@ -154,6 +154,10 @@ pub(super) struct Transaction<'a, DB: Backend> {
     group: Option<Arc<MemberEffects>>,
     // An implicit failure drops the database transaction before this guard.
     _queue_guard: Option<TransitionPermit>,
+    /// Test builds count the statements a transition runs while it holds
+    /// the writer lock (Server #1683).
+    #[cfg(test)]
+    _writer_lock: Option<super::sql_counts::WriterLock>,
     #[cfg(test)]
     pub(super) commit_gate: Option<std::sync::Arc<super::commit_handoff_tests::CommitGate>>,
 }
@@ -191,6 +195,8 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
             snapshot,
             history_wakes,
             group: None,
+            #[cfg(test)]
+            _writer_lock: queue_guard.is_some().then(super::sql_counts::WriterLock::held),
             _queue_guard: queue_guard,
             #[cfg(test)]
             commit_gate: None,

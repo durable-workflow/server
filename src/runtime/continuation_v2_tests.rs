@@ -264,6 +264,7 @@ store_methods! {
             assert!(claims >= 1, "the carried claims: {:#?}", entries(counts));
             assert_eq!(counts.count("RELEASE SAVEPOINT dw_poll_claim"), releases(claims));
             assert_eq!(counts.count_prefix("ROLLBACK TO SAVEPOINT"), 0);
+            Self::assert_carriers_admitted_before_lock(counts);
         }
         for counts in [&short, &long] {
             Self::assert_run_snapshot_reads(counts, false);
@@ -272,6 +273,24 @@ store_methods! {
         let differing: Vec<_> = short.iter().filter(|entry| !long.contains(entry))
             .chain(long.iter().filter(|entry| !short.contains(entry))).collect();
         assert!(differing.is_empty(), "the same statements whatever the history length: {differing:#?}");
+    }
+
+    /// Server #1683: a step admits both of its carried polls, the activity
+    /// result's workflow poll and the nested completion's activity poll,
+    /// before it takes the writer lock. It holds the lock across no pool read:
+    /// each admission's draining refusal and fence snapshot are read first.
+    pub(super) fn assert_carriers_admitted_before_lock(counts: &super::sql_counts::Counts) {
+        const DRAINING: &str = "SELECT task_queue,build_id,status FROM workflow_worker_registrations WHERE worker_id=$1 AND namespace=$2";
+        let fence = super::worker_poll_fence::FENCE_ROW;
+        assert_eq!(counts.locked(continuation_v2::CONTINUATION_PROOF_SQL), 1, "the proof runs under the writer lock");
+        assert_eq!(counts.count(DRAINING), 2, "one draining refusal per carried poll");
+        assert_eq!(counts.locked(DRAINING), 0, "no carried poll is admitted under the writer lock");
+        // With the run snapshot off, the claims' fence checks read the same
+        // row inside the transaction.
+        assert_eq!(counts.count(fence) - counts.locked(fence), 2, "one fence snapshot per carried poll, before the lock");
+        if super::run_snapshot::configured() {
+            assert_eq!(counts.locked(fence), 0, "the claims' fence checks use the transaction's registration");
+        }
     }
 
     /// Server #1683: with the run snapshot on, the step reads each run row,
