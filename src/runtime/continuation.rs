@@ -275,7 +275,7 @@ store_methods! {
         };
         // The extension stores a hash and bounded decision/IDs only. Existing
         // activity receipt fields remain readable by an older server.
-        let mut stored_answer = answer.clone();
+        let mut stored_answer = super::carried_polls::without_carried_answers(&answer, &["workflow_poll"]);
         stored_answer.as_object_mut().expect("completion object").remove("workflow_poll");
         if !valid_saved_answer(&stored_answer, task_id, &DB::string(&task, "workflow_run_id")?, &receipt_body["activity_attempt_id"]) {
             return Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, "invalid_continuation_receipt"));
