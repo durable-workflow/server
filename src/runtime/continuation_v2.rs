@@ -511,7 +511,7 @@ store_methods! {
         answer["continuation"] = decision;
         // The receipt keeps the decision, its IDs and the tail range, never
         // the events. The ordinary activity receipt fields stay readable.
-        let mut stored_answer = answer.clone();
+        let mut stored_answer = super::carried_polls::without_carried_answers(&answer, &["workflow_poll", "activity_poll"]);
         let fields = stored_answer.as_object_mut().expect("completion object");
         fields.remove("workflow_poll");
         fields.remove("activity_poll");

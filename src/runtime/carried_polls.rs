@@ -57,12 +57,46 @@ impl Outcome {
             Self::Empty => Some(json!({"leased":false})),
             Self::Leased(mut task) => {
                 if workflow { super::history_pages::compress(&mut task, encoding)?; }
-                let answer = json!({"task":task,"poll_status":"leased",
-                    "server_capabilities":super::store::capabilities(),"protocol_version":super::WORKER_PROTOCOL_VERSION});
+                let answer = leased_answer(task, super::store::capabilities());
                 let answer = if workflow { workflow_answer(answer) } else { super::store::activity_server_time("activity", answer) };
-                Some(json!({"leased":true,"answer":answer}))
+                Some(leased(answer))
             }
         })
+    }
+}
+
+/// `{"task", "poll_status": "leased", "server_capabilities",
+/// "protocol_version"}`, built from the values themselves. `json!` would
+/// serialize a copy of each interpolated value, and a carried answer is built
+/// while its completion holds the writer lock (Server #1683).
+fn leased_answer(task: Value, capabilities: Value) -> Value {
+    let mut answer = serde_json::Map::with_capacity(4);
+    answer.insert("task".into(), task);
+    answer.insert("poll_status".into(), json!("leased"));
+    answer.insert("server_capabilities".into(), capabilities);
+    answer.insert("protocol_version".into(), json!(super::WORKER_PROTOCOL_VERSION));
+    Value::Object(answer)
+}
+
+/// `{"leased": true, "answer": answer}`, without copying `answer`.
+fn leased(answer: Value) -> Value {
+    let mut carried = serde_json::Map::with_capacity(2);
+    carried.insert("leased".into(), Value::Bool(true));
+    carried.insert("answer".into(), answer);
+    Value::Object(carried)
+}
+
+/// A completion's answer for its receipt: a copy without the `dropped`
+/// carried poll answers, which the receipt does not keep. Only their places
+/// are copied, so the caller's removal of each leaves the same field order as
+/// removing it from a full copy.
+pub(super) fn without_carried_answers(answer: &Value, dropped: &[&str]) -> Value {
+    match answer {
+        Value::Object(fields) => Value::Object(fields.iter().map(|(key, value)| {
+            let kept = if dropped.contains(&key.as_str()) { Value::Null } else { value.clone() };
+            (key.clone(), kept)
+        }).collect()),
+        other => other.clone(),
     }
 }
 
@@ -367,6 +401,37 @@ store_methods! {
 
 #[cfg(test)]
 mod tests {
+    /// Server #1683: the moved answers are exactly what `json!` built.
+    #[test]
+    fn carried_answers_match_their_copied_form() {
+        let task = json!({"task_id":"t","history_events":[{"sequence":1,"payload":{"a":[1,2,{"b":null}]}}],"z":1,"a":2});
+        let capabilities = json!({"z_last":true,"nested":{"y":[1,2],"x":"v"},"a_first":1});
+        let built = super::leased_answer(task.clone(), capabilities.clone());
+        let copied = json!({"task":task,"poll_status":"leased","server_capabilities":capabilities,
+            "protocol_version":super::super::WORKER_PROTOCOL_VERSION});
+        assert_eq!(serde_json::to_string(&built).unwrap(), serde_json::to_string(&copied).unwrap());
+        let wrapped = super::leased(built.clone());
+        assert_eq!(serde_json::to_string(&wrapped).unwrap(), serde_json::to_string(&json!({"leased":true,"answer":built})).unwrap());
+        for answer in [
+            json!({"task_id":"t","workflow_poll":{"leased":true},"outcome":"completed","activity_poll":{"x":1},"next_task_id":null}),
+            json!({"workflow_poll":{"leased":true},"a":1,"b":2,"c":3}),
+            json!({"a":1,"b":2,"activity_poll":{"x":1}}),
+            json!({"a":1}),
+        ] {
+            for dropped in [&["workflow_poll", "activity_poll"][..], &["workflow_poll"][..]] {
+                let mut full = answer.clone();
+                let mut kept = super::without_carried_answers(&answer, dropped);
+                for stored in [&mut full, &mut kept] {
+                    let fields = stored.as_object_mut().unwrap();
+                    for key in dropped {
+                        fields.remove(*key);
+                    }
+                }
+                assert_eq!(serde_json::to_string(&kept).unwrap(), serde_json::to_string(&full).unwrap(), "{dropped:?}");
+            }
+        }
+    }
+
     use super::*;
 
     #[test]
