@@ -238,6 +238,10 @@ pub(super) fn not_found(name: &str) -> RuntimeError {
 store_methods! {
     pub(super) async fn delete_namespace(&self, name: &str) -> Result<Value> {
         let name = name.to_ascii_lowercase();
+        // The summaries it deletes and reports are the projected ones; a
+        // projection still pending after the wait finds its run gone and
+        // writes nothing (Server #1683).
+        self.run_summaries_settled().await;
         let mut tx = self.begin().await?;
         // Every row the namespace owns, in one transaction with no batch
         // bound: on MySQL no reply bound cuts it off (Server #1368).
