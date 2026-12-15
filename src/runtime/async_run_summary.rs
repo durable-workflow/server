@@ -23,6 +23,12 @@ use tokio::sync::{Notify, watch};
 const BATCH: usize = 64;
 /// How long a reader on this node waits for a queued projection.
 pub(super) const SETTLE_WAIT: Duration = Duration::from_secs(1);
+/// How long the projector lets queued runs gather before one transaction
+/// projects them. A busy node commits far more often than the projector
+/// needs to: gathering lets one projector commit, and its fsyncs, serve
+/// several transitions instead of competing with each writer's commit. A
+/// reader that settles ends the wait at once.
+const COALESCE: Duration = Duration::from_millis(100);
 /// An idle projector task ends after this; the next commit starts another.
 const IDLE: Duration = Duration::from_secs(5);
 /// The repair sweep's period while the switch is on.
@@ -68,6 +74,8 @@ pub(super) struct RunSummaries<DB: Backend> {
     enabled: bool,
     state: Mutex<State>,
     wake: Notify,
+    /// A settling reader's request to project now, ending [`COALESCE`].
+    kick: Notify,
     /// The newest queue epoch whose projection has finished.
     settled: watch::Sender<u64>,
     /// The projector's pool (the maintenance pool when there is one) and
@@ -96,6 +104,7 @@ impl<DB: Backend> RunSummaries<DB> {
             enabled,
             state: Mutex::default(),
             wake: Notify::new(),
+            kick: Notify::new(),
             settled: watch::channel(0).0,
             worker: OnceLock::new(),
             #[cfg(test)]
@@ -128,6 +137,7 @@ impl<DB: Backend> RunSummaries<DB> {
             }
         };
         let Some(target) = target else { return };
+        self.kick.notify_one();
         let mut settled = self.settled.subscribe();
         let _ = tokio::time::timeout(SETTLE_WAIT, settled.wait_for(|done| *done >= target)).await;
     }
@@ -188,6 +198,13 @@ where
             #[cfg(test)]
             while self.paused.load(std::sync::atomic::Ordering::SeqCst) && !pool.is_closed() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let gathering = {
+                let state = self.state.lock().expect("run summaries");
+                (1..BATCH).contains(&state.queued.len())
+            };
+            if gathering {
+                let _ = tokio::time::timeout(COALESCE, self.kick.notified()).await;
             }
             let batch: Vec<(u64, String)> = {
                 let mut state = self.state.lock().expect("run summaries");

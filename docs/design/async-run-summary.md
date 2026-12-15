@@ -70,7 +70,7 @@ Why this is correct:
 | Repair pass | Uses the summary only to pick candidates, and re-projects inline before it acts, as today. |
 
 **Worst-case staleness:**
-- **Normal operation:** one projector batch after `COMMIT`, a few ms, plus at most one maintenance turn holding the maintenance connection.
+- **Normal operation:** the projector lets queued runs gather for up to 100 ms, then projects them in one transaction, plus at most one maintenance turn holding the maintenance connection. A reader on the committing node ends the gathering at once. Gathering lets one projector commit serve several transitions: on a busy node the projector otherwise commits about once per transition, and each of its commits competes with the writers' commits for the log fsync.
 - **A projector error** (deadlock, failover): the outbox rows stay, and the repair sweep picks them up at its next pass, within 15 s.
 - **A crash:**
   - on a single node, until restart, whose first maintenance tick sweeps everything;

@@ -46,6 +46,9 @@ store_methods! {
         let started = writer.start(json!({"workflow_id":workflow_id,"workflow_type":"snapshot","input":input()}),
             super::memos::initial(json!({"sample":"before"})).unwrap(),None,None).await.unwrap();
         let run_id = started["run_id"].as_str().unwrap();
+        // The writer is another node: with `DW_ASYNC_RUN_SUMMARY` its
+        // projector, not this reader's, holds the start's summary.
+        writer.run_summary_settled(run_id).await;
         let before = self.describe_with(&workflow_id,None,Some(60)).await.unwrap();
         let gate = Arc::new(Gate::default());
         checkouts.store(0,Ordering::Relaxed);
