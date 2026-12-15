@@ -72,7 +72,11 @@ store_methods! {
             tokio::join!(super::sql_counts::measure(read),write)
         }).await.expect("description and concurrent termination must finish");
         let answer = answer.unwrap();
-        assert_eq!(checkouts.load(Ordering::Relaxed),1,"one checkout for the whole description");
+        // With `DW_ASYNC_RUN_SUMMARY` the describe first checks, on its own
+        // checkout and before it takes the description's connection, for
+        // another node's pending projection of the run (Server #1683).
+        let settle = usize::from(!ordinary && self.run_summaries.enabled());
+        assert_eq!(checkouts.load(Ordering::Relaxed),1+settle,"one checkout for the whole description");
         assert_eq!(reads.count(super::run_describe::STARTED_PAYLOAD_SQL),1,"one shared start-payload read");
         assert_eq!(answer["status"],before["status"],"run row was read before the termination");
         if ordinary {

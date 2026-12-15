@@ -318,6 +318,9 @@ where
 
     #[cfg(test)]
     pub(super) async fn qualify_summary_projection_absence(&self, run_id: &str, workflow_id: &str) {
+        // The run's summary as its last transition left it, also when that
+        // transition deferred it (`DW_ASYNC_RUN_SUMMARY`, Server #1683).
+        self.run_summary_settled(run_id).await;
         let delete = "DELETE FROM workflow_run_summaries WHERE id=$1";
         // Retention and unqualified imports keep their previous projection.
         // They must not pass through either the writer or invalid-state delete.
