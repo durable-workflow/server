@@ -158,9 +158,13 @@ def main(argv=None):
     now = dt.datetime.now(dt.timezone.utc)
     tags = hub.tags()
     delete, kept = plan(tags, now, args.recent_days, args.keep_newest, args.keep)
-    print(f"{len(tags)} tags: keep {len(kept)}, delete {len(delete)}")
-    for name in delete:
-        print(f"delete {name}")
+    report = [f"{len(tags)} tags: keep {len(kept)}, delete {len(delete)}"]
+    report += [f"delete {name}" for name in delete]
+    print("\n".join(report))
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as fh:
+            fh.write("```\n" + "\n".join(report)[:60000] + "\n```\n")
     if args.command == "retention-plan":
         return
     if args.confirm != "delete":
