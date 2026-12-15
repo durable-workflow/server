@@ -194,7 +194,9 @@ async fn manual_schedule_preserves_paused_skip_original_authored_run_and_deleted
     assert_eq!(triggered.0, StatusCode::OK, "{}", triggered.1);
     assert_eq!(triggered.1["outcome"], "triggered");
     assert_eq!(triggered.1["schedule_id"], schedule);
-    // The open scheduled run has its run summary, as every run does.
+    // The open scheduled run has its run summary, as every run does. With
+    // `DW_ASYNC_RUN_SUMMARY` the projector writes it just after the commit.
+    summaries_settled(&database).await;
     assert_eq!(
         task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_runs r WHERE NOT EXISTS (SELECT 1 FROM workflow_run_summaries s WHERE s.id=r.id)").await,
         0

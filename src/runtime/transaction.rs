@@ -20,6 +20,8 @@ struct Effects {
     released: bool,
     woken: std::collections::BTreeSet<String>,
     sequences: BTreeMap<String, i64>,
+    /// Runs whose summary the member deferred (`DW_ASYNC_RUN_SUMMARY`).
+    summaries: std::collections::BTreeSet<String>,
 }
 
 impl MemberEffects {
@@ -38,9 +40,16 @@ impl MemberEffects {
         }
     }
 
-    fn record(&self, woken: std::collections::BTreeSet<String>, sequences: BTreeMap<String, i64>) {
+    /// Adds the runs whose summary this member deferred to `summaries`.
+    pub(super) fn merge_summaries_into(&self, summaries: &mut std::collections::BTreeSet<String>) {
+        summaries.extend(self.inner.lock().expect("member effects").summaries.iter().cloned());
+    }
+
+    fn record(&self, woken: std::collections::BTreeSet<String>, sequences: BTreeMap<String, i64>,
+        summaries: impl IntoIterator<Item = String>) {
         let mut effects = self.inner.lock().expect("member effects");
         effects.released = true;
+        effects.summaries.extend(summaries);
         effects.woken.extend(woken);
         for (run_id, sequence) in sequences {
             let newest = effects.sequences.entry(run_id).or_insert(sequence);
@@ -155,6 +164,16 @@ pub(super) struct Transaction<'a, DB: Backend> {
     history_wakes: Option<Arc<super::history_waits::HistoryWakes>>,
     /// A group-commit member hands its wakes to the group (Server #1683).
     group: Option<Arc<MemberEffects>>,
+    /// `DW_ASYNC_RUN_SUMMARY` (Server #1683): the projector this writer's
+    /// changed runs go to after `COMMIT`, in place of the inline projection.
+    summary_projector: Option<Arc<super::async_run_summary::RunSummaries<DB>>>,
+    /// Test builds can turn the projector's version guard off, to show
+    /// that the out-of-order qualification catches a broken guard.
+    #[cfg(test)]
+    pub(super) summary_guard_off: bool,
+    /// Test builds can hold a projection after its reads, before its write.
+    #[cfg(test)]
+    pub(super) summary_gate: Option<std::sync::Arc<super::commit_handoff_tests::CommitGate>>,
     // An implicit failure drops the database transaction before this guard.
     _queue_guard: Option<TransitionPermit>,
     /// Test builds count the statements a transition runs while it holds
@@ -199,12 +218,23 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
             snapshot,
             history_wakes,
             group: None,
+            summary_projector: None,
+            #[cfg(test)]
+            summary_guard_off: false,
+            #[cfg(test)]
+            summary_gate: None,
             #[cfg(test)]
             _writer_lock: queue_guard.is_some().then(super::sql_counts::WriterLock::held),
             _queue_guard: queue_guard,
             #[cfg(test)]
             commit_gate: None,
         }
+    }
+
+    /// Defer this writer's run summaries to `projector` (Server #1683).
+    pub(super) fn deferring_summaries(mut self, projector: Option<Arc<super::async_run_summary::RunSummaries<DB>>>) -> Self {
+        self.summary_projector = projector;
+        self
     }
 
     /// Cache only immutable task tags from an authoritative row this
@@ -276,6 +306,7 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
         let mut member = Transaction::new(child, self.history_budget, self.workflow_turn_enrollment, None, None);
         member.snapshot = super::run_snapshot::Snapshot::new(super::run_snapshot::configured());
         member.group = Some(effects);
+        member.summary_projector = self.summary_projector.clone();
         Ok(member)
     }
 }
@@ -377,6 +408,24 @@ where
         Ok(())
     }
 
+    /// One run's deferred projection (Server #1683): rolled back alone when
+    /// a newer summary version supersedes it.
+    pub(super) async fn summary_savepoint(&mut self) -> Result<()> {
+        Self::control(self, "SAVEPOINT dw_run_summary").await
+    }
+
+    pub(super) async fn rollback_summary_savepoint(&mut self) -> Result<()> {
+        Self::control(self, "ROLLBACK TO SAVEPOINT dw_run_summary").await?;
+        self.release_summary_savepoint().await
+    }
+
+    pub(super) async fn release_summary_savepoint(&mut self) -> Result<()> {
+        if DB::RELEASES_SAVEPOINTS {
+            Self::control(self, "RELEASE SAVEPOINT dw_run_summary").await?;
+        }
+        Ok(())
+    }
+
     /// A fixed transaction-control literal, sent directly: MySQL's
     /// prepared-statement protocol has no savepoint commands. Tests count
     /// them with the prepared statements.
@@ -395,7 +444,17 @@ where
         }
         Store::<DB>::write_local_activities(&mut self).await?;
         let changed_runs = std::mem::take(&mut self.summaries);
+        let deferred = self.summary_projector.take();
         for (run_id, change) in &changed_runs {
+            if deferred.is_some() {
+                // Server #1683: wait order stays with the transition; the
+                // summary becomes one outbox row, projected after COMMIT.
+                // The barrier fast path needs a summary written with the
+                // state it proves, so it is not used.
+                Store::<DB>::order_waits(&mut self, run_id).await?;
+                Store::<DB>::defer_run_summary(&mut self, run_id).await?;
+                continue;
+            }
             if let Some(change) = change
                 && Store::<DB>::project_completed_barrier_member(&mut self, run_id, change).await?
             {
@@ -419,10 +478,21 @@ where
         // whose history grew wakes its readers even if its summary did not
         // change. A group member's commit only released its savepoint, so
         // its wakes wait for the group's commit.
+        let summaries: Vec<String> = match &deferred {
+            Some(_) => changed_runs.keys().cloned().collect(),
+            None => Vec::new(),
+        };
         if let Some(group) = &self.group {
             let woken = changed_runs.into_keys().chain(self.history_sequences.keys().cloned()).collect();
-            group.record(woken, std::mem::take(&mut self.history_sequences));
-        } else if let Some(wakes) = self.history_wakes
+            group.record(woken, std::mem::take(&mut self.history_sequences), summaries);
+            return Ok(());
+        }
+        if let Some(projector) = &deferred
+            && !summaries.is_empty()
+        {
+            projector.enqueue(summaries);
+        }
+        if let Some(wakes) = self.history_wakes
             && (!changed_runs.is_empty() || !self.history_sequences.is_empty())
         {
             let grown = self.history_sequences.keys().filter(|run_id| !changed_runs.contains_key(*run_id));

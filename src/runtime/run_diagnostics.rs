@@ -407,6 +407,7 @@ where
     usize: ColumnIndex<DB::Row>,
 {
     async fn diagnostic_summary(&self, run_id: &str) -> Result<Summary> {
+        self.run_summary_settled(run_id).await;
         let row = Self::query("SELECT status_bucket,wait_kind,wait_reason,liveness_state,liveness_reason,CASE WHEN repair_attention THEN 1 ELSE 0 END AS repair_attention,CASE WHEN task_problem THEN 1 ELSE 0 END AS task_problem,next_task_id,next_task_type,next_task_status,next_task_at,next_task_lease_expires_at,wait_deadline_at,compatibility,connection,queue,open_wait_id,resume_source_kind,resume_source_id FROM workflow_run_summaries WHERE id=$1")
             .bind(run_id).fetch_optional(&self.pool).await?;
         let Some(row) = row else {

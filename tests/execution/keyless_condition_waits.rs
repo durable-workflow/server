@@ -21,6 +21,7 @@ async fn condition_waits_need_neither_a_key_nor_a_fingerprint() {
     let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
     let payload = opened(&history);
     assert!(payload.get("condition_key").is_none() && payload.get("condition_definition_fingerprint").is_none(), "{payload}");
+    summaries_settled(&database).await;
     assert_eq!(task_retry::rows(&database,
         "SELECT COUNT(*) FROM workflow_run_summaries WHERE wait_kind='condition' AND wait_reason='Waiting for condition'").await, 1);
     assert_eq!(task_retry::rows(&database,

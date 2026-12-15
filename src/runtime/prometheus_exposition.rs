@@ -242,6 +242,8 @@ fn runtime_families(
 
 store_methods! {
     pub(crate) async fn prometheus_exposition(&self) -> Result<String> {
+        // Run counts come from the run summaries (Server #1683).
+        self.run_summaries_settled().await;
         let now = now();
         let mut out = Exposition::new(self.namespace.as_ref());
         let queues = self.exposition_queues(now).await?;

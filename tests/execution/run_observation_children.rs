@@ -38,6 +38,13 @@ async fn export(database: &TestDatabase, app: &Router, run: &Value) -> Value {
     summary
 }
 
+/// `export` on `reader` after `writer` committed: with `DW_ASYNC_RUN_SUMMARY`
+/// the writer's node projects the summary, and a read there waits for it.
+async fn export_after(database: &TestDatabase, writer: &Router, reader: &Router, run: &Value) -> Value {
+    observe(writer, run).await;
+    export(database, reader, run).await
+}
+
 #[tokio::test]
 async fn run_observation_children_preserve_identity_through_cold_completion_and_cancellation() {
     let database = TestDatabase::new().await;
@@ -116,7 +123,7 @@ async fn run_observation_children_preserve_identity_through_cold_completion_and_
             finish_task(&app_a, &child, completed()).await
         };
         assert_eq!(resolved.0, StatusCode::OK, "{}", resolved.1);
-        let ready = export(&database, &app_b, &run).await;
+        let ready = export_after(&database, &app_a, &app_b, &run).await;
         assert_eq!(ready["summary_state"], "observed", "{ready}");
         assert_eq!(ready["liveness_state"], "workflow_task_ready");
         assert_eq!(ready["current_waits"]["returned_count"], 0);
@@ -125,7 +132,7 @@ async fn run_observation_children_preserve_identity_through_cold_completion_and_
         assert_eq!(resumed["run_id"], run["run_id"]);
         assert_eq!(resumed["child_workflow_run_id"], child["run_id"]);
         assert_eq!(
-            export(&database, &app_b, &run).await["liveness_state"],
+            export_after(&database, &app_a, &app_b, &run).await["liveness_state"],
             "workflow_task_leased"
         );
         assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_run_waits w JOIN workflow_tasks t ON t.id=w.task_id AND t.workflow_run_id=w.workflow_run_id WHERE w.kind='child' AND w.status IN ('resolved','cancelled') AND w.task_backed=TRUE AND w.task_type='workflow' AND w.task_status=t.status AND t.status='leased'").await, 1);
@@ -135,7 +142,7 @@ async fn run_observation_children_preserve_identity_through_cold_completion_and_
             StatusCode::OK
         );
         assert_eq!(
-            export(&database, &app_b, &run).await["liveness_state"],
+            export_after(&database, &app_a, &app_b, &run).await["liveness_state"],
             "closed"
         );
     }

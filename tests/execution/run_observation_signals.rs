@@ -240,6 +240,7 @@ async fn signals_across_cold_nodes(namespace: &str) {
         }
         let task = claim(&app_b, namespace).await;
         assert_eq!(task["run_id"], run["run_id"]);
+        summaries_settled(&database).await;
         assert_eq!(
             read(&app_a, namespace, &run, "observation").await["liveness_state"],
             "workflow_task_leased"

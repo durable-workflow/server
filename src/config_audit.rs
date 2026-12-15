@@ -658,6 +658,9 @@ pub const NATIVE_HONORED: &[Setting] = &[
     // Server #1683: MySQL and MariaDB group commit, on when `1` or `true`
     // (group_commit.rs). PostgreSQL and SQLite ignore it.
     Setting { name: "DW_MYSQL_GROUP_COMMIT", legacy: None, disposition: Honored },
+    // Server #1683: run summaries projected after the transition commits,
+    // on when `1` or `true` (async_run_summary.rs). SQLite ignores it.
+    Setting { name: "DW_ASYNC_RUN_SUMMARY", legacy: None, disposition: Honored },
     // Server #1477: remote activity failure cause chains (main.rs).
     Setting { name: "DW_ACTIVITY_FAILURE_CAUSES_ENABLED", legacy: None, disposition: Honored },
     // The history budget's warning and fan-out thresholds (history_budget.rs).

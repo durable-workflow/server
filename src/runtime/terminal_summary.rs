@@ -35,6 +35,13 @@ const SUMMARY_INSERT_SQL: &str = summary_projection_sql!("INSERT", "");
 #[derive(Clone, Copy)]
 enum ProjectionMode {
     Current,
+    /// The projector's write after the transition committed (Server #1683,
+    /// `DW_ASYNC_RUN_SUMMARY`): the same row, but no child-summary
+    /// checkpoint is certified. A certificate proves a summary written in
+    /// the transaction of the state it summarizes, which this one is not;
+    /// the summary write's own trigger leaves any older one stale, so the
+    /// barrier fast path fails closed.
+    Deferred,
     #[cfg(test)]
     Reference,
     #[cfg(test)]
@@ -58,6 +65,14 @@ where
         run_id: &str,
     ) -> Result<()> {
         Self::project_run_summary_mode(tx, run_id, ProjectionMode::Current).await
+    }
+
+    /// The projector's recomputation of a deferred summary (Server #1683).
+    pub(super) async fn project_deferred_run_summary(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+    ) -> Result<()> {
+        Self::project_run_summary_mode(tx, run_id, ProjectionMode::Deferred).await
     }
 
     async fn project_run_summary_mode(
@@ -86,7 +101,7 @@ where
         }
         // Test-only predecessors retain their original delete-before-read.
         // Production deletes only a missing/unqualified projection.
-        let upsert = matches!(mode, ProjectionMode::Current);
+        let upsert = matches!(mode, ProjectionMode::Current | ProjectionMode::Deferred);
         if !upsert {
             Self::delete_run_summary(tx, run_id).await?;
         }
@@ -110,7 +125,7 @@ where
             ..
         } = history;
         let census = if closed { None } else { Some(match mode {
-            ProjectionMode::Current => Self::projection_census(tx, run_id).await?,
+            ProjectionMode::Current | ProjectionMode::Deferred => Self::projection_census(tx, run_id).await?,
             #[cfg(test)]
             ProjectionMode::Reference => Self::projection_census_reference(tx, run_id).await?,
             #[cfg(test)]
@@ -182,6 +197,13 @@ where
         let repair_blocked = active
             .as_ref()
             .map_or(Some("run_closed"), |summary| summary.repair_blocked);
+        // Server #1683: a deferred projection's reads are done; the
+        // out-of-order qualification holds it here, before its write.
+        #[cfg(test)]
+        if let Some(gate) = tx.summary_gate.take() {
+            gate.entered.notify_one();
+            gate.resume.notified().await;
+        }
         match mode {
             // Frozen pre-1056 INSERT and active-field UPDATE, paired with the
             // unpruned detail reads. No reference path exists in production.
@@ -227,7 +249,7 @@ where
                 .execute(&mut **tx)
                 .await?;
         }
-        if upsert
+        if matches!(mode, ProjectionMode::Current)
             && import_source.is_none()
             && status == "waiting"
             && active.as_ref().is_some_and(|summary| {
@@ -296,6 +318,9 @@ where
 
     #[cfg(test)]
     pub(super) async fn qualify_summary_projection_absence(&self, run_id: &str, workflow_id: &str) {
+        // The run's summary as its last transition left it, also when that
+        // transition deferred it (`DW_ASYNC_RUN_SUMMARY`, Server #1683).
+        self.run_summary_settled(run_id).await;
         let delete = "DELETE FROM workflow_run_summaries WHERE id=$1";
         // Retention and unqualified imports keep their previous projection.
         // They must not pass through either the writer or invalid-state delete.

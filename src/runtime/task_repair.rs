@@ -104,6 +104,8 @@ where
         context: Value,
         codec: Arc<Semaphore>,
     ) -> Result<(StatusCode, Value)> {
+        // Repair follows the run summary (Server #1683).
+        self.run_summaries_settled().await;
         let (status, mut response) = self.repair_run(workflow_id, requested_run_id, body, context, codec).await?;
         // `ServerWorkflowControlPlane::withDefinitionRouting`: the route of the
         // repaired run's next ready task.

@@ -210,6 +210,8 @@ fn add(entry: &mut Map<String, Value>, field: &str, amount: i64) {
 
 store_methods! {
     pub(crate) async fn prometheus_metrics(&self) -> Result<Value> {
+        // The workflow series come from the run summaries (Server #1683).
+        self.run_summaries_settled().await;
         let now = now();
         let workflows = self.workflow_series().await?;
         let activities = self.activity_series().await?;

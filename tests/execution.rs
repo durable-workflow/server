@@ -767,6 +767,45 @@ async fn turn_inputs(database: &TestDatabase) -> Vec<(String, String)> {
 
 /// Every table of the test database, by name, with its row count.
 ///
+/// Whether this run of the suite defers run summaries (Server #1683).
+pub(crate) fn async_run_summary() -> bool {
+    std::env::var("DW_ASYNC_RUN_SUMMARY")
+        .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
+
+/// With `DW_ASYNC_RUN_SUMMARY` every node projects run summaries just after
+/// its commits. Wait, at most 2 s, until no node has a projection pending:
+/// the projector deletes a run's outbox rows in the transaction that writes
+/// its summary. A database without the outbox (SQLite ignores the setting;
+/// an upgrade source has no Native schema) has nothing to wait for.
+pub(crate) async fn summaries_settled(database: &TestDatabase) {
+    if !async_run_summary() {
+        return;
+    }
+    const PENDING: &str = "SELECT COUNT(*) FROM dw_run_summary_outbox";
+    for _ in 0..40 {
+        let pending: Option<i64> = match database {
+            TestDatabase::Sqlite(_) => return,
+            TestDatabase::Postgres { options, .. } => {
+                let pool = sqlx::postgres::PgPoolOptions::new().connect_with(options.as_ref().clone()).await.unwrap();
+                let pending = sqlx::query_scalar(PENDING).fetch_one(&pool).await.ok();
+                pool.close().await;
+                pending
+            }
+            TestDatabase::MySql { options, .. } => {
+                let pool = sqlx::mysql::MySqlPoolOptions::new().connect_with(options.as_ref().clone()).await.unwrap();
+                let pending = sqlx::query_scalar(PENDING).fetch_one(&pool).await.ok();
+                pool.close().await;
+                pending
+            }
+        };
+        if !pending.is_some_and(|count| count > 0) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 /// Base tables only, as SQLite's `type='table'` already lists. A view stores
 /// no rows of its own. The MySQL schema's one view, `dw_child_summary_catalog`,
 /// always returns the single row of its catalog function, and counting it ran
@@ -783,6 +822,9 @@ async fn table_counts(database: &TestDatabase) -> Vec<(String, i64)> {
     if tables.is_empty() {
         return Vec::new();
     }
+    // Count once the summary projector is idle, so a snapshot is not taken
+    // halfway through its work.
+    summaries_settled(database).await;
     // One statement on one connection. A connection per table made each
     // sweep take seconds on PostgreSQL, long enough for tests that sweep
     // between a claim and its completion to outlast their leases.
@@ -1129,6 +1171,9 @@ impl TestDatabase {
     }
 
     async fn execute(&self, statement: impl sqlx::SqlSafeStr) {
+        // A test's direct write lands after the projections of what it did
+        // before, as it did when summaries were projected at commit.
+        summaries_settled(self).await;
         match self {
             Self::Sqlite(dir) => {
                 let pool = sqlx::SqlitePool::connect(&format!(

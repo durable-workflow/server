@@ -309,7 +309,11 @@ store_methods! {
             "SELECT capabilities,capability_manifest,build_id,sdk_version,process_metrics FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2"] {
             assert_eq!(counts.count(narrow), 0, "{narrow}: {all:#?}");
         }
-        assert_eq!(counts.count(super::run_snapshot::RUN_ROW_SQL), RUN_ROWS, "{all:#?}");
+        // With `DW_ASYNC_RUN_SUMMARY` the commit writes an outbox row, and
+        // the run row the projection reads moves to the projector.
+        let deferred = DB::ASYNC_SUMMARY_BEGIN.is_some() && super::async_run_summary::requested();
+        assert_eq!(counts.count(super::run_snapshot::RUN_ROW_SQL), RUN_ROWS - usize::from(deferred), "{all:#?}");
+        assert_eq!(counts.count(super::async_run_summary::OUTBOX_INSERT), usize::from(deferred), "{all:#?}");
         assert_eq!(counts.count(super::worker_poll_fence::FENCE_REGISTRATION), REGISTRATIONS, "{all:#?}");
         let probes = counts.count_prefix("SELECT 1 FROM dw_sdk_behavior_flag_activations");
         assert_eq!(probes, if replay { 1 } else { 0 }, "{all:#?}");

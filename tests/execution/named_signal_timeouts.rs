@@ -106,6 +106,7 @@ async fn expiry(seconds: i64) {
     assert_eq!(resumed["resume_source_id"], scheduled["timer_id"]);
     assert_eq!(resumed["timer_id"], scheduled["timer_id"]);
     assert_eq!(resumed["timer_kind"], "signal_timeout");
+    summaries_settled(&database).await;
     let observed = capture(&database, &app_b, namespace, &run).await;
     assert_eq!(observed["summary_state"], "observed", "{observed}");
     assert_eq!(observed["liveness_state"], "workflow_task_leased");

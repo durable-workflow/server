@@ -31,6 +31,9 @@ mod avro_json_workflow_egress;
 #[cfg(test)]
 mod avro_json_activity_poll_tests;
 mod active_summary;
+mod async_run_summary;
+#[cfg(test)]
+mod async_run_summary_tests;
 mod activity_cancellation_ack;
 mod activity_completion_uploads;
 mod activity_deadlines;
