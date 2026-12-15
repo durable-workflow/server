@@ -127,11 +127,13 @@ async fn run_cancellation_cleanup_records_a_local_activity_and_closes_cancelled(
 
 /// The cleanup deadline fences a local activity as it fences every other
 /// cleanup command: the claim's lease ends at the deadline, and a report
-/// that arrives after it is not recorded.
+/// that arrives after it is not recorded, whether or not the deadline has
+/// already closed the run.
 #[tokio::test]
 async fn a_local_activity_after_the_cleanup_deadline_is_not_recorded() {
     let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
     register(&app, "late-cleanup").await;
     let run = start(&app, "local-cleanup-late").await;
     let first = claim(&app, "late-cleanup").await;
@@ -150,10 +152,11 @@ async fn a_local_activity_after_the_cleanup_deadline_is_not_recorded() {
     }
     let (status, body) = complete(&app, &resumed, json!([cleanup("cleanup.late"), done()])).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert!(matches!(body["reason"].as_str(), Some("lease_expired" | "cancellation_deadline_expired")), "{body}");
+    assert!(matches!(body["reason"].as_str(), Some("lease_expired" | "cancellation_deadline_expired" | "run_closed")), "{body}");
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     assert!(local_events(&history).is_empty(), "{history}");
     assert!(!types(&history).contains(&"WorkflowCompleted".to_owned()), "{history}");
+    runtime.close().await;
     database.remove().await;
 }
 
@@ -163,7 +166,8 @@ async fn a_local_activity_after_the_cleanup_deadline_is_not_recorded() {
 #[tokio::test]
 async fn scope_cancellation_cleanup_records_a_local_activity_before_root_cleanup() {
     let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
     register(&app, "scope-cleanup").await;
     let run = start(&app, "local-cleanup-scope").await;
     let first = claim(&app, "scope-cleanup").await;
@@ -212,5 +216,6 @@ async fn scope_cancellation_cleanup_records_a_local_activity_before_root_cleanup
         "CancellationScopeDelivered" | "ActivityCompleted" | "TimerScheduled" | "CooperativeCancellationDelivered" | "WorkflowCancelled")).collect();
     assert_eq!(order, ["TimerScheduled", "CancellationScopeDelivered", "ActivityCompleted", "TimerScheduled",
         "CooperativeCancellationDelivered", "ActivityCompleted", "WorkflowCancelled"], "{history}");
+    runtime.close().await;
     database.remove().await;
 }
