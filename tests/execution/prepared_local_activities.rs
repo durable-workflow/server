@@ -476,3 +476,41 @@ async fn a_retry_past_the_total_timeout_records_it() {
         assert!(expired["event_id"].is_string(), "{expired}");
     }
 }
+
+/// An accepted run cancellation fences the running prepared attempt: control
+/// records `ActivityCancelled` under the request once, and later control,
+/// outcome and recovery answer from it. The hosting claim stays leased.
+#[tokio::test]
+async fn run_cancellation_fences_the_prepared_attempt_once_and_keeps_the_claim() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "fenced-worker", json!(["cooperative_cancellation", PREPARED])).await;
+    let run = start(&app, "prepared-cancel").await;
+    let task = claim(&app, "fenced-worker").await;
+    let (_, prepared) = prepare(&app, &task, 1, "first", descriptor(json!({"start_to_close_timeout":60}))).await;
+    let attempt = prepared["activity_attempt_id"].clone();
+    let (status, requested) = request(&app, "POST", "/api/workflows/prepared-cancel/request-cancellation", json!({})).await;
+    assert!(status.is_success(), "{requested}");
+
+    let (status, fenced) = operate(&app, &task, &attempt, "control", json!({"renew_lease":true})).await;
+    assert_eq!((status, fenced["reason"].clone(), fenced["fenced"].clone(), fenced["stop_required"].clone()),
+        (StatusCode::CONFLICT, json!("cancellation_requested"), json!(true), json!(true)), "{fenced}");
+    let event = fenced["cancellation_history_event_id"].clone();
+    assert!(event.is_string(), "{fenced}");
+    assert!(fenced["cancellation_request"]["request_id"].is_string(), "{fenced}");
+    assert_eq!(fenced["task_status"], "leased", "{fenced}");
+
+    let (_, again) = operate(&app, &task, &attempt, "control", json!({})).await;
+    assert_eq!((again["fenced"].clone(), again["cancellation_history_event_id"].clone()), (json!(true), event.clone()), "{again}");
+    let (status, outcome) = operate(&app, &task, &attempt, "outcome", json!({"report":{"outcome":"completed","result":envelope(Payload::Long(4))}})).await;
+    assert_eq!((status, outcome["reason"].clone(), outcome["fenced"].clone(), outcome["cancellation_history_event_id"].clone()),
+        (StatusCode::CONFLICT, json!("cancellation_requested"), json!(true), event.clone()), "{outcome}");
+    let (status, recovered) = recover(&app, &task, 1, descriptor(json!({"start_to_close_timeout":60}))).await;
+    assert_eq!((status, recovered["fenced"].clone(), recovered["cancellation_history_event_id"].clone()),
+        (StatusCode::CONFLICT, json!(true), event), "{recovered}");
+
+    let types = history_types(&run_history(&app, &run["workflow_id"], &run["run_id"]).await);
+    assert_eq!(types.iter().filter(|kind| *kind == "ActivityCancelled").count(), 1, "{types:?}");
+    let (status, finished) = finish_task(&app, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Long(1))}])).await;
+    assert_ne!(status, StatusCode::NOT_FOUND, "{finished}");
+}

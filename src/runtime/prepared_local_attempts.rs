@@ -514,7 +514,7 @@ store_methods! {
             self.prepare_in(&mut tx, &task, &claim, &owner, task_attempt, sequence, &worker_attempt_id, raw).await?
         };
         // A refusal that recorded an event (`expirePortableRetry`) keeps it.
-        if answer["prepared"] == true || answer["recovered"] == true || answer.get("event_id").is_some() {
+        if answer["prepared"] == true || answer["recovered"] == true || answer.get("event_id").is_some() || answer["fenced"] == true {
             tx.commit().await?;
             self.wake.notify_waiters();
         } else {
@@ -962,10 +962,17 @@ store_methods! {
         {
             return refusal("local_activity_preparation_mismatch");
         }
-        // Accepted cancellation fences recovery with the cancellation phases
-        // of Server #1827; until then it refuses.
+        // Accepted cancellation fences the attempt at once, without waiting
+        // for its lease to lapse; the new claim stays intact.
         if DB::optional_string(&run, "cancellation_request_command_id")?.is_some() {
-            return refusal("cancellation_requested");
+            let (_, event) = match Self::cancellation_fence(tx, &run, &execution_row, &attempt_id).await? {
+                Ok(fence) => fence,
+                Err(reason) => return refusal(reason),
+            };
+            let mut fenced = refused_recovery("cancellation_requested");
+            fenced["fenced"] = json!(true);
+            fenced["cancellation_history_event_id"] = json!(event);
+            return Ok(fenced);
         }
         if super::run_observation_store::terminal(&DB::string(&run, "status")?) {
             return refusal("run_closed");
@@ -1376,7 +1383,7 @@ store_methods! {
             }
         };
         let wrote = answer["recorded"] == true && answer["duplicate"] == false
-            || answer["renewed"] == true || answer["heartbeat_recorded"] == true;
+            || answer["renewed"] == true || answer["heartbeat_recorded"] == true || answer["fenced"] == true;
         if wrote {
             tx.commit().await?;
             self.wake.notify_waiters();
@@ -1448,18 +1455,40 @@ store_methods! {
             run_status: json!(DB::string(&run, "status")?),
             task_status: json!(DB::string(&task, "status")?),
         };
-        if Self::original_start(tx, &run_id, &rows.execution, &rows.attempt, owner, task_attempt).await?.is_none() {
+        let Some((started_sequence, _)) = Self::original_start(tx, &run_id, &rows.execution, &rows.attempt, owner, task_attempt).await? else {
             return Ok(control_response(Some("local_activity_preparation_mismatch"), None, false));
-        }
+        };
         let reply = |reason: &str, rows: &DB_ROWS| control_response(Some(reason), Some((rows, task_attempt)), false);
         if rows.execution["current_attempt_id"] != json!(attempt_id) || rows.execution["attempt_count"] != rows.attempt["attempt_number"] {
             return Ok(reply("stale_activity_attempt", &rows));
         }
         let at = now();
-        // Run cancellation fencing and its cleanup authority arrive with the
-        // cancellation phase of Server #1827.
+        // Cleanup authority arrives with the cleanup slice of Server #1827;
+        // until then every accepted run cancellation fences.
         if DB::optional_string(&run, "cancellation_request_command_id")?.is_some() {
-            return Ok(reply("cancellation_requested", &rows));
+            let requested = Self::query("SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND workflow_command_id=$2 AND event_type='CooperativeCancellationRequested' ORDER BY sequence LIMIT 1")
+                .bind(&run_id).bind(DB::optional_string(&run, "cancellation_request_command_id")?.as_deref())
+                .fetch_optional(&mut **tx).await?;
+            let Some(requested) = requested else {
+                return Ok(reply("cancellation_context_not_recorded", &rows));
+            };
+            if started_sequence >= DB::number(&requested, "sequence")? {
+                return Ok(reply("local_activity_preparation_mismatch", &rows));
+            }
+            let (context, event) = match Self::cancellation_fence(tx, &run, &execution_row, attempt_id).await? {
+                Ok(fence) => fence,
+                Err(reason) => return Ok(reply(reason, &rows)),
+            };
+            if context["request_id"] != json!(DB::optional_string(&run, "cancellation_request_command_id")?) {
+                return Ok(reply("cancellation_context_not_recorded", &rows));
+            }
+            let deadline = context["cleanup_deadline_at"].as_str().and_then(|text| DateTime::parse_from_rfc3339(text).ok());
+            let expired = deadline.is_some_and(|deadline| at >= deadline.with_timezone(&Utc));
+            let mut fenced = reply(if expired { "cancellation_deadline_expired" } else { "cancellation_requested" }, &rows);
+            fenced["cancellation_request"] = context;
+            fenced["fenced"] = json!(event.is_some());
+            fenced["cancellation_history_event_id"] = json!(event);
+            return Ok(fenced);
         }
         if super::run_observation_store::terminal(&DB::string(&run, "status")?) {
             return Ok(reply("run_closed", &rows));
@@ -1587,8 +1616,17 @@ store_methods! {
             return refusal("stale_activity_attempt");
         }
         let at = now();
+        // The original owner may fence its own running attempt after a
+        // takeover; that grants no result authority.
         if DB::optional_string(&run, "cancellation_request_command_id")?.is_some() {
-            return refusal("cancellation_requested");
+            let (_, event) = match Self::cancellation_fence(tx, &run, &execution_row, attempt_id).await? {
+                Ok(fence) => fence,
+                Err(reason) => return refusal(reason),
+            };
+            let mut fenced = refused_outcome("cancellation_requested", attempt_id);
+            fenced["fenced"] = json!(true);
+            fenced["cancellation_history_event_id"] = json!(event);
+            return Ok(fenced);
         }
         if attempt["status"] != "running" || execution["status"] != "running" {
             return refusal("stale_activity_attempt");
@@ -1736,6 +1774,45 @@ store_methods! {
         Self::append(tx, &run_id, event_type, payload, Some(&task_id), None).await?;
         tx.summary_changed(&run_id);
         self.recorded_outcome(tx, &run_id, attempt_id).await
+    }
+
+    /// The fence of an accepted run cancellation
+    /// (`PortableLocalActivityControl`, `recordPortableOutcomeForContract`,
+    /// `recoverForContract`): `ActivityCancelled` for this attempt under the
+    /// request, recorded once while the attempt still runs. The hosting claim
+    /// stays. Returns the request's recorded context and the event, or the
+    /// refusal when the attempt already ended unfenced.
+    async fn cancellation_fence(tx: &mut Transaction<'_, DB>, run: &DB::Row, execution_row: &DB::Row, attempt_id: &str)
+        -> Result<std::result::Result<(Value, Option<String>), &'static str>>
+    {
+        let run_id = DB::string(run, "id")?;
+        let request_id = DB::optional_string(run, "cancellation_request_command_id")?.unwrap_or_default();
+        let context = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND workflow_command_id=$2 AND event_type='CooperativeCancellationRequested' ORDER BY sequence LIMIT 1")
+            .bind(&run_id).bind(&request_id).fetch_optional(&mut **tx).await?
+            .map(|row| DB::document_row(&row, "payload")).transpose()?
+            .map(|payload| payload["cancellation"].clone())
+            .unwrap_or(Value::Null);
+        if let Some(event) = Self::cancelled_event(tx, &run_id, &request_id, attempt_id).await? {
+            return Ok(Ok((context, Some(event))));
+        }
+        let attempt_status = Self::query("SELECT status FROM activity_attempts WHERE id=$1").bind(attempt_id).fetch_one(&mut **tx).await?;
+        if DB::string(execution_row, "status")? != "running" || DB::string(&attempt_status, "status")? != "running" {
+            return Ok(Err("stale_activity_attempt"));
+        }
+        Self::deliver_activity_cancellation(tx, &run_id, &request_id, DB::number(execution_row, "sequence")?, now()).await?;
+        Ok(Ok((context, Self::cancelled_event(tx, &run_id, &request_id, attempt_id).await?)))
+    }
+
+    /// This attempt's `ActivityCancelled` under the request.
+    async fn cancelled_event(tx: &mut Transaction<'_, DB>, run_id: &str, request_id: &str, attempt_id: &str) -> Result<Option<String>> {
+        for row in Self::query("SELECT id,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ActivityCancelled' AND workflow_command_id=$2 ORDER BY sequence")
+            .bind(run_id).bind(request_id).fetch_all(&mut **tx).await?
+        {
+            if DB::document_row(&row, "payload")?["activity_attempt_id"] == json!(attempt_id) {
+                return Ok(Some(DB::string(&row, "id")?));
+            }
+        }
+        Ok(None)
     }
 
     /// The receipt of the outcome just recorded.
