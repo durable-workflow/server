@@ -55,7 +55,8 @@ const WRITES: &[Write] = &[
         file: "runtime/store.rs",
         statement: "UPDATE workflow_history_events SET payload=$1 WHERE id=$2",
         keeps_invariant: "The worker-terminal attribution rewrites only the payload of the terminal event this \
-            completion recorded, in the same transaction, before it commits or answers.",
+            completion recorded, in the same transaction, before it commits or answers. The run is closed, and a \
+            closed run's summary projection always reads its history in full, never a cached fold.",
     },
     Write {
         file: "runtime/local_activities.rs",
@@ -78,7 +79,7 @@ const WRITES: &[Write] = &[
         file: "runtime/retention.rs",
         statement: "DELETE FROM workflow_history_events WHERE workflow_run_id=$1",
         keeps_invariant: "Deletes a run's whole history only after checking, in the same transaction, that the \
-            run is closed. A closed run takes no continuation.",
+            run is closed. A closed run takes no continuation and never resumes a cached summary fold.",
     },
     Write {
         file: "runtime/workflow_turns.rs",

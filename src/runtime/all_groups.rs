@@ -357,7 +357,8 @@ where
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
+#[cfg_attr(debug_assertions, derive(PartialEq, Debug))]
 pub(super) struct AllHistory {
     groups: BTreeMap<String, Group>,
 }
@@ -380,6 +381,8 @@ pub(super) struct CancellationSibling {
     pub(super) identity: String,
 }
 
+#[derive(Clone)]
+#[cfg_attr(debug_assertions, derive(PartialEq, Debug))]
 struct Group {
     size: usize,
     indices: BTreeSet<usize>,
@@ -389,6 +392,8 @@ struct Group {
     failed: bool,
 }
 
+#[derive(Clone)]
+#[cfg_attr(debug_assertions, derive(PartialEq, Debug))]
 struct Member {
     metadata: Value,
     kind: &'static str,
