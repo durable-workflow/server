@@ -162,6 +162,8 @@ mod stale_claim_refusal_order;
 mod cancellation_turn_repair;
 #[path = "execution/scope_checkpoints.rs"]
 mod scope_checkpoints;
+#[path = "execution/prepared_local_activities.rs"]
+mod prepared_local_activities;
 #[path = "execution/scope_execution.rs"]
 mod scope_execution;
 #[path = "execution/sdk_behavior_flags.rs"]
