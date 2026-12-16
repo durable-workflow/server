@@ -161,4 +161,9 @@ async fn a_delivered_scope_admits_prepared_local_cleanup_under_the_run_request()
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     let started = events_of(&history, "ActivityStarted");
     assert_eq!(started[0]["payload"]["local_preparation"]["cancellation_cleanup"]["scope_id"], scope, "{history}");
+    // Replay reads the cleanup's authored scope and its preparation on the
+    // scheduled event.
+    let scheduled = events_of(&history, "ActivityScheduled");
+    assert_eq!((scheduled[0]["payload"]["activity"]["cancellation_scope_id"].clone(),
+        scheduled[0]["payload"]["local_preparation"]["cancellation_cleanup"]["scope_id"].clone()), (scope.clone(), scope.clone()), "{history}");
 }

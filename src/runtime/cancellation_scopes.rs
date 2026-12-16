@@ -578,6 +578,17 @@ fn activity_members(events: &[Event], scope_id: &str) -> Result<Vec<Value>> {
         if id.is_empty() || activity["id"] != id || sequence < 1 || !ids.insert(id.to_owned()) || !sequences.insert(sequence) {
             return Err(no("cancellation_scope_activity_history_invalid"));
         }
+        // `PortableLocalActivityCleanup::isScopedScheduled`: cleanup run
+        // inside a delivered scope is not one of its members.
+        let stored = &payload["local_preparation"]["cancellation_cleanup"];
+        if stored.get("scope_id").is_some() {
+            let delivered = events.iter().find(|delivery| delivery.kind == "CancellationScopeDelivered"
+                && stored["delivery_history_event_id"] == delivery.id.as_str());
+            if payload["local_activity"] != true || delivered.is_none_or(|delivery| delivery.sequence >= event.sequence) {
+                return Err(no("cancellation_scope_cleanup_history_invalid"));
+            }
+            continue;
+        }
         let hash = descriptor_hash(
             &[json!(scope_id), json!(event.id), activity.get("cancellation_policy").cloned().unwrap_or(json!("try_cancel")),
                 payload.get("local_activity").cloned().unwrap_or(json!(false)), payload.get("execution_mode").cloned().unwrap_or(Value::Null),

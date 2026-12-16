@@ -749,6 +749,10 @@ store_methods! {
         if let Some(policy) = &descriptor.cancellation_policy {
             options["cancellation_policy"] = json!(policy);
         }
+        // Scoped cleanup keeps its authored scope, as replay reads it.
+        if let Some(scope) = descriptor.cancellation_scope_id.as_deref().filter(|scope| *scope != super::cancellation_scopes::ROOT) {
+            options["cancellation_scope_id"] = json!(scope);
+        }
         // Cleanup runs no later than its request's cleanup deadline.
         if let Some(cleanup) = cleanup {
             let deadline = snapshot_deadline(cleanup);
@@ -781,6 +785,10 @@ store_methods! {
             "worker_attempt_id": worker_attempt_id,
             "workflow_task_attempt": task_attempt,
         });
+        // The preparation PHP records on both events, cleanup included.
+        if let Some(cleanup) = cleanup {
+            payload["local_preparation"]["cancellation_cleanup"] = cleanup.clone();
+        }
         Self::append(tx, &run_id, "ActivityScheduled", payload, Some(task_id), None).await?;
         tx.summary_changed(&run_id);
         Ok(execution_id)
