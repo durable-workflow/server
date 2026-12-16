@@ -244,7 +244,9 @@ def refusalName : Refusal → String
 
 def expectation : Outcome → List String
   | .registered _ => [field "expect" (jsonString "registered")]
-  | .delivered attempt _ => [field "expect" (jsonString "delivered"), field "attempt" (toString attempt)]
+  | .delivered attempt _ provisional =>
+    [field "expect" (jsonString "delivered"), field "attempt" (toString attempt),
+     field "provisional" (if provisional then "true" else "false")]
   | .accepted => [field "expect" (jsonString "accepted")]
   | .refused r => [field "expect" (jsonString "refused"), field "model_reason" (jsonString (refusalName r))]
 

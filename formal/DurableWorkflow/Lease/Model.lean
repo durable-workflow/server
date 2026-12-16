@@ -80,6 +80,10 @@ structure Task where
   avroJsonPayload : Bool
   /-- An activity whose cancellation policy is abandon. -/
   abandon : Bool := false
+  /-- Whether an activity execution has left `pending` for `running` (`started_at`
+  recorded). `release_replaced_activity_leases` leaves this set, while retryable
+  failures and expired-lease repair return the execution to `pending`. -/
+  started : Bool := false
   deriving DecidableEq, Repr
 
 structure Worker where
@@ -149,7 +153,7 @@ inductive Encoding where
 
 inductive Outcome where
   | registered (token : Nat)
-  | delivered (attempt : Nat) (encoding : Encoding)
+  | delivered (attempt : Nat) (encoding : Encoding) (provisional : Bool := false)
   | accepted
   | refused (reason : Refusal)
   deriving DecidableEq, Repr
@@ -200,8 +204,8 @@ def claimable (s : State) (t : Task) : Bool :=
   | .leased l => t.kind == .workflow && s.clock ≥ l.expires
   | _ => false
 
-def settle (s : State) (c : Claim) (t : Task) (next : Status) : State × Outcome :=
-  ({ s with tasks := (update s.tasks c.task { t with status := next }),
+def settle (s : State) (c : Claim) (t : Task) (next : Status) (started : Bool := t.started) : State × Outcome :=
+  ({ s with tasks := (update s.tasks c.task { t with status := next, started := started }),
             settled := s.settled ++ [(c.task, c.attempt)] }, .accepted)
 
 /-- One serialized transition. A refusal leaves the state unchanged. -/
@@ -221,25 +225,29 @@ def step (s : State) : Op → State × Outcome
       else if worker.strictAvroJson && !t.avroJsonPayload then (s, .refused .payloadNotAvroJson)
       else
         let l : Lease := ⟨w, t.attempt + 1, s.clock + s.ttl⟩
-        let status := if admission && t.kind == .activity then Status.provisional l else .leased l
-        ({ s with tasks := (update s.tasks k { t with attempt := t.attempt + 1, status := status }) },
-         .delivered (t.attempt + 1) (encodingFor worker))
+        let provisional := admission && t.kind == .activity && s.run == .open && !t.started
+        let status := if provisional then Status.provisional l else .leased l
+        let started := if provisional then t.started else true
+        ({ s with tasks := (update s.tasks k { t with attempt := t.attempt + 1, status := status, started := started }) },
+         .delivered (t.attempt + 1) (encodingFor worker) provisional)
   | .admit c =>
     match s.tasks c.task with
     | none => (s, .refused .taskNotFound)
     | some t =>
-      match t.status with
+      if s.run != .open then (s, .refused .runClosed)
+      else match t.status with
       | .provisional l =>
         match authorize s c t l with
         | some r => (s, .refused r)
         | none => ({ s with tasks := (update s.tasks c.task
-                      { t with status := .leased ⟨l.owner, l.attempt, s.clock + s.ttl⟩ }) }, .accepted)
+                      { t with status := .leased ⟨l.owner, l.attempt, s.clock + s.ttl⟩, started := true }) }, .accepted)
       | _ => (s, .refused .notProvisional)
   | .release c =>
     match s.tasks c.task with
     | none => (s, .refused .taskNotFound)
     | some t =>
-      match t.status with
+      if s.run != .open then (s, .refused .runClosed)
+      else match t.status with
       | .provisional l =>
         match authorize s c t l with
         | some r => (s, .refused r)
@@ -274,7 +282,7 @@ def step (s : State) : Op → State × Outcome
       | .leased l =>
         match authorize s c t l with
         | some r => (s, .refused r)
-        | none => settle s c t (if retry then .ready else .closed)
+        | none => settle s c t (if retry then .ready else .closed) (if retry then false else t.started)
       | _ => (s, .refused .notLeased)
   | .advance n => ({ s with clock := s.clock + n }, .accepted)
   | .expire k =>
@@ -283,7 +291,7 @@ def step (s : State) : Op → State × Outcome
     | some t =>
       match t.status.lease? with
       | some l =>
-        if s.clock ≥ l.expires then ({ s with tasks := (update s.tasks k { t with status := .ready }) }, .accepted)
+        if s.clock ≥ l.expires then ({ s with tasks := (update s.tasks k { t with status := .ready, started := false }) }, .accepted)
         else (s, .refused .notExpired)
       | none => (s, .refused .notLeased)
   | .closeRun to =>

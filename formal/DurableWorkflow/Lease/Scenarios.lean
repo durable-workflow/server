@@ -62,7 +62,7 @@ def initialState (kind : Kind) (abandon : Bool := false) : State where
   ttl := scenarioTtl
   nextToken := 1
   workers := fun _ => none
-  tasks := fun k => if k = taskId then some ⟨kind, 0, .ready, true, abandon⟩ else none
+  tasks := fun k => if k = taskId then some ⟨kind, 0, .ready, true, abandon, false⟩ else none
   settled := []
 
 /-- Generator bookkeeping: worker names and each registration's token. -/
@@ -241,6 +241,20 @@ def scenarios : List Scenario := [
     act .heartbeat "a" ("a", 1) 1,
     act .complete "a" ("a", 1) 1,
     act .complete "a" ("a", 1) 1], true⟩,
+  ⟨"activity-abandoned-poll-after-cooperative-cancel-skips-provisional", .activity, [
+    register "a", cancelRunCooperatively, poll "a" true,
+    act .heartbeat "a" ("a", 1) 1,
+    act .complete "a" ("a", 1) 1], true⟩,
+  ⟨"activity-reregistration-after-lease-skips-provisional", .activity, [
+    register "a", register "b", poll "a" true,
+    act .admit "a" ("a", 1) 1,
+    register "a",
+    poll "b" true,
+    act .complete "b" ("b", 1) 2], false⟩,
+  ⟨"activity-abandoned-provisional-refused-after-cooperative-cancel", .activity, [
+    register "a", poll "a" true, cancelRunCooperatively,
+    act .admit "a" ("a", 1) 1,
+    act .release "a" ("a", 1) 1], true⟩,
   ⟨"activity-abandoned-refused-after-terminate", .activity, [
     register "a", poll "a", terminateRun,
     act .heartbeat "a" ("a", 1) 1,

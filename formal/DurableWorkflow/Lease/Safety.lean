@@ -80,18 +80,19 @@ theorem claim_passes {s : State} {op : Op} {c : Claim} (hc : op.claim? = some c)
     cases ht : s.tasks c'.task with
     | none => simp [step, ht, Outcome.isRefused] at hok
     | some t =>
+      try (by_cases hopen : (s.run != .open) = true; · simp [step, ht, hopen, Outcome.isRefused] at hok)
       cases hst : t.status with
-      | ready => simp [step, ht, hst, Outcome.isRefused] at hok
-      | closed => simp [step, ht, hst, Outcome.isRefused] at hok
+      | ready => simp_all [step, Outcome.isRefused]
+      | closed => simp_all [step, Outcome.isRefused]
       | provisional l =>
         cases ha : authorize s c' t l with
-        | some r => simp [step, ht, hst, ha, Outcome.isRefused] at hok
+        | some r => simp_all [step, Outcome.isRefused]
         | none =>
           refine ⟨t, l, rfl, ha, fun hs => ?_, by simp [hst, Status.lease?]⟩
-          simp [step, ht, hst, Outcome.isRefused, Op.settlesOrRenews?] at hok hs
+          simp_all [step, Outcome.isRefused, Op.settlesOrRenews?]
       | leased l =>
         cases ha : authorize s c' t l with
-        | some r => simp [step, ht, hst, ha, Outcome.isRefused] at hok
+        | some r => simp_all [step, Outcome.isRefused]
         | none => exact ⟨t, l, rfl, ha, fun _ => hst, by simp [hst, Status.lease?]⟩
 
 /-- **Only the current holder acts.** -/
@@ -131,7 +132,15 @@ theorem refusal_changes_nothing {s : State} {op : Op} (h : (step s op).2.isRefus
     rename_i t
     cases hl : t.status.lease? <;> simp_all
     split <;> simp_all [Outcome.isRefused]
-  | admit c | release c | heartbeat c | complete c | fail c =>
+  | admit c | release c =>
+    simp only [step] at h ⊢
+    cases ht : s.tasks c.task <;> simp_all
+    rename_i t
+    split <;> simp_all
+    cases hst : t.status with
+    | provisional l => cases ha : authorize s c t l <;> simp_all [Outcome.isRefused]
+    | _ => simp_all
+  | heartbeat c | complete c | fail c =>
     simp only [step] at h ⊢
     cases ht : s.tasks c.task <;> simp_all
     rename_i t
@@ -198,14 +207,25 @@ theorem step_workers (s : State) (op : Op) (h : ∀ v b, op ≠ .register v b) :
       | none => simp [step, hk, hl]
       | some l => simp only [step, hk, hl]; split <;> simp
   | closeRun to => simp only [step]; split <;> simp
-  | admit c | release c | heartbeat c | complete c | fail c =>
+  | admit c | release c =>
+    cases ht : s.tasks c.task with
+    | none => simp [step, ht]
+    | some t =>
+      simp only [step, ht]; split
+      · simp
+      · cases hst : t.status with
+        | ready => simp
+        | closed => simp
+        | provisional l => cases ha : authorize s c t l <;> simp [ha]
+        | leased l => simp
+  | heartbeat c | complete c | fail c =>
     cases ht : s.tasks c.task with
     | none => simp [step, ht]
     | some t =>
       cases hst : t.status with
       | ready => simp [step, ht, hst]
       | closed => simp [step, ht, hst]
-      | provisional l => cases ha : authorize s c t l <;> simp [step, ht, hst, ha]
+      | provisional l => simp [step, ht, hst]
       | leased l => cases ha : authorize s c t l <;> simp [step, ht, hst, ha, settle]
 
 theorem tokensIssued_step {s : State} (hs : TokensIssued s) (op : Op) : TokensIssued (step s op).1 := by
@@ -272,7 +292,15 @@ theorem step_settled (s : State) (op : Op) :
     rename_i t
     cases hl : t.status.lease? <;> simp only
     split <;> rfl
-  | admit c | release c | heartbeat c =>
+  | admit c | release c =>
+    simp only [Op.settles?, List.append_nil]
+    cases ht : s.tasks c.task <;> simp only [step, ht]
+    rename_i t
+    split
+    · rfl
+    · cases t.status <;> simp only
+      rename_i l; cases authorize s c t l <;> rfl
+  | heartbeat c =>
     simp only [Op.settles?, List.append_nil]
     cases ht : s.tasks c.task <;> simp only [step, ht]
     rename_i t
@@ -305,9 +333,9 @@ theorem inv_update_same {s : State} (hs : Inv s) {k : TaskId} {t t' : Task} (ht 
       rw [hattempt]; exact hlt (hlease l' hl').2
     · exact ⟨t0, ht0, hle, hlt⟩
 
-theorem inv_settle {s : State} (hs : Inv s) {c : Claim} {t : Task} {l : Lease} {next : Status}
+theorem inv_settle {s : State} (hs : Inv s) {c : Claim} {t : Task} {l : Lease} {next : Status} {started : Bool}
     (ht : s.tasks c.task = some t) (hl : t.status.lease? = some l) (hc : l.attempt = c.attempt)
-    (hnext : next.lease? = none) : Inv (settle s c t next).1 := by
+    (hnext : next.lease? = none) : Inv (settle s c t next started).1 := by
   obtain ⟨hlease, hset, hnd⟩ := hs
   have hcur : c.attempt = t.attempt := hc ▸ hlease c.task t l ht hl
   refine ⟨fun k' t0 l0 hk hl0 => ?_, fun k' a ha => ?_, ?_⟩
@@ -403,27 +431,37 @@ theorem inv_step {s : State} (hs : Inv s) (op : Op) : Inv (step s op).1 := by
     · simp only [step, ht, hl, hexp, ↓reduceIte]
       exact inv_update_same ⟨hlease, hsettled, hnd⟩ ht rfl (fun l' h => by simp [Status.lease?] at h)
     · simp [step, ht, hl, hexp, Outcome.isRefused] at hr
-  | admit c | release c | heartbeat c | complete c | fail c retry =>
+  | admit c | release c =>
+    cases ht : s.tasks c.task with
+    | none => simp [step, ht, Outcome.isRefused] at hr
+    | some t =>
+    by_cases hopen : (s.run != .open) = true
+    · simp [step, ht, hopen, Outcome.isRefused] at hr
+    cases hst : t.status with
+    | ready => simp [step, ht, hopen, hst, Outcome.isRefused] at hr
+    | closed => simp [step, ht, hopen, hst, Outcome.isRefused] at hr
+    | leased l => simp [step, ht, hopen, hst, Outcome.isRefused] at hr
+    | provisional l =>
+      cases ha : authorize s c t l with
+      | some r => simp [step, ht, hopen, hst, ha, Outcome.isRefused] at hr
+      | none =>
+        have hl : t.status.lease? = some l := by simp [hst, Status.lease?]
+        first
+        | (simp only [step, ht, hopen, Bool.false_eq_true, ↓reduceIte, hst, ha]
+           exact inv_update_same ⟨hlease, hsettled, hnd⟩ ht rfl (fun l' h => by
+             simp only [Status.lease?, Option.some.injEq] at h
+             subst h
+             exact ⟨hlease c.task t l ht hl, by simp [hl]⟩))
+        | (simp only [step, ht, hopen, Bool.false_eq_true, ↓reduceIte, hst, ha]
+           exact inv_update_same ⟨hlease, hsettled, hnd⟩ ht rfl (fun l' h => by simp [Status.lease?] at h))
+  | heartbeat c | complete c | fail c retry =>
     cases ht : s.tasks c.task with
     | none => simp [step, ht, Outcome.isRefused] at hr
     | some t =>
     cases hst : t.status with
     | ready => simp [step, ht, hst, Outcome.isRefused] at hr
     | closed => simp [step, ht, hst, Outcome.isRefused] at hr
-    | provisional l =>
-      cases ha : authorize s c t l with
-      | some r => simp [step, ht, hst, ha, Outcome.isRefused] at hr
-      | none =>
-        have hl : t.status.lease? = some l := by simp [hst, Status.lease?]
-        first
-        | (simp only [step, ht, hst, ha]
-           exact inv_update_same ⟨hlease, hsettled, hnd⟩ ht rfl (fun l' h => by
-             simp only [Status.lease?, Option.some.injEq] at h
-             subst h
-             exact ⟨hlease c.task t l ht hl, by simp [hl]⟩))
-        | (simp only [step, ht, hst, ha]
-           exact inv_update_same ⟨hlease, hsettled, hnd⟩ ht rfl (fun l' h => by simp [Status.lease?] at h))
-        | (simp only [step, ht, hst]; exact ⟨hlease, hsettled, hnd⟩)
+    | provisional l => simp [step, ht, hst, Outcome.isRefused] at hr
     | leased l =>
       cases ha : authorize s c t l with
       | some r => simp [step, ht, hst, ha, Outcome.isRefused] at hr
@@ -440,7 +478,6 @@ theorem inv_step {s : State} (hs : Inv s) (op : Op) : Inv (step s op).1 := by
            exact inv_settle ⟨hlease, hsettled, hnd⟩ ht hl hold.2.1 (by split <;> rfl))
         | (simp only [step, ht, hst, ha]
            exact inv_settle ⟨hlease, hsettled, hnd⟩ ht hl hold.2.1 rfl)
-        | (simp only [step, ht, hst]; exact ⟨hlease, hsettled, hnd⟩)
 
 theorem inv_run {s : State} (hs : Inv s) : ∀ ops, Inv (run s ops).1
   | [] => hs
@@ -479,7 +516,8 @@ theorem inv_initial {s : State} (hleases : ∀ k t, s.tasks k = some t → t.sta
 task whose payload Avro JSON can carry. -/
 theorem strict_worker_never_gets_binary {s : State} {w : WorkerId} {k : TaskId} {admission : Bool}
     {worker : Worker} (hw : s.workers w = some worker) (hstrict : worker.strictAvroJson = true)
-    {attempt : Nat} {encoding : Encoding} (h : (step s (.poll w k admission)).2 = .delivered attempt encoding) :
+    {attempt : Nat} {encoding : Encoding} {provisional : Bool}
+    (h : (step s (.poll w k admission)).2 = .delivered attempt encoding provisional) :
     encoding = .avroJson ∧ ∃ t, s.tasks k = some t ∧ t.avroJsonPayload = true := by
   cases ht : s.tasks k with
   | none => simp [step, hw, ht] at h
@@ -491,9 +529,40 @@ theorem strict_worker_never_gets_binary {s : State} {w : WorkerId} {k : TaskId} 
     by_cases hc : claimable s t = true
     · by_cases hp : t.avroJsonPayload = true
       · simp [hc, hp, hstrict] at h
-        exact ⟨by rw [← h.2]; simp [encodingFor, hstrict], t, rfl, hp⟩
+        exact ⟨by rw [← h.2.1]; simp [encodingFor, hstrict], t, rfl, hp⟩
       · simp [hc, hp, hstrict] at h
     · simp [hc] at h
+
+/-- **Provisional delivery requires an open run and an unstarted activity.**
+An abandoned activity polled after cooperative cancellation, or a leased
+activity returned to ready by worker re-registration, is delivered directly
+instead of provisionally (`store.rs` / `worker_management.rs`). -/
+theorem provisional_delivery_requires_open_unstarted {s : State} {w : WorkerId} {k : TaskId}
+    {admission : Bool} {attempt : Nat} {encoding : Encoding}
+    (h : (step s (.poll w k admission)).2 = .delivered attempt encoding true) :
+    s.run = .open ∧ ∃ t, s.tasks k = some t ∧ t.kind = .activity ∧ t.started = false := by
+  cases hw : s.workers w with
+  | none => simp [step, hw] at h
+  | some worker =>
+    cases ht : s.tasks k with
+    | none => simp [step, hw, ht] at h
+    | some t =>
+      simp only [step, hw, ht] at h
+      split at h; · cases h
+      split at h; · cases h
+      split at h; · cases h
+      simp only [Outcome.delivered.injEq] at h
+      have hp := h.2.2
+      simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hp
+      exact ⟨hp.1.2, t, rfl, hp.1.1.2, hp.2⟩
+
+/-- **Provisional `admit` and `release` require an open run.** Even for an
+abandoned activity, `activity_deliveries.rs` calls `active_run` and refuses
+provisional actions once the run leaves `open`. -/
+theorem provisional_actions_require_open_run {s : State} {c : Claim} (hclosed : s.run ≠ .open) :
+    (step s (.admit c)).2.isRefused = true ∧ (step s (.release c)).2.isRefused = true := by
+  have hne : (s.run != .open) = true := by simp [hclosed]
+  constructor <;> (cases ht : s.tasks c.task <;> simp [step, ht, hne, Outcome.isRefused])
 
 /-! ## Cancelled and closed runs -/
 
@@ -546,7 +615,15 @@ theorem run_stays_closed {s : State} (hclosed : s.run ≠ .open) (op : Op) :
     simp only [step]
     have hne : (s.run != .open) = true := by simp [hclosed]
     simp [hne]
-  | admit c | release c | heartbeat c | complete c | fail c =>
+  | admit c | release c =>
+    cases ht : s.tasks c.task <;> simp only [step, ht]
+    rename_i t
+    split
+    · rfl
+    · cases hst : t.status <;> simp only
+      rename_i l
+      cases authorize s c t l <;> rfl
+  | heartbeat c | complete c | fail c =>
     cases ht : s.tasks c.task <;> simp only [step, ht]
     rename_i t
     cases hst : t.status <;> simp only
@@ -593,22 +670,36 @@ theorem step_task_identity {s : State} {k : TaskId} {t : Task} (ht : s.tasks k =
           · rename_i heq; subst heq; rw [ht] at hk'; cases hk'; exact ⟨_, rfl, rfl, rfl⟩
           · exact ⟨t, ht, rfl, rfl⟩
         · exact ⟨t, ht, rfl, rfl⟩
-  | admit c | release c | heartbeat c | complete c | fail c =>
+  | admit c | release c =>
+    cases hk' : s.tasks c.task <;> simp only [step, hk']
+    · exact ⟨t, ht, rfl, rfl⟩
+    · rename_i t0
+      split
+      · exact ⟨t, ht, rfl, rfl⟩
+      · cases hst : t0.status with
+        | ready | closed | leased _ => exact ⟨t, ht, rfl, rfl⟩
+        | provisional l =>
+          simp only
+          cases authorize s c t0 l with
+          | some r => exact ⟨t, ht, rfl, rfl⟩
+          | none =>
+            simp only [update_eq]; split
+            · rename_i heq; subst heq; rw [ht] at hk'; cases hk'; exact ⟨_, rfl, rfl, rfl⟩
+            · exact ⟨t, ht, rfl, rfl⟩
+  | heartbeat c | complete c | fail c =>
     cases hk' : s.tasks c.task <;> simp only [step, hk']
     · exact ⟨t, ht, rfl, rfl⟩
     · rename_i t0
       cases hst : t0.status with
-      | ready | closed => exact ⟨t, ht, rfl, rfl⟩
-      | provisional l | leased l =>
+      | ready | closed | provisional _ => exact ⟨t, ht, rfl, rfl⟩
+      | leased l =>
         simp only
-        first
-        | exact ⟨t, ht, rfl, rfl⟩
-        | (cases authorize s c t0 l with
-           | some r => exact ⟨t, ht, rfl, rfl⟩
-           | none =>
-             simp only [settle, update_eq]; split
-             · rename_i heq; subst heq; rw [ht] at hk'; cases hk'; exact ⟨_, rfl, rfl, rfl⟩
-             · exact ⟨t, ht, rfl, rfl⟩)
+        cases authorize s c t0 l with
+        | some r => exact ⟨t, ht, rfl, rfl⟩
+        | none =>
+          simp only [settle, update_eq]; split
+          · rename_i heq; subst heq; rw [ht] at hk'; cases hk'; exact ⟨_, rfl, rfl, rfl⟩
+          · exact ⟨t, ht, rfl, rfl⟩
 
 /-- Once a run is completed, failed, terminated or cancelled directly, no
 sequence of requests ever settles another attempt. -/

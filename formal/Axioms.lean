@@ -205,3 +205,11 @@ info: 'DurableWorkflow.Lease.cancelled_run_never_settles_unabandoned' depends on
 -/
 #guard_msgs in
 #print axioms cancelled_run_never_settles_unabandoned
+
+/-- info: 'DurableWorkflow.Lease.provisional_delivery_requires_open_unstarted' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms provisional_delivery_requires_open_unstarted
+
+/-- info: 'DurableWorkflow.Lease.provisional_actions_require_open_run' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms provisional_actions_require_open_run
