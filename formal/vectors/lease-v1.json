@@ -177,6 +177,14 @@
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"},
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_leased"}
     ]},
+    {"id": "activity-abandoned-unclaimed-pollable-after-cooperative-cancel", "kind": "activity", "abandon": true, "steps": [
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "cancel_run_cooperatively", "expect": "accepted"},
+      {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1},
+      {"op": "heartbeat", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"},
+      {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"},
+      {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_leased"}
+    ]},
     {"id": "activity-abandoned-refused-after-terminate", "kind": "activity", "abandon": true, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1},

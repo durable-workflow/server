@@ -236,6 +236,11 @@ def scenarios : List Scenario := [
     act .heartbeat "a" ("a", 1) 1,
     act .complete "a" ("a", 1) 1,
     act .complete "a" ("a", 1) 1], true⟩,
+  ⟨"activity-abandoned-unclaimed-pollable-after-cooperative-cancel", .activity, [
+    register "a", cancelRunCooperatively, poll "a",
+    act .heartbeat "a" ("a", 1) 1,
+    act .complete "a" ("a", 1) 1,
+    act .complete "a" ("a", 1) 1], true⟩,
   ⟨"activity-abandoned-refused-after-terminate", .activity, [
     register "a", poll "a", terminateRun,
     act .heartbeat "a" ("a", 1) 1,

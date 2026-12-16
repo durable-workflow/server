@@ -21,6 +21,11 @@ import DurableWorkflow.Lease.Model
   abandon authority (Server #971), which still passes only the ordinary fence.
 * `closed_run_delivers_nothing`: a poll delivers nothing from a run that no
   longer allows the task.
+* `run_stays_closed`, `closed_run_never_settles`,
+  `cancelled_run_never_settles_unabandoned`: once a run leaves `open`, it stays
+  closed across every later transition; a completed, failed, terminated or
+  directly cancelled run never settles another attempt, and a cooperatively
+  cancelled run never settles a task without abandon authority.
 -/
 
 namespace DurableWorkflow.Lease
@@ -115,7 +120,7 @@ theorem refusal_changes_nothing {s : State} {op : Op} (h : (step s op).2.isRefus
     simp only [step] at h ⊢
     cases hw : s.workers w <;> cases hk : s.tasks k <;> simp_all
     split <;> simp_all [Outcome.isRefused]
-    split <;> simp_all [Outcome.isRefused]
+    split <;> simp_all
     split <;> simp_all
   | closeRun to =>
     simp only [step] at h ⊢
@@ -523,5 +528,132 @@ theorem closed_run_delivers_nothing {s : State} {w : WorkerId} {k : TaskId} {adm
     (step s (.poll w k admission)).2.isRefused = true := by
   simp only [step, ht]
   cases s.workers w <;> simp [Outcome.isRefused, hrun]
+
+/-- Once a run has left `open`, no transition changes its run state. -/
+theorem run_stays_closed {s : State} (hclosed : s.run ≠ .open) (op : Op) :
+    (step s op).1.run = s.run := by
+  cases op with
+  | register | advance => rfl
+  | poll w k admission =>
+    cases hw : s.workers w <;> cases ht : s.tasks k <;> simp only [step, hw, ht]
+    split <;> (try split) <;> (try split) <;> rfl
+  | expire k =>
+    cases ht : s.tasks k <;> simp only [step, ht]
+    rename_i t
+    cases hl : t.status.lease? <;> simp only
+    split <;> rfl
+  | closeRun to =>
+    simp only [step]
+    have hne : (s.run != .open) = true := by simp [hclosed]
+    simp [hne]
+  | admit c | release c | heartbeat c | complete c | fail c =>
+    cases ht : s.tasks c.task <;> simp only [step, ht]
+    rename_i t
+    cases hst : t.status <;> simp only
+    all_goals
+      rename_i l
+      cases authorize s c t l <;> rfl
+
+/-- No transition changes a task's kind or abandon flag. -/
+theorem step_task_identity {s : State} {k : TaskId} {t : Task} (ht : s.tasks k = some t) (op : Op) :
+    ∃ t', (step s op).1.tasks k = some t' ∧ t'.kind = t.kind ∧ t'.abandon = t.abandon := by
+  cases op with
+  | advance => exact ⟨t, ht, rfl, rfl⟩
+  | register w strict =>
+    refine ⟨releaseReplaced w t, by simp [step, ht], ?_, ?_⟩
+    · unfold releaseReplaced; split <;> (try split) <;> rfl
+    · unfold releaseReplaced; split <;> (try split) <;> rfl
+  | closeRun to =>
+    simp only [step]; split
+    · exact ⟨t, ht, rfl, rfl⟩
+    · refine ⟨closeTask to t, by simp [ht], ?_, ?_⟩
+      · unfold closeTask; split <;> rfl
+      · unfold closeTask; split <;> rfl
+  | poll w k' admission =>
+    cases hw : s.workers w <;> cases hk' : s.tasks k' <;> simp only [step, hw, hk']
+    · exact ⟨t, ht, rfl, rfl⟩
+    · exact ⟨t, ht, rfl, rfl⟩
+    · exact ⟨t, ht, rfl, rfl⟩
+    · split
+      · exact ⟨t, ht, rfl, rfl⟩
+      · split
+        · exact ⟨t, ht, rfl, rfl⟩
+        · split
+          · exact ⟨t, ht, rfl, rfl⟩
+          · simp only [update_eq]; split
+            · rename_i heq; subst heq; rw [ht] at hk'; cases hk'; exact ⟨_, rfl, rfl, rfl⟩
+            · exact ⟨t, ht, rfl, rfl⟩
+  | expire k' =>
+    cases hk' : s.tasks k' <;> simp only [step, hk']
+    · exact ⟨t, ht, rfl, rfl⟩
+    · rename_i t0; cases t0.status.lease? <;> simp only
+      · exact ⟨t, ht, rfl, rfl⟩
+      · split
+        · simp only [update_eq]; split
+          · rename_i heq; subst heq; rw [ht] at hk'; cases hk'; exact ⟨_, rfl, rfl, rfl⟩
+          · exact ⟨t, ht, rfl, rfl⟩
+        · exact ⟨t, ht, rfl, rfl⟩
+  | admit c | release c | heartbeat c | complete c | fail c =>
+    cases hk' : s.tasks c.task <;> simp only [step, hk']
+    · exact ⟨t, ht, rfl, rfl⟩
+    · rename_i t0
+      cases hst : t0.status with
+      | ready | closed => exact ⟨t, ht, rfl, rfl⟩
+      | provisional l | leased l =>
+        simp only
+        first
+        | exact ⟨t, ht, rfl, rfl⟩
+        | (cases authorize s c t0 l with
+           | some r => exact ⟨t, ht, rfl, rfl⟩
+           | none =>
+             simp only [settle, update_eq]; split
+             · rename_i heq; subst heq; rw [ht] at hk'; cases hk'; exact ⟨_, rfl, rfl, rfl⟩
+             · exact ⟨t, ht, rfl, rfl⟩)
+
+/-- Once a run is completed, failed, terminated or cancelled directly, no
+sequence of requests ever settles another attempt. -/
+theorem closed_run_never_settles {s : State} (hclosed : s.run = .closed ∨ s.run = .cancelled) :
+    ∀ ops, settlements s ops = []
+  | [] => rfl
+  | op :: ops => by
+    have hopen : s.run ≠ .open := by rcases hclosed with h | h <;> simp [h]
+    have hnext : (step s op).1.run = .closed ∨ (step s op).1.run = .cancelled := by
+      rw [run_stays_closed hopen op]; exact hclosed
+    have htail := closed_run_never_settles hnext ops
+    simp only [settlements, htail, List.append_nil]
+    cases hs : op.settles? with
+    | none => rfl
+    | some c =>
+      have hc : op.claim? = some c := by cases op <;> simp_all [Op.settles?, Op.claim?]
+      have href := closed_run_refuses hc hclosed
+      cases ho : (step s op).2 <;> simp_all [Outcome.isRefused]
+
+/-- Once a run is cancelled cooperatively, no sequence of requests ever
+settles a task without abandon authority. -/
+theorem cancelled_run_never_settles_unabandoned {s : State} (hcancelled : s.run = .cooperativelyCancelled)
+    {k : TaskId} {t : Task} (ht : s.tasks k = some t) (hnot : ¬ (t.kind = .activity ∧ t.abandon = true)) :
+    ∀ ops a, (k, a) ∉ settlements s ops
+  | [], _ => by simp [settlements]
+  | op :: ops, a => by
+    have hopen : s.run ≠ .open := by simp [hcancelled]
+    have hrun' : (step s op).1.run = .cooperativelyCancelled := by
+      rw [run_stays_closed hopen op]; exact hcancelled
+    obtain ⟨t', ht', hkind, habandon⟩ := step_task_identity ht op
+    have hnot' : ¬ (t'.kind = .activity ∧ t'.abandon = true) := by
+      rw [hkind, habandon]; exact hnot
+    have htail := cancelled_run_never_settles_unabandoned hrun' ht' hnot' ops a
+    simp only [settlements, List.mem_append, not_or]
+    refine ⟨?_, htail⟩
+    cases hs : op.settles? with
+    | none => simp
+    | some c =>
+      cases ho : (step s op).2 with
+      | accepted =>
+        simp only [List.mem_singleton, Prod.mk.injEq]
+        rintro ⟨rfl, -⟩
+        have hc : op.claim? = some c := by cases op <;> simp_all [Op.settles?, Op.claim?]
+        have href := cancelled_run_refuses_unless_abandoned hc hcancelled ht hnot
+        simp [ho, Outcome.isRefused] at href
+      | _ => simp
 
 end DurableWorkflow.Lease
