@@ -8,6 +8,8 @@ use std::sync::OnceLock;
 mod avro_json;
 #[cfg(test)]
 pub(crate) mod formal_vectors;
+#[cfg(test)]
+mod property_tests;
 pub use avro_json::AvroJsonError;
 mod ordered;
 mod protected;

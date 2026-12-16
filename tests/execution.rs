@@ -99,6 +99,10 @@ mod formal_leases;
 mod formal_receipts;
 #[path = "execution/formal_versioning.rs"]
 mod formal_versioning;
+#[path = "execution/property_models.rs"]
+mod property_models;
+#[path = "execution/concurrent_races.rs"]
+mod concurrent_races;
 #[path = "execution/route_policy.rs"]
 mod route_policy;
 #[path = "execution/selected_run_signals.rs"]
