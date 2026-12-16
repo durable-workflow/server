@@ -615,3 +615,299 @@ async fn concurrent_staged_patch_activation_and_recording_preserves_safety() {
         database.remove().await;
     }
 }
+
+/// Fires 8 concurrent `POST /api/workflows/{id}/update/set` requests across
+/// two Server replicas sharing duplicate `request_id`s (same intent and
+/// conflicting intent) while a worker polls and applies accepted updates.
+/// Asserts zero 5xx, single winner per `request_id`, zero duplicate
+/// `UpdateAccepted` / `UpdateApplied` per `update_id`, and contiguous history.
+#[tokio::test]
+async fn concurrent_workflow_update_admission_and_dedup_storm() {
+    for round in 0..4 {
+        let database = TestDatabase::new().await;
+        let node_a = database.open().await.unwrap();
+        let node_b = database.open().await.unwrap();
+        let app_a = router(node_a.clone());
+        let app_b = router(node_b.clone());
+
+        let workflow_id = format!("race-update-storm-{round}");
+        update_worker(&app_a, "race-upd-worker").await;
+        let started = start(&app_a, &workflow_id).await;
+        let run_id = started["run_id"].as_str().unwrap().to_owned();
+        open_update_wait(&app_a, "race-upd-worker").await;
+
+        let barrier = Arc::new(Barrier::new(8));
+        let mut storm = Vec::new();
+        for idx in 0..8usize {
+            let app = if idx % 2 == 0 { app_a.clone() } else { app_b.clone() };
+            let barrier = barrier.clone();
+            let wf = workflow_id.clone();
+            let key = format!("upd-key-{}", idx % 2);
+            let arg = if idx < 4 { 10_i64 } else { 20_i64 };
+            storm.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let (status, ans) = request(
+                    &app,
+                    "POST",
+                    &format!("/api/workflows/{wf}/update/set"),
+                    json!({
+                        "input": envelope(Payload::Array(vec![Payload::Long(arg)])),
+                        "request_id": key,
+                        "wait_for": "accepted"
+                    }),
+                )
+                .await;
+                (key, arg, status, ans)
+            }));
+        }
+
+        let mut winners: std::collections::HashMap<String, (i64, String)> = std::collections::HashMap::new();
+        for handle in storm {
+            let (key, arg, status, ans) = handle.await.unwrap();
+            assert!(!status.is_server_error(), "round {round} key {key}: 5xx {status}: {ans}");
+            if status.is_success() {
+                let uid = ans["update_id"].as_str().expect("update_id").to_owned();
+                if let Some((prev_arg, prev_uid)) = winners.get(&key) {
+                    assert_eq!(prev_uid, &uid, "round {round} key {key}: split update_id");
+                    assert_eq!(*prev_arg, arg, "round {round} key {key}: conflicting arg admitted!");
+                } else {
+                    winners.insert(key, (arg, uid));
+                }
+            } else {
+                assert_eq!(
+                    (status, ans["reason"].as_str()),
+                    (StatusCode::CONFLICT, Some("request_id_conflict")),
+                    "round {round} key {key}: unexpected rejection {status} {ans}"
+                );
+            }
+        }
+        assert_eq!(winners.len(), 2, "round {round}: expected one winner per key");
+
+        for _ in 0..2 {
+            let task = poll(&app_b, "race-upd-worker", "workflow").await;
+            assert!(task.is_object(), "round {round}: expected update workflow task");
+            let uid = task["workflow_update_id"].clone();
+            assert!(uid.is_string(), "round {round}: missing workflow_update_id: {task}");
+            let (st, res) = finish_task(
+                &app_b,
+                &task,
+                json!([{"type": "complete_update", "update_id": uid, "result": envelope(Payload::Long(1))}]),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "round {round}: complete_update failed: {res}");
+        }
+
+        let events = assert_contiguous_history(&app_a, &workflow_id, &run_id, &format!("round {round}")).await;
+        let mut accepted_ids = HashSet::new();
+        let mut applied_ids = HashSet::new();
+        for event in &events {
+            match event["event_type"].as_str() {
+                Some("UpdateAccepted") => {
+                    let uid = event["payload"]["update_id"].as_str().unwrap().to_owned();
+                    assert!(accepted_ids.insert(uid.clone()), "round {round}: duplicate UpdateAccepted {uid}");
+                }
+                Some("UpdateApplied") => {
+                    let uid = event["payload"]["update_id"].as_str().unwrap().to_owned();
+                    assert!(applied_ids.insert(uid.clone()), "round {round}: duplicate UpdateApplied {uid}");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(accepted_ids.len(), 2, "round {round}: expected 2 UpdateAccepted events");
+        assert_eq!(applied_ids, accepted_ids, "round {round}: applied != accepted");
+
+        node_a.close().await;
+        node_b.close().await;
+        database.remove().await;
+    }
+}
+
+/// Races `POST /cancel`, `POST /terminate`, `activity-tasks/complete`, and
+/// `workflow-tasks/complete` simultaneously across two Server replicas on the
+/// same open run. Asserts zero 5xx, strictly contiguous history, and **exactly
+/// one** terminal workflow event (closed-run fencing holds under concurrency).
+#[tokio::test]
+async fn concurrent_cancel_terminate_vs_completion_storm() {
+    const TERMINAL: [&str; 5] = [
+        "WorkflowCompleted",
+        "WorkflowFailed",
+        "WorkflowCancelled",
+        "WorkflowTerminated",
+        "WorkflowContinuedAsNew",
+    ];
+    for round in 0..6 {
+        let database = TestDatabase::new().await;
+        let node_a = database.open().await.unwrap();
+        let node_b = database.open().await.unwrap();
+        let app_a = router(node_a.clone());
+        let app_b = router(node_b.clone());
+
+        let workflow_id = format!("race-close-storm-{round}");
+        let tok_w = register_with_token(&app_a, "close-wf-worker").await;
+        let tok_a = register_with_token(&app_b, "close-act-worker").await;
+
+        let started = start(&app_a, &workflow_id).await;
+        let run_id = started["run_id"].as_str().unwrap().to_owned();
+
+        let (st, wf_poll1) = request_protocol(
+            &app_a,
+            "POST",
+            "/api/worker/workflow-tasks/poll",
+            json!({"worker_id": "close-wf-worker", "task_queue": "test", "timeout_seconds": 0, "registration_token": tok_w}),
+            PROTOCOL,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "round {round}: {wf_poll1}");
+        let wf_task = wf_poll1["task"].clone();
+        assert!(wf_task.is_object(), "round {round}: expected first workflow task");
+        let mut body1 = completion(
+            &wf_task,
+            json!([
+                {"type": "schedule_activity", "activity_type": "act", "task_queue": "test", "arguments": envelope(Payload::Array(vec![]))},
+                {"type": "open_signal_wait", "signal_name": "poke"}
+            ]),
+        );
+        body1["lease_owner"] = json!("close-wf-worker");
+        body1["registration_token"] = json!(tok_w);
+        let (st, res) = request_protocol(
+            &app_a,
+            "POST",
+            &format!("/api/worker/workflow-tasks/{}/complete", wf_task["task_id"].as_str().unwrap()),
+            body1,
+            PROTOCOL,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "round {round}: {res}");
+
+        let (st, act_poll) = request_protocol(
+            &app_b,
+            "POST",
+            "/api/worker/activity-tasks/poll",
+            json!({"worker_id": "close-act-worker", "task_queue": "test", "timeout_seconds": 0, "registration_token": tok_a}),
+            PROTOCOL,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "round {round}: {act_poll}");
+        let act_task = act_poll["task"].clone();
+        assert!(act_task.is_object(), "round {round}: expected activity task");
+
+        let (st, sig) = request(
+            &app_a,
+            "POST",
+            &format!("/api/workflows/{workflow_id}/signal/poke"),
+            json!({"input": envelope(Payload::Array(vec![]))}),
+        )
+        .await;
+        assert!(st.is_success(), "round {round}: {sig}");
+        let (st, wf_poll2) = request_protocol(
+            &app_a,
+            "POST",
+            "/api/worker/workflow-tasks/poll",
+            json!({"worker_id": "close-wf-worker", "task_queue": "test", "timeout_seconds": 0, "registration_token": tok_w}),
+            PROTOCOL,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "round {round}: {wf_poll2}");
+        let wf_task2 = wf_poll2["task"].clone();
+        assert!(wf_task2.is_object(), "round {round}: expected second workflow task");
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut storm = Vec::new();
+
+        {
+            let app = app_a.clone();
+            let barrier = barrier.clone();
+            let t = wf_task2.clone();
+            let tok = tok_w.clone();
+            storm.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let mut body = completion(
+                    &t,
+                    json!([{"type": "complete_workflow", "result": envelope(Payload::String("done".into()))}]),
+                );
+                body["lease_owner"] = json!("close-wf-worker");
+                body["registration_token"] = json!(tok);
+                let path = format!("/api/worker/workflow-tasks/{}/complete", t["task_id"].as_str().unwrap());
+                let (st, ans) = request_protocol(&app, "POST", &path, body, PROTOCOL).await;
+                ("complete_wf", st, ans)
+            }));
+        }
+        {
+            let app = app_b.clone();
+            let barrier = barrier.clone();
+            let wf = workflow_id.clone();
+            storm.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let (st, ans) = request(
+                    &app,
+                    "POST",
+                    &format!("/api/workflows/{wf}/terminate"),
+                    json!({"reason": "storm-terminate"}),
+                )
+                .await;
+                ("terminate", st, ans)
+            }));
+        }
+        {
+            let app = app_a.clone();
+            let barrier = barrier.clone();
+            let wf = workflow_id.clone();
+            storm.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let (st, ans) = request(
+                    &app,
+                    "POST",
+                    &format!("/api/workflows/{wf}/cancel"),
+                    json!({"reason": "storm-cancel"}),
+                )
+                .await;
+                ("cancel", st, ans)
+            }));
+        }
+        {
+            let app = app_b.clone();
+            let barrier = barrier.clone();
+            let t = act_task.clone();
+            let tok = tok_a.clone();
+            storm.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let path = format!("/api/worker/activity-tasks/{}/complete", t["task_id"].as_str().unwrap());
+                let (st, ans) = request_protocol(
+                    &app,
+                    "POST",
+                    &path,
+                    json!({
+                        "lease_owner": "close-act-worker",
+                        "lease_token": t["lease_token"],
+                        "registration_token": tok,
+                        "result": envelope(Payload::String("act-ok".into()))
+                    }),
+                    PROTOCOL,
+                )
+                .await;
+                ("complete_act", st, ans)
+            }));
+        }
+
+        for handle in storm {
+            let (label, st, ans) = handle.await.unwrap();
+            assert!(!st.is_server_error(), "round {round} {label}: 5xx {st}: {ans}");
+        }
+
+        let events = assert_contiguous_history(&app_a, &workflow_id, &run_id, &format!("round {round}")).await;
+        let terminals: Vec<&str> = events
+            .iter()
+            .filter_map(|e| e["event_type"].as_str())
+            .filter(|t| TERMINAL.contains(t))
+            .collect();
+        assert_eq!(
+            terminals.len(),
+            1,
+            "round {round}: expected exactly 1 terminal event, got {terminals:?}\nevents={events:?}"
+        );
+
+        node_a.close().await;
+        node_b.close().await;
+        database.remove().await;
+    }
+}

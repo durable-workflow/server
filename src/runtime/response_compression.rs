@@ -323,4 +323,63 @@ mod tests {
             assert!(!headers.contains_key(header::VARY), "{path}");
         }
     }
+
+    #[test]
+    fn fuzz_accept_encoding_and_lossless_compression_roundtrip() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn pick<'a, T>(&mut self, slice: &'a [T]) -> &'a T {
+                &slice[(self.next() as usize) % slice.len()]
+            }
+        }
+        let parts = [
+            "gzip", "deflate", "br", "zstd", "identity", "*", "", "GZIP", "Deflate",
+            ";q=0", ";q=0.0", ";q=0.5", ";q=1", ";q=1.5", ";q=-1", ";q=NaN", ";q=inf",
+            ";q=abc", ";foo=bar", " ", ",", ";",
+        ];
+        let mut rng = Rng(0xc011_e551_0900_1234);
+        for _ in 0..1000 {
+            let mut headers = HeaderMap::new();
+            let header_count = 1 + (rng.next() as usize % 3);
+            for _ in 0..header_count {
+                let mut val = String::new();
+                let toks = 1 + (rng.next() as usize % 8);
+                for _ in 0..toks {
+                    val.push_str(rng.pick(&parts));
+                }
+                if let Ok(hv) = HeaderValue::from_str(&val) {
+                    headers.append(header::ACCEPT_ENCODING, hv);
+                }
+            }
+            let (gz, df) = weights(&headers);
+            assert!(gz.is_finite() && (0.0..=1.0).contains(&gz));
+            assert!(df.is_finite() && (0.0..=1.0).contains(&df));
+            let pref = preferred(&headers);
+            assert_eq!(accepts_gzip(&headers), gz > 0.0);
+            if gz > 0.0 && gz >= df {
+                assert_eq!(pref, Some("gzip"));
+            } else if df > 0.0 {
+                assert_eq!(pref, Some("deflate"));
+            } else {
+                assert_eq!(pref, None);
+            }
+        }
+        for _ in 0..200 {
+            let len = rng.next() as usize % 4096;
+            let payload: Vec<u8> = (0..len).map(|_| (rng.next() & 0xff) as u8).collect();
+            let gz = encode_bytes(&payload, "gzip");
+            assert_eq!(&gz[..2], &[0x1f, 0x8b]);
+            let inflated_gz = miniz_oxide::inflate::decompress_to_vec(&gz[10..gz.len() - 8]).unwrap();
+            assert_eq!(inflated_gz, payload);
+            let df = encode_bytes(&payload, "deflate");
+            let inflated_df = miniz_oxide::inflate::decompress_to_vec_zlib(&df).unwrap();
+            assert_eq!(inflated_df, payload);
+        }
+    }
 }

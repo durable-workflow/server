@@ -126,4 +126,90 @@ mod tests {
         frame.push(0);
         assert!(validate_protected(STANDARD.encode(frame).as_bytes()).is_err());
     }
+
+    #[test]
+    fn fuzz_protected_frames_accepts_valid_and_rejects_hostile_without_panics() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+        }
+        fn write_zigzag(out: &mut Vec<u8>, value: i64) {
+            let mut u = ((value << 1) ^ (value >> 63)) as u64;
+            while u >= 0x80 {
+                out.push(((u as u8) & 0x7f) | 0x80);
+                u >>= 7;
+            }
+            out.push(u as u8);
+        }
+        fn make_frame(key_id: &[u8], nonce_len: usize, ct_len: usize, rng: &mut Rng) -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&HEADER);
+            write_zigzag(&mut buf, 1);
+            write_zigzag(&mut buf, ALGORITHM.len() as i64);
+            buf.extend_from_slice(ALGORITHM);
+            write_zigzag(&mut buf, key_id.len() as i64);
+            buf.extend_from_slice(key_id);
+            write_zigzag(&mut buf, nonce_len as i64);
+            for _ in 0..nonce_len {
+                buf.push(rng.next() as u8);
+            }
+            write_zigzag(&mut buf, ct_len as i64);
+            for _ in 0..ct_len {
+                buf.push(rng.next() as u8);
+            }
+            buf
+        }
+        let key_chars = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-";
+        let mut rng = Rng(0x9a07_ec7e_d123_4567);
+
+        for _ in 0..500 {
+            let klen = 1 + (rng.next() as usize % 64);
+            let key: Vec<u8> = (0..klen)
+                .map(|_| key_chars[(rng.next() as usize) % key_chars.len()])
+                .collect();
+            let ct_len = 16 + (rng.next() as usize % 256);
+            let mut frame = make_frame(&key, 24, ct_len, &mut rng);
+            let blob = STANDARD.encode(&frame);
+            assert!(protected_prefix(blob.as_bytes()));
+            protected_frame(&blob).expect("recognized").expect("valid frame");
+            let cut = 1 + (rng.next() as usize % (frame.len() - 1));
+            assert!(validate_protected(STANDARD.encode(&frame[..cut]).as_bytes()).is_err());
+            frame.push((rng.next() & 0xff) as u8);
+            assert!(validate_protected(STANDARD.encode(&frame).as_bytes()).is_err());
+        }
+
+        let base_valid = make_frame(b"k1", 24, 32, &mut rng);
+        for case in 0..2500 {
+            let mut raw = if case % 3 == 0 {
+                let mut mutated = base_valid.clone();
+                let flips = 1 + (rng.next() as usize % 6);
+                for _ in 0..flips {
+                    let pos = (rng.next() as usize) % mutated.len();
+                    mutated[pos] ^= (rng.next() & 0xff) as u8;
+                }
+                mutated
+            } else if case % 3 == 1 {
+                let mut hostile = HEADER.to_vec();
+                let extra = 1 + (rng.next() as usize % 48);
+                for _ in 0..extra {
+                    hostile.push(if rng.next() % 2 == 0 { 0xff } else { (rng.next() & 0xff) as u8 });
+                }
+                hostile
+            } else {
+                let len = rng.next() as usize % 96;
+                (0..len).map(|_| (rng.next() & 0xff) as u8).collect()
+            };
+            let encoded = STANDARD.encode(&raw);
+            let _ = protected_prefix(encoded.as_bytes());
+            let _ = protected_frame(&encoded);
+            let _ = validate_protected(encoded.as_bytes());
+            raw.truncate(raw.len().min(64));
+            let _ = validate_protected(raw.as_slice());
+        }
+    }
 }

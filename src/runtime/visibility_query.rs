@@ -63,8 +63,7 @@ fn looks_like_query(query: &str) -> bool {
         }
         if end < bytes.len() && bytes[end].is_ascii_whitespace() {
             let after = rest;
-            if after.len() >= 2
-                && after[..2].eq_ignore_ascii_case("IN")
+            if after.as_bytes().get(..2).is_some_and(|head| head.eq_ignore_ascii_case(b"IN"))
                 && after[2..].trim_start().starts_with('(')
             {
                 return true;
@@ -77,10 +76,11 @@ fn looks_like_query(query: &str) -> bool {
             && rest.chars().next().is_some_and(|first| first.is_ascii_alphabetic())
         {
             let before = query[..start].trim_end();
-            if before.is_empty()
-                || (before.len() >= 3
-                    && before[before.len() - 3..].eq_ignore_ascii_case("AND")
-                    && (before.len() == 3 || !word(before.as_bytes()[before.len() - 4]))
+            let before_bytes = before.as_bytes();
+            if before_bytes.is_empty()
+                || (before_bytes.len() >= 3
+                    && before_bytes[before_bytes.len() - 3..].eq_ignore_ascii_case(b"AND")
+                    && (before_bytes.len() == 3 || !word(before_bytes[before_bytes.len() - 4]))
                     && start > before.len())
             {
                 return true;
@@ -288,10 +288,25 @@ fn split_commas(raw: &str) -> Option<Vec<String>> {
 
 const OPERATORS: [&str; 6] = ["!=", ">=", "<=", "=", ">", "<"];
 
+fn apply_negations(cmp: Comparison, negations: usize) -> Comparison {
+    if negations == 0 {
+        return cmp;
+    }
+    if (cmp.bare && cmp.operator == "=") || negations % 2 == 1 {
+        return invert(cmp);
+    }
+    cmp
+}
+
 fn parse_predicate(part: &str) -> Result<Option<Comparison>, String> {
-    let part = part.trim();
-    if part.len() > 4 && part[..3].eq_ignore_ascii_case("NOT") && part.as_bytes()[3].is_ascii_whitespace() {
-        return Ok(parse_predicate(part[3..].trim_start())?.map(invert));
+    let mut part = part.trim();
+    let mut negations = 0usize;
+    while part.as_bytes().len() > 4
+        && part.as_bytes()[..3].eq_ignore_ascii_case(b"NOT")
+        && part.as_bytes()[3].is_ascii_whitespace()
+    {
+        negations += 1;
+        part = part[3..].trim_start();
     }
     let name_end = part.find(|character: char| !(character.is_ascii_alphanumeric() || character == '_')).unwrap_or(part.len());
     let name = &part[..name_end];
@@ -306,12 +321,11 @@ fn parse_predicate(part: &str) -> Result<Option<Comparison>, String> {
         }
         let literal = parse_literal(literal_text)
             .ok_or_else(|| invalid(format!("Visibility query literal [{}] is not valid.", literal_text.trim())))?;
-        return Ok(Some(Comparison { field: name.to_owned(), operator, literal, bare: false }));
+        return Ok(Some(apply_negations(Comparison { field: name.to_owned(), operator, literal, bare: false }, negations)));
     }
     if name_end < part.len()
         && part.as_bytes()[name_end].is_ascii_whitespace()
-        && rest.len() >= 2
-        && rest[..2].eq_ignore_ascii_case("IN")
+        && rest.as_bytes().get(..2).is_some_and(|head| head.eq_ignore_ascii_case(b"IN"))
     {
         let list = rest[2..].trim_start();
         if let Some(inner) = list.strip_prefix('(').and_then(|list| list.strip_suffix(')')) {
@@ -319,11 +333,27 @@ fn parse_predicate(part: &str) -> Result<Option<Comparison>, String> {
                 .and_then(|parts| parts.iter().map(|part| parse_literal(part)).collect::<Option<Vec<_>>>())
                 .filter(|literals| !literals.is_empty())
                 .ok_or_else(|| invalid(format!("Visibility query literal list [{}] is not valid.", inner.trim())))?;
-            return Ok(Some(Comparison { field: name.to_owned(), operator: "IN", literal: Literal::List(literals), bare: false }));
+            return Ok(Some(apply_negations(
+                Comparison {
+                    field: name.to_owned(),
+                    operator: "IN",
+                    literal: Literal::List(literals),
+                    bare: false,
+                },
+                negations,
+            )));
         }
     }
     if rest.is_empty() {
-        return Ok(Some(Comparison { field: name.to_owned(), operator: "=", literal: Literal::Bool(true), bare: true }));
+        return Ok(Some(apply_negations(
+            Comparison {
+                field: name.to_owned(),
+                operator: "=",
+                literal: Literal::Bool(true),
+                bare: true,
+            },
+            negations,
+        )));
     }
     Ok(None)
 }
@@ -987,6 +1017,86 @@ mod tests {
             ("WorkflowType > a", "[WorkflowType] only supports equality comparisons."),
         ] {
             assert_eq!(compiled(query).unwrap_err(), message, "{query}");
+        }
+    }
+
+    #[test]
+    fn multibyte_utf8_and_deep_negations_never_panic() {
+        for input in [
+            "a €",
+            "a 😀",
+            "€a NOT b",
+            "😀 NOT b",
+            "😀a = 1",
+            "a€ = 1",
+            "Field € = 1",
+            "Field 😀 AND SearchCount = 1",
+            "SearchKeyword = \"€\" AND 😀 NOT SearchFlag",
+            "NOT 😀 = 1",
+            "SearchCount IN (\"€\", \"😀\")",
+            "界界 NOT SearchFlag",
+            "x 界",
+        ] {
+            let _ = parse(input);
+        }
+        let deep_not = format!("{}SearchFlag = true", "NOT ".repeat(4000));
+        let parsed = parse(&deep_not).unwrap().expect("deep NOT query");
+        let compiled = compile(&parsed, &definitions(), "default").unwrap();
+        assert!(compiled.matches(&run(), &attributes(), &exact));
+        let deep_not_odd = format!("{}SearchFlag = true", "NOT ".repeat(4001));
+        let compiled_odd = compile(&parse(&deep_not_odd).unwrap().unwrap(), &definitions(), "default").unwrap();
+        assert!(!compiled_odd.matches(&run(), &attributes(), &exact));
+    }
+
+    #[test]
+    fn fuzz_random_visibility_queries_never_panic_and_preserve_determinism() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn pick<'a, T>(&mut self, slice: &'a [T]) -> &'a T {
+                &slice[(self.next() as usize) % slice.len()]
+            }
+        }
+        let tokens = [
+            "SearchKeyword", "SearchCount", "SearchRatio", "SearchFlag", "SearchTags",
+            "SearchTime", "SearchText", "WorkflowType", "WorkflowId", "RunId", "Status",
+            "StartTime", "CloseTime", "BuildId", "Unknown", "NOT", "AND", "OR", "IN",
+            "=", "!=", ">", ">=", "<", "<=", "(", ")", ",", "\"", "'", "\\", "\\x41",
+            "\\077", "true", "false", "0", "-1", "9007199254740993", "1.25", "1e999",
+            "\"界界\"", "'two words'", "€", "😀", "a€", "€a", "😀a", " ", "\t", "\n",
+            "2026-10-08T12:00:00Z", "", "$5",
+        ];
+        let defs = definitions();
+        let sample_run = run();
+        let sample_attrs = attributes();
+        let mut rng = Rng(0x51a7_c0de_f00d_babe);
+        for _ in 0..3000 {
+            let count = 1 + (rng.next() as usize % 12);
+            let mut query = String::new();
+            for i in 0..count {
+                if i > 0 && rng.next() % 3 != 0 {
+                    query.push(' ');
+                }
+                query.push_str(rng.pick(&tokens));
+            }
+            let first = parse(&query);
+            let second = parse(&query);
+            assert_eq!(first, second, "non-deterministic parse for {query:?}");
+            if let Ok(Some(parsed)) = first {
+                if let Ok(comp) = compile(&parsed, &defs, "default") {
+                    let m1 = comp.matches(&sample_run, &sample_attrs, &exact);
+                    let m2 = comp.matches(&sample_run, &sample_attrs, &exact);
+                    assert_eq!(m1, m2, "non-deterministic match for {query:?}");
+                    let _ = comp.narrowing();
+                    let _ = comp.text_literals();
+                    let _ = comp.run_texts(&sample_run);
+                }
+            }
         }
     }
 }
