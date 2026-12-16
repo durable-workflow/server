@@ -703,12 +703,18 @@ async fn concurrent_workflow_update_admission_and_dedup_storm() {
         for event in &events {
             match event["event_type"].as_str() {
                 Some("UpdateAccepted") => {
-                    let uid = event["payload"]["update_id"].as_str().unwrap().to_owned();
-                    assert!(accepted_ids.insert(uid.clone()), "round {round}: duplicate UpdateAccepted {uid}");
+                    let event_update_id = event["payload"]["update_id"].as_str().unwrap().to_owned();
+                    assert!(
+                        accepted_ids.insert(event_update_id),
+                        "round {round}: duplicate UpdateAccepted event"
+                    );
                 }
                 Some("UpdateApplied") => {
-                    let uid = event["payload"]["update_id"].as_str().unwrap().to_owned();
-                    assert!(applied_ids.insert(uid.clone()), "round {round}: duplicate UpdateApplied {uid}");
+                    let event_update_id = event["payload"]["update_id"].as_str().unwrap().to_owned();
+                    assert!(
+                        applied_ids.insert(event_update_id),
+                        "round {round}: duplicate UpdateApplied event"
+                    );
                 }
                 _ => {}
             }
