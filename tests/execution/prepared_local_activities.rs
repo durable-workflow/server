@@ -570,6 +570,14 @@ async fn cleanup_proving_the_delivered_request_runs_under_it() {
     assert_eq!(status, StatusCode::OK, "{cleanup}");
     assert_eq!(cleanup["cancellation_cleanup"]["request_id"], request_id, "{cleanup}");
     assert_eq!(cleanup["schedule_to_close_deadline_at"], cleanup["cancellation_cleanup"]["cleanup_deadline_at"], "{cleanup}");
+    // With no heartbeat timeout, the cleanup deadline is its heartbeat
+    // deadline, and no deadline or lease runs past it.
+    assert_eq!(cleanup["heartbeat_deadline_at"], cleanup["cancellation_cleanup"]["cleanup_deadline_at"], "{cleanup}");
+    let ceiling = chrono::DateTime::parse_from_rfc3339(cleanup["cancellation_cleanup"]["cleanup_deadline_at"].as_str().unwrap()).unwrap();
+    for field in ["start_to_close_deadline_at", "lease_expires_at"] {
+        let value = chrono::DateTime::parse_from_rfc3339(cleanup[field].as_str().unwrap_or_else(|| panic!("{field}: {cleanup}"))).unwrap();
+        assert!(value <= ceiling, "{field}: {cleanup}");
+    }
     let attempt = cleanup["activity_attempt_id"].clone();
     let (status, control) = operate(&app, &resumed, &attempt, "control", json!({"renew_lease":true})).await;
     assert_eq!((status, control["active"].clone(), control["renewed"].clone()), (StatusCode::OK, json!(true), json!(true)), "{control}");

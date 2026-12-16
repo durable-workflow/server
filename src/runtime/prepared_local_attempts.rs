@@ -312,6 +312,20 @@ fn local_timeout_message<DB: super::backend::Backend>(execution: &DB::Row, kind:
     })
 }
 
+/// The original cleanup deadline a prepared cleanup execution runs under.
+fn cleanup_deadline(options: &Value) -> Option<DateTime<Utc>> {
+    instant(&options["cancellation_cleanup"]["cleanup_deadline_at"])
+}
+
+/// `PortableLocalActivityCleanup::bound`: the earlier of a deadline and the
+/// cleanup deadline, which stands in for an absent deadline.
+fn bound_by_cleanup(deadline: Option<DateTime<Utc>>, cleanup: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    match (deadline, cleanup) {
+        (Some(deadline), Some(cleanup)) => Some(deadline.min(cleanup)),
+        (deadline, cleanup) => cleanup.or(deadline),
+    }
+}
+
 /// The controller's reply: the history refresh cursor, and 200 for an
 /// accepted answer or a cancellation the attempt must stop for, 404 for an
 /// unknown task or attempt, otherwise 409
@@ -763,9 +777,12 @@ store_methods! {
         let attempt_id = id();
         let number = DB::number(execution, "attempt_count")? + 1;
         let policy = DB::optional_document_row(execution, "retry_policy")?.unwrap_or(Value::Null);
-        let close = super::activity_deadlines::deadline(&policy, "start_to_close_timeout", at)?;
-        let heartbeat = super::activity_deadlines::deadline(&policy, "heartbeat_timeout", at)?;
-        let lease = DB::optional_instant(task, "lease_expires_at")?;
+        // `PortableLocalActivityCleanup::bound`: cleanup never outlives its
+        // original deadline, so each deadline and the lease stop there.
+        let cleanup = cleanup_deadline(&DB::optional_document_row(execution, "activity_options")?.unwrap_or(Value::Null));
+        let close = bound_by_cleanup(super::activity_deadlines::deadline(&policy, "start_to_close_timeout", at)?, cleanup);
+        let heartbeat = bound_by_cleanup(super::activity_deadlines::deadline(&policy, "heartbeat_timeout", at)?, cleanup);
+        let lease = DB::optional_instant(task, "lease_expires_at")?.map(|lease| cleanup.map_or(lease, |cleanup| lease.min(cleanup)));
         tx.charge_rows(1)?;
         Self::query("UPDATE activity_executions SET status='running',attempt_count=$1,current_attempt_id=$2,started_at=$3,last_heartbeat_at=$4,close_deadline_at=$5,heartbeat_deadline_at=$6,updated_at=$7 WHERE id=$8")
             .bind(number).bind(&attempt_id).bind(DB::bind_time(at)).bind(DB::bind_time(at))
@@ -1641,7 +1658,8 @@ store_methods! {
         let mut heartbeat_event = Value::Null;
         if let Some(Some(progress)) = heartbeat {
             let policy = rows.execution["retry_policy"].clone();
-            let deadline = super::activity_deadlines::deadline(&policy, "heartbeat_timeout", at)?;
+            let deadline = bound_by_cleanup(super::activity_deadlines::deadline(&policy, "heartbeat_timeout", at)?,
+                cleanup_deadline(&rows.execution["activity_options"]));
             Self::query("UPDATE activity_executions SET last_heartbeat_at=$1,heartbeat_deadline_at=$2 WHERE id=$3")
                 .bind(DB::bind_time(at)).bind(DB::optional_time(deadline)).bind(rows.execution["id"].as_str().unwrap_or_default())
                 .execute(&mut **tx).await?;
