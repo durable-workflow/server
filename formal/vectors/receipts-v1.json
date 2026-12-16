@@ -1,0 +1,39 @@
+{
+  "fixture_schema": "durable-workflow.formal-receipts/v1",
+  "generator": "formal/Vectors.lean (lake exe vectors receipts)",
+  "scenarios": [
+    {"id": "retry-returns-the-receipt", "steps": [
+      {"op": "signal", "key": "k1", "name": "note", "arguments": [1], "target_run": null, "expect": "accepted", "command": 0},
+      {"op": "signal", "key": "k1", "name": "note", "arguments": [1], "target_run": null, "expect": "retained", "command": 0},
+      {"op": "signal", "key": "k1", "name": "note", "arguments": [2], "target_run": null, "expect": "conflict", "command": 0},
+      {"op": "signal", "key": "k1", "name": "other", "arguments": [1], "target_run": null, "expect": "conflict", "command": 0},
+      {"op": "signal", "key": null, "name": "note", "arguments": [1], "target_run": null, "expect": "accepted", "command": 1},
+      {"op": "signal", "key": null, "name": "note", "arguments": [1], "target_run": null, "expect": "accepted", "command": 2}
+    ]},
+    {"id": "receipt-outlives-the-run", "steps": [
+      {"op": "signal", "key": "k1", "name": "note", "arguments": [1], "target_run": null, "expect": "accepted", "command": 0},
+      {"op": "close", "expect": "done"},
+      {"op": "signal", "key": "k1", "name": "note", "arguments": [1], "target_run": null, "expect": "retained", "command": 0},
+      {"op": "signal", "key": "k1", "name": "note", "arguments": [2], "target_run": null, "expect": "conflict", "command": 0},
+      {"op": "signal", "key": "k2", "name": "note", "arguments": [1], "target_run": null, "expect": "rejected", "command": 1},
+      {"op": "signal", "key": "k2", "name": "note", "arguments": [1], "target_run": null, "expect": "rejected", "command": 2}
+    ]},
+    {"id": "receipt-outlives-continue-as-new", "steps": [
+      {"op": "signal", "key": "k1", "name": "note", "arguments": [1], "target_run": null, "expect": "accepted", "command": 0},
+      {"op": "continue_as_new", "expect": "done"},
+      {"op": "signal", "key": "k1", "name": "note", "arguments": [1], "target_run": null, "expect": "retained", "command": 0},
+      {"op": "signal", "key": "k2", "name": "note", "arguments": [1], "target_run": null, "expect": "accepted", "command": 1},
+      {"op": "signal", "key": "k3", "name": "note", "arguments": [1], "target_run": 0, "expect": "historical_run"},
+      {"op": "signal", "key": "k3", "name": "note", "arguments": [1], "target_run": 1, "expect": "accepted", "command": 2},
+      {"op": "signal", "key": "k3", "name": "note", "arguments": [1], "target_run": 1, "expect": "retained", "command": 2},
+      {"op": "signal", "key": "k3", "name": "note", "arguments": [1], "target_run": null, "expect": "conflict", "command": 2}
+    ]},
+    {"id": "target-is-part-of-the-intent", "steps": [
+      {"op": "signal", "key": "k1", "name": "note", "arguments": [1], "target_run": 0, "expect": "accepted", "command": 0},
+      {"op": "signal", "key": "k1", "name": "note", "arguments": [1], "target_run": null, "expect": "conflict", "command": 0},
+      {"op": "signal", "key": "k1", "name": "note", "arguments": [1], "target_run": 0, "expect": "retained", "command": 0},
+      {"op": "signal", "key": "k2", "name": "note", "arguments": [1], "target_run": null, "expect": "accepted", "command": 1},
+      {"op": "signal", "key": "k2", "name": "note", "arguments": [1], "target_run": 0, "expect": "conflict", "command": 1}
+    ]}
+  ]
+}

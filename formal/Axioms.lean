@@ -101,3 +101,75 @@ open DurableWorkflow.Lease
 #guard_msgs in
 #print axioms strict_worker_never_gets_binary
 
+
+/-- info: 'DurableWorkflow.Receipts.inv_initial' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Receipts.inv_initial
+
+/-- info: 'DurableWorkflow.Receipts.inv_step' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Receipts.inv_step
+
+/-- info: 'DurableWorkflow.Receipts.retry_returns_receipt' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Receipts.retry_returns_receipt
+
+/-- info: 'DurableWorkflow.Receipts.different_intent_conflicts' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Receipts.different_intent_conflicts
+
+/-- info: 'DurableWorkflow.Receipts.receipts_kept' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Receipts.receipts_kept
+
+/-- info: 'DurableWorkflow.Receipts.at_most_one_admission' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Receipts.at_most_one_admission
+
+/-- info: 'DurableWorkflow.Versioning.activation_needs_ready' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Versioning.activation_needs_ready
+
+/-- info: 'DurableWorkflow.Versioning.new_path_needs_everyone' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Versioning.new_path_needs_everyone
+
+/-- info: 'DurableWorkflow.Versioning.delivered_replayable' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Versioning.delivered_replayable
+
+/-- info: 'DurableWorkflow.Versioning.inv_step' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Versioning.inv_step
+
+/-- info: 'DurableWorkflow.Versioning.markers_unique' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Versioning.markers_unique
+
+/-- info: 'DurableWorkflow.Compensation.unwind_prefix' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Compensation.unwind_prefix
+
+/-- info: 'DurableWorkflow.Compensation.unwind_all' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Compensation.unwind_all
+
+/-- info: 'DurableWorkflow.Compensation.unwind_failed' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Compensation.unwind_failed
+
+/-- info: 'DurableWorkflow.Compensation.unwind_stops' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Compensation.unwind_stops
+
+/-- info: 'DurableWorkflow.Compensation.compensate_once' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Compensation.compensate_once
+
+/-- info: 'DurableWorkflow.Compensation.add_after_compensate' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Compensation.add_after_compensate
+
+/-- info: 'DurableWorkflow.Compensation.compensate_reverse' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Compensation.compensate_reverse

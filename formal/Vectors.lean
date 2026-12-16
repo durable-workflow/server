@@ -1,6 +1,9 @@
 import DurableWorkflow.Codec.RoundTrip
 import DurableWorkflow.Codec.AvroJson
 import DurableWorkflow.Lease.Scenarios
+import DurableWorkflow.Receipts.Scenarios
+import DurableWorkflow.Versioning.Scenarios
+import DurableWorkflow.Compensation.Scenarios
 import DurableWorkflow.Codec.Json
 
 /-!
@@ -272,6 +275,125 @@ def leaseVectors : String :=
 
 end LeaseVectors
 
+namespace ReceiptVectors
+open DurableWorkflow.Receipts
+
+def optionNat : Option Nat → String
+  | some n => toString n
+  | none => "null"
+
+def opFields : Op → List String
+  | .command kind key intent =>
+    [field "op" (jsonString (match kind with | .signal => "signal" | .update => "update")),
+     field "key" (match key with | some k => jsonString k | none => "null"),
+     field "name" (jsonString intent.name),
+     field "arguments" ("[" ++ ", ".intercalate (intent.arguments.map toString) ++ "]"),
+     field "target_run" (optionNat intent.target)]
+  | .close => [field "op" (jsonString "close")]
+  | .continueAsNew => [field "op" (jsonString "continue_as_new")]
+
+def outcomeFields : Outcome → List String
+  | .accepted c => [field "expect" (jsonString "accepted"), field "command" (toString c)]
+  | .retained c => [field "expect" (jsonString "retained"), field "command" (toString c)]
+  | .conflict c => [field "expect" (jsonString "conflict"), field "command" (toString c)]
+  | .historicalRun => [field "expect" (jsonString "historical_run")]
+  | .rejected c => [field "expect" (jsonString "rejected"), field "command" (toString c)]
+  | .done => [field "expect" (jsonString "done")]
+  | .refused => [field "expect" (jsonString "refused")]
+
+def scenarioEntry (sc : Scenario) : String :=
+  "    {" ++ field "id" (jsonString sc.id) ++ ", \"steps\": [\n" ++
+  ",\n".intercalate (sc.outcomes.map fun (op, outcome) =>
+    "      {" ++ ", ".intercalate (opFields op ++ outcomeFields outcome) ++ "}") ++
+  "\n    ]}"
+
+def receiptVectors : String :=
+  "{\n" ++
+  "  " ++ field "fixture_schema" (jsonString "durable-workflow.formal-receipts/v1") ++ ",\n" ++
+  "  " ++ field "generator" (jsonString "formal/Vectors.lean (lake exe vectors receipts)") ++ ",\n" ++
+  "  \"scenarios\": [\n" ++ ",\n".intercalate (scenarios.map scenarioEntry) ++ "\n  ]\n" ++
+  "}\n"
+
+end ReceiptVectors
+
+namespace VersioningVectors
+open DurableWorkflow.Versioning
+
+def worker (w : WorkerId) : String := jsonString s!"worker-{w}"
+
+def opFields : Op → List String
+  | .register w ids => [field "op" (jsonString "register"), field "worker" (worker w),
+      field "patch_ids" ("[" ++ ", ".intercalate (ids.map jsonString) ++ "]")]
+  | .retire w => [field "op" (jsonString "retire"), field "worker" (worker w)]
+  | .stage p => [field "op" (jsonString "stage"), field "change_id" (jsonString p)]
+  | .activate p => [field "op" (jsonString "activate"), field "change_id" (jsonString p)]
+  | .poll w => [field "op" (jsonString "poll"), field "worker" (worker w)]
+  | .record w p v => [field "op" (jsonString "record"), field "worker" (worker w),
+      field "change_id" (jsonString p), field "version" (toString v)]
+  | .finish w => [field "op" (jsonString "finish"), field "worker" (worker w)]
+
+def outcomeName : Outcome → String
+  | .ok => "ok"
+  | .alreadyStaged => "already_staged"
+  | .alreadyActive => "already_active"
+  | .notStaged => "not_staged"
+  | .unready => "unready"
+  | .delivered => "delivered"
+  | .noTask => "no_task"
+  | .notReplayable => "not_replayable"
+  | .notHolder => "not_holder"
+  | .alreadyRecorded => "already_recorded"
+  | .markerMismatch => "marker_mismatch"
+  | .unstagedMarker => "unstaged_marker"
+
+def scenarioEntry (sc : Scenario) : String :=
+  "    {" ++ field "id" (jsonString sc.id) ++ ", \"steps\": [\n" ++
+  ",\n".intercalate (sc.outcomes.map fun (op, outcome) =>
+    "      {" ++ ", ".intercalate (opFields op ++ [field "expect" (jsonString (outcomeName outcome))]) ++ "}") ++
+  "\n    ]}"
+
+def versioningVectors : String :=
+  "{\n" ++
+  "  " ++ field "fixture_schema" (jsonString "durable-workflow.formal-versioning/v1") ++ ",\n" ++
+  "  " ++ field "generator" (jsonString "formal/Vectors.lean (lake exe vectors versioning)") ++ ",\n" ++
+  "  \"scenarios\": [\n" ++ ",\n".intercalate (scenarios.map scenarioEntry) ++ "\n  ]\n" ++
+  "}\n"
+
+end VersioningVectors
+
+namespace CompensationVectors
+open DurableWorkflow.Compensation
+
+def nats (ns : List Nat) : String := "[" ++ ", ".intercalate (ns.map toString) ++ "]"
+
+def stepEntry : Op × Outcome → String
+  | (.add name, outcome) => "{" ++ ", ".intercalate [field "op" (jsonString "add"), field "name" (jsonString name),
+      field "expect" (jsonString (if outcome = .registered then "registered" else "refused"))] ++ "}"
+  | (.compensate fails c, outcome) =>
+    let (ran, failed) := match outcome with
+      | .compensated ran failed => (ran, failed)
+      | _ => ([], [])
+    "{" ++ ", ".intercalate [field "op" (jsonString "compensate"), field "fails" (nats fails),
+      field "continue_on_error" (if c then "true" else "false"),
+      field "expect_ran" (nats ran), field "expect_failed" (nats failed)] ++ "}"
+
+def scenarioEntry (sc : Scenario) : String :=
+  "    {" ++ field "id" (jsonString sc.id) ++ ", " ++
+  field "continue_on_error" (if sc.continueOnError then "true" else "false") ++ ", \"steps\": [\n" ++
+  ",\n".intercalate (sc.outcomes.map fun step => "      " ++ stepEntry step) ++ "\n    ]}"
+
+def compensationVectors : String :=
+  "{\n" ++
+  "  " ++ field "fixture_schema" (jsonString "durable-workflow.formal-compensation/v1") ++ ",\n" ++
+  "  " ++ field "generator" (jsonString "formal/Vectors.lean (lake exe vectors compensation)") ++ ",\n" ++
+  "  " ++ field "registration_order" (jsonString "1-based; a compensation is named by its registration order") ++ ",\n" ++
+  "  " ++ field "expect_ran" (jsonString "every compensation the saga has run so far, by registration order, in the order they ran") ++ ",\n" ++
+  "  " ++ field "expect_failed" (jsonString "the failures the compensation reports, in the order they ran") ++ ",\n" ++
+  "  \"scenarios\": [\n" ++ ",\n".intercalate (scenarios.map scenarioEntry) ++ "\n  ]\n" ++
+  "}\n"
+
+end CompensationVectors
+
 /-- The generator refuses to print a vector the model disagrees with. -/
 def selfCheck : Except String Unit := do
   for (id, v) in valid do
@@ -303,4 +425,7 @@ def main (args : List String) : IO UInt32 := do
     match args with
     | ["codec"] => IO.print codecVectors; return 0
     | ["lease"] => IO.print LeaseVectors.leaseVectors; return 0
-    | _ => IO.eprintln "usage: vectors codec|lease"; return 2
+    | ["receipts"] => IO.print ReceiptVectors.receiptVectors; return 0
+    | ["versioning"] => IO.print VersioningVectors.versioningVectors; return 0
+    | ["compensation"] => IO.print CompensationVectors.compensationVectors; return 0
+    | _ => IO.eprintln "usage: vectors codec|lease|receipts|versioning|compensation"; return 2

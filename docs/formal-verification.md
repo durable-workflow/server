@@ -7,14 +7,18 @@ prints conformance vectors, and the Server's own tests must agree with every
 vector. That is how a proof about the model constrains the Server.
 
 CI (`.github/workflows/formal.yml`) builds every proof, refuses `sorry`,
-`admit`, new axioms and build warnings, and regenerates the vectors and
+new axioms and build warnings, and regenerates every vector file and
 compares them byte for byte with the checked-in files. `formal/Axioms.lean`
 fails the build if a main theorem depends on anything beyond Lean's kernel
 and its three standard axioms (`propext`, `Classical.choice`, `Quot.sound`),
 so no proof trusts native code evaluation. The Rust suite in
-`shared-server-fixtures.yml` runs the conformance tests
-(`src/codec/formal_vectors.rs` and the egress test in
-`src/runtime/avro_json_egress.rs`).
+`shared-server-fixtures.yml` runs the conformance tests:
+- `src/codec/formal_vectors.rs`;
+- the egress test in `src/runtime/avro_json_egress.rs`;
+- `tests/execution/formal_leases.rs`, `formal_receipts.rs` and
+  `formal_versioning.rs`.
+
+Each runs on every database the Server supports.
 
 ## What is proven
 
@@ -124,6 +128,117 @@ performs each step over the Server's worker HTTP API and checks the
 Server's answer at every step: registered, delivered with that attempt,
 accepted, or refused.
 
+### Keyed command receipts
+
+Model: `formal/DurableWorkflow/Receipts/`. A caller can send a signal or an
+update with a `request_id`, a key that makes the request safe to retry
+(#934). The Server reserves the key on the workflow instance when it accepts
+the command, and records the command's intent: its name, its arguments and
+any explicit run target. A request with a reserved key is answered from that
+receipt, before any run gate. Only an accepted command reserves its key: a
+signal to a closed run records its rejection without the key.
+
+Proven (`Safety.lean`):
+
+- **A key holds one command of a type.** Every receipt is the one its key
+  looks up (`Inv`, kept by `inv_step`).
+- **A retry returns the original command** (`retry_returns_receipt`). The
+  retry carries the same key and the same intent. It gets the original
+  command and changes nothing, in any later state of the instance,
+  including after the run closes or continues as new.
+- **Another intent is a conflict** (`different_intent_conflicts`). A
+  different name, different arguments or a different target under the key
+  is answered with a conflict naming the original command, and changes
+  nothing.
+- **Receipts are never dropped** (`receipts_kept`).
+- **A key admits at most one command** (`at_most_one_admission`). Across
+  any sequence of requests, a key admits at most one command of a type, and
+  none once it is reserved.
+
+The vectors (`formal/vectors/receipts-v1.json`, printed by
+`lake exe vectors receipts`) are 4 scenarios that send keyed and unkeyed
+signals before and after the run closes or continues as new, some aimed at
+an explicit run. `tests/execution/formal_receipts.rs` sends each signal to
+the Server. It checks the outcome at every step: accepted, retained,
+conflict, historical run or rejected. It also checks that every retained or
+conflicting answer names the command the model says it does.
+
+### Versioning: staged workflow patches
+
+Model: `formal/DurableWorkflow/Versioning/`. A workflow change is rolled
+out per task queue in two steps:
+1. An operator stages its change id. Runs that reach the change record
+   version `-1`, the old code path.
+2. The operator activates it. Runs then record version `1`.
+
+A workflow task claim freezes the queue's patch states, and the Server
+checks every staged version marker against them.
+
+Proven (`Safety.lean`):
+
+- **Activation waits for every worker** (`activation_needs_ready`). A change
+  is activated only while the queue has live workflow workers and every one
+  of them declares it.
+- **The new path needs everyone** (`new_path_needs_everyone`). A run
+  records version `1` only when the change was active at the turn's claim,
+  and is still active and ready when the marker is written. So every live
+  worker can replay the new path.
+- **Delivery is replayable** (`delivered_replayable`). A run's task is
+  delivered only to a worker that declares every staged change the run has
+  recorded.
+- **One marker per change** (`markers_unique`, `inv_step`). A run records at
+  most one marker per change, with version `-1` or `1`.
+
+The vectors (`formal/vectors/versioning-v1.json`, printed by
+`lake exe vectors versioning`) are 7 scenarios covering:
+- activation before and after readiness;
+- old-path and new-path markers;
+- a rollout that changes after the claim;
+- a cohort that turns unready before the write;
+- a worker that cannot replay a run;
+- a marker from a worker that does not hold the task;
+- a change that was never staged.
+
+`tests/execution/formal_versioning.rs` performs each step against a Server
+with workflow turns negotiated and checks the outcome at every step.
+
+### Saga compensation order
+
+Model: `formal/DurableWorkflow/Compensation/`. Each SDK's saga helper
+registers a compensation after its forward step succeeds, and on failure
+runs the compensations in reverse registration order. By default it stops at
+the first compensation that fails. Go's `ContinueOnError` runs the rest
+instead.
+
+Proven (`Safety.lean`):
+
+- **Reverse order, nothing skipped** (`unwind_prefix`,
+  `compensate_reverse`). The compensations that run are a prefix of the
+  reverse registration order.
+- **Everything runs unless a failure stops it** (`unwind_all`). This holds
+  with no failure, or with `ContinueOnError`.
+- **The first failure stops the unwind** (`unwind_stops`). By default it is
+  the only failure reported and the last compensation run.
+- **Failures are reported as they ran** (`unwind_failed`). The reported
+  failures are exactly the compensations that ran and failed, in the order
+  they ran.
+- **A saga compensates once** (`compensate_once`, `add_after_compensate`).
+  A second compensation runs nothing and returns the first result, and a
+  late registration is refused.
+
+The vectors (`formal/vectors/compensation-v1.json`, printed by
+`lake exe vectors compensation`) are 7 scenarios. They target the SDKs, not
+the Server. Each SDK replays them against its saga helper in its own tests,
+from a copy of the file:
+- Go: `workflow/saga_formal_test.go`;
+- PHP: `tests/FormalCompensationTest.php`;
+- Python: `tests/test_formal_compensation.py`;
+- Rust: `src/tests/formal_compensation.rs`.
+
+Only Go has `ContinueOnError`, so the others skip that scenario. Rust's
+`Saga::compensate` takes the saga by value, so a second compensation or a
+late registration does not compile.
+
 ## What the vectors check in the Server
 
 `formal/vectors/codec-value-v1.json`, printed by `lake exe vectors codec`.
@@ -176,11 +291,34 @@ The generator refuses to print a vector the model disagrees with.
   The vectors also caught the model being too weak: re-registration returns
   every task the replaced process held, workflow tasks included. The model
   now does the same.
+- **How faithful the receipt model is.** It abstracts the instance to its
+  current run and whether that run is open. It does not model:
+  - receipts written before intent digests (the Server's unverified
+    legacy receipts);
+  - bridge identities;
+  - signal-with-start;
+  - argument and contract validation, which reject without reserving.
+
+  The vectors send signals only. Updates share the same key rules in the
+  Server, but the replay does not exercise them.
+- **How faithful the versioning model is.** It covers one run on one
+  queue. It does not model:
+  - a worker's release of a task whose patch it cannot replay;
+  - an open turn retained by another writer;
+  - query and update-validation replay.
+
+  The replay test cannot tell an empty poll from a withheld task, so it
+  compares them as one class. Replay determinism of workflow code itself
+  belongs to the SDKs, not the Server, and is not proven.
 - **Strict Avro JSON in the vectors.** The rule is proven. The Server's own
   test (`tests/execution/avro_json_strict_activity_workers.rs`) checks the
   decline path, and the lease vectors do not exercise it.
-- **Replay determinism, versioning, idempotent receipts and compensation
-  order** are planned follow-ons.
+- **The SDK copies of the compensation vectors.** Each SDK checks in a
+  copy, which must be updated by hand when the model changes. The model
+  follows Go and PHP: a second compensation returns the first result.
+  Python's helper raises `RuntimeError` instead. It still runs nothing a
+  second time, and that is what its test holds it to.
+- **SDK-side replay determinism of workflow code** is not modelled.
 
 ## Working on the model
 
@@ -188,6 +326,10 @@ The generator refuses to print a vector the model disagrees with.
 cd formal
 lake build                                        # checks every proof
 lake exe vectors codec > vectors/codec-value-v1.json
+lake exe vectors lease > vectors/lease-v1.json
+lake exe vectors receipts > vectors/receipts-v1.json
+lake exe vectors versioning > vectors/versioning-v1.json
+lake exe vectors compensation > vectors/compensation-v1.json
 ```
 
 `lake build` also builds `Axioms.lean`, which lists the main theorems and

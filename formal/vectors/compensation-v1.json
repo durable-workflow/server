@@ -1,0 +1,50 @@
+{
+  "fixture_schema": "durable-workflow.formal-compensation/v1",
+  "generator": "formal/Vectors.lean (lake exe vectors compensation)",
+  "registration_order": "1-based; a compensation is named by its registration order",
+  "expect_ran": "every compensation the saga has run so far, by registration order, in the order they ran",
+  "expect_failed": "the failures the compensation reports, in the order they ran",
+  "scenarios": [
+    {"id": "nothing-to-compensate", "continue_on_error": false, "steps": [
+      {"op": "compensate", "fails": [], "continue_on_error": false, "expect_ran": [], "expect_failed": []}
+    ]},
+    {"id": "last-registered-runs-first", "continue_on_error": false, "steps": [
+      {"op": "add", "name": "release-seat", "expect": "registered"},
+      {"op": "add", "name": "refund-card", "expect": "registered"},
+      {"op": "add", "name": "cancel-hotel", "expect": "registered"},
+      {"op": "compensate", "fails": [], "continue_on_error": false, "expect_ran": [3, 2, 1], "expect_failed": []}
+    ]},
+    {"id": "the-first-failure-stops-the-unwind", "continue_on_error": false, "steps": [
+      {"op": "add", "name": "a", "expect": "registered"},
+      {"op": "add", "name": "b", "expect": "registered"},
+      {"op": "add", "name": "c", "expect": "registered"},
+      {"op": "add", "name": "d", "expect": "registered"},
+      {"op": "compensate", "fails": [3, 1], "continue_on_error": false, "expect_ran": [4, 3], "expect_failed": [3]}
+    ]},
+    {"id": "the-last-registered-fails", "continue_on_error": false, "steps": [
+      {"op": "add", "name": "a", "expect": "registered"},
+      {"op": "add", "name": "b", "expect": "registered"},
+      {"op": "compensate", "fails": [2], "continue_on_error": false, "expect_ran": [2], "expect_failed": [2]}
+    ]},
+    {"id": "the-first-registered-fails", "continue_on_error": false, "steps": [
+      {"op": "add", "name": "a", "expect": "registered"},
+      {"op": "add", "name": "b", "expect": "registered"},
+      {"op": "add", "name": "c", "expect": "registered"},
+      {"op": "compensate", "fails": [1], "continue_on_error": false, "expect_ran": [3, 2, 1], "expect_failed": [1]}
+    ]},
+    {"id": "continue-on-error-runs-every-compensation", "continue_on_error": true, "steps": [
+      {"op": "add", "name": "a", "expect": "registered"},
+      {"op": "add", "name": "b", "expect": "registered"},
+      {"op": "add", "name": "c", "expect": "registered"},
+      {"op": "add", "name": "d", "expect": "registered"},
+      {"op": "compensate", "fails": [3, 1], "continue_on_error": true, "expect_ran": [4, 3, 2, 1], "expect_failed": [3, 1]}
+    ]},
+    {"id": "a-saga-compensates-once", "continue_on_error": false, "steps": [
+      {"op": "add", "name": "a", "expect": "registered"},
+      {"op": "add", "name": "b", "expect": "registered"},
+      {"op": "compensate", "fails": [1], "continue_on_error": false, "expect_ran": [2, 1], "expect_failed": [1]},
+      {"op": "compensate", "fails": [], "continue_on_error": false, "expect_ran": [2, 1], "expect_failed": [1]},
+      {"op": "add", "name": "c", "expect": "refused"}
+    ]}
+  ]
+}
