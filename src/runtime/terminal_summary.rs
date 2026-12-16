@@ -607,7 +607,7 @@ where
     /// Event ids are never reused, so a prefix folded by a transaction that
     /// rolled back, or replaced by another writer, cannot match.
     async fn fold_prefix_intact(tx: &mut Transaction<'_, DB>, run_id: &str, count: i64, last_id: &str) -> Result<bool> {
-        let row = Self::query(FOLD_PREFIX_SQL).bind(run_id).bind(count).bind(count).fetch_one(&mut **tx).await?;
+        let row = Self::query(FOLD_PREFIX_SQL).bind(run_id).bind(count).bind(run_id).bind(count).fetch_one(&mut **tx).await?;
         Ok(DB::number(&row, "prefix_rows")? == count && DB::optional_string(&row, "prefix_last_id")?.as_deref() == Some(last_id))
     }
 }
@@ -620,7 +620,7 @@ thread_local! {
 }
 
 /// `fold_prefix_intact`'s single indexed read of the cached prefix.
-pub(super) const FOLD_PREFIX_SQL: &str = "SELECT COUNT(*) AS prefix_rows,MAX(CASE WHEN sequence=$3 THEN id END) AS prefix_last_id FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence<=$2";
+pub(super) const FOLD_PREFIX_SQL: &str = "SELECT (SELECT id FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence=$2) AS prefix_last_id,COUNT(*) AS prefix_rows FROM workflow_history_events WHERE workflow_run_id=$3 AND sequence<=$4";
 /// A run's fold is cached once its history reaches this many events. Below
 /// it the full read is at most two statements, as cheap as the cached path.
 const FOLD_CACHE_MIN_EVENTS: i64 = 32;
