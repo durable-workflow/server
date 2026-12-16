@@ -535,6 +535,11 @@ where
             Self::validate_call_boundary(&mut tx, &run_id, sequence, call_kind, sequence < next, request_sequence)
                 .await
                 .map_err(refusal)?;
+            // A prepared local attempt is open work under its own policy, as
+            // `cancelOpenWaitAtSequence` treats an activity.
+            if sequence < next {
+                waits.extend(Self::cancel_activity_member(&mut tx, &run_id, request_id, sequence).await.map_err(refusal)?);
+            }
         } else if matches!(call_kind, "condition" | "signal") {
             if sequence < next {
                 Self::validate_wait_cancellation_boundary(&mut tx, &run_id, sequence, call_kind, request_sequence)
@@ -781,7 +786,7 @@ where
     /// 2.11.1 picks the execution's first task here, which for a retried
     /// activity is an earlier, closed one (Workflow #923); native cancels the
     /// live attempt's task, so its worker can acknowledge the stop.
-    async fn deliver_activity_cancellation(
+    pub(super) async fn deliver_activity_cancellation(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
         request_id: &str,
@@ -799,20 +804,26 @@ where
             .bind(DB::bind_time(at)).bind(&activity_id).execute(&mut **tx).await?;
         let mut attempt_snapshot = Value::Null;
         let mut task_id = None;
+        let local = DB::optional_document_row(&activity, "activity_options")?
+            .is_some_and(|options| options["execution_mode"] == "local");
         if let Some(attempt_id) = &attempt_id {
             Self::query("UPDATE activity_attempts SET status='cancelled',lease_expires_at=NULL,closed_at=COALESCE(closed_at,$1) WHERE id=$2 AND activity_execution_id=$3 AND workflow_run_id=$4")
                 .bind(DB::bind_time(at)).bind(attempt_id).bind(&activity_id).bind(run_id).execute(&mut **tx).await?;
             let attempt = Self::query("SELECT * FROM activity_attempts WHERE id=$1 AND activity_execution_id=$2 AND workflow_run_id=$3")
                 .bind(attempt_id).bind(&activity_id).bind(run_id).fetch_one(&mut **tx).await?;
             let live = DB::string(&attempt, "workflow_task_id")?;
+            // A prepared local attempt's task is the workflow claim hosting
+            // it: PHP cancels only an activity task, so that claim stays.
             // The task keeps its owner and attempt count, as PHP's does.
-            Self::query("UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL,last_error=NULL WHERE id=$1 AND workflow_run_id=$2 AND status IN ('ready','leased')")
-                .bind(&live).bind(run_id).execute(&mut **tx).await?;
+            if !local {
+                Self::query("UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL,last_error=NULL WHERE id=$1 AND workflow_run_id=$2 AND status IN ('ready','leased')")
+                    .bind(&live).bind(run_id).execute(&mut **tx).await?;
+            }
             attempt_snapshot = json!({"id":attempt_id,"activity_execution_id":activity_id,"task_id":live,
                 "attempt_number":DB::number(&attempt,"attempt_number")?,"status":"cancelled",
                 "lease_owner":DB::optional_string(&attempt,"lease_owner")?,
                 "started_at":DB::optional_instant(&attempt,"started_at")?,"closed_at":DB::optional_instant(&attempt,"closed_at")?});
-            task_id = Some(live);
+            task_id = (!local).then_some(live);
         }
         let cancelled = Self::query("SELECT * FROM activity_executions WHERE id=$1")
             .bind(&activity_id).fetch_one(&mut **tx).await?;
@@ -822,6 +833,11 @@ where
         payload["attempt_number"] = json!(DB::number(&cancelled, "attempt_count")?);
         payload["cancelled_at"] = json!(DB::optional_instant(&cancelled, "closed_at")?);
         payload["activity_attempt"] = attempt_snapshot;
+        if local {
+            payload["execution_mode"] = json!("local");
+            payload["local_activity"] = json!(true);
+            payload["workflow_task_id"] = Value::Null;
+        }
         if let Some(task_id) = &task_id {
             let task = Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(task_id).fetch_one(&mut **tx).await?;
             payload["task"] = Self::task_snapshot(&task)?;

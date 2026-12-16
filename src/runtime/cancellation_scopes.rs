@@ -2411,8 +2411,14 @@ store_methods! {
                 "lease_owner": DB::optional_string(&attempt, "lease_owner")?,
                 "started_at": DB::optional_instant(&attempt, "started_at")?.map(iso), "closed_at": DB::optional_instant(&attempt, "closed_at")?.map(iso)});
         }
-        Self::query("UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL,last_error=NULL WHERE id=$1")
-            .bind(&activity_task).execute(&mut **tx).await?;
+        // `retainWorkflowClaim`: a prepared local attempt's task is the
+        // workflow claim hosting it, and it stays.
+        let local = DB::optional_document_row(execution, "activity_options")?
+            .is_some_and(|options| options["execution_mode"] == "local");
+        if !local {
+            Self::query("UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL,last_error=NULL WHERE id=$1")
+                .bind(&activity_task).execute(&mut **tx).await?;
+        }
         let cancelled = Self::query("SELECT * FROM activity_executions WHERE id=$1").bind(&execution_id).fetch_one(&mut **tx).await?;
         let mut payload = Self::activity_payload(&cancelled)?;
         if let Some((request_id, _)) = &scope {
@@ -2424,6 +2430,11 @@ store_methods! {
         payload["activity_attempt"] = attempt_snapshot;
         if let Some((_, metadata)) = scope {
             payload["cancellation_scope"] = metadata;
+        }
+        if local {
+            payload["execution_mode"] = json!("local");
+            payload["local_activity"] = json!(true);
+            payload["workflow_task_id"] = json!(activity_task);
         }
         let task = Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(&activity_task).fetch_one(&mut **tx).await?;
         payload["task"] = Self::task_snapshot(&task)?;

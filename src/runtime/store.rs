@@ -3963,6 +3963,14 @@ where
         {
             return Ok(None);
         }
+        // `WorkflowReplayEligibility::allows`: an authored local cancellation
+        // policy needs a worker that serves it.
+        if kind == "workflow"
+            && !Self::replays_local_policies(connection, &run_id,
+                &DB::optional_document_row(worker, "capabilities")?.unwrap_or(Value::Null), protocol_version).await?
+        {
+            return Ok(None);
+        }
         // `matchesRecordedWorkflowDefinition`: a run pinned to its recorded
         // definition goes to a worker that has it, while one is live.
         let definition = if kind == "workflow" {
