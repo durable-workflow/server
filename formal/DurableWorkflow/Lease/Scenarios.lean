@@ -36,24 +36,33 @@ inductive Step where
   | expireLeases
   /-- The Server's repair loop returns an expired activity lease. -/
   | repair
+  /-- An operator cancels the run directly. -/
+  | cancelRun
+  /-- An operator requests cancellation, the workflow receives it and closes
+  the run cancelled. -/
+  | cancelRunCooperatively
+  /-- An operator terminates the run. -/
+  | terminateRun
   deriving Repr
 
 structure Scenario where
   id : String
   kind : Kind
   steps : List Step
+  /-- The activity's cancellation policy is abandon. -/
+  abandon : Bool := false
 
 /-- The lease length the model uses; `expireLeases` moves the clock by it. -/
 def scenarioTtl : Nat := 60
 
 def taskId : TaskId := 0
 
-def initialState (kind : Kind) : State where
+def initialState (kind : Kind) (abandon : Bool := false) : State where
   clock := 0
   ttl := scenarioTtl
   nextToken := 1
   workers := fun _ => none
-  tasks := fun k => if k = taskId then some ⟨kind, 0, .ready, true⟩ else none
+  tasks := fun k => if k = taskId then some ⟨kind, 0, .ready, true, abandon⟩ else none
   settled := []
 
 /-- Generator bookkeeping: worker names and each registration's token. -/
@@ -89,6 +98,9 @@ def Step.op (b : Book) : Step → Op × Book
     (op, b)
   | .expireLeases => (.advance scenarioTtl, b)
   | .repair => (.expire taskId, b)
+  | .cancelRun => (.closeRun .cancelled, b)
+  | .cancelRunCooperatively => (.closeRun .cooperativelyCancelled, b)
+  | .terminateRun => (.closeRun .closed, b)
 
 /-- Runs a scenario through the model: each step with its outcome. -/
 def Scenario.outcomes (sc : Scenario) : List (Step × Outcome) :=
@@ -102,7 +114,7 @@ def Scenario.outcomes (sc : Scenario) : List (Step × Outcome) :=
           { b with tokens := b.tokens ++ [((name, b.registrations name + 1), token)] }
         | _, _ => b
       (step, outcome) :: go s' b rest
-  go (initialState sc.kind) {} sc.steps
+  go (initialState sc.kind sc.abandon) {} sc.steps
 
 open Step in
 def scenarios : List Scenario := [
@@ -110,23 +122,23 @@ def scenarios : List Scenario := [
     register "a", poll "a",
     act .complete "a" ("a", 1) 1,
     act .complete "a" ("a", 1) 1,
-    act .heartbeat "a" ("a", 1) 1]⟩,
+    act .heartbeat "a" ("a", 1) 1], false⟩,
   ⟨"workflow-another-worker-cannot-act", .workflow, [
     register "a", register "b", poll "a",
     act .complete "b" ("b", 1) 1,
     act (.fail true) "b" ("b", 1) 1,
     act .heartbeat "b" ("b", 1) 1,
-    act .complete "a" ("a", 1) 1]⟩,
+    act .complete "a" ("a", 1) 1], false⟩,
   ⟨"workflow-visible-owner-is-not-proof", .workflow, [
     register "a", register "b", poll "a",
     act .complete "a" ("b", 1) 1,
     act .heartbeat "a" ("b", 1) 1,
-    act .complete "a" ("a", 1) 1]⟩,
+    act .complete "a" ("a", 1) 1], false⟩,
   ⟨"workflow-wrong-attempt", .workflow, [
     register "a", poll "a",
     act .complete "a" ("a", 1) 2,
     act .heartbeat "a" ("a", 1) 0,
-    act .complete "a" ("a", 1) 1]⟩,
+    act .complete "a" ("a", 1) 1], false⟩,
   ⟨"workflow-reregistration-returns-the-task", .workflow, [
     register "a", poll "a", register "a",
     act .complete "a" ("a", 1) 1,
@@ -134,54 +146,54 @@ def scenarios : List Scenario := [
     act .complete "a" ("a", 2) 1,
     poll "a",
     act .complete "a" ("a", 1) 2,
-    act .complete "a" ("a", 2) 2]⟩,
+    act .complete "a" ("a", 2) 2], false⟩,
   ⟨"workflow-heartbeat-renews", .workflow, [
     register "a", poll "a",
     act .heartbeat "a" ("a", 1) 1,
     act .heartbeat "a" ("a", 1) 1,
-    act .complete "a" ("a", 1) 1]⟩,
+    act .complete "a" ("a", 1) 1], false⟩,
   ⟨"workflow-expired-lease", .workflow, [
     register "a", register "b", poll "a", expireLeases,
     act .complete "a" ("a", 1) 1,
     act .heartbeat "a" ("a", 1) 1,
     poll "b",
     act .complete "a" ("a", 1) 1,
-    act .complete "b" ("b", 1) 2]⟩,
+    act .complete "b" ("b", 1) 2], false⟩,
   ⟨"activity-holder-settles-once", .activity, [
     register "a", poll "a",
     act .heartbeat "a" ("a", 1) 1,
     act .complete "a" ("a", 1) 1,
     act .complete "a" ("a", 1) 1,
     act (.fail false) "a" ("a", 1) 1,
-    act .heartbeat "a" ("a", 1) 1]⟩,
+    act .heartbeat "a" ("a", 1) 1], false⟩,
   ⟨"activity-another-worker-cannot-act", .activity, [
     register "a", register "b", poll "a",
     act .complete "b" ("b", 1) 1,
     act (.fail false) "b" ("b", 1) 1,
     act .heartbeat "b" ("b", 1) 1,
     act .complete "a" ("b", 1) 1,
-    act .complete "a" ("a", 1) 1]⟩,
+    act .complete "a" ("a", 1) 1], false⟩,
   ⟨"activity-reregistration-returns-the-task", .activity, [
     register "a", register "b", poll "a", register "a",
     act .complete "a" ("a", 1) 1,
     act .complete "a" ("a", 2) 1,
     poll "b",
     act .complete "a" ("a", 2) 2,
-    act .complete "b" ("b", 1) 2]⟩,
+    act .complete "b" ("b", 1) 2], false⟩,
   ⟨"activity-expired-lease", .activity, [
     register "a", register "b", poll "a", expireLeases,
     act .heartbeat "a" ("a", 1) 1,
     act .complete "a" ("a", 1) 1,
     repair, poll "b",
     act .complete "a" ("a", 1) 1,
-    act .complete "b" ("b", 1) 2]⟩,
+    act .complete "b" ("b", 1) 2], false⟩,
   ⟨"activity-failed-attempt-is-fenced", .activity, [
     register "a", poll "a",
     act (.fail true) "a" ("a", 1) 1,
     act (.fail true) "a" ("a", 1) 1,
     poll "a",
     act .complete "a" ("a", 1) 1,
-    act .complete "a" ("a", 1) 2]⟩,
+    act .complete "a" ("a", 1) 2], false⟩,
   ⟨"activity-admission", .activity, [
     register "a", register "b", poll "a" true,
     act .heartbeat "a" ("a", 1) 1,
@@ -190,7 +202,7 @@ def scenarios : List Scenario := [
     act .admit "a" ("b", 1) 1,
     act .admit "a" ("a", 1) 1,
     act .release "a" ("a", 1) 1,
-    act .complete "a" ("a", 1) 1]⟩,
+    act .complete "a" ("a", 1) 1], false⟩,
   ⟨"activity-release", .activity, [
     register "a", register "b", poll "a" true,
     act .release "b" ("b", 1) 1,
@@ -198,7 +210,36 @@ def scenarios : List Scenario := [
     act .admit "a" ("a", 1) 1,
     poll "b" true,
     act .admit "b" ("b", 1) 2,
-    act .complete "b" ("b", 1) 2]⟩
+    act .complete "b" ("b", 1) 2], false⟩,
+  ⟨"workflow-cancelled-run-fences-the-lease", .workflow, [
+    register "a", poll "a", cancelRun,
+    act .heartbeat "a" ("a", 1) 1,
+    act .complete "a" ("a", 1) 1,
+    poll "a"], false⟩,
+  ⟨"activity-cancelled-run-fences-the-lease", .activity, [
+    register "a", poll "a", cancelRun,
+    act .heartbeat "a" ("a", 1) 1,
+    act .complete "a" ("a", 1) 1,
+    act (.fail true) "a" ("a", 1) 1,
+    poll "a"], false⟩,
+  ⟨"activity-terminated-run-fences-the-lease", .activity, [
+    register "a", poll "a", terminateRun,
+    act .heartbeat "a" ("a", 1) 1,
+    act .complete "a" ("a", 1) 1], false⟩,
+  ⟨"activity-abandoned-refused-after-direct-cancel", .activity, [
+    register "a", poll "a", cancelRun,
+    act .heartbeat "a" ("a", 1) 1,
+    act .complete "a" ("a", 1) 1], true⟩,
+  ⟨"activity-abandoned-survives-cooperative-cancel", .activity, [
+    register "a", register "b", poll "a", cancelRunCooperatively,
+    act .complete "b" ("b", 1) 1,
+    act .heartbeat "a" ("a", 1) 1,
+    act .complete "a" ("a", 1) 1,
+    act .complete "a" ("a", 1) 1], true⟩,
+  ⟨"activity-abandoned-refused-after-terminate", .activity, [
+    register "a", poll "a", terminateRun,
+    act .heartbeat "a" ("a", 1) 1,
+    act .complete "a" ("a", 1) 1], true⟩
 ]
 
 end DurableWorkflow.Lease

@@ -173,3 +173,19 @@ open DurableWorkflow.Lease
 /-- info: 'DurableWorkflow.Compensation.compensate_reverse' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms DurableWorkflow.Compensation.compensate_reverse
+
+/-- info: 'DurableWorkflow.Lease.closed_run_refuses' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms closed_run_refuses
+
+/--
+info: 'DurableWorkflow.Lease.cancelled_run_refuses_unless_abandoned' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms cancelled_run_refuses_unless_abandoned
+
+/-- info: 'DurableWorkflow.Lease.closed_run_delivers_nothing' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms closed_run_delivers_nothing

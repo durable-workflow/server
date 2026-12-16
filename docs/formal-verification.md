@@ -86,7 +86,9 @@ under its transition lock. It covers:
 - admit and release;
 - heartbeat;
 - complete and fail, with or without retry;
-- lease expiry and the repair loop.
+- lease expiry and the repair loop;
+- the run being cancelled, or closed another way (completed, failed or
+  terminated), including the abandon cancellation policy (Server #971).
 
 Proven (`Safety.lean`):
 
@@ -111,9 +113,19 @@ Proven (`Safety.lean`):
 - **A strict Avro JSON worker never receives binary**
   (`strict_worker_never_gets_binary`). It is delivered only tasks whose
   payload Avro JSON can carry, in Avro JSON.
+- **A closed run fences its leases.**
+  - `closed_run_refuses`: once the run is completed, failed or terminated,
+    every lease request on its tasks is refused.
+  - `cancelled_run_refuses_unless_abandoned`: once the run is cancelled,
+    every lease request is refused except on an activity with abandon
+    authority. That activity still passes only the ordinary fence, so only
+    its current holder acts, and `at_most_once` still holds.
+  - `closed_run_delivers_nothing`: a poll delivers nothing from a run that no
+    longer allows the task. An unclaimed abandoned activity stays pollable
+    after a cancel.
 
 The vectors (`formal/vectors/lease-v1.json`, printed by
-`lake exe vectors lease`) are 14 scenarios, each driving one workflow task
+`lake exe vectors lease`) are 19 scenarios, each driving one workflow task
 or one activity task through named workers. They include:
 - another worker settling;
 - a visible owner name paired with another worker's token;
@@ -121,7 +133,8 @@ or one activity task through named workers. They include:
 - re-registration;
 - expiry and repair;
 - a failed attempt;
-- admission and release.
+- admission and release;
+- a cancelled or terminated run, with and without an abandoned activity.
 
 The model computes every step's outcome. `tests/execution/formal_leases.rs`
 performs each step over the Server's worker HTTP API and checks the
@@ -281,9 +294,10 @@ The generator refuses to print a vector the model disagrees with.
   exercises it, because a document of 16385 values is a quarter of a
   megabyte. The Server's own tests cover it.
 - **How faithful the lease model is.** It abstracts the Server's tables
-  into one task status per task. It does not model:
-  - run cancellation and close;
-  - cooperative cancellation, local activities and worker sessions;
+  into one task status per task and the scenario's tasks into one run. It
+  does not model:
+  - cooperative cancellation's handshake (the vectors cancel directly), local
+    activities and worker sessions;
   - task delivery offers, query and update-validation tasks;
   - the background sweeps.
 

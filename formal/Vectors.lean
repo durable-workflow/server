@@ -238,6 +238,8 @@ def refusalName : Refusal → String
   | .attemptMismatch => "attempt_mismatch"
   | .credentialMismatch => "credential_mismatch"
   | .payloadNotAvroJson => "payload_not_avro_json"
+  | .runClosed => "run_closed"
+  | .runNotOpen => "run_not_open"
   | .notExpired => "not_expired"
 
 def expectation : Outcome → List String
@@ -254,6 +256,9 @@ def stepFields : Step → List String
       field "registration" ("[" ++ jsonString rw ++ ", " ++ toString rn ++ "]"), field "attempt" (toString attempt)]
   | .expireLeases => [field "op" (jsonString "expire_leases")]
   | .repair => [field "op" (jsonString "repair")]
+  | .cancelRun => [field "op" (jsonString "cancel_run")]
+  | .cancelRunCooperatively => [field "op" (jsonString "cancel_run_cooperatively")]
+  | .terminateRun => [field "op" (jsonString "terminate_run")]
 
 def kindName : Kind → String
   | .workflow => "workflow"
@@ -261,6 +266,7 @@ def kindName : Kind → String
 
 def scenarioEntry (sc : Scenario) : String :=
   "    {" ++ field "id" (jsonString sc.id) ++ ", " ++ field "kind" (jsonString (kindName sc.kind)) ++
+  ", " ++ field "abandon" (if sc.abandon then "true" else "false") ++
   ", \"steps\": [\n" ++
   ",\n".intercalate (sc.outcomes.map fun (step, outcome) =>
     "      {" ++ ", ".intercalate (stepFields step ++ expectation outcome) ++ "}") ++
