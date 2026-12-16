@@ -1231,6 +1231,14 @@ mod timestamp_tests {
     }
 
     #[test]
+    fn mysql_accepts_the_server_1683_templates() {
+        // Server #1683: the fold prefix check and the one-statement heartbeat
+        // keep ordered unique positions, so MySQL can convert them.
+        assert_eq!(MySql::statement(super::super::terminal_summary::FOLD_PREFIX_SQL).matches('?').count(), 4);
+        assert_eq!(MySql::statement(super::super::worker_management::HEARTBEAT_SQL).matches('?').count(), 14);
+    }
+
+    #[test]
     #[should_panic(expected = "ordered unique positions")]
     fn mysql_statement_refuses_out_of_order_positions_after_a_json_path() {
         let _ = MySql::statement("SELECT '$[*]' WHERE a=$2");

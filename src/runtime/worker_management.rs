@@ -54,12 +54,13 @@ const INTERVAL: Count = Count {
 /// A heartbeat's one write: liveness, status and metrics always, and each
 /// slot count and the cadence only when the heartbeat reports them. Each
 /// takes a mode (0 keeps the column, 1 sets the value after it, 2 clears it)
-/// and an always-bound value, so no statement binds a null.
+/// and an always-bound value, so no statement binds a null. Each position
+/// appears once, in order, as MySQL's native templates require.
 pub(super) const HEARTBEAT_SQL: &str = "UPDATE workflow_worker_registrations SET last_heartbeat_at=$1,updated_at=$2,status=$3,process_metrics=$4,\
-    available_workflow_slots=CASE WHEN $5=1 THEN $6 WHEN $5=2 THEN NULL ELSE available_workflow_slots END,\
-    available_activity_slots=CASE WHEN $7=1 THEN $8 WHEN $7=2 THEN NULL ELSE available_activity_slots END,\
-    available_session_slots=CASE WHEN $9=1 THEN $10 WHEN $9=2 THEN NULL ELSE available_session_slots END,\
-    heartbeat_interval_seconds=CASE WHEN $11=1 THEN $12 WHEN $11=2 THEN NULL ELSE heartbeat_interval_seconds END \
+    available_workflow_slots=CASE $5 WHEN 0 THEN available_workflow_slots WHEN 1 THEN $6 ELSE NULL END,\
+    available_activity_slots=CASE $7 WHEN 0 THEN available_activity_slots WHEN 1 THEN $8 ELSE NULL END,\
+    available_session_slots=CASE $9 WHEN 0 THEN available_session_slots WHEN 1 THEN $10 ELSE NULL END,\
+    heartbeat_interval_seconds=CASE $11 WHEN 0 THEN heartbeat_interval_seconds WHEN 1 THEN $12 ELSE NULL END \
     WHERE worker_id=$13 AND namespace=$14";
 
 fn invalid() -> RuntimeError {
