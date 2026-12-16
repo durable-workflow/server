@@ -330,8 +330,9 @@ impl Front {
             Ok(id) => id.map(|id| hash(&id)),
             Err(response) => return response,
         };
-        let Ok(bytes) = axum::body::to_bytes(request.into_body(), SIGN_IN_BODY_BYTES).await else {
-            return refusal(StatusCode::PAYLOAD_TOO_LARGE, "sign_in_request_too_large", "The sign-in request is too large.");
+        let bytes = match read_sign_in_body(request.into_body(), super::payload_limits::body_read_timeout()).await {
+            Ok(bytes) => bytes,
+            Err(response) => return response,
         };
         let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         let access = match body.get("access").map(Value::as_str) {
@@ -753,6 +754,29 @@ fn refusal(status: StatusCode, reason: &str, message: &str) -> Response {
     (status, Json(json!({"reason": reason, "message": message}))).into_response()
 }
 
+/// Reads the pre-authentication sign-in body within `read_timeout` and
+/// `SIGN_IN_BODY_BYTES`, closing the connection on timeout so a stalled client
+/// cannot hold a socket open indefinitely.
+async fn read_sign_in_body(body: axum::body::Body, read_timeout: Duration) -> Result<axum::body::Bytes, Response> {
+    match tokio::time::timeout(read_timeout, axum::body::to_bytes(body, SIGN_IN_BODY_BYTES)).await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(_)) => Err(refusal(StatusCode::PAYLOAD_TOO_LARGE, "sign_in_request_too_large", "The sign-in request is too large.")),
+        Err(_) => {
+            let mut response = (
+                StatusCode::REQUEST_TIMEOUT,
+                Json(json!({
+                    "reason": "request_body_timeout",
+                    "message": format!("The sign-in request body did not arrive within {} seconds.", read_timeout.as_secs()),
+                    "timeout_seconds": read_timeout.as_secs(),
+                })),
+            )
+                .into_response();
+            response.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
+            Err(response)
+        }
+    }
+}
+
 /// A storage failure, answered without its error text.
 fn storage_failure(error: super::RuntimeError) -> Response {
     if let Some(diagnostic) = error.storage_diagnostic() {
@@ -939,5 +963,25 @@ mod tests {
         assert!(limiter.retry_after("198.51.100.1").is_some());
         assert!(limiter.retry_after("203.0.113.9").is_some());
         assert_eq!(limiter.retry_after("client-7"), None);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_sign_in_body_times_out_and_closes_the_connection() {
+        use futures_util::{StreamExt, stream};
+        let stalled = stream::once(async { Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{")) })
+            .chain(stream::pending());
+        let started = Instant::now();
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_sign_in_body(axum::body::Body::from_stream(stalled), Duration::from_millis(200)),
+        )
+        .await
+        .expect("sign-in body timeout bounds the read")
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(response.headers().get(header::CONNECTION).unwrap(), "close");
+        let body: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(body["reason"], "request_body_timeout");
     }
 }

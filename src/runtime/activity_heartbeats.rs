@@ -254,6 +254,10 @@ where
                 } => refuse(StatusCode::CONFLICT, "stale_attempt"),
                 other => other,
             })?;
+        // Prove the lease credential before answering even on closed,
+        // cancelled or expired runs, so public lease identifiers alone cannot
+        // probe another worker's activity state.
+        Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), text(&body, "lease_owner")?, &body).await?;
         // Published PHP answers with this structured refusal for ordinary
         // expired authority, for any closed run, whose activity is told it
         // was cancelled, and for an attempt a cooperative cancellation

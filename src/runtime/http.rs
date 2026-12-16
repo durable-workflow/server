@@ -528,13 +528,18 @@ pub(super) async fn authenticate(runtime: &Runtime, provided: Option<&str>) -> R
         principal.subject = "anonymous".into();
         return Ok(Some((principal, Credential::Anonymous)));
     }
-    let Some(provided) = provided else {
+    let Some(provided) = provided.filter(|token| !token.is_empty()) else {
         return Ok(None);
     };
     // Match configured roles before the legacy credential, matching PHP's
     // collision precedence. Equal-length secret contents use constant-time
-    // comparison; secrets never enter response or diagnostic values.
-    let matches = |secret: Option<&str>| secret.is_some_and(|secret| bool::from(provided.as_bytes().ct_eq(secret.as_bytes())));
+    // comparison; empty secrets never authenticate; secrets never enter
+    // response or diagnostic values.
+    let matches = |secret: Option<&str>| {
+        secret
+            .filter(|secret| !secret.is_empty())
+            .is_some_and(|secret| bool::from(provided.as_bytes().ct_eq(secret.as_bytes())))
+    };
     for (secret, role) in runtime.role_tokens.iter().zip(["worker", "operator", "admin"]) {
         if matches(secret.as_deref()) {
             return Ok(Some((Principal::role(role, "token", false), Credential::Role(role))));
