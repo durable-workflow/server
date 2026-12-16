@@ -34,6 +34,9 @@ pub(crate) enum Capability {
     Prepared,
     /// The group checkpoint.
     Groups,
+    /// Contract 2's backend-owned retry delay
+    /// (`PreparedLocalRetryAdmission::CAPABILITY`).
+    Retry,
 }
 
 /// PHP's 409 for a route whose prepared role the installed runtime lacks.
@@ -62,6 +65,7 @@ pub(crate) fn refused(body: &Value, unavailable: &[&str], capability: Capability
     let (reason, required) = match capability {
         Capability::Prepared => ("prepared_local_activity_not_supported", CAPABILITY),
         Capability::Groups => ("prepared_local_activity_groups_not_supported", "prepared_local_activity_groups"),
+        Capability::Retry => ("prepared_local_activity_not_supported", "activity_retry_delay_override_v1"),
     };
     let body = laravel_rules::normalize(body);
     let worker_id = match &body["lease_owner"] {

@@ -102,3 +102,377 @@ async fn a_local_prefix_needs_a_prepared_claim_and_protocol_1_20() {
     let recorded = history_types(&run_history(&app, &run["workflow_id"], &run["run_id"]).await);
     assert!(!recorded.contains(&"VersionMarkerRecorded".to_owned()), "{recorded:?}");
 }
+
+fn descriptor(fields: Value) -> Value {
+    let mut descriptor = json!({"type":"record_local_activity","activity_type":"greet","arguments":envelope(Payload::Long(3))});
+    for (key, value) in fields.as_object().unwrap() {
+        descriptor[key] = value.clone();
+    }
+    descriptor
+}
+
+async fn prepare(app: &Router, task: &Value, sequence: i64, worker_attempt: &str, descriptor: Value) -> (StatusCode, Value) {
+    request_protocol(app, "POST", &format!("/api/worker/workflow-tasks/{}/local-activities/prepare", task["task_id"].as_str().unwrap()),
+        json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],"sequence":sequence,
+            "worker_attempt_id":worker_attempt,"descriptor":descriptor}), "1.20").await
+}
+
+async fn operate(app: &Router, task: &Value, attempt: &Value, route: &str, fields: Value) -> (StatusCode, Value) {
+    let mut body = json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"]});
+    for (key, value) in fields.as_object().unwrap() {
+        body[key] = value.clone();
+    }
+    request_protocol(app, "POST", &format!("/api/worker/workflow-tasks/{}/local-activities/{}/{route}",
+        task["task_id"].as_str().unwrap(), attempt.as_str().unwrap()), body, "1.20").await
+}
+
+/// Prepare admits the attempt under the claim; control renews both leases,
+/// heartbeat records progress, and outcome records the result once. The
+/// worker then completes its turn after the activity's sequence.
+#[tokio::test]
+async fn a_prepared_attempt_runs_under_the_claim_and_records_its_result_once() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "prepared-worker", json!(["cooperative_cancellation", PREPARED])).await;
+    let run = start(&app, "prepared-complete").await;
+    let task = claim(&app, "prepared-worker").await;
+
+    let (status, prepared) = prepare(&app, &task, 1, "callback-1", descriptor(json!({"start_to_close_timeout":60}))).await;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    assert_eq!((prepared["prepared"].clone(), prepared["duplicate"].clone(), prepared["reason"].clone(), prepared["attempt_number"].clone()),
+        (json!(true), json!(false), Value::Null, json!(1)), "{prepared}");
+    assert_eq!((prepared["worker_attempt_id"].clone(), prepared["workflow_task_id"].clone(), prepared["workflow_task_attempt"].clone(),
+        prepared["lease_owner"].clone()), (json!("callback-1"), task["task_id"].clone(), task["workflow_task_attempt"].clone(), task["lease_owner"].clone()));
+    assert!(prepared["lease_expires_at"].is_string() && prepared["start_to_close_deadline_at"].is_string(), "{prepared}");
+    assert_eq!(prepared["history_refresh_page_token"], "MA==");
+    let attempt = prepared["activity_attempt_id"].clone();
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let events = history.as_array().unwrap();
+    let started = events.iter().find(|event| event["event_type"] == "ActivityStarted").expect("started");
+    assert_eq!((started["payload"]["local_activity"].clone(), started["payload"]["local_preparation"]["worker_attempt_id"].clone(),
+        started["payload"]["activity_attempt_id"].clone()), (json!(true), json!("callback-1"), attempt.clone()), "{started}");
+    assert!(events.iter().any(|event| event["event_type"] == "ActivityScheduled" && event["payload"]["sequence"] == 1));
+
+    // The same worker attempt asking again is answered from its attempt; a
+    // different one at that sequence is refused.
+    let (status, again) = prepare(&app, &task, 1, "callback-1", descriptor(json!({"start_to_close_timeout":60}))).await;
+    assert_eq!((status, again["duplicate"].clone(), again["activity_attempt_id"].clone()), (StatusCode::OK, json!(true), attempt.clone()), "{again}");
+    let (status, other) = prepare(&app, &task, 1, "callback-2", descriptor(json!({"start_to_close_timeout":60}))).await;
+    assert_eq!((status, other["reason"].clone()), (StatusCode::CONFLICT, json!("local_activity_preparation_mismatch")), "{other}");
+    let (status, changed) = prepare(&app, &task, 1, "callback-1", descriptor(json!({"start_to_close_timeout":30}))).await;
+    assert_eq!((status, changed["reason"].clone()), (StatusCode::CONFLICT, json!("local_activity_preparation_mismatch")), "{changed}");
+
+    let (status, control) = operate(&app, &task, &attempt, "control", json!({"renew_lease":true})).await;
+    assert_eq!(status, StatusCode::OK, "{control}");
+    assert_eq!((control["active"].clone(), control["renewed"].clone(), control["stop_required"].clone(), control["task_status"].clone()),
+        (json!(true), json!(true), json!(false), json!("leased")), "{control}");
+    let (status, beat) = operate(&app, &task, &attempt, "heartbeat", json!({"progress":{"message":"half","current":1,"total":2}})).await;
+    assert_eq!((status, beat["heartbeat_recorded"].clone()), (StatusCode::OK, json!(true)), "{beat}");
+    assert!(beat["heartbeat_history_event_id"].is_string(), "{beat}");
+    let (status, bad) = operate(&app, &task, &attempt, "heartbeat", json!({"progress":{"current":"many"}})).await;
+    assert_eq!((status, bad["reason"].clone()), (StatusCode::CONFLICT, json!("invalid_local_activity_heartbeat")), "{bad}");
+
+    let report = json!({"outcome":"completed","result":envelope(Payload::Long(4))});
+    let (status, recorded) = operate(&app, &task, &attempt, "outcome", json!({"report":report})).await;
+    assert_eq!(status, StatusCode::OK, "{recorded}");
+    assert_eq!((recorded["recorded"].clone(), recorded["duplicate"].clone(), recorded["event_type"].clone(), recorded["claim_released"].clone()),
+        (json!(true), json!(false), json!("ActivityCompleted"), json!(false)), "{recorded}");
+    let (status, duplicate) = operate(&app, &task, &attempt, "outcome", json!({"report":report})).await;
+    assert_eq!((status, duplicate["duplicate"].clone(), duplicate["event_id"].clone()), (StatusCode::OK, json!(true), recorded["event_id"].clone()));
+    let (status, differs) = operate(&app, &task, &attempt, "outcome",
+        json!({"report":{"outcome":"failed","message":"late"}})).await;
+    assert_eq!((status, differs["reason"].clone()), (StatusCode::CONFLICT, json!("local_activity_outcome_mismatch")), "{differs}");
+    let (status, closed) = operate(&app, &task, &attempt, "control", json!({})).await;
+    assert_eq!((status, closed["reason"].clone()), (StatusCode::CONFLICT, json!("stale_activity_attempt")), "{closed}");
+
+    // The claim continues past the activity's sequence.
+    let (status, finished) = finish_task(&app, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Long(4))}])).await;
+    assert_eq!(status, StatusCode::OK, "{finished}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let types = history_types(&history);
+    for kind in ["ActivityScheduled", "ActivityStarted", "ActivityHeartbeatRecorded", "ActivityCompleted", "WorkflowCompleted"] {
+        assert!(types.contains(&kind.to_owned()), "{kind}: {types:?}");
+    }
+}
+
+/// A failed attempt with attempts left schedules a retry on a new workflow
+/// task and releases the claim; the worker prepares the next attempt there,
+/// and the last attempt's failure is terminal.
+#[tokio::test]
+async fn a_failed_attempt_retries_on_a_new_claim_until_its_policy_is_spent() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "retry-worker", json!(["cooperative_cancellation", PREPARED])).await;
+    let run = start(&app, "prepared-retry").await;
+    let task = claim(&app, "retry-worker").await;
+    let shape = descriptor(json!({"retry_policy":{"max_attempts":2,"backoff_seconds":[0]}}));
+
+    let (_, prepared) = prepare(&app, &task, 1, "first", shape.clone()).await;
+    let attempt = prepared["activity_attempt_id"].clone();
+    let (status, retried) = operate(&app, &task, &attempt, "outcome",
+        json!({"report":{"outcome":"failed","message":"boom","exception_type":"Flaky"}})).await;
+    assert_eq!(status, StatusCode::OK, "{retried}");
+    assert_eq!((retried["event_type"].clone(), retried["claim_released"].clone()), (json!("ActivityRetryScheduled"), json!(true)), "{retried}");
+    let created = retried["created_task_ids"].as_array().unwrap().clone();
+    assert_eq!(created.len(), 1, "{retried}");
+
+    let next = claim(&app, "retry-worker").await;
+    assert_eq!(next["task_id"], created[0], "{next}");
+    let (status, reused) = prepare(&app, &next, 1, "first", shape.clone()).await;
+    assert_eq!((status, reused["reason"].clone()), (StatusCode::CONFLICT, json!("local_activity_retry_worker_attempt_reused")), "{reused}");
+    let (status, second) = prepare(&app, &next, 1, "second", shape.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!((second["attempt_number"].clone(), second["duplicate"].clone()), (json!(2), json!(false)), "{second}");
+    let (status, failed) = operate(&app, &next, &second["activity_attempt_id"], "outcome",
+        json!({"report":{"outcome":"failed","message":"boom again","exception_type":"Flaky"}})).await;
+    assert_eq!(status, StatusCode::OK, "{failed}");
+    assert_eq!((failed["event_type"].clone(), failed["claim_released"].clone(), failed["created_task_ids"].clone()),
+        (json!("ActivityFailed"), json!(false), json!([])), "{failed}");
+    let types = history_types(&run_history(&app, &run["workflow_id"], &run["run_id"]).await);
+    assert_eq!(types.iter().filter(|kind| *kind == "ActivityStarted").count(), 2, "{types:?}");
+    assert!(types.contains(&"ActivityRetryScheduled".to_owned()) && types.contains(&"ActivityFailed".to_owned()), "{types:?}");
+}
+
+/// Preparation's refusals change nothing.
+#[tokio::test]
+async fn preparation_refuses_what_it_cannot_admit() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "plain-worker", json!(["cooperative_cancellation"])).await;
+    register(&app, "able-worker", json!(["cooperative_cancellation", PREPARED])).await;
+    start(&app, "prepared-refusals").await;
+    let plain = claim(&app, "plain-worker").await;
+    let (status, refused) = prepare(&app, &plain, 1, "a", descriptor(json!({}))).await;
+    assert_eq!((status, refused["unavailable"].clone()), (StatusCode::CONFLICT, json!(["worker_claim_capability"])), "{refused}");
+    // Release the plain claim to the prepared worker.
+    let (status, failed) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/fail", plain["task_id"].as_str().unwrap()),
+        json!({"lease_owner":plain["lease_owner"],"workflow_task_attempt":plain["workflow_task_attempt"],
+            "failure":{"message":"handoff"}}), "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{failed}");
+    let task = claim(&app, "able-worker").await;
+    assert!(task.is_object(), "{task}");
+
+    for (fields, sequence, reason) in [
+        (json!({"type":"schedule_activity"}), 1, "invalid_local_activity_preparation"),
+        (json!({"unexpected":true}), 1, "invalid_local_activity_preparation"),
+        (json!({}), 2, "local_activity_command_prefix_not_recorded"),
+        (json!({"parallel_group_path":[{"parallel_group_id":"g"}]}), 1, "local_activity_group_not_admitted"),
+    ] {
+        let (status, answer) = prepare(&app, &task, sequence, "a", descriptor(fields.clone())).await;
+        assert_eq!((status, answer["reason"].clone(), answer["prepared"].clone()), (StatusCode::CONFLICT, json!(reason), json!(false)), "{fields}: {answer}");
+    }
+    let (status, policy) = prepare(&app, &task, 1, "a", descriptor(json!({"cancellation_policy":"try_cancel"}))).await;
+    assert_eq!((status, policy["reason"].clone()), (StatusCode::CONFLICT, json!("prepared_local_activity_cancellation_policy_not_supported")), "{policy}");
+    let (status, contract) = prepare(&app, &task, 1, "a", descriptor(json!({"retry_policy":{"contract_version":2}}))).await;
+    assert_eq!((status, contract["required_capability"].clone()), (StatusCode::CONFLICT, json!("activity_retry_delay_override_v1")), "{contract}");
+    let (status, missing) = operate(&app, &task, &json!("no-such-attempt"), "control", json!({})).await;
+    assert_eq!((status, missing["reason"].clone()), (StatusCode::NOT_FOUND, json!("activity_attempt_not_found")), "{missing}");
+    let (status, older) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/local-activities/prepare", task["task_id"].as_str().unwrap()),
+        json!({}), "1.19").await;
+    assert_eq!((status, older["unavailable"].clone()), (StatusCode::CONFLICT, json!(["request_protocol"])), "{older}");
+    // Nothing was admitted: the first valid preparation is attempt 1.
+    let (status, prepared) = prepare(&app, &task, 1, "a", descriptor(json!({}))).await;
+    assert_eq!((status, prepared["attempt_number"].clone()), (StatusCode::OK, json!(1)), "{prepared}");
+}
+
+/// Runs the timeout pass for `execution` once its one-second deadline is
+/// due. The server's own sweep may enforce it first; history tells.
+async fn expire(app: &Router, execution: &Value, step: &Value) {
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let (status, pass) = request(app, "POST", "/api/system/activity-timeouts/pass", json!({"execution_ids":[execution]})).await;
+    assert_eq!(status, StatusCode::OK, "{pass} {step}");
+    assert_eq!(pass["failed"], 0, "{pass} {step}");
+}
+
+/// The deadline sweep retries an expired prepared attempt on a workflow task
+/// of its run, as `ActivityTimeoutEnforcer` does for a local execution, and
+/// the worker prepares the next attempt there; the last expiry resumes the
+/// workflow with `ActivityTimedOut`.
+#[tokio::test]
+async fn an_expired_prepared_attempt_retries_and_times_out_on_workflow_tasks() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "slow-worker", json!(["cooperative_cancellation", PREPARED])).await;
+    let run = start(&app, "prepared-timeout").await;
+    let task = claim(&app, "slow-worker").await;
+    let shape = descriptor(json!({"start_to_close_timeout":1,"retry_policy":{"max_attempts":2,"backoff_seconds":[0]}}));
+    let (status, first) = prepare(&app, &task, 1, "first", shape.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let execution = first["activity_execution_id"].clone();
+    expire(&app, &execution, &first).await;
+    let (status, late) = operate(&app, &task, &first["activity_attempt_id"], "outcome", json!({"report":{"outcome":"completed","result":envelope(Payload::Long(4))}})).await;
+    assert_eq!((status, late["reason"].clone()), (StatusCode::CONFLICT, json!("stale_activity_attempt")), "{late}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let retry = history.as_array().unwrap().iter().find(|event| event["event_type"] == "ActivityRetryScheduled").unwrap_or_else(|| panic!("{history}"));
+    assert_eq!((retry["payload"]["execution_mode"].clone(), retry["payload"]["retry_reason"].clone(), retry["payload"]["timeout_kind"].clone()),
+        (json!("local"), json!("timeout"), json!("start_to_close")), "{retry}");
+
+    // The hosting claim ends; the retry is a workflow task of the run.
+    let (status, failed) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/fail", task["task_id"].as_str().unwrap()),
+        json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],"failure":{"message":"timed out"}}), "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{failed}");
+    let next = claim(&app, "slow-worker").await;
+    assert_eq!(next["task_id"], retry["payload"]["retry_task_id"], "{next}");
+    let (status, second) = prepare(&app, &next, 1, "second", shape.clone()).await;
+    assert_eq!((status, second["attempt_number"].clone()), (StatusCode::OK, json!(2)), "{second}");
+
+    expire(&app, &execution, &second).await;
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let timed_out = history.as_array().unwrap().iter().find(|event| event["event_type"] == "ActivityTimedOut").unwrap_or_else(|| panic!("{history}"));
+    assert_eq!((timed_out["payload"]["execution_mode"].clone(), timed_out["payload"]["local_activity"].clone()), (json!("local"), json!(true)), "{timed_out}");
+}
+
+async fn recover(app: &Router, task: &Value, sequence: i64, descriptor: Value) -> (StatusCode, Value) {
+    request_protocol(app, "POST", &format!("/api/worker/workflow-tasks/{}/local-activities/recover", task["task_id"].as_str().unwrap()),
+        json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],"sequence":sequence,"descriptor":descriptor}),
+        "1.20").await
+}
+
+/// The claim and attempt leases lapse, as when the worker that held them died.
+async fn lose(database: &TestDatabase, task: &Value, attempt: &Value) {
+    database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_tasks SET lease_expires_at='2000-01-01 00:00:00.000000' WHERE id='{}'",
+        task["task_id"].as_str().unwrap()))).await;
+    database.execute(sqlx::AssertSqlSafe(format!("UPDATE activity_attempts SET lease_expires_at='2000-01-01 00:00:00.000000' WHERE id='{}'",
+        attempt.as_str().unwrap()))).await;
+}
+
+/// A new claim recovers the attempt a lost claim left running: with
+/// attempts left it schedules a cold-replay retry and releases the claim,
+/// the receipt answers a retry of the request, and the lost worker's late
+/// outcome is fenced.
+#[tokio::test]
+async fn a_new_claim_recovers_the_attempt_its_lost_claim_left_running() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "lost-worker", json!(["cooperative_cancellation", PREPARED])).await;
+    register(&app, "next-worker", json!(["cooperative_cancellation", PREPARED])).await;
+    let run = start(&app, "prepared-recovery").await;
+    let task = claim(&app, "lost-worker").await;
+    let shape = descriptor(json!({"retry_policy":{"max_attempts":2,"backoff_seconds":[0]}}));
+    let (_, first) = prepare(&app, &task, 1, "first", shape.clone()).await;
+    let attempt = first["activity_attempt_id"].clone();
+
+    // While the original claim's attempt is live, recovery waits.
+    let (status, live) = recover(&app, &task, 1, shape.clone()).await;
+    assert_eq!((status, live["reason"].clone()), (StatusCode::CONFLICT, json!("local_activity_previous_attempt_live")), "{live}");
+
+    lose(&database, &task, &attempt).await;
+    let next = claim(&app, "next-worker").await;
+    assert_eq!((next["task_id"].clone(), next["workflow_task_attempt"].clone()), (task["task_id"].clone(), json!(2)), "{next}");
+    for (sequence, shape, reason) in [
+        (2, shape.clone(), "local_activity_preparation_not_found"),
+        (1, descriptor(json!({"retry_policy":{"max_attempts":3}})), "local_activity_preparation_mismatch"),
+    ] {
+        let (status, refused) = recover(&app, &next, sequence, shape).await;
+        assert_eq!((status, refused["reason"].clone(), refused["recovered"].clone()), (StatusCode::CONFLICT, json!(reason), json!(false)), "{refused}");
+    }
+    let (status, recovered) = recover(&app, &next, 1, shape.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{recovered}");
+    assert_eq!((recovered["recovered"].clone(), recovered["duplicate"].clone(), recovered["event_type"].clone(),
+        recovered["activity_attempt_id"].clone(), recovered["claim_released"].clone(), recovered["callback_stop_state"].clone()),
+        (json!(true), json!(false), json!("ActivityRetryScheduled"), attempt.clone(), json!(true), json!("unknown")), "{recovered}");
+    let (status, again) = recover(&app, &next, 1, shape.clone()).await;
+    assert_eq!((status, again["duplicate"].clone(), again["event_id"].clone()), (StatusCode::OK, json!(true), recovered["event_id"].clone()), "{again}");
+
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let retry = history.as_array().unwrap().iter().find(|event| event["event_type"] == "ActivityRetryScheduled").unwrap_or_else(|| panic!("{history}"));
+    let recovery = &retry["payload"]["local_recovery"];
+    assert_eq!((retry["payload"]["retry_reason"].clone(), recovery["original_lease_owner"].clone(), recovery["original_workflow_task_attempt"].clone(),
+        recovery["lease_owner"].clone(), recovery["workflow_task_attempt"].clone(), retry["payload"]["activity_attempt"]["status"].clone()),
+        (json!("cold_replay"), json!("lost-worker"), json!(1), json!("next-worker"), json!(2), json!("expired")), "{retry}");
+
+    let (status, late) = operate(&app, &task, &attempt, "outcome", json!({"report":{"outcome":"completed","result":envelope(Payload::Long(4))}})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{late}");
+    assert_eq!(late["recorded"], false, "{late}");
+
+    let retried = claim(&app, "next-worker").await;
+    assert_eq!(json!([retried["task_id"].clone()]), recovered["created_task_ids"], "{retried}");
+    let (status, second) = prepare(&app, &retried, 1, "second", shape).await;
+    assert_eq!((status, second["attempt_number"].clone()), (StatusCode::OK, json!(2)), "{second}");
+}
+
+/// With no attempts left, recovery records the interruption as the
+/// activity's terminal failure and the recovering claim keeps its lease.
+#[tokio::test]
+async fn recovery_of_the_last_attempt_fails_the_activity_under_the_new_claim() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "lost-worker", json!(["cooperative_cancellation", PREPARED])).await;
+    let run = start(&app, "prepared-recovery-final").await;
+    let task = claim(&app, "lost-worker").await;
+    let (_, first) = prepare(&app, &task, 1, "first", descriptor(json!({}))).await;
+    lose(&database, &task, &first["activity_attempt_id"]).await;
+    let next = claim(&app, "lost-worker").await;
+    assert_eq!(next["workflow_task_attempt"], 2, "{next}");
+    let (status, failed) = recover(&app, &next, 1, descriptor(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{failed}");
+    assert_eq!((failed["event_type"].clone(), failed["claim_released"].clone(), failed["created_task_ids"].clone()),
+        (json!("ActivityFailed"), json!(false), json!([])), "{failed}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let event = history.as_array().unwrap().iter().find(|event| event["event_type"] == "ActivityFailed").unwrap_or_else(|| panic!("{history}"));
+    assert_eq!((event["payload"]["message"].clone(), event["payload"]["local_activity"].clone()),
+        (json!("Local activity attempt was interrupted before a terminal event."), json!(true)), "{event}");
+    let (status, finished) = finish_task(&app, &next, json!([{"type":"complete_workflow","result":envelope(Payload::Long(1))}])).await;
+    assert_eq!(status, StatusCode::OK, "{finished}");
+}
+
+/// A deadline due when the worker reports is recorded as the backend's own
+/// timeout. The server's sweep may record it first; either way it is
+/// recorded once.
+#[tokio::test]
+async fn a_due_deadline_is_recorded_as_the_timeout_once() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "late-worker", json!(["cooperative_cancellation", PREPARED])).await;
+    let run = start(&app, "prepared-due").await;
+    let task = claim(&app, "late-worker").await;
+    let (_, first) = prepare(&app, &task, 1, "first", descriptor(json!({"start_to_close_timeout":60}))).await;
+    database.execute(sqlx::AssertSqlSafe(format!("UPDATE activity_executions SET close_deadline_at='2000-01-01 00:00:00.000000' WHERE id='{}'",
+        first["activity_execution_id"].as_str().unwrap()))).await;
+    let (status, late) = operate(&app, &task, &first["activity_attempt_id"], "outcome",
+        json!({"report":{"outcome":"completed","result":envelope(Payload::Long(4))}})).await;
+    if status == StatusCode::OK {
+        assert_eq!((late["event_type"].clone(), late["recorded"].clone()), (json!("ActivityTimedOut"), json!(true)), "{late}");
+    } else {
+        assert_eq!(late["reason"], "stale_activity_attempt", "{late}");
+    }
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let timed_out: Vec<_> = history.as_array().unwrap().iter().filter(|event| event["event_type"] == "ActivityTimedOut").collect();
+    assert_eq!(timed_out.len(), 1, "{history}");
+    assert_eq!((timed_out[0]["payload"]["timeout_kind"].clone(), timed_out[0]["payload"]["local_activity"].clone()),
+        (json!("start_to_close"), json!(true)), "{history}");
+    if status == StatusCode::OK {
+        assert_eq!(timed_out[0]["payload"]["local_outcome"]["submitted_outcome"], "completed", "{history}");
+    }
+
+}
+
+/// A retry prepared past the chain's total timeout records it instead.
+#[tokio::test]
+async fn a_retry_past_the_total_timeout_records_it() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "late-worker", json!(["cooperative_cancellation", PREPARED])).await;
+    let run = start(&app, "prepared-due-retry").await;
+    let task = claim(&app, "late-worker").await;
+    let shape = descriptor(json!({"schedule_to_close_timeout":1,"retry_policy":{"max_attempts":3,"backoff_seconds":[0]}}));
+    let (_, first) = prepare(&app, &task, 1, "first", shape.clone()).await;
+    let (status, retried) = operate(&app, &task, &first["activity_attempt_id"], "outcome",
+        json!({"report":{"outcome":"failed","message":"boom","exception_type":"Flaky"}})).await;
+    assert_eq!((status, retried["event_type"].clone()), (StatusCode::OK, json!("ActivityRetryScheduled")), "{retried}");
+    let next = claim(&app, "late-worker").await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let (status, expired) = prepare(&app, &next, 1, "second", shape).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{expired}");
+    if expired["reason"] == "local_activity_deadline_expired" {
+        assert_eq!(expired["event_type"], "ActivityTimedOut", "{expired}");
+    }
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let timed_out: Vec<_> = history.as_array().unwrap().iter().filter(|event| event["event_type"] == "ActivityTimedOut").collect();
+    assert_eq!(timed_out.len(), 1, "{expired} {:?}", history_types(&history));
+    assert_eq!(timed_out[0]["payload"]["timeout_kind"], "schedule_to_close", "{history}");
+    assert_eq!(timed_out[0]["payload"]["local_activity"], true, "{history}");
+    if expired["reason"] == "local_activity_deadline_expired" {
+        assert!(expired["event_id"].is_string(), "{expired}");
+    }
+}

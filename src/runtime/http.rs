@@ -357,13 +357,13 @@ pub fn router(runtime: Runtime) -> Router {
         )
         // Native lacks the prepared local-activity role: refused as PHP
         // refuses them without it (prepared_local.rs).
-        .route("/api/worker/workflow-tasks/{task_id}/local-activities/prepare", post(prepared_local_refused))
-        .route("/api/worker/workflow-tasks/{task_id}/local-activities/recover", post(prepared_local_refused))
+        .route("/api/worker/workflow-tasks/{task_id}/local-activities/prepare", post(prepare_local_activity))
+        .route("/api/worker/workflow-tasks/{task_id}/local-activities/recover", post(recover_local_activity))
         .route("/api/worker/workflow-tasks/{task_id}/local-activities/checkpoint", post(checkpoint_local_activities))
         .route("/api/worker/workflow-tasks/{task_id}/local-activities/checkpoint-group", post(prepared_local_group_refused))
-        .route("/api/worker/workflow-tasks/{task_id}/local-activities/{attempt_id}/control", post(prepared_local_refused))
-        .route("/api/worker/workflow-tasks/{task_id}/local-activities/{attempt_id}/heartbeat", post(prepared_local_refused))
-        .route("/api/worker/workflow-tasks/{task_id}/local-activities/{attempt_id}/outcome", post(prepared_local_refused))
+        .route("/api/worker/workflow-tasks/{task_id}/local-activities/{attempt_id}/control", post(control_local_activity))
+        .route("/api/worker/workflow-tasks/{task_id}/local-activities/{attempt_id}/heartbeat", post(heartbeat_local_activity))
+        .route("/api/worker/workflow-tasks/{task_id}/local-activities/{attempt_id}/outcome", post(outcome_local_activity))
         .route(
             "/api/worker/workflow-tasks/{task_id}/local-activities/{attempt_id}/acknowledge-cancellation",
             post(prepared_local_refused),
@@ -4100,6 +4100,72 @@ async fn checkpoint_local_activities(
         response["history_refresh_page_token"] = json!("MA==");
     }
     Ok((status, Json(worker_response(response))))
+}
+
+/// POST …/local-activities/prepare (Server #1827).
+async fn prepare_local_activity(
+    Extension(runtime): Extension<Runtime>,
+    Path(task_id): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<Value>)> {
+    let (status, body) = runtime.prepare_local_activity(&task_id, request_json(&body)?, request_protocol(&headers)?).await?;
+    Ok((status, Json(body)))
+}
+
+/// POST …/local-activities/recover (Server #1827).
+async fn recover_local_activity(
+    Extension(runtime): Extension<Runtime>,
+    Path(task_id): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<Value>)> {
+    let (status, body) = runtime.recover_local_activity(&task_id, request_json(&body)?, request_protocol(&headers)?).await?;
+    Ok((status, Json(body)))
+}
+
+async fn local_activity_operation(
+    runtime: Runtime,
+    task_id: String,
+    attempt_id: String,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+    operation: super::prepared_local_attempts::Operation,
+) -> Result<(StatusCode, Json<Value>)> {
+    let (status, body) = runtime
+        .local_activity_operation(&task_id, &attempt_id, operation, request_json(&body)?, request_protocol(&headers)?)
+        .await?;
+    Ok((status, Json(body)))
+}
+
+/// POST …/local-activities/{attempt}/control.
+async fn control_local_activity(
+    Extension(runtime): Extension<Runtime>,
+    Path((task_id, attempt_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<Value>)> {
+    local_activity_operation(runtime, task_id, attempt_id, headers, body, super::prepared_local_attempts::Operation::Control).await
+}
+
+/// POST …/local-activities/{attempt}/heartbeat.
+async fn heartbeat_local_activity(
+    Extension(runtime): Extension<Runtime>,
+    Path((task_id, attempt_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<Value>)> {
+    local_activity_operation(runtime, task_id, attempt_id, headers, body, super::prepared_local_attempts::Operation::Heartbeat).await
+}
+
+/// POST …/local-activities/{attempt}/outcome.
+async fn outcome_local_activity(
+    Extension(runtime): Extension<Runtime>,
+    Path((task_id, attempt_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<Value>)> {
+    local_activity_operation(runtime, task_id, attempt_id, headers, body, super::prepared_local_attempts::Operation::Outcome).await
 }
 
 /// POST …/local-activities/*: refused before any task is read, as a PHP

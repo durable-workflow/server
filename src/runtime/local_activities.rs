@@ -1762,3 +1762,43 @@ mod tests {
         }
     }
 }
+
+/// A prepared local activity's descriptor fields, checked with the record
+/// rules a `record_local_activity` command's own fields pass (Server #1827).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct PreparedFields {
+    pub(super) activity_type: String,
+    pub(super) arguments: String,
+    pub(super) payload_codec: String,
+    pub(super) retry_policy: Option<Map<String, Value>>,
+    pub(super) timeouts: [Option<i64>; 3],
+}
+
+/// The descriptor's activity fields, or None when any is invalid. An
+/// external payload reference is resolved by the caller first; one left here
+/// is invalid.
+pub(super) fn prepared_fields(descriptor: &Value) -> Option<PreparedFields> {
+    let mut errors = Errors::default();
+    let activity_type = descriptor["activity_type"].as_str().map(trim).filter(|text| !text.is_empty())?.to_owned();
+    let policy = retry_policy(descriptor, 0, &mut errors);
+    let start = positive(descriptor, "start_to_close_timeout", 0, &mut errors);
+    let close = positive(descriptor, "schedule_to_close_timeout", 0, &mut errors);
+    let heartbeat = positive(descriptor, "heartbeat_timeout", 0, &mut errors);
+    if start.zip(close).is_some_and(|(start, close)| close < start)
+        || start.zip(heartbeat).is_some_and(|(start, heartbeat)| heartbeat > start)
+    {
+        return None;
+    }
+    let (arguments, resolved) = payload(descriptor, "arguments", 0, &PreparedCommands::default(), &mut errors).ok()?;
+    let codec = payload_codec(descriptor, resolved.as_deref(), "arguments", 0, &mut errors);
+    if !errors.0.is_empty() {
+        return None;
+    }
+    Some(PreparedFields {
+        activity_type,
+        arguments: arguments?,
+        payload_codec: codec.unwrap_or_else(|| "avro".to_owned()),
+        retry_policy: policy,
+        timeouts: [start, close, heartbeat],
+    })
+}
