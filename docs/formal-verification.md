@@ -7,14 +7,18 @@ prints conformance vectors, and the Server's own tests must agree with every
 vector. That is how a proof about the model constrains the Server.
 
 CI (`.github/workflows/formal.yml`) builds every proof, refuses `sorry`,
-`admit`, new axioms and build warnings, and regenerates the vectors and
+new axioms and build warnings, and regenerates every vector file and
 compares them byte for byte with the checked-in files. `formal/Axioms.lean`
 fails the build if a main theorem depends on anything beyond Lean's kernel
 and its three standard axioms (`propext`, `Classical.choice`, `Quot.sound`),
 so no proof trusts native code evaluation. The Rust suite in
-`shared-server-fixtures.yml` runs the conformance tests
-(`src/codec/formal_vectors.rs` and the egress test in
-`src/runtime/avro_json_egress.rs`).
+`shared-server-fixtures.yml` runs the conformance tests:
+- `src/codec/formal_vectors.rs`;
+- the egress test in `src/runtime/avro_json_egress.rs`;
+- `tests/execution/formal_leases.rs`, `formal_receipts.rs` and
+  `formal_versioning.rs`.
+
+Each runs on every database the Server supports.
 
 ## What is proven
 
@@ -224,7 +228,16 @@ Proven (`Safety.lean`):
 
 The vectors (`formal/vectors/compensation-v1.json`, printed by
 `lake exe vectors compensation`) are 7 scenarios. They target the SDKs, not
-the Server: each SDK will replay them against its saga helper.
+the Server. Each SDK replays them against its saga helper in its own tests,
+from a copy of the file:
+- Go: `workflow/saga_formal_test.go`;
+- PHP: `tests/FormalCompensationTest.php`;
+- Python: `tests/test_formal_compensation.py`;
+- Rust: `src/tests/formal_compensation.rs`.
+
+Only Go has `ContinueOnError`, so the others skip that scenario. Rust's
+`Saga::compensate` takes the saga by value, so a second compensation or a
+late registration does not compile.
 
 ## What the vectors check in the Server
 
@@ -300,10 +313,11 @@ The generator refuses to print a vector the model disagrees with.
 - **Strict Avro JSON in the vectors.** The rule is proven. The Server's own
   test (`tests/execution/avro_json_strict_activity_workers.rs`) checks the
   decline path, and the lease vectors do not exercise it.
-- **The SDKs are not yet held to the compensation vectors.** Each SDK's
-  replay test is a follow-on. The model follows Go: a second compensation
-  returns the first result. Python's helper instead raises, so that
-  scenario records a difference to resolve.
+- **The SDK copies of the compensation vectors.** Each SDK checks in a
+  copy, which must be updated by hand when the model changes. The model
+  follows Go and PHP: a second compensation returns the first result.
+  Python's helper raises `RuntimeError` instead. It still runs nothing a
+  second time, and that is what its test holds it to.
 - **SDK-side replay determinism of workflow code** is not modelled.
 
 ## Working on the model
@@ -312,6 +326,10 @@ The generator refuses to print a vector the model disagrees with.
 cd formal
 lake build                                        # checks every proof
 lake exe vectors codec > vectors/codec-value-v1.json
+lake exe vectors lease > vectors/lease-v1.json
+lake exe vectors receipts > vectors/receipts-v1.json
+lake exe vectors versioning > vectors/versioning-v1.json
+lake exe vectors compensation > vectors/compensation-v1.json
 ```
 
 `lake build` also builds `Axioms.lean`, which lists the main theorems and
