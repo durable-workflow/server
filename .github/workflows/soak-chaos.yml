@@ -1,0 +1,132 @@
+name: Multi-Replica Chaos Soak
+
+on:
+  schedule:
+    # Weekly Sunday morning opt-in run when DW_SOAK_CHAOS_ENABLED=true.
+    - cron: "17 7 * * 0"
+  workflow_dispatch:
+    inputs:
+      server_ref:
+        description: "Server commit SHA to build and soak (empty: dispatched commit)"
+        required: false
+        default: ""
+      server_image:
+        description: "Optional digest-pinned Native Server image (skips Docker build when set)"
+        required: false
+        default: ""
+      backends:
+        description: "Comma-separated subset of pgsql,mysql,sqlite"
+        required: false
+        default: "pgsql,mysql"
+      duration_seconds:
+        description: "Chaos launch duration per backend in seconds (15-1800)"
+        required: false
+        default: "180"
+      drain_seconds:
+        description: "Post-chaos drain window per backend in seconds (15-600)"
+        required: false
+        default: "90"
+      concurrency:
+        description: "Launcher concurrency (1-16)"
+        required: false
+        default: "4"
+      restart_interval:
+        description: "Seconds between rolling replica SIGKILL restarts (10-600)"
+        required: false
+        default: "35"
+      max_memory_mb:
+        description: "Peak memory ceiling per Server replica in MiB (64-2048)"
+        required: false
+        default: "256"
+      vm_plan:
+        description: "Disposable Vultr VM plan"
+        required: false
+        type: choice
+        options: [vhp-4c-8gb-amd, vhp-2c-4gb-amd]
+        default: vhp-4c-8gb-amd
+      max_spend_usd:
+        description: "Refuse to start if worst-case VM spend exceeds this USD cap"
+        required: false
+        default: "0.25"
+      cleanup_only:
+        description: "Only delete leftover soak VMs older than the lifetime cap"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soak-chaos
+  cancel-in-progress: false
+
+jobs:
+  soak:
+    name: Vultr multi-replica chaos soak
+    runs-on: ubuntu-latest
+    environment: perf-soak
+    if: >-
+      github.repository == 'durable-workflow/server' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'schedule' && vars.DW_SOAK_CHAOS_ENABLED == 'true'))
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout server
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
+
+      - name: Delete leftover soak VMs
+        if: inputs.cleanup_only
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_PERF_API_KEY }}
+          VULTR_PERF_REGION: ${{ vars.VULTR_PERF_REGION }}
+        run: scripts/perf/run-vultr-soak-chaos.sh cleanup
+
+      - name: Run multi-replica chaos soak on disposable Vultr VM
+        if: ${{ !inputs.cleanup_only }}
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_PERF_API_KEY }}
+          VULTR_PERF_REGION: ${{ vars.VULTR_PERF_REGION }}
+          VULTR_PERF_OS_ID: "2284"
+          DW_SOAK_PLAN: ${{ inputs.vm_plan || 'vhp-4c-8gb-amd' }}
+          DW_SOAK_SERVER_REF: ${{ inputs.server_ref }}
+          DW_SOAK_SERVER_IMAGE: ${{ inputs.server_image }}
+          DW_SOAK_BACKENDS: ${{ inputs.backends || 'pgsql,mysql' }}
+          DW_SOAK_DURATION_SECONDS: ${{ inputs.duration_seconds || '180' }}
+          DW_SOAK_DRAIN_SECONDS: ${{ inputs.drain_seconds || '90' }}
+          DW_SOAK_CONCURRENCY: ${{ inputs.concurrency || '4' }}
+          DW_SOAK_RESTART_INTERVAL: ${{ inputs.restart_interval || '35' }}
+          DW_SOAK_MAX_MEMORY_MB: ${{ inputs.max_memory_mb || '256' }}
+          DW_SOAK_MAX_SPEND_USD: ${{ inputs.max_spend_usd || '0.25' }}
+          DW_SOAK_MAX_VM_MINUTES: "90"
+          DW_SOAK_JOB_TIMEOUT_MINUTES: "120"
+        run: scripts/perf/run-vultr-soak-chaos.sh soak
+
+      - name: Verify this run left no VMs
+        if: ${{ always() && !inputs.cleanup_only }}
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_PERF_API_KEY }}
+          VULTR_PERF_REGION: ${{ vars.VULTR_PERF_REGION }}
+          DW_SOAK_CLEANUP_RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: scripts/perf/run-vultr-soak-chaos.sh cleanup
+
+      - name: Summarize the chaos soak
+        if: ${{ always() && !inputs.cleanup_only }}
+        run: |
+          if [ -f build/soak-chaos/summary.md ]; then
+            cat build/soak-chaos/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '## Multi-Replica Chaos Soak\n\nNo summary was produced. Inspect the provisioning log and artifacts.\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload soak artifacts
+        if: ${{ always() && !inputs.cleanup_only }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+        with:
+          name: soak-chaos-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/soak-chaos/
+          if-no-files-found: warn
+          retention-days: 90

@@ -44,22 +44,34 @@ in [`benchmarks/temporal-compare/README.md`](../benchmarks/temporal-compare/READ
 
 ## Multi-shape soak and chaos harness
 
-`scripts/perf/soak_chaos.py` drives five concurrent workflow shapes over the
+`scripts/perf/soak_chaos.py` drives six concurrent workflow shapes over the
 plain HTTP worker protocol (`fanout`, `timer-signal`, `continue-chain`,
-`child-tree`, and `cancel-abandon`) against any running Native Server while
-injecting:
+`child-tree`, `cancel-abandon`, and `update-race`) against one or more live
+Native Server replicas (`--base-urls`) while injecting:
 
 - periodic worker registration-token rotation (`--chaos-worker-churn`),
-- duplicate completion retries and conflicting keyed-signal probes
-  (`--chaos-duplicate-rate`),
-- optional hard `SIGKILL` container restarts (`--chaos-restart-container`,
-  `--chaos-restart-interval`).
+- duplicate completion retries and conflicting keyed-signal / keyed-update
+  probes (`--chaos-duplicate-rate`),
+- rolling hard `SIGKILL` container restarts (`--chaos-restart-containers`,
+  `--chaos-restart-interval`) with automatic failover across live replicas and
+  optional peak memory bounds (`--max-server-memory-mb`).
 
 After draining, it audits every launched run (including continuation chains and
 child runs) for 100% terminal liveness, strictly contiguous `1..=N` history
-sequences, at-most-once settlement per `activity_attempt_id`, single-winner
-keyed-signal `command_id` receipts, post-cancellation survival of abandoned
-activities alongside ordinary-activity fencing, and final `/api/health` +
-`/api/ready` readiness. `tests/Unit/Support/soak_chaos_test.py` covers its Avro
-codec, history auditor, and container reference validation in the `contract`
-job of [Server Perf](../.github/workflows/server-perf.yml).
+sequences, at-most-once settlement per `activity_attempt_id`, zero duplicate
+`UpdateAccepted` / `UpdateApplied` records, single-winner keyed-signal and
+keyed-update receipts, post-cancellation survival of abandoned activities
+alongside ordinary-activity fencing, and final `/api/health` + `/api/ready`
+readiness on every replica.
+
+The [Multi-Replica Chaos Soak](../.github/workflows/soak-chaos.yml) workflow
+runs `scripts/perf/run-vultr-soak-chaos.sh` and
+`scripts/perf/vultr_soak_remote.py` on a disposable Vultr VM (using the same
+`perf-soak` environment, `VULTR_PERF_API_KEY`, hard spend cap, and verified
+deletion traps as Temporal Compare), exercising two Native Server replicas
+against pinned PostgreSQL and MySQL containers from
+`benchmarks/temporal-compare/images.lock.json`.
+`tests/Unit/Support/soak_chaos_test.py` covers its Avro codec, history auditor,
+multi-replica failover, memory parser, container reference validation, and
+Vultr controller dry-run guards in the `contract` job of
+[Server Perf](../.github/workflows/server-perf.yml).

@@ -3,25 +3,32 @@
 from __future__ import annotations
 
 import importlib.util
+import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / "scripts" / "perf" / "soak_chaos.py"
+REMOTE_SCRIPT = ROOT / "scripts" / "perf" / "vultr_soak_remote.py"
+CONTROLLER = ROOT / "scripts" / "perf" / "run-vultr-soak-chaos.sh"
 
 
-def load_module():
-    spec = importlib.util.spec_from_file_location("soak_chaos", SCRIPT)
+def load_module(name: str = "soak_chaos", path: Path = SCRIPT):
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None
     assert spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["soak_chaos"] = mod
+    sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
 
 
-SOAK = load_module()
+SOAK = load_module("soak_chaos", SCRIPT)
+REMOTE = load_module("vultr_soak_remote", REMOTE_SCRIPT)
 
 
 class AvroCodecTests(unittest.TestCase):
@@ -120,11 +127,139 @@ class AuditHistoryTests(unittest.TestCase):
 class ContainerValidationTests(unittest.TestCase):
     def test_accepts_valid_docker_container_names(self) -> None:
         self.assertEqual(SOAK.container_reference("dw-server_1.prod"), "dw-server_1.prod")
+        self.assertEqual(
+            SOAK.parse_container_list("dw-a, dw-b"),
+            ("dw-a", "dw-b"),
+        )
 
     def test_rejects_shell_metacharacters_and_options(self) -> None:
         for bad in ("--help", "-v", "srv; rm -rf /", "srv && id", ""):
             with self.assertRaises(SOAK.argparse.ArgumentTypeError):
                 SOAK.container_reference(bad)
+
+
+class MultiReplicaAndUpdateAuditTests(unittest.TestCase):
+    def test_memory_parser_handles_docker_units(self) -> None:
+        self.assertAlmostEqual(SOAK.parse_docker_memory_mb("42.5MiB / 7.7GiB"), 42.5)
+        self.assertAlmostEqual(SOAK.parse_docker_memory_mb("1.5GiB / 8GiB"), 1536.0)
+        self.assertAlmostEqual(SOAK.parse_docker_memory_mb("512KiB / 8GiB"), 0.5)
+        self.assertIsNone(SOAK.parse_docker_memory_mb("-- / --"))
+
+    def test_update_history_auditor_detects_duplicates_and_missing(self) -> None:
+        ok = [
+            {"sequence": 1, "event_type": "WorkflowStarted", "payload": {}},
+            {"sequence": 2, "event_type": "UpdateAccepted", "payload": {"update_id": "u1"}},
+            {"sequence": 3, "event_type": "UpdateApplied", "payload": {"update_id": "u1"}},
+            {"sequence": 4, "event_type": "UpdateAccepted", "payload": {"update_id": "u2"}},
+            {"sequence": 5, "event_type": "UpdateApplied", "payload": {"update_id": "u2"}},
+            {"sequence": 6, "event_type": "WorkflowCompleted", "payload": {}},
+        ]
+        self.assertEqual(
+            SOAK.audit_run_history("wf-u", "r1", ok, expected_terminal="WorkflowCompleted", min_updates_applied=2),
+            [],
+        )
+        dup = list(ok[:5]) + [
+            {"sequence": 6, "event_type": "UpdateApplied", "payload": {"update_id": "u2"}},
+            {"sequence": 7, "event_type": "WorkflowCompleted", "payload": {}},
+        ]
+        violations = SOAK.audit_run_history("wf-u", "r1", dup, expected_terminal="WorkflowCompleted", min_updates_applied=2)
+        self.assertTrue(any("duplicate UpdateApplied" in v for v in violations), violations)
+
+    def test_server_client_round_robin_and_failover(self) -> None:
+        metrics = SOAK.SoakMetrics()
+        client = SOAK.ServerClient("http://127.0.0.1:18081,http://127.0.0.1:18082", "tok", "default", metrics)
+        seen: list[str] = []
+
+        def fake_http(method, url, headers, payload, timeout_seconds=15.0):
+            seen.append(url)
+            if ":18081" in url:
+                raise ConnectionError("replica-1 killed")
+            return 200, {"ok": True}
+
+        with patch.object(SOAK, "http_json", side_effect=fake_http):
+            st, body = client.call("GET", "/api/health")
+            self.assertEqual(st, 200)
+            self.assertEqual(body, {"ok": True})
+        self.assertEqual(
+            seen,
+            ["http://127.0.0.1:18081/api/health", "http://127.0.0.1:18082/api/health"],
+        )
+
+
+class VultrSoakControllerTests(unittest.TestCase):
+    def _run_controller(self, extra_env: dict[str, str], mode: str = "soak") -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "GITHUB_RUN_ID": "999",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_SHA": "a" * 40,
+                "DW_SOAK_DRY_RUN": "1",
+                "DW_SOAK_ARTIFACT_DIR": tmp,
+                **extra_env,
+            }
+            return subprocess.run(
+                ["bash", str(CONTROLLER), mode],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+
+    def test_locked_images_and_markdown_summary(self) -> None:
+        locked = REMOTE.load_locked_images()
+        self.assertIn("postgres", locked)
+        self.assertIn("mysql", locked)
+        self.assertIn("@sha256:", locked["postgres"])
+        self.assertIn("@sha256:", locked["mysql"])
+        md = REMOTE.format_markdown_summary(
+            [
+                {
+                    "backend": "pgsql",
+                    "replicas": 2,
+                    "passed": True,
+                    "workflows_started": 50,
+                    "workflows_completed": 50,
+                    "audited_runs": 72,
+                    "latency_p50_seconds": 0.4,
+                    "latency_p95_seconds": 1.1,
+                    "latency_p99_seconds": 1.8,
+                    "peak_server_memory_mb": {"a": 48.2, "b": 44.1},
+                    "chaos": {"server_restarts": 4, "worker_rotations": 20, "duplicate_probes": 60, "conflict_probes": 12},
+                    "violation_count": 0,
+                    "violations": [],
+                }
+            ],
+            {"server_target": "abc", "plan": "vhp-4c-8gb-amd", "region": "ewr", "duration_seconds": 180, "drain_seconds": 90, "concurrency": 4},
+        )
+        self.assertIn("| pgsql | 2 | PASS | 50 / 50 | 72 |", md)
+        self.assertIn("48.2", md)
+
+    def test_dry_run_succeeds_and_verifies_cleanup(self) -> None:
+        proc = self._run_controller({"DW_SOAK_BACKENDS": "pgsql,mysql", "DW_SOAK_MAX_SPEND_USD": "0.25"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Cost plan for dw-soak-chaos-999-1", proc.stdout)
+        self.assertIn("DRY-RUN Vultr API: POST /instances", proc.stderr)
+        self.assertIn("DRY-RUN Vultr API: DELETE /instances/dry-run-soak-vm", proc.stderr)
+
+    def test_refuses_spend_cap_exceeded(self) -> None:
+        proc = self._run_controller({"DW_SOAK_PLAN": "vhp-4c-8gb-amd", "DW_SOAK_MAX_VM_MINUTES": "90", "DW_SOAK_MAX_SPEND_USD": "0.10"})
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("exceeds DW_SOAK_MAX_SPEND_USD", proc.stderr)
+
+    def test_refuses_unpinned_server_image_and_bad_backends(self) -> None:
+        proc_img = self._run_controller({"DW_SOAK_SERVER_IMAGE": "durableworkflow/server:latest"})
+        self.assertEqual(proc_img.returncode, 2)
+        self.assertIn("digest-pinned", proc_img.stderr)
+
+        proc_be = self._run_controller({"DW_SOAK_BACKENDS": "pgsql,pgsql"})
+        self.assertEqual(proc_be.returncode, 2)
+        self.assertIn("duplicate entries", proc_be.stderr)
+
+    def test_cleanup_mode_dry_run_succeeds(self) -> None:
+        proc = self._run_controller({"DW_SOAK_CLEANUP_RUN": "999-1"}, mode="cleanup")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 if __name__ == "__main__":

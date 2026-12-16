@@ -55,9 +55,11 @@ ALL_SHAPES = (
     "continue-chain",
     "child-tree",
     "cancel-abandon",
+    "update-race",
 )
 
 CONTAINER_REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+MEMORY_VALUE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?i?B)", re.IGNORECASE)
 OUTPUT_DIRECTORY = Path(__file__).resolve().parents[2] / "build" / "perf"
 
 
@@ -87,6 +89,47 @@ def container_reference(value: str) -> str:
     if not CONTAINER_REFERENCE.fullmatch(value):
         raise argparse.ArgumentTypeError("expected a Docker container ID or name")
     return value
+
+
+def parse_docker_memory_mb(raw: str) -> float | None:
+    """Parses the leading usage value from `docker stats --format '{{.MemUsage}}'` in MiB."""
+    head = raw.split("/", 1)[0].strip()
+    match = MEMORY_VALUE.fullmatch(head)
+    if not match:
+        return None
+    amount = float(match.group(1))
+    unit = match.group(2).lower()
+    factors = {
+        "b": 1.0 / (1024.0 * 1024.0),
+        "kb": 1000.0 / (1024.0 * 1024.0),
+        "kib": 1.0 / 1024.0,
+        "mb": 1_000_000.0 / (1024.0 * 1024.0),
+        "mib": 1.0,
+        "gb": 1_000_000_000.0 / (1024.0 * 1024.0),
+        "gib": 1024.0,
+        "tb": 1_000_000_000_000.0 / (1024.0 * 1024.0),
+        "tib": 1024.0 * 1024.0,
+    }
+    factor = factors.get(unit)
+    return round(amount * factor, 2) if factor is not None else None
+
+
+def sample_container_memory_mb(container: str) -> float | None:
+    """Samples one validated Docker container's current memory usage in MiB without a shell."""
+    match = CONTAINER_REFERENCE.fullmatch(container)
+    if not match:
+        raise ValueError("invalid container reference")
+    proc = subprocess.run(
+        ["docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", "--", match.group(0)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    if proc.returncode != 0:
+        return None
+    line = (proc.stdout or "").strip().splitlines()
+    return parse_docker_memory_mb(line[0]) if line else None
 
 
 def restart_server_container(container: str) -> None:
@@ -260,6 +303,32 @@ def _audit_abandoned_post_cancel(prefix: str, events: list[dict[str, Any]], canc
     return violations
 
 
+def _audit_updates(
+    prefix: str, events: list[dict[str, Any]], *, min_applied: int = 0
+) -> list[str]:
+    violations: list[str] = []
+    accepted: set[str] = set()
+    applied: set[str] = set()
+    for event in events:
+        etype = event.get("event_type")
+        uid = (event.get("payload") or {}).get("update_id")
+        if not uid:
+            continue
+        if etype == "UpdateAccepted":
+            if uid in accepted:
+                violations.append(f"{prefix}: duplicate UpdateAccepted for {uid}")
+            accepted.add(uid)
+        elif etype == "UpdateApplied":
+            if uid in applied:
+                violations.append(f"{prefix}: duplicate UpdateApplied for {uid}")
+            applied.add(uid)
+    if min_applied > 0 and len(applied) < min_applied:
+        violations.append(f"{prefix}: expected at least {min_applied} UpdateApplied events, found {len(applied)}")
+    if not applied.issubset(accepted):
+        violations.append(f"{prefix}: UpdateApplied without matching UpdateAccepted: {sorted(applied - accepted)}")
+    return violations
+
+
 def audit_run_history(
     workflow_id: str,
     run_id: str,
@@ -267,6 +336,7 @@ def audit_run_history(
     *,
     expected_terminal: str | None = None,
     expect_abandoned_post_cancel: bool = False,
+    min_updates_applied: int = 0,
 ) -> list[str]:
     """Audits one durable run history and returns a list of violation strings."""
     prefix = f"{workflow_id}/{run_id}"
@@ -275,6 +345,7 @@ def audit_run_history(
 
     violations = _audit_sequences(prefix, events)
     violations.extend(_audit_activity_settlements(prefix, events))
+    violations.extend(_audit_updates(prefix, events, min_applied=min_updates_applied))
 
     terminals = [
         (idx, e.get("event_type")) for idx, e in enumerate(events) if e.get("event_type") in TERMINAL_EVENTS
@@ -321,6 +392,7 @@ class SoakMetrics:
     unexpected_5xx: list[str] = field(default_factory=list)
     registration_errors: list[str] = field(default_factory=list)
     receipt_violations: list[str] = field(default_factory=list)
+    peak_memory_mb: dict[str, float] = field(default_factory=dict)
     in_restart_window: bool = False
 
     def record_5xx(self, label: str, status: int, body: Any) -> None:
@@ -328,13 +400,42 @@ class SoakMetrics:
             if not self.in_restart_window:
                 self.unexpected_5xx.append(f"{label}: HTTP {status}: {str(body)[:240]}")
 
+    def record_memory_mb(self, container: str, mem_mb: float) -> None:
+        with self.lock:
+            prev = self.peak_memory_mb.get(container, 0.0)
+            if mem_mb > prev:
+                self.peak_memory_mb[container] = mem_mb
+
 
 class ServerClient:
-    def __init__(self, base_url: str, token: str, namespace: str, metrics: SoakMetrics) -> None:
-        self.base_url = base_url.rstrip("/")
+    def __init__(
+        self,
+        base_url: str | list[str] | tuple[str, ...],
+        token: str,
+        namespace: str,
+        metrics: SoakMetrics,
+    ) -> None:
+        if isinstance(base_url, str):
+            urls = [u.strip().rstrip("/") for u in base_url.split(",") if u.strip()]
+        else:
+            urls = [str(u).strip().rstrip("/") for u in base_url if str(u).strip()]
+        if not urls:
+            raise ValueError("at least one server base URL is required")
+        self.base_urls = tuple(urls)
+        self.base_url = self.base_urls[0]
         self.token = token
         self.namespace = namespace
         self.metrics = metrics
+        self._rr_lock = threading.Lock()
+        self._rr_idx = 0
+
+    def _next_replica_order(self) -> list[str]:
+        if len(self.base_urls) == 1:
+            return [self.base_urls[0]]
+        with self._rr_lock:
+            start = self._rr_idx % len(self.base_urls)
+            self._rr_idx += 1
+        return list(self.base_urls[start:] + self.base_urls[:start])
 
     def _headers(self, worker: bool) -> dict[str, str]:
         h = {
@@ -347,6 +448,25 @@ class ServerClient:
             h["X-Durable-Workflow-Control-Plane-Version"] = CONTROL_PLANE_VERSION
         return h
 
+    def call_url(
+        self,
+        base_url: str,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        worker: bool = False,
+        timeout: float = 15.0,
+    ) -> tuple[int, Any]:
+        url = f"{base_url.rstrip('/')}{path}"
+        try:
+            status, body = http_json(method, url, self._headers(worker), payload, timeout_seconds=timeout)
+            if status >= 500:
+                self.metrics.record_5xx(f"{method} {path} ({base_url})", status, body)
+            return status, body
+        except Exception as exc:  # noqa: BLE001
+            return 0, {"error": str(exc)}
+
     def call(
         self,
         method: str,
@@ -356,14 +476,14 @@ class ServerClient:
         worker: bool = False,
         timeout: float = 15.0,
     ) -> tuple[int, Any]:
-        url = f"{self.base_url}{path}"
-        try:
-            status, body = http_json(method, url, self._headers(worker), payload, timeout_seconds=timeout)
-            if status >= 500:
-                self.metrics.record_5xx(f"{method} {path}", status, body)
-            return status, body
-        except Exception as exc:  # noqa: BLE001
-            return 0, {"error": str(exc)}
+        last_status, last_body = 0, {}
+        for base in self._next_replica_order():
+            last_status, last_body = self.call_url(
+                base, method, path, payload, worker=worker, timeout=timeout
+            )
+            if last_status not in (0, 502, 503, 504):
+                return last_status, last_body
+        return last_status, last_body
 
 
 class SoakRunner:
@@ -380,6 +500,8 @@ class SoakRunner:
         restart_container: str | None,
         restart_interval: float,
         seed: int,
+        restart_containers: tuple[str, ...] = (),
+        max_server_memory_mb: float | None = None,
     ) -> None:
         self.client = client
         self.queue = queue
@@ -389,9 +511,15 @@ class SoakRunner:
         self.concurrency = concurrency
         self.worker_churn_seconds = worker_churn_seconds
         self.duplicate_rate = duplicate_rate
-        self.restart_container = restart_container
+        containers = list(restart_containers)
+        if restart_container and restart_container not in containers:
+            containers.insert(0, restart_container)
+        self.restart_containers = tuple(containers)
+        self.restart_container = self.restart_containers[0] if self.restart_containers else None
         self.restart_interval = restart_interval
+        self.max_server_memory_mb = max_server_memory_mb
         self.seed = seed
+        self._restart_idx = 0
 
         self.stop_launching = threading.Event()
         self.stop_workers = threading.Event()
@@ -424,6 +552,7 @@ class SoakRunner:
                     "soak-child-tree",
                     "soak-child-leaf",
                     "soak-cancel-abandon",
+                    "soak-update-race",
                 ],
                 "supported_activity_types": [
                     "soak-act-work",
@@ -433,7 +562,31 @@ class SoakRunner:
                 "capabilities": [
                     "lease_registration_token",
                     "cooperative_cancellation",
+                    "workflow_updates",
                 ],
+                "workflow_command_contracts": {
+                    "soak-update-race": {
+                        "signals": ["done"],
+                        "signal_contracts": [],
+                        "updates": ["bump"],
+                        "update_validators": [],
+                        "update_contracts": [
+                            {
+                                "name": "bump",
+                                "parameters": [
+                                    {
+                                        "name": "value",
+                                        "type": "int",
+                                        "required": True,
+                                        "variadic": False,
+                                        "default_available": False,
+                                        "allows_null": False,
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                },
                 "capability_manifest": {
                     "local_activities": {"supported": False, "minimum_protocol_version": "1.18"},
                     "worker_sessions": {"supported": False, "minimum_protocol_version": "1.18"},
@@ -688,6 +841,25 @@ class SoakRunner:
                 )
         return [{"type": "complete_workflow", "result": avro_envelope(None)}]
 
+    @staticmethod
+    def _decide_update_race(
+        task: dict[str, Any], by_type: dict[str, list[dict[str, Any]]]
+    ) -> list[dict[str, Any]]:
+        applied = len(by_type.get("UpdateApplied", []))
+        update_id = task.get("workflow_update_id")
+        if update_id:
+            commands: list[dict[str, Any]] = [
+                {"type": "complete_update", "update_id": update_id, "result": avro_envelope(applied + 1)}
+            ]
+            if applied + 1 >= 2:
+                commands.append({"type": "complete_workflow", "result": avro_envelope(applied + 1)})
+            return commands
+        if applied >= 2:
+            return [{"type": "complete_workflow", "result": avro_envelope(applied)}]
+        if not by_type.get("SignalWaitOpened"):
+            return [{"type": "open_signal_wait", "signal_name": "done"}]
+        return SoakRunner._wait_command()
+
     def _decide_workflow_commands(
         self,
         wf_type: str,
@@ -712,6 +884,8 @@ class SoakRunner:
             return self._decide_child_leaf(by_type)
         if wf_type == "soak-cancel-abandon":
             return self._decide_cancel_abandon(task, by_type, worker_id, token)
+        if wf_type == "soak-update-race":
+            return self._decide_update_race(task, by_type)
         return [{"type": "complete_workflow", "result": avro_envelope(None)}]
 
     def _wait_for_cancellation(
@@ -888,6 +1062,46 @@ class SoakRunner:
                     f"{workflow_id} key={key}: conflicting intent was accepted ({st3}): {ans3}"
                 )
 
+    def _send_keyed_updates_with_probes(self, workflow_id: str) -> None:
+        for step in (1, 2):
+            key = f"upd-{workflow_id}-{step}"
+            good_body = {
+                "request_id": key,
+                "input": avro_envelope([step]),
+                "wait_for": "accepted",
+            }
+            st1, ans1 = self._call_retry_transient(
+                "POST", f"/api/workflows/{workflow_id}/update/bump", good_body
+            )
+            if st1 not in (200, 201, 202) or not isinstance(ans1, dict):
+                continue
+            uid1 = ans1.get("update_id")
+            with self.client.metrics.lock:
+                self.client.metrics.duplicate_probes += 1
+            st2, ans2 = self._call_retry_transient(
+                "POST", f"/api/workflows/{workflow_id}/update/bump", good_body
+            )
+            if st2 in (200, 201, 202) and isinstance(ans2, dict) and uid1 and ans2.get("update_id") != uid1:
+                with self.client.metrics.lock:
+                    self.client.metrics.receipt_violations.append(
+                        f"{workflow_id} update key={key}: duplicate returned {ans2.get('update_id')} != {uid1}"
+                    )
+            with self.client.metrics.lock:
+                self.client.metrics.conflict_probes += 1
+            bad_body = {
+                "request_id": key,
+                "input": avro_envelope([step + 100]),
+                "wait_for": "accepted",
+            }
+            st3, ans3 = self._call_retry_transient(
+                "POST", f"/api/workflows/{workflow_id}/update/bump", bad_body
+            )
+            if st3 in (200, 201, 202):
+                with self.client.metrics.lock:
+                    self.client.metrics.receipt_violations.append(
+                        f"{workflow_id} update key={key}: conflicting intent was accepted ({st3}): {ans3}"
+                    )
+
     def _launch_one(self, idx: int, shape: str) -> None:
         wf_id = f"soak-{self.seed}-{shape}-{idx}"
         wf_type = f"soak-{shape}"
@@ -921,6 +1135,8 @@ class SoakRunner:
 
         if shape == "timer-signal":
             self._send_keyed_signal_with_probes(wf_id, f"sig-{wf_id}")
+        elif shape == "update-race":
+            self._send_keyed_updates_with_probes(wf_id)
         elif shape == "cancel-abandon":
             # Wait for the initial workflow task to schedule both activities.
             for _ in range(80):
@@ -966,25 +1182,38 @@ class SoakRunner:
             if not did_work:
                 time.sleep(0.02)
 
+    def _sample_all_container_memory(self) -> None:
+        for ref in self.restart_containers:
+            mem = sample_container_memory_mb(ref)
+            if mem is not None:
+                self.client.metrics.record_memory_mb(ref, mem)
+
+    def _wait_all_replicas_ready(self, timeout_seconds: float = 30.0) -> None:
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            if all(self.client.call_url(url, "GET", "/api/ready")[0] == 200 for url in self.client.base_urls):
+                return
+            time.sleep(0.25)
+
     def _perform_server_restart(self) -> None:
-        assert self.restart_container is not None
+        assert self.restart_containers
+        target = self.restart_containers[self._restart_idx % len(self.restart_containers)]
+        self._restart_idx += 1
+        self._sample_all_container_memory()
         with self.client.metrics.lock:
             self.client.metrics.in_restart_window = True
-        restart_server_container(self.restart_container)
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
-            st, _ = self.client.call("GET", "/api/ready")
-            if st == 200:
-                break
-            time.sleep(0.25)
+        restart_server_container(target)
+        self._wait_all_replicas_ready(30.0)
         with self.client.metrics.lock:
             self.client.metrics.in_restart_window = False
             self.client.metrics.server_restarts += 1
+        self._sample_all_container_memory()
 
     def _chaos_loop(self, worker_ids: list[str]) -> None:
         rng = _DeterministicRng(self.seed ^ 0xCAFE)
         last_churn = time.monotonic()
         last_restart = time.monotonic()
+        last_mem = time.monotonic()
         while not self.stop_launching.is_set():
             now = time.monotonic()
             if self.worker_churn_seconds > 0 and now - last_churn >= self.worker_churn_seconds:
@@ -992,9 +1221,12 @@ class SoakRunner:
                     with self.client.metrics.lock:
                         self.client.metrics.worker_rotations += 1
                 last_churn = now
-            if self.restart_container and self.restart_interval > 0 and now - last_restart >= self.restart_interval:
+            if self.restart_containers and self.restart_interval > 0 and now - last_restart >= self.restart_interval:
                 self._perform_server_restart()
                 last_restart = time.monotonic()
+            if self.restart_containers and now - last_mem >= 5.0:
+                self._sample_all_container_memory()
+                last_mem = now
             time.sleep(0.1)
 
     def _run_launchers(self) -> None:
@@ -1107,6 +1339,7 @@ class SoakRunner:
                     evs,
                     expected_terminal=exp_term,
                     expect_abandoned_post_cancel=(rec.shape == "cancel-abandon" and is_final),
+                    min_updates_applied=(2 if rec.shape == "update-race" and is_final else 0),
                 )
             )
             child_count, child_violations = self._audit_child_runs(evs)
@@ -1124,6 +1357,33 @@ class SoakRunner:
             f"{rec.workflow_id} ({rec.shape}): did not reach {rec.expected_status} within {self.drain_seconds}s drain "
             f"(status={status_p}, events={len(evs_p)}, tail={tail_types})"
         )
+
+    def _check_memory_bounds(self) -> list[str]:
+        self._sample_all_container_memory()
+        if self.max_server_memory_mb is None:
+            return []
+        return [
+            f"container {ref}: peak memory {peak_mb:.1f} MiB exceeded limit {self.max_server_memory_mb:.1f} MiB"
+            for ref, peak_mb in sorted(self.client.metrics.peak_memory_mb.items())
+            if peak_mb > self.max_server_memory_mb
+        ]
+
+    def _check_replica_health(self) -> tuple[int, int, dict[str, dict[str, int]], list[str]]:
+        replica_health: dict[str, dict[str, int]] = {}
+        health_status = 200
+        ready_status = 200
+        violations: list[str] = []
+        for url in self.client.base_urls:
+            h_st, _ = self.client.call_url(url, "GET", "/api/health")
+            r_st, _ = self.client.call_url(url, "GET", "/api/ready")
+            replica_health[url] = {"health": h_st, "ready": r_st}
+            if h_st != 200:
+                health_status = h_st
+                violations.append(f"{url}/api/health returned HTTP {h_st}")
+            if r_st != 200:
+                ready_status = r_st
+                violations.append(f"{url}/api/ready returned HTTP {r_st}")
+        return health_status, ready_status, replica_health, violations
 
     def run(self) -> dict[str, Any]:
         wf_workers = [f"soak-wf-{i}" for i in range(max(2, self.concurrency))]
@@ -1164,16 +1424,14 @@ class SoakRunner:
             audited_runs += count
             violations.extend(rec_violations)
 
-        health_status, _ = self.client.call("GET", "/api/health")
-        ready_status, _ = self.client.call("GET", "/api/ready")
-        if health_status != 200:
-            violations.append(f"/api/health returned HTTP {health_status}")
-        if ready_status != 200:
-            violations.append(f"/api/ready returned HTTP {ready_status}")
+        violations.extend(self._check_memory_bounds())
+        health_status, ready_status, replica_health, health_violations = self._check_replica_health()
+        violations.extend(health_violations)
 
         return {
             "passed": len(violations) == 0,
             "seed": self.seed,
+            "replicas": len(self.client.base_urls),
             "duration_seconds": self.duration_seconds,
             "shapes": list(self.shapes),
             "workflows_started": len(self.records),
@@ -1184,6 +1442,7 @@ class SoakRunner:
             "latency_p50_seconds": percentile(self.client.metrics.latencies, 0.50),
             "latency_p95_seconds": percentile(self.client.metrics.latencies, 0.95),
             "latency_p99_seconds": percentile(self.client.metrics.latencies, 0.99),
+            "peak_server_memory_mb": dict(self.client.metrics.peak_memory_mb),
             "chaos": {
                 "worker_rotations": self.client.metrics.worker_rotations,
                 "duplicate_probes": self.client.metrics.duplicate_probes,
@@ -1192,14 +1451,25 @@ class SoakRunner:
             },
             "health_status": health_status,
             "ready_status": ready_status,
+            "replica_health": replica_health,
             "violation_count": len(violations),
             "violations": violations,
         }
 
 
+def parse_container_list(value: str) -> tuple[str, ...]:
+    items = [part.strip() for part in value.split(",") if part.strip()]
+    return tuple(container_reference(item) for item in items)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Multi-shape soak & chaos harness for Durable Workflow Server")
     parser.add_argument("--base-url", default=os.environ.get("DW_SOAK_BASE_URL", "http://127.0.0.1:8080"))
+    parser.add_argument(
+        "--base-urls",
+        default=os.environ.get("DW_SOAK_BASE_URLS", ""),
+        help="Optional comma-separated replica URLs (overrides --base-url when set)",
+    )
     parser.add_argument("--token", default=os.environ.get("DW_SOAK_TOKEN", "test-token"))
     parser.add_argument("--namespace", default=os.environ.get("DW_SOAK_NAMESPACE", "default"))
     parser.add_argument("--queue", default=os.environ.get("DW_SOAK_QUEUE", "soak-chaos"))
@@ -1215,7 +1485,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional Docker container ID/name to SIGKILL and restart during the soak",
     )
+    parser.add_argument(
+        "--chaos-restart-containers",
+        type=parse_container_list,
+        default=(),
+        help="Optional comma-separated Docker container IDs/names to rolling-restart one at a time",
+    )
     parser.add_argument("--chaos-restart-interval", type=float, default=20.0)
+    parser.add_argument(
+        "--max-server-memory-mb",
+        type=float,
+        default=None,
+        help="Optional peak container memory ceiling in MiB for monitored server containers",
+    )
     parser.add_argument("--seed", type=int, default=1850)
     parser.add_argument(
         "--write-summary",
@@ -1233,8 +1515,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"unknown shapes: {unknown} (valid: {ALL_SHAPES})", file=sys.stderr)
         return 2
 
+    target_urls = args.base_urls.strip() or args.base_url
     metrics = SoakMetrics()
-    client = ServerClient(args.base_url, args.token, args.namespace, metrics)
+    client = ServerClient(target_urls, args.token, args.namespace, metrics)
     runner = SoakRunner(
         client=client,
         queue=args.queue,
@@ -1245,7 +1528,9 @@ def main(argv: list[str] | None = None) -> int:
         worker_churn_seconds=args.chaos_worker_churn,
         duplicate_rate=args.chaos_duplicate_rate,
         restart_container=args.chaos_restart_container,
+        restart_containers=args.chaos_restart_containers,
         restart_interval=args.chaos_restart_interval,
+        max_server_memory_mb=args.max_server_memory_mb,
         seed=args.seed,
     )
     report = runner.run()
