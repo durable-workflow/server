@@ -44,17 +44,19 @@ jobs:
           persist-credentials: false
       - name: Install elan
         run: |
-          curl --proto '=https' --tlsv1.2 -fsSL --retry 5 -o "$RUNNER_TEMP/elan.tar.gz" \
+          mkdir -p .lake/elan
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 5 -o .lake/elan/elan.tar.gz \
             "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-x86_64-unknown-linux-gnu.tar.gz"
-          echo "${ELAN_SHA256}  $RUNNER_TEMP/elan.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/elan.tar.gz" -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/elan-init" -y --default-toolchain none --no-modify-path
+          echo "${ELAN_SHA256}  .lake/elan/elan.tar.gz" | sha256sum -c -
+          tar -xzf .lake/elan/elan.tar.gz -C .lake/elan
+          .lake/elan/elan-init -y --default-toolchain none --no-modify-path
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Check the proofs
         run: |
-          lake build 2>&1 | tee "$RUNNER_TEMP/build.log"
+          set -o pipefail
+          lake build 2>&1 | tee .lake/build.log
           # Lean reports `sorry` as a warning; nothing unproved may land.
-          if grep -Ei "declaration uses 'sorry'|warning" "$RUNNER_TEMP/build.log"; then
+          if grep -Ei "declaration uses 'sorry'|warning" .lake/build.log; then
             echo "::error::the formal build has warnings or unproved declarations"
             exit 1
           fi
@@ -64,5 +66,6 @@ jobs:
           fi
       - name: Regenerate the conformance vectors
         run: |
-          lake exe vectors codec > "$RUNNER_TEMP/codec-value-v1.json"
-          diff -u vectors/codec-value-v1.json "$RUNNER_TEMP/codec-value-v1.json"
+          set -o pipefail
+          lake exe vectors codec > .lake/codec-value-v1.json
+          diff -u vectors/codec-value-v1.json .lake/codec-value-v1.json
