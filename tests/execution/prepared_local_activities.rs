@@ -509,8 +509,23 @@ async fn run_cancellation_fences_the_prepared_attempt_once_and_keeps_the_claim()
     assert_eq!((status, recovered["fenced"].clone(), recovered["cancellation_history_event_id"].clone()),
         (StatusCode::CONFLICT, json!(true), event), "{recovered}");
 
-    let types = history_types(&run_history(&app, &run["workflow_id"], &run["run_id"]).await);
+    // The hosting worker reports the stop it joined, once.
+    let request_id = requested["cancellation_request"]["request_id"].clone();
+    let (status, wrong) = operate(&app, &task, &attempt, "acknowledge-cancellation", json!({"request_id":"another-request"})).await;
+    assert_eq!((status, wrong["reason"].clone()), (StatusCode::CONFLICT, json!("cancellation_request_mismatch")), "{wrong}");
+    let (status, stopped) = operate(&app, &task, &attempt, "acknowledge-cancellation", json!({"request_id":request_id})).await;
+    assert_eq!((status, stopped["acknowledged"].clone(), stopped["duplicate"].clone()), (StatusCode::OK, json!(true), json!(false)), "{stopped}");
+    let (status, again) = operate(&app, &task, &attempt, "acknowledge-cancellation", json!({"request_id":request_id})).await;
+    assert_eq!((status, again["duplicate"].clone(), again["history_event_id"].clone()),
+        (StatusCode::OK, json!(true), stopped["history_event_id"].clone()), "{again}");
+
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let types = history_types(&history);
     assert_eq!(types.iter().filter(|kind| *kind == "ActivityCancelled").count(), 1, "{types:?}");
+    let receipt = history.as_array().unwrap().iter().find(|event| event["event_type"] == "ActivityCancellationAcknowledged")
+        .unwrap_or_else(|| panic!("{types:?}"));
+    assert_eq!((receipt["payload"]["evidence_source"].clone(), receipt["payload"]["local_activity"].clone(), receipt["payload"]["task"]["lease_owner"].clone()),
+        (json!("workflow_worker"), json!(true), json!("fenced-worker")), "{receipt}");
     let (status, finished) = finish_task(&app, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Long(1))}])).await;
     assert_ne!(status, StatusCode::NOT_FOUND, "{finished}");
 }

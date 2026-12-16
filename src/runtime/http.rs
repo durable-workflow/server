@@ -366,7 +366,7 @@ pub fn router(runtime: Runtime) -> Router {
         .route("/api/worker/workflow-tasks/{task_id}/local-activities/{attempt_id}/outcome", post(outcome_local_activity))
         .route(
             "/api/worker/workflow-tasks/{task_id}/local-activities/{attempt_id}/acknowledge-cancellation",
-            post(prepared_local_refused),
+            post(acknowledge_local_activity_cancellation),
         )
         .route(
             "/api/worker/workflow-tasks/{task_id}/complete",
@@ -4168,12 +4168,18 @@ async fn outcome_local_activity(
     local_activity_operation(runtime, task_id, attempt_id, headers, body, super::prepared_local_attempts::Operation::Outcome).await
 }
 
-/// POST …/local-activities/*: refused before any task is read, as a PHP
-/// server whose bridge lacks the prepared role refuses them.
-async fn prepared_local_refused(headers: HeaderMap, body: axum::body::Bytes) -> Result<(StatusCode, Json<Value>)> {
-    prepared_local(&headers, &body, super::prepared_local::Capability::Prepared)
+/// POST …/local-activities/{attempt}/acknowledge-cancellation.
+async fn acknowledge_local_activity_cancellation(
+    Extension(runtime): Extension<Runtime>,
+    Path((task_id, attempt_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<Value>)> {
+    local_activity_operation(runtime, task_id, attempt_id, headers, body, super::prepared_local_attempts::Operation::Acknowledge).await
 }
 
+/// POST …/local-activities/checkpoint-group: refused before any task is
+/// read, as a PHP server whose bridge lacks the group role refuses it.
 async fn prepared_local_group_refused(headers: HeaderMap, body: axum::body::Bytes) -> Result<(StatusCode, Json<Value>)> {
     prepared_local(&headers, &body, super::prepared_local::Capability::Groups)
 }

@@ -799,6 +799,8 @@ where
             .bind(DB::bind_time(at)).bind(&activity_id).execute(&mut **tx).await?;
         let mut attempt_snapshot = Value::Null;
         let mut task_id = None;
+        let local = DB::optional_document_row(&activity, "activity_options")?
+            .is_some_and(|options| options["execution_mode"] == "local");
         if let Some(attempt_id) = &attempt_id {
             Self::query("UPDATE activity_attempts SET status='cancelled',lease_expires_at=NULL,closed_at=COALESCE(closed_at,$1) WHERE id=$2 AND activity_execution_id=$3 AND workflow_run_id=$4")
                 .bind(DB::bind_time(at)).bind(attempt_id).bind(&activity_id).bind(run_id).execute(&mut **tx).await?;
@@ -807,8 +809,6 @@ where
             let live = DB::string(&attempt, "workflow_task_id")?;
             // A prepared local attempt's task is the workflow claim hosting
             // it: PHP cancels only an activity task, so that claim stays.
-            let local = DB::optional_document_row(&activity, "activity_options")?
-                .is_some_and(|options| options["execution_mode"] == "local");
             // The task keeps its owner and attempt count, as PHP's does.
             if !local {
                 Self::query("UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL,last_error=NULL WHERE id=$1 AND workflow_run_id=$2 AND status IN ('ready','leased')")
@@ -828,6 +828,11 @@ where
         payload["attempt_number"] = json!(DB::number(&cancelled, "attempt_count")?);
         payload["cancelled_at"] = json!(DB::optional_instant(&cancelled, "closed_at")?);
         payload["activity_attempt"] = attempt_snapshot;
+        if local {
+            payload["execution_mode"] = json!("local");
+            payload["local_activity"] = json!(true);
+            payload["workflow_task_id"] = Value::Null;
+        }
         if let Some(task_id) = &task_id {
             let task = Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(task_id).fetch_one(&mut **tx).await?;
             payload["task"] = Self::task_snapshot(&task)?;

@@ -75,6 +75,7 @@ pub(crate) enum Operation {
     Control,
     Heartbeat,
     Outcome,
+    Acknowledge,
 }
 
 /// PHP's `toISOString()`: UTC, microseconds and `Z`.
@@ -1247,6 +1248,15 @@ const OPERATION_RULES: &laravel_rules::Rules = &[
     ("progress", &[Rule::Nullable, Rule::Array]),
 ];
 
+const ACKNOWLEDGE_RULES: &laravel_rules::Rules = &[
+    ("lease_owner", &[Rule::Required, Rule::String, Rule::Max(255)]),
+    ("workflow_task_attempt", &[Rule::Required, Rule::Integer, Rule::Min(1)]),
+    ("renew_lease", &[Rule::Nullable, Rule::Boolean]),
+    ("report", &[Rule::Nullable, Rule::Array]),
+    ("request_id", &[Rule::Required, Rule::String, Rule::Max(255)]),
+    ("progress", &[Rule::Nullable, Rule::Array]),
+];
+
 const OUTCOME_RULES: &laravel_rules::Rules = &[
     ("lease_owner", &[Rule::Required, Rule::String, Rule::Max(255)]),
     ("workflow_task_attempt", &[Rule::Required, Rule::Integer, Rule::Min(1)]),
@@ -1359,7 +1369,12 @@ store_methods! {
             return Ok(refusal);
         }
         let body = laravel_rules::normalize(&body);
-        if let Some(invalid) = validation(&body, if operation == Operation::Outcome { OUTCOME_RULES } else { OPERATION_RULES }) {
+        let rules = match operation {
+            Operation::Outcome => OUTCOME_RULES,
+            Operation::Acknowledge => ACKNOWLEDGE_RULES,
+            _ => OPERATION_RULES,
+        };
+        if let Some(invalid) = validation(&body, rules) {
             return Ok(invalid);
         }
         if operation == Operation::Outcome && body["report"].get("next_retry_delay_seconds").is_some() {
@@ -1399,6 +1414,11 @@ store_methods! {
         Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), &owner, &body).await?;
         let current = Self::lease_owner_fresh(&mut tx, &self.namespace, &owner, self.worker_stale_after_seconds).await?;
         let answer = match operation {
+            // A dead, drained or replaced registration may still report the
+            // stop its surviving supervisor joined.
+            Operation::Acknowledge => {
+                Self::acknowledge_local_cancellation(&mut tx, attempt_id, &owner, body["request_id"].as_str().unwrap_or_default(), task_attempt).await?
+            }
             Operation::Outcome => {
                 let received = Self::outcome_receipt_exists(&mut tx, &attempt).await?;
                 if !current && !received {
@@ -1422,7 +1442,8 @@ store_methods! {
             }
         };
         let wrote = answer["recorded"] == true && answer["duplicate"] == false
-            || answer["renewed"] == true || answer["heartbeat_recorded"] == true || answer["fenced"] == true;
+            || answer["renewed"] == true || answer["heartbeat_recorded"] == true || answer["fenced"] == true
+            || answer["acknowledged"] == true && answer["duplicate"] == false;
         if wrote {
             tx.commit().await?;
             self.wake.notify_waiters();

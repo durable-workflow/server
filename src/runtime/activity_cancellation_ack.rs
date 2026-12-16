@@ -166,6 +166,112 @@ store_methods! {
         Ok(with_protocol(outcome(true, false, None, Some(event))))
     }
 
+    /// `ActivityCancellationAcknowledgement::recordLocalStopped`: the hosting
+    /// worker's stop receipt for a prepared local attempt an accepted request
+    /// cancelled. The receipt keeps the original claim's snapshot.
+    pub(super) async fn acknowledge_local_cancellation(tx: &mut Transaction<'_, DB>, attempt_id: &str, owner: &str, request_id: &str,
+        task_attempt: i64) -> Result<Value>
+    {
+        let refused = |reason: &str| Ok(json!({"acknowledged":false,"duplicate":false,"reason":reason,"history_event_id":null}));
+        if task_attempt < 1 {
+            return refused("local_activity_workflow_claim_mismatch");
+        }
+        let Some(attempt) = Self::query("SELECT * FROM activity_attempts WHERE id=$1").bind(attempt_id).fetch_optional(&mut **tx).await? else {
+            return refused("activity_attempt_not_found");
+        };
+        let Some(activity) = Self::query("SELECT * FROM activity_executions WHERE id=$1")
+            .bind(DB::string(&attempt, "activity_execution_id")?).fetch_optional(&mut **tx).await?
+        else {
+            return refused("activity_attempt_not_found");
+        };
+        if !DB::optional_document_row(&activity, "activity_options")?.is_some_and(|options| options["execution_mode"] == "local") {
+            return refused("activity_is_not_local");
+        }
+        let run_id = DB::string(&attempt, "workflow_run_id")?;
+        let task = match DB::optional_string(&attempt, "workflow_task_id")? {
+            Some(task_id) => Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(task_id).fetch_optional(&mut **tx).await?,
+            None => None,
+        };
+        let run = Self::query("SELECT id FROM workflow_runs WHERE id=$1").bind(&run_id).fetch_optional(&mut **tx).await?;
+        let (Some(task), Some(_)) = (task, run) else {
+            return refused("activity_claim_not_found");
+        };
+        let task_id = DB::string(&task, "id")?;
+        let execution_id = DB::string(&activity, "id")?;
+        if owner.is_empty() || request_id.is_empty()
+            || DB::optional_string(&activity, "current_attempt_id")?.as_deref() != Some(attempt_id)
+            || DB::string(&activity, "workflow_run_id")? != run_id
+            || DB::string(&task, "workflow_run_id")? != run_id
+            || DB::optional_string(&attempt, "lease_owner")?.as_deref() != Some(owner)
+            || DB::string(&task, "task_type")? != "workflow"
+        {
+            return refused("activity_cancellation_acknowledgement_fence_mismatch");
+        }
+        let (_, facts) = Self::scope_run(tx, &run_id).await?;
+        let events = Self::scope_events(tx, &run_id).await?;
+        if facts.request_id.as_deref() != Some(request_id)
+            && !events.iter().any(|event| event.kind == "CancellationScopeRequested" && event.payload["request_id"] == request_id)
+        {
+            return refused("cancellation_request_mismatch");
+        }
+        let Some((cancellation_event, cancellation)) =
+            Self::activity_cancellation_event(tx, &run_id, request_id, &execution_id, attempt_id).await?
+        else {
+            return refused("activity_cancellation_not_recorded");
+        };
+        let snapshot = &cancellation["activity_attempt"];
+        if snapshot["id"] != attempt_id || snapshot["status"] != "cancelled" || snapshot["lease_owner"] != owner
+            || snapshot["task_id"] != task_id.as_str() || snapshot["activity_execution_id"] != execution_id.as_str()
+        {
+            return refused("activity_cancellation_snapshot_mismatch");
+        }
+        // `originalLocalClaim`: the claim that started the attempt, before
+        // its cancellation.
+        let Some(cancelled) = events.iter().find(|event| event.id == cancellation_event) else {
+            return refused("activity_cancellation_not_recorded");
+        };
+        let local = |payload: &Value| payload["local_activity"] == true && payload["execution_mode"] == "local";
+        let started = events.iter().find(|event| event.kind == "ActivityStarted" && event.sequence < cancelled.sequence
+            && event.payload["activity_attempt_id"] == attempt_id);
+        let claim = started.map(|started| started.payload["task"].clone()).unwrap_or(Value::Null);
+        if !local(&cancellation) || started.is_none_or(|started| !local(&started.payload)
+                || started.payload["activity_execution_id"] != cancellation["activity_execution_id"]
+                || started.payload["workflow_task_id"] != task_id.as_str())
+            || claim["id"] != task_id.as_str() || claim["type"] != "workflow" || claim["status"] != "leased"
+            || claim["lease_owner"] != owner || claim["attempt_count"].as_i64() != Some(task_attempt)
+        {
+            return refused("local_activity_workflow_claim_mismatch");
+        }
+        let Some((root_request_id, deadline)) = super::cancellation_scopes::cancellation_facts(&events, &facts, cancelled)
+            .filter(|(request, _, _)| request == request_id)
+            .and_then(|(_, root, deadline)| Some((root, chrono::DateTime::parse_from_rfc3339(&deadline).ok()?.with_timezone(&chrono::Utc))))
+        else {
+            return refused("cancellation_context_not_recorded");
+        };
+        if let Some((event, _)) = Self::acknowledgement_event(tx, &run_id, &cancellation_event, attempt_id).await? {
+            return Ok(json!({"acknowledged":true,"duplicate":true,"reason":null,"history_event_id":event}));
+        }
+        if DB::string(&attempt, "status")? != "cancelled" || DB::string(&activity, "status")? != "cancelled" {
+            return refused("activity_cancellation_not_fenced");
+        }
+        let at = now();
+        let payload = json!({"execution_mode":"local","local_activity":true,
+            "sequence":DB::number(&activity,"sequence")?,"activity_execution_id":execution_id,
+            "activity_attempt_id":attempt_id,"lease_owner":owner,"cancellation_history_event_id":cancellation_event,
+            "request_id":request_id,"root_request_id":root_request_id,"cleanup_deadline_at":micros(deadline),
+            "callback_state":"stopped","evidence_source":"workflow_worker","acknowledged_at":micros(at),
+            "received_after_deadline":at >= deadline,"workflow_task_id":task_id,"task":claim});
+        Self::append_by_command_id(tx, &run_id, "ActivityCancellationAcknowledged", payload, Some(&task_id), request_id).await?;
+        Self::query("UPDATE workflow_runs SET last_progress_at=$1 WHERE id=$2")
+            .bind(DB::bind_time(at)).bind(&run_id).execute(&mut **tx).await?;
+        let event = Self::query("SELECT h.id FROM workflow_history_events h JOIN workflow_runs r ON r.id=h.workflow_run_id AND r.last_history_sequence=h.sequence WHERE h.workflow_run_id=$1")
+            .bind(&run_id).fetch_one(&mut **tx).await?;
+        let event = DB::string(&event, "id")?;
+        Self::resume_activity_cancellation_wait(tx, &run_id, request_id, &execution_id, &event).await?;
+        tx.summary_changed(&run_id);
+        Ok(json!({"acknowledged":true,"duplicate":false,"reason":null,"history_event_id":event}))
+    }
+
     /// The status route's `cancellation_acknowledgement` receipt: present once
     /// the run's cooperative request cancelled this attempt.
     pub(super) async fn activity_cancellation_receipt(
