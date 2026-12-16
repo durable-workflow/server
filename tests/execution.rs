@@ -394,6 +394,8 @@ mod closed_wait_timeouts;
 mod parallel_all;
 #[path = "execution/parallel_children.rs"]
 mod parallel_children;
+#[path = "execution/mixed_child_groups.rs"]
+mod mixed_child_groups;
 
 #[path = "execution/workflow_failures.rs"]
 mod workflow_failures;

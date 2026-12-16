@@ -311,7 +311,7 @@ async fn failed_cancelled_and_terminated_members_wake_immediately_without_reopen
 }
 
 #[tokio::test]
-async fn incomplete_nested_mixed_selected_and_started_groups_leave_the_original_lease_unchanged() {
+async fn incomplete_nested_selected_and_started_groups_leave_the_original_lease_unchanged() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -323,7 +323,6 @@ async fn incomplete_nested_mixed_selected_and_started_groups_leave_the_original_
     for shape in [
         "duplicate",
         "nested",
-        "mixed",
         "select",
         "started",
         "scope",
@@ -339,17 +338,6 @@ async fn incomplete_nested_mixed_selected_and_started_groups_leave_the_original_
                     .as_array_mut()
                     .unwrap()
                     .push(group);
-            }
-            "mixed" => {
-                for command in commands.as_array_mut().unwrap() {
-                    command["parallel_group_kind"] = json!("mixed");
-                    command["parallel_group_id"] = json!("parallel-calls:1:2");
-                    let mut entry = command.clone();
-                    entry.as_object_mut().unwrap().retain(|key, _| {
-                        key.starts_with("parallel_group_") && key != "parallel_group_path"
-                    });
-                    command["parallel_group_path"] = json!([entry]);
-                }
             }
             "select" => commands[0]["parallel_group_mode"] = json!("select"),
             "started" => commands[0]["await"] = json!("started"),
