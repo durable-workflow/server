@@ -2833,6 +2833,33 @@ impl Runtime {
         if !held {
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
         }
+        // Server #1824: a body refusal is answered with the ownership guard's
+        // refusal when the claim is stale, as PHP guards before it reads
+        // commands. The transport rules (`completion_rules`) ran earlier, as
+        // they do in PHP, so the claim's own fields are well formed.
+        let claim = json!({"lease_owner": body["lease_owner"], "workflow_task_attempt": body["workflow_task_attempt"],
+            "registration_token": body["registration_token"]});
+        match self.complete_or_checkpoint_checked(task_id, body, worker, protocol, checkpoint).await {
+            Err(error) if super::workflow_task_guard::body_refusal(&error) => {
+                let stale = match &*self.storage {
+                    Storage::Sqlite(store) => store.stale_claim_refusal(task_id, &claim).await,
+                    Storage::Postgres(store) => store.stale_claim_refusal(task_id, &claim).await,
+                    Storage::MySql(store) => store.stale_claim_refusal(task_id, &claim).await,
+                };
+                Err(stale.ok().flatten().unwrap_or(error))
+            }
+            other => other,
+        }
+    }
+
+    async fn complete_or_checkpoint_checked(
+        &self,
+        task_id: &str,
+        body: Value,
+        worker: Option<super::runtime_credentials::Principal>,
+        protocol: Option<&str>,
+        checkpoint: Option<&super::scope_checkpoint::Checkpoint>,
+    ) -> Result<Value> {
         self.check_command_payloads(&body).await?;
         // Resolve the resumed signal before taking the transfer slot for
         // command references. Either operation can need that same slot.

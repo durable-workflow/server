@@ -7,6 +7,18 @@ use super::RuntimeError;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
+/// Whether `error` refuses the completion's body (422, or 413 for a payload
+/// budget) rather than its claim. Server #1824: a stale owner's completion is
+/// answered with the ownership guard's refusal, not its body's, so the worker
+/// learns its claim was lost.
+pub(super) fn body_refusal(error: &RuntimeError) -> bool {
+    let status = match error {
+        RuntimeError::Refused { status, .. } | RuntimeError::Protocol { status, .. } => *status,
+        _ => return false,
+    };
+    status == StatusCode::UNPROCESSABLE_ENTITY || status == StatusCode::PAYLOAD_TOO_LARGE
+}
+
 pub(super) fn refusal(
     task_id: &str,
     attempt: &Value,

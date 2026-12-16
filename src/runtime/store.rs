@@ -7146,6 +7146,38 @@ where
         }
     }
 
+    /// Server #1824: the ownership guard's refusal for a completion whose
+    /// body was refused, or `None` when the claim is still current. PHP runs
+    /// its ownership guard before it normalizes commands or reads their
+    /// payloads, so a stale owner learns that its claim was lost (409), not
+    /// that its commands were malformed (422). Native checks most of a
+    /// batch before it takes the transition lock, so this asks the guard
+    /// afterwards, and only on that refusal path; an accepted completion
+    /// pays nothing. A stale claim never becomes current again, since every
+    /// new claim takes a new attempt. `claim` holds the request's
+    /// `lease_owner`, `workflow_task_attempt` and `registration_token`.
+    pub(super) async fn stale_claim_refusal(&self, task_id: &str, claim: &Value) -> Result<Option<super::RuntimeError>> {
+        let mut tx = self.begin().await?;
+        let task = match self.task_row(&mut tx, task_id).await {
+            Ok(task) => task,
+            Err(_) => {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+        };
+        let refusal = if DB::string(&task, "task_type")? == "workflow" {
+            Self::workflow_task_guard(&mut tx, &task, claim, self.worker_stale_after_seconds)
+                .await
+                .err()
+                .filter(|error| !matches!(error, super::RuntimeError::Database(_) | super::RuntimeError::TransitionQueueTimeout))
+                .map(|error| Self::not_recorded(&task, claim, error))
+        } else {
+            None
+        };
+        tx.rollback().await?;
+        Ok(refusal)
+    }
+
     /// PHP's workflow task ownership guard, in PHP's order: a task that is
     /// no longer leased first (run_closed when its run has closed), then the
     /// lease's expiry, owner and attempt, and finally the owner's
