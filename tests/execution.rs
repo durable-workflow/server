@@ -97,6 +97,8 @@ mod lease_credentials;
 mod formal_leases;
 #[path = "execution/formal_receipts.rs"]
 mod formal_receipts;
+#[path = "execution/formal_versioning.rs"]
+mod formal_versioning;
 #[path = "execution/route_policy.rs"]
 mod route_policy;
 #[path = "execution/selected_run_signals.rs"]

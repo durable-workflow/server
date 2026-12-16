@@ -1,0 +1,76 @@
+{
+  "fixture_schema": "durable-workflow.formal-versioning/v1",
+  "generator": "formal/Vectors.lean (lake exe vectors versioning)",
+  "scenarios": [
+    {"id": "activation-waits-for-every-worker", "steps": [
+      {"op": "register", "worker": "worker-1", "patch_ids": ["rate"], "expect": "ok"},
+      {"op": "register", "worker": "worker-2", "patch_ids": [], "expect": "ok"},
+      {"op": "stage", "change_id": "rate", "expect": "ok"},
+      {"op": "activate", "change_id": "rate", "expect": "unready"},
+      {"op": "register", "worker": "worker-2", "patch_ids": ["rate"], "expect": "ok"},
+      {"op": "activate", "change_id": "rate", "expect": "ok"},
+      {"op": "activate", "change_id": "rate", "expect": "already_active"},
+      {"op": "stage", "change_id": "rate", "expect": "already_staged"},
+      {"op": "activate", "change_id": "other", "expect": "not_staged"}
+    ]},
+    {"id": "inactive-change-records-the-old-path", "steps": [
+      {"op": "register", "worker": "worker-1", "patch_ids": ["rate"], "expect": "ok"},
+      {"op": "stage", "change_id": "rate", "expect": "ok"},
+      {"op": "poll", "worker": "worker-1", "expect": "delivered"},
+      {"op": "record", "worker": "worker-1", "change_id": "rate", "version": 1, "expect": "marker_mismatch"},
+      {"op": "record", "worker": "worker-1", "change_id": "rate", "version": -1, "expect": "ok"},
+      {"op": "poll", "worker": "worker-1", "expect": "delivered"},
+      {"op": "record", "worker": "worker-1", "change_id": "rate", "version": -1, "expect": "already_recorded"},
+      {"op": "finish", "worker": "worker-1", "expect": "ok"}
+    ]},
+    {"id": "active-change-records-the-new-path", "steps": [
+      {"op": "register", "worker": "worker-1", "patch_ids": ["rate"], "expect": "ok"},
+      {"op": "register", "worker": "worker-2", "patch_ids": ["rate"], "expect": "ok"},
+      {"op": "stage", "change_id": "rate", "expect": "ok"},
+      {"op": "activate", "change_id": "rate", "expect": "ok"},
+      {"op": "poll", "worker": "worker-1", "expect": "delivered"},
+      {"op": "record", "worker": "worker-1", "change_id": "rate", "version": -1, "expect": "marker_mismatch"},
+      {"op": "record", "worker": "worker-1", "change_id": "rate", "version": 1, "expect": "ok"},
+      {"op": "register", "worker": "worker-3", "patch_ids": [], "expect": "ok"},
+      {"op": "poll", "worker": "worker-3", "expect": "not_replayable"},
+      {"op": "poll", "worker": "worker-2", "expect": "delivered"},
+      {"op": "finish", "worker": "worker-2", "expect": "ok"}
+    ]},
+    {"id": "the-claim-freezes-the-rollout", "steps": [
+      {"op": "register", "worker": "worker-1", "patch_ids": ["rate"], "expect": "ok"},
+      {"op": "stage", "change_id": "rate", "expect": "ok"},
+      {"op": "poll", "worker": "worker-1", "expect": "delivered"},
+      {"op": "activate", "change_id": "rate", "expect": "ok"},
+      {"op": "record", "worker": "worker-1", "change_id": "rate", "version": 1, "expect": "marker_mismatch"},
+      {"op": "record", "worker": "worker-1", "change_id": "rate", "version": -1, "expect": "ok"}
+    ]},
+    {"id": "an-unready-change-refuses-the-new-path", "steps": [
+      {"op": "register", "worker": "worker-1", "patch_ids": ["rate"], "expect": "ok"},
+      {"op": "stage", "change_id": "rate", "expect": "ok"},
+      {"op": "activate", "change_id": "rate", "expect": "ok"},
+      {"op": "poll", "worker": "worker-1", "expect": "delivered"},
+      {"op": "register", "worker": "worker-2", "patch_ids": [], "expect": "ok"},
+      {"op": "record", "worker": "worker-1", "change_id": "rate", "version": 1, "expect": "unready"},
+      {"op": "retire", "worker": "worker-2", "expect": "ok"},
+      {"op": "record", "worker": "worker-1", "change_id": "rate", "version": 1, "expect": "ok"}
+    ]},
+    {"id": "only-the-holder-records", "steps": [
+      {"op": "register", "worker": "worker-1", "patch_ids": ["rate"], "expect": "ok"},
+      {"op": "register", "worker": "worker-2", "patch_ids": ["rate"], "expect": "ok"},
+      {"op": "stage", "change_id": "rate", "expect": "ok"},
+      {"op": "poll", "worker": "worker-1", "expect": "delivered"},
+      {"op": "record", "worker": "worker-2", "change_id": "rate", "version": -1, "expect": "not_holder"},
+      {"op": "finish", "worker": "worker-2", "expect": "not_holder"},
+      {"op": "poll", "worker": "worker-2", "expect": "no_task"},
+      {"op": "record", "worker": "worker-1", "change_id": "rate", "version": -1, "expect": "ok"}
+    ]},
+    {"id": "an-unstaged-change-does-not-gate", "steps": [
+      {"op": "register", "worker": "worker-1", "patch_ids": [], "expect": "ok"},
+      {"op": "poll", "worker": "worker-1", "expect": "delivered"},
+      {"op": "record", "worker": "worker-1", "change_id": "other", "version": 1, "expect": "unstaged_marker"},
+      {"op": "register", "worker": "worker-2", "patch_ids": [], "expect": "ok"},
+      {"op": "poll", "worker": "worker-2", "expect": "delivered"},
+      {"op": "finish", "worker": "worker-2", "expect": "ok"}
+    ]}
+  ]
+}

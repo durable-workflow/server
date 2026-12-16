@@ -159,6 +159,45 @@ the Server. It checks the outcome at every step: accepted, retained,
 conflict, historical run or rejected. It also checks that every retained or
 conflicting answer names the command the model says it does.
 
+### Versioning: staged workflow patches
+
+Model: `formal/DurableWorkflow/Versioning/`. A workflow change is rolled
+out per task queue in two steps:
+1. An operator stages its change id. Runs that reach the change record
+   version `-1`, the old code path.
+2. The operator activates it. Runs then record version `1`.
+
+A workflow task claim freezes the queue's patch states, and the Server
+checks every staged version marker against them.
+
+Proven (`Safety.lean`):
+
+- **Activation waits for every worker** (`activation_needs_ready`). A change
+  is activated only while the queue has live workflow workers and every one
+  of them declares it.
+- **The new path needs everyone** (`new_path_needs_everyone`). A run
+  records version `1` only when the change was active at the turn's claim,
+  and is still active and ready when the marker is written. So every live
+  worker can replay the new path.
+- **Delivery is replayable** (`delivered_replayable`). A run's task is
+  delivered only to a worker that declares every staged change the run has
+  recorded.
+- **One marker per change** (`markers_unique`, `inv_step`). A run records at
+  most one marker per change, with version `-1` or `1`.
+
+The vectors (`formal/vectors/versioning-v1.json`, printed by
+`lake exe vectors versioning`) are 7 scenarios covering:
+- activation before and after readiness;
+- old-path and new-path markers;
+- a rollout that changes after the claim;
+- a cohort that turns unready before the write;
+- a worker that cannot replay a run;
+- a marker from a worker that does not hold the task;
+- a change that was never staged.
+
+`tests/execution/formal_versioning.rs` performs each step against a Server
+with workflow turns negotiated and checks the outcome at every step.
+
 ## What the vectors check in the Server
 
 `formal/vectors/codec-value-v1.json`, printed by `lake exe vectors codec`.
@@ -221,11 +260,20 @@ The generator refuses to print a vector the model disagrees with.
 
   The vectors send signals only. Updates share the same key rules in the
   Server, but the replay does not exercise them.
+- **How faithful the versioning model is.** It covers one run on one
+  queue. It does not model:
+  - a worker's release of a task whose patch it cannot replay;
+  - an open turn retained by another writer;
+  - query and update-validation replay.
+
+  The replay test cannot tell an empty poll from a withheld task, so it
+  compares them as one class. Replay determinism of workflow code itself
+  belongs to the SDKs, not the Server, and is not proven.
 - **Strict Avro JSON in the vectors.** The rule is proven. The Server's own
   test (`tests/execution/avro_json_strict_activity_workers.rs`) checks the
   decline path, and the lease vectors do not exercise it.
-- **Replay determinism, versioning and compensation order** are planned
-  follow-ons.
+- **SDK-side replay determinism and compensation order** are planned
+  follow-ons. Both live in the SDKs, so their vectors will target the SDKs.
 
 ## Working on the model
 

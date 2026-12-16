@@ -1,6 +1,6 @@
 name: Formal model
 
-# The Lean 4 model of the protocol codec, lease fences and command receipts, and its machine-checked proofs
+# The Lean 4 model of the protocol codec, lease fences, command receipts and staged patches, and its machine-checked proofs
 # (Server #1840). The build fails on any `sorry`, unproved goal or extra axiom, and the
 # checked-in conformance vectors must be exactly what the model prints. The
 # Server's conformance tests over those vectors run with the Rust suite in
@@ -74,3 +74,5 @@ jobs:
           diff -u vectors/lease-v1.json .lake/lease-v1.json
           lake exe vectors receipts > .lake/receipts-v1.json
           diff -u vectors/receipts-v1.json .lake/receipts-v1.json
+          lake exe vectors versioning > .lake/versioning-v1.json
+          diff -u vectors/versioning-v1.json .lake/versioning-v1.json

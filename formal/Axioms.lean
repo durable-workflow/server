@@ -125,3 +125,23 @@ open DurableWorkflow.Lease
 /-- info: 'DurableWorkflow.Receipts.at_most_one_admission' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms DurableWorkflow.Receipts.at_most_one_admission
+
+/-- info: 'DurableWorkflow.Versioning.activation_needs_ready' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Versioning.activation_needs_ready
+
+/-- info: 'DurableWorkflow.Versioning.new_path_needs_everyone' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Versioning.new_path_needs_everyone
+
+/-- info: 'DurableWorkflow.Versioning.delivered_replayable' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Versioning.delivered_replayable
+
+/-- info: 'DurableWorkflow.Versioning.inv_step' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Versioning.inv_step
+
+/-- info: 'DurableWorkflow.Versioning.markers_unique' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Versioning.markers_unique

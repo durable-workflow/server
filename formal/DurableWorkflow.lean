@@ -11,3 +11,6 @@ import DurableWorkflow.Lease.Scenarios
 import DurableWorkflow.Receipts.Model
 import DurableWorkflow.Receipts.Safety
 import DurableWorkflow.Receipts.Scenarios
+import DurableWorkflow.Versioning.Model
+import DurableWorkflow.Versioning.Safety
+import DurableWorkflow.Versioning.Scenarios
