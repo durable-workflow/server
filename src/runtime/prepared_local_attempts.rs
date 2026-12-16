@@ -314,7 +314,14 @@ fn local_timeout_message<DB: super::backend::Backend>(execution: &DB::Row, kind:
 
 /// The original cleanup deadline a prepared cleanup execution runs under.
 fn cleanup_deadline(options: &Value) -> Option<DateTime<Utc>> {
-    instant(&options["cancellation_cleanup"]["cleanup_deadline_at"])
+    snapshot_deadline(&options["cancellation_cleanup"])
+}
+
+/// `PortableLocalActivityCleanup::snapshotDeadline`: a snapshot's cleanup
+/// deadline, under its scope authority's ceiling when scoped.
+fn snapshot_deadline(snapshot: &Value) -> Option<DateTime<Utc>> {
+    let deadline = instant(&snapshot["cleanup_deadline_at"])?;
+    Some(instant(&snapshot["authority_deadline_at"]).map_or(deadline, |ceiling| deadline.min(ceiling)))
 }
 
 /// `PortableLocalActivityCleanup::bound`: the earlier of a deadline and the
@@ -606,29 +613,43 @@ store_methods! {
         if super::run_observation_store::terminal(&DB::string(&run, "status")?) {
             return Ok(refused_preparation("run_closed"));
         }
-        // Scope membership and cleanup authority arrive with the
-        // cancellation phases of Server #1827.
-        if descriptor.cancellation_scope_id.as_deref().is_some_and(|scope| scope != "root") {
+        // A scope admits a local activity only as cleanup proving its
+        // delivery (Server #1808); scope membership is refused.
+        let operation_scope = descriptor.cancellation_scope_id.as_deref().unwrap_or(super::cancellation_scopes::ROOT);
+        let scoped_proof = descriptor.cancellation_cleanup.as_ref().is_some_and(|proof| proof.get("scope_id").is_some());
+        if operation_scope != super::cancellation_scopes::ROOT && !scoped_proof {
             return Ok(refused_preparation("local_activity_scope_not_recorded"));
         }
         let cleanup = match &descriptor.cancellation_cleanup {
             None => None,
-            Some(proof) => match Self::cleanup_snapshot(tx, &run, proof, sequence).await? {
-                Some(snapshot) => Some(snapshot),
-                None => return Ok(refused_preparation("local_activity_cleanup_authority_mismatch")),
-            },
+            Some(proof) => {
+                let snapshot = if scoped_proof {
+                    Self::scoped_cleanup_snapshot(tx, &run_id, proof, sequence, operation_scope).await?
+                } else {
+                    Self::cleanup_snapshot(tx, &run, proof, sequence).await?
+                };
+                match snapshot {
+                    Some(snapshot) => Some(snapshot),
+                    None => return Ok(refused_preparation("local_activity_cleanup_authority_mismatch")),
+                }
+            }
         };
+        if scoped_proof
+            && let Some(refusal) = Self::operation_admission_refusal(tx, &run_id, operation_scope, sequence, descriptor.cancellation_cleanup.as_ref()).await?
+        {
+            return Ok(refused_preparation(refusal));
+        }
         if DB::optional_string(&run, "cancellation_request_command_id")?.is_some() {
             let belongs = match &cleanup {
                 Some(snapshot) => Self::cleanup_belongs(tx, &run, snapshot).await?,
                 None => false,
             };
             if !belongs {
-                return Ok(refused_preparation(if cleanup.is_some() { "local_activity_cleanup_authority_mismatch" } else { "cancellation_requested" }));
+                return Ok(refused_preparation(if cleanup.is_some() && !scoped_proof { "local_activity_cleanup_authority_mismatch" } else { "cancellation_requested" }));
             }
         }
-        if cleanup.as_ref().and_then(|snapshot| instant(&snapshot["cleanup_deadline_at"])).is_some_and(|deadline| at >= deadline) {
-            return Ok(refused_preparation("cancellation_deadline_expired"));
+        if cleanup.as_ref().and_then(snapshot_deadline).is_some_and(|deadline| at >= deadline) {
+            return Ok(refused_preparation(if scoped_proof { "local_activity_cleanup_deadline_expired" } else { "cancellation_deadline_expired" }));
         }
         if [DB::optional_instant(&run, "execution_deadline_at")?, DB::optional_instant(&run, "run_deadline_at")?]
             .into_iter().flatten().any(|deadline| at >= deadline)
@@ -728,9 +749,13 @@ store_methods! {
         if let Some(policy) = &descriptor.cancellation_policy {
             options["cancellation_policy"] = json!(policy);
         }
+        // Scoped cleanup keeps its authored scope, as replay reads it.
+        if let Some(scope) = descriptor.cancellation_scope_id.as_deref().filter(|scope| *scope != super::cancellation_scopes::ROOT) {
+            options["cancellation_scope_id"] = json!(scope);
+        }
         // Cleanup runs no later than its request's cleanup deadline.
         if let Some(cleanup) = cleanup {
-            let deadline = instant(&cleanup["cleanup_deadline_at"]);
+            let deadline = snapshot_deadline(cleanup);
             schedule_to_close = match (schedule_to_close, deadline) {
                 (Some(own), Some(deadline)) => Some(own.min(deadline)),
                 (own, deadline) => deadline.or(own),
@@ -760,6 +785,10 @@ store_methods! {
             "worker_attempt_id": worker_attempt_id,
             "workflow_task_attempt": task_attempt,
         });
+        // The preparation PHP records on both events, cleanup included.
+        if let Some(cleanup) = cleanup {
+            payload["local_preparation"]["cancellation_cleanup"] = cleanup.clone();
+        }
         Self::append(tx, &run_id, "ActivityScheduled", payload, Some(task_id), None).await?;
         tx.summary_changed(&run_id);
         Ok(execution_id)
@@ -942,8 +971,30 @@ store_methods! {
             return mismatch();
         };
         let max = execution["retry_policy"]["max_attempts"].as_i64().unwrap_or(1);
+        // Another wake-up of the run (a fired timer, an undelivered
+        // cancellation) may hold the run's one claim, and claims are taken
+        // oldest first, so the retry's own task would never be claimed. The
+        // run's current claim takes over a retry task nobody holds.
+        let adopted = match retry["retry_task_id"].as_str().filter(|retry_task| *retry_task != task_id) {
+            None => None,
+            Some(retry_task) => {
+                let open = Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(retry_task).fetch_optional(&mut **tx).await?
+                    .map(|row| -> Result<bool> {
+                        Ok(DB::string(&row, "workflow_run_id")? == run_id && DB::string(&row, "task_type")? == "workflow"
+                            && match DB::string(&row, "status")?.as_str() {
+                                "ready" => true,
+                                "leased" => DB::optional_instant(&row, "lease_expires_at")?.is_none_or(|expires| expires <= at),
+                                _ => false,
+                            })
+                    }).transpose()?;
+                if open != Some(true) {
+                    return mismatch();
+                }
+                Some(retry_task.to_owned())
+            }
+        };
         if retry_sequence <= started_sequence || retry["activity_execution_id"] != execution["id"]
-            || retry["retry_task_id"] != json!(task_id)
+            || !retry["retry_task_id"].is_string()
             || retry["retry_of_task_id"] != json!(retry_task)
             || retry["retry_after_attempt_id"] != previous["id"]
             || retry["retry_after_attempt"] != previous["attempt_number"]
@@ -971,6 +1022,10 @@ store_methods! {
         }
         if instant(&retry["retry_available_at"]).is_none_or(|available| at < available) {
             return Ok(Err(refused_preparation("local_activity_retry_not_due")));
+        }
+        if let Some(retry_task) = adopted {
+            Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL WHERE id=$1")
+                .bind(&retry_task).execute(&mut **tx).await?;
         }
         let task_attempt = DB::number(task, "attempt_count")?;
         let attempt = self.start_prepared_attempt(tx, &run_id, task, execution_row, worker_attempt_id, &descriptor.fingerprint, task_attempt, at).await?;
@@ -1052,7 +1107,7 @@ store_methods! {
         } else {
             None
         };
-        if run_cleanup.as_ref().and_then(|cleanup| instant(&cleanup["cleanup_deadline_at"])).is_some_and(|deadline| at >= deadline) {
+        if run_cleanup.as_ref().and_then(snapshot_deadline).is_some_and(|deadline| at >= deadline) {
             return refusal("cancellation_deadline_expired");
         }
         // Accepted cancellation fences the attempt at once, without waiting
@@ -1644,7 +1699,7 @@ store_methods! {
             // `renewWorkflowTask`: both leases move together; no application
             // heartbeat or execution deadline does.
             let mut expiry = at + chrono::Duration::seconds(self.workflow_task_lease_seconds);
-            if let Some(deadline) = run_cleanup.as_ref().and_then(|cleanup| instant(&cleanup["cleanup_deadline_at"])) {
+            if let Some(deadline) = run_cleanup.as_ref().and_then(snapshot_deadline) {
                 expiry = expiry.min(deadline);
             }
             Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE id=$2")
@@ -1993,11 +2048,15 @@ store_methods! {
             .map(|payload| payload["cancellation"].clone())
             .unwrap_or(Value::Null);
         let deadline = instant(&context["cleanup_deadline_at"]);
-        Ok(context["request_id"] == json!(request_id)
-            && deadline.is_some() && deadline == DB::optional_instant(run, "cancellation_deadline_at")?
-            && snapshot.get("scope_id").is_none()
-            && snapshot["request_id"] == context["request_id"]
-            && snapshot["root_request_id"] == context["root_request_id"])
+        if context["request_id"] != json!(request_id) || deadline.is_none() || deadline != DB::optional_instant(run, "cancellation_deadline_at")? {
+            return Ok(false);
+        }
+        // Scoped cleanup belongs when its scope's root is the run request's.
+        Ok(if snapshot.get("scope_id").is_some() {
+            snapshot["root_request_id"] == context["root_request_id"]
+        } else {
+            snapshot["request_id"] == context["request_id"] && snapshot["root_request_id"] == context["root_request_id"]
+        })
     }
 
     /// `PortableLocalActivityCleanup::isExecution` and `belongsToRunRequest`:
@@ -2011,8 +2070,17 @@ store_methods! {
         if !stored.is_object() {
             return Ok(None);
         }
-        let proof = json!({"request_id": stored["request_id"], "delivery_history_event_id": stored["delivery_history_event_id"]});
-        let Some(snapshot) = Self::cleanup_snapshot(tx, run, &proof, DB::number(execution_row, "sequence")?).await? else {
+        let sequence = DB::number(execution_row, "sequence")?;
+        let snapshot = if let Some(scope) = stored["scope_id"].as_str() {
+            // Scoped cleanup re-proves its scope's recorded delivery.
+            let proof = json!({"scope_id": scope, "request_id": stored["request_id"], "delivery_history_event_id": stored["delivery_history_event_id"]});
+            let operation_scope = stored["operation_scope_id"].as_str().unwrap_or(super::cancellation_scopes::ROOT);
+            Self::scoped_cleanup_snapshot(tx, &DB::string(run, "id")?, &proof, sequence, operation_scope).await?
+        } else {
+            let proof = json!({"request_id": stored["request_id"], "delivery_history_event_id": stored["delivery_history_event_id"]});
+            Self::cleanup_snapshot(tx, run, &proof, sequence).await?
+        };
+        let Some(snapshot) = snapshot else {
             return Ok(None);
         };
         let delivery = Self::query("SELECT sequence FROM workflow_history_events WHERE id=$1")

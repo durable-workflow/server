@@ -166,6 +166,8 @@ mod scope_checkpoints;
 mod prepared_local_activities;
 #[path = "execution/scope_execution.rs"]
 mod scope_execution;
+#[path = "execution/scope_cleanup.rs"]
+mod scope_cleanup;
 #[path = "execution/sdk_behavior_flags.rs"]
 mod sdk_behavior_flags;
 #[path = "execution/child_policies.rs"]
