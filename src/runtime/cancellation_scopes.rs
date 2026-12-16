@@ -825,12 +825,20 @@ fn position_reserved(events: &[Event], scopes: &[Scope], sequence: i64, scope_id
 
 /// `CancellationScopeDelivery::admissionRefusal`: a prepared scope, or an
 /// unshielded scope under one, admits no new member; an undelivered
-/// preparation reserves its boundary for every command.
-pub(super) fn admission_refusal(events: &[Event], scopes: &[Scope], scope_id: &str, sequence: i64) -> Result<Option<&'static str>> {
+/// preparation reserves its boundary for every command. Cleanup proving the
+/// prepared scope's delivery is admitted at an unreserved position.
+pub(super) fn admission_refusal(events: &[Event], scopes: &[Scope], run: &RunFacts, scope_id: &str, sequence: i64, cleanup: Option<&Value>)
+    -> Result<Option<&'static str>>
+{
     if scope_id != ROOT {
         let mut address = scope_id.to_owned();
         while let Some(scope) = find(scopes, &address) {
             if let Some(preparation) = prepared(events, scopes, &address)? {
+                if cleanup.is_some_and(|proof| proof["scope_id"] == address.as_str()
+                    && scoped_cleanup(events, scopes, run, proof, sequence, scope_id).is_some())
+                {
+                    break;
+                }
                 return Ok((!replays_original(events, preparation, scope_id, sequence)).then_some("operation_scope_cancellation_prepared"));
             }
             if scope.shield {
@@ -842,8 +850,40 @@ pub(super) fn admission_refusal(events: &[Event], scopes: &[Scope], scope_id: &s
     Ok(position_reserved(events, scopes, sequence, Some(scope_id))?.then_some("operation_cancellation_delivery_reserved"))
 }
 
+/// `PortableLocalActivityCleanup::scopedSnapshot`: the cleanup snapshot a
+/// proof of a scope's recorded delivery grants an operation in
+/// `operation_scope` at `sequence`, or None when the proof does not hold.
+pub(super) fn scoped_cleanup(events: &[Event], scopes: &[Scope], run: &RunFacts, proof: &Value, sequence: i64, operation_scope: &str)
+    -> Option<Value>
+{
+    let keys = ["scope_id", "request_id", "delivery_history_event_id"];
+    if proof.as_object()?.len() != keys.len() || keys.iter().any(|key| !proof[*key].is_string()) || proof["scope_id"] == ROOT {
+        return None;
+    }
+    let delivery = recorded(events, scopes, proof["scope_id"].as_str()?).ok()??;
+    if delivery.id != proof["delivery_history_event_id"].as_str()? || delivery.payload["request_id"] != proof["request_id"] {
+        return None;
+    }
+    let preparation = delivery.payload["preparation_history_event_id"].as_str()?;
+    let reference = reference(events, scopes, run, operation_scope, Some(preparation)).ok()??;
+    let context = &delivery.payload["cancellation"];
+    if reference.context["root_context"] != context["root_context"] {
+        return None;
+    }
+    let end = delivery.payload["sequence"].as_i64()?.checked_add(delivery.payload["sequence_span"].as_i64()?)?;
+    if sequence < end {
+        return None;
+    }
+    Some(json!({"scope_id": proof["scope_id"], "operation_scope_id": operation_scope, "request_id": context_request(context)?,
+        "root_request_id": context["root_context"]["root_request_id"], "delivery_history_event_id": delivery.id,
+        "preparation_history_event_id": reference.event_id, "cleanup_deadline_at": iso(context_deadline(context)?),
+        "authority_deadline_at": reference.authority_deadline_at}))
+}
+
 /// `validateCancellationScopeMembership` over a batch starting at `start`.
-pub(super) fn membership_refusal(events: &[Event], scopes: &[Scope], commands: &[&Value], start: i64) -> Result<Option<&'static str>> {
+pub(super) fn membership_refusal(events: &[Event], scopes: &[Scope], run: &RunFacts, commands: &[&Value], start: i64)
+    -> Result<Option<&'static str>>
+{
     for command in commands {
         if let Some(scope) = command["cancellation_scope_id"].as_str()
             && command["type"].as_str().is_some_and(|kind| MEMBER_COMMANDS.contains(&kind))
@@ -854,7 +894,7 @@ pub(super) fn membership_refusal(events: &[Event], scopes: &[Scope], commands: &
     }
     for (offset, command) in commands.iter().enumerate() {
         let scope = command["cancellation_scope_id"].as_str().unwrap_or(ROOT);
-        if let Some(refusal) = admission_refusal(events, scopes, scope, start + offset as i64)? {
+        if let Some(refusal) = admission_refusal(events, scopes, run, scope, start + offset as i64, command.get("cancellation_cleanup"))? {
             return Ok(Some(refusal));
         }
     }
@@ -1615,7 +1655,7 @@ store_methods! {
         if parent != ROOT && find(&scopes, parent).is_none() {
             return Err(no("cancellation_scope_parent_not_recorded"));
         }
-        if let Some(refusal) = admission_refusal(&events, &scopes, parent, sequence)? {
+        if let Some(refusal) = admission_refusal(&events, &scopes, &facts, parent, sequence, None)? {
             return Err(no(if refusal == "operation_cancellation_delivery_reserved" {
                 "cancellation_scope_command_sequence_reserved"
             } else {
@@ -2640,7 +2680,8 @@ store_methods! {
             let events = Self::scope_events(tx, &run_id).await?;
             let scopes = scopes(&events, &run_id)?;
             let next = Self::authored_sequence(tx, &run_id).await? + 1;
-            reason = membership_refusal(&events, &scopes, &commands.iter().collect::<Vec<_>>(), next)?;
+            let (_, facts) = Self::scope_run(tx, &run_id).await?;
+            reason = membership_refusal(&events, &scopes, &facts, &commands.iter().collect::<Vec<_>>(), next)?;
         }
         let Some(reason) = reason else {
             return Ok(());
@@ -2651,6 +2692,27 @@ store_methods! {
                 "outcome": "rejected", "recorded": false, "reason": reason, "unavailable": unavailable, "requested_version": protocol,
                 "minimum_protocol_version": "1.20"})),
         })
+    }
+
+    /// The cleanup snapshot a scoped cleanup command's proof grants, at its
+    /// sequence in its own scope.
+    pub(super) async fn scoped_cleanup_snapshot(tx: &mut Transaction<'_, DB>, run_id: &str, proof: &Value, sequence: i64,
+        operation_scope: &str) -> Result<Option<Value>>
+    {
+        let events = Self::scope_events(tx, run_id).await?;
+        let scopes = scopes(&events, run_id)?;
+        let (_, facts) = Self::scope_run(tx, run_id).await?;
+        Ok(scoped_cleanup(&events, &scopes, &facts, proof, sequence, operation_scope))
+    }
+
+    /// `CancellationScopeDelivery::admissionRefusal` for one operation.
+    pub(super) async fn operation_admission_refusal(tx: &mut Transaction<'_, DB>, run_id: &str, scope_id: &str, sequence: i64,
+        cleanup: Option<&Value>) -> Result<Option<&'static str>>
+    {
+        let events = Self::scope_events(tx, run_id).await?;
+        let scopes = scopes(&events, run_id)?;
+        let (_, facts) = Self::scope_run(tx, run_id).await?;
+        admission_refusal(&events, &scopes, &facts, scope_id, sequence, cleanup)
     }
 
     /// `validateCancellationScopeMembership` inside the bridge's completion,
@@ -2667,7 +2729,8 @@ store_methods! {
             Some(sequence) => sequence,
             None => Self::authored_sequence(tx, run_id).await?,
         };
-        Ok((membership_refusal(&events, &scopes, commands, sequence + 1)?, sequence))
+        let (_, facts) = Self::scope_run(tx, run_id).await?;
+        Ok((membership_refusal(&events, &scopes, &facts, commands, sequence + 1)?, sequence))
     }
 }
 

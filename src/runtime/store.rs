@@ -5432,6 +5432,11 @@ where
                 let mut stripped = command.clone();
                 if let Some(fields) = stripped.as_object_mut() {
                     fields.remove("cancellation_scope_id");
+                    // A shielded scoped timer's cleanup proof is admitted
+                    // with its scope (Server #1808).
+                    if command["type"] == "start_timer" {
+                        fields.remove("cancellation_cleanup");
+                    }
                 }
                 unscoped = stripped;
                 &unscoped
@@ -6409,6 +6414,12 @@ where
                 "fire_at":super::cancellation_scopes::iso(fire_at),"task":Self::task_snapshot(&task)?});
             if let Some(scope) = command.get("cancellation_scope_id") {
                 timer_payload["cancellation_scope_id"] = scope.clone();
+            }
+            // Admission proved the cleanup against the same locked history.
+            if let Some(proof) = command.get("cancellation_cleanup") {
+                let scope = command["cancellation_scope_id"].as_str().unwrap_or(super::cancellation_scopes::ROOT);
+                timer_payload["cancellation_cleanup"] = Self::scoped_cleanup_snapshot(tx, &run_id, proof, sequence, scope).await?
+                    .ok_or_else(|| refuse(StatusCode::CONFLICT, "cancellation_scope_cleanup_authority_mismatch"))?;
             }
             super::selections::merge(&mut timer_payload, &metadata);
             Self::append_at(
