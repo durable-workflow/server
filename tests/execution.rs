@@ -176,6 +176,8 @@ mod scope_execution;
 mod scope_cleanup;
 #[path = "execution/scope_local_members.rs"]
 mod scope_local_members;
+#[path = "execution/scope_groups.rs"]
+mod scope_groups;
 #[path = "execution/sdk_behavior_flags.rs"]
 mod sdk_behavior_flags;
 #[path = "execution/child_policies.rs"]
