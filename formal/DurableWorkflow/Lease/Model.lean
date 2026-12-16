@@ -23,6 +23,16 @@ so a step function over a state is the whole concurrency story.
 
 Time is a natural number of seconds. `advance` moves the clock, and
 `expire` is the Server's repair loop returning an expired lease's task.
+
+The tasks belong to one workflow run. `closeRun` cancels it or closes it
+(completed, failed or terminated). Closing a run cancels its open tasks and
+attempts, and every later lease request on them is refused, as the Server's
+`active_run` refusal (`run_closed`) does. One exception, Server #971: when a
+run is cancelled, an activity whose cancellation policy is abandon keeps its
+lease, may still heartbeat and settle, and stays pollable if unclaimed
+(`abandoned_activity_allowed`). The exception needs a cooperative
+cancellation: the Server grants it only when the run's cancellation request
+was recorded and delivered, so a direct cancel spares nothing.
 -/
 
 namespace DurableWorkflow.Lease
@@ -33,6 +43,17 @@ abbrev TaskId := Nat
 inductive Kind where
   | workflow
   | activity
+  deriving DecidableEq, Repr
+
+/-- The run's state: open (pending, running or waiting); cancelled directly;
+cancelled cooperatively (the cancellation request was delivered to the
+workflow, which then closed the run); or closed another way (completed,
+failed or terminated). -/
+inductive RunState where
+  | open
+  | cancelled
+  | cooperativelyCancelled
+  | closed
   deriving DecidableEq, Repr
 
 /-- Who holds a task, under which attempt, until when. -/
@@ -57,6 +78,8 @@ structure Task where
   status : Status
   /-- Whether Avro JSON can carry the task's payload. -/
   avroJsonPayload : Bool
+  /-- An activity whose cancellation policy is abandon. -/
+  abandon : Bool := false
   deriving DecidableEq, Repr
 
 structure Worker where
@@ -75,6 +98,8 @@ structure State where
   tasks : TaskId → Option Task
   /-- Every settled attempt, in order. -/
   settled : List (TaskId × Nat)
+  /-- The run the tasks belong to. -/
+  run : RunState := .open
 
 /-- What a worker presents with a lease request. -/
 structure Claim where
@@ -97,6 +122,8 @@ inductive Op where
   | fail (claim : Claim) (retry : Bool)
   | advance (seconds : Nat)
   | expire (task : TaskId)
+  /-- The run is cancelled directly or cooperatively, or closed another way. -/
+  | closeRun (to : RunState)
   deriving Repr
 
 inductive Refusal where
@@ -111,6 +138,8 @@ inductive Refusal where
   | credentialMismatch
   | payloadNotAvroJson
   | notExpired
+  | runClosed
+  | runNotOpen
   deriving DecidableEq, Repr
 
 inductive Encoding where
@@ -134,11 +163,21 @@ def Status.lease? : Status → Option Lease
   | .leased l => some l
   | _ => none
 
-/-- The fence every lease request passes: the named owner holds the lease
-under the named attempt, presents its current registration token, and the
-lease has not expired. -/
-def authorize (s : State) (c : Claim) (l : Lease) : Option Refusal :=
-  if s.clock ≥ l.expires then some .leaseExpired
+/-- Whether a run in state `r` still lets `t`'s lease act: an open run, or a
+cooperatively cancelled run's activity with abandon authority. -/
+def Task.runAllows (t : Task) (r : RunState) : Bool :=
+  r == .open || (r == .cooperativelyCancelled && t.kind == .activity && t.abandon)
+
+/-- Closing a run to `r` cancels each task whose lease `r` no longer allows. -/
+def closeTask (r : RunState) (t : Task) : Task :=
+  if t.runAllows r then t else { t with status := .closed }
+
+/-- The fence every lease request passes: the task's run still allows its
+lease, the named owner holds the lease under the named attempt, presents its
+current registration token, and the lease has not expired. -/
+def authorize (s : State) (c : Claim) (t : Task) (l : Lease) : Option Refusal :=
+  if !t.runAllows s.run then some .runClosed
+  else if s.clock ≥ l.expires then some .leaseExpired
   else if l.owner ≠ c.owner then some .ownerMismatch
   else if l.attempt ≠ c.attempt then some .attemptMismatch
   else if (s.workers c.owner).map (·.token) ≠ some c.token then some .credentialMismatch
@@ -177,7 +216,8 @@ def step (s : State) : Op → State × Outcome
     | none, _ => (s, .refused .workerNotRegistered)
     | _, none => (s, .refused .taskNotFound)
     | some worker, some t =>
-      if !claimable s t then (s, .refused .taskNotReady)
+      if !t.runAllows s.run then (s, .refused .runClosed)
+      else if !claimable s t then (s, .refused .taskNotReady)
       else if worker.strictAvroJson && !t.avroJsonPayload then (s, .refused .payloadNotAvroJson)
       else
         let l : Lease := ⟨w, t.attempt + 1, s.clock + s.ttl⟩
@@ -190,7 +230,7 @@ def step (s : State) : Op → State × Outcome
     | some t =>
       match t.status with
       | .provisional l =>
-        match authorize s c l with
+        match authorize s c t l with
         | some r => (s, .refused r)
         | none => ({ s with tasks := (update s.tasks c.task
                       { t with status := .leased ⟨l.owner, l.attempt, s.clock + s.ttl⟩ }) }, .accepted)
@@ -201,7 +241,7 @@ def step (s : State) : Op → State × Outcome
     | some t =>
       match t.status with
       | .provisional l =>
-        match authorize s c l with
+        match authorize s c t l with
         | some r => (s, .refused r)
         | none => ({ s with tasks := (update s.tasks c.task { t with status := .ready }) }, .accepted)
       | _ => (s, .refused .notProvisional)
@@ -211,7 +251,7 @@ def step (s : State) : Op → State × Outcome
     | some t =>
       match t.status with
       | .leased l =>
-        match authorize s c l with
+        match authorize s c t l with
         | some r => (s, .refused r)
         | none => ({ s with tasks := (update s.tasks c.task
                       { t with status := .leased ⟨l.owner, l.attempt, s.clock + s.ttl⟩ }) }, .accepted)
@@ -222,7 +262,7 @@ def step (s : State) : Op → State × Outcome
     | some t =>
       match t.status with
       | .leased l =>
-        match authorize s c l with
+        match authorize s c t l with
         | some r => (s, .refused r)
         | none => settle s c t .closed
       | _ => (s, .refused .notLeased)
@@ -232,7 +272,7 @@ def step (s : State) : Op → State × Outcome
     | some t =>
       match t.status with
       | .leased l =>
-        match authorize s c l with
+        match authorize s c t l with
         | some r => (s, .refused r)
         | none => settle s c t (if retry then .ready else .closed)
       | _ => (s, .refused .notLeased)
@@ -246,6 +286,9 @@ def step (s : State) : Op → State × Outcome
         if s.clock ≥ l.expires then ({ s with tasks := (update s.tasks k { t with status := .ready }) }, .accepted)
         else (s, .refused .notExpired)
       | none => (s, .refused .notLeased)
+  | .closeRun to =>
+    if s.run != .open || to == .open then (s, .refused .runNotOpen)
+    else ({ s with run := to, tasks := fun k => (s.tasks k).map (closeTask to) }, .accepted)
 
 /-- Runs a sequence of requests, collecting each outcome. -/
 def run (s : State) : List Op → State × List Outcome

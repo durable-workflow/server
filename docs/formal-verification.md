@@ -86,7 +86,10 @@ under its transition lock. It covers:
 - admit and release;
 - heartbeat;
 - complete and fail, with or without retry;
-- lease expiry and the repair loop.
+- lease expiry and the repair loop;
+- the run being cancelled (directly or cooperatively), or closed another way
+  (completed, failed or terminated), including the abandon cancellation
+  policy (Server #971).
 
 Proven (`Safety.lean`):
 
@@ -111,9 +114,25 @@ Proven (`Safety.lean`):
 - **A strict Avro JSON worker never receives binary**
   (`strict_worker_never_gets_binary`). It is delivered only tasks whose
   payload Avro JSON can carry, in Avro JSON.
+- **A closed run fences its leases.**
+  - `closed_run_refuses`: once the run is completed, failed, terminated or
+    cancelled directly, every lease request on its tasks is refused,
+    abandoned activities included.
+  - `cancelled_run_refuses_unless_abandoned`: once the run is cancelled
+    cooperatively, every lease request is refused except on an activity
+    with abandon authority. That activity still passes only the ordinary
+    fence, so only its current holder acts, and `at_most_once` still holds.
+  - `closed_run_delivers_nothing`: a poll delivers nothing from a run that no
+    longer allows the task. An unclaimed abandoned activity stays pollable
+    after a cooperative cancel.
+  - `run_stays_closed`, `closed_run_never_settles`,
+    `cancelled_run_never_settles_unabandoned`: once a run leaves `open`, it
+    never reopens across any sequence of requests; a closed or directly
+    cancelled run never settles another attempt, and a cooperatively
+    cancelled run never settles a task without abandon authority.
 
 The vectors (`formal/vectors/lease-v1.json`, printed by
-`lake exe vectors lease`) are 14 scenarios, each driving one workflow task
+`lake exe vectors lease`) are 21 scenarios, each driving one workflow task
 or one activity task through named workers. They include:
 - another worker settling;
 - a visible owner name paired with another worker's token;
@@ -121,7 +140,9 @@ or one activity task through named workers. They include:
 - re-registration;
 - expiry and repair;
 - a failed attempt;
-- admission and release.
+- admission and release;
+- a directly cancelled, cooperatively cancelled or terminated run, with and
+  without an abandoned activity (leased or unclaimed).
 
 The model computes every step's outcome. `tests/execution/formal_leases.rs`
 performs each step over the Server's worker HTTP API and checks the
@@ -281,16 +302,20 @@ The generator refuses to print a vector the model disagrees with.
   exercises it, because a document of 16385 values is a quarter of a
   megabyte. The Server's own tests cover it.
 - **How faithful the lease model is.** It abstracts the Server's tables
-  into one task status per task. It does not model:
-  - run cancellation and close;
-  - cooperative cancellation, local activities and worker sessions;
+  into one task status per task and the scenario's tasks into one run. It
+  does not model:
+  - the intermediate states of cooperative cancellation's handshake (the
+    model closes cooperatively in one transition, while the replay test
+    performs request, delivery and close through the Server), local
+    activities and worker sessions;
   - task delivery offers, query and update-validation tasks;
   - the background sweeps.
 
   The lease vectors compare outcome classes, not the Server's reason codes.
-  The vectors also caught the model being too weak: re-registration returns
-  every task the replaced process held, workflow tasks included. The model
-  now does the same.
+  The vectors have twice caught the model drifting from the Server:
+  re-registration returns every task the replaced process held, workflow
+  tasks included, and a direct `/cancel` grants no abandon authority (only
+  a delivered cooperative cancellation does). The model now matches both.
 - **How faithful the receipt model is.** It abstracts the instance to its
   current run and whether that run is open. It does not model:
   - receipts written before intent digests (the Server's unverified

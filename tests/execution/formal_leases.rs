@@ -8,6 +8,10 @@
 //! attempt), accepted, or refused. A refusal may be a 409 or a structured
 //! answer that records nothing (`recorded: false` for a replayed outcome,
 //! `heartbeat_recorded: false`, `renewed: false`).
+//!
+//! `cancel_run` and `terminate_run` close the scenario's run through the
+//! control plane. An `abandon` scenario schedules its activity with the
+//! abandon cancellation policy (Server #971).
 use super::*;
 use std::collections::HashMap;
 
@@ -27,6 +31,8 @@ struct Scenario {
     id: String,
     kind: String,
     steps: Vec<Value>,
+    #[serde(default)]
+    abandon: bool,
 }
 
 struct Replay<'a> {
@@ -136,6 +142,27 @@ impl Replay<'_> {
             "outcome":answer["outcome"],"can_continue":answer["can_continue"]}))
     }
 
+    /// Requests cancellation, has the setup worker take the resumed workflow
+    /// task, deliver the request to the scheduled activity and close the run
+    /// cancelled, as a cooperative workflow does.
+    async fn cancel_cooperatively(&self) {
+        let (status, requested) = request(&self.app, "POST", "/api/workflows/formal-lease/request-cancellation",
+            json!({"reason":"formal lease scenario","cleanup_timeout_seconds":60})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
+        let request_id = requested["cancellation_request"]["request_id"].clone();
+        let (status, polled) = request_protocol(&self.app, "POST", "/api/worker/workflow-tasks/poll",
+            json!({"worker_id":"setup","task_queue":"test","timeout_seconds":0}), PROTOCOL).await;
+        assert_eq!(status, StatusCode::OK, "{polled}");
+        let resumed = polled["task"].clone();
+        let (status, delivered) = request_protocol(&self.app, "POST",
+            &format!("/api/worker/workflow-tasks/{}/deliver-cancellation", resumed["task_id"].as_str().unwrap()),
+            json!({"lease_owner":resumed["lease_owner"],"workflow_task_attempt":resumed["workflow_task_attempt"],
+                "request_id":request_id,"sequence":1,"call_kind":"activity"}), PROTOCOL).await;
+        assert_eq!((status, delivered["delivered"].clone()), (StatusCode::OK, json!(true)), "{delivered}");
+        let (status, closed) = finish_task(&self.app, &resumed, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
+        assert_eq!(status, StatusCode::OK, "{closed}");
+    }
+
     async fn expire_leases(&self) {
         self.database
             .execute(sqlx::AssertSqlSafe(format!(
@@ -193,6 +220,17 @@ impl Replay<'_> {
                     self.repair().await;
                     "accepted"
                 }
+                "cancel_run_cooperatively" => {
+                    self.cancel_cooperatively().await;
+                    "accepted"
+                }
+                op @ ("cancel_run" | "terminate_run") => {
+                    let route = if op == "cancel_run" { "cancel" } else { "terminate" };
+                    let (status, body) = request(&self.app, "POST", &format!("/api/workflows/formal-lease/{route}"),
+                        json!({"reason":"formal lease scenario"})).await;
+                    answer = body;
+                    if status.is_success() { "accepted" } else { "refused" }
+                }
                 _ => {
                     let (class, body) = self.act(index, step).await;
                     answer = body;
@@ -208,14 +246,40 @@ impl Replay<'_> {
 
 /// Runs the scenario's setup: one run whose task the scenario drives. An
 /// activity scenario's run schedules one retryable activity first.
-async fn setup(app: &Router, kind: &str) {
+async fn setup(app: &Router, kind: &str, abandon: bool) {
     start(app, "formal-lease").await;
     if kind == "activity" {
-        register(app, "setup", json!(["echo"]), json!([])).await;
-        let task = poll(app, "setup", "workflow").await;
-        let command = json!({"type":"schedule_activity","activity_type":"act","arguments":envelope(Payload::Array(vec![])),
+        if abandon {
+            // Scheduling an abandon policy needs a cooperative-cancellation worker.
+            let (status, body) = request_protocol(app, "POST", "/api/worker/register",
+                json!({"worker_id":"setup","task_queue":"test","runtime":"php","supported_workflow_types":["echo"],
+                    "supported_activity_types":[],"capabilities":["cooperative_cancellation"]}), PROTOCOL).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+        } else {
+            register(app, "setup", json!(["echo"]), json!([])).await;
+        }
+        let task = if abandon {
+            // The claim itself must come from the cooperative worker on protocol 1.20.
+            let (status, body) = request_protocol(app, "POST", "/api/worker/workflow-tasks/poll",
+                json!({"worker_id":"setup","task_queue":"test","timeout_seconds":0}), PROTOCOL).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["task"].clone()
+        } else {
+            poll(app, "setup", "workflow").await
+        };
+        let mut command = json!({"type":"schedule_activity","activity_type":"act","arguments":envelope(Payload::Array(vec![])),
             "retry_policy":{"max_attempts":10,"backoff_seconds":[0]}});
-        let (status, body) = finish_task(app, &task, json!([command])).await;
+        if abandon {
+            command["cancellation_policy"] = json!("abandon");
+            command["start_to_close_timeout"] = json!(300);
+            command["schedule_to_close_timeout"] = json!(600);
+        }
+        let (status, body) = if abandon {
+            request_protocol(app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
+                completion(&task, json!([command])), PROTOCOL).await
+        } else {
+            finish_task(app, &task, json!([command])).await
+        };
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 }
@@ -229,7 +293,7 @@ async fn the_server_follows_the_lease_model_in_every_scenario() {
         let database = TestDatabase::new().await;
         let runtime = database.open().await.unwrap();
         let app = router(runtime.clone());
-        setup(&app, &scenario.kind).await;
+        setup(&app, &scenario.kind, scenario.abandon).await;
         let admission = scenario.steps.iter().any(|step| step["admission"] == true);
         let mut replay = Replay {
             app,
