@@ -51,6 +51,17 @@ const INTERVAL: Count = Count {
     clear: "UPDATE workflow_worker_registrations SET heartbeat_interval_seconds=NULL WHERE worker_id=$1 AND namespace=$2",
 };
 
+/// A heartbeat's one write: liveness, status and metrics always, and each
+/// slot count and the cadence only when the heartbeat reports them. Each
+/// takes a mode (0 keeps the column, 1 sets the value after it, 2 clears it)
+/// and an always-bound value, so no statement binds a null.
+pub(super) const HEARTBEAT_SQL: &str = "UPDATE workflow_worker_registrations SET last_heartbeat_at=$1,updated_at=$2,status=$3,process_metrics=$4,\
+    available_workflow_slots=CASE WHEN $5=1 THEN $6 WHEN $5=2 THEN NULL ELSE available_workflow_slots END,\
+    available_activity_slots=CASE WHEN $7=1 THEN $8 WHEN $7=2 THEN NULL ELSE available_activity_slots END,\
+    available_session_slots=CASE WHEN $9=1 THEN $10 WHEN $9=2 THEN NULL ELSE available_session_slots END,\
+    heartbeat_interval_seconds=CASE WHEN $11=1 THEN $12 WHEN $11=2 THEN NULL ELSE heartbeat_interval_seconds END \
+    WHERE worker_id=$13 AND namespace=$14";
+
 fn invalid() -> RuntimeError {
     refuse(
         StatusCode::UNPROCESSABLE_ENTITY,
@@ -637,9 +648,6 @@ where
         let status = Self::registration_status(&mut tx, self.namespace.as_ref(), &DB::string(&worker, "task_queue")?,
             DB::optional_string(&worker, "build_id")?.as_deref()).await?;
         let at = now();
-        Self::query("UPDATE workflow_worker_registrations SET last_heartbeat_at=$1,updated_at=$2,status=$3 WHERE worker_id=$4 AND namespace=$5")
-            .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(status).bind(worker_id).bind(self.namespace.as_ref())
-            .execute(&mut *tx).await?;
         // Only the slots, metrics and cadence the heartbeat reports change.
         let reported = task_slots(&body, capacity)?;
         let namespace = self.namespace.as_ref();
@@ -648,10 +656,12 @@ where
         update_query_slots(&body, query_slots.as_mut())?;
         let mut observations = previous_metrics.as_ref()
             .and_then(|metrics| metrics[SLOT_OBSERVATIONS_METRIC].as_object()).cloned().unwrap_or_default();
-        if let (Some(bounded), Some(slots)) = (reported, body["task_slots"].as_object()) {
-            for (count, value) in SLOTS.iter().zip(bounded) {
-                if slots.contains_key(count.field) {
-                    Self::set_count(&mut tx, count, value, worker_id, namespace).await?;
+        // Each slot count: whether this heartbeat reports it, and its value.
+        let mut slots = [(false, None); 3];
+        if let (Some(bounded), Some(reported)) = (reported, body["task_slots"].as_object()) {
+            for ((count, value), slot) in SLOTS.iter().zip(bounded).zip(slots.iter_mut()) {
+                if reported.contains_key(count.field) {
+                    *slot = (true, value);
                     record_slot_observation(&mut observations, count.field, value, at);
                 }
             }
@@ -663,12 +673,21 @@ where
         if let Some(query_slots) = query_slots {
             query_slots.store(&mut metrics);
         }
-        Self::query("UPDATE workflow_worker_registrations SET process_metrics=$1 WHERE worker_id=$2 AND namespace=$3")
-            .bind(DB::document(&metrics)).bind(worker_id).bind(namespace)
-            .execute(&mut *tx).await?;
-        if interval.is_some() {
-            Self::set_count(&mut tx, &INTERVAL, interval, worker_id, namespace).await?;
+        // Server #1683 (G): one statement under the writer lock, not up to six.
+        let mut update = Self::query(HEARTBEAT_SQL)
+            .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(status).bind(DB::document(&metrics));
+        let mode = |reported: bool, value: Option<i64>| match (reported, value) {
+            (false, _) => (0_i64, 0_i64),
+            (true, Some(value)) => (1, value),
+            (true, None) => (2, 0),
+        };
+        for (reported, value) in slots {
+            let (mode, value) = mode(reported, value);
+            update = update.bind(mode).bind(value);
         }
+        let (interval_mode, interval) = mode(interval.is_some(), interval);
+        update.bind(interval_mode).bind(interval).bind(worker_id).bind(namespace)
+            .execute(&mut *tx).await?;
         tx.commit().await?;
         // Like PHP, each heartbeat may prune one expired run of its namespace.
         let retention = self.retention_inline_pass().await?;
@@ -874,6 +893,36 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Server #1683 (G): a heartbeat writes its registration in one
+    /// statement, keeping counts it does not report and clearing a reported
+    /// `null`.
+    #[tokio::test]
+    async fn a_heartbeat_writes_its_registration_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::<sqlx::Sqlite>::new(super::super::sqlite::open(dir.path().join("heartbeat.sqlite").to_str().unwrap()).await.unwrap());
+        let config = QueryTaskConfig::default();
+        store.register(json!({"worker_id":"w","task_queue":"q","runtime":"rust","supported_workflow_types":["echo"],
+            "supported_activity_types":["echo"],"task_slots":{"workflow_available":4,"activity_available":5,"session_available":6}}), &config, Some("1.20")).await.unwrap();
+        let row = async || Store::<sqlx::Sqlite>::query("SELECT available_workflow_slots,available_activity_slots,available_session_slots,heartbeat_interval_seconds FROM workflow_worker_registrations WHERE worker_id='w'")
+            .fetch_one(&store.pool).await.unwrap();
+        let values = |row: &sqlx::sqlite::SqliteRow| ["available_workflow_slots", "available_activity_slots", "available_session_slots", "heartbeat_interval_seconds"]
+            .map(|column| <sqlx::Sqlite as Backend>::optional_number(row, column).unwrap());
+        let before = values(&row().await);
+        let (answer, counts) = super::super::sql_counts::measure(store.worker_heartbeat(
+            json!({"worker_id":"w","task_slots":{"workflow_available":null,"activity_available":2},"heartbeat_interval_seconds":20}),
+            &config, Some("1.20"))).await;
+        assert_eq!(answer.unwrap()["acknowledged"], true);
+        assert_eq!(counts.count(HEARTBEAT_SQL), 1);
+        let writes: Vec<_> = counts.entries().into_iter()
+            .filter(|(sql, _)| sql.starts_with("UPDATE workflow_worker_registrations")).collect();
+        assert_eq!(writes, vec![(HEARTBEAT_SQL, 1)], "one registration write");
+        assert_eq!(values(&row().await), [None, Some(2), before[2], Some(20)]);
+        // A bare heartbeat keeps every count and the cadence.
+        store.worker_heartbeat(json!({"worker_id":"w"}), &config, Some("1.20")).await.unwrap();
+        assert_eq!(values(&row().await), [None, Some(2), before[2], Some(20)]);
+        store.close().await;
+    }
 
     #[test]
     fn slot_reports_expire_independently_of_worker_liveness() {
