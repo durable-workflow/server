@@ -84,8 +84,9 @@ VARIANT_SOURCE_ROOTS = ("src", "rust/src")
 # in #1435 at 3.38.0). Native 3.50 requires the registration token that SDK
 # 3.49.0 and later send, so both race workers use 3.50.0.
 INSTANCE_PHP_WORKER_PIN = ("3.50.0", "9672bfb0d8046341b6709510db8e44a9c50deec1")
-# The paired build uses the shared remote and local workflow entrypoint.
-INSTANCE_PHP_WORKER_ENTRYPOINT_SHA256 = "b3934b1f337b80722f25c60b9a08e231155a1baf236ca251a3965f89b1df1f66"
+# The paired build uses the shared remote, local and long-steps workflow
+# entrypoint (long-steps since Server #1683).
+INSTANCE_PHP_WORKER_ENTRYPOINT_SHA256 = "bd8684a1a177d95f0cadd49752956cbfbaa29191815162d4d2639daac9981e41"
 
 
 def variant_switch_readers(source: Path, name: str) -> list[str]:
@@ -124,7 +125,23 @@ COMPOSER_LOCK = "composer.lock"
 RACES = {
     "five-steps": "race.five_steps",
     "five-local-steps": "race.five_local_steps",
+    "long-steps": "race.long_steps",
 }
+# The Temporal comparison and the paired experiments race these by default.
+DEFAULT_RACES = ("five-steps", "five-local-steps")
+# Server #1683: 100 sequential activities per workflow, so each run's history
+# grows to several hundred events. Only Native source A/B/B/A comparisons run
+# it (Temporal's workers have no such workflow), with its own fixed workload.
+LONG_STEPS = "long-steps"
+LONG_STEPS_WORKLOAD = {"workflows": 20, "warmup_workflows": 2, "rep_timeout": 900}
+
+
+def race_workload(race: str, config: dict[str, Any], rep_timeout: int) -> tuple[int, int, int]:
+    """Workflows per rep, warmup workflows and rep timeout for one race."""
+    if race == LONG_STEPS:
+        return (LONG_STEPS_WORKLOAD["workflows"], LONG_STEPS_WORKLOAD["warmup_workflows"],
+                LONG_STEPS_WORKLOAD["rep_timeout"])
+    return config["workflows"], config["warmup_workflows"], rep_timeout
 BACKENDS = ("sqlite", "mysql", "pgsql")
 TEMPORAL = "temporal"
 NATIVE_TOKEN = "race-token"
@@ -640,6 +657,9 @@ def render_source_comparison(summary: dict[str, Any]) -> str:
         candidate = variants.get("candidate", {}).get("wall_seconds")
         lines.append(f"| {label} | {_fmt(baseline)} | {_fmt(candidate)} | "
                      f"{_fmt(ratios.get('wall_seconds'))} | {_fmt(ratios.get('p95_seconds'))} |")
+    if LONG_STEPS in summary["races"]:
+        lines += ["", f"long-steps: {LONG_STEPS_WORKLOAD['workflows']} workflows of 100 sequential activities per rep, "
+                  f"after a {LONG_STEPS_WORKLOAD['warmup_workflows']}-workflow warmup."]
     failures = summary["failures"] + [f"{name}: {reason}" for name, race in summary["races"].items() for reason in race["reasons"]]
     if failures:
         lines += ["", *(f"- {failure}" for failure in failures)]
@@ -1522,7 +1542,9 @@ def run_command(args: argparse.Namespace) -> int:
         raise SystemExit("Give exactly one of --native-image or --native-source.")
     source_pair = args.baseline_native_source is not None
     paired = args.group_commit_abba or args.instance_transition_abba or source_pair
-    approved_races = source_pair or races == list(RACES) or (args.instance_transition_abba and races == ["five-steps"])
+    approved_races = source_pair or races == list(DEFAULT_RACES) or (args.instance_transition_abba and races == ["five-steps"])
+    if LONG_STEPS in races and not source_pair:
+        raise SystemExit("long-steps runs only in a Native source A/B/B/A comparison.")
     if paired and (
         not args.target_docker_host or args.target_docker_host == args.driver_docker_host
         or backends != ["mysql"] or not args.native_source or args.local_stand_in or args.allow_busy_hosts
@@ -1924,6 +1946,8 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
         if len(running) != config["workers"]:
             raise RuntimeError(f"{len(running)}/{config['workers']} {worker_service} containers are running; see the driver log")
 
+        race_workflows, race_warmup, rep_timeout = race_workload(race, config, args.rep_timeout)
+
         def batch(name: str, count: int) -> dict[str, Any]:
             command = [
                 "run", "--rm", "-T", "--no-deps", "loadgen", "race",
@@ -1931,9 +1955,9 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
                 "--address", f"{args.target_address}:{args.temporal_port if system == TEMPORAL else args.native_port}",
                 "--race", race, "--workflows", str(count), "--task-queue", task_queue,
                 "--id-prefix", f"{prefix}-{label}-{name}", "--start-concurrency", str(config["start_concurrency"]),
-                "--timeout", str(args.rep_timeout),
+                "--timeout", str(rep_timeout),
             ]
-            result = driver_compose.run(*command, timeout=args.rep_timeout + 180, check=False)
+            result = driver_compose.run(*command, timeout=rep_timeout + 180, check=False)
             (output / "logs" / f"{label}-{name}.stderr").write_text(result.stderr or "")
             try:
                 rep = json.loads(result.stdout)
@@ -1951,8 +1975,8 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
             record["idle"] = batch("idle", 1)
             if not record["idle"].get("ok"):
                 raise RuntimeError("idle workflow failed: " + "; ".join(record["idle"].get("errors", [])[:3]))
-        if config["warmup_workflows"]:
-            record["warmup"] = batch("warmup", config["warmup_workflows"])
+        if race_warmup:
+            record["warmup"] = batch("warmup", race_warmup)
             if not record["warmup"].get("ok"):
                 raise RuntimeError("warmup failed: " + "; ".join(record["warmup"].get("errors", [])[:3]))
         if scoped_arm:
@@ -1978,7 +2002,7 @@ def run_slot(record: dict[str, Any], args: argparse.Namespace, config: dict[str,
             before = None
         mysql_before = reset_mysql_digests(target_compose) if system == "native-mysql" else None
         for rep in range(1, config["reps"] + 1):
-            result = batch(f"rep{rep}", config["workflows"])
+            result = batch(f"rep{rep}", race_workflows)
             if system == "native-sqlite":
                 result["sqlite_files"] = sqlite_file_state(target_compose)
             record["reps"].append(result)
@@ -2258,7 +2282,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     run = commands.add_parser("run", help="run the races and write summary.json")
     run.add_argument("--output", required=True)
-    run.add_argument("--races", default=",".join(RACES))
+    run.add_argument("--races", default=",".join(DEFAULT_RACES))
     run.add_argument("--backends", default=",".join(BACKENDS))
     run.add_argument("--workflows", default="200")
     run.add_argument("--reps", default="5")

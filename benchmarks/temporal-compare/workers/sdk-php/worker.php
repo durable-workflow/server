@@ -38,6 +38,9 @@ function raceStepMicroseconds(): int
 }
 
 const RACE_STEPS = 5;
+// Server #1683: the long-history race for Native source A/B/B/A comparisons.
+// Temporal never runs it, so workers/roadrunner has no counterpart.
+const LONG_RACE_STEPS = 100;
 
 final class FiveStepsWorkflow
 {
@@ -61,6 +64,20 @@ final class FiveLocalStepsWorkflow
         $total = 0;
         for ($step = 0; $step < RACE_STEPS; $step++) {
             $total += (int) $context->localActivity('race.local_step', [$step]);
+        }
+
+        return $total;
+    }
+}
+
+final class LongStepsWorkflow
+{
+    #[Workflow('race.long_steps')]
+    public function run(WorkflowContext $context): int
+    {
+        $total = 0;
+        for ($step = 0; $step < LONG_RACE_STEPS; $step++) {
+            $total += (int) $context->activity('race.step', [$step]);
         }
 
         return $total;
@@ -97,5 +114,5 @@ $client = new Client(
 );
 
 Worker::create($client, raceEnvironment('RACE_TASK_QUEUE'))
-    ->register(FiveStepsWorkflow::class, FiveLocalStepsWorkflow::class, new RaceActivities(raceStepMicroseconds()))
+    ->register(FiveStepsWorkflow::class, FiveLocalStepsWorkflow::class, LongStepsWorkflow::class, new RaceActivities(raceStepMicroseconds()))
     ->run();

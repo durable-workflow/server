@@ -15,6 +15,15 @@ later. Results become publishable after calibration sets the noise band.
   each of which sleeps 20 ms. `five-local-steps` runs the same workflow with
   local activities. Workflow and activity type names are the same on both
   sides (`race.five_steps` and `race.step`, `race.five_local_steps` and `race.local_step`).
+- **Long-history race (Native source comparisons only).** `long-steps`
+  (`race.long_steps`) runs 100 sequential `race.step` activities per
+  workflow, so each run's history grows to several hundred events. It measures
+  costs that grow with history length, such as the commit-time run-summary
+  projection (Server #1683). Only a Native source A/B/B/A comparison
+  (`baseline_server_ref`) runs it, with a fixed workload: 20 workflows per rep
+  after a 2-workflow warmup, and a 900-second rep timeout. Temporal's
+  RoadRunner worker has no such workflow, so the Temporal comparison and the
+  other paired experiments refuse it.
 - **Order.** For each race, one system at a time on the target: Temporal,
   native SQLite, native MySQL 8.0, native PostgreSQL 16, then Temporal again.
   Each system gets a fresh Compose project and fresh database volumes. Each
