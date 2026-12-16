@@ -536,6 +536,11 @@ class SoakRunner:
         return True
 
     @staticmethod
+    def _wait_command() -> list[dict[str, Any]]:
+        """Advances an intermediate workflow turn cleanly while waiting on in-flight work."""
+        return [{"type": "record_side_effect", "result": avro_envelope("wait")}]
+
+    @staticmethod
     def _decide_fanout(by_type: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
         if not by_type.get("ActivityScheduled"):
             return [
@@ -550,7 +555,7 @@ class SoakRunner:
         completed = len(by_type.get("ActivityCompleted", []))
         if completed >= 4:
             return [{"type": "complete_workflow", "result": avro_envelope(completed)}]
-        return []
+        return SoakRunner._wait_command()
 
     @staticmethod
     def _decide_timer_signal(by_type: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -565,7 +570,7 @@ class SoakRunner:
             return [{"type": "complete_workflow", "result": avro_envelope("timer-and-signal-ok")}]
         if signals == 0:
             return [{"type": "open_signal_wait", "signal_name": "go"}]
-        return []
+        return SoakRunner._wait_command()
 
     @staticmethod
     def _decode_chain_step(task: dict[str, Any]) -> int:
@@ -598,7 +603,7 @@ class SoakRunner:
             if step < 2:
                 return [{"type": "continue_as_new", "arguments": avro_envelope([step + 1])}]
             return [{"type": "complete_workflow", "result": avro_envelope(step)}]
-        return []
+        return SoakRunner._wait_command()
 
     @staticmethod
     def _decide_child_tree(by_type: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -617,7 +622,7 @@ class SoakRunner:
         children_done = len(by_type.get("ChildRunCompleted", []))
         if children_done >= 2:
             return [{"type": "complete_workflow", "result": avro_envelope(children_done)}]
-        return []
+        return SoakRunner._wait_command()
 
     @staticmethod
     def _decide_child_leaf(by_type: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -632,7 +637,7 @@ class SoakRunner:
             ]
         if len(by_type.get("ActivityCompleted", [])) >= 1:
             return [{"type": "complete_workflow", "result": avro_envelope("leaf-done")}]
-        return []
+        return SoakRunner._wait_command()
 
     def _decide_cancel_abandon(
         self,
@@ -662,7 +667,7 @@ class SoakRunner:
             ]
         coop_reqs = by_type.get("CooperativeCancellationRequested", [])
         if not coop_reqs:
-            return []
+            return SoakRunner._wait_command()
         if not by_type.get("CooperativeCancellationDelivered"):
             req_id = (coop_reqs[0].get("payload") or {}).get("request_id") or coop_reqs[0].get(
                 "workflow_command_id"
