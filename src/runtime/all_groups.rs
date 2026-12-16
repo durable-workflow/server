@@ -131,11 +131,25 @@ fn validate_metadata(value: &Value, kind: &str, selected_children: bool) -> Resu
         .as_array()
         .filter(|path| !path.is_empty())
         .ok_or_else(invalid)?;
-    // Only a child-only all barrier may be nested inside a selection.
-    // Standalone child barriers keep their existing single-level contract.
-    if kind == "child" && (top["parallel_group_kind"] != "child"
-        || (!selected_children && path.len() != 1)
-        || (selected_children && path.iter().any(|entry| entry["parallel_group_kind"] != "child")))
+    // Only a child-only all barrier may be nested inside a selection. Outside
+    // a selection a child is a member of a single-level child-only barrier,
+    // of a mixed group (Server #1826), or of a child-only barrier nested in
+    // mixed groups; every frame is distinct.
+    if kind == "child" && !selected_children {
+        let kinds: Vec<_> = path.iter().map(|entry| entry["parallel_group_kind"].as_str()).collect();
+        let (last, outer) = kinds.split_last().ok_or_else(invalid)?;
+        let admitted = match last {
+            Some("child") => outer.iter().all(|kind| *kind == Some("mixed")),
+            Some("mixed") => outer.iter().all(|kind| *kind == Some("mixed")),
+            _ => false,
+        };
+        let ids: BTreeSet<_> = path.iter().map(|entry| entry["parallel_group_id"].to_string()).collect();
+        if !admitted || ids.len() != path.len() {
+            return Err(invalid());
+        }
+    }
+    if kind == "child" && selected_children
+        && (top["parallel_group_kind"] != "child" || path.iter().any(|entry| entry["parallel_group_kind"] != "child"))
     {
         return Err(invalid());
     }
