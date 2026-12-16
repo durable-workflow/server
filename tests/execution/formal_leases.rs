@@ -201,7 +201,7 @@ impl Replay<'_> {
                                 self.fail(index, step, format!("delivered another attempt: {task}"));
                             }
                             if self.scenario.kind == "activity"
-                                && (task["admission_required"] == true) != step["admission"].as_bool().unwrap()
+                                && (task["admission_required"] == true) != step["provisional"].as_bool().unwrap()
                             {
                                 self.fail(index, step, format!("delivered with other admission: {task}"));
                             }

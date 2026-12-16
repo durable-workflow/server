@@ -130,19 +130,26 @@ Proven (`Safety.lean`):
     never reopens across any sequence of requests; a closed or directly
     cancelled run never settles another attempt, and a cooperatively
     cancelled run never settles a task without abandon authority.
+  - `provisional_delivery_requires_open_unstarted`,
+    `provisional_actions_require_open_run`: provisional activity delivery
+    requires an open run and an unstarted (`pending`) activity execution —
+    polling an abandoned activity after cooperative cancellation or a leased
+    activity returned by worker re-registration delivers an admitted lease
+    directly — and `admit`/`release` are refused once the run leaves `open`.
 
 The vectors (`formal/vectors/lease-v1.json`, printed by
-`lake exe vectors lease`) are 21 scenarios, each driving one workflow task
+`lake exe vectors lease`) are 24 scenarios, each driving one workflow task
 or one activity task through named workers. They include:
 - another worker settling;
 - a visible owner name paired with another worker's token;
 - a wrong attempt;
-- re-registration;
+- re-registration (including skipping provisional delivery after an admitted
+  lease is returned by `release_replaced_activity_leases`);
 - expiry and repair;
 - a failed attempt;
 - admission and release;
 - a directly cancelled, cooperatively cancelled or terminated run, with and
-  without an abandoned activity (leased or unclaimed).
+  without an abandoned activity (leased, unclaimed, or provisionally delivered).
 
 The model computes every step's outcome. `tests/execution/formal_leases.rs`
 performs each step over the Server's worker HTTP API and checks the
