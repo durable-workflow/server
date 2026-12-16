@@ -66,6 +66,28 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.7.0 / Server 3.60.1 (native)
+
+Chart 6.7.0 selects [native Server 3.60.1](../../../../docs/releases/3.60.1.md).
+It uses the same database schema as 3.59.0, so an upgrade from chart 6.6.x
+needs no schema step, and the chart's values are unchanged.
+
+- The image installs `login` and `passwd` 1:4.13.1+dfsg1-0+deb12u1 for
+  CVE-2026-150246 (HIGH), which the 3.59.0 image still carries. 3.60.0 was
+  never promoted for that reason.
+- Prepared local activities are served and advertised
+  (`prepared_local_activities: true`), with the `try_cancel` and
+  `wait_cancellation_completed` cancellation policies (#1827). Groups of
+  local attempts are not served yet.
+- Prepared local activities can be cancellation scope members, cleanup can
+  run inside a delivered scope, and a scope can be delivered at an authored
+  parallel boundary (#1808).
+- A fix: a child workflow awaited in a mixed `all()` group with an activity
+  or timer is admitted instead of refused with `422
+  development_parallel_group_unqualified` (#1826).
+- Machine-checked Lean proofs of the core safety rules, with conformance
+  vectors replayed against the Server in CI (#1840).
+
 ### Chart 6.6.0 / Server 3.59.0 (native)
 
 **Run an explicit native schema upgrade.** Chart 6.6.0 selects

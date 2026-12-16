@@ -5,11 +5,11 @@ type: application
 # The chart's own semver version. Bumped on every chart release; treated as
 # independent of the server image version (appVersion). Breaking-change rules
 # for this version live in docs/UPGRADING.md alongside the chart.
-version: 6.6.0
+version: 6.7.0
 # The immutable native Durable Workflow Server this chart release packages.
 # The onboarding default in values.yaml and appVersion are generated from the
 # checked-in source release record (helm_chart.app_version).
-appVersion: "3.59.0"
+appVersion: "3.60.1"
 kubeVersion: ">=1.27.0-0"
 home: https://durable-workflow.github.io/docs/2.0/deployment
 sources:
@@ -28,10 +28,10 @@ annotations:
   # exact commit that most recently changed the packaged chart.
   org.opencontainers.image.source: https://github.com/durable-workflow/server
   dev.durable-workflow.source-revision: "unreleased"
-  dev.durable-workflow.image-reference: "docker.io/durableworkflow/server:3.59.0"
+  dev.durable-workflow.image-reference: "docker.io/durableworkflow/server:3.60.1"
   artifacthub.io/license: MIT
   artifacthub.io/category: integration-delivery
   # Free-form changelog for the current chart release shown by Artifact Hub.
   artifacthub.io/changes: |
     - kind: added
-      description: "Selects native Server 3.59.0: PHP cooperative cancellation cleanup may use local activities and be delivered at one, a stale owner's completion gets 409, closed runs settle their update validations (409 rejected_not_active), shorter writer-lock holds, and an opt-in DW_ASYNC_RUN_SUMMARY setting, off by default. Schema step: one new table (dw_run_summary_outbox); run schema-upgrade first. Values are unchanged. See docs/UPGRADING.md."
+      description: "Selects native Server 3.60.1 (3.60.0 plus patched login and passwd for CVE-2026-150246): prepared local activities are served and advertised, with try_cancel and wait_cancellation_completed cancellation policies; prepared local activities as cancellation scope members, scoped cleanup and parallel-boundary delivery; a child workflow in a mixed all() group is admitted; Lean safety proofs with Server conformance vectors in CI. Same schema as 3.59.0; values are unchanged. See docs/UPGRADING.md."
