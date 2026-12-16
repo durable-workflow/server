@@ -13,7 +13,8 @@ SCRIPT = ROOT / "scripts" / "perf" / "soak_chaos.py"
 
 def load_module():
     spec = importlib.util.spec_from_file_location("soak_chaos", SCRIPT)
-    assert spec and spec.loader
+    assert spec is not None
+    assert spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules["soak_chaos"] = mod
     spec.loader.exec_module(mod)
