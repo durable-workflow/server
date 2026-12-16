@@ -49,12 +49,12 @@ impl Rng {
     }
 }
 
-fn seed(salt: u64) -> u64 {
+fn seed(suite_tag: u64) -> u64 {
     std::env::var("DW_PROP_SEED")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(DEFAULT_SEED)
-        ^ salt
+        ^ suite_tag
 }
 
 fn cases(default: usize) -> usize {

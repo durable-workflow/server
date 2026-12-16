@@ -1352,9 +1352,11 @@ mod tests {
         visit(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")), &mut names);
         assert!(names.contains("DW_ACTIVITY_FAILURE_CAUSES_ENABLED"), "scan found {names:?}");
         // Read only by test code, never by a running server.
-        const TEST_ONLY: [&str; 2] = [
+        const TEST_ONLY: [&str; 4] = [
             "DW_JSON_TEXT_TIMING_ROWS",      // runtime/mysql.rs tests (#1016 timing gate)
             "DW_NATIVE_CODEC_PROOF_FIXTURE", // runtime/codec_regression_tests.rs
+            "DW_PROP_CASES",                 // codec/property_tests.rs & tests/execution/property_models.rs (#1850)
+            "DW_PROP_SEED",                  // codec/property_tests.rs & tests/execution/property_models.rs (#1850)
         ];
         let mut values: Vec<(&str, &str)> =
             names.iter().map(String::as_str).filter(|name| !TEST_ONLY.contains(name)).map(|name| (name, "")).collect();
