@@ -5,11 +5,11 @@ type: application
 # The chart's own semver version. Bumped on every chart release; treated as
 # independent of the server image version (appVersion). Breaking-change rules
 # for this version live in docs/UPGRADING.md alongside the chart.
-version: 6.5.0
+version: 6.6.0
 # The immutable native Durable Workflow Server this chart release packages.
 # The onboarding default in values.yaml and appVersion are generated from the
 # checked-in source release record (helm_chart.app_version).
-appVersion: "3.58.0"
+appVersion: "3.59.0"
 kubeVersion: ">=1.27.0-0"
 home: https://durable-workflow.github.io/docs/2.0/deployment
 sources:
@@ -28,10 +28,10 @@ annotations:
   # exact commit that most recently changed the packaged chart.
   org.opencontainers.image.source: https://github.com/durable-workflow/server
   dev.durable-workflow.source-revision: "unreleased"
-  dev.durable-workflow.image-reference: "docker.io/durableworkflow/server:3.58.0"
+  dev.durable-workflow.image-reference: "docker.io/durableworkflow/server:3.59.0"
   artifacthub.io/license: MIT
   artifacthub.io/category: integration-delivery
   # Free-form changelog for the current chart release shown by Artifact Hub.
   artifacthub.io/changes: |
     - kind: added
-      description: "Selects native Server 3.58.0: cancellation scopes (cancellation_scopes version 1), an update is no longer recorded after a wait its worker never saw (409 update_queued_behind_wake), offloaded update and side-effect results accepted without payload protection, fewer history-poll reads, and an opt-in DW_MYSQL_GROUP_COMMIT setting, off by default. Same schema as 3.57.0; values are unchanged. See docs/UPGRADING.md."
+      description: "Selects native Server 3.59.0: PHP cooperative cancellation cleanup may use local activities and be delivered at one, a stale owner's completion gets 409, closed runs settle their update validations (409 rejected_not_active), shorter writer-lock holds, and an opt-in DW_ASYNC_RUN_SUMMARY setting, off by default. Schema step: one new table (dw_run_summary_outbox); run schema-upgrade first. Values are unchanged. See docs/UPGRADING.md."

@@ -66,6 +66,49 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.6.0 / Server 3.59.0 (native)
+
+**Run an explicit native schema upgrade.** Chart 6.6.0 selects
+[native Server 3.59.0](../../../../docs/releases/3.59.0.md). The chart's values
+are unchanged, so chart 6.5.x values files work as they are.
+
+Its schema adds one table, `dw_run_summary_outbox`, used by the opt-in
+`DW_ASYNC_RUN_SUMMARY` setting, and changes no existing table:
+
+| Backend | Schema step |
+| --- | --- |
+| SQLite | 28 to 29 |
+| PostgreSQL | 30 to 31 |
+| MySQL | 32 to 33 |
+| MariaDB | 31 to 32 |
+
+3.58.x and 3.59.0 Servers cannot share a database across this step. A 3.59.0
+pod refuses the old schema with `native_schema_upgrade_required`, and a 3.58.x
+pod refuses the upgraded one with `native_schema_newer_than_binary`.
+
+1. Stop every Server replica sharing the database, including replicas outside
+   this Helm release, with autoscaling off. Keep the database running.
+2. Back up the database and every external payload root.
+3. Run the 3.59.0 image's `schema-upgrade` once through the opt-in
+   `native.schemaUpgrade.enabled` hook or the manual Job in
+   [Native schema upgrades](../README.md#native-schema-upgrades).
+4. Restart every replica on the new image and verify readiness and reported
+   version 3.59.0. Turn `native.schemaUpgrade.enabled` off again afterwards.
+
+To roll back, restore the backup taken in step 2 and run chart 6.5.0.
+
+What else changes:
+
+- A fix: cooperative cancellation cleanup accepts `record_local_activity`, so
+  PHP cleanup through a local activity reaches `cancelled` (#1821).
+- A fix: cancellation can be delivered at a `local_activity` boundary, and a
+  stale owner's completion gets `409` instead of a payload error (#1824).
+- A fix: closing a run settles its open update validations; the caller gets
+  `409 rejected_not_active` (#1817).
+- Shorter writer-lock holds (#1683).
+- A new MySQL, MariaDB and PostgreSQL setting, `DW_ASYNC_RUN_SUMMARY`, off by
+  default, set through `config.extraEnv` (#1683).
+
 ### Chart 6.5.0 / Server 3.58.0 (native)
 
 Chart 6.5.0 selects [native Server 3.58.0](../../../../docs/releases/3.58.0.md).
