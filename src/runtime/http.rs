@@ -359,7 +359,7 @@ pub fn router(runtime: Runtime) -> Router {
         // refuses them without it (prepared_local.rs).
         .route("/api/worker/workflow-tasks/{task_id}/local-activities/prepare", post(prepared_local_refused))
         .route("/api/worker/workflow-tasks/{task_id}/local-activities/recover", post(prepared_local_refused))
-        .route("/api/worker/workflow-tasks/{task_id}/local-activities/checkpoint", post(prepared_local_refused))
+        .route("/api/worker/workflow-tasks/{task_id}/local-activities/checkpoint", post(checkpoint_local_activities))
         .route("/api/worker/workflow-tasks/{task_id}/local-activities/checkpoint-group", post(prepared_local_group_refused))
         .route("/api/worker/workflow-tasks/{task_id}/local-activities/{attempt_id}/control", post(prepared_local_refused))
         .route("/api/worker/workflow-tasks/{task_id}/local-activities/{attempt_id}/heartbeat", post(prepared_local_refused))
@@ -3784,7 +3784,7 @@ async fn checkpoint_cancellation_scope(
     }
     let normalized = super::laravel_rules::normalize(&body);
     super::laravel_rules::validate(&normalized, super::scope_checkpoint::RULES).map_err(worker_refusal)?;
-    let checkpoint = super::scope_checkpoint::Checkpoint::of(&normalized);
+    let checkpoint = super::scope_checkpoint::Checkpoint::of(&normalized, super::scope_checkpoint::Kind::Scope);
     let body = completion_checks(&task_id, &headers, body)?;
     let attempt = body["workflow_task_attempt"].clone();
     let mut response = runtime
@@ -4067,6 +4067,39 @@ async fn deliver_cancellation_scope(
 ) -> Result<(StatusCode, Json<Value>)> {
     let (status, body) = runtime.deliver_cancellation_scope(&task_id, body, request_protocol(&headers)?).await?;
     Ok((status, Json(body)))
+}
+
+/// POST …/local-activities/checkpoint (`checkpointLocalActivityPrefix`,
+/// Server #1827): protocol 1.20, then the scope checkpoint's path, with the
+/// local reasons and receipt and a claim issued to a prepared-local worker.
+/// Avro JSON payload members are not admitted here
+/// ([`super::avro_json_ingress::WorkflowWorkerRoute`] never widens).
+async fn checkpoint_local_activities(
+    Extension(runtime): Extension<Runtime>,
+    request: CommandRequest,
+    Path(task_id): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<Value>)> {
+    let body = request_json(&body)?;
+    let protocol = request_protocol(&headers)?;
+    if let Some((status, response)) = super::prepared_local::protocol_refusal(&body, Some(protocol)) {
+        return Ok((status, Json(response)));
+    }
+    let normalized = super::laravel_rules::normalize(&body);
+    super::laravel_rules::validate(&normalized, super::scope_checkpoint::RULES).map_err(worker_refusal)?;
+    let checkpoint = super::scope_checkpoint::Checkpoint::of(&normalized, super::scope_checkpoint::Kind::Local);
+    let body = completion_checks(&task_id, &headers, body)?;
+    let attempt = body["workflow_task_attempt"].clone();
+    let mut response = runtime
+        .checkpoint_cancellation_scope(&task_id, body, Some(request.principal().clone()), Some(protocol), &checkpoint)
+        .await
+        .map_err(|error| completion_refusal(error, &task_id, "workflow_task_attempt", attempt, "Workflow task not found."))?;
+    let status = super::scope_checkpoint::status(&response);
+    if response.get("history_refresh_page_token").is_none() {
+        response["history_refresh_page_token"] = json!("MA==");
+    }
+    Ok((status, Json(worker_response(response))))
 }
 
 /// POST …/local-activities/*: refused before any task is read, as a PHP

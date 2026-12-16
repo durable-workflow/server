@@ -5732,8 +5732,10 @@ where
             let identity = (DB::string(&task, "id")?, DB::string(&task, "workflow_run_id")?, DB::string(&task, "status")?);
             let (receipt_task, receipt_run, receipt_status) = &identity;
             let attempt = body["workflow_task_attempt"].clone();
-            return self
-                .checkpoint_prefix(tx, task, &body, commands, checkpoint, transition_codec, &external, &local, &exceptions, limits, signal, &partial_occurrences)
+            // Boxed: the checkpoint's own state stays off the completion's
+            // stack frame.
+            return Box::pin(self
+                .checkpoint_prefix(tx, task, &body, commands, checkpoint, transition_codec, &external, &local, &exceptions, limits, signal, &partial_occurrences))
                 .await
                 .map(|answer| {
                     super::workflow_task_guard::not_recorded_answer(answer, receipt_task, &attempt, receipt_run, receipt_status)

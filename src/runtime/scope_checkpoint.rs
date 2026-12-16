@@ -35,15 +35,44 @@ pub(super) const RULES: &laravel_rules::Rules = &[
     ("sticky_cache", &[Rule::Prohibited]),
 ];
 
+/// Which retained-claim prefix a checkpoint commits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// `…/cancellation-scopes/checkpoint`, before a scope opens or delivers.
+    Scope,
+    /// `…/local-activities/checkpoint`, before a prepared local activity
+    /// (`checkpointLocalActivityPrefix`, Server #1827).
+    Local,
+}
+
+impl Kind {
+    /// Core's `$checkpointName`, which prefixes its refusal reasons.
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Scope => "cancellation_scope",
+            Kind::Local => "local_activity",
+        }
+    }
+
+    /// The task payload key of the retained receipt.
+    fn receipt(self) -> &'static str {
+        match self {
+            Kind::Scope => "portable_scope_checkpoint",
+            Kind::Local => "portable_local_checkpoint",
+        }
+    }
+}
+
 /// The validated checkpoint request.
 pub(crate) struct Checkpoint {
     pub(crate) id: String,
     pub(crate) start_sequence: i64,
+    pub(crate) kind: Kind,
 }
 
 impl Checkpoint {
     /// The validated fields of a normalized body that passed [`RULES`].
-    pub(super) fn of(body: &Value) -> Self {
+    pub(super) fn of(body: &Value, kind: Kind) -> Self {
         let start_sequence = match &body["start_sequence"] {
             Value::Number(number) => number.as_i64().or_else(|| number.as_f64().map(|float| float as i64)),
             Value::String(text) => text.trim().parse().ok(),
@@ -52,6 +81,7 @@ impl Checkpoint {
         Self {
             id: body["checkpoint_id"].as_str().unwrap_or_default().to_owned(),
             start_sequence: start_sequence.unwrap_or_default(),
+            kind,
         }
     }
 }
@@ -71,7 +101,6 @@ fn refused(task_id: &str, reason: &str) -> Value {
     json!({"checkpointed": false, "duplicate": false, "task_id": task_id, "reason": reason})
 }
 
-const INVALID_COMMANDS: &str = "invalid_cancellation_scope_checkpoint_commands";
 
 /// Commands that cannot be part of a retained-claim prefix: a terminal
 /// command, a wait (it closes a turn) and a local report (it reconstructs an
@@ -87,10 +116,10 @@ fn excluded(command: &Value) -> bool {
 
 /// The prefix's identity for retries: SHA-256 over its commands' JSON, with
 /// keys sorted so that a retry's key order does not change it.
-fn fingerprint(commands: &[Value]) -> Result<String> {
-    let encoded = serde_json::to_vec(&super::json_order::sorted_keys(&Value::Array(commands.to_vec())))
-        .map_err(|_| super::refuse(StatusCode::CONFLICT, INVALID_COMMANDS))?;
-    Ok(super::bundle_verifier::hex(&Sha256::digest(&encoded)))
+fn fingerprint(commands: &[Value]) -> String {
+    // A `Value` always serializes.
+    let encoded = serde_json::to_vec(&super::json_order::sorted_keys(&Value::Array(commands.to_vec()))).unwrap_or_default();
+    super::bundle_verifier::hex(&Sha256::digest(&encoded))
 }
 
 /// A context's RFC 3339 instant.
@@ -174,11 +203,24 @@ store_methods! {
         partial_occurrences: &std::collections::BTreeSet<String>,
     ) -> Result<Value> {
         let task_id = DB::string(&task, "id")?;
-        // Server: the claim must be the cooperative claim it issued.
+        // Server: the claim must be the cooperative claim it issued, and for
+        // a local prefix one issued to a prepared-local worker
+        // (`PreparedLocalActivityPolicy::currentClaim`).
         if !Self::claim_supports_cancellation(&task)? {
             tx.rollback().await?;
+            if checkpoint.kind == Kind::Local {
+                let (status, response) = super::prepared_local::refused(body, &["worker_claim_capability"], super::prepared_local::Capability::Prepared);
+                return Err(RuntimeError::Protocol { status, response });
+            }
             return Ok(json!({"checkpointed": false, "reason": "active_claim_cancellation_not_supported"}));
         }
+        if checkpoint.kind == Kind::Local && !super::prepared_local::claim_prepared(&DB::document_row(&task, "payload")?) {
+            tx.rollback().await?;
+            let (status, response) = super::prepared_local::refused(body, &["worker_claim_capability"], super::prepared_local::Capability::Prepared);
+            return Err(RuntimeError::Protocol { status, response });
+        }
+        let name = checkpoint.kind.name();
+        let invalid_commands = format!("invalid_{name}_checkpoint_commands");
         let refusal = |reason: &str| Ok(refused(&task_id, reason));
         let owner = body["lease_owner"].as_str().unwrap_or_default();
         let attempt = body["workflow_task_attempt"].as_i64().unwrap_or_default();
@@ -186,13 +228,13 @@ store_methods! {
         // the completion's, refused before this point.
         if attempt < 1 || owner.is_empty() || checkpoint.id.trim().is_empty() || checkpoint.id.len() > 255 {
             tx.rollback().await?;
-            return refusal("invalid_cancellation_scope_checkpoint");
+            return refusal(&format!("invalid_{name}_checkpoint"));
         }
         if commands.iter().any(excluded) {
             tx.rollback().await?;
-            return refusal(INVALID_COMMANDS);
+            return refusal(&invalid_commands);
         }
-        let fingerprint = fingerprint(commands)?;
+        let fingerprint = fingerprint(commands);
         // The claim, read in this transaction.
         let expires = DB::optional_instant(&task, "lease_expires_at")?;
         if DB::string(&task, "task_type")? != "workflow" || DB::string(&task, "status")? != "leased"
@@ -222,7 +264,7 @@ store_methods! {
         }
         // A retry of the retained receipt.
         let payload = DB::document_row(&task, "payload")?;
-        let receipt = &payload[RECEIPT];
+        let receipt = &payload[checkpoint.kind.receipt()];
         if receipt.is_object() && receipt["checkpoint_id"].as_str() == Some(checkpoint.id.as_str()) {
             tx.rollback().await?;
             if receipt["workflow_task_attempt"].as_i64() != Some(attempt)
@@ -231,7 +273,7 @@ store_methods! {
                 || receipt["fingerprint"].as_str() != Some(fingerprint.as_str())
                 || receipt[super::condition_resolution_clock::CONFIRMATION] != body[super::condition_resolution_clock::CONFIRMATION]
             {
-                return refusal("cancellation_scope_checkpoint_mismatch");
+                return refusal(&format!("{name}_checkpoint_mismatch"));
             }
             let mut response = receipt.clone();
             response["checkpointed"] = json!(true);
@@ -252,7 +294,7 @@ store_methods! {
         let mut sequence = Self::authored_sequence(&mut tx, &run_id).await?;
         if sequence + 1 != checkpoint.start_sequence {
             tx.rollback().await?;
-            return refusal("cancellation_scope_checkpoint_sequence_mismatch");
+            return refusal(&format!("{name}_checkpoint_sequence_mismatch"));
         }
         let members: Vec<&Value> = commands.iter().collect();
         let (scope_refusal, _) = Self::cancellation_scope_completion_refusal(&mut tx, &run_id, &members, Some(sequence)).await?;
@@ -313,7 +355,7 @@ store_methods! {
                 // `parallelCommandsMatchSequences`, and the meter's refusal.
                 Err(RuntimeError::Refused { reason: "parallel_sequence_mismatch", .. }) => {
                     tx.rollback().await?;
-                    return refusal(INVALID_COMMANDS);
+                    return refusal(&invalid_commands);
                 }
                 Err(RuntimeError::Protocol { response, .. })
                     if response["reason"] == "history_transaction_limit_exceeded" =>
@@ -358,7 +400,7 @@ store_methods! {
             receipt["history_refresh_page_token"] = json!(cursor.token(key)?);
             payload[super::workflow_turns::CLAIM_SNAPSHOT] = json!(snapshot);
         }
-        payload[RECEIPT] = receipt.clone();
+        payload[checkpoint.kind.receipt()] = receipt.clone();
         Self::query("UPDATE workflow_tasks SET payload=$1 WHERE id=$2")
             .bind(DB::document(&payload))
             .bind(&task_id)
@@ -382,6 +424,3 @@ store_methods! {
         Ok(response)
     }
 }
-
-/// The task payload key of the retained receipt.
-const RECEIPT: &str = "portable_scope_checkpoint";

@@ -43,12 +43,25 @@ pub(crate) fn refusal(body: &Value, protocol: Option<&str>, capability: Capabili
         unavailable.push("request_protocol");
     }
     unavailable.push("installed_runtime_prepared_local_activity");
+    if let Capability::Groups = capability {
+        unavailable.push("installed_runtime_prepared_local_activity_groups");
+    }
+    refused(body, &unavailable, capability)
+}
+
+/// `PreparedLocalActivityController::unavailable` for a route native serves:
+/// only the request's protocol can be missing.
+pub(crate) fn protocol_refusal(body: &Value, protocol: Option<&str>) -> Option<(StatusCode, Value)> {
+    (!super::worker_admission::at_least(protocol, MINIMUM_PROTOCOL_VERSION))
+        .then(|| refused(body, &["request_protocol"], Capability::Prepared))
+}
+
+/// `PreparedLocalActivityController::refused`: PHP's 409 naming what is
+/// unavailable.
+pub(crate) fn refused(body: &Value, unavailable: &[&str], capability: Capability) -> (StatusCode, Value) {
     let (reason, required) = match capability {
-        Capability::Prepared => ("prepared_local_activity_not_supported", "prepared_local_activities"),
-        Capability::Groups => {
-            unavailable.push("installed_runtime_prepared_local_activity_groups");
-            ("prepared_local_activity_groups_not_supported", "prepared_local_activity_groups")
-        }
+        Capability::Prepared => ("prepared_local_activity_not_supported", CAPABILITY),
+        Capability::Groups => ("prepared_local_activity_groups_not_supported", "prepared_local_activity_groups"),
     };
     let body = laravel_rules::normalize(body);
     let worker_id = match &body["lease_owner"] {
@@ -66,6 +79,18 @@ pub(crate) fn refusal(body: &Value, protocol: Option<&str>, capability: Capabili
         "remediation": "Use a prepared-local backend and a claim issued to a capable protocol 1.20 worker.",
     });
     (StatusCode::CONFLICT, super::cancellation_scopes::enveloped(response))
+}
+
+/// `PreparedLocalActivityPolicy::CAPABILITY`.
+pub(crate) const CAPABILITY: &str = "prepared_local_activities";
+
+/// Whether a claim that supports cooperative cancellation was also issued to
+/// a worker that registered `prepared_local_activities`
+/// (`PreparedLocalActivityPolicy::currentClaim`).
+pub(super) fn claim_prepared(payload: &Value) -> bool {
+    payload[super::cooperative::CLAIM_KEY]["capabilities"]
+        .as_array()
+        .is_some_and(|capabilities| capabilities.iter().any(|capability| capability == CAPABILITY))
 }
 
 /// PHP's `(string)` of a JSON number.
