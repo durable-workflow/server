@@ -56,8 +56,8 @@ RUN PATH=/opt/cargo-auditable/bin:$PATH cargo auditable build --release --locked
 # previous pin (server#802).
 FROM mirror.gcr.io/library/debian@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
 # Apply the bookworm-security fixes for glibc (CVE-2026-136270), util-linux
-# (CVE-2026-53613), PAM, libzstd and zlib until a rebuilt bookworm-slim base
-# image includes them.
+# (CVE-2026-53613), shadow's login and passwd (CVE-2026-150246), PAM, libzstd
+# and zlib until a rebuilt bookworm-slim base image includes them.
 RUN printf 'Acquire::Retries "0";\n' > /etc/apt/apt.conf.d/99-no-retries \
     && DEBIAN_FRONTEND=noninteractive apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -77,6 +77,8 @@ RUN printf 'Acquire::Retries "0";\n' > /etc/apt/apt.conf.d/99-no-retries \
         libpam0g=1.5.2-6+deb12u3 \
         libzstd1=1.5.4+dfsg2-5+deb12u1 \
         zlib1g=1:1.2.13.dfsg-1+deb12u1 \
+        login=1:4.13.1+dfsg1-0+deb12u1 \
+        passwd=1:4.13.1+dfsg1-0+deb12u1 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /durable-workflow-server /usr/local/bin/durable-workflow-server
 # The binary embeds the Waterline UI, whose npm packages no scanner can see
