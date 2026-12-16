@@ -535,6 +535,11 @@ where
             Self::validate_call_boundary(&mut tx, &run_id, sequence, call_kind, sequence < next, request_sequence)
                 .await
                 .map_err(refusal)?;
+            // A prepared local attempt is open work under its own policy, as
+            // `cancelOpenWaitAtSequence` treats an activity.
+            if sequence < next {
+                waits.extend(Self::cancel_activity_member(&mut tx, &run_id, request_id, sequence).await.map_err(refusal)?);
+            }
         } else if matches!(call_kind, "condition" | "signal") {
             if sequence < next {
                 Self::validate_wait_cancellation_boundary(&mut tx, &run_id, sequence, call_kind, request_sequence)

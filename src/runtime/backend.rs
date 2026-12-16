@@ -385,6 +385,9 @@ pub(super) trait Backend: Database {
     // Local activities in the namespace, as PHP's operator metrics count them.
     const LOCAL_ACTIVITY_EXECUTIONS: &str = "SELECT status FROM activity_executions WHERE workflow_run_id IN (SELECT id FROM workflow_runs WHERE namespace=$1) AND activity_options->>'execution_mode'='local'";
     const LOCAL_ACTIVITY_ATTEMPTS: &str = "SELECT p.status FROM activity_attempts p JOIN activity_executions a ON a.id=p.activity_execution_id WHERE p.workflow_run_id IN (SELECT id FROM workflow_runs WHERE namespace=$1) AND a.activity_options->>'execution_mode'='local'";
+    // `PreparedLocalActivityPolicy::canReplayRun`: the run's local activities
+    // with an authored cancellation policy.
+    const LOCAL_POLICY_EXECUTIONS: &str = "SELECT COUNT(*) FROM activity_executions WHERE workflow_run_id=$1 AND activity_options->>'execution_mode'='local' AND activity_options->>'cancellation_policy' IS NOT NULL";
     const QUERY_CACHE_SCAN: &str = "SELECT \"key\",value,expiration FROM dw_query_cache WHERE \"key\" LIKE 'dw-native-query:%' AND value::jsonb->>'namespace'=$1 ORDER BY \"key\" LIMIT 65";
     const QUERY_CACHE_GET: &str =
         "SELECT value,expiration FROM dw_query_cache WHERE \"key\"=$1";
@@ -631,6 +634,7 @@ ORDER BY t.available_order,t.id LIMIT 100
     const ACTIVITY_OPEN_TASK_SQL: &str = "SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='activity' AND status IN ('ready','leased') AND json_extract(payload,'$.activity_execution_id')=$2 ORDER BY id LIMIT 1";
     const LOCAL_ACTIVITY_EXECUTIONS: &str = "SELECT status FROM activity_executions WHERE workflow_run_id IN (SELECT id FROM workflow_runs WHERE namespace=$1) AND json_extract(activity_options,'$.execution_mode')='local'";
     const LOCAL_ACTIVITY_ATTEMPTS: &str = "SELECT p.status FROM activity_attempts p JOIN activity_executions a ON a.id=p.activity_execution_id WHERE p.workflow_run_id IN (SELECT id FROM workflow_runs WHERE namespace=$1) AND json_extract(a.activity_options,'$.execution_mode')='local'";
+    const LOCAL_POLICY_EXECUTIONS: &str = "SELECT COUNT(*) FROM activity_executions WHERE workflow_run_id=$1 AND json_extract(activity_options,'$.execution_mode')='local' AND json_extract(activity_options,'$.cancellation_policy') IS NOT NULL";
     type EncodedTime = String;
     type EncodedOptionalTime = Option<String>;
     type EncodedDocument = String;
@@ -1007,6 +1011,7 @@ impl Backend for MySql {
     const ACTIVITY_OPEN_TASK_SQL: &str = "SELECT * FROM workflow_tasks WHERE workflow_run_id=? AND task_type='activity' AND status IN ('ready','leased') AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.activity_execution_id'))=? ORDER BY id LIMIT 1";
     const LOCAL_ACTIVITY_EXECUTIONS: &str = "SELECT status FROM activity_executions WHERE workflow_run_id IN (SELECT id FROM workflow_runs WHERE namespace=?) AND JSON_UNQUOTE(JSON_EXTRACT(activity_options,'$.execution_mode'))='local'";
     const LOCAL_ACTIVITY_ATTEMPTS: &str = "SELECT p.status FROM activity_attempts p JOIN activity_executions a ON a.id=p.activity_execution_id WHERE p.workflow_run_id IN (SELECT id FROM workflow_runs WHERE namespace=?) AND JSON_UNQUOTE(JSON_EXTRACT(a.activity_options,'$.execution_mode'))='local'";
+    const LOCAL_POLICY_EXECUTIONS: &str = "SELECT COUNT(*) FROM activity_executions WHERE workflow_run_id=? AND JSON_UNQUOTE(JSON_EXTRACT(activity_options,'$.execution_mode'))='local' AND JSON_EXTRACT(activity_options,'$.cancellation_policy') IS NOT NULL";
     type EncodedTime = DateTime<Utc>;
     type EncodedOptionalTime = Option<DateTime<Utc>>;
     type EncodedDocument = Json<Value>;
@@ -1081,6 +1086,7 @@ impl Backend for MySql {
             || sql == Self::ACTIVITY_OPEN_TASK_SQL
             || sql == Self::LOCAL_ACTIVITY_EXECUTIONS
             || sql == Self::LOCAL_ACTIVITY_ATTEMPTS
+            || sql == Self::LOCAL_POLICY_EXECUTIONS
             || sql == Self::ACTIVITY_RESULT_EVENT_SQL
             || sql == Self::OBSERVATION_FAILURE_EVENT
             || sql == Self::QUERY_CACHE_SCAN

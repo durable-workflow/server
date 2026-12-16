@@ -56,6 +56,10 @@ const RECOVER_RULES: &laravel_rules::Rules = &[
     ("descriptor.cancellation_scope_id", &[Rule::Sometimes, Rule::Required, Rule::String, Rule::Max(255)]),
 ];
 
+/// The local cancellation policies Core serves, in canonical order.
+pub(super) const LOCAL_CANCELLATION_POLICIES: &[&str] = &["try_cancel", "wait_cancellation_completed"];
+pub(super) const POLICIES_CAPABILITY: &str = "prepared_local_activity_cancellation_policies";
+
 /// `LocalActivityExecutor::recordInterruptedAttempt`'s failure.
 const INTERRUPTED: &str = "Local activity attempt was interrupted before a terminal event.";
 
@@ -110,6 +114,7 @@ fn integer(value: &Value) -> Option<i64> {
 struct Descriptor {
     fields: PreparedFields,
     retry_policy: Option<Value>,
+    cancellation_policy: Option<String>,
     cancellation_scope_id: Option<String>,
     cancellation_cleanup: Option<Value>,
     grouped: bool,
@@ -176,6 +181,7 @@ fn descriptor(raw: &Value) -> Option<Descriptor> {
     Some(Descriptor {
         fields: prepared,
         retry_policy,
+        cancellation_policy,
         cancellation_scope_id,
         cancellation_cleanup,
         grouped,
@@ -420,6 +426,23 @@ store_methods! {
             .then(|| payload[super::cooperative::CLAIM_KEY].clone()))
     }
 
+    /// `PreparedLocalActivityPolicy::canReplayRun`: a run whose local
+    /// activity authored a cancellation policy replays only on a worker that
+    /// serves local policies.
+    pub(super) async fn replays_local_policies(connection: &mut DB::Connection, run_id: &str, capabilities: &Value, protocol: &str) -> Result<bool> {
+        let has = |capability: &str| capabilities.as_array().is_some_and(|items| items.iter().any(|item| item == capability));
+        if super::cooperative::supports(capabilities, protocol) && has(super::prepared_local::CAPABILITY) && has(POLICIES_CAPABILITY) {
+            return Ok(true);
+        }
+        Ok(Self::scalar(DB::LOCAL_POLICY_EXECUTIONS).bind(run_id).fetch_one(&mut *connection).await? == 0)
+    }
+
+    /// `supportsCancellationPolicies` for the task's current claim.
+    fn claim_supports_cancellation_policies(task: &DB::Row) -> Result<bool> {
+        Ok(Self::prepared_claim(task)?.is_some_and(|claim| claim["capabilities"].as_array()
+            .is_some_and(|capabilities| capabilities.iter().any(|capability| capability == POLICIES_CAPABILITY))))
+    }
+
     /// `PreparedLocalActivityPolicy::originalClaim`: the claim that admitted
     /// this attempt, whatever claim the task holds now.
     fn original_claim(task: &DB::Row, attempt: &Value, owner: &str, task_attempt: i64) -> Result<Option<Value>> {
@@ -482,27 +505,31 @@ store_methods! {
             tx.rollback().await?;
             return Ok(not_found("task_not_found"));
         };
-        // Native's Core does not yet serve cancellation policies, so the
-        // controller's policy check refuses each one (Server #1827 phase 3).
+        // `cancellationPolicyRefusal`: an authored policy needs a claim
+        // issued with the policy capability.
         if raw.get("cancellation_policy").is_some() {
-            tx.rollback().await?;
-            let mut unavailable = vec![match raw["cancellation_policy"].as_str() {
-                Some("try_cancel" | "wait_cancellation_completed") => "installed_runtime_local_activity_cancellation_policy",
-                _ => "local_activity_cancellation_policy",
-            }];
-            unavailable.push("worker_claim_cancellation_policy_capability");
-            return Ok((StatusCode::CONFLICT, super::cancellation_scopes::enveloped(json!({
-                "reason": "prepared_local_activity_cancellation_policy_not_supported",
-                "recorded": false,
-                "worker_id": DB::optional_string(&task, "lease_owner")?.unwrap_or_else(|| owner.clone()),
-                "requested_policy": raw["cancellation_policy"],
-                "supported_policies": [],
-                "required_capability": "prepared_local_activity_cancellation_policies",
-                "minimum_protocol_version": "1.20",
-                "requested_version": protocol,
-                "unavailable": unavailable,
-                "remediation": "Use an installed backend with the requested local policy and a new protocol 1.20 claim issued with prepared_local_activity_cancellation_policies. Local abandon requires independently bounded remote work.",
-            }))));
+            let mut unavailable = Vec::new();
+            if !matches!(raw["cancellation_policy"].as_str(), Some(policy) if LOCAL_CANCELLATION_POLICIES.contains(&policy)) {
+                unavailable.push("local_activity_cancellation_policy");
+            }
+            if !Self::claim_supports_cancellation_policies(&task)? {
+                unavailable.push("worker_claim_cancellation_policy_capability");
+            }
+            if !unavailable.is_empty() {
+                tx.rollback().await?;
+                return Ok((StatusCode::CONFLICT, super::cancellation_scopes::enveloped(json!({
+                    "reason": "prepared_local_activity_cancellation_policy_not_supported",
+                    "recorded": false,
+                    "worker_id": DB::optional_string(&task, "lease_owner")?.unwrap_or_else(|| owner.clone()),
+                    "requested_policy": raw["cancellation_policy"],
+                    "supported_policies": LOCAL_CANCELLATION_POLICIES,
+                    "required_capability": POLICIES_CAPABILITY,
+                    "minimum_protocol_version": "1.20",
+                    "requested_version": protocol,
+                    "unavailable": unavailable,
+                    "remediation": "Use an installed backend with the requested local policy and a new protocol 1.20 claim issued with prepared_local_activity_cancellation_policies. Local abandon requires independently bounded remote work.",
+                }))));
+            }
         }
         let Some(claim) = Self::prepared_claim(&task)? else {
             tx.rollback().await?;
@@ -678,6 +705,9 @@ store_methods! {
             .and_then(chrono::Duration::try_seconds)
             .and_then(|timeout| at.checked_add_signed(timeout));
         let mut options = json!({"execution_mode": "local", "queue_bypassed": true, "routing": "workflow_worker_process"});
+        if let Some(policy) = &descriptor.cancellation_policy {
+            options["cancellation_policy"] = json!(policy);
+        }
         // Cleanup runs no later than its request's cleanup deadline.
         if let Some(cleanup) = cleanup {
             let deadline = instant(&cleanup["cleanup_deadline_at"]);

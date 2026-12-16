@@ -180,9 +180,13 @@ where
         {
             return Ok(false);
         }
+        // `PreparedLocalActivityPolicy::canReplayRun`.
+        let run_id = DB::string(run, "id")?;
+        if !Self::replays_local_policies(connection, &run_id, &capabilities, protocol.as_deref().unwrap_or("")).await? {
+            return Ok(false);
+        }
         // `WorkflowMetadataCapabilityPolicy::canReplayRun`: memo history needs
         // `memo_upserts`, typed search attribute history needs typed upserts.
-        let run_id = DB::string(run, "id")?;
         if !has_capability(&capabilities, "memo_upserts")
             && Self::scalar("SELECT COUNT(*) FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='MemoUpserted'")
                 .bind(&run_id)

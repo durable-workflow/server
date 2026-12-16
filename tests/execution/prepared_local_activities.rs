@@ -578,3 +578,47 @@ async fn cleanup_proving_the_delivered_request_runs_under_it() {
     let types = history_types(&run_history(&app, &run["workflow_id"], &run["run_id"]).await);
     assert!(!types.contains(&"ActivityCancelled".to_owned()), "{types:?}");
 }
+
+/// A claim issued with the policy capability admits a local
+/// `wait_cancellation_completed` activity. The run's delivery waits for the
+/// hosting worker's stop receipt, which resumes the run; a worker without
+/// the capability cannot replay that run.
+#[tokio::test]
+async fn a_waiting_local_policy_holds_delivery_until_the_stop_receipt() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "policy-worker", json!(["cooperative_cancellation", PREPARED, "prepared_local_activity_cancellation_policies"])).await;
+    let run = start(&app, "prepared-policy").await;
+    let task = claim(&app, "policy-worker").await;
+    let shape = descriptor(json!({"cancellation_policy":"wait_cancellation_completed"}));
+    let (status, prepared) = prepare(&app, &task, 1, "first", shape).await;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    let attempt = prepared["activity_attempt_id"].clone();
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let scheduled = history.as_array().unwrap().iter().find(|event| event["event_type"] == "ActivityScheduled").unwrap();
+    assert_eq!(scheduled["payload"]["activity"]["cancellation_policy"], "wait_cancellation_completed", "{scheduled}");
+
+    let (status, requested) = request(&app, "POST", "/api/workflows/prepared-policy/request-cancellation", json!({"cleanup_timeout_seconds":60})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
+    let request_id = requested["cancellation_request"]["request_id"].clone();
+    let (_, fenced) = operate(&app, &task, &attempt, "control", json!({})).await;
+    assert_eq!(fenced["fenced"], true, "{fenced}");
+    let (status, held) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/deliver-cancellation", task["task_id"].as_str().unwrap()),
+        json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
+            "request_id":request_id,"sequence":1,"call_kind":"local_activity"}), "1.20").await;
+    assert_eq!((status, held["delivered"].clone(), held["reason"].clone()),
+        (StatusCode::OK, json!(false), json!("cancellation_waiting_for_activity")), "{held}");
+
+    // A worker without the policy capability cannot take the run over.
+    register(&app, "legacy-worker", json!(["cooperative_cancellation", PREPARED])).await;
+    let (status, stopped) = operate(&app, &task, &attempt, "acknowledge-cancellation", json!({"request_id":request_id})).await;
+    assert_eq!((status, stopped["acknowledged"].clone()), (StatusCode::OK, json!(true)), "{stopped}");
+    let legacy = claim(&app, "legacy-worker").await;
+    assert!(legacy.is_null(), "{legacy}");
+    let resumed = claim(&app, "policy-worker").await;
+    assert!(resumed.is_object(), "{resumed}");
+    let (status, delivered) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/deliver-cancellation", resumed["task_id"].as_str().unwrap()),
+        json!({"lease_owner":resumed["lease_owner"],"workflow_task_attempt":resumed["workflow_task_attempt"],
+            "request_id":request_id,"sequence":1,"call_kind":"local_activity"}), "1.20").await;
+    assert_eq!((status, delivered["delivered"].clone()), (StatusCode::OK, json!(true)), "{delivered}");
+}
