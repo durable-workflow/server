@@ -240,6 +240,9 @@ pub(super) struct Store<DB: Backend> {
     /// `DW_ASYNC_RUN_SUMMARY` (Server #1683): the projector's queue and the
     /// repair sweep, shared by every namespace store of this node.
     pub(super) run_summaries: Arc<super::async_run_summary::RunSummaries<DB>>,
+    /// Server #1683 (D): open runs' cached summary folds, shared by the
+    /// store's namespaces because they share its database.
+    pub(super) summary_folds: Arc<super::terminal_summary::SummaryFolds>,
     pub(super) namespace: Arc<str>,
     pub(super) memo_codec: Arc<Semaphore>,
     pub(super) memo_size_limit: Option<usize>,
@@ -520,6 +523,7 @@ where
             group_audit_pool: Arc::default(),
             wake: Arc::new(Notify::new()),
             history_wakes: Arc::default(),
+            summary_folds: Arc::default(),
             run_summaries: Arc::new(super::async_run_summary::RunSummaries::new(
                 DB::ASYNC_SUMMARY_BEGIN.is_some() && super::async_run_summary::requested(),
             )),
@@ -586,6 +590,7 @@ where
             wake: self.wake.clone(),
             history_wakes: self.history_wakes.clone(),
             run_summaries: self.run_summaries.clone(),
+            summary_folds: self.summary_folds.clone(),
             namespace: namespace.into(),
             memo_codec: self.memo_codec.clone(),
             memo_size_limit: self.memo_size_limit,
@@ -780,6 +785,7 @@ where
                 Transaction::new(inner, self.history_budget, self.workflow_turn_mode.enrollment(self.worker_stale_after_seconds),
                     Some(queued), Some(self.history_wakes.clone()))
                     .deferring_summaries(self.deferred_summaries())
+                    .folding_summaries(self.summary_folds.clone())
             })
     }
 
@@ -820,7 +826,8 @@ where
         let inner = DB::begin_on(connection).await?;
         Ok(Transaction::new(inner, self.history_budget, self.workflow_turn_mode.enrollment(self.worker_stale_after_seconds),
             Some(queued), Some(self.history_wakes.clone()))
-            .deferring_summaries(self.deferred_summaries()))
+            .deferring_summaries(self.deferred_summaries())
+                    .folding_summaries(self.summary_folds.clone()))
     }
 
     /// [`begin_read`](Self::begin_read) on a connection the caller holds.

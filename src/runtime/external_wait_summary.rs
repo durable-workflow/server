@@ -11,12 +11,15 @@ use serde_json::Value;
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::collections::BTreeMap;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
+#[cfg_attr(debug_assertions, derive(PartialEq, Debug))]
 pub(super) struct ExternalWaitHistory {
     open: BTreeMap<String, ExpectedWait>,
     timers: BTreeMap<String, Value>,
 }
 
+#[derive(Clone)]
+#[cfg_attr(debug_assertions, derive(PartialEq, Debug))]
 struct ExpectedWait {
     kind: &'static str,
     /// The signal name, or the condition key; PHP allows a condition

@@ -55,7 +55,8 @@ const MYSQL_CHECKPOINT_PROOF: &str = checkpoint_proof!("3", "
     AND s.updated_at <=> COALESCE(r.closed_at,r.last_progress_at,r.updated_at)
     AND s.sort_timestamp <=> COALESCE(r.started_at,r.created_at,r.updated_at)");
 
-#[derive(Default)]
+#[derive(Clone, Default)]
+#[cfg_attr(debug_assertions, derive(PartialEq, Debug))]
 pub(super) struct ChildSummaryHistory {
     calls: BTreeMap<i64, ExpectedChild>,
     awaited_selection: Option<Value>,
@@ -64,6 +65,8 @@ pub(super) struct ChildSummaryHistory {
     resumed_selections: std::collections::BTreeSet<i64>,
 }
 
+#[derive(Clone)]
+#[cfg_attr(debug_assertions, derive(PartialEq, Debug))]
 struct ExpectedChild {
     id: String,
     parallel: Value,

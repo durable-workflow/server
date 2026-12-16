@@ -10,11 +10,14 @@ use serde_json::Value;
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::collections::BTreeMap;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
+#[cfg_attr(debug_assertions, derive(PartialEq, Debug))]
 pub(super) struct UpdateSummaryHistory {
     updates: BTreeMap<String, ExpectedUpdate>,
 }
 
+#[derive(Clone)]
+#[cfg_attr(debug_assertions, derive(PartialEq, Debug))]
 struct ExpectedUpdate {
     command: String,
     name: String,

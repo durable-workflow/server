@@ -10,13 +10,16 @@ use serde_json::Value;
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::collections::BTreeMap;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
+#[cfg_attr(debug_assertions, derive(PartialEq, Debug))]
 pub(super) struct ActivitySummaryHistory {
     open: BTreeMap<String, ExpectedActivity>,
     /// Recorded local activities not yet closed by their terminal event.
     local: BTreeMap<String, (i64, String)>,
 }
 
+#[derive(Clone)]
+#[cfg_attr(debug_assertions, derive(PartialEq, Debug))]
 struct ExpectedActivity {
     sequence: i64,
     kind: String,

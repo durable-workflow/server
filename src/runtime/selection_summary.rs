@@ -3,18 +3,22 @@ use super::selections::{member_follows, member_identity, member_position, select
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
+#[cfg_attr(debug_assertions, derive(PartialEq, Debug))]
 pub(super) struct SelectionHistory {
     groups: BTreeMap<String, Group>,
     pending: Option<(String, usize)>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
+#[cfg_attr(debug_assertions, derive(PartialEq, Debug))]
 struct Group {
     members: BTreeMap<usize, Member>,
     resolved: bool,
 }
 
+#[derive(Clone)]
+#[cfg_attr(debug_assertions, derive(PartialEq, Debug))]
 struct Member {
     metadata: Value,
     kind: &'static str,
@@ -24,6 +28,8 @@ struct Member {
     terminal: Option<(String, String)>,
 }
 
+#[cfg_attr(debug_assertions, derive(PartialEq, Debug))]
+#[derive(Clone)]
 struct ConditionMember {
     id: String,
     sequence: i64,
