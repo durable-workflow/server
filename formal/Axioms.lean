@@ -101,3 +101,27 @@ open DurableWorkflow.Lease
 #guard_msgs in
 #print axioms strict_worker_never_gets_binary
 
+
+/-- info: 'DurableWorkflow.Receipts.inv_initial' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Receipts.inv_initial
+
+/-- info: 'DurableWorkflow.Receipts.inv_step' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Receipts.inv_step
+
+/-- info: 'DurableWorkflow.Receipts.retry_returns_receipt' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Receipts.retry_returns_receipt
+
+/-- info: 'DurableWorkflow.Receipts.different_intent_conflicts' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Receipts.different_intent_conflicts
+
+/-- info: 'DurableWorkflow.Receipts.receipts_kept' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Receipts.receipts_kept
+
+/-- info: 'DurableWorkflow.Receipts.at_most_one_admission' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Receipts.at_most_one_admission

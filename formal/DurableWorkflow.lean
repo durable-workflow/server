@@ -8,3 +8,6 @@ import DurableWorkflow.Codec.Json
 import DurableWorkflow.Lease.Model
 import DurableWorkflow.Lease.Safety
 import DurableWorkflow.Lease.Scenarios
+import DurableWorkflow.Receipts.Model
+import DurableWorkflow.Receipts.Safety
+import DurableWorkflow.Receipts.Scenarios

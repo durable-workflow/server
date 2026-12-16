@@ -1,6 +1,7 @@
 import DurableWorkflow.Codec.RoundTrip
 import DurableWorkflow.Codec.AvroJson
 import DurableWorkflow.Lease.Scenarios
+import DurableWorkflow.Receipts.Scenarios
 import DurableWorkflow.Codec.Json
 
 /-!
@@ -272,6 +273,47 @@ def leaseVectors : String :=
 
 end LeaseVectors
 
+namespace ReceiptVectors
+open DurableWorkflow.Receipts
+
+def optionNat : Option Nat → String
+  | some n => toString n
+  | none => "null"
+
+def opFields : Op → List String
+  | .command kind key intent =>
+    [field "op" (jsonString (match kind with | .signal => "signal" | .update => "update")),
+     field "key" (match key with | some k => jsonString k | none => "null"),
+     field "name" (jsonString intent.name),
+     field "arguments" ("[" ++ ", ".intercalate (intent.arguments.map toString) ++ "]"),
+     field "target_run" (optionNat intent.target)]
+  | .close => [field "op" (jsonString "close")]
+  | .continueAsNew => [field "op" (jsonString "continue_as_new")]
+
+def outcomeFields : Outcome → List String
+  | .accepted c => [field "expect" (jsonString "accepted"), field "command" (toString c)]
+  | .retained c => [field "expect" (jsonString "retained"), field "command" (toString c)]
+  | .conflict c => [field "expect" (jsonString "conflict"), field "command" (toString c)]
+  | .historicalRun => [field "expect" (jsonString "historical_run")]
+  | .rejected c => [field "expect" (jsonString "rejected"), field "command" (toString c)]
+  | .done => [field "expect" (jsonString "done")]
+  | .refused => [field "expect" (jsonString "refused")]
+
+def scenarioEntry (sc : Scenario) : String :=
+  "    {" ++ field "id" (jsonString sc.id) ++ ", \"steps\": [\n" ++
+  ",\n".intercalate (sc.outcomes.map fun (op, outcome) =>
+    "      {" ++ ", ".intercalate (opFields op ++ outcomeFields outcome) ++ "}") ++
+  "\n    ]}"
+
+def receiptVectors : String :=
+  "{\n" ++
+  "  " ++ field "fixture_schema" (jsonString "durable-workflow.formal-receipts/v1") ++ ",\n" ++
+  "  " ++ field "generator" (jsonString "formal/Vectors.lean (lake exe vectors receipts)") ++ ",\n" ++
+  "  \"scenarios\": [\n" ++ ",\n".intercalate (scenarios.map scenarioEntry) ++ "\n  ]\n" ++
+  "}\n"
+
+end ReceiptVectors
+
 /-- The generator refuses to print a vector the model disagrees with. -/
 def selfCheck : Except String Unit := do
   for (id, v) in valid do
@@ -303,4 +345,5 @@ def main (args : List String) : IO UInt32 := do
     match args with
     | ["codec"] => IO.print codecVectors; return 0
     | ["lease"] => IO.print LeaseVectors.leaseVectors; return 0
-    | _ => IO.eprintln "usage: vectors codec|lease"; return 2
+    | ["receipts"] => IO.print ReceiptVectors.receiptVectors; return 0
+    | _ => IO.eprintln "usage: vectors codec|lease|receipts"; return 2

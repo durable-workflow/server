@@ -124,6 +124,41 @@ performs each step over the Server's worker HTTP API and checks the
 Server's answer at every step: registered, delivered with that attempt,
 accepted, or refused.
 
+### Keyed command receipts
+
+Model: `formal/DurableWorkflow/Receipts/`. A caller can send a signal or an
+update with a `request_id`, a key that makes the request safe to retry
+(#934). The Server reserves the key on the workflow instance when it accepts
+the command, and records the command's intent: its name, its arguments and
+any explicit run target. A request with a reserved key is answered from that
+receipt, before any run gate. Only an accepted command reserves its key: a
+signal to a closed run records its rejection without the key.
+
+Proven (`Safety.lean`):
+
+- **A key holds one command of a type.** Every receipt is the one its key
+  looks up (`Inv`, kept by `inv_step`).
+- **A retry returns the original command** (`retry_returns_receipt`). The
+  retry carries the same key and the same intent. It gets the original
+  command and changes nothing, in any later state of the instance,
+  including after the run closes or continues as new.
+- **Another intent is a conflict** (`different_intent_conflicts`). A
+  different name, different arguments or a different target under the key
+  is answered with a conflict naming the original command, and changes
+  nothing.
+- **Receipts are never dropped** (`receipts_kept`).
+- **A key admits at most one command** (`at_most_one_admission`). Across
+  any sequence of requests, a key admits at most one command of a type, and
+  none once it is reserved.
+
+The vectors (`formal/vectors/receipts-v1.json`, printed by
+`lake exe vectors receipts`) are 4 scenarios that send keyed and unkeyed
+signals before and after the run closes or continues as new, some aimed at
+an explicit run. `tests/execution/formal_receipts.rs` sends each signal to
+the Server. It checks the outcome at every step: accepted, retained,
+conflict, historical run or rejected. It also checks that every retained or
+conflicting answer names the command the model says it does.
+
 ## What the vectors check in the Server
 
 `formal/vectors/codec-value-v1.json`, printed by `lake exe vectors codec`.
@@ -176,11 +211,21 @@ The generator refuses to print a vector the model disagrees with.
   The vectors also caught the model being too weak: re-registration returns
   every task the replaced process held, workflow tasks included. The model
   now does the same.
+- **How faithful the receipt model is.** It abstracts the instance to its
+  current run and whether that run is open. It does not model:
+  - receipts written before intent digests (the Server's unverified
+    legacy receipts);
+  - bridge identities;
+  - signal-with-start;
+  - argument and contract validation, which reject without reserving.
+
+  The vectors send signals only. Updates share the same key rules in the
+  Server, but the replay does not exercise them.
 - **Strict Avro JSON in the vectors.** The rule is proven. The Server's own
   test (`tests/execution/avro_json_strict_activity_workers.rs`) checks the
   decline path, and the lease vectors do not exercise it.
-- **Replay determinism, versioning, idempotent receipts and compensation
-  order** are planned follow-ons.
+- **Replay determinism, versioning and compensation order** are planned
+  follow-ons.
 
 ## Working on the model
 

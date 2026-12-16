@@ -95,6 +95,8 @@ mod runtime_credentials;
 mod lease_credentials;
 #[path = "execution/formal_leases.rs"]
 mod formal_leases;
+#[path = "execution/formal_receipts.rs"]
+mod formal_receipts;
 #[path = "execution/route_policy.rs"]
 mod route_policy;
 #[path = "execution/selected_run_signals.rs"]
