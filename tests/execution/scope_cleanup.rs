@@ -167,3 +167,65 @@ async fn a_delivered_scope_admits_prepared_local_cleanup_under_the_run_request()
     assert_eq!((scheduled[0]["payload"]["activity"]["cancellation_scope_id"].clone(),
         scheduled[0]["payload"]["local_preparation"]["cancellation_cleanup"]["scope_id"].clone()), (scope.clone(), scope.clone()), "{history}");
 }
+
+/// Scoped cleanup whose claim was lost is recovered by the next claim and
+/// retried under the same proof.
+#[tokio::test]
+async fn recovered_scoped_cleanup_retries_under_its_original_proof() {
+    recovered_scoped_cleanup(false).await;
+}
+
+/// The same after a shielded cleanup timer fired first.
+#[tokio::test]
+async fn recovered_scoped_cleanup_after_a_cleanup_timer_retries_under_its_original_proof() {
+    recovered_scoped_cleanup(true).await;
+}
+
+async fn recovered_scoped_cleanup(timer_first: bool) {
+    let database = TestDatabase::new().await;
+    let Delivered { app, run, mut resume, scope, proof, .. } =
+        delivered_scope(&database, json!(["cooperative_cancellation", "prepared_local_activities"])).await;
+    let mut sequence = 3;
+    if timer_first {
+        let (status, body) = task_call(&app, &resume, "complete", json!({"commands": [
+            {"type": "start_timer", "delay_seconds": 1, "cancellation_scope_id": scope, "cancellation_cleanup": proof}]})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        resume = claim(&app).await;
+        assert!(resume.is_object(), "the fired cleanup timer resumes the run");
+        sequence = 4;
+    }
+    let descriptor = json!({"type": "record_local_activity", "activity_type": "greet", "arguments": envelope(Payload::Long(3)),
+        "cancellation_scope_id": scope, "cancellation_cleanup": proof, "retry_policy": {"max_attempts": 3}});
+    let call = |task: &Value, route: &str, body: Value| {
+        let (app, url) = (app.clone(), format!("/api/worker/workflow-tasks/{}/local-activities/{route}", task["task_id"].as_str().unwrap()));
+        let mut body = body;
+        body["lease_owner"] = task["lease_owner"].clone();
+        body["workflow_task_attempt"] = task["workflow_task_attempt"].clone();
+        async move { request_protocol(&app, "POST", &url, body, PROTOCOL).await }
+    };
+    let (status, first) = call(&resume, "prepare", json!({"sequence": sequence, "worker_attempt_id": "cleanup-1", "descriptor": descriptor})).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let attempt = first["activity_attempt_id"].as_str().unwrap().to_owned();
+    database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_tasks SET lease_expires_at='2000-01-01 00:00:00.000000' WHERE id='{}'",
+        resume["task_id"].as_str().unwrap()))).await;
+    database.execute(sqlx::AssertSqlSafe(format!("UPDATE activity_attempts SET lease_expires_at='2000-01-01 00:00:00.000000' WHERE id='{attempt}'"))).await;
+
+    let next = claim(&app).await;
+    let (status, recovered) = call(&next, "recover", json!({"sequence": sequence, "descriptor": descriptor})).await;
+    assert_eq!((status, recovered["event_type"].clone()), (StatusCode::OK, json!("ActivityRetryScheduled")), "{recovered}");
+    // After a fired cleanup timer the run also holds that timer's older
+    // wake-up, which takes the claim; it takes over the scheduled retry.
+    let retried = claim(&app).await;
+    assert_eq!(json!([retried["task_id"].clone()]) == recovered["created_task_ids"], !timer_first, "{recovered} {retried}");
+    let (status, second) = call(&retried, "prepare", json!({"sequence": sequence, "worker_attempt_id": "cleanup-2", "descriptor": descriptor})).await;
+    assert_eq!((status, second["prepared"].clone(), second["attempt_number"].clone()), (StatusCode::OK, json!(true), json!(2)), "{second}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    assert_eq!(events_of(&history, "ActivityStarted").len(), 2, "{history}");
+    // Only the claim that prepared remains open; the retry's own task was
+    // consumed.
+    let sql = format!("SELECT id, status FROM workflow_tasks WHERE workflow_run_id='{}' AND task_type='workflow' AND status IN ('ready','leased')",
+        run["run_id"].as_str().unwrap());
+    let open = text_rows(&database, &sql, &sql, &sql).await;
+    assert_eq!(open.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), vec![retried["task_id"].as_str().unwrap().to_owned()], "{open:?}");
+}

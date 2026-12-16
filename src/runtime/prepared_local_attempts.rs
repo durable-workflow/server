@@ -971,8 +971,30 @@ store_methods! {
             return mismatch();
         };
         let max = execution["retry_policy"]["max_attempts"].as_i64().unwrap_or(1);
+        // Another wake-up of the run (a fired timer, an undelivered
+        // cancellation) may hold the run's one claim, and claims are taken
+        // oldest first, so the retry's own task would never be claimed. The
+        // run's current claim takes over a retry task nobody holds.
+        let adopted = match retry["retry_task_id"].as_str().filter(|retry_task| *retry_task != task_id) {
+            None => None,
+            Some(retry_task) => {
+                let open = Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(retry_task).fetch_optional(&mut **tx).await?
+                    .map(|row| -> Result<bool> {
+                        Ok(DB::string(&row, "workflow_run_id")? == run_id && DB::string(&row, "task_type")? == "workflow"
+                            && match DB::string(&row, "status")?.as_str() {
+                                "ready" => true,
+                                "leased" => DB::optional_instant(&row, "lease_expires_at")?.is_none_or(|expires| expires <= at),
+                                _ => false,
+                            })
+                    }).transpose()?;
+                if open != Some(true) {
+                    return mismatch();
+                }
+                Some(retry_task.to_owned())
+            }
+        };
         if retry_sequence <= started_sequence || retry["activity_execution_id"] != execution["id"]
-            || retry["retry_task_id"] != json!(task_id)
+            || !retry["retry_task_id"].is_string()
             || retry["retry_of_task_id"] != json!(retry_task)
             || retry["retry_after_attempt_id"] != previous["id"]
             || retry["retry_after_attempt"] != previous["attempt_number"]
@@ -1000,6 +1022,10 @@ store_methods! {
         }
         if instant(&retry["retry_available_at"]).is_none_or(|available| at < available) {
             return Ok(Err(refused_preparation("local_activity_retry_not_due")));
+        }
+        if let Some(retry_task) = adopted {
+            Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL WHERE id=$1")
+                .bind(&retry_task).execute(&mut **tx).await?;
         }
         let task_attempt = DB::number(task, "attempt_count")?;
         let attempt = self.start_prepared_attempt(tx, &run_id, task, execution_row, worker_attempt_id, &descriptor.fingerprint, task_attempt, at).await?;
