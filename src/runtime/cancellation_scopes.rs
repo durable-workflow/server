@@ -838,15 +838,18 @@ fn position_reserved(events: &[Event], scopes: &[Scope], sequence: i64, scope_id
 /// unshielded scope under one, admits no new member; an undelivered
 /// preparation reserves its boundary for every command. Cleanup proving the
 /// prepared scope's delivery is admitted at an unreserved position.
-pub(super) fn admission_refusal(events: &[Event], scopes: &[Scope], run: &RunFacts, scope_id: &str, sequence: i64, cleanup: Option<&Value>)
+/// `run` is needed only to prove a `cleanup`; callers without one skip the
+/// run read.
+pub(super) fn admission_refusal(events: &[Event], scopes: &[Scope], run: Option<&RunFacts>, scope_id: &str, sequence: i64, cleanup: Option<&Value>)
     -> Result<Option<&'static str>>
 {
     if scope_id != ROOT {
         let mut address = scope_id.to_owned();
         while let Some(scope) = find(scopes, &address) {
             if let Some(preparation) = prepared(events, scopes, &address)? {
-                if cleanup.is_some_and(|proof| proof["scope_id"] == address.as_str()
-                    && scoped_cleanup(events, scopes, run, proof, sequence, scope_id).is_some())
+                if let (Some(proof), Some(run)) = (cleanup, run)
+                    && proof["scope_id"] == address.as_str()
+                    && scoped_cleanup(events, scopes, run, proof, sequence, scope_id).is_some()
                 {
                     break;
                 }
@@ -892,7 +895,7 @@ pub(super) fn scoped_cleanup(events: &[Event], scopes: &[Scope], run: &RunFacts,
 }
 
 /// `validateCancellationScopeMembership` over a batch starting at `start`.
-pub(super) fn membership_refusal(events: &[Event], scopes: &[Scope], run: &RunFacts, commands: &[&Value], start: i64)
+pub(super) fn membership_refusal(events: &[Event], scopes: &[Scope], run: Option<&RunFacts>, commands: &[&Value], start: i64)
     -> Result<Option<&'static str>>
 {
     for command in commands {
@@ -1666,7 +1669,7 @@ store_methods! {
         if parent != ROOT && find(&scopes, parent).is_none() {
             return Err(no("cancellation_scope_parent_not_recorded"));
         }
-        if let Some(refusal) = admission_refusal(&events, &scopes, &facts, parent, sequence, None)? {
+        if let Some(refusal) = admission_refusal(&events, &scopes, None, parent, sequence, None)? {
             return Err(no(if refusal == "operation_cancellation_delivery_reserved" {
                 "cancellation_scope_command_sequence_reserved"
             } else {
@@ -2691,8 +2694,8 @@ store_methods! {
             let events = Self::scope_events(tx, &run_id).await?;
             let scopes = scopes(&events, &run_id)?;
             let next = Self::authored_sequence(tx, &run_id).await? + 1;
-            let (_, facts) = Self::scope_run(tx, &run_id).await?;
-            reason = membership_refusal(&events, &scopes, &facts, &commands.iter().collect::<Vec<_>>(), next)?;
+            let facts = Self::cleanup_run_facts(tx, &run_id, commands.iter()).await?;
+            reason = membership_refusal(&events, &scopes, facts.as_ref(), &commands.iter().collect::<Vec<_>>(), next)?;
         }
         let Some(reason) = reason else {
             return Ok(());
@@ -2722,8 +2725,11 @@ store_methods! {
     {
         let events = Self::scope_events(tx, run_id).await?;
         let scopes = scopes(&events, run_id)?;
-        let (_, facts) = Self::scope_run(tx, run_id).await?;
-        admission_refusal(&events, &scopes, &facts, scope_id, sequence, cleanup)
+        let facts = match cleanup {
+            Some(_) => Some(Self::scope_run(tx, run_id).await?.1),
+            None => None,
+        };
+        admission_refusal(&events, &scopes, facts.as_ref(), scope_id, sequence, cleanup)
     }
 
     /// `validateCancellationScopeMembership` inside the bridge's completion,
@@ -2740,8 +2746,19 @@ store_methods! {
             Some(sequence) => sequence,
             None => Self::authored_sequence(tx, run_id).await?,
         };
-        let (_, facts) = Self::scope_run(tx, run_id).await?;
-        Ok((membership_refusal(&events, &scopes, &facts, commands, sequence + 1)?, sequence))
+        let facts = Self::cleanup_run_facts(tx, run_id, commands.iter().copied()).await?;
+        Ok((membership_refusal(&events, &scopes, facts.as_ref(), commands, sequence + 1)?, sequence))
+    }
+
+    /// The run's facts when a command carries a cleanup proof to check; a
+    /// batch without one reads no run row (Server #1683 counts them).
+    async fn cleanup_run_facts(tx: &mut Transaction<'_, DB>, run_id: &str, mut commands: impl Iterator<Item = &Value>)
+        -> Result<Option<RunFacts>>
+    {
+        Ok(match commands.any(|command| command.get("cancellation_cleanup").is_some()) {
+            true => Some(Self::scope_run(tx, run_id).await?.1),
+            false => None,
+        })
     }
 }
 
