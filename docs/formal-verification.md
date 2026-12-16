@@ -1,0 +1,198 @@
+# Formal verification
+
+The `formal/` directory holds a Lean 4 model of parts of the Server's
+protocol, with machine-checked proofs about the model (Server #1840). Lean
+checks the model, not the Rust code. The model is executable, so it also
+prints conformance vectors, and the Server's own tests must agree with every
+vector. That is how a proof about the model constrains the Server.
+
+CI (`.github/workflows/formal.yml`) builds every proof, refuses `sorry`,
+`admit`, new axioms and build warnings, and regenerates the vectors and
+compares them byte for byte with the checked-in files. `formal/Axioms.lean`
+fails the build if a main theorem depends on anything beyond Lean's kernel
+and its three standard axioms (`propext`, `Classical.choice`, `Quot.sound`),
+so no proof trusts native code evaluation. The Rust suite in
+`shared-server-fixtures.yml` runs the conformance tests
+(`src/codec/formal_vectors.rs` and the egress test in
+`src/runtime/avro_json_egress.rs`).
+
+## What is proven
+
+### The `Value` binary codec
+
+Model: `formal/DurableWorkflow/Codec/`. The value type covers the
+`durable_workflow.protocol.Value` schema: null, boolean, long (64-bit),
+double (its bit pattern), bytes, string, array and map, with map entries in
+wire order.
+
+- **Round trip.** For every well-formed value `v`,
+  `decode (encode v) = some v` (`decode_encode` in `RoundTrip.lean`).
+  Well-formed means: doubles are finite, lengths fit in an Avro long, and a
+  map has no repeated key. Map entry order survives.
+- **Framing.** `encode` writes the single-object marker `C3 01`, the
+  schema fingerprint `e2a33dff55802237` and one datum. `decode` refuses a
+  wrong header and any byte after the datum.
+- **Pieces, each proved separately** (`Primitives.lean`): zig-zag
+  encoding of a long, varints, block counts, length-prefixed bytes, strict
+  UTF-8 strings and 8-byte little-endian doubles each read back exactly what
+  was written, and leave the bytes after them untouched.
+- **Reading is total.** The reader is a terminating function with an explicit
+  nesting budget, so a hostile frame yields a value or a refusal, never a
+  loop.
+
+### Avro JSON ↔ binary (#1598)
+
+Model: `AvroJson.lean`, proofs in `AvroJsonProofs.lean` and
+`Transcode.lean`. `readJson` follows the Server's Avro JSON reader
+(`src/codec/avro_json.rs`) check for check and in the same order: the depth
+limit, then the value budget, then the shape, member by member.
+
+- **Round trip.** A well-formed value at most 64 levels deep with at most
+  16384 values reads back from its Avro JSON as itself (`readJson_toJson`).
+- **Exact both ways.**
+  - `json_binary_json`: the frame ingress stores decodes to the value the
+    document held, and that value's Avro JSON transcodes to the same frame.
+  - `binary_json_binary`: a stored frame's Avro JSON transcodes to the
+    writer's frame for its value: the same frame when it was canonical, and
+    a frame that decodes to the same value otherwise.
+- **Long and double stay distinct.** A long and a finite double never share
+  a frame or an Avro JSON document, whatever their numbers
+  (`long_ne_double`, `toJson_long_ne_double`). A long is read only from
+  `-?(0|[1-9][0-9]*)` in the signed 64-bit range, and printing then reading
+  any long gives it back (`parseLong_longText`).
+- **Map member order.** Since Server #1794 the canonical order is the
+  writer's: members keep their order from JSON to binary and back, and a
+  repeated key is refused. (The v1 fixtures' sorted key order is retired.)
+- **Limits are enforced before conversion** (`transcode_inputSize`,
+  `transcode_limits`). Oversized input is refused before it is read. Any
+  frame that comes out fits the output limit and holds a well-formed value
+  within the depth and value limits. Nothing over a limit reaches the
+  binary writer.
+- **Bytes.** Bytes map to code points 0 through 255 and back exactly
+  (`textBytes_bytesText`).
+
+### Leases and fences
+
+Model: `formal/DurableWorkflow/Lease/`. It is an abstract state machine of
+how the Server hands out workflow and activity tasks and who may act on
+them. Each request is one step, as the Server serializes every lease request
+under its transition lock. It covers:
+- registration and re-registration (token rotation);
+- polls, including provisional activity delivery;
+- admit and release;
+- heartbeat;
+- complete and fail, with or without retry;
+- lease expiry and the repair loop.
+
+Proven (`Safety.lean`):
+
+- **Only the current holder acts** (`only_holder_acts`). An admit,
+  release, heartbeat, complete or fail that is not refused was made by the
+  lease's current owner, with that owner's current registration token and
+  the current attempt, before the lease expired. A visible owner name or
+  attempt is never enough. These are the facts that GHSA-jf6c and GHSA-mp5g
+  showed missing.
+- **Settling and renewing need admission** (`settles_need_admission`). A
+  provisional delivery can only be admitted or released.
+- **An attempt settles at most once** (`at_most_once`). In any sequence of
+  requests from any reachable state, no attempt of any task is settled
+  twice.
+- **Stale requests never settle or renew.**
+  - `rotated_token_refused`: after a worker registers again, a request
+    with an earlier token is refused, whatever it names.
+  - `stale_attempt_refused`: so is a request naming an attempt other than
+    the live lease's.
+  - `expired_lease_refused`: so is any request against an expired lease.
+- **Refusals change nothing** (`refusal_changes_nothing`).
+- **A strict Avro JSON worker never receives binary**
+  (`strict_worker_never_gets_binary`). It is delivered only tasks whose
+  payload Avro JSON can carry, in Avro JSON.
+
+The vectors (`formal/vectors/lease-v1.json`, printed by
+`lake exe vectors lease`) are 14 scenarios, each driving one workflow task
+or one activity task through named workers. They include:
+- another worker settling;
+- a visible owner name paired with another worker's token;
+- a wrong attempt;
+- re-registration;
+- expiry and repair;
+- a failed attempt;
+- admission and release.
+
+The model computes every step's outcome. `tests/execution/formal_leases.rs`
+performs each step over the Server's worker HTTP API and checks the
+Server's answer at every step: registered, delivered with that attempt,
+accepted, or refused.
+
+## What the vectors check in the Server
+
+`formal/vectors/codec-value-v1.json`, printed by `lake exe vectors codec`.
+The generator refuses to print a vector the model disagrees with.
+
+- **valid**: for each value, its Avro JSON text and its frame. The Server's
+  Avro JSON ingress must write exactly that frame, its ordered binary
+  reader and writer must reproduce it, and its egress must write that Avro
+  JSON for the frame.
+- **invalid**: frames the model refuses (bad header, trailing bytes,
+  truncation, unknown union branch, non-finite double, bad UTF-8, an
+  eleven-byte varint). The Server must refuse each one.
+- **noncanonical**: frames a reader accepts but the writer never produces
+  (a redundant varint byte, a second array block, a repeated map key). The
+  Server must read them as the model does and write the canonical frame.
+- **avro_json_ingress**: Avro JSON the writer never produces but the
+  reader accepts, such as `-0` for a long, `1e0` for a double, or members
+  out of key order. The Server must store the model's frame.
+- **avro_json_invalid**: Avro JSON the model refuses, with the payload limit
+  and the model's error. The Server must refuse with the same error. Where
+  a document has two faults, this includes which one is reported first.
+
+## What is not proven
+
+- **The Rust code itself.** Agreement between the Server and the model rests
+  on the vectors, which are examples, not a proof over all inputs.
+- **JSON text syntax.** The model starts from a parsed JSON tree. Whitespace,
+  escapes and the UTF-8 of the text are serde_json's job in the Server.
+- **Decimal text of doubles.** The model does not parse or print decimals.
+  The Avro JSON theorems assume that printing a finite double and reading it
+  back is exact (`DoubleSyntax.Exact`), which serde_json's
+  `float_roundtrip` provides. Vectors name a decimal text for each double,
+  and the generator checks each one.
+- **Strings of 2^63 bytes or more.** The JSON theorems assume none, far
+  above any payload limit.
+- **The binary limits.** The binary reader's own depth and value limits
+  (`src/codec/validation.rs`) are not modelled. The binary model's reader
+  has only a nesting budget.
+- **The value-count limit in the vectors.** It is proven, but no vector
+  exercises it, because a document of 16385 values is a quarter of a
+  megabyte. The Server's own tests cover it.
+- **How faithful the lease model is.** It abstracts the Server's tables
+  into one task status per task. It does not model:
+  - run cancellation and close;
+  - cooperative cancellation, local activities and worker sessions;
+  - task delivery offers, query and update-validation tasks;
+  - the background sweeps.
+
+  The lease vectors compare outcome classes, not the Server's reason codes.
+  The vectors also caught the model being too weak: re-registration returns
+  every task the replaced process held, workflow tasks included. The model
+  now does the same.
+- **Strict Avro JSON in the vectors.** The rule is proven. The Server's own
+  test (`tests/execution/avro_json_strict_activity_workers.rs`) checks the
+  decline path, and the lease vectors do not exercise it.
+- **Replay determinism, versioning, idempotent receipts and compensation
+  order** are planned follow-ons.
+
+## Working on the model
+
+```bash
+cd formal
+lake build                                        # checks every proof
+lake exe vectors codec > vectors/codec-value-v1.json
+```
+
+`lake build` also builds `Axioms.lean`, which lists the main theorems and
+the axioms each may use.
+
+The toolchain is pinned in `formal/lean-toolchain` and installed by
+[elan](https://github.com/leanprover/elan). The model uses Lean's core
+library only.

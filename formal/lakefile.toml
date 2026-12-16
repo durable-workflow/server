@@ -1,0 +1,13 @@
+name = "durable-workflow-formal"
+version = "0.1.0"
+defaultTargets = ["DurableWorkflow", "Axioms", "vectors"]
+
+[[lean_lib]]
+name = "DurableWorkflow"
+
+[[lean_lib]]
+name = "Axioms"
+
+[[lean_exe]]
+name = "vectors"
+root = "Vectors"

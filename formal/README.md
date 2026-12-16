@@ -1,0 +1,10 @@
+# Formal model
+
+Lean 4 model of the Server's protocol, with machine-checked proofs and the
+conformance vectors it generates. What is and is not proven:
+[docs/formal-verification.md](../docs/formal-verification.md).
+
+```bash
+lake build                                        # checks every proof
+lake exe vectors codec > vectors/codec-value-v1.json
+```

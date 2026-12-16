@@ -1,0 +1,451 @@
+import DurableWorkflow.Lease.Model
+
+/-!
+# Lease and fence safety
+
+* `only_holder_acts`: a request on a lease that is not refused was made by
+  the lease's current holder, with its current registration token and the
+  current attempt, before the lease expired. Settling and renewing need an
+  admitted lease (`settles_need_admission`).
+* `refusal_changes_nothing`.
+* `at_most_once`: in any sequence of requests, each attempt of each task
+  settles at most once.
+* `rotated_token_refused`, `stale_attempt_refused`, `expired_lease_refused`:
+  a replaced registration, an earlier attempt or an expired lease never
+  settles or renews.
+* `strict_worker_never_gets_binary`.
+-/
+
+namespace DurableWorkflow.Lease
+
+/-- The claim a lease request carries. -/
+def Op.claim? : Op → Option Claim
+  | .admit c | .release c | .heartbeat c | .complete c | .fail c _ => some c
+  | _ => none
+
+/-- The claim of a request that settles an attempt. -/
+def Op.settles? : Op → Option Claim
+  | .complete c | .fail c _ => some c
+  | _ => none
+
+/-- The claim of a request that settles or renews a lease. -/
+def Op.settlesOrRenews? : Op → Option Claim
+  | .heartbeat c | .complete c | .fail c _ => some c
+  | _ => none
+
+def Outcome.isRefused : Outcome → Bool
+  | .refused _ => true
+  | _ => false
+
+/-- `c`'s owner holds the named lease of `c.task` under `c.attempt`, presents
+its current registration token, and the lease is live. -/
+def Holds (s : State) (c : Claim) (l : Lease) : Prop :=
+  l.owner = c.owner ∧ l.attempt = c.attempt ∧ (s.workers c.owner).map (·.token) = some c.token ∧
+    s.clock < l.expires
+
+theorem authorize_none {s : State} {c : Claim} {l : Lease} (h : authorize s c l = none) : Holds s c l := by
+  unfold authorize at h
+  split at h; · cases h
+  split at h; · cases h
+  split at h; · cases h
+  split at h; · cases h
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> simp_all <;> omega
+
+/-! ## Only the holder acts -/
+
+/-- A lease request that passes is one whose task has a lease the claim
+authorizes. -/
+theorem claim_passes {s : State} {op : Op} {c : Claim} (hc : op.claim? = some c)
+    (hok : (step s op).2.isRefused = false) :
+    ∃ t l, s.tasks c.task = some t ∧ authorize s c l = none ∧
+      ((op.settlesOrRenews?.isSome → t.status = .leased l) ∧ t.status.lease? = some l) := by
+  cases op with
+  | register | poll | advance | expire => simp [Op.claim?] at hc
+  | admit c' | release c' | heartbeat c' | complete c' | fail c' _ =>
+    simp only [Op.claim?, Option.some.injEq] at hc
+    subst hc
+    cases ht : s.tasks c'.task with
+    | none => simp [step, ht, Outcome.isRefused] at hok
+    | some t =>
+      cases hst : t.status with
+      | ready => simp [step, ht, hst, Outcome.isRefused] at hok
+      | closed => simp [step, ht, hst, Outcome.isRefused] at hok
+      | provisional l =>
+        cases ha : authorize s c' l with
+        | some r => simp [step, ht, hst, ha, Outcome.isRefused] at hok
+        | none =>
+          refine ⟨t, l, rfl, ha, fun hs => ?_, by simp [hst, Status.lease?]⟩
+          simp [step, ht, hst, Outcome.isRefused, Op.settlesOrRenews?] at hok hs
+      | leased l =>
+        cases ha : authorize s c' l with
+        | some r => simp [step, ht, hst, ha, Outcome.isRefused] at hok
+        | none => exact ⟨t, l, rfl, ha, fun _ => hst, by simp [hst, Status.lease?]⟩
+
+/-- **Only the current holder acts.** -/
+theorem only_holder_acts {s : State} {op : Op} {c : Claim} (hc : op.claim? = some c)
+    (hok : (step s op).2.isRefused = false) :
+    ∃ t l, s.tasks c.task = some t ∧ t.status.lease? = some l ∧ Holds s c l := by
+  obtain ⟨t, l, ht, ha, -, hl⟩ := claim_passes hc hok
+  exact ⟨t, l, ht, hl, authorize_none ha⟩
+
+/-- Settling and renewing need an admitted lease: a provisional delivery is
+only admitted or released. -/
+theorem settles_need_admission {s : State} {op : Op} {c : Claim} (hc : op.settlesOrRenews? = some c)
+    (hok : (step s op).2.isRefused = false) :
+    ∃ t l, s.tasks c.task = some t ∧ t.status = .leased l ∧ Holds s c l := by
+  have hclaim : op.claim? = some c := by
+    cases op <;> simp_all [Op.settlesOrRenews?, Op.claim?]
+  obtain ⟨t, l, ht, ha, hleased, -⟩ := claim_passes hclaim hok
+  exact ⟨t, l, ht, hleased (by simp [hc]), authorize_none ha⟩
+
+theorem refusal_changes_nothing {s : State} {op : Op} (h : (step s op).2.isRefused = true) :
+    (step s op).1 = s := by
+  cases op with
+  | register => simp [step, Outcome.isRefused] at h
+  | advance => simp [step, Outcome.isRefused] at h
+  | poll w k admission =>
+    simp only [step] at h ⊢
+    cases hw : s.workers w <;> cases hk : s.tasks k <;> simp_all
+    split <;> simp_all [Outcome.isRefused]
+    split <;> simp_all
+  | expire k =>
+    simp only [step] at h ⊢
+    cases hk : s.tasks k <;> simp_all
+    rename_i t
+    cases hl : t.status.lease? <;> simp_all
+    split <;> simp_all [Outcome.isRefused]
+  | admit c | release c | heartbeat c | complete c | fail c =>
+    simp only [step] at h ⊢
+    cases ht : s.tasks c.task <;> simp_all
+    rename_i t
+    cases hst : t.status <;> simp_all
+    all_goals
+      rename_i l
+      cases ha : authorize s c l <;> simp_all [Outcome.isRefused, settle]
+
+/-! ## Stale requests -/
+
+/-- A lease held by someone else, or a task with no live lease, refuses. -/
+theorem stale_attempt_refused {s : State} {op : Op} {c : Claim} (hc : op.claim? = some c)
+    {t : Task} (ht : s.tasks c.task = some t) (hstale : ∀ l, t.status.lease? = some l → l.attempt ≠ c.attempt) :
+    (step s op).2.isRefused = true := by
+  cases h : (step s op).2.isRefused
+  · obtain ⟨t', l, ht', hl, hold⟩ := only_holder_acts hc h
+    rw [ht] at ht'; cases ht'
+    exact absurd hold.2.1 (hstale l hl)
+  · rfl
+
+theorem expired_lease_refused {s : State} {op : Op} {c : Claim} (hc : op.claim? = some c)
+    {t : Task} {l : Lease} (ht : s.tasks c.task = some t) (hl : t.status.lease? = some l) (hexp : s.clock ≥ l.expires) :
+    (step s op).2.isRefused = true := by
+  cases h : (step s op).2.isRefused
+  · obtain ⟨t', l', ht', hl', hold⟩ := only_holder_acts hc h
+    rw [ht] at ht'; cases ht'
+    rw [hl] at hl'; cases hl'
+    exact absurd hold.2.2.2 (by omega)
+  · rfl
+
+/-- Every registration token issued so far is below `nextToken`. -/
+def TokensIssued (s : State) : Prop := ∀ w worker, s.workers w = some worker → worker.token < s.nextToken
+
+/-- After a worker registers again, a request with a token issued before the
+registration is refused, whatever it names. -/
+theorem rotated_token_refused {s : State} {w : WorkerId} {strict : Bool} {op : Op} {c : Claim}
+    (hc : op.claim? = some c) (howner : c.owner = w) (hold : c.token < s.nextToken) :
+    (step (step s (.register w strict)).1 op).2.isRefused = true := by
+  cases h : (step (step s (.register w strict)).1 op).2.isRefused
+  · obtain ⟨_, _, _, _, hholds⟩ := only_holder_acts hc h
+    have := hholds.2.2.1
+    simp [step, update, howner] at this
+    omega
+  · rfl
+
+/-- Only registration touches workers and tokens. -/
+theorem step_workers (s : State) (op : Op) (h : ∀ v b, op ≠ .register v b) :
+    (step s op).1.workers = s.workers ∧ (step s op).1.nextToken = s.nextToken := by
+  cases op with
+  | register v b => exact absurd rfl (h v b)
+  | advance => simp [step]
+  | poll w k a =>
+    cases hw : s.workers w with
+    | none => simp [step, hw]
+    | some worker =>
+      cases hk : s.tasks k with
+      | none => simp [step, hw, hk]
+      | some t => simp only [step, hw, hk]; split <;> (try split) <;> simp
+  | expire k =>
+    cases hk : s.tasks k with
+    | none => simp [step, hk]
+    | some t =>
+      cases hl : t.status.lease? with
+      | none => simp [step, hk, hl]
+      | some l => simp only [step, hk, hl]; split <;> simp
+  | admit c | release c | heartbeat c | complete c | fail c =>
+    cases ht : s.tasks c.task with
+    | none => simp [step, ht]
+    | some t =>
+      cases hst : t.status with
+      | ready => simp [step, ht, hst]
+      | closed => simp [step, ht, hst]
+      | provisional l => cases ha : authorize s c l <;> simp [step, ht, hst, ha]
+      | leased l => cases ha : authorize s c l <;> simp [step, ht, hst, ha, settle]
+
+theorem tokensIssued_step {s : State} (hs : TokensIssued s) (op : Op) : TokensIssued (step s op).1 := by
+  intro w worker hw
+  by_cases hreg : ∃ v b, op = .register v b
+  · obtain ⟨v, b, rfl⟩ := hreg
+    simp only [step, update] at hw ⊢
+    split at hw
+    · cases hw; simp
+    · have := hs w worker hw; omega
+  · have hsame := step_workers s op (fun v b h => hreg ⟨v, b, h⟩)
+    rw [hsame.1] at hw; rw [hsame.2]; exact hs w worker hw
+
+/-! ## At most once -/
+
+/-- The invariant behind at-most-once settlement: a lease's attempt is its
+task's current attempt, and every settled attempt is an earlier one, or the
+current one of a task no longer leased. -/
+def Inv (s : State) : Prop :=
+  (∀ k t l, s.tasks k = some t → t.status.lease? = some l → l.attempt = t.attempt) ∧
+  (∀ k a, (k, a) ∈ s.settled → ∃ t, s.tasks k = some t ∧ a ≤ t.attempt ∧ (t.status.lease?.isSome → a < t.attempt)) ∧
+  s.settled.Nodup
+
+theorem update_eq {α : Type} {f : Nat → Option α} {k k' : Nat} {v : α} :
+    update f k v k' = if k' = k then some v else f k' := rfl
+
+theorem releaseReplaced_attempt (w : WorkerId) (t : Task) : (releaseReplaced w t).attempt = t.attempt := by
+  unfold releaseReplaced; split <;> (try split) <;> rfl
+
+theorem releaseReplaced_lease (w : WorkerId) (t : Task) {l : Lease} (h : (releaseReplaced w t).status.lease? = some l) :
+    t.status.lease? = some l := by
+  unfold releaseReplaced at h; split at h <;> (try split at h) <;> simp_all [Status.lease?]
+
+theorem lease_pollStatus (b : Bool) (l : Lease) :
+    (if b then Status.provisional l else .leased l).lease? = some l := by
+  cases b <;> rfl
+
+/-- Settling records the attempt; nothing else changes `settled`. -/
+theorem step_settled (s : State) (op : Op) :
+    (step s op).1.settled = s.settled ++
+      (match op.settles?, (step s op).2 with
+       | some c, .accepted => [(c.task, c.attempt)]
+       | _, _ => []) := by
+  cases op with
+  | register => simp [step, Op.settles?]
+  | advance => simp [step, Op.settles?]
+  | poll w k admission =>
+    simp only [Op.settles?, List.append_nil]
+    cases hw : s.workers w <;> cases hk : s.tasks k <;> simp only [step, hw, hk]
+    split <;> (try split) <;> rfl
+  | expire k =>
+    simp only [Op.settles?, List.append_nil]
+    cases hk : s.tasks k <;> simp only [step, hk]
+    rename_i t
+    cases hl : t.status.lease? <;> simp only
+    split <;> rfl
+  | admit c | release c | heartbeat c =>
+    simp only [Op.settles?, List.append_nil]
+    cases ht : s.tasks c.task <;> simp only [step, ht]
+    rename_i t
+    cases t.status <;> simp only
+    all_goals (rename_i l; cases authorize s c l <;> rfl)
+  | complete c | fail c =>
+    simp only [Op.settles?]
+    cases ht : s.tasks c.task <;> simp only [step, ht, List.append_nil]
+    rename_i t
+    cases t.status <;> simp only [List.append_nil]
+    rename_i l
+    cases authorize s c l <;> simp [settle]
+
+/-- Replacing a leased task by one with the same attempt that keeps that
+attempt's lease or gives it up. -/
+theorem inv_update_same {s : State} (hs : Inv s) {k : TaskId} {t t' : Task} (ht : s.tasks k = some t)
+    (hattempt : t'.attempt = t.attempt)
+    (hlease : ∀ l', t'.status.lease? = some l' → l'.attempt = t.attempt ∧ t.status.lease?.isSome) :
+    Inv { s with tasks := update s.tasks k t' } := by
+  obtain ⟨hl, hset, hnd⟩ := hs
+  refine ⟨fun k' t0 l hk hl0 => ?_, fun k' a ha => ?_, hnd⟩
+  · simp only [update_eq] at hk; split at hk
+    · cases hk; rw [(hlease l hl0).1, hattempt]
+    · exact hl k' t0 l hk hl0
+  · obtain ⟨t0, ht0, hle, hlt⟩ := hset k' a ha
+    simp only [update_eq]; split
+    · rename_i heq; subst heq; rw [ht] at ht0; cases ht0
+      refine ⟨t', rfl, hattempt ▸ hle, fun hsome => ?_⟩
+      obtain ⟨l', hl'⟩ := Option.isSome_iff_exists.1 hsome
+      rw [hattempt]; exact hlt (hlease l' hl').2
+    · exact ⟨t0, ht0, hle, hlt⟩
+
+theorem inv_settle {s : State} (hs : Inv s) {c : Claim} {t : Task} {l : Lease} {next : Status}
+    (ht : s.tasks c.task = some t) (hl : t.status.lease? = some l) (hc : l.attempt = c.attempt)
+    (hnext : next.lease? = none) : Inv (settle s c t next).1 := by
+  obtain ⟨hlease, hset, hnd⟩ := hs
+  have hcur : c.attempt = t.attempt := hc ▸ hlease c.task t l ht hl
+  refine ⟨fun k' t0 l0 hk hl0 => ?_, fun k' a ha => ?_, ?_⟩
+  · simp only [settle, update_eq] at hk; split at hk
+    · cases hk; simp [hnext] at hl0
+    · exact hlease k' t0 l0 hk hl0
+  · simp only [settle, List.mem_append, List.mem_singleton] at ha
+    simp only [settle, update_eq]
+    rcases ha with ha | ha
+    · obtain ⟨t0, ht0, hle, hlt⟩ := hset k' a ha
+      split
+      · rename_i heq; subst heq; rw [ht] at ht0; cases ht0
+        exact ⟨_, rfl, hle, fun h => by simp [hnext] at h⟩
+      · exact ⟨t0, ht0, hle, hlt⟩
+    · obtain ⟨rfl, rfl⟩ := Prod.mk.inj ha
+      simp only [↓reduceIte]
+      exact ⟨_, rfl, by simp [hcur], fun h => by simp [hnext] at h⟩
+  · simp only [settle]
+    refine List.nodup_append.2 ⟨hnd, by simp, fun x hx y hy hxy => ?_⟩
+    simp only [List.mem_singleton] at hy; subst hy; subst hxy
+    obtain ⟨t0, ht0, -, hlt0⟩ := hset _ _ hx
+    rw [ht] at ht0; cases ht0
+    have := hlt0 (by simp [hl])
+    omega
+
+theorem inv_step {s : State} (hs : Inv s) (op : Op) : Inv (step s op).1 := by
+  cases hr : (step s op).2.isRefused
+  case true => rw [refusal_changes_nothing hr]; exact hs
+  obtain ⟨hlease, hsettled, hnd⟩ := hs
+  cases op with
+  | register w strict =>
+    refine ⟨fun k t l hk hl => ?_, fun k a ha => ?_, hnd⟩
+    · simp only [step] at hk
+      obtain ⟨t0, ht0, rfl⟩ := Option.map_eq_some_iff.1 hk
+      rw [releaseReplaced_attempt]
+      exact hlease k t0 l ht0 (releaseReplaced_lease w t0 hl)
+    · obtain ⟨t0, ht0, hle, hlt⟩ := hsettled k a ha
+      refine ⟨releaseReplaced w t0, by simp [step, ht0], by rw [releaseReplaced_attempt]; exact hle, fun hsome => ?_⟩
+      rw [releaseReplaced_attempt]
+      apply hlt
+      obtain ⟨l, hl⟩ := Option.isSome_iff_exists.1 hsome
+      simp [releaseReplaced_lease w t0 hl]
+  | advance n => exact ⟨hlease, hsettled, hnd⟩
+  | poll w k admission =>
+    cases hw : s.workers w with
+    | none => simp [step, hw, Outcome.isRefused] at hr
+    | some worker =>
+    cases ht : s.tasks k with
+    | none => simp [step, hw, ht, Outcome.isRefused] at hr
+    | some t =>
+    simp only [step, hw, ht] at hr ⊢
+    split at hr; · simp [Outcome.isRefused] at hr
+    split at hr; · simp [Outcome.isRefused] at hr
+    rename_i hclaim hpay
+    simp only [hclaim, hpay, Bool.false_eq_true, ↓reduceIte]
+    refine ⟨fun k' t' l hk hl => ?_, fun k' a ha => ?_, hnd⟩
+    · simp only [update_eq] at hk
+      split at hk
+      · cases hk
+        rw [lease_pollStatus] at hl
+        cases hl; rfl
+      · exact hlease k' t' l hk hl
+    · obtain ⟨t0, ht0, hle, hlt⟩ := hsettled k' a ha
+      simp only [update_eq]
+      split
+      · rename_i heq; subst heq; rw [ht] at ht0; cases ht0
+        exact ⟨_, rfl, by simp; omega, fun _ => by simp; omega⟩
+      · exact ⟨t0, ht0, hle, hlt⟩
+  | expire k =>
+    cases ht : s.tasks k with
+    | none => simp [step, ht, Outcome.isRefused] at hr
+    | some t =>
+    cases hl : t.status.lease? with
+    | none => simp [step, ht, hl, Outcome.isRefused] at hr
+    | some l =>
+    by_cases hexp : s.clock ≥ l.expires
+    · simp only [step, ht, hl, hexp, ↓reduceIte]
+      exact inv_update_same ⟨hlease, hsettled, hnd⟩ ht rfl (fun l' h => by simp [Status.lease?] at h)
+    · simp [step, ht, hl, hexp, Outcome.isRefused] at hr
+  | admit c | release c | heartbeat c | complete c | fail c retry =>
+    cases ht : s.tasks c.task with
+    | none => simp [step, ht, Outcome.isRefused] at hr
+    | some t =>
+    cases hst : t.status with
+    | ready => simp [step, ht, hst, Outcome.isRefused] at hr
+    | closed => simp [step, ht, hst, Outcome.isRefused] at hr
+    | provisional l =>
+      cases ha : authorize s c l with
+      | some r => simp [step, ht, hst, ha, Outcome.isRefused] at hr
+      | none =>
+        have hl : t.status.lease? = some l := by simp [hst, Status.lease?]
+        first
+        | (simp only [step, ht, hst, ha]
+           exact inv_update_same ⟨hlease, hsettled, hnd⟩ ht rfl (fun l' h => by
+             simp only [Status.lease?, Option.some.injEq] at h
+             subst h
+             exact ⟨hlease c.task t l ht hl, by simp [hl]⟩))
+        | (simp only [step, ht, hst, ha]
+           exact inv_update_same ⟨hlease, hsettled, hnd⟩ ht rfl (fun l' h => by simp [Status.lease?] at h))
+        | (simp only [step, ht, hst]; exact ⟨hlease, hsettled, hnd⟩)
+    | leased l =>
+      cases ha : authorize s c l with
+      | some r => simp [step, ht, hst, ha, Outcome.isRefused] at hr
+      | none =>
+        have hl : t.status.lease? = some l := by simp [hst, Status.lease?]
+        have hold := authorize_none ha
+        first
+        | (simp only [step, ht, hst, ha]
+           exact inv_update_same ⟨hlease, hsettled, hnd⟩ ht rfl (fun l' h => by
+             simp only [Status.lease?, Option.some.injEq] at h
+             subst h
+             exact ⟨hlease c.task t l ht hl, by simp [hl]⟩))
+        | (simp only [step, ht, hst, ha]
+           exact inv_settle ⟨hlease, hsettled, hnd⟩ ht hl hold.2.1 (by split <;> rfl))
+        | (simp only [step, ht, hst, ha]
+           exact inv_settle ⟨hlease, hsettled, hnd⟩ ht hl hold.2.1 rfl)
+        | (simp only [step, ht, hst]; exact ⟨hlease, hsettled, hnd⟩)
+
+theorem inv_run {s : State} (hs : Inv s) : ∀ ops, Inv (run s ops).1
+  | [] => hs
+  | op :: ops => by simp only [run]; exact inv_run (inv_step hs op) ops
+
+/-- The attempts a sequence of requests settles, in order. -/
+def settlements (s : State) : List Op → List (TaskId × Nat)
+  | [] => []
+  | op :: ops =>
+    (match op.settles?, (step s op).2 with
+     | some c, .accepted => [(c.task, c.attempt)]
+     | _, _ => []) ++ settlements (step s op).1 ops
+
+theorem run_settled (s : State) : ∀ ops, (run s ops).1.settled = s.settled ++ settlements s ops
+  | [] => by simp [run, settlements]
+  | op :: ops => by
+    simp only [run, settlements, run_settled (step s op).1 ops, step_settled, List.append_assoc]
+
+/-- **At most once.** From any state satisfying the invariant (for example,
+any state with no leases and nothing settled), no sequence of requests
+settles the same attempt of the same task twice. -/
+theorem at_most_once {s : State} (hs : Inv s) (ops : List Op) : (settlements s ops).Nodup := by
+  have := (inv_run hs ops).2.2
+  rw [run_settled] at this
+  exact (List.nodup_append.1 this).2.1
+
+/-- A state with no leases and nothing settled satisfies the invariant. -/
+theorem inv_initial {s : State} (hleases : ∀ k t, s.tasks k = some t → t.status.lease? = none)
+    (hsettled : s.settled = []) : Inv s :=
+  ⟨fun k t l hk hl => (by rw [hleases k t hk] at hl; cases hl),
+    fun k a ha => (by simp [hsettled] at ha), (by simp [hsettled])⟩
+
+/-! ## Strict Avro JSON workers -/
+
+/-- **A strict Avro JSON worker never receives binary**, and is only given a
+task whose payload Avro JSON can carry. -/
+theorem strict_worker_never_gets_binary {s : State} {w : WorkerId} {k : TaskId} {admission : Bool}
+    {worker : Worker} (hw : s.workers w = some worker) (hstrict : worker.strictAvroJson = true)
+    {attempt : Nat} {encoding : Encoding} (h : (step s (.poll w k admission)).2 = .delivered attempt encoding) :
+    encoding = .avroJson ∧ ∃ t, s.tasks k = some t ∧ t.avroJsonPayload = true := by
+  cases ht : s.tasks k with
+  | none => simp [step, hw, ht] at h
+  | some t =>
+    simp only [step, hw, ht] at h
+    by_cases hc : claimable s t = true
+    · by_cases hp : t.avroJsonPayload = true
+      · simp [hc, hp, hstrict] at h
+        exact ⟨by rw [← h.2]; simp [encodingFor, hstrict], t, rfl, hp⟩
+      · simp [hc, hp, hstrict] at h
+    · simp [hc] at h
+
+end DurableWorkflow.Lease

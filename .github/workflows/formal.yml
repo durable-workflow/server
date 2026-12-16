@@ -1,0 +1,74 @@
+name: Formal model
+
+# The Lean 4 model of the protocol codec and lease fences, and its machine-checked proofs
+# (Server #1840). The build fails on any `sorry`, unproved goal or extra axiom, and the
+# checked-in conformance vectors must be exactly what the model prints. The
+# Server's conformance tests over those vectors run with the Rust suite in
+# shared-server-fixtures.yml.
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/formal.yml
+      - formal/**
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/formal.yml
+      - formal/**
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: formal-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  ELAN_VERSION: v4.5.0
+  ELAN_SHA256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+
+jobs:
+  proofs:
+    name: Lean proofs and vectors
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: formal
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install elan
+        run: |
+          mkdir -p .lake/elan
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 5 -o .lake/elan/elan.tar.gz \
+            "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${ELAN_SHA256}  .lake/elan/elan.tar.gz" | sha256sum -c -
+          tar -xzf .lake/elan/elan.tar.gz -C .lake/elan
+          .lake/elan/elan-init -y --default-toolchain none --no-modify-path
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Check the proofs
+        run: |
+          set -o pipefail
+          lake build 2>&1 | tee .lake/build.log
+          # Lean reports `sorry` as a warning; nothing unproved may land.
+          if grep -Ei "declaration uses 'sorry'|warning" .lake/build.log; then
+            echo "::error::the formal build has warnings or unproved declarations"
+            exit 1
+          fi
+          # The `admit` tactic is reported as `sorry` above.
+          if grep -rnE "\bsorry\b|^\s*(private\s+|protected\s+)?axiom\s" --include='*.lean' DurableWorkflow Vectors.lean DurableWorkflow.lean; then
+            echo "::error::sorry and new axioms are not allowed in the formal model"
+            exit 1
+          fi
+      - name: Regenerate the conformance vectors
+        run: |
+          set -o pipefail
+          lake exe vectors codec > .lake/codec-value-v1.json
+          diff -u vectors/codec-value-v1.json .lake/codec-value-v1.json
+          lake exe vectors lease > .lake/lease-v1.json
+          diff -u vectors/lease-v1.json .lake/lease-v1.json

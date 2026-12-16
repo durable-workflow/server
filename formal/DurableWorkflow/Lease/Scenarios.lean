@@ -1,0 +1,204 @@
+import DurableWorkflow.Lease.Model
+
+/-!
+# Lease conformance scenarios
+
+Each scenario drives one task (a workflow task or an activity task) through
+named workers. The model computes every step's outcome; the vector generator
+prints the steps with those outcomes, and the Server's replay test
+(`tests/execution/formal_leases.rs`) performs them over HTTP and compares.
+
+A claim names its registration as `(worker, n)`: the token the worker's
+`n`-th registration returned, so a scenario can present an old token or
+another worker's token.
+-/
+
+namespace DurableWorkflow.Lease
+
+inductive Act where
+  | admit | release | heartbeat | complete | fail (retry : Bool)
+  deriving DecidableEq, Repr
+
+def Act.name : Act → String
+  | .admit => "admit"
+  | .release => "release"
+  | .heartbeat => "heartbeat"
+  | .complete => "complete"
+  | .fail true => "fail_retry"
+  | .fail false => "fail"
+
+inductive Step where
+  | register (worker : String)
+  | poll (worker : String) (admission : Bool := false)
+  /-- `owner` presents `registration`'s token and `attempt`. -/
+  | act (act : Act) (owner : String) (registration : String × Nat) (attempt : Nat)
+  /-- Every current lease runs out. -/
+  | expireLeases
+  /-- The Server's repair loop returns an expired activity lease. -/
+  | repair
+  deriving Repr
+
+structure Scenario where
+  id : String
+  kind : Kind
+  steps : List Step
+
+/-- The lease length the model uses; `expireLeases` moves the clock by it. -/
+def scenarioTtl : Nat := 60
+
+def taskId : TaskId := 0
+
+def initialState (kind : Kind) : State where
+  clock := 0
+  ttl := scenarioTtl
+  nextToken := 1
+  workers := fun _ => none
+  tasks := fun k => if k = taskId then some ⟨kind, 0, .ready, true⟩ else none
+  settled := []
+
+/-- Generator bookkeeping: worker names and each registration's token. -/
+structure Book where
+  names : List String := []
+  tokens : List ((String × Nat) × Nat) := []
+
+def Book.worker (b : Book) (name : String) : WorkerId × Book :=
+  match b.names.idxOf? name with
+  | some i => (i, b)
+  | none => (b.names.length, { b with names := b.names ++ [name] })
+
+def Book.registrations (b : Book) (name : String) : Nat :=
+  (b.tokens.filter (·.1.1 == name)).length
+
+def Step.op (b : Book) : Step → Op × Book
+  | .register name =>
+    let (w, b) := b.worker name
+    (.register w false, b)
+  | .poll name admission =>
+    let (w, b) := b.worker name
+    (.poll w taskId admission, b)
+  | .act a owner registration attempt =>
+    let (w, b) := b.worker owner
+    let token := ((b.tokens.find? (·.1 == registration)).map (·.2)).getD 0
+    let claim : Claim := ⟨taskId, w, token, attempt⟩
+    let op := match a with
+      | .admit => Op.admit claim
+      | .release => .release claim
+      | .heartbeat => .heartbeat claim
+      | .complete => .complete claim
+      | .fail retry => .fail claim retry
+    (op, b)
+  | .expireLeases => (.advance scenarioTtl, b)
+  | .repair => (.expire taskId, b)
+
+/-- Runs a scenario through the model: each step with its outcome. -/
+def Scenario.outcomes (sc : Scenario) : List (Step × Outcome) :=
+  let rec go (s : State) (b : Book) : List Step → List (Step × Outcome)
+    | [] => []
+    | step :: rest =>
+      let (op, b) := step.op b
+      let (s', outcome) := Lease.step s op
+      let b := match step, outcome with
+        | .register name, .registered token =>
+          { b with tokens := b.tokens ++ [((name, b.registrations name + 1), token)] }
+        | _, _ => b
+      (step, outcome) :: go s' b rest
+  go (initialState sc.kind) {} sc.steps
+
+open Step in
+def scenarios : List Scenario := [
+  ⟨"workflow-holder-settles-once", .workflow, [
+    register "a", poll "a",
+    act .complete "a" ("a", 1) 1,
+    act .complete "a" ("a", 1) 1,
+    act .heartbeat "a" ("a", 1) 1]⟩,
+  ⟨"workflow-another-worker-cannot-act", .workflow, [
+    register "a", register "b", poll "a",
+    act .complete "b" ("b", 1) 1,
+    act (.fail true) "b" ("b", 1) 1,
+    act .heartbeat "b" ("b", 1) 1,
+    act .complete "a" ("a", 1) 1]⟩,
+  ⟨"workflow-visible-owner-is-not-proof", .workflow, [
+    register "a", register "b", poll "a",
+    act .complete "a" ("b", 1) 1,
+    act .heartbeat "a" ("b", 1) 1,
+    act .complete "a" ("a", 1) 1]⟩,
+  ⟨"workflow-wrong-attempt", .workflow, [
+    register "a", poll "a",
+    act .complete "a" ("a", 1) 2,
+    act .heartbeat "a" ("a", 1) 0,
+    act .complete "a" ("a", 1) 1]⟩,
+  ⟨"workflow-reregistration-returns-the-task", .workflow, [
+    register "a", poll "a", register "a",
+    act .complete "a" ("a", 1) 1,
+    act .heartbeat "a" ("a", 1) 1,
+    act .complete "a" ("a", 2) 1,
+    poll "a",
+    act .complete "a" ("a", 1) 2,
+    act .complete "a" ("a", 2) 2]⟩,
+  ⟨"workflow-heartbeat-renews", .workflow, [
+    register "a", poll "a",
+    act .heartbeat "a" ("a", 1) 1,
+    act .heartbeat "a" ("a", 1) 1,
+    act .complete "a" ("a", 1) 1]⟩,
+  ⟨"workflow-expired-lease", .workflow, [
+    register "a", register "b", poll "a", expireLeases,
+    act .complete "a" ("a", 1) 1,
+    act .heartbeat "a" ("a", 1) 1,
+    poll "b",
+    act .complete "a" ("a", 1) 1,
+    act .complete "b" ("b", 1) 2]⟩,
+  ⟨"activity-holder-settles-once", .activity, [
+    register "a", poll "a",
+    act .heartbeat "a" ("a", 1) 1,
+    act .complete "a" ("a", 1) 1,
+    act .complete "a" ("a", 1) 1,
+    act (.fail false) "a" ("a", 1) 1,
+    act .heartbeat "a" ("a", 1) 1]⟩,
+  ⟨"activity-another-worker-cannot-act", .activity, [
+    register "a", register "b", poll "a",
+    act .complete "b" ("b", 1) 1,
+    act (.fail false) "b" ("b", 1) 1,
+    act .heartbeat "b" ("b", 1) 1,
+    act .complete "a" ("b", 1) 1,
+    act .complete "a" ("a", 1) 1]⟩,
+  ⟨"activity-reregistration-returns-the-task", .activity, [
+    register "a", register "b", poll "a", register "a",
+    act .complete "a" ("a", 1) 1,
+    act .complete "a" ("a", 2) 1,
+    poll "b",
+    act .complete "a" ("a", 2) 2,
+    act .complete "b" ("b", 1) 2]⟩,
+  ⟨"activity-expired-lease", .activity, [
+    register "a", register "b", poll "a", expireLeases,
+    act .heartbeat "a" ("a", 1) 1,
+    act .complete "a" ("a", 1) 1,
+    repair, poll "b",
+    act .complete "a" ("a", 1) 1,
+    act .complete "b" ("b", 1) 2]⟩,
+  ⟨"activity-failed-attempt-is-fenced", .activity, [
+    register "a", poll "a",
+    act (.fail true) "a" ("a", 1) 1,
+    act (.fail true) "a" ("a", 1) 1,
+    poll "a",
+    act .complete "a" ("a", 1) 1,
+    act .complete "a" ("a", 1) 2]⟩,
+  ⟨"activity-admission", .activity, [
+    register "a", register "b", poll "a" true,
+    act .heartbeat "a" ("a", 1) 1,
+    act .complete "a" ("a", 1) 1,
+    act .admit "b" ("b", 1) 1,
+    act .admit "a" ("b", 1) 1,
+    act .admit "a" ("a", 1) 1,
+    act .release "a" ("a", 1) 1,
+    act .complete "a" ("a", 1) 1]⟩,
+  ⟨"activity-release", .activity, [
+    register "a", register "b", poll "a" true,
+    act .release "b" ("b", 1) 1,
+    act .release "a" ("a", 1) 1,
+    act .admit "a" ("a", 1) 1,
+    poll "b" true,
+    act .admit "b" ("b", 1) 2,
+    act .complete "b" ("b", 1) 2]⟩
+]
+
+end DurableWorkflow.Lease

@@ -93,6 +93,8 @@ mod parallel_group_replay_tasks;
 mod runtime_credentials;
 #[path = "execution/lease_credentials.rs"]
 mod lease_credentials;
+#[path = "execution/formal_leases.rs"]
+mod formal_leases;
 #[path = "execution/route_policy.rs"]
 mod route_policy;
 #[path = "execution/selected_run_signals.rs"]

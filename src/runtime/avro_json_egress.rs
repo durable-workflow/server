@@ -512,6 +512,40 @@ pub(super) fn bounded_json(body: &impl Serialize, limit: usize) -> Option<Vec<u8
 }
 
 #[cfg(test)]
+mod formal_vectors {
+    use super::*;
+
+    /// Server #1840: egress writes the Lean model's Avro JSON for every
+    /// valid vector's frame, member order included. Both sides go through
+    /// serde_json (which keeps member order) so string escapes and number
+    /// spellings compare by value.
+    #[test]
+    fn egress_writes_the_models_avro_json() {
+        let codec = crate::codec::ValueCodec::new().unwrap();
+        let normalize = |text: &str| {
+            let mut reader = serde_json::Deserializer::from_str(text);
+            reader.disable_recursion_limit();
+            serde_json::to_string(&<Value as serde::Deserialize>::deserialize(&mut reader).unwrap()).unwrap()
+        };
+        // Deep vectors get the stack the runtime's own threads have.
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                for case in crate::codec::formal_vectors::vectors().valid {
+                    let datum = codec.decode_ordered(&case.wire_base64).unwrap_or_else(|error| panic!("{}: {error}", case.id));
+                    let envelope = serde_json::to_value(Envelope::avro_json(&datum)).unwrap();
+                    assert_eq!(envelope["codec"], "avro-json", "{}", case.id);
+                    let egress = serde_json::to_string(&envelope["value"]).unwrap();
+                    assert_eq!(egress, normalize(&case.avro_json), "{}", case.id);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::runtime::{QueryTaskConfig, store::Store};
