@@ -875,9 +875,26 @@ class SourceComparisonTest(unittest.TestCase):
         self.assertEqual(image, record["observed_image_id"])
 
 
+class LongStepsTest(unittest.TestCase):
+    def test_long_steps_has_its_own_fixed_workload(self):
+        config = {"workflows": 200, "warmup_workflows": 20}
+        self.assertEqual((20, 2, 900), tc.race_workload("long-steps", config, 300))
+        self.assertEqual((200, 20, 300), tc.race_workload("five-steps", config, 300))
+        self.assertEqual("race.long_steps", tc.RACES["long-steps"])
+        self.assertNotIn("long-steps", tc.DEFAULT_RACES)
+
+    def test_the_php_worker_registers_a_hundred_step_workflow(self):
+        worker = (ROOT / "benchmarks/temporal-compare/workers/sdk-php/worker.php").read_text()
+        self.assertIn("const LONG_RACE_STEPS = 100;", worker)
+        self.assertIn("#[Workflow('race.long_steps')]", worker)
+        self.assertIn("LongStepsWorkflow::class", worker)
+        roadrunner = (ROOT / "benchmarks/temporal-compare/workers/roadrunner/worker.php").read_text()
+        self.assertNotIn("race.long_steps", roadrunner)
+
+
 class InstanceTransitionsTest(unittest.TestCase):
     def setUp(self):
-        self.config = {"races": list(tc.RACES), "reps": 3, "workflows": 200,
+        self.config = {"races": list(tc.DEFAULT_RACES), "reps": 3, "workflows": 200,
                        "drift_threshold": 0.1, "system_order": ["native-mysql"] * 4,
                        "instance_transition_abba": True}
         self.slots = []
@@ -1266,6 +1283,26 @@ class ControllerTest(unittest.TestCase):
             result = self.run_controller(**(experiment | override))
             self.assertEqual(2, result.returncode, (override, result.stderr))
             self.assertNotIn("POST /vpcs", result.stderr)
+
+    def test_long_steps_runs_only_in_the_source_comparison(self):
+        experiment = {"DW_RACE_BASELINE_SERVER_REF": "c" * 40, "GITHUB_EVENT_NAME": "workflow_dispatch",
+                      "DW_RACE_SERVER_REF": "b" * 40, "DW_RACE_BACKENDS": "mysql",
+                      "DW_RACE_REPS": "3", "DW_RACE_MAX_VM_MINUTES": "180", "DW_RACE_MAX_SPEND_USD": "0.40",
+                      "DW_RACE_RACES": "long-steps"}
+        result = self.run_controller(**experiment)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("expected: 127 min (long-steps; mysql; 3 reps x 200 workflows)", result.stdout)
+        self.assertIn("--races long-steps --backends mysql", result.stderr)
+        crowded = self.run_controller(**(experiment | {"DW_RACE_RACES": "five-steps,five-local-steps,long-steps"}))
+        self.assertEqual(2, crowded.returncode, crowded.stderr)
+        self.assertIn("exceeds DW_RACE_MAX_VM_MINUTES=180", crowded.stdout + crowded.stderr)
+        for override in ({"DW_RACE_BASELINE_SERVER_REF": ""}, {"DW_RACE_RACES": "long-steps,long-steps"}):
+            refused = self.run_controller(**(experiment | override))
+            self.assertEqual(2, refused.returncode, (override, refused.stderr))
+            self.assertNotIn("POST /vpcs", refused.stdout + refused.stderr)
+        plain = self.run_controller(DW_RACE_RACES="five-steps,long-steps")
+        self.assertEqual(2, plain.returncode, plain.stderr)
+        self.assertIn("long-steps runs only in a Native source A/B/B/A comparison.", plain.stdout + plain.stderr)
 
     def test_instance_transition_refuses_the_nightly_worker_before_provisioning(self):
         with tempfile.TemporaryDirectory() as directory:

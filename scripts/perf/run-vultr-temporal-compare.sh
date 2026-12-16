@@ -139,8 +139,13 @@ if [[ "$MODE" == race ]]; then
   if ! hourly_price "$TARGET_PLAN" >/dev/null || [[ "$TARGET_PLAN" == "$DRIVER_PLAN" ]]; then
     fail_input "Refusing unexpected target plan: $TARGET_PLAN (vhp-2c-4gb-amd or vhp-1c-2gb-amd)."
   fi
-  if [[ ! "$RACES" =~ ^(five-steps|five-local-steps)(,(five-steps|five-local-steps))?$ ]]; then
-    fail_input "DW_RACE_RACES must be five-steps, five-local-steps or both, comma-separated."
+  if [[ ! "$RACES" =~ ^(five-steps|five-local-steps|long-steps)(,(five-steps|five-local-steps|long-steps)){0,2}$ ]]; then
+    fail_input "DW_RACE_RACES must be five-steps, five-local-steps or long-steps, comma-separated."
+  fi
+  # Server #1683: long-steps (20 workflows of 100 activities per rep) has no
+  # Temporal worker, so only the Native source comparison runs it.
+  if [[ ",$RACES," == *,long-steps,* ]] && ! (( SOURCE_ABBA )); then
+    fail_input "long-steps runs only in a Native source A/B/B/A comparison."
   fi
   if [[ ! "$BACKENDS" =~ ^(sqlite|mysql|pgsql)(,(sqlite|mysql|pgsql)){0,2}$ ]]; then
     fail_input "DW_RACE_BACKENDS must be a comma-separated subset of sqlite,mysql,pgsql."
@@ -171,13 +176,15 @@ if [[ "$MODE" == race ]]; then
   # minutes of start, warmup and teardown plus 1.5 minutes per rep of 200
   # workflows. A race runs Temporal twice around the native backends.
   race_count=$(tr ',' '\n' <<<"$RACES" | wc -l)
+  long_count=$(tr ',' '\n' <<<"$RACES" | grep -cx long-steps || true)
   backend_count=$(tr ',' '\n' <<<"$BACKENDS" | wc -l)
   slots=$((backend_count + 2))
   if [[ "$PAIRED_ABBA" == 1 ]]; then
     slots=4
   fi
-  EXPECTED_MINUTES=$(awk -v r="$race_count" -v slots="$slots" -v reps="$REPS" -v w="$WORKFLOWS" \
-    'BEGIN { m = 40 + r * slots * (2 + reps * 1.5 * w / 200); printf "%d", (m == int(m)) ? m : int(m) + 1 }')
+  # A long-steps rep runs 2,000 activities on longer histories: about 4 minutes.
+  EXPECTED_MINUTES=$(awk -v r="$((race_count - long_count))" -v l="$long_count" -v slots="$slots" -v reps="$REPS" -v w="$WORKFLOWS" \
+    'BEGIN { m = 40 + r * slots * (2 + reps * 1.5 * w / 200) + l * slots * (2 + reps * 4); printf "%d", (m == int(m)) ? m : int(m) + 1 }')
   if (( EARLY_IDLE )); then
     EXPECTED_MINUTES=$((EXPECTED_MINUTES + race_count))
   fi
