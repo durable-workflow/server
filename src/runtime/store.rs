@@ -8729,14 +8729,15 @@ pub(crate) fn capabilities() -> Value {
 }
 
 fn capabilities_template() -> Value {
-    // Prepared local activities are not served yet: like a PHP server whose
-    // bridge lacks the prepared role, no groups and no cancellation policies.
+    // Prepared local activities are served with their cancellation policies;
+    // groups are not advertised yet.
     let mut value = json!({"supported_workflow_task_commands": ["schedule_activity", "start_timer", "start_child_workflow", "open_condition_wait", "open_signal_wait", "record_version_marker", "record_side_effect", "record_local_activity", "complete_workflow", "fail_workflow", "continue_as_new", "complete_update", "fail_update", super::selection_cancellation::COMMAND],
         "activity_timer_selection": 1,
         "worker_deregistration_fencing":{"schema":"durable-workflow.v2.worker-deregistration.v1","supported":true,"receipt_retention_seconds":600,"endpoint":"/worker/registrations/{workerId}/deregister"},
         "workflow_memo_updates": false, "cooperative_cancellation": true, "workflow_cancellation_turn_release": true,
         "prepared_local_activities": super::prepared_local::ADVERTISED,
-        "prepared_local_activity_groups": false, "prepared_local_activity_cancellation_policies": [],
+        "prepared_local_activity_groups": false,
+        "prepared_local_activity_cancellation_policies": if super::prepared_local::ADVERTISED { super::prepared_local_attempts::LOCAL_CANCELLATION_POLICIES } else { &[] },
         "worker_sessions": super::worker_sessions::capability(), "worker_session_verbs": ["create", "heartbeat", "close"],
         "sticky_execution": super::sticky_execution::describe(), "sticky_history_suffix": super::sticky_execution::suffix_capability(), "activity_heartbeat_resume": {"supported": true, "version": 1}, "local_activities": super::local_activities::manifest(), "message_streams": super::message_streams::worker_capability(),
         "update_validation_tasks": true, "synchronous_update_validation": super::update_validation::capability(),

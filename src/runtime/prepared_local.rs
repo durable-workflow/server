@@ -4,10 +4,10 @@
 //! `WorkerController::checkpointLocalActivityPrefix` and
 //! `checkpointLocalActivityGroup`).
 //!
-//! Native advertises `prepared_local_activities: false`, no groups and no
-//! cancellation policies, so SDKs record local activities with
-//! `record_local_activity` instead. A worker that calls one of these routes
-//! anyway is refused before any task is read, with PHP's 409 body:
+//! Native advertises `prepared_local_activities` and the local cancellation
+//! policies (Server #1827), but not groups. A worker that calls a route the
+//! Server doesn't serve to it is refused before any task is read, with PHP's
+//! 409 body:
 //! - `request_protocol` when its protocol version is below 1.20;
 //! - `installed_runtime_prepared_local_activity`, always;
 //! - for `checkpoint-group`, also `installed_runtime_prepared_local_activity_groups`.
@@ -88,8 +88,9 @@ pub(crate) fn refused(body: &Value, unavailable: &[&str], capability: Capability
 /// `PreparedLocalActivityPolicy::CAPABILITY`.
 pub(crate) const CAPABILITY: &str = "prepared_local_activities";
 /// Whether `server_capabilities` serves prepared local activities, and with
-/// them scoped prepared local members (Server #1827, #1808).
-pub(crate) const ADVERTISED: bool = false;
+/// them the local cancellation policies and scoped prepared local members
+/// (Server #1827, #1808). Groups are not advertised.
+pub(crate) const ADVERTISED: bool = true;
 
 /// Whether a claim that supports cooperative cancellation was also issued to
 /// a worker that registered `prepared_local_activities`

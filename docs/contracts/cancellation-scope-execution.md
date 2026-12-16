@@ -20,8 +20,8 @@ Cluster info also sets the flag `capabilities.cancellation_scopes: true`.
   "worker_capability": "cooperative_cancellation",
   "request_command": "request_scope_cancellation",
   "routes": ["open", "checkpoint", "prepare", "deliver"],
-  "member_kinds": ["activity", "timer", "child_workflow"],
-  "refused_member_kinds": ["signal_wait", "condition_wait", "local_activity"],
+  "member_kinds": ["activity", "timer", "child_workflow", "local_activity"],
+  "refused_member_kinds": ["signal_wait", "condition_wait"],
   "activity_cancellation_policies": ["try_cancel", "wait_cancellation_completed"],
   "child_cancellation_policies": ["try_cancel", "wait_cancellation_completed", "abandon"],
   "child_request_context": "durable-workflow.cancellation-context/v1",
@@ -57,9 +57,9 @@ needs worker protocol 1.20 and a claim from a worker that registered
   still record a local activity, outside the scope, including while the run
   holds a cancellation request (Server #1821).
 - A prepared local activity joins a scope through the descriptor's
-  `cancellation_scope_id` when `member_kinds` lists `local_activity`. That
-  is only while Native advertises `prepared_local_activities`; until then
-  `refused_member_kinds` lists it. The scope must be recorded before the
+  `cancellation_scope_id` when `member_kinds` lists `local_activity`. It
+  does whenever Native advertises `prepared_local_activities`, as it now does
+  (Server #1827); otherwise `refused_member_kinds` lists it. The scope must be recorded before the
   member's sequence (`local_activity_scope_not_recorded`), and a scope whose
   delivery is prepared admits no new member
   (`operation_scope_cancellation_prepared`).
