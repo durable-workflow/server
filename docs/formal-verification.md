@@ -8,9 +8,13 @@ vector. That is how a proof about the model constrains the Server.
 
 CI (`.github/workflows/formal.yml`) builds every proof, refuses `sorry`,
 `admit`, new axioms and build warnings, and regenerates the vectors and
-compares them byte for byte with the checked-in files. The Rust suite in
+compares them byte for byte with the checked-in files. `formal/Axioms.lean`
+fails the build if a main theorem depends on anything beyond Lean's kernel
+and its three standard axioms (`propext`, `Classical.choice`, `Quot.sound`),
+so no proof trusts native code evaluation. The Rust suite in
 `shared-server-fixtures.yml` runs the conformance tests
-(`src/codec/formal_vectors.rs`).
+(`src/codec/formal_vectors.rs` and the egress test in
+`src/runtime/avro_json_egress.rs`).
 
 ## What is proven
 
@@ -36,34 +40,78 @@ wire order.
   nesting budget, so a hostile frame yields a value or a refusal, never a
   loop.
 
+### Avro JSON ↔ binary (#1598)
+
+Model: `AvroJson.lean`, proofs in `AvroJsonProofs.lean` and
+`Transcode.lean`. `readJson` follows the Server's Avro JSON reader
+(`src/codec/avro_json.rs`) check for check and in the same order: the depth
+limit, then the value budget, then the shape, member by member.
+
+- **Round trip.** A well-formed value at most 64 levels deep with at most
+  16384 values reads back from its Avro JSON as itself (`readJson_toJson`).
+- **Exact both ways.**
+  - `json_binary_json`: the frame ingress stores decodes to the value the
+    document held, and that value's Avro JSON transcodes to the same frame.
+  - `binary_json_binary`: a stored frame's Avro JSON transcodes to the
+    writer's frame for its value: the same frame when it was canonical, and
+    a frame that decodes to the same value otherwise.
+- **Long and double stay distinct.** A long and a finite double never share
+  a frame or an Avro JSON document, whatever their numbers
+  (`long_ne_double`, `toJson_long_ne_double`). A long is read only from
+  `-?(0|[1-9][0-9]*)` in the signed 64-bit range, and printing then reading
+  any long gives it back (`parseLong_longText`).
+- **Map member order.** Since Server #1794 the canonical order is the
+  writer's: members keep their order from JSON to binary and back, and a
+  repeated key is refused. (The v1 fixtures' sorted key order is retired.)
+- **Limits are enforced before conversion** (`transcode_inputSize`,
+  `transcode_limits`). Oversized input is refused before it is read. Any
+  frame that comes out fits the output limit and holds a well-formed value
+  within the depth and value limits. Nothing over a limit reaches the
+  binary writer.
+- **Bytes.** Bytes map to code points 0 through 255 and back exactly
+  (`textBytes_bytesText`).
+
 ## What the vectors check in the Server
 
 `formal/vectors/codec-value-v1.json`, printed by `lake exe vectors codec`.
 The generator refuses to print a vector the model disagrees with.
 
 - **valid**: for each value, its Avro JSON text and its frame. The Server's
-  Avro JSON ingress must write exactly that frame, and its ordered binary
-  reader and writer must reproduce it.
+  Avro JSON ingress must write exactly that frame, its ordered binary
+  reader and writer must reproduce it, and its egress must write that Avro
+  JSON for the frame.
 - **invalid**: frames the model refuses (bad header, trailing bytes,
   truncation, unknown union branch, non-finite double, bad UTF-8, an
   eleven-byte varint). The Server must refuse each one.
 - **noncanonical**: frames a reader accepts but the writer never produces
   (a redundant varint byte, a second array block, a repeated map key). The
   Server must read them as the model does and write the canonical frame.
+- **avro_json_ingress**: Avro JSON the writer never produces but the
+  reader accepts, such as `-0` for a long, `1e0` for a double, or members
+  out of key order. The Server must store the model's frame.
+- **avro_json_invalid**: Avro JSON the model refuses, with the payload limit
+  and the model's error. The Server must refuse with the same error. Where
+  a document has two faults, this includes which one is reported first.
 
 ## What is not proven
 
 - **The Rust code itself.** Agreement between the Server and the model rests
   on the vectors, which are examples, not a proof over all inputs.
-- **Avro JSON ↔ binary.** Exactness of the conversion (long and double kept
-  distinct, canonical map key order, limits checked before conversion) is
-  the next part of #1840. The vectors already test the Server's conversion
-  on their examples.
+- **JSON text syntax.** The model starts from a parsed JSON tree. Whitespace,
+  escapes and the UTF-8 of the text are serde_json's job in the Server.
 - **Decimal text of doubles.** The model does not parse or print decimals.
-  Vectors name a decimal text for each double, chosen to denote that bit
-  pattern exactly.
-- **Size and depth limits.** The Server's payload, depth (64) and value-count
-  (16384) limits are not part of the binary model yet.
+  The Avro JSON theorems assume that printing a finite double and reading it
+  back is exact (`DoubleSyntax.Exact`), which serde_json's
+  `float_roundtrip` provides. Vectors name a decimal text for each double,
+  and the generator checks each one.
+- **Strings of 2^63 bytes or more.** The JSON theorems assume none, far
+  above any payload limit.
+- **The binary limits.** The binary reader's own depth and value limits
+  (`src/codec/validation.rs`) are not modelled. The binary model's reader
+  has only a nesting budget.
+- **The value-count limit in the vectors.** It is proven, but no vector
+  exercises it, because a document of 16385 values is a quarter of a
+  megabyte. The Server's own tests cover it.
 - **Leases and fences.** That only the current lease holder, with the current
   registration and attempt, can settle or renew, and that an attempt settles
   at most once, is the second part of #1840.
@@ -77,6 +125,9 @@ cd formal
 lake build                                        # checks every proof
 lake exe vectors codec > vectors/codec-value-v1.json
 ```
+
+`lake build` also builds `Axioms.lean`, which lists the main theorems and
+the axioms each may use.
 
 The toolchain is pinned in `formal/lean-toolchain` and installed by
 [elan](https://github.com/leanprover/elan). The model uses Lean's core

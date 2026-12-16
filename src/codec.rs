@@ -7,7 +7,7 @@ use std::io::{self, Read};
 use std::sync::OnceLock;
 mod avro_json;
 #[cfg(test)]
-mod formal_vectors;
+pub(crate) mod formal_vectors;
 pub use avro_json::AvroJsonError;
 mod ordered;
 mod protected;

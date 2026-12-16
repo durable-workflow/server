@@ -9,11 +9,21 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 const PAYLOAD_LIMIT: usize = 2 * 1024 * 1024;
 
 #[derive(serde::Deserialize)]
-struct Vectors {
+pub(crate) struct Vectors {
     fixture_schema: String,
-    valid: Vec<Valid>,
+    pub(crate) valid: Vec<Valid>,
     invalid: Vec<Invalid>,
     noncanonical: Vec<Noncanonical>,
+    avro_json_ingress: Vec<Valid>,
+    avro_json_invalid: Vec<JsonRefusal>,
+}
+
+#[derive(serde::Deserialize)]
+struct JsonRefusal {
+    id: String,
+    avro_json: String,
+    limit: usize,
+    error: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -24,10 +34,10 @@ struct Noncanonical {
 }
 
 #[derive(serde::Deserialize)]
-struct Valid {
-    id: String,
-    avro_json: String,
-    wire_base64: String,
+pub(crate) struct Valid {
+    pub(crate) id: String,
+    pub(crate) avro_json: String,
+    pub(crate) wire_base64: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -36,7 +46,7 @@ struct Invalid {
     wire_base64: String,
 }
 
-fn vectors() -> Vectors {
+pub(crate) fn vectors() -> Vectors {
     let vectors: Vectors =
         serde_json::from_str(include_str!("../../formal/vectors/codec-value-v1.json")).unwrap();
     assert_eq!(
@@ -52,7 +62,7 @@ fn vectors() -> Vectors {
 fn the_server_writes_and_reads_the_models_frames() {
     // Deep vectors get the stack the runtime's own threads have.
     std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
+        .stack_size(64 * 1024 * 1024)
         .spawn(check_valid)
         .unwrap()
         .join()
@@ -128,5 +138,46 @@ fn the_server_reads_noncanonical_frames_as_the_model_does() {
             "{}",
             case.id
         );
+    }
+}
+
+/// Avro JSON the writer never produces (another spelling of a number, a
+/// member order other than sorted) is stored as the model reads it.
+#[test]
+fn the_server_reads_other_avro_json_spellings_as_the_model_does() {
+    let codec = ValueCodec::new().unwrap();
+    let vectors = vectors();
+    assert!(!vectors.avro_json_ingress.is_empty());
+    for case in &vectors.avro_json_ingress {
+        let transcoded = codec
+            .transcode_avro_json(case.avro_json.as_bytes(), PAYLOAD_LIMIT)
+            .unwrap_or_else(|error| panic!("{}: {error}", case.id));
+        assert_eq!(transcoded, case.wire_base64, "{}", case.id);
+    }
+}
+
+/// The Server refuses what the model refuses, with the same error: the
+/// model checks depth, then the value budget, then shape, member by member.
+#[test]
+fn the_server_refuses_avro_json_with_the_models_errors() {
+    use super::avro_json::AvroJsonError;
+    let codec = ValueCodec::new().unwrap();
+    let vectors = vectors();
+    assert!(!vectors.avro_json_invalid.is_empty());
+    for case in &vectors.avro_json_invalid {
+        let expected = match case.error.as_str() {
+            "invalid_datum" => AvroJsonError::InvalidDatum,
+            "duplicate_map_key" => AvroJsonError::DuplicateMapKey,
+            "invalid_long" => AvroJsonError::InvalidLong,
+            "invalid_double" => AvroJsonError::InvalidDouble,
+            "invalid_bytes" => AvroJsonError::InvalidBytes,
+            "depth_limit" => AvroJsonError::DepthLimit,
+            "value_limit" => AvroJsonError::ValueLimit,
+            "input_size" => AvroJsonError::InputSize,
+            "output_size" => AvroJsonError::OutputSize,
+            other => panic!("{}: unknown vector error {other}", case.id),
+        };
+        let actual = codec.transcode_avro_json(case.avro_json.as_bytes(), case.limit);
+        assert_eq!(actual, Err(expected), "{}", case.id);
     }
 }

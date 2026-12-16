@@ -1,5 +1,3 @@
-import Std.Tactic.BVDecide
-
 /-!
 # Avro binary primitives
 
@@ -16,17 +14,26 @@ namespace DurableWorkflow.Codec
 
 /-! ## Zig-zag -/
 
-/-- Avro's zig-zag mapping of a signed 64-bit long to an unsigned one. -/
+/-- Avro's zig-zag mapping of a signed 64-bit long to an unsigned one,
+`(n << 1) ^ (n >> 63)`: the sign bit's arithmetic shift is all ones for a
+negative long and zero otherwise. -/
 def zigzag (n : BitVec 64) : BitVec 64 :=
-  (n <<< 1) ^^^ n.sshiftRight 63
+  if n.msb then ~~~(n <<< 1) else n <<< 1
 
-/-- The inverse of `zigzag`. -/
+/-- The inverse of `zigzag`, `(u >> 1) ^ -(u & 1)`. -/
 def unzigzag (u : BitVec 64) : BitVec 64 :=
-  (u >>> 1) ^^^ (0 - (u &&& 1))
+  if u.getLsbD 0 then ~~~(u >>> 1) else u >>> 1
 
 theorem unzigzag_zigzag (n : BitVec 64) : unzigzag (zigzag n) = n := by
-  simp only [zigzag, unzigzag]
-  bv_decide
+  have hlast : n.getLsbD 63 = n.msb := by simp [BitVec.msb_eq_getLsbD_last]
+  unfold zigzag unzigzag
+  ext i hi
+  have hlow : i < 63 → n.getLsbD i = n[i] := fun h => by simp [BitVec.getLsbD_eq_getElem, hi]
+  cases hm : n.msb <;> simp <;> by_cases h63 : i = 63
+  · subst h63; simp [show (1 + 63 < 64) = False by decide]; rw [← BitVec.getLsbD_eq_getElem, hlast, hm]
+  · rw [hlow (by omega)]; simp [show 1 + i < 64 by omega]
+  · subst h63; simp [show (1 + 63 < 64) = False by decide]; rw [← BitVec.getLsbD_eq_getElem, hlast, hm]
+  · rw [hlow (by omega)]; simp [show 1 + i < 64 by omega]
 
 /-! ## Variable-length unsigned integers -/
 
@@ -138,26 +145,30 @@ theorem readBytes_writeBytes (bytes rest : List UInt8) (h : bytes.length < 2 ^ 6
 A double is its IEEE 754 binary64 bit pattern, written little-endian. The
 protocol refuses NaN and the infinities. -/
 
+/-- The eight bytes of `n`, least significant first. -/
+def littleEndian8 (n : Nat) : List Nat :=
+  [n % 256, n / 256 % 256, n / 256 / 256 % 256, n / 256 / 256 / 256 % 256,
+    n / 256 / 256 / 256 / 256 % 256, n / 256 / 256 / 256 / 256 / 256 % 256,
+    n / 256 / 256 / 256 / 256 / 256 / 256 % 256, n / 256 / 256 / 256 / 256 / 256 / 256 / 256 % 256]
+
 def writeFixed64 (bits : BitVec 64) : List UInt8 :=
-  (List.range 8).map fun i => (bits >>> (8 * i)).toNat.toUInt8
+  (littleEndian8 bits.toNat).map Nat.toUInt8
 
 def readFixed64 : List UInt8 → Option (BitVec 64 × List UInt8)
   | b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 :: rest =>
-    some ((b7.toBitVec ++ b6.toBitVec ++ b5.toBitVec ++ b4.toBitVec ++
-      b3.toBitVec ++ b2.toBitVec ++ b1.toBitVec ++ b0.toBitVec).cast (by decide), rest)
+    some (BitVec.ofNat 64 (b0.toNat + 256 * (b1.toNat + 256 * (b2.toNat + 256 * (b3.toNat +
+      256 * (b4.toNat + 256 * (b5.toNat + 256 * (b6.toNat + 256 * b7.toNat))))))), rest)
   | _ => none
-
-theorem toBitVec_byte (x : BitVec 64) : (x.toNat.toUInt8).toBitVec = x.setWidth 8 := by
-  apply BitVec.eq_of_toNat_eq
-  simp [UInt8.toNat_ofNat', BitVec.toNat_setWidth]
 
 theorem readFixed64_writeFixed64 (bits : BitVec 64) (rest : List UInt8) :
     readFixed64 (writeFixed64 bits ++ rest) = some (bits, rest) := by
-  simp only [writeFixed64, List.range_succ, List.range_zero, List.nil_append,
-    List.map_cons, List.map_nil, List.cons_append, readFixed64, toBitVec_byte,
-    Option.some.injEq, Prod.mk.injEq, and_true]
-  simp only [BitVec.cast_eq]
-  bv_decide
+  have hlt := bits.isLt
+  simp only [writeFixed64, littleEndian8, List.map_cons, List.map_nil, List.cons_append, List.nil_append,
+    readFixed64, toNat_toUInt8_of_lt (Nat.mod_lt _ (by decide : 256 > 0)), Option.some.injEq, Prod.mk.injEq,
+    and_true]
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_ofNat]
+  omega
 
 /-- Not NaN and not infinite: the exponent field is not all ones. -/
 def finiteDouble (bits : BitVec 64) : Bool :=

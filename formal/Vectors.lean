@@ -1,4 +1,5 @@
 import DurableWorkflow.Codec.RoundTrip
+import DurableWorkflow.Codec.AvroJson
 import DurableWorkflow.Codec.Json
 
 /-!
@@ -21,6 +22,17 @@ def doubles : List DoubleText := [
   ⟨0x0000000000000001#64, "5e-324"⟩,
   ⟨0x4340000000000000#64, "9007199254740992.0"⟩
 ]
+
+/-- Other texts serde_json reads to these exact doubles. -/
+def doubleSpellings : List DoubleText := [
+  ⟨0x3FF0000000000000#64, "1"⟩,
+  ⟨0x3FF0000000000000#64, "1e0"⟩,
+  ⟨0x3FF0000000000000#64, "100E-2"⟩,
+  ⟨0x3FB999999999999A#64, "0.10"⟩,
+  ⟨0x8000000000000000#64, "-0e5"⟩
+]
+
+def doubleSyntax : DoubleSyntax := DoubleSyntax.ofTable doubles (doubles ++ doubleSpellings)
 
 def nested : Nat → Value
   | 0 => .null
@@ -56,7 +68,83 @@ def valid : List (String × Value) := [
   ("map-member-order-kept", .map [("b", long 1), ("a", long 2)]),
   ("map-nested", .map [("x", .map [("y", .array [long 1, .double 0x4004000000000000#64])])]),
   ("map-unicode-keys", .map [("é", .null), ("e", .null), ("😀", .bytes [])]),
-  ("depth-32", nested 32)
+  ("depth-32", nested 32),
+  ("depth-64", nested 64)
+]
+
+def avroJson (v : Value) : String := render (toJson doubleSyntax v)
+
+def branch (name field : String) (payload : Json) : Json := tagged ("durable_workflow.protocol." ++ name) field payload
+
+def longJson (text : String) : Json := branch "LongValue" "long" (.num text)
+
+def doubleJson (text : String) : Json := branch "DoubleValue" "double" (.num text)
+
+def nullJson : Json := .obj [("value", .null)]
+
+def mapJson (members : List (String × Json)) : Json := branch "MapValue" "entries" (.obj members)
+
+def nestedJson : Nat → Json
+  | 0 => nullJson
+  | n + 1 => branch "ArrayValue" "items" (.arr [nestedJson n])
+
+/-- Avro JSON the writer never produces that the Server reads, with the
+value it reads. -/
+def ingress : List (String × Json × Value) := [
+  ("long-minus-zero", longJson "-0", long 0),
+  ("double-integer-text", doubleJson "1", .double 0x3FF0000000000000#64),
+  ("double-exponent", doubleJson "1e0", .double 0x3FF0000000000000#64),
+  ("double-upper-exponent", doubleJson "100E-2", .double 0x3FF0000000000000#64),
+  ("double-trailing-zero", doubleJson "0.10", .double 0x3FB999999999999A#64),
+  ("double-negative-zero-exponent", doubleJson "-0e5", .double 0x8000000000000000#64),
+  ("double-and-long-of-one", branch "ArrayValue" "items" (.arr [longJson "1", doubleJson "1"]),
+    .array [long 1, .double 0x3FF0000000000000#64]),
+  ("map-member-order-kept", mapJson [("z", nullJson), ("a", nullJson), ("m", nullJson)],
+    .map [("z", .null), ("a", .null), ("m", .null)])
+]
+
+/-- The payload limit the Server's vectors use. -/
+def payloadLimit : Nat := 2 * 1024 * 1024
+
+/-- Avro JSON the Server refuses, with the payload limit and the model's error. -/
+def jsonRefusals : List (String × Json × Nat × JsonError) := [
+  ("long-decimal-point", longJson "1.0", payloadLimit, .invalidLong),
+  ("long-exponent", longJson "1e3", payloadLimit, .invalidLong),
+  ("long-leading-zero", longJson "01", payloadLimit, .invalidLong),
+  ("long-plus-sign", longJson "+1", payloadLimit, .invalidLong),
+  ("long-lone-minus", longJson "-", payloadLimit, .invalidLong),
+  ("long-above-max", longJson "9223372036854775808", payloadLimit, .invalidLong),
+  ("long-below-min", longJson "-9223372036854775809", payloadLimit, .invalidLong),
+  ("long-as-string", branch "LongValue" "long" (.str "1"), payloadLimit, .invalidLong),
+  ("double-as-string", branch "DoubleValue" "double" (.str "1.5"), payloadLimit, .invalidDouble),
+  ("double-overflow", doubleJson "1e999", payloadLimit, .invalidDouble),
+  ("boolean-as-string", branch "BooleanValue" "boolean" (.str "true"), payloadLimit, .invalidDatum),
+  ("bytes-code-point-256", branch "BytesValue" "bytes" (.str "Ā"), payloadLimit, .invalidBytes),
+  ("bytes-as-array", branch "BytesValue" "bytes" (.arr []), payloadLimit, .invalidDatum),
+  ("string-as-number", branch "StringValue" "string" (.num "1"), payloadLimit, .invalidDatum),
+  ("items-as-object", branch "ArrayValue" "items" (.obj []), payloadLimit, .invalidDatum),
+  ("entries-as-array", branch "MapValue" "entries" (.arr []), payloadLimit, .invalidDatum),
+  ("unknown-branch", branch "IntValue" "int" (.num "1"), payloadLimit, .invalidDatum),
+  ("unqualified-branch", tagged "LongValue" "long" (.num "1"), payloadLimit, .invalidDatum),
+  ("wrong-field", branch "LongValue" "int" (.num "1"), payloadLimit, .invalidDatum),
+  ("value-empty-object", .obj [("value", .obj [])], payloadLimit, .invalidDatum),
+  ("value-missing", .obj [], payloadLimit, .invalidDatum),
+  ("value-extra-member", .obj [("value", .null), ("extra", .null)], payloadLimit, .invalidDatum),
+  ("value-not-first", .obj [("extra", .null), ("value", .null)], payloadLimit, .invalidDatum),
+  ("branch-extra-member", .obj [("value", .obj [("durable_workflow.protocol.LongValue", .obj [("long", .num "1")]),
+    ("durable_workflow.protocol.DoubleValue", .obj [("double", .num "1")])])], payloadLimit, .invalidDatum),
+  ("field-extra-member", branch "LongValue" "long" (.num "1") |> fun j => match j with
+    | .obj [("value", .obj [(name, .obj fields)])] => .obj [("value", .obj [(name, .obj (fields ++ [("x", .null)]))])]
+    | other => other, payloadLimit, .invalidDatum),
+  ("top-level-array", .arr [], payloadLimit, .invalidDatum),
+  ("map-repeated-key", mapJson [("a", nullJson), ("b", nullJson), ("a", nullJson)], payloadLimit, .duplicateMapKey),
+  ("map-bad-member-before-repeated-key", mapJson [("a", nullJson), ("b", longJson "1.5"), ("a", nullJson)],
+    payloadLimit, .invalidLong),
+  ("map-repeated-key-before-bad-member", mapJson [("a", nullJson), ("a", longJson "1.5")], payloadLimit,
+    .duplicateMapKey),
+  ("depth-65", nestedJson 65, payloadLimit, .depthLimit),
+  ("input-over-limit", nullJson, 13, .inputSize),
+  ("output-over-limit", nullJson, 14, .outputSize)
 ]
 
 def header : List UInt8 := marker ++ fingerprint
@@ -99,7 +187,7 @@ def field (name value : String) : String := jsonString name ++ ": " ++ value
 
 def validEntry (entry : String × Value) : String :=
   "    {" ++ ", ".intercalate [field "id" (jsonString entry.1),
-    field "avro_json" (jsonString (avroJson doubles entry.2)),
+    field "avro_json" (jsonString (avroJson entry.2)),
     field "wire_base64" (jsonString (base64 (encode entry.2)))] ++ "}"
 
 def invalidEntry (entry : String × String × List UInt8) : String :=
@@ -110,6 +198,16 @@ def noncanonicalEntry (entry : String × List UInt8) : String :=
   "    {" ++ ", ".intercalate [field "id" (jsonString entry.1), field "wire_base64" (jsonString (base64 entry.2)),
     field "canonical_base64" (jsonString (((decode entry.2).map encode).map base64 |>.getD ""))] ++ "}"
 
+def textSize (json : Json) : Nat := (stringBytes (render json)).length
+
+def ingressEntry (entry : String × Json × Value) : String :=
+  "    {" ++ ", ".intercalate [field "id" (jsonString entry.1), field "avro_json" (jsonString (render entry.2.1)),
+    field "wire_base64" (jsonString (base64 (encode entry.2.2)))] ++ "}"
+
+def jsonRefusalEntry (entry : String × Json × Nat × JsonError) : String :=
+  "    {" ++ ", ".intercalate [field "id" (jsonString entry.1), field "avro_json" (jsonString (render entry.2.1)),
+    field "limit" (toString entry.2.2.1), field "error" (jsonString entry.2.2.2.code)] ++ "}"
+
 def codecVectors : String :=
   "{\n" ++
   "  " ++ field "fixture_schema" (jsonString "durable-workflow.formal-codec-value/v1") ++ ",\n" ++
@@ -117,7 +215,9 @@ def codecVectors : String :=
   "  " ++ field "protocol" "{\"codec\": \"avro\", \"fingerprint\": \"e2a33dff55802237\"}" ++ ",\n" ++
   "  \"valid\": [\n" ++ ",\n".intercalate (valid.map validEntry) ++ "\n  ],\n" ++
   "  \"invalid\": [\n" ++ ",\n".intercalate (invalid.map invalidEntry) ++ "\n  ],\n" ++
-  "  \"noncanonical\": [\n" ++ ",\n".intercalate (noncanonical.map noncanonicalEntry) ++ "\n  ]\n" ++
+  "  \"noncanonical\": [\n" ++ ",\n".intercalate (noncanonical.map noncanonicalEntry) ++ "\n  ],\n" ++
+  "  \"avro_json_ingress\": [\n" ++ ",\n".intercalate (ingress.map ingressEntry) ++ "\n  ],\n" ++
+  "  \"avro_json_invalid\": [\n" ++ ",\n".intercalate (jsonRefusals.map jsonRefusalEntry) ++ "\n  ]\n" ++
   "}\n"
 
 /-- The generator refuses to print a vector the model disagrees with. -/
@@ -126,6 +226,17 @@ def selfCheck : Except String Unit := do
     match decode (encode v) with
     | some decoded => if encode decoded != encode v then throw s!"{id}: model round trip differs"
     | none => throw s!"{id}: model refuses its own frame"
+    match transcode doubleSyntax (textSize (toJson doubleSyntax v)) (toJson doubleSyntax v) payloadLimit with
+    | .ok frame => if frame != encode v then throw s!"{id}: Avro JSON transcodes to another frame"
+    | .error e => throw s!"{id}: model refuses its own Avro JSON: {e.code}"
+  for (id, json, v) in ingress do
+    match transcode doubleSyntax (textSize json) json payloadLimit with
+    | .ok frame => if frame != encode v then throw s!"{id}: ingress vector reads as another value"
+    | .error e => throw s!"{id}: model refuses an ingress vector: {e.code}"
+  for (id, json, limit, expected) in jsonRefusals do
+    match transcode doubleSyntax (textSize json) json limit with
+    | .ok _ => throw s!"{id}: model accepts a refusal vector"
+    | .error e => if e != expected then throw s!"{id}: model refuses with {e.code}, not {expected.code}"
   for (id, _, frame) in invalid do
     if (decode frame).isSome then throw s!"{id}: model accepts a refusal vector"
   for (id, frame) in noncanonical do

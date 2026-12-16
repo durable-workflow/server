@@ -1,7 +1,7 @@
-import DurableWorkflow.Codec.Value
+import DurableWorkflow.Codec.AvroJson
 
 /-!
-# Avro JSON text and base64, for conformance vectors
+# JSON text and base64, for conformance vectors
 
 Executable renderings used by the vector generator. A double's decimal text
 is not derived here: a vector names the decimal text the Server must parse to
@@ -14,6 +14,12 @@ namespace DurableWorkflow.Codec
 structure DoubleText where
   bits : BitVec 64
   text : String
+
+/-- Double syntax from a table. `parses` may list more texts than `prints`;
+the vector generator checks every vector against it. -/
+def DoubleSyntax.ofTable (prints parses : List DoubleText) : DoubleSyntax where
+  print bits := ((prints.find? (·.bits == bits)).map (·.text)).getD "null"
+  parse text := (parses.find? (·.text == text)).map (·.bits)
 
 def hexDigit (n : Nat) : Char :=
   if n < 10 then Char.ofNat (48 + n) else Char.ofNat (87 + n)
@@ -29,32 +35,14 @@ def jsonString (s : String) : String :=
     else acc.push c
   "\"" ++ body ++ "\""
 
-/-- Avro JSON maps bytes to a string of code points 0 through 255. -/
-def bytesText (b : List UInt8) : String :=
-  String.ofList (b.map fun byte => Char.ofNat byte.toNat)
-
-def longText (n : BitVec 64) : String := toString n.toInt
-
-mutual
-/-- The Avro JSON encoding of a value, with union branches named in full.
-`doubles` supplies each double's text. -/
-partial def avroJson (doubles : List DoubleText) : Value → String
-  | .null => "{\"value\":null}"
-  | .boolean b => branch "BooleanValue" "boolean" (if b then "true" else "false")
-  | .long n => branch "LongValue" "long" (longText n)
-  | .double bits =>
-    branch "DoubleValue" "double" ((doubles.find? (·.bits == bits)).map (·.text) |>.getD "null")
-  | .bytes b => branch "BytesValue" "bytes" (jsonString (bytesText b))
-  | .string s => branch "StringValue" "string" (jsonString s)
-  | .array items =>
-    branch "ArrayValue" "items" ("[" ++ ",".intercalate (items.map (avroJson doubles)) ++ "]")
-  | .map entries =>
-    branch "MapValue" "entries"
-      ("{" ++ ",".intercalate (entries.map fun (k, v) => jsonString k ++ ":" ++ avroJson doubles v) ++ "}")
-
-partial def branch (name field body : String) : String :=
-  "{\"value\":{\"durable_workflow.protocol." ++ name ++ "\":{\"" ++ field ++ "\":" ++ body ++ "}}}"
-end
+/-- Compact JSON text, as the Server's serializer writes it. -/
+partial def render : Json → String
+  | .null => "null"
+  | .bool b => if b then "true" else "false"
+  | .num text => text
+  | .str s => jsonString s
+  | .arr items => "[" ++ ",".intercalate (items.map render) ++ "]"
+  | .obj members => "{" ++ ",".intercalate (members.map fun (k, v) => jsonString k ++ ":" ++ render v) ++ "}"
 
 def base64Alphabet : String := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
