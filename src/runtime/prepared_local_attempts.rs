@@ -513,7 +513,8 @@ store_methods! {
         } else {
             self.prepare_in(&mut tx, &task, &claim, &owner, task_attempt, sequence, &worker_attempt_id, raw).await?
         };
-        if answer["prepared"] == true || answer["recovered"] == true {
+        // A refusal that recorded an event (`expirePortableRetry`) keeps it.
+        if answer["prepared"] == true || answer["recovered"] == true || answer.get("event_id").is_some() {
             tx.commit().await?;
             self.wake.notify_waiters();
         } else {
@@ -874,10 +875,15 @@ store_methods! {
             return Ok(Err(refused_preparation("local_activity_retry_worker_attempt_reused")));
         }
         let instant = |value: &Value| value.as_str().and_then(|text| DateTime::parse_from_rfc3339(text).ok()).map(|at| at.with_timezone(&Utc));
-        // The total timeout owns the whole retry chain (`expirePortableRetry`
-        // arrives with recovery, Server #1827 phase 2).
+        // The total timeout owns the whole retry chain: `expirePortableRetry`
+        // records it, and the refusal names that event.
         if instant(&execution["schedule_to_close_deadline_at"]).is_some_and(|deadline| at >= deadline) {
-            return Ok(Err(refused_preparation("local_activity_deadline_expired")));
+            let previous_id = previous["id"].as_str().unwrap_or_default();
+            let (event_id, event_type) = Self::settle_local(tx, run, &task_id, execution_row, previous_id, Some("schedule_to_close"), None, at).await?;
+            let mut refusal = refused_preparation("local_activity_deadline_expired");
+            refusal["event_id"] = json!(event_id);
+            refusal["event_type"] = json!(event_type);
+            return Ok(Err(refusal));
         }
         if instant(&retry["retry_available_at"]).is_none_or(|available| at < available) {
             return Ok(Err(refused_preparation("local_activity_retry_not_due")));
@@ -1012,7 +1018,7 @@ store_methods! {
         Self::query("UPDATE activity_attempts SET status='expired',lease_expires_at=NULL,closed_at=COALESCE(closed_at,$1) WHERE id=$2")
             .bind(DB::bind_time(at)).bind(&attempt_id).execute(&mut **tx).await?;
         let kind = local_timeout_kind::<DB>(&execution_row, at)?;
-        self.settle_recovered(tx, &run, &task_id, &execution_row, &attempt_id, kind, recovery, at).await?;
+        Self::settle_local(tx, &run, &task_id, &execution_row, &attempt_id, kind, Some(("local_recovery", recovery)), at).await?;
         let Some((event_id, event_type, payload, event_task, recorded_at)) =
             Self::recovery_event(tx, &run_id, &task_id, task_attempt, owner, sequence).await?
         else {
@@ -1022,13 +1028,19 @@ store_methods! {
     }
 
     /// `recordTimeoutOutcome` for a due deadline, else
-    /// `recordInterruptedAttempt`, each with the recovery's metadata; a retry
-    /// releases the recovering claim (`finishPortableRecovery`).
+    /// `recordInterruptedAttempt`, with the recovery's or the reported
+    /// outcome's metadata; a retry releases the claim
+    /// (`finishPortableRecovery`). A recovered attempt is already closed as
+    /// expired; a reported one closes as failed.
     #[allow(clippy::too_many_arguments)]
-    async fn settle_recovered(&self, tx: &mut Transaction<'_, DB>, run: &DB::Row, task_id: &str, execution_row: &DB::Row,
-        attempt_id: &str, kind: Option<&'static str>, recovery: Value, at: DateTime<Utc>) -> Result<()>
+    async fn settle_local(tx: &mut Transaction<'_, DB>, run: &DB::Row, task_id: &str, execution_row: &DB::Row,
+        attempt_id: &str, kind: Option<&'static str>, metadata: Option<(&str, Value)>, at: DateTime<Utc>) -> Result<(String, String)>
     {
         let run_id = DB::string(run, "id")?;
+        if metadata.as_ref().is_none_or(|(key, _)| *key != "local_recovery") {
+            Self::query("UPDATE activity_attempts SET status='failed',lease_expires_at=NULL,closed_at=COALESCE(closed_at,$1) WHERE id=$2")
+                .bind(DB::bind_time(at)).bind(attempt_id).execute(&mut **tx).await?;
+        }
         let execution = Rows::execution::<DB>(execution_row)?;
         let execution_id = DB::string(execution_row, "id")?;
         let policy = execution["retry_policy"].clone();
@@ -1055,7 +1067,9 @@ store_methods! {
                 "activity_attempt": attempt_snapshot(&attempt),
             }));
             payload["worker_attempt_id"] = attempt["worker_attempt_id"].clone();
-            payload["local_recovery"] = recovery.clone();
+            if let Some((key, value)) = &metadata {
+                payload[*key] = value.clone();
+            }
             Ok(payload)
         };
         let retried = count < max && kind != Some("schedule_to_close");
@@ -1140,7 +1154,9 @@ store_methods! {
         };
         Self::append(tx, &run_id, event_type, payload, Some(task_id), None).await?;
         tx.summary_changed(&run_id);
-        Ok(())
+        let event = Self::query("SELECT id,event_type FROM workflow_history_events WHERE workflow_run_id=$1 ORDER BY sequence DESC LIMIT 1")
+            .bind(&run_id).fetch_one(&mut **tx).await?;
+        Ok((DB::string(&event, "id")?, DB::string(&event, "event_type")?))
     }
 
     /// `findRecoveryEvent`: the event that recorded this claim's recovery of
@@ -1596,18 +1612,17 @@ store_methods! {
         {
             return refusal("run_deadline_expired");
         }
-        // A due timeout is recorded by the backend's own timeout outcome,
-        // which arrives with recovery (Server #1827 phase 2).
-        if [DB::optional_instant(&execution_row, "close_deadline_at")?, DB::optional_instant(&execution_row, "schedule_to_close_deadline_at")?,
-            DB::optional_instant(&execution_row, "heartbeat_deadline_at")?].into_iter().flatten().any(|deadline| at >= deadline)
-        {
-            return refusal("local_activity_deadline_expired");
+        let local_outcome = json!({"version": 1, "report_fingerprint": fingerprint, "workflow_task_attempt": task_attempt,
+            "submitted_outcome": report["outcome"]});
+        // A due deadline outranks the report: the backend records its own
+        // timeout outcome.
+        if let Some(kind) = local_timeout_kind::<DB>(&execution_row, at)? {
+            Self::settle_local(tx, &run, &task_id, &execution_row, attempt_id, Some(kind), Some(("local_outcome", local_outcome)), at).await?;
+            return self.recorded_outcome(tx, &run_id, attempt_id).await;
         }
         if report["outcome"] == "timed_out" {
             return refusal("local_activity_timeout_not_due");
         }
-        let local_outcome = json!({"version": 1, "report_fingerprint": fingerprint, "workflow_task_attempt": task_attempt,
-            "submitted_outcome": report["outcome"]});
         let execution_id = execution["id"].as_str().unwrap_or_default().to_owned();
         let base = |row: &DB::Row, attempt: &Value| -> Result<Value> {
             let mut payload = local_event(json!({
@@ -1720,9 +1735,14 @@ store_methods! {
         };
         Self::append(tx, &run_id, event_type, payload, Some(&task_id), None).await?;
         tx.summary_changed(&run_id);
-        let Some((event_id, event_type, _, payload, event_task, recorded_at)) = Self::outcome_event(tx, &run_id, attempt_id).await? else {
+        self.recorded_outcome(tx, &run_id, attempt_id).await
+    }
+
+    /// The receipt of the outcome just recorded.
+    async fn recorded_outcome(&self, tx: &mut Transaction<'_, DB>, run_id: &str, attempt_id: &str) -> Result<Value> {
+        let Some((event_id, event_type, _, payload, event_task, recorded_at)) = Self::outcome_event(tx, run_id, attempt_id).await? else {
             return Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, "local_activity_outcome_unrecorded"));
         };
-        Ok(outcome_receipt(&event_id, &event_type, &run_id, &event_task, &recorded_at, &payload, false))
+        Ok(outcome_receipt(&event_id, &event_type, run_id, &event_task, &recorded_at, &payload, false))
     }
 }

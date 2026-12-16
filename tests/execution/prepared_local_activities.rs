@@ -415,3 +415,64 @@ async fn recovery_of_the_last_attempt_fails_the_activity_under_the_new_claim() {
     let (status, finished) = finish_task(&app, &next, json!([{"type":"complete_workflow","result":envelope(Payload::Long(1))}])).await;
     assert_eq!(status, StatusCode::OK, "{finished}");
 }
+
+/// A deadline due when the worker reports is recorded as the backend's own
+/// timeout. The server's sweep may record it first; either way it is
+/// recorded once.
+#[tokio::test]
+async fn a_due_deadline_is_recorded_as_the_timeout_once() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "late-worker", json!(["cooperative_cancellation", PREPARED])).await;
+    let run = start(&app, "prepared-due").await;
+    let task = claim(&app, "late-worker").await;
+    let (_, first) = prepare(&app, &task, 1, "first", descriptor(json!({"start_to_close_timeout":60}))).await;
+    database.execute(sqlx::AssertSqlSafe(format!("UPDATE activity_executions SET close_deadline_at='2000-01-01 00:00:00.000000' WHERE id='{}'",
+        first["activity_execution_id"].as_str().unwrap()))).await;
+    let (status, late) = operate(&app, &task, &first["activity_attempt_id"], "outcome",
+        json!({"report":{"outcome":"completed","result":envelope(Payload::Long(4))}})).await;
+    if status == StatusCode::OK {
+        assert_eq!((late["event_type"].clone(), late["recorded"].clone()), (json!("ActivityTimedOut"), json!(true)), "{late}");
+    } else {
+        assert_eq!(late["reason"], "stale_activity_attempt", "{late}");
+    }
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let timed_out: Vec<_> = history.as_array().unwrap().iter().filter(|event| event["event_type"] == "ActivityTimedOut").collect();
+    assert_eq!(timed_out.len(), 1, "{history}");
+    assert_eq!((timed_out[0]["payload"]["timeout_kind"].clone(), timed_out[0]["payload"]["local_activity"].clone()),
+        (json!("start_to_close"), json!(true)), "{history}");
+    if status == StatusCode::OK {
+        assert_eq!(timed_out[0]["payload"]["local_outcome"]["submitted_outcome"], "completed", "{history}");
+    }
+
+}
+
+/// A retry prepared past the chain's total timeout records it instead.
+#[tokio::test]
+async fn a_retry_past_the_total_timeout_records_it() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "late-worker", json!(["cooperative_cancellation", PREPARED])).await;
+    let run = start(&app, "prepared-due-retry").await;
+    let task = claim(&app, "late-worker").await;
+    let shape = descriptor(json!({"schedule_to_close_timeout":1,"retry_policy":{"max_attempts":3,"backoff_seconds":[0]}}));
+    let (_, first) = prepare(&app, &task, 1, "first", shape.clone()).await;
+    let (status, retried) = operate(&app, &task, &first["activity_attempt_id"], "outcome",
+        json!({"report":{"outcome":"failed","message":"boom","exception_type":"Flaky"}})).await;
+    assert_eq!((status, retried["event_type"].clone()), (StatusCode::OK, json!("ActivityRetryScheduled")), "{retried}");
+    let next = claim(&app, "late-worker").await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let (status, expired) = prepare(&app, &next, 1, "second", shape).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{expired}");
+    if expired["reason"] == "local_activity_deadline_expired" {
+        assert_eq!(expired["event_type"], "ActivityTimedOut", "{expired}");
+    }
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let timed_out: Vec<_> = history.as_array().unwrap().iter().filter(|event| event["event_type"] == "ActivityTimedOut").collect();
+    assert_eq!(timed_out.len(), 1, "{expired} {:?}", history_types(&history));
+    assert_eq!(timed_out[0]["payload"]["timeout_kind"], "schedule_to_close", "{history}");
+    assert_eq!(timed_out[0]["payload"]["local_activity"], true, "{history}");
+    if expired["reason"] == "local_activity_deadline_expired" {
+        assert!(expired["event_id"].is_string(), "{expired}");
+    }
+}
