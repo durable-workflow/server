@@ -14,3 +14,6 @@ import DurableWorkflow.Receipts.Scenarios
 import DurableWorkflow.Versioning.Model
 import DurableWorkflow.Versioning.Safety
 import DurableWorkflow.Versioning.Scenarios
+import DurableWorkflow.Compensation.Model
+import DurableWorkflow.Compensation.Safety
+import DurableWorkflow.Compensation.Scenarios

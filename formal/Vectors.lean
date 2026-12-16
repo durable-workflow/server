@@ -3,6 +3,7 @@ import DurableWorkflow.Codec.AvroJson
 import DurableWorkflow.Lease.Scenarios
 import DurableWorkflow.Receipts.Scenarios
 import DurableWorkflow.Versioning.Scenarios
+import DurableWorkflow.Compensation.Scenarios
 import DurableWorkflow.Codec.Json
 
 /-!
@@ -360,6 +361,39 @@ def versioningVectors : String :=
 
 end VersioningVectors
 
+namespace CompensationVectors
+open DurableWorkflow.Compensation
+
+def nats (ns : List Nat) : String := "[" ++ ", ".intercalate (ns.map toString) ++ "]"
+
+def stepEntry : Op × Outcome → String
+  | (.add name, outcome) => "{" ++ ", ".intercalate [field "op" (jsonString "add"), field "name" (jsonString name),
+      field "expect" (jsonString (if outcome = .registered then "registered" else "refused"))] ++ "}"
+  | (.compensate fails c, outcome) =>
+    let (ran, failed) := match outcome with
+      | .compensated ran failed => (ran, failed)
+      | _ => ([], [])
+    "{" ++ ", ".intercalate [field "op" (jsonString "compensate"), field "fails" (nats fails),
+      field "continue_on_error" (if c then "true" else "false"),
+      field "expect_ran" (nats ran), field "expect_failed" (nats failed)] ++ "}"
+
+def scenarioEntry (sc : Scenario) : String :=
+  "    {" ++ field "id" (jsonString sc.id) ++ ", " ++
+  field "continue_on_error" (if sc.continueOnError then "true" else "false") ++ ", \"steps\": [\n" ++
+  ",\n".intercalate (sc.outcomes.map fun step => "      " ++ stepEntry step) ++ "\n    ]}"
+
+def compensationVectors : String :=
+  "{\n" ++
+  "  " ++ field "fixture_schema" (jsonString "durable-workflow.formal-compensation/v1") ++ ",\n" ++
+  "  " ++ field "generator" (jsonString "formal/Vectors.lean (lake exe vectors compensation)") ++ ",\n" ++
+  "  " ++ field "registration_order" (jsonString "1-based; a compensation is named by its registration order") ++ ",\n" ++
+  "  " ++ field "expect_ran" (jsonString "every compensation the saga has run so far, by registration order, in the order they ran") ++ ",\n" ++
+  "  " ++ field "expect_failed" (jsonString "the failures the compensation reports, in the order they ran") ++ ",\n" ++
+  "  \"scenarios\": [\n" ++ ",\n".intercalate (scenarios.map scenarioEntry) ++ "\n  ]\n" ++
+  "}\n"
+
+end CompensationVectors
+
 /-- The generator refuses to print a vector the model disagrees with. -/
 def selfCheck : Except String Unit := do
   for (id, v) in valid do
@@ -393,4 +427,5 @@ def main (args : List String) : IO UInt32 := do
     | ["lease"] => IO.print LeaseVectors.leaseVectors; return 0
     | ["receipts"] => IO.print ReceiptVectors.receiptVectors; return 0
     | ["versioning"] => IO.print VersioningVectors.versioningVectors; return 0
-    | _ => IO.eprintln "usage: vectors codec|lease|receipts|versioning"; return 2
+    | ["compensation"] => IO.print CompensationVectors.compensationVectors; return 0
+    | _ => IO.eprintln "usage: vectors codec|lease|receipts|versioning|compensation"; return 2

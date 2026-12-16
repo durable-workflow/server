@@ -198,6 +198,34 @@ The vectors (`formal/vectors/versioning-v1.json`, printed by
 `tests/execution/formal_versioning.rs` performs each step against a Server
 with workflow turns negotiated and checks the outcome at every step.
 
+### Saga compensation order
+
+Model: `formal/DurableWorkflow/Compensation/`. Each SDK's saga helper
+registers a compensation after its forward step succeeds, and on failure
+runs the compensations in reverse registration order. By default it stops at
+the first compensation that fails. Go's `ContinueOnError` runs the rest
+instead.
+
+Proven (`Safety.lean`):
+
+- **Reverse order, nothing skipped** (`unwind_prefix`,
+  `compensate_reverse`). The compensations that run are a prefix of the
+  reverse registration order.
+- **Everything runs unless a failure stops it** (`unwind_all`). This holds
+  with no failure, or with `ContinueOnError`.
+- **The first failure stops the unwind** (`unwind_stops`). By default it is
+  the only failure reported and the last compensation run.
+- **Failures are reported as they ran** (`unwind_failed`). The reported
+  failures are exactly the compensations that ran and failed, in the order
+  they ran.
+- **A saga compensates once** (`compensate_once`, `add_after_compensate`).
+  A second compensation runs nothing and returns the first result, and a
+  late registration is refused.
+
+The vectors (`formal/vectors/compensation-v1.json`, printed by
+`lake exe vectors compensation`) are 7 scenarios. They target the SDKs, not
+the Server: each SDK will replay them against its saga helper.
+
 ## What the vectors check in the Server
 
 `formal/vectors/codec-value-v1.json`, printed by `lake exe vectors codec`.
@@ -272,8 +300,11 @@ The generator refuses to print a vector the model disagrees with.
 - **Strict Avro JSON in the vectors.** The rule is proven. The Server's own
   test (`tests/execution/avro_json_strict_activity_workers.rs`) checks the
   decline path, and the lease vectors do not exercise it.
-- **SDK-side replay determinism and compensation order** are planned
-  follow-ons. Both live in the SDKs, so their vectors will target the SDKs.
+- **The SDKs are not yet held to the compensation vectors.** Each SDK's
+  replay test is a follow-on. The model follows Go: a second compensation
+  returns the first result. Python's helper instead raises, so that
+  scenario records a difference to resolve.
+- **SDK-side replay determinism of workflow code** is not modelled.
 
 ## Working on the model
 

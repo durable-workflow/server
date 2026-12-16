@@ -145,3 +145,31 @@ open DurableWorkflow.Lease
 /-- info: 'DurableWorkflow.Versioning.markers_unique' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms DurableWorkflow.Versioning.markers_unique
+
+/-- info: 'DurableWorkflow.Compensation.unwind_prefix' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Compensation.unwind_prefix
+
+/-- info: 'DurableWorkflow.Compensation.unwind_all' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Compensation.unwind_all
+
+/-- info: 'DurableWorkflow.Compensation.unwind_failed' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Compensation.unwind_failed
+
+/-- info: 'DurableWorkflow.Compensation.unwind_stops' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Compensation.unwind_stops
+
+/-- info: 'DurableWorkflow.Compensation.compensate_once' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Compensation.compensate_once
+
+/-- info: 'DurableWorkflow.Compensation.add_after_compensate' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Compensation.add_after_compensate
+
+/-- info: 'DurableWorkflow.Compensation.compensate_reverse' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.Compensation.compensate_reverse
