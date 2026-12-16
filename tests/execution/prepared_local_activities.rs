@@ -494,7 +494,7 @@ async fn run_cancellation_fences_the_prepared_attempt_once_and_keeps_the_claim()
 
     let (status, fenced) = operate(&app, &task, &attempt, "control", json!({"renew_lease":true})).await;
     assert_eq!((status, fenced["reason"].clone(), fenced["fenced"].clone(), fenced["stop_required"].clone()),
-        (StatusCode::CONFLICT, json!("cancellation_requested"), json!(true), json!(true)), "{fenced}");
+        (StatusCode::OK, json!("cancellation_requested"), json!(true), json!(true)), "{fenced}");
     let event = fenced["cancellation_history_event_id"].clone();
     assert!(event.is_string(), "{fenced}");
     assert!(fenced["cancellation_request"]["request_id"].is_string(), "{fenced}");

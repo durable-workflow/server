@@ -313,12 +313,18 @@ fn local_timeout_message<DB: super::backend::Backend>(execution: &DB::Row, kind:
 }
 
 /// The controller's reply: the history refresh cursor, and 200 for an
-/// accepted answer, 404 for an unknown task or attempt, otherwise 409
+/// accepted answer or a cancellation the attempt must stop for, 404 for an
+/// unknown task or attempt, otherwise 409
 /// (`PreparedLocalActivityController::reply`).
 fn reply(mut response: Value) -> (StatusCode, Value) {
     response["history_refresh_page_token"] = json!("MA==");
-    let status = match response["reason"].as_str() {
+    let reason = response["reason"].as_str();
+    let stop = response.get("cancellation_request").is_some_and(|context| !context.is_null())
+        || response["fenced"] == true && response["cancellation_scope"].is_object()
+            && matches!(reason, Some("cancellation_scope_requested" | "cancellation_scope_deadline_expired"));
+    let status = match reason {
         None => StatusCode::OK,
+        Some(_) if stop => StatusCode::OK,
         Some("task_not_found" | "activity_attempt_not_found") => StatusCode::NOT_FOUND,
         Some(_) => StatusCode::CONFLICT,
     };
