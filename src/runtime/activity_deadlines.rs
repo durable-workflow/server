@@ -572,6 +572,33 @@ where
                 .as_array()
                 .is_some_and(|types| types.contains(&json!(LEASE_EXCEPTION)));
         let retried = count < max && kind != "schedule_to_close" && !non_retryable;
+        // `LocalActivityRuntime::isExecution`: a prepared local execution
+        // retries and resumes on a workflow task of its run, never an
+        // activity task.
+        let local = DB::optional_document_row(activity, "activity_options")?
+            .is_some_and(|options| options["execution_mode"] == "local");
+        let local_task = |fields: Value| {
+            let mut payload = json!({
+                "workflow_wait_kind": "local_activity",
+                "open_wait_id": format!("local-activity:{activity_id}"),
+                "resume_source_kind": "local_activity",
+                "resume_source_id": activity_id,
+                "activity_execution_id": activity_id,
+                "activity_type": DB::string(activity, "activity_type").ok(),
+                "workflow_sequence": DB::number(activity, "sequence").ok(),
+                "execution_mode": "local",
+            });
+            if let (Some(payload), Value::Object(fields)) = (payload.as_object_mut(), fields) {
+                payload.extend(fields);
+            }
+            payload
+        };
+        let local_event = |payload: &mut Value| {
+            if local {
+                payload["execution_mode"] = json!("local");
+                payload["local_activity"] = json!(true);
+            }
+        };
         let task = Self::query(DB::ACTIVITY_OPEN_TASK_SQL)
             .bind(&run_id)
             .bind(activity_id)
@@ -620,9 +647,17 @@ where
                 })?;
             Self::query("UPDATE activity_executions SET status='pending',last_heartbeat_at=NULL,close_deadline_at=NULL,heartbeat_deadline_at=NULL,schedule_deadline_at=$1 WHERE id=$2")
                 .bind(DB::optional_time(deadline(&policy,"schedule_to_start_timeout",available)?)).bind(activity_id).execute(&mut **tx).await?;
-            let mut retry_payload = json!({"activity_execution_id":activity_id,"retry_of_task_id":task_id,"retry_after_attempt_id":current,"retry_after_attempt":count,"retry_backoff_seconds":backoff,"max_attempts":max,"retry_policy":policy,"timeout_kind":kind});
-            lease_fields(&mut retry_payload, true);
-            let retry = Self::create_task(tx,&run_id,&DB::string(&activity,"queue")?,"activity",retry_payload).await?;
+            let retry = if local {
+                let retry_payload = local_task(json!({"retry_after_attempt_id":current,"retry_after_attempt":count,"retry_backoff_seconds":backoff,"retry_reason":"timeout","timeout_kind":kind}));
+                let retry = Self::create_task(tx,&run_id,&DB::optional_string(run,"queue")?.unwrap_or_default(),"workflow",retry_payload).await?;
+                Self::query("UPDATE workflow_tasks SET compatibility=$1 WHERE id=$2")
+                    .bind(DB::optional_string(run, "compatibility")?.as_deref()).bind(&retry).execute(&mut **tx).await?;
+                retry
+            } else {
+                let mut retry_payload = json!({"activity_execution_id":activity_id,"retry_of_task_id":task_id,"retry_after_attempt_id":current,"retry_after_attempt":count,"retry_backoff_seconds":backoff,"max_attempts":max,"retry_policy":policy,"timeout_kind":kind});
+                lease_fields(&mut retry_payload, true);
+                Self::create_task(tx,&run_id,&DB::string(&activity,"queue")?,"activity",retry_payload).await?
+            };
             Self::query(
                 "UPDATE workflow_tasks SET available_at=$1,ready_origin_at=$2,attempt_count=$3 WHERE id=$4",
             )
@@ -639,6 +674,10 @@ where
             let mut payload = Self::activity_payload(&updated)?;
             for (key,value) in json!({"activity_attempt_id":current,"retry_task_id":retry,"retry_of_task_id":task_id,"retry_available_at":available,"retry_backoff_seconds":backoff,"retry_after_attempt_id":current,"retry_after_attempt":count,"max_attempts":max,"retry_policy":policy,"timeout_kind":kind,"message":message}).as_object().unwrap() { if !value.is_null() {payload[key]=value.clone();} }
             lease_fields(&mut payload, true);
+            if local {
+                payload["retry_reason"] = json!("timeout");
+            }
+            local_event(&mut payload);
             Self::append(
                 tx,
                 &run_id,
@@ -689,6 +728,7 @@ where
                     );
                 }
             }
+            local_event(&mut payload);
             Self::append(
                 tx,
                 &run_id,
@@ -727,7 +767,11 @@ where
                     tx,
                     &run_id,
                     &DB::string(&run, "queue")?,
-                    json!({"activity_execution_id":activity_id}),
+                    if local {
+                        local_task(json!({"workflow_event_type":event,"timeout_kind":kind}))
+                    } else {
+                        json!({"activity_execution_id":activity_id})
+                    },
                     &metadata,
                     false,
                 )
