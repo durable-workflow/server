@@ -1,0 +1,1261 @@
+#!/usr/bin/env python3
+"""Multi-shape soak & chaos harness for Durable Workflow Server (omes-style).
+
+Continuously drives five diverse workflow shapes over the plain HTTP worker
+protocol against any live Native Server while injecting
+worker token-rotation churn, duplicate/conflicting HTTP retries, and optional
+server-restart chaos. After draining, audits every run's durable history for:
+
+  - 100% liveness (no stuck workflows after chaos stops and workers recover);
+  - strictly contiguous history sequences 1..=N across every run and child;
+  - at-most-once settlement per activity_attempt_id;
+  - exactly one terminal event per closed run;
+  - abandoned activities completing after cooperative WorkflowCancelled while
+    ordinary activities are cancelled;
+  - single-winner command_id consistency across keyed signal duplicates and
+    conflicting-intent probes;
+  - final /api/health and /api/ready readiness.
+
+Standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from perf_common import http_json, percentile  # noqa: E402
+
+PROTOCOL_VERSION = "1.20"
+CONTROL_PLANE_VERSION = "2"
+AVRO_HEADER = bytes([0xC3, 0x01, 0xE2, 0xA3, 0x3D, 0xFF, 0x55, 0x80, 0x22, 0x37])
+
+TERMINAL_EVENTS = frozenset({
+    "WorkflowCompleted",
+    "WorkflowFailed",
+    "WorkflowCancelled",
+    "WorkflowTerminated",
+    "WorkflowContinuedAsNew",
+})
+
+ALL_SHAPES = (
+    "fanout",
+    "timer-signal",
+    "continue-chain",
+    "child-tree",
+    "cancel-abandon",
+)
+
+CONTAINER_REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+OUTPUT_DIRECTORY = Path(__file__).resolve().parents[2] / "build" / "perf"
+
+
+class _DeterministicRng:
+    """Tiny xorshift64* PRNG for deterministic workload & chaos scheduling."""
+
+    def __init__(self, seed: int) -> None:
+        self._state = (seed & 0xFFFFFFFFFFFFFFFF) or 0x9E3779B97F4A7C15
+
+    def next_u64(self) -> int:
+        x = self._state
+        x ^= (x >> 12) & 0xFFFFFFFFFFFFFFFF
+        x ^= (x << 25) & 0xFFFFFFFFFFFFFFFF
+        x ^= (x >> 27) & 0xFFFFFFFFFFFFFFFF
+        self._state = x
+        return (x * 0x2545F4914F6CDD1D) & 0xFFFFFFFFFFFFFFFF
+
+    def unit_float(self) -> float:
+        return (self.next_u64() >> 11) / float(1 << 53)
+
+    def pick(self, items: list[str] | tuple[str, ...]) -> str:
+        return items[self.next_u64() % len(items)]
+
+
+def container_reference(value: str) -> str:
+    """Accepts only a Docker container ID or name, never an option or shell expression."""
+    if not CONTAINER_REFERENCE.fullmatch(value):
+        raise argparse.ArgumentTypeError("expected a Docker container ID or name")
+    return value
+
+
+def restart_server_container(container: str) -> None:
+    """Hard-kills (SIGKILL) and restarts a validated Docker container without a shell."""
+    match = CONTAINER_REFERENCE.fullmatch(container)
+    if not match:
+        raise ValueError("invalid container reference")
+    ref = match.group(0)
+    subprocess.run(["docker", "kill", "-s", "SIGKILL", "--", ref], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=20)
+    subprocess.run(["docker", "start", "--", ref], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=30)
+
+
+# ---------------------------------------------------------------------------
+# Minimal Avro Value single-object codec (matches formal/DurableWorkflow/Codec)
+# ---------------------------------------------------------------------------
+
+def _write_zigzag(n: int) -> bytes:
+    u = ((n << 1) ^ (n >> 63)) & 0xFFFFFFFFFFFFFFFF
+    out = bytearray()
+    while u >= 0x80:
+        out.append((u & 0x7F) | 0x80)
+        u >>= 7
+    out.append(u)
+    return bytes(out)
+
+
+def _read_zigzag(buf: bytes, pos: int) -> tuple[int, int]:
+    shift = 0
+    u = 0
+    for _ in range(10):
+        b = buf[pos]
+        pos += 1
+        u |= (b & 0x7F) << shift
+        if b < 0x80:
+            u &= 0xFFFFFFFFFFFFFFFF
+            n = (u >> 1) ^ -(u & 1)
+            return n, pos
+        shift += 7
+    raise ValueError("varint exceeds 10 bytes")
+
+
+def avro_write_datum(val: Any) -> bytes:
+    if val is None:
+        return _write_zigzag(0)
+    if isinstance(val, bool):
+        return _write_zigzag(1) + bytes([1 if val else 0])
+    if isinstance(val, int):
+        return _write_zigzag(2) + _write_zigzag(val)
+    if isinstance(val, str):
+        raw = val.encode("utf-8")
+        return _write_zigzag(5) + _write_zigzag(len(raw)) + raw
+    if isinstance(val, (list, tuple)):
+        if not val:
+            return _write_zigzag(6) + _write_zigzag(0)
+        body = b"".join(avro_write_datum(item) for item in val)
+        return _write_zigzag(6) + _write_zigzag(len(val)) + body + _write_zigzag(0)
+    if isinstance(val, dict):
+        if not val:
+            return _write_zigzag(7) + _write_zigzag(0)
+        parts = []
+        for k, v in val.items():
+            kb = str(k).encode("utf-8")
+            parts.append(_write_zigzag(len(kb)) + kb + avro_write_datum(v))
+        return _write_zigzag(7) + _write_zigzag(len(val)) + b"".join(parts) + _write_zigzag(0)
+    raise TypeError(f"unsupported Avro Value type: {type(val).__name__}")
+
+
+def avro_encode(val: Any) -> str:
+    return base64.b64encode(AVRO_HEADER + avro_write_datum(val)).decode("ascii")
+
+
+def avro_envelope(val: Any) -> dict[str, Any]:
+    return {"codec": "avro", "blob": avro_encode(val)}
+
+
+def _avro_read_array(buf: bytes, pos: int) -> tuple[list[Any], int]:
+    items: list[Any] = []
+    while True:
+        count, pos = _read_zigzag(buf, pos)
+        if count == 0:
+            return items, pos
+        for _ in range(count):
+            item, pos = _avro_read_datum(buf, pos)
+            items.append(item)
+
+
+def _avro_read_map(buf: bytes, pos: int) -> tuple[dict[str, Any], int]:
+    entries: dict[str, Any] = {}
+    while True:
+        count, pos = _read_zigzag(buf, pos)
+        if count == 0:
+            return entries, pos
+        for _ in range(count):
+            klen, pos = _read_zigzag(buf, pos)
+            key = buf[pos : pos + klen].decode("utf-8")
+            pos += klen
+            val, pos = _avro_read_datum(buf, pos)
+            entries[key] = val
+
+
+def _avro_read_datum(buf: bytes, pos: int) -> tuple[Any, int]:
+    tag, pos = _read_zigzag(buf, pos)
+    if tag == 0:
+        return None, pos
+    if tag == 1:
+        return buf[pos] != 0, pos + 1
+    if tag == 2:
+        return _read_zigzag(buf, pos)
+    if tag == 5:
+        length, pos = _read_zigzag(buf, pos)
+        return buf[pos : pos + length].decode("utf-8"), pos + length
+    if tag == 6:
+        return _avro_read_array(buf, pos)
+    if tag == 7:
+        return _avro_read_map(buf, pos)
+    raise ValueError(f"unsupported Avro Value tag {tag}")
+
+
+def avro_decode(blob: str) -> Any:
+    raw = base64.b64decode(blob)
+    if not raw.startswith(AVRO_HEADER):
+        raise ValueError("invalid Avro single-object header")
+    val, end = _avro_read_datum(raw, len(AVRO_HEADER))
+    if end != len(raw):
+        raise ValueError("trailing bytes in Avro frame")
+    return val
+
+
+# ---------------------------------------------------------------------------
+# Pure invariant checker (unit-tested independently in soak_chaos_test.py)
+# ---------------------------------------------------------------------------
+
+def _audit_sequences(prefix: str, events: list[dict[str, Any]]) -> list[str]:
+    for idx, event in enumerate(events):
+        expected_seq = idx + 1
+        actual_seq = event.get("sequence")
+        if actual_seq != expected_seq:
+            return [
+                f"{prefix}: non-contiguous sequence at index {idx} "
+                f"(expected {expected_seq}, got {actual_seq})"
+            ]
+    return []
+
+
+def _audit_activity_settlements(prefix: str, events: list[dict[str, Any]]) -> list[str]:
+    violations: list[str] = []
+    settled_attempts: set[str] = set()
+    for event in events:
+        etype = event.get("event_type")
+        if etype not in ("ActivityCompleted", "ActivityFailed"):
+            continue
+        attempt_id = (event.get("payload") or {}).get("activity_attempt_id")
+        if not attempt_id:
+            continue
+        if attempt_id in settled_attempts:
+            violations.append(f"{prefix}: duplicate settlement for attempt {attempt_id} ({etype})")
+        settled_attempts.add(attempt_id)
+    return violations
+
+
+def _audit_abandoned_post_cancel(prefix: str, events: list[dict[str, Any]], cancel_idx: int) -> list[str]:
+    violations: list[str] = []
+    abandoned_completed = [
+        idx for idx, e in enumerate(events) if e.get("event_type") == "ActivityCompleted" and idx > cancel_idx
+    ]
+    ordinary_cancelled = [e for e in events if e.get("event_type") == "ActivityCancelled"]
+    if not abandoned_completed:
+        violations.append(f"{prefix}: missing post-WorkflowCancelled ActivityCompleted for abandoned activity")
+    if not ordinary_cancelled:
+        violations.append(f"{prefix}: missing ActivityCancelled for ordinary activity")
+    return violations
+
+
+def audit_run_history(
+    workflow_id: str,
+    run_id: str,
+    events: list[dict[str, Any]],
+    *,
+    expected_terminal: str | None = None,
+    expect_abandoned_post_cancel: bool = False,
+) -> list[str]:
+    """Audits one durable run history and returns a list of violation strings."""
+    prefix = f"{workflow_id}/{run_id}"
+    if not events:
+        return [f"{prefix}: empty history"]
+
+    violations = _audit_sequences(prefix, events)
+    violations.extend(_audit_activity_settlements(prefix, events))
+
+    terminals = [
+        (idx, e.get("event_type")) for idx, e in enumerate(events) if e.get("event_type") in TERMINAL_EVENTS
+    ]
+    if len(terminals) != 1:
+        violations.append(f"{prefix}: expected exactly 1 terminal event, found {terminals}")
+        return violations
+
+    term_idx, term_type = terminals[0]
+    if expected_terminal is not None and term_type != expected_terminal:
+        violations.append(f"{prefix}: expected terminal {expected_terminal}, got {term_type}")
+    if not expect_abandoned_post_cancel and term_idx != len(events) - 1:
+        trailing = [e.get("event_type") for e in events[term_idx + 1 :]]
+        violations.append(f"{prefix}: unexpected events after terminal {term_type}: {trailing}")
+    if expect_abandoned_post_cancel:
+        violations.extend(_audit_abandoned_post_cancel(prefix, events, term_idx))
+    return violations
+
+
+# ---------------------------------------------------------------------------
+# Live HTTP client + soak/chaos runner
+# ---------------------------------------------------------------------------
+
+@dataclass
+class RunRecord:
+    workflow_id: str
+    shape: str
+    started_at: float
+    initial_run_id: str
+    expected_status: str
+    closed_at: float | None = None
+
+
+@dataclass
+class SoakMetrics:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    started_by_shape: dict[str, int] = field(default_factory=dict)
+    completed_by_shape: dict[str, int] = field(default_factory=dict)
+    latencies: list[float] = field(default_factory=list)
+    worker_rotations: int = 0
+    duplicate_probes: int = 0
+    conflict_probes: int = 0
+    server_restarts: int = 0
+    unexpected_5xx: list[str] = field(default_factory=list)
+    registration_errors: list[str] = field(default_factory=list)
+    receipt_violations: list[str] = field(default_factory=list)
+    in_restart_window: bool = False
+
+    def record_5xx(self, label: str, status: int, body: Any) -> None:
+        with self.lock:
+            if not self.in_restart_window:
+                self.unexpected_5xx.append(f"{label}: HTTP {status}: {str(body)[:240]}")
+
+
+class ServerClient:
+    def __init__(self, base_url: str, token: str, namespace: str, metrics: SoakMetrics) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.token = token
+        self.namespace = namespace
+        self.metrics = metrics
+
+    def _headers(self, worker: bool) -> dict[str, str]:
+        h = {
+            "Authorization": f"Bearer {self.token}",
+            "X-Namespace": self.namespace,
+        }
+        if worker:
+            h["X-Durable-Workflow-Protocol-Version"] = PROTOCOL_VERSION
+        else:
+            h["X-Durable-Workflow-Control-Plane-Version"] = CONTROL_PLANE_VERSION
+        return h
+
+    def call(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        worker: bool = False,
+        timeout: float = 15.0,
+    ) -> tuple[int, Any]:
+        url = f"{self.base_url}{path}"
+        try:
+            status, body = http_json(method, url, self._headers(worker), payload, timeout_seconds=timeout)
+            if status >= 500:
+                self.metrics.record_5xx(f"{method} {path}", status, body)
+            return status, body
+        except Exception as exc:  # noqa: BLE001
+            return 0, {"error": str(exc)}
+
+
+class SoakRunner:
+    def __init__(
+        self,
+        client: ServerClient,
+        queue: str,
+        shapes: tuple[str, ...],
+        duration_seconds: float,
+        drain_seconds: float,
+        concurrency: int,
+        worker_churn_seconds: float,
+        duplicate_rate: float,
+        restart_container: str | None,
+        restart_interval: float,
+        seed: int,
+    ) -> None:
+        self.client = client
+        self.queue = queue
+        self.shapes = shapes
+        self.duration_seconds = duration_seconds
+        self.drain_seconds = drain_seconds
+        self.concurrency = concurrency
+        self.worker_churn_seconds = worker_churn_seconds
+        self.duplicate_rate = duplicate_rate
+        self.restart_container = restart_container
+        self.restart_interval = restart_interval
+        self.seed = seed
+
+        self.stop_launching = threading.Event()
+        self.stop_workers = threading.Event()
+        self.records_lock = threading.Lock()
+        self.records: list[RunRecord] = []
+        self.worker_tokens_lock = threading.Lock()
+        self.worker_tokens: dict[str, str] = {}
+        self.worker_last_hb: dict[str, float] = {}
+        self.poll_counter_lock = threading.Lock()
+        self.poll_counter = 0
+
+    def _next_poll_id(self, prefix: str) -> str:
+        with self.poll_counter_lock:
+            self.poll_counter += 1
+            return f"{prefix}-{self.poll_counter}"
+
+    def _register_worker(self, worker_id: str) -> str | None:
+        status, body = self.client.call(
+            "POST",
+            "/api/worker/register",
+            {
+                "worker_id": worker_id,
+                "task_queue": self.queue,
+                "runtime": "python",
+                "sdk_version": "soak-chaos",
+                "supported_workflow_types": [
+                    "soak-fanout",
+                    "soak-timer-signal",
+                    "soak-continue-chain",
+                    "soak-child-tree",
+                    "soak-child-leaf",
+                    "soak-cancel-abandon",
+                ],
+                "supported_activity_types": [
+                    "soak-act-work",
+                    "soak-act-abandon",
+                    "soak-act-ordinary",
+                ],
+                "capabilities": [
+                    "lease_registration_token",
+                    "cooperative_cancellation",
+                ],
+                "capability_manifest": {
+                    "local_activities": {"supported": False, "minimum_protocol_version": "1.18"},
+                    "worker_sessions": {"supported": False, "minimum_protocol_version": "1.18"},
+                    "sticky_execution": {"supported": False, "minimum_protocol_version": "1.18"},
+                },
+            },
+            worker=True,
+        )
+        if status in (200, 201) and isinstance(body, dict) and body.get("registration_token"):
+            tok = str(body["registration_token"])
+            with self.worker_tokens_lock:
+                self.worker_tokens[worker_id] = tok
+                self.worker_last_hb[worker_id] = time.monotonic()
+            return tok
+        if status not in (0, 500, 502, 503, 504):
+            with self.client.metrics.lock:
+                if len(self.client.metrics.registration_errors) < 20:
+                    self.client.metrics.registration_errors.append(
+                        f"register {worker_id}: HTTP {status}: {str(body)[:240]}"
+                    )
+        return None
+
+    def _get_token(self, worker_id: str) -> str:
+        with self.worker_tokens_lock:
+            tok = self.worker_tokens.get(worker_id)
+        if tok:
+            return tok
+        return self._register_worker(worker_id) or ""
+
+    def _fetch_history(self, workflow_id: str, run_id: str) -> list[dict[str, Any]]:
+        status, body = self._call_retry_transient(
+            "GET",
+            f"/api/workflows/{workflow_id}/runs/{run_id}/history",
+            attempts=10,
+        )
+        if status == 200 and isinstance(body, dict):
+            return list(body.get("events") or [])
+        return []
+
+    def _workflow_step(self, worker_id: str, rng: _DeterministicRng) -> bool:
+        token = self._get_token(worker_id)
+        if not token:
+            return False
+        status, body = self.client.call(
+            "POST",
+            "/api/worker/workflow-tasks/poll",
+            {
+                "worker_id": worker_id,
+                "task_queue": self.queue,
+                "timeout_seconds": 1,
+                "poll_request_id": self._next_poll_id(f"wf-{worker_id}"),
+                "registration_token": token,
+            },
+            worker=True,
+            timeout=5.0,
+        )
+        if status == 409:
+            self._register_worker(worker_id)
+            return False
+        if status != 200 or not isinstance(body, dict) or not isinstance(body.get("task"), dict):
+            return False
+
+        task = body["task"]
+        task_id = task["task_id"]
+        wf_id = task["workflow_id"]
+        run_id = task["run_id"]
+        wf_type = task["workflow_type"]
+        attempt = task["workflow_task_attempt"]
+        events = task.get("history_events") or self._fetch_history(wf_id, run_id)
+
+        commands = self._decide_workflow_commands(wf_type, task, events, worker_id, token)
+        if commands is None:
+            return True
+
+        complete_payload = {
+            "lease_owner": worker_id,
+            "registration_token": token,
+            "workflow_task_attempt": attempt,
+            "commands": commands,
+        }
+        st_c, _ = self._call_retry_transient(
+            "POST",
+            f"/api/worker/workflow-tasks/{task_id}/complete",
+            complete_payload,
+            worker=True,
+        )
+        if st_c == 409 and self._get_token(worker_id) != token:
+            self._register_worker(worker_id)
+            return True
+        # Adversarial duplicate completion retry.
+        if rng.unit_float() < self.duplicate_rate:
+            with self.client.metrics.lock:
+                self.client.metrics.duplicate_probes += 1
+            self.client.call(
+                "POST",
+                f"/api/worker/workflow-tasks/{task_id}/complete",
+                complete_payload,
+                worker=True,
+            )
+        return True
+
+    @staticmethod
+    def _wait_command() -> list[dict[str, Any]]:
+        """Advances an intermediate workflow turn cleanly while waiting on in-flight work."""
+        return [{"type": "record_side_effect", "result": avro_envelope("wait")}]
+
+    @staticmethod
+    def _decide_fanout(by_type: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+        if not by_type.get("ActivityScheduled"):
+            return [
+                {
+                    "type": "schedule_activity",
+                    "activity_type": "soak-act-work",
+                    "arguments": avro_envelope([i]),
+                    "retry_policy": {"max_attempts": 10, "backoff_seconds": [0]},
+                }
+                for i in range(4)
+            ]
+        completed = len(by_type.get("ActivityCompleted", []))
+        if completed >= 4:
+            return [{"type": "complete_workflow", "result": avro_envelope(completed)}]
+        return SoakRunner._wait_command()
+
+    @staticmethod
+    def _decide_timer_signal(by_type: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+        if not by_type.get("TimerScheduled"):
+            return [
+                {"type": "start_timer", "delay_seconds": 1},
+                {"type": "open_signal_wait", "signal_name": "go"},
+            ]
+        timers_fired = len(by_type.get("TimerFired", []))
+        signals = len(by_type.get("SignalReceived", [])) + len(by_type.get("SignalApplied", []))
+        if timers_fired >= 1 and signals >= 1:
+            return [{"type": "complete_workflow", "result": avro_envelope("timer-and-signal-ok")}]
+        if signals == 0:
+            return [{"type": "open_signal_wait", "signal_name": "go"}]
+        return SoakRunner._wait_command()
+
+    @staticmethod
+    def _decode_chain_step(task: dict[str, Any]) -> int:
+        args_env = task.get("arguments")
+        blob = args_env.get("blob") if isinstance(args_env, dict) else None
+        if not blob:
+            return 0
+        try:
+            decoded = avro_decode(blob)
+            if isinstance(decoded, list) and decoded and isinstance(decoded[0], int):
+                return decoded[0]
+        except Exception:  # noqa: BLE001
+            return 0
+        return 0
+
+    def _decide_continue_chain(
+        self, task: dict[str, Any], by_type: dict[str, list[dict[str, Any]]]
+    ) -> list[dict[str, Any]]:
+        step = self._decode_chain_step(task)
+        if not by_type.get("ActivityScheduled"):
+            return [
+                {
+                    "type": "schedule_activity",
+                    "activity_type": "soak-act-work",
+                    "arguments": avro_envelope([step]),
+                    "retry_policy": {"max_attempts": 10, "backoff_seconds": [0]},
+                }
+            ]
+        if len(by_type.get("ActivityCompleted", [])) >= 1:
+            if step < 2:
+                return [{"type": "continue_as_new", "arguments": avro_envelope([step + 1])}]
+            return [{"type": "complete_workflow", "result": avro_envelope(step)}]
+        return SoakRunner._wait_command()
+
+    @staticmethod
+    def _decide_child_tree(by_type: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+        children_started = len(by_type.get("ChildWorkflowScheduled", [])) + len(
+            by_type.get("ChildRunStarted", [])
+        )
+        if children_started == 0:
+            return [
+                {
+                    "type": "start_child_workflow",
+                    "workflow_type": "soak-child-leaf",
+                    "arguments": avro_envelope([i]),
+                }
+                for i in range(2)
+            ]
+        children_done = len(by_type.get("ChildRunCompleted", []))
+        if children_done >= 2:
+            return [{"type": "complete_workflow", "result": avro_envelope(children_done)}]
+        return SoakRunner._wait_command()
+
+    @staticmethod
+    def _decide_child_leaf(by_type: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+        if not by_type.get("ActivityScheduled"):
+            return [
+                {
+                    "type": "schedule_activity",
+                    "activity_type": "soak-act-work",
+                    "arguments": avro_envelope([1]),
+                    "retry_policy": {"max_attempts": 10, "backoff_seconds": [0]},
+                }
+            ]
+        if len(by_type.get("ActivityCompleted", [])) >= 1:
+            return [{"type": "complete_workflow", "result": avro_envelope("leaf-done")}]
+        return SoakRunner._wait_command()
+
+    def _decide_cancel_abandon(
+        self,
+        task: dict[str, Any],
+        by_type: dict[str, list[dict[str, Any]]],
+        worker_id: str,
+        token: str,
+    ) -> list[dict[str, Any]]:
+        if not by_type.get("ActivityScheduled"):
+            return [
+                {
+                    "type": "schedule_activity",
+                    "activity_type": "soak-act-abandon",
+                    "arguments": avro_envelope([1]),
+                    "start_to_close_timeout": 120,
+                    "schedule_to_close_timeout": 240,
+                    "cancellation_policy": "abandon",
+                    "retry_policy": {"max_attempts": 10, "backoff_seconds": [0]},
+                },
+                {
+                    "type": "schedule_activity",
+                    "activity_type": "soak-act-ordinary",
+                    "arguments": avro_envelope([2]),
+                    "start_to_close_timeout": 120,
+                    "retry_policy": {"max_attempts": 10, "backoff_seconds": [0]},
+                },
+            ]
+        coop_reqs = by_type.get("CooperativeCancellationRequested", [])
+        if not coop_reqs:
+            return SoakRunner._wait_command()
+        if not by_type.get("CooperativeCancellationDelivered"):
+            req_id = (coop_reqs[0].get("payload") or {}).get("request_id") or coop_reqs[0].get(
+                "workflow_command_id"
+            )
+            if req_id:
+                self._call_retry_transient(
+                    "POST",
+                    f"/api/worker/workflow-tasks/{task['task_id']}/deliver-cancellation",
+                    {
+                        "lease_owner": worker_id,
+                        "registration_token": token,
+                        "workflow_task_attempt": task["workflow_task_attempt"],
+                        "request_id": req_id,
+                        "sequence": 1,
+                        "call_kind": "activity",
+                    },
+                    worker=True,
+                )
+        return [{"type": "complete_workflow", "result": avro_envelope(None)}]
+
+    def _decide_workflow_commands(
+        self,
+        wf_type: str,
+        task: dict[str, Any],
+        events: list[dict[str, Any]],
+        worker_id: str,
+        token: str,
+    ) -> list[dict[str, Any]] | None:
+        by_type: dict[str, list[dict[str, Any]]] = {}
+        for ev in events:
+            by_type.setdefault(str(ev.get("event_type")), []).append(ev)
+
+        if wf_type == "soak-fanout":
+            return self._decide_fanout(by_type)
+        if wf_type == "soak-timer-signal":
+            return self._decide_timer_signal(by_type)
+        if wf_type == "soak-continue-chain":
+            return self._decide_continue_chain(task, by_type)
+        if wf_type == "soak-child-tree":
+            return self._decide_child_tree(by_type)
+        if wf_type == "soak-child-leaf":
+            return self._decide_child_leaf(by_type)
+        if wf_type == "soak-cancel-abandon":
+            return self._decide_cancel_abandon(task, by_type, worker_id, token)
+        return [{"type": "complete_workflow", "result": avro_envelope(None)}]
+
+    def _wait_for_cancellation(
+        self, wf_id: str, worker_id: str, token: str, task_id: str, attempt_id: str
+    ) -> bool:
+        """Waits until cooperative cancel closes the run; returns False if token rotated."""
+        wait_until = time.monotonic() + 12.0
+        last_hb = time.monotonic()
+        while time.monotonic() < wait_until and not self.stop_workers.is_set():
+            st_w, desc_w = self.client.call("GET", f"/api/workflows/{wf_id}")
+            if st_w == 200 and isinstance(desc_w, dict) and desc_w.get("status") == "cancelled":
+                return True
+            if time.monotonic() - last_hb >= 2.0:
+                if self._get_token(worker_id) != token:
+                    return False
+                self.client.call(
+                    "POST",
+                    f"/api/worker/activity-tasks/{task_id}/heartbeat",
+                    {
+                        "lease_owner": worker_id,
+                        "registration_token": token,
+                        "activity_attempt_id": attempt_id,
+                    },
+                    worker=True,
+                )
+                last_hb = time.monotonic()
+            time.sleep(0.08)
+        return True
+
+    def _activity_step(self, worker_id: str, rng: _DeterministicRng) -> bool:
+        token = self._get_token(worker_id)
+        if not token:
+            return False
+        status, body = self.client.call(
+            "POST",
+            "/api/worker/activity-tasks/poll",
+            {
+                "worker_id": worker_id,
+                "task_queue": self.queue,
+                "timeout_seconds": 1,
+                "poll_request_id": self._next_poll_id(f"act-{worker_id}"),
+                "registration_token": token,
+            },
+            worker=True,
+            timeout=5.0,
+        )
+        if status == 409:
+            self._register_worker(worker_id)
+            return False
+        if status != 200 or not isinstance(body, dict) or not isinstance(body.get("task"), dict):
+            return False
+
+        task = body["task"]
+        task_id = task["task_id"]
+        attempt_id = task["activity_attempt_id"]
+        attempt_num = int(task.get("attempt_number") or 1)
+        act_type = task["activity_type"]
+
+        self.client.call(
+            "POST",
+            f"/api/worker/activity-tasks/{task_id}/heartbeat",
+            {
+                "lease_owner": worker_id,
+                "registration_token": token,
+                "activity_attempt_id": attempt_id,
+            },
+            worker=True,
+        )
+
+        wf_id = task.get("workflow_id")
+        if act_type in ("soak-act-abandon", "soak-act-ordinary") and wf_id:
+            if not self._wait_for_cancellation(str(wf_id), worker_id, token, task_id, attempt_id):
+                return True
+
+        if act_type == "soak-act-work" and attempt_num == 1 and rng.unit_float() < 0.2:
+            st_f, _ = self._call_retry_transient(
+                "POST",
+                f"/api/worker/activity-tasks/{task_id}/fail",
+                {
+                    "lease_owner": worker_id,
+                    "registration_token": token,
+                    "activity_attempt_id": attempt_id,
+                    "failure": {
+                        "type": "TransientSoakError",
+                        "message": "injected retryable failure",
+                        "non_retryable": False,
+                    },
+                },
+                worker=True,
+            )
+            if st_f == 409 and self._get_token(worker_id) != token:
+                self._register_worker(worker_id)
+            return True
+
+        complete_body = {
+            "lease_owner": worker_id,
+            "registration_token": token,
+            "activity_attempt_id": attempt_id,
+            "result": avro_envelope("ok"),
+        }
+        st_c, _ = self._call_retry_transient(
+            "POST",
+            f"/api/worker/activity-tasks/{task_id}/complete",
+            complete_body,
+            worker=True,
+        )
+        if st_c == 409 and self._get_token(worker_id) != token:
+            self._register_worker(worker_id)
+            return True
+        if rng.unit_float() < self.duplicate_rate:
+            with self.client.metrics.lock:
+                self.client.metrics.duplicate_probes += 1
+            self.client.call(
+                "POST",
+                f"/api/worker/activity-tasks/{task_id}/complete",
+                complete_body,
+                worker=True,
+            )
+        return True
+
+    def _call_retry_transient(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        worker: bool = False,
+        attempts: int = 20,
+    ) -> tuple[int, Any]:
+        status, body = 0, {}
+        for _ in range(attempts):
+            status, body = self.client.call(method, path, payload, worker=worker)
+            if status not in (0, 500, 502, 503, 504):
+                return status, body
+            time.sleep(0.25)
+        return status, body
+
+    def _send_keyed_signal_with_probes(self, workflow_id: str, key: str) -> None:
+        good_body = {"request_id": key, "input": avro_envelope(["go"])}
+        st1, ans1 = self._call_retry_transient(
+            "POST", f"/api/workflows/{workflow_id}/signal/go", good_body
+        )
+        if st1 not in (200, 201, 202) or not isinstance(ans1, dict):
+            return
+        cmd1 = ans1.get("command_id")
+        # Duplicate retry with identical intent -> must return same command_id.
+        with self.client.metrics.lock:
+            self.client.metrics.duplicate_probes += 1
+        st2, ans2 = self._call_retry_transient(
+            "POST", f"/api/workflows/{workflow_id}/signal/go", good_body
+        )
+        if st2 in (200, 201, 202) and isinstance(ans2, dict) and cmd1 and ans2.get("command_id") != cmd1:
+            with self.client.metrics.lock:
+                self.client.metrics.receipt_violations.append(
+                    f"{workflow_id} key={key}: duplicate returned {ans2.get('command_id')} != {cmd1}"
+                )
+        # Conflicting intent under same key -> must return 409 naming cmd1.
+        with self.client.metrics.lock:
+            self.client.metrics.conflict_probes += 1
+        bad_body = {"request_id": key, "input": avro_envelope(["different"])}
+        st3, ans3 = self._call_retry_transient(
+            "POST", f"/api/workflows/{workflow_id}/signal/go", bad_body
+        )
+        if st3 == 409 and isinstance(ans3, dict):
+            retained = ans3.get("retained_command_id") or ans3.get("command_id")
+            if cmd1 and retained != cmd1:
+                with self.client.metrics.lock:
+                    self.client.metrics.receipt_violations.append(
+                        f"{workflow_id} key={key}: conflict named {retained} != {cmd1}"
+                    )
+        elif st3 in (200, 201, 202):
+            with self.client.metrics.lock:
+                self.client.metrics.receipt_violations.append(
+                    f"{workflow_id} key={key}: conflicting intent was accepted ({st3}): {ans3}"
+                )
+
+    def _launch_one(self, idx: int, shape: str) -> None:
+        wf_id = f"soak-{self.seed}-{shape}-{idx}"
+        wf_type = f"soak-{shape}"
+        inp = [0] if shape == "continue-chain" else [idx]
+        t0 = time.monotonic()
+        status, body = self.client.call(
+            "POST",
+            "/api/workflows",
+            {
+                "workflow_id": wf_id,
+                "workflow_type": wf_type,
+                "task_queue": self.queue,
+                "input": avro_envelope(inp),
+            },
+        )
+        if status not in (200, 201) or not isinstance(body, dict) or not body.get("run_id"):
+            return
+        rec = RunRecord(
+            workflow_id=wf_id,
+            shape=shape,
+            started_at=t0,
+            initial_run_id=str(body["run_id"]),
+            expected_status="cancelled" if shape == "cancel-abandon" else "completed",
+        )
+        with self.records_lock:
+            self.records.append(rec)
+        with self.client.metrics.lock:
+            self.client.metrics.started_by_shape[shape] = (
+                self.client.metrics.started_by_shape.get(shape, 0) + 1
+            )
+
+        if shape == "timer-signal":
+            self._send_keyed_signal_with_probes(wf_id, f"sig-{wf_id}")
+        elif shape == "cancel-abandon":
+            # Wait for the initial workflow task to schedule both activities.
+            for _ in range(80):
+                evs = self._fetch_history(wf_id, rec.initial_run_id)
+                if sum(1 for e in evs if e.get("event_type") == "ActivityScheduled") >= 2:
+                    break
+                time.sleep(0.05)
+            self._call_retry_transient(
+                "POST",
+                f"/api/workflows/{wf_id}/request-cancellation",
+                {"reason": "soak cooperative cancel", "cleanup_timeout_seconds": 60},
+            )
+
+    def _heartbeat_worker(self, worker_id: str) -> None:
+        now = time.monotonic()
+        with self.worker_tokens_lock:
+            tok = self.worker_tokens.get(worker_id)
+            last = self.worker_last_hb.get(worker_id, 0.0)
+        if not tok or now - last < 5.0:
+            return
+        status, _ = self.client.call(
+            "POST",
+            "/api/worker/heartbeat",
+            {"worker_id": worker_id, "registration_token": tok},
+            worker=True,
+        )
+        if status == 200:
+            with self.worker_tokens_lock:
+                self.worker_last_hb[worker_id] = time.monotonic()
+        elif status == 409:
+            self._register_worker(worker_id)
+
+    def _worker_loop(self, kind: str, worker_id: str, seed_offset: int) -> None:
+        rng = _DeterministicRng(self.seed + seed_offset)
+        self._register_worker(worker_id)
+        while not self.stop_workers.is_set():
+            self._heartbeat_worker(worker_id)
+            did_work = (
+                self._workflow_step(worker_id, rng)
+                if kind == "workflow"
+                else self._activity_step(worker_id, rng)
+            )
+            if not did_work:
+                time.sleep(0.02)
+
+    def _perform_server_restart(self) -> None:
+        assert self.restart_container is not None
+        with self.client.metrics.lock:
+            self.client.metrics.in_restart_window = True
+        restart_server_container(self.restart_container)
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            st, _ = self.client.call("GET", "/api/ready")
+            if st == 200:
+                break
+            time.sleep(0.25)
+        with self.client.metrics.lock:
+            self.client.metrics.in_restart_window = False
+            self.client.metrics.server_restarts += 1
+
+    def _chaos_loop(self, worker_ids: list[str]) -> None:
+        rng = _DeterministicRng(self.seed ^ 0xCAFE)
+        last_churn = time.monotonic()
+        last_restart = time.monotonic()
+        while not self.stop_launching.is_set():
+            now = time.monotonic()
+            if self.worker_churn_seconds > 0 and now - last_churn >= self.worker_churn_seconds:
+                if self._register_worker(rng.pick(worker_ids)):
+                    with self.client.metrics.lock:
+                        self.client.metrics.worker_rotations += 1
+                last_churn = now
+            if self.restart_container and self.restart_interval > 0 and now - last_restart >= self.restart_interval:
+                self._perform_server_restart()
+                last_restart = time.monotonic()
+            time.sleep(0.1)
+
+    def _run_launchers(self) -> None:
+        end_launch = time.monotonic() + self.duration_seconds
+        launch_lock = threading.Lock()
+        launch_idx = [0]
+        launch_rng = _DeterministicRng(self.seed)
+
+        def _launcher_loop() -> None:
+            while time.monotonic() < end_launch:
+                with launch_lock:
+                    idx = launch_idx[0]
+                    launch_idx[0] += 1
+                    shape = (
+                        self.shapes[idx % len(self.shapes)]
+                        if idx < len(self.shapes)
+                        else launch_rng.pick(self.shapes)
+                    )
+                self._launch_one(idx, shape)
+                time.sleep(0.05)
+
+        launchers = [threading.Thread(target=_launcher_loop, daemon=True) for _ in range(max(1, self.concurrency))]
+        for t in launchers:
+            t.start()
+        for t in launchers:
+            t.join()
+
+    def _is_record_drained(self, rec: RunRecord) -> bool:
+        st, desc = self.client.call("GET", f"/api/workflows/{rec.workflow_id}")
+        if st != 200 or not isinstance(desc, dict) or desc.get("status") != rec.expected_status:
+            return False
+        if rec.shape != "cancel-abandon":
+            return True
+        evs = self._fetch_history(rec.workflow_id, desc["run_id"])
+        cancel_idx = next((i for i, e in enumerate(evs) if e.get("event_type") == "WorkflowCancelled"), None)
+        return cancel_idx is not None and any(e.get("event_type") == "ActivityCompleted" for e in evs[cancel_idx + 1 :])
+
+    def _drain_records(self) -> list[RunRecord]:
+        drain_deadline = time.monotonic() + self.drain_seconds
+        pending = list(self.records)
+        while pending and time.monotonic() < drain_deadline:
+            still_pending: list[RunRecord] = []
+            for rec in pending:
+                if self._is_record_drained(rec):
+                    rec.closed_at = time.monotonic()
+                    with self.client.metrics.lock:
+                        self.client.metrics.completed_by_shape[rec.shape] = (
+                            self.client.metrics.completed_by_shape.get(rec.shape, 0) + 1
+                        )
+                        self.client.metrics.latencies.append(rec.closed_at - rec.started_at)
+                else:
+                    still_pending.append(rec)
+            pending = still_pending
+            if pending:
+                time.sleep(0.15)
+        return pending
+
+    def _collect_run_ids(self, workflow_id: str, initial_run_id: str, final_run_id: str) -> list[str]:
+        run_ids: list[str] = []
+        st_runs, runs_body = self.client.call("GET", f"/api/workflows/{workflow_id}/runs")
+        if st_runs == 200 and isinstance(runs_body, dict):
+            for item in runs_body.get("runs") or runs_body.get("data") or []:
+                rid = str(item["run_id"]) if isinstance(item, dict) and item.get("run_id") else ""
+                if rid and rid not in run_ids:
+                    run_ids.append(rid)
+        if not run_ids:
+            run_ids = [final_run_id]
+            if initial_run_id != final_run_id:
+                run_ids.insert(0, initial_run_id)
+        elif final_run_id not in run_ids:
+            run_ids.append(final_run_id)
+        return run_ids
+
+    def _audit_child_runs(self, events: list[dict[str, Any]]) -> tuple[int, list[str]]:
+        audited = 0
+        violations: list[str] = []
+        for ev in events:
+            if ev.get("event_type") != "ChildRunCompleted":
+                continue
+            p = ev.get("payload") or {}
+            cwf = p.get("child_workflow_id") or p.get("child_workflow_instance_id")
+            crid = p.get("child_workflow_run_id")
+            if cwf and crid:
+                cevs = self._fetch_history(str(cwf), str(crid))
+                audited += 1
+                violations.extend(audit_run_history(str(cwf), str(crid), cevs, expected_terminal="WorkflowCompleted"))
+        return audited, violations
+
+    def _audit_record(self, rec: RunRecord) -> tuple[int, list[str]]:
+        st, desc = self.client.call("GET", f"/api/workflows/{rec.workflow_id}")
+        if st != 200 or not isinstance(desc, dict):
+            return 0, [f"{rec.workflow_id}: describe failed with HTTP {st}"]
+        final_run_id = str(desc.get("run_id") or rec.initial_run_id)
+        audited = 0
+        violations: list[str] = []
+        for rid in self._collect_run_ids(rec.workflow_id, rec.initial_run_id, final_run_id):
+            evs = self._fetch_history(rec.workflow_id, rid)
+            audited += 1
+            is_final = rid == final_run_id
+            if not is_final:
+                exp_term = "WorkflowContinuedAsNew"
+            elif rec.shape == "cancel-abandon":
+                exp_term = "WorkflowCancelled"
+            else:
+                exp_term = "WorkflowCompleted"
+            violations.extend(
+                audit_run_history(
+                    rec.workflow_id,
+                    rid,
+                    evs,
+                    expected_terminal=exp_term,
+                    expect_abandoned_post_cancel=(rec.shape == "cancel-abandon" and is_final),
+                )
+            )
+            child_count, child_violations = self._audit_child_runs(evs)
+            audited += child_count
+            violations.extend(child_violations)
+        return audited, violations
+
+    def _format_undrained(self, rec: RunRecord) -> str:
+        st_p, desc_p = self.client.call("GET", f"/api/workflows/{rec.workflow_id}")
+        rid_p = desc_p.get("run_id") if isinstance(desc_p, dict) else rec.initial_run_id
+        evs_p = self._fetch_history(rec.workflow_id, str(rid_p)) if rid_p else []
+        tail_types = [e.get("event_type") for e in evs_p[-6:]]
+        status_p = desc_p.get("status") if isinstance(desc_p, dict) else f"http-{st_p}"
+        return (
+            f"{rec.workflow_id} ({rec.shape}): did not reach {rec.expected_status} within {self.drain_seconds}s drain "
+            f"(status={status_p}, events={len(evs_p)}, tail={tail_types})"
+        )
+
+    def run(self) -> dict[str, Any]:
+        wf_workers = [f"soak-wf-{i}" for i in range(max(2, self.concurrency))]
+        act_workers = [f"soak-act-{i}" for i in range(max(4, self.concurrency * 2))]
+        threads: list[threading.Thread] = []
+        for idx, wid in enumerate(wf_workers):
+            threads.append(threading.Thread(target=self._worker_loop, args=("workflow", wid, 100 + idx), daemon=True))
+        for idx, wid in enumerate(act_workers):
+            threads.append(threading.Thread(target=self._worker_loop, args=("activity", wid, 200 + idx), daemon=True))
+        for t in threads:
+            t.start()
+
+        chaos = threading.Thread(target=self._chaos_loop, args=(wf_workers + act_workers,), daemon=True)
+        chaos.start()
+        self._run_launchers()
+        self.stop_launching.set()
+        chaos.join(timeout=10.0)
+
+        if self.client.metrics.server_restarts > 0:
+            for wid in wf_workers + act_workers:
+                self._register_worker(wid)
+
+        pending = self._drain_records()
+        self.stop_workers.set()
+        for t in threads:
+            t.join(timeout=3.0)
+
+        violations = (
+            list(self.client.metrics.unexpected_5xx)
+            + list(self.client.metrics.registration_errors)
+            + list(self.client.metrics.receipt_violations)
+            + [self._format_undrained(rec) for rec in pending]
+        )
+
+        audited_runs = 0
+        for rec in self.records:
+            count, rec_violations = self._audit_record(rec)
+            audited_runs += count
+            violations.extend(rec_violations)
+
+        health_status, _ = self.client.call("GET", "/api/health")
+        ready_status, _ = self.client.call("GET", "/api/ready")
+        if health_status != 200:
+            violations.append(f"/api/health returned HTTP {health_status}")
+        if ready_status != 200:
+            violations.append(f"/api/ready returned HTTP {ready_status}")
+
+        return {
+            "passed": len(violations) == 0,
+            "seed": self.seed,
+            "duration_seconds": self.duration_seconds,
+            "shapes": list(self.shapes),
+            "workflows_started": len(self.records),
+            "workflows_completed": len(self.records) - len(pending),
+            "audited_runs": audited_runs,
+            "started_by_shape": dict(self.client.metrics.started_by_shape),
+            "completed_by_shape": dict(self.client.metrics.completed_by_shape),
+            "latency_p50_seconds": percentile(self.client.metrics.latencies, 0.50),
+            "latency_p95_seconds": percentile(self.client.metrics.latencies, 0.95),
+            "latency_p99_seconds": percentile(self.client.metrics.latencies, 0.99),
+            "chaos": {
+                "worker_rotations": self.client.metrics.worker_rotations,
+                "duplicate_probes": self.client.metrics.duplicate_probes,
+                "conflict_probes": self.client.metrics.conflict_probes,
+                "server_restarts": self.client.metrics.server_restarts,
+            },
+            "health_status": health_status,
+            "ready_status": ready_status,
+            "violation_count": len(violations),
+            "violations": violations,
+        }
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Multi-shape soak & chaos harness for Durable Workflow Server")
+    parser.add_argument("--base-url", default=os.environ.get("DW_SOAK_BASE_URL", "http://127.0.0.1:8080"))
+    parser.add_argument("--token", default=os.environ.get("DW_SOAK_TOKEN", "test-token"))
+    parser.add_argument("--namespace", default=os.environ.get("DW_SOAK_NAMESPACE", "default"))
+    parser.add_argument("--queue", default=os.environ.get("DW_SOAK_QUEUE", "soak-chaos"))
+    parser.add_argument("--shapes", default=",".join(ALL_SHAPES))
+    parser.add_argument("--duration-seconds", type=float, default=30.0)
+    parser.add_argument("--drain-seconds", type=float, default=45.0)
+    parser.add_argument("--concurrency", type=int, default=4)
+    parser.add_argument("--chaos-worker-churn", type=float, default=3.0)
+    parser.add_argument("--chaos-duplicate-rate", type=float, default=0.25)
+    parser.add_argument(
+        "--chaos-restart-container",
+        type=container_reference,
+        default=None,
+        help="Optional Docker container ID/name to SIGKILL and restart during the soak",
+    )
+    parser.add_argument("--chaos-restart-interval", type=float, default=20.0)
+    parser.add_argument("--seed", type=int, default=1850)
+    parser.add_argument(
+        "--write-summary",
+        action="store_true",
+        help="Write report JSON to build/perf/soak-chaos-summary.json",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    shapes = tuple(s.strip() for s in args.shapes.split(",") if s.strip())
+    unknown = [s for s in shapes if s not in ALL_SHAPES]
+    if unknown:
+        print(f"unknown shapes: {unknown} (valid: {ALL_SHAPES})", file=sys.stderr)
+        return 2
+
+    metrics = SoakMetrics()
+    client = ServerClient(args.base_url, args.token, args.namespace, metrics)
+    runner = SoakRunner(
+        client=client,
+        queue=args.queue,
+        shapes=shapes,
+        duration_seconds=args.duration_seconds,
+        drain_seconds=args.drain_seconds,
+        concurrency=args.concurrency,
+        worker_churn_seconds=args.chaos_worker_churn,
+        duplicate_rate=args.chaos_duplicate_rate,
+        restart_container=args.chaos_restart_container,
+        restart_interval=args.chaos_restart_interval,
+        seed=args.seed,
+    )
+    report = runner.run()
+    rendered = json.dumps(report, indent=2, sort_keys=True)
+    if args.write_summary:
+        OUTPUT_DIRECTORY.mkdir(parents=True, exist_ok=True)
+        (OUTPUT_DIRECTORY / "soak-chaos-summary.json").write_text(rendered + "\n", encoding="utf-8")
+    print(rendered)
+    return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

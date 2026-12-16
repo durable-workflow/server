@@ -1,6 +1,6 @@
 # Server Perf Runner
 
-Two harnesses measure the Native Server's performance. Neither is a capacity
+Three harnesses exercise the Native Server's runtime behavior. None is a capacity
 claim: the capacity suite in [`benchmarks/capacity`](../benchmarks/capacity/v2)
 defines the measurement protocol for published capacity numbers.
 
@@ -41,3 +41,25 @@ a disposable Vultr target and driver pair. It can also compare two Native
 source revisions. The harness, its fairness rules and the GitHub configuration
 it needs (the `perf-soak` environment and `VULTR_PERF_API_KEY`) are described
 in [`benchmarks/temporal-compare/README.md`](../benchmarks/temporal-compare/README.md).
+
+## Multi-shape soak and chaos harness
+
+`scripts/perf/soak_chaos.py` drives five concurrent workflow shapes over the
+plain HTTP worker protocol (`fanout`, `timer-signal`, `continue-chain`,
+`child-tree`, and `cancel-abandon`) against any running Native Server while
+injecting:
+
+- periodic worker registration-token rotation (`--chaos-worker-churn`),
+- duplicate completion retries and conflicting keyed-signal probes
+  (`--chaos-duplicate-rate`),
+- optional hard `SIGKILL` container restarts (`--chaos-restart-container`,
+  `--chaos-restart-interval`).
+
+After draining, it audits every launched run (including continuation chains and
+child runs) for 100% terminal liveness, strictly contiguous `1..=N` history
+sequences, at-most-once settlement per `activity_attempt_id`, single-winner
+keyed-signal `command_id` receipts, post-cancellation survival of abandoned
+activities alongside ordinary-activity fencing, and final `/api/health` +
+`/api/ready` readiness. `tests/Unit/Support/soak_chaos_test.py` covers its Avro
+codec, history auditor, and container reference validation in the `contract`
+job of [Server Perf](../.github/workflows/server-perf.yml).
