@@ -1,6 +1,6 @@
 name: Formal model
 
-# The Lean 4 model of the protocol codec and its machine-checked proofs
+# The Lean 4 model of the protocol codec and lease fences, and its machine-checked proofs
 # (Server #1840). The build fails on any `sorry`, unproved goal or extra axiom, and the
 # checked-in conformance vectors must be exactly what the model prints. The
 # Server's conformance tests over those vectors run with the Rust suite in
@@ -60,8 +60,9 @@ jobs:
             echo "::error::the formal build has warnings or unproved declarations"
             exit 1
           fi
-          if grep -rnwE "sorry|admit|axiom" --include='*.lean' DurableWorkflow Vectors.lean DurableWorkflow.lean; then
-            echo "::error::sorry, admit and new axioms are not allowed in the formal model"
+          # The `admit` tactic is reported as `sorry` above.
+          if grep -rnE "\bsorry\b|^\s*(private\s+|protected\s+)?axiom\s" --include='*.lean' DurableWorkflow Vectors.lean DurableWorkflow.lean; then
+            echo "::error::sorry and new axioms are not allowed in the formal model"
             exit 1
           fi
       - name: Regenerate the conformance vectors
@@ -69,3 +70,5 @@ jobs:
           set -o pipefail
           lake exe vectors codec > .lake/codec-value-v1.json
           diff -u vectors/codec-value-v1.json .lake/codec-value-v1.json
+          lake exe vectors lease > .lake/lease-v1.json
+          diff -u vectors/lease-v1.json .lake/lease-v1.json

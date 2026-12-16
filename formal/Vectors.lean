@@ -1,5 +1,6 @@
 import DurableWorkflow.Codec.RoundTrip
 import DurableWorkflow.Codec.AvroJson
+import DurableWorkflow.Lease.Scenarios
 import DurableWorkflow.Codec.Json
 
 /-!
@@ -220,6 +221,57 @@ def codecVectors : String :=
   "  \"avro_json_invalid\": [\n" ++ ",\n".intercalate (jsonRefusals.map jsonRefusalEntry) ++ "\n  ]\n" ++
   "}\n"
 
+namespace LeaseVectors
+open DurableWorkflow.Lease
+
+def refusalName : Refusal → String
+  | .workerNotRegistered => "worker_not_registered"
+  | .taskNotFound => "task_not_found"
+  | .taskNotReady => "task_not_ready"
+  | .notProvisional => "not_provisional"
+  | .notLeased => "not_leased"
+  | .leaseExpired => "lease_expired"
+  | .ownerMismatch => "owner_mismatch"
+  | .attemptMismatch => "attempt_mismatch"
+  | .credentialMismatch => "credential_mismatch"
+  | .payloadNotAvroJson => "payload_not_avro_json"
+  | .notExpired => "not_expired"
+
+def expectation : Outcome → List String
+  | .registered _ => [field "expect" (jsonString "registered")]
+  | .delivered attempt _ => [field "expect" (jsonString "delivered"), field "attempt" (toString attempt)]
+  | .accepted => [field "expect" (jsonString "accepted")]
+  | .refused r => [field "expect" (jsonString "refused"), field "model_reason" (jsonString (refusalName r))]
+
+def stepFields : Step → List String
+  | .register w => [field "op" (jsonString "register"), field "worker" (jsonString w)]
+  | .poll w admission => [field "op" (jsonString "poll"), field "worker" (jsonString w),
+      field "admission" (if admission then "true" else "false")]
+  | .act a owner (rw, rn) attempt => [field "op" (jsonString a.name), field "owner" (jsonString owner),
+      field "registration" ("[" ++ jsonString rw ++ ", " ++ toString rn ++ "]"), field "attempt" (toString attempt)]
+  | .expireLeases => [field "op" (jsonString "expire_leases")]
+  | .repair => [field "op" (jsonString "repair")]
+
+def kindName : Kind → String
+  | .workflow => "workflow"
+  | .activity => "activity"
+
+def scenarioEntry (sc : Scenario) : String :=
+  "    {" ++ field "id" (jsonString sc.id) ++ ", " ++ field "kind" (jsonString (kindName sc.kind)) ++
+  ", \"steps\": [\n" ++
+  ",\n".intercalate (sc.outcomes.map fun (step, outcome) =>
+    "      {" ++ ", ".intercalate (stepFields step ++ expectation outcome) ++ "}") ++
+  "\n    ]}"
+
+def leaseVectors : String :=
+  "{\n" ++
+  "  " ++ field "fixture_schema" (jsonString "durable-workflow.formal-lease/v1") ++ ",\n" ++
+  "  " ++ field "generator" (jsonString "formal/Vectors.lean (lake exe vectors lease)") ++ ",\n" ++
+  "  \"scenarios\": [\n" ++ ",\n".intercalate (scenarios.map scenarioEntry) ++ "\n  ]\n" ++
+  "}\n"
+
+end LeaseVectors
+
 /-- The generator refuses to print a vector the model disagrees with. -/
 def selfCheck : Except String Unit := do
   for (id, v) in valid do
@@ -250,4 +302,5 @@ def main (args : List String) : IO UInt32 := do
   | .ok () =>
     match args with
     | ["codec"] => IO.print codecVectors; return 0
-    | _ => IO.eprintln "usage: vectors codec"; return 2
+    | ["lease"] => IO.print LeaseVectors.leaseVectors; return 0
+    | _ => IO.eprintln "usage: vectors codec|lease"; return 2

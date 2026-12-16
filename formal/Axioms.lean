@@ -1,12 +1,14 @@
 import DurableWorkflow
 
 /-!
-The proofs rest on Lean's kernel and its three standard axioms only: no
+The proofs rest on Lean's kernel and at most its three standard axioms
+(`propext`, `Classical.choice`, `Quot.sound`): no
 `sorry`, no native evaluation (`bv_decide`, `native_decide`) and no axiom of
 the model's own. The build fails if any listed theorem depends on more.
 -/
 
 open DurableWorkflow.Codec
+open DurableWorkflow.Lease
 
 /-- info: 'DurableWorkflow.Codec.decode_encode' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -59,3 +61,43 @@ open DurableWorkflow.Codec
 /-- info: 'DurableWorkflow.Codec.textBytes_bytesText' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms textBytes_bytesText
+/-- info: 'DurableWorkflow.Lease.only_holder_acts' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms only_holder_acts
+
+/-- info: 'DurableWorkflow.Lease.settles_need_admission' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms settles_need_admission
+
+/-- info: 'DurableWorkflow.Lease.refusal_changes_nothing' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms refusal_changes_nothing
+
+/-- info: 'DurableWorkflow.Lease.stale_attempt_refused' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms stale_attempt_refused
+
+/-- info: 'DurableWorkflow.Lease.expired_lease_refused' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms expired_lease_refused
+
+/-- info: 'DurableWorkflow.Lease.rotated_token_refused' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms rotated_token_refused
+
+/-- info: 'DurableWorkflow.Lease.tokensIssued_step' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms tokensIssued_step
+
+/-- info: 'DurableWorkflow.Lease.at_most_once' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms at_most_once
+
+/-- info: 'DurableWorkflow.Lease.inv_initial' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms inv_initial
+
+/-- info: 'DurableWorkflow.Lease.strict_worker_never_gets_binary' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms strict_worker_never_gets_binary
+

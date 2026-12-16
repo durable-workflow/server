@@ -71,6 +71,59 @@ limit, then the value budget, then the shape, member by member.
 - **Bytes.** Bytes map to code points 0 through 255 and back exactly
   (`textBytes_bytesText`).
 
+### Leases and fences
+
+Model: `formal/DurableWorkflow/Lease/`. It is an abstract state machine of
+how the Server hands out workflow and activity tasks and who may act on
+them. Each request is one step, as the Server serializes every lease request
+under its transition lock. It covers:
+- registration and re-registration (token rotation);
+- polls, including provisional activity delivery;
+- admit and release;
+- heartbeat;
+- complete and fail, with or without retry;
+- lease expiry and the repair loop.
+
+Proven (`Safety.lean`):
+
+- **Only the current holder acts** (`only_holder_acts`). An admit,
+  release, heartbeat, complete or fail that is not refused was made by the
+  lease's current owner, with that owner's current registration token and
+  the current attempt, before the lease expired. A visible owner name or
+  attempt is never enough. These are the facts that GHSA-jf6c and GHSA-mp5g
+  showed missing.
+- **Settling and renewing need admission** (`settles_need_admission`). A
+  provisional delivery can only be admitted or released.
+- **An attempt settles at most once** (`at_most_once`). In any sequence of
+  requests from any reachable state, no attempt of any task is settled
+  twice.
+- **Stale requests never settle or renew.**
+  - `rotated_token_refused`: after a worker registers again, a request
+    with an earlier token is refused, whatever it names.
+  - `stale_attempt_refused`: so is a request naming an attempt other than
+    the live lease's.
+  - `expired_lease_refused`: so is any request against an expired lease.
+- **Refusals change nothing** (`refusal_changes_nothing`).
+- **A strict Avro JSON worker never receives binary**
+  (`strict_worker_never_gets_binary`). It is delivered only tasks whose
+  payload Avro JSON can carry, in Avro JSON.
+
+The vectors (`formal/vectors/lease-v1.json`, printed by
+`lake exe vectors lease`) are 14 scenarios, each driving one workflow task
+or one activity task through named workers. They include:
+- another worker settling;
+- a visible owner name paired with another worker's token;
+- a wrong attempt;
+- re-registration;
+- expiry and repair;
+- a failed attempt;
+- admission and release.
+
+The model computes every step's outcome. `tests/execution/formal_leases.rs`
+performs each step over the Server's worker HTTP API and checks the
+Server's answer at every step: registered, delivered with that attempt,
+accepted, or refused.
+
 ## What the vectors check in the Server
 
 `formal/vectors/codec-value-v1.json`, printed by `lake exe vectors codec`.
@@ -112,9 +165,20 @@ The generator refuses to print a vector the model disagrees with.
 - **The value-count limit in the vectors.** It is proven, but no vector
   exercises it, because a document of 16385 values is a quarter of a
   megabyte. The Server's own tests cover it.
-- **Leases and fences.** That only the current lease holder, with the current
-  registration and attempt, can settle or renew, and that an attempt settles
-  at most once, is the second part of #1840.
+- **How faithful the lease model is.** It abstracts the Server's tables
+  into one task status per task. It does not model:
+  - run cancellation and close;
+  - cooperative cancellation, local activities and worker sessions;
+  - task delivery offers, query and update-validation tasks;
+  - the background sweeps.
+
+  The lease vectors compare outcome classes, not the Server's reason codes.
+  The vectors also caught the model being too weak: re-registration returns
+  every task the replaced process held, workflow tasks included. The model
+  now does the same.
+- **Strict Avro JSON in the vectors.** The rule is proven. The Server's own
+  test (`tests/execution/avro_json_strict_activity_workers.rs`) checks the
+  decline path, and the lease vectors do not exercise it.
 - **Replay determinism, versioning, idempotent receipts and compensation
   order** are planned follow-ons.
 

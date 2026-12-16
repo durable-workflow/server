@@ -5,3 +5,6 @@ import DurableWorkflow.Codec.AvroJson
 import DurableWorkflow.Codec.AvroJsonProofs
 import DurableWorkflow.Codec.Transcode
 import DurableWorkflow.Codec.Json
+import DurableWorkflow.Lease.Model
+import DurableWorkflow.Lease.Safety
+import DurableWorkflow.Lease.Scenarios
