@@ -25,6 +25,8 @@ macro_rules! store_methods {
 
 mod abandoned_activities;
 mod avro_json_egress;
+#[cfg(test)]
+pub(crate) use avro_json_egress::test_avro_json_text;
 mod avro_json_strict;
 mod avro_json_strict_workflow;
 mod avro_json_workflow_egress;

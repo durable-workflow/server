@@ -512,6 +512,13 @@ pub(super) fn bounded_json(body: &impl Serialize, limit: usize) -> Option<Vec<u8
 }
 
 #[cfg(test)]
+pub(crate) fn test_avro_json_text(datum: &OrderedValue) -> String {
+    let envelope = serde_json::to_value(Envelope::avro_json(datum)).unwrap();
+    assert_eq!(envelope["codec"], "avro-json");
+    serde_json::to_string(&envelope["value"]).unwrap()
+}
+
+#[cfg(test)]
 mod formal_vectors {
     use super::*;
 
