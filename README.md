@@ -202,6 +202,7 @@ generic "workflows per second" number cannot hide the workload being measured.
 - [Bounded-growth policy](docs/bounded-growth.md)
 - [Storage-pressure admission](docs/storage-admission.md)
 - [External payload storage contract](docs/contracts/external-payload-storage.md)
+- [Formal verification: what is machine-checked](docs/formal-verification.md)
 - [Helm upgrade guide](k8s/helm/durable-workflow/docs/UPGRADING.md)
 
 ## Development

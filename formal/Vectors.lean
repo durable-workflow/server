@@ -1,0 +1,142 @@
+import DurableWorkflow.Codec.RoundTrip
+import DurableWorkflow.Codec.Json
+
+/-!
+Writes the model's conformance vectors. `lake exe vectors codec` prints
+`formal/vectors/codec-value-v1.json`; CI regenerates it and compares.
+-/
+
+open DurableWorkflow.Codec
+
+def long (n : Int) : Value := .long (BitVec.ofInt 64 n)
+
+def doubles : List DoubleText := [
+  ⟨0x0000000000000000#64, "0.0"⟩,
+  ⟨0x8000000000000000#64, "-0.0"⟩,
+  ⟨0x401C000000000000#64, "7.0"⟩,
+  ⟨0x3FE0000000000000#64, "0.5"⟩,
+  ⟨0x4004000000000000#64, "2.5"⟩,
+  ⟨0x3FB999999999999A#64, "0.1"⟩,
+  ⟨0x7FEFFFFFFFFFFFFF#64, "1.7976931348623157e308"⟩,
+  ⟨0x0000000000000001#64, "5e-324"⟩,
+  ⟨0x4340000000000000#64, "9007199254740992.0"⟩
+]
+
+def nested : Nat → Value
+  | 0 => .null
+  | n + 1 => .array [nested n]
+
+def valid : List (String × Value) := [
+  ("null", .null),
+  ("true", .boolean true),
+  ("false", .boolean false),
+  ("long-zero", long 0),
+  ("long-one", long 1),
+  ("long-minus-one", long (-1)),
+  ("long-63", long 63),
+  ("long-64", long 64),
+  ("long-minus-64", long (-64)),
+  ("long-minus-65", long (-65)),
+  ("long-min", long (-(2 ^ 63))),
+  ("long-max", long (2 ^ 63 - 1)),
+  ("long-2-to-53", long (2 ^ 53)),
+  ("long-above-2-to-53", long (2 ^ 53 + 1)),
+  ("long-below-minus-2-to-53", long (-(2 ^ 53) - 1))] ++
+  (doubles.map fun d => ("double-" ++ d.text, Value.double d.bits)) ++ [
+  ("bytes-empty", .bytes []),
+  ("bytes-octets", .bytes [0, 1, 0x7F, 0x80, 0xFF]),
+  ("string-empty", .string ""),
+  ("string-latin", .string "héllo"),
+  ("string-cjk-and-separator", .string "日本語 λ  "),
+  ("string-astral", .string "😀"),
+  ("string-escapes", .string "\"\\\n\t\u0001"),
+  ("array-empty", .array []),
+  ("array-nested", .array [.null, .array [.boolean true, long 3]]),
+  ("map-empty", .map []),
+  ("map-member-order-kept", .map [("b", long 1), ("a", long 2)]),
+  ("map-nested", .map [("x", .map [("y", .array [long 1, .double 0x4004000000000000#64])])]),
+  ("map-unicode-keys", .map [("é", .null), ("e", .null), ("😀", .bytes [])]),
+  ("depth-32", nested 32)
+]
+
+def header : List UInt8 := marker ++ fingerprint
+
+/-- Frames the model refuses, with the reason. -/
+def invalid : List (String × String × List UInt8) := [
+  ("empty", "framing", []),
+  ("missing-marker", "framing", fingerprint ++ write .null),
+  ("wrong-fingerprint", "framing", marker ++ [0xE2, 0xA3, 0x3D, 0xFF, 0x55, 0x80, 0x22, 0x36] ++ write .null),
+  ("header-only", "truncated", header),
+  ("trailing-byte", "trailing", encode .null ++ [0]),
+  ("truncated-long", "truncated", header ++ writeLong 2 ++ (writeLong (BitVec.ofInt 64 (2 ^ 40))).dropLast),
+  ("union-index-8", "datum", header ++ writeLong 8),
+  ("union-index-negative", "datum", header ++ writeLong (BitVec.ofInt 64 (-1))),
+  ("boolean-byte-2", "datum", header ++ writeLong 1 ++ [2]),
+  ("double-nan", "non_finite", header ++ writeLong 3 ++ writeFixed64 0x7FF8000000000000#64),
+  ("double-infinity", "non_finite", header ++ writeLong 3 ++ writeFixed64 0x7FF0000000000000#64),
+  ("double-truncated", "truncated", header ++ writeLong 3 ++ [0, 0, 0]),
+  ("string-invalid-utf8", "datum", header ++ writeLong 5 ++ writeBytes [0xC3, 0x28]),
+  ("string-overlong-utf8", "datum", header ++ writeLong 5 ++ writeBytes [0xC0, 0xAF]),
+  ("string-surrogate-utf8", "datum", header ++ writeLong 5 ++ writeBytes [0xED, 0xA0, 0x80]),
+  ("bytes-length-past-end", "truncated", header ++ writeLong 4 ++ writeCount 5 ++ [1, 2]),
+  ("bytes-length-negative", "datum", header ++ writeLong 4 ++ writeLong (BitVec.ofInt 64 (-1))),
+  ("array-unterminated", "truncated", header ++ writeLong 6 ++ writeCount 1 ++ write .null),
+  ("map-key-invalid-utf8", "datum", header ++ writeLong 7 ++ writeCount 1 ++ writeBytes [0xFF] ++ write .null ++ writeLong 0),
+  ("varint-eleven-bytes", "datum", header ++ writeLong 2 ++ List.replicate 10 0x80 ++ [0x00])
+]
+
+/-- Frames both readers accept that the writer would not produce: each
+reads as a value whose frame is the canonical form. -/
+def noncanonical : List (String × List UInt8) := [
+  ("varint-redundant-continuation", header ++ [0x80, 0x00]),
+  ("varint-above-64-bits", header ++ writeLong 2 ++ List.replicate 9 0xFF ++ [0x7F]),
+  ("array-two-blocks", header ++ writeLong 6 ++ writeCount 1 ++ write (long 1) ++ writeCount 1 ++ write (long 2) ++ writeLong 0),
+  ("map-repeated-key", header ++ writeLong 7 ++ writeCount 3 ++ writeBytes (stringBytes "a") ++ write (long 1) ++
+    writeBytes (stringBytes "b") ++ write (long 2) ++ writeBytes (stringBytes "a") ++ write (long 3) ++ writeLong 0)
+]
+
+def field (name value : String) : String := jsonString name ++ ": " ++ value
+
+def validEntry (entry : String × Value) : String :=
+  "    {" ++ ", ".intercalate [field "id" (jsonString entry.1),
+    field "avro_json" (jsonString (avroJson doubles entry.2)),
+    field "wire_base64" (jsonString (base64 (encode entry.2)))] ++ "}"
+
+def invalidEntry (entry : String × String × List UInt8) : String :=
+  "    {" ++ ", ".intercalate [field "id" (jsonString entry.1), field "reason" (jsonString entry.2.1),
+    field "wire_base64" (jsonString (base64 entry.2.2))] ++ "}"
+
+def noncanonicalEntry (entry : String × List UInt8) : String :=
+  "    {" ++ ", ".intercalate [field "id" (jsonString entry.1), field "wire_base64" (jsonString (base64 entry.2)),
+    field "canonical_base64" (jsonString (((decode entry.2).map encode).map base64 |>.getD ""))] ++ "}"
+
+def codecVectors : String :=
+  "{\n" ++
+  "  " ++ field "fixture_schema" (jsonString "durable-workflow.formal-codec-value/v1") ++ ",\n" ++
+  "  " ++ field "generator" (jsonString "formal/Vectors.lean (lake exe vectors codec)") ++ ",\n" ++
+  "  " ++ field "protocol" "{\"codec\": \"avro\", \"fingerprint\": \"e2a33dff55802237\"}" ++ ",\n" ++
+  "  \"valid\": [\n" ++ ",\n".intercalate (valid.map validEntry) ++ "\n  ],\n" ++
+  "  \"invalid\": [\n" ++ ",\n".intercalate (invalid.map invalidEntry) ++ "\n  ],\n" ++
+  "  \"noncanonical\": [\n" ++ ",\n".intercalate (noncanonical.map noncanonicalEntry) ++ "\n  ]\n" ++
+  "}\n"
+
+/-- The generator refuses to print a vector the model disagrees with. -/
+def selfCheck : Except String Unit := do
+  for (id, v) in valid do
+    match decode (encode v) with
+    | some decoded => if encode decoded != encode v then throw s!"{id}: model round trip differs"
+    | none => throw s!"{id}: model refuses its own frame"
+  for (id, _, frame) in invalid do
+    if (decode frame).isSome then throw s!"{id}: model accepts a refusal vector"
+  for (id, frame) in noncanonical do
+    match decode frame with
+    | some v => if encode v == frame then throw s!"{id}: frame is already canonical"
+    | none => throw s!"{id}: model refuses a noncanonical vector"
+
+def main (args : List String) : IO UInt32 := do
+  match selfCheck with
+  | .error message => IO.eprintln message; return 1
+  | .ok () =>
+    match args with
+    | ["codec"] => IO.print codecVectors; return 0
+    | _ => IO.eprintln "usage: vectors codec"; return 2

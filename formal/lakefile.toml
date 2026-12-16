@@ -1,0 +1,10 @@
+name = "durable-workflow-formal"
+version = "0.1.0"
+defaultTargets = ["DurableWorkflow", "vectors"]
+
+[[lean_lib]]
+name = "DurableWorkflow"
+
+[[lean_exe]]
+name = "vectors"
+root = "Vectors"

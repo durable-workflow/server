@@ -1,0 +1,68 @@
+name: Formal model
+
+# The Lean 4 model of the protocol codec and its machine-checked proofs
+# (Server #1840). The build fails on any `sorry` or unproved goal, and the
+# checked-in conformance vectors must be exactly what the model prints. The
+# Server's conformance tests over those vectors run with the Rust suite in
+# shared-server-fixtures.yml.
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/formal.yml
+      - formal/**
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/formal.yml
+      - formal/**
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: formal-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  ELAN_VERSION: v4.5.0
+  ELAN_SHA256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+
+jobs:
+  proofs:
+    name: Lean proofs and vectors
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: formal
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install elan
+        run: |
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/elan.tar.gz" \
+            "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${ELAN_SHA256}  $RUNNER_TEMP/elan.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/elan.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/elan-init" -y --default-toolchain none --no-modify-path
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Check the proofs
+        run: |
+          lake build 2>&1 | tee "$RUNNER_TEMP/build.log"
+          # Lean reports `sorry` as a warning; nothing unproved may land.
+          if grep -Ei "declaration uses 'sorry'|warning" "$RUNNER_TEMP/build.log"; then
+            echo "::error::the formal build has warnings or unproved declarations"
+            exit 1
+          fi
+          if grep -rnwE "sorry|admit|axiom" --include='*.lean' DurableWorkflow Vectors.lean DurableWorkflow.lean; then
+            echo "::error::sorry, admit and new axioms are not allowed in the formal model"
+            exit 1
+          fi
+      - name: Regenerate the conformance vectors
+        run: |
+          lake exe vectors codec > "$RUNNER_TEMP/codec-value-v1.json"
+          diff -u vectors/codec-value-v1.json "$RUNNER_TEMP/codec-value-v1.json"

@@ -42,6 +42,8 @@ on:
       - upgrade/**
       - vendor/**
       - examples/**
+      # The Lean model's conformance vectors (Server #1840).
+      - formal/vectors/**
       - tests/*.rs
       - tests/execution/**
       - tests/Fixtures/ActivityMetadataProjection/**
