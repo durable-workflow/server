@@ -14,8 +14,9 @@
 //! Native delivers activity and timer members. Scoped waits and children
 //! remain refused at completion, and a scope that holds one (only possible in
 //! history written by PHP before a takeover) is refused explicitly with
-//! `cancellation_scope_delivery_unavailable`, as are parallel and selection
-//! boundaries below the next sequence.
+//! `cancellation_scope_delivery_unavailable`, as are selection boundaries
+//! below the next sequence. A parallel boundary below it is checked as PHP's
+//! `parallelEligibility` does (Server #1808).
 use super::store::{capabilities, id, now};
 use super::transaction::Transaction;
 use super::{RuntimeError, refuse};
@@ -1030,7 +1031,8 @@ fn call_boundary(events: &[Event], next: i64, request: &Event, boundary: &Bounda
     }
     match boundary.kind.as_str() {
         "parallel" if boundary.sequence == next => return None,
-        "parallel" | "selection_handle" => return Some("cancellation_scope_delivery_unavailable"),
+        "parallel" => return parallel_eligibility(events, boundary.sequence, boundary.span, request.sequence),
+        "selection_handle" => return Some("cancellation_scope_delivery_unavailable"),
         _ => {}
     }
     let typed: Vec<&Event> = events
@@ -1041,6 +1043,54 @@ fn call_boundary(events: &[Event], next: i64, request: &Event, boundary: &Bounda
         return Some("cancellation_delivery_shape_mismatch");
     }
     resolved_before(events, boundary.sequence, request.sequence).then_some("cancellation_delivery_not_eligible")
+}
+
+/// `ParallelChildGroup::metadataPathForSequence`: the group path recorded
+/// on the operation at `sequence`.
+fn group_path(events: &[Event], sequence: i64) -> Vec<Value> {
+    events.iter()
+        .filter(|event| STEP_EVENTS.contains(&event.kind.as_str()) && event.payload["sequence"] == sequence)
+        .find_map(|event| event.payload["parallel_group_path"].as_array().cloned())
+        .unwrap_or_default()
+}
+
+/// `CooperativeCancellationDelivery::parallelEligibility` (Server #1808):
+/// every member of the group at `sequence` with `span` members belongs to
+/// it at its index; the group is not eligible when a member failed, was
+/// cancelled or timed out, or its selection resolved, before the request,
+/// or when every member resolved before it.
+fn parallel_eligibility(events: &[Event], sequence: i64, span: i64, request_sequence: i64) -> Option<&'static str> {
+    let path = group_path(events, sequence);
+    let Some(index) = path.iter().position(|group| {
+        group["parallel_group_base_sequence"].as_i64() == Some(sequence) && group["parallel_group_size"].as_i64() == Some(span)
+    }) else {
+        return Some("cancellation_delivery_shape_mismatch");
+    };
+    let group = &path[index];
+    let mut all_resolved = true;
+    for offset in 0..span {
+        let member = sequence + offset;
+        let member_path = group_path(events, member);
+        let Some(at) = member_path.get(index) else {
+            return Some("cancellation_delivery_shape_mismatch");
+        };
+        if at["parallel_group_id"] != group["parallel_group_id"] || at["parallel_group_index"].as_i64() != Some(offset) {
+            return Some("cancellation_delivery_shape_mismatch");
+        }
+        all_resolved &= resolved_before(events, member, request_sequence);
+        if events.iter().any(|event| {
+            event.sequence < request_sequence
+                && event.payload["sequence"] == member
+                && matches!(event.kind.as_str(), "ActivityFailed" | "ActivityCancelled" | "ActivityTimedOut"
+                    | "ChildRunFailed" | "ChildRunCancelled" | "ChildRunTerminated")
+        }) {
+            return Some("cancellation_delivery_not_eligible");
+        }
+    }
+    let selected = events.iter().any(|event| {
+        event.sequence < request_sequence && event.kind == "SelectionResolved" && event.payload["selection_group_id"] == group["parallel_group_id"]
+    });
+    (selected || all_resolved).then_some("cancellation_delivery_not_eligible")
 }
 
 fn resolved_before(events: &[Event], sequence: i64, request_sequence: i64) -> bool {
