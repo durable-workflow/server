@@ -1055,3 +1055,502 @@ async fn random_receipt_traces_match_the_model_and_invariants() {
         database.remove().await;
     }
 }
+
+// ===========================================================================
+// 3. Lean Versioning (staged workflow patches) reference model vs live Server
+// ===========================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PatchState {
+    Unready,
+    Inactive,
+    Active,
+}
+
+#[derive(Clone, Debug)]
+enum VersioningOp {
+    Register { worker: usize, declared: Vec<String> },
+    Retire { worker: usize },
+    Stage { patch: String },
+    Activate { patch: String },
+    Poll { worker: usize },
+    Record { worker: usize, patch: String, version: i64 },
+    Finish { worker: usize },
+}
+
+struct VersioningModel {
+    workers: BTreeMap<usize, Vec<String>>,
+    rollout: BTreeMap<String, bool>,
+    /// Current lease holder of the task (cleared on self-re-register or turn completion).
+    holder: Option<usize>,
+    /// Open workflow turn's frozen patch states (retained across lease release until turn completes).
+    open_turn: Option<BTreeMap<String, PatchState>>,
+    markers: Vec<(String, i64)>,
+}
+
+impl VersioningModel {
+    fn new() -> Self {
+        Self {
+            workers: BTreeMap::new(),
+            rollout: BTreeMap::new(),
+            holder: None,
+            open_turn: None,
+            markers: Vec::new(),
+        }
+    }
+
+    fn declares(&self, worker: usize, patch: &str) -> bool {
+        self.workers
+            .get(&worker)
+            .is_some_and(|ids| ids.iter().any(|id| id == patch))
+    }
+
+    fn ready(&self, patch: &str) -> bool {
+        !self.workers.is_empty()
+            && self
+                .workers
+                .values()
+                .all(|ids| ids.iter().any(|id| id == patch))
+    }
+
+    fn patch_state(&self, patch: &str) -> Option<PatchState> {
+        self.rollout.get(patch).map(|&active| {
+            if !self.ready(patch) {
+                PatchState::Unready
+            } else if active {
+                PatchState::Active
+            } else {
+                PatchState::Inactive
+            }
+        })
+    }
+
+    fn snapshot_patch_states(&self) -> BTreeMap<String, PatchState> {
+        self.rollout
+            .keys()
+            .filter_map(|p| self.patch_state(p).map(|st| (p.clone(), st)))
+            .collect()
+    }
+
+    fn replayable(&self, worker: usize) -> bool {
+        let committed_ok = self.markers.iter().all(|(p, _)| self.declares(worker, p));
+        let open_turn_ok = self.open_turn.as_ref().is_none_or(|frozen| {
+            frozen
+                .iter()
+                .all(|(p, st)| *st == PatchState::Unready || self.declares(worker, p))
+        });
+        committed_ok && open_turn_ok
+    }
+
+    fn marker_version(
+        current: Option<PatchState>,
+        frozen: Option<PatchState>,
+    ) -> Result<Option<i64>, &'static str> {
+        match (current, frozen) {
+            (None, None) => Ok(None),
+            (Some(PatchState::Unready), _) => Err("unready"),
+            (Some(PatchState::Inactive), Some(PatchState::Inactive))
+            | (Some(PatchState::Active), Some(PatchState::Inactive)) => Ok(Some(-1)),
+            (Some(PatchState::Active), Some(PatchState::Active)) => Ok(Some(1)),
+            _ => Err("unready"),
+        }
+    }
+
+    fn step(&mut self, op: &VersioningOp) -> &'static str {
+        match op {
+            VersioningOp::Register { worker, declared } => {
+                if self.holder == Some(*worker) {
+                    self.holder = None;
+                }
+                self.workers.insert(*worker, declared.clone());
+                "ok"
+            }
+            VersioningOp::Retire { worker } => {
+                self.workers.remove(worker);
+                "ok"
+            }
+            VersioningOp::Stage { patch } => {
+                if self.rollout.contains_key(patch) {
+                    "already_staged"
+                } else {
+                    self.rollout.insert(patch.clone(), false);
+                    "ok"
+                }
+            }
+            VersioningOp::Activate { patch } => match self.rollout.get(patch).copied() {
+                None => "not_staged",
+                Some(true) => "already_active",
+                Some(false) => {
+                    if self.ready(patch) {
+                        self.rollout.insert(patch.clone(), true);
+                        "ok"
+                    } else {
+                        "unready"
+                    }
+                }
+            },
+            VersioningOp::Poll { worker } => {
+                // When a live worker polls, the Server first sweeps stale
+                // leases back to ready, keeping any open turn's frozen patch
+                // states until that turn completes.
+                if !self.workers.contains_key(worker) {
+                    return "none";
+                }
+                if self.holder.is_some_and(|h| !self.workers.contains_key(&h)) {
+                    self.holder = None;
+                }
+                if self.holder.is_some() || !self.replayable(*worker) {
+                    "none"
+                } else {
+                    self.holder = Some(*worker);
+                    if self.open_turn.is_none() {
+                        self.open_turn = Some(self.snapshot_patch_states());
+                    }
+                    "delivered"
+                }
+            }
+            VersioningOp::Record {
+                worker,
+                patch,
+                version,
+            } => {
+                let Some(holder) = self.holder else {
+                    return "not_holder";
+                };
+                if holder != *worker {
+                    return "not_holder";
+                }
+                if !self.workers.contains_key(worker) {
+                    return "stale_worker";
+                }
+                if self.markers.iter().any(|(p, _)| p == patch) {
+                    return "already_recorded";
+                }
+                let frozen = self.open_turn.clone().unwrap_or_default();
+                match Self::marker_version(self.patch_state(patch), frozen.get(patch).copied()) {
+                    Err(e) => e,
+                    Ok(None) => {
+                        self.holder = None;
+                        self.open_turn = None;
+                        "ok"
+                    }
+                    Ok(Some(v)) => {
+                        if v == *version {
+                            self.holder = None;
+                            self.open_turn = None;
+                            self.markers.push((patch.clone(), v));
+                            "ok"
+                        } else {
+                            "marker_mismatch"
+                        }
+                    }
+                }
+            }
+            VersioningOp::Finish { worker } => {
+                if self.holder == Some(*worker) {
+                    if !self.workers.contains_key(worker) {
+                        "stale_worker"
+                    } else {
+                        self.holder = None;
+                        self.open_turn = None;
+                        "ok"
+                    }
+                } else {
+                    "not_holder"
+                }
+            }
+        }
+    }
+}
+
+/// Drives randomized staged-patch rollout traces (`register`, `retire`, `stage`,
+/// `activate`, `poll`, `record`, `finish`) against the real HTTP Server and
+/// asserts exact agreement with `formal/DurableWorkflow/Versioning/Model.lean`
+/// plus all safety invariants (`activation_needs_ready`, `delivered_replayable`,
+/// `new_path_needs_everyone`, `markers_unique`, contiguous history).
+#[tokio::test]
+async fn random_versioning_traces_match_the_model_and_invariants() {
+    let s = seed(0x3003);
+    let mut rng = Rng::new(s);
+    let total = cases(10);
+    let patches = ["p1", "p2", "p3"];
+    let workers = ["ver-w0", "ver-w1", "ver-w2"];
+    const VER_PROTOCOL: &str = "1.24";
+    const LONG_AGO: &str = "'2020-01-02 03:04:05.000000'";
+
+    for case in 0..total {
+        let database = TestDatabase::new().await;
+        let runtime = database.open().await.unwrap().with_workflow_turn_negotiation();
+        let app = router(runtime.clone());
+        let queue = format!("prop-ver-q-{case}");
+        let workflow_id = format!("prop-ver-wf-{case}");
+
+        let (status, started) = request(
+            &app,
+            "POST",
+            "/api/workflows",
+            json!({
+                "workflow_id": workflow_id,
+                "workflow_type": "echo",
+                "task_queue": queue,
+                "input": envelope(Payload::Array(vec![]))
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "seed={s} case={case}: {started}");
+        let run_id = started["run_id"].as_str().unwrap().to_owned();
+
+        let mut model = VersioningModel::new();
+        let mut last_task: Option<Value> = None;
+        let mut trace = Vec::new();
+        let steps = 18 + rng.usize(10);
+
+        for step_idx in 0..steps {
+            let pick = rng.usize(100);
+            let op = if step_idx == 0 || pick < 20 {
+                let worker = rng.usize(workers.len());
+                let mut declared = Vec::new();
+                for p in &patches {
+                    if rng.usize(100) < 65 {
+                        declared.push((*p).to_owned());
+                    }
+                }
+                VersioningOp::Register { worker, declared }
+            } else if pick < 30 {
+                VersioningOp::Retire {
+                    worker: rng.usize(workers.len()),
+                }
+            } else if pick < 44 {
+                VersioningOp::Stage {
+                    patch: patches[rng.usize(patches.len())].to_owned(),
+                }
+            } else if pick < 58 {
+                VersioningOp::Activate {
+                    patch: patches[rng.usize(patches.len())].to_owned(),
+                }
+            } else if pick < 74 || last_task.is_none() {
+                VersioningOp::Poll {
+                    worker: rng.usize(workers.len()),
+                }
+            } else if pick < 92 {
+                let worker = if let Some(h) = model.holder {
+                    if rng.usize(100) < 80 {
+                        h
+                    } else {
+                        rng.usize(workers.len())
+                    }
+                } else {
+                    rng.usize(workers.len())
+                };
+                let patch = patches[rng.usize(patches.len())].to_owned();
+                let version = if rng.usize(2) == 0 { 1 } else { -1 };
+                VersioningOp::Record {
+                    worker,
+                    patch,
+                    version,
+                }
+            } else {
+                let worker = model.holder.unwrap_or_else(|| rng.usize(workers.len()));
+                VersioningOp::Finish { worker }
+            };
+            trace.push(op.clone());
+
+            let ready_before = match &op {
+                VersioningOp::Activate { patch } | VersioningOp::Record { patch, .. } => {
+                    model.ready(patch)
+                }
+                _ => false,
+            };
+            let replayable_before = match &op {
+                VersioningOp::Poll { worker } => model.replayable(*worker),
+                _ => false,
+            };
+            let expected = model.step(&op);
+            let ctx = format!("seed={s} case={case} step={step_idx} op={op:?}");
+
+            let actual = match &op {
+                VersioningOp::Register { worker, declared } => {
+                    let body = json!({
+                        "worker_id": workers[*worker],
+                        "task_queue": queue,
+                        "runtime": "python",
+                        "supported_workflow_types": ["echo"],
+                        "supported_activity_types": [],
+                        "capability_manifest": {
+                            "local_activities": {"supported": false, "minimum_protocol_version": "1.18"},
+                            "worker_sessions": {"supported": false, "minimum_protocol_version": "1.18"},
+                            "sticky_execution": {"supported": false, "minimum_protocol_version": "1.18"},
+                            "workflow_task_turns": {"supported": true, "minimum_protocol_version": "1.24"},
+                            "staged_workflow_patches": {"supported": true, "minimum_protocol_version": "1.24"},
+                        },
+                        "supported_patch_ids": declared
+                    });
+                    let (st, ans) = request_protocol(&app, "POST", "/api/worker/register", body, PROTOCOL).await;
+                    assert!(st.is_success(), "{ctx}: {st} {ans}");
+                    "ok"
+                }
+                VersioningOp::Retire { worker } => {
+                    database
+                        .execute(sqlx::AssertSqlSafe(format!(
+                            "UPDATE workflow_worker_registrations SET last_heartbeat_at={LONG_AGO} WHERE worker_id='{}'",
+                            workers[*worker]
+                        )))
+                        .await;
+                    "ok"
+                }
+                VersioningOp::Stage { patch } | VersioningOp::Activate { patch } => {
+                    let path = if matches!(op, VersioningOp::Stage { .. }) {
+                        format!("/api/task-queues/{queue}/staged-workflow-patches")
+                    } else {
+                        format!("/api/task-queues/{queue}/staged-workflow-patches/activate")
+                    };
+                    let (st, ans) = request(&app, "POST", &path, json!({"change_id": patch})).await;
+                    match (st, ans["outcome"].as_str(), ans["reason"].as_str()) {
+                        (StatusCode::OK, Some("staged" | "activated"), _) => "ok",
+                        (StatusCode::OK, Some("already_staged"), _) => "already_staged",
+                        (StatusCode::OK, Some("already_active"), _) => "already_active",
+                        (StatusCode::NOT_FOUND, _, Some("staged_workflow_patch_not_found")) => "not_staged",
+                        (StatusCode::CONFLICT, _, Some("staged_workflow_patch_unready")) => "unready",
+                        _ => panic!("{ctx}: unexpected rollout response {st} {ans}\ntrace={trace:?}"),
+                    }
+                }
+                VersioningOp::Poll { worker } => {
+                    let (st, ans) = request_protocol(
+                        &app,
+                        "POST",
+                        "/api/worker/workflow-tasks/poll",
+                        json!({"worker_id": workers[*worker], "task_queue": queue, "timeout_seconds": 0}),
+                        VER_PROTOCOL,
+                    )
+                    .await;
+                    if st == StatusCode::CONFLICT && ans["reason"] == "worker_not_registered" {
+                        "none"
+                    } else {
+                        assert_eq!(st, StatusCode::OK, "{ctx}: {ans}");
+                        if ans["task"].is_object() {
+                            assert!(replayable_before, "{ctx}: delivered task to non-replayable worker!");
+                            last_task = Some(ans["task"].clone());
+                            "delivered"
+                        } else {
+                            "none"
+                        }
+                    }
+                }
+                VersioningOp::Record {
+                    worker,
+                    patch,
+                    version,
+                } => {
+                    let task = last_task.as_ref().expect("last_task set");
+                    let commands = json!([
+                        {"type": "record_version_marker", "change_id": patch, "version": version, "min_supported": -1, "max_supported": 1},
+                        {"type": "open_signal_wait", "signal_name": "finish"}
+                    ]);
+                    let mut body = completion(task, commands);
+                    body["lease_owner"] = json!(workers[*worker]);
+                    let path = format!(
+                        "/api/worker/workflow-tasks/{}/complete",
+                        task["task_id"].as_str().unwrap()
+                    );
+                    let (st, ans) = request_protocol(&app, "POST", &path, body, VER_PROTOCOL).await;
+                    let class = match (st, ans["reason"].as_str()) {
+                        (StatusCode::OK, _) if ans["recorded"] != false => "ok",
+                        (StatusCode::OK, Some("already_completed")) if ans["recorded"] == false => "not_holder",
+                        (StatusCode::CONFLICT, Some("staged_workflow_patch_already_recorded")) => "already_recorded",
+                        (StatusCode::CONFLICT, Some("staged_workflow_patch_unready")) => "unready",
+                        (StatusCode::CONFLICT, Some("staged_workflow_patch_marker_mismatch")) => "marker_mismatch",
+                        (StatusCode::CONFLICT, Some("stale_worker_registration")) => "stale_worker",
+                        (StatusCode::CONFLICT, Some("lease_owner_mismatch" | "task_not_leased")) => "not_holder",
+                        _ => panic!("{ctx}: unexpected record response {st} {ans}\ntrace={trace:?}"),
+                    };
+                    if class == "ok" {
+                        if *version == 1 && model.rollout.contains_key(patch) {
+                            assert!(ready_before, "{ctx}: recorded version 1 while unready!");
+                        }
+                        let (wst, wans) = request(
+                            &app,
+                            "POST",
+                            &format!("/api/workflows/{workflow_id}/signal/finish"),
+                            json!({"input": envelope(Payload::Array(vec![]))}),
+                        )
+                        .await;
+                        assert!(wst.is_success(), "{ctx}: wake signal failed: {wans}");
+                    }
+                    class
+                }
+                VersioningOp::Finish { worker } => {
+                    let task = last_task.as_ref().expect("last_task set");
+                    let commands = json!([{"type": "open_signal_wait", "signal_name": "finish"}]);
+                    let mut body = completion(task, commands);
+                    body["lease_owner"] = json!(workers[*worker]);
+                    let path = format!(
+                        "/api/worker/workflow-tasks/{}/complete",
+                        task["task_id"].as_str().unwrap()
+                    );
+                    let (st, ans) = request_protocol(&app, "POST", &path, body, VER_PROTOCOL).await;
+                    let class = match (st, ans["reason"].as_str()) {
+                        (StatusCode::OK, _) if ans["recorded"] != false => "ok",
+                        (StatusCode::OK, Some("already_completed")) if ans["recorded"] == false => "not_holder",
+                        (StatusCode::CONFLICT, Some("stale_worker_registration")) => "stale_worker",
+                        (StatusCode::CONFLICT, Some("lease_owner_mismatch" | "task_not_leased")) => "not_holder",
+                        _ => panic!("{ctx}: unexpected finish response {st} {ans}\ntrace={trace:?}"),
+                    };
+                    if class == "ok" {
+                        let (wst, wans) = request(
+                            &app,
+                            "POST",
+                            &format!("/api/workflows/{workflow_id}/signal/finish"),
+                            json!({"input": envelope(Payload::Array(vec![]))}),
+                        )
+                        .await;
+                        assert!(wst.is_success(), "{ctx}: wake signal failed: {wans}");
+                    }
+                    class
+                }
+            };
+
+            if matches!(op, VersioningOp::Activate { .. }) && actual == "ok" {
+                assert!(ready_before, "{ctx}: activated patch while not ready!");
+            }
+            assert_eq!(
+                actual, expected,
+                "{ctx}: Server returned {actual} != model {expected}\ntrace={trace:?}"
+            );
+        }
+
+        // Verify durable history contiguity and `markers_unique` directly on
+        // `dw_staged_workflow_patch_markers` (matching `Versioning/Safety.lean`).
+        assert_contiguous_history(&app, &workflow_id, &run_id, &format!("seed={s} case={case}")).await;
+        let marker_count = task_retry::rows(
+            &database,
+            "SELECT COUNT(*) FROM dw_staged_workflow_patch_markers",
+        )
+        .await;
+        let distinct_markers = task_retry::rows(
+            &database,
+            "SELECT COUNT(DISTINCT change_id) FROM dw_staged_workflow_patch_markers",
+        )
+        .await;
+        let invalid_versions = task_retry::rows(
+            &database,
+            "SELECT COUNT(*) FROM dw_staged_workflow_patch_markers WHERE version NOT IN (-1, 1)",
+        )
+        .await;
+        assert_eq!(
+            marker_count as usize,
+            model.markers.len(),
+            "seed={s} case={case}: staged marker count mismatch with model"
+        );
+        assert_eq!(
+            distinct_markers, marker_count,
+            "seed={s} case={case}: duplicate change_id in dw_staged_workflow_patch_markers"
+        );
+        assert_eq!(
+            invalid_versions, 0,
+            "seed={s} case={case}: staged marker version outside {{-1, 1}}"
+        );
+
+        runtime.close().await;
+        database.remove().await;
+    }
+}

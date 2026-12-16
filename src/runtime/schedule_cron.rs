@@ -870,6 +870,68 @@ mod tests {
         assert_eq!(php_compare("10", "5"), Ordering::Greater);
         assert_eq!(php_compare("30", "5-10"), Ordering::Less);
     }
+
+    #[test]
+    fn fuzz_cron_expressions_timezones_and_monotonic_next_after() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn pick<'a, T>(&mut self, slice: &'a [T]) -> &'a T {
+                &slice[(self.next() as usize) % slice.len()]
+            }
+        }
+        let field_tokens = [
+            "*", "?", "0", "1", "5", "15", "29", "30", "31", "59", "60", "-1",
+            "*/5", "*/0", "*/-2", "1-5", "5-1", "1,15,30", "1-10/2", "L", "15W",
+            "1W", "31W", "5L", "1#1", "5#5", "0#6", "MON-FRI", "JAN,DEC", "SUN",
+            "99999999999999999999", "€", "😀", "a/b", "", " ", "1-2-3",
+        ];
+        let aliases = [
+            "@yearly", "@annually", "@monthly", "@weekly", "@daily", "@midnight", "@hourly",
+            "@invalid", "@€",
+        ];
+        let zones = [
+            "UTC", "America/New_York", "Europe/Berlin", "Pacific/Chatham",
+            "Asia/Kathmandu", "+05:30", "-04:00", "Invalid/Zone", "€", "",
+        ];
+        let instants: [Timestamp; 5] = [
+            "2026-03-08T06:30:00Z".parse().unwrap(),
+            "2026-11-01T05:30:00Z".parse().unwrap(),
+            "2024-02-28T23:59:00Z".parse().unwrap(),
+            "2026-12-31T23:59:00Z".parse().unwrap(),
+            "2026-07-01T12:00:00Z".parse().unwrap(),
+        ];
+        let mut rng = Rng(0xc209_f00d_1234_5678);
+        for case in 0..2000 {
+            let expr = if case % 10 == 0 {
+                (*rng.pick(&aliases)).to_owned()
+            } else {
+                let parts = 3 + (rng.next() as usize % 5);
+                (0..parts)
+                    .map(|_| *rng.pick(&field_tokens))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let _ = php_is_numeric(&expr);
+            let _ = php_int(&expr);
+            let _ = php_compare(&expr, rng.pick(&field_tokens));
+            if let Ok(cron) = Cron::parse(&expr) {
+                let after = *rng.pick(&instants);
+                let zone = *rng.pick(&zones);
+                if let Ok(next) = cron.next_after(after, zone) {
+                    assert!(
+                        next > after,
+                        "cron {expr:?} in {zone:?} produced non-monotonic next={next} <= after={after}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 

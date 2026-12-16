@@ -791,4 +791,72 @@ mod tests {
             assert_eq!(int_cast(text), expected, "{text}");
         }
     }
+
+    #[test]
+    fn fuzz_php_json_decode_canonical_and_loose_eq_never_panic() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn pick<'a, T>(&mut self, slice: &'a [T]) -> &'a T {
+                &slice[(self.next() as usize) % slice.len()]
+            }
+        }
+        let frags = [
+            "{", "}", "[", "]", ":", ",", "\"a\"", "\"0\"", "\"-0\"", "\"01\"",
+            "\"\\u0000\"", "\"\\ud83d\\ude00\"", "\"\\ud800\"", "\"€\"", "\"😀\"",
+            "1", "-1", "0", "1.0", "-0.0", "1e30", "1e999", "9223372036854775808",
+            "-9223372036854775809", "true", "false", "null", " ", "\\", "\"",
+        ];
+        let mut rng = Rng(0x7068_705f_6675_7a7a);
+        for _ in 0..2000 {
+            let count = 1 + (rng.next() as usize % 16);
+            let mut raw = String::new();
+            for _ in 0..count {
+                raw.push_str(rng.pick(&frags));
+            }
+            if let Some(val) = super::decode(raw.as_bytes()) {
+                let encoded = val.encode(CANONICAL);
+                let canon = val.canonical();
+                let canon_enc = canon.encode(CANONICAL);
+                let reparsed = super::decode(canon_enc.as_bytes()).expect("canonical output must re-decode");
+                assert_eq!(reparsed.canonical().encode(CANONICAL), canon_enc, "canon drift for {raw:?} ({encoded})");
+                assert!(val.identical(&val));
+            }
+            let _ = request_body(raw.as_bytes());
+            let _ = numeric(&raw);
+            let _ = int_cast(&raw);
+        }
+        let samples = [
+            serde_json::json!(null),
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::json!(0),
+            serde_json::json!(1),
+            serde_json::json!(-1),
+            serde_json::json!(1.0),
+            serde_json::json!(1.5),
+            serde_json::json!(""),
+            serde_json::json!("0"),
+            serde_json::json!("1"),
+            serde_json::json!("01"),
+            serde_json::json!("1e0"),
+            serde_json::json!(" 1 "),
+            serde_json::json!("€"),
+            serde_json::json!("9007199254740993"),
+            serde_json::json!(9_007_199_254_740_993_i64),
+            serde_json::json!([]),
+            serde_json::json!([1, "2"]),
+            serde_json::json!({"0": "1", "1": 2}),
+        ];
+        for a in &samples {
+            for b in &samples {
+                assert_eq!(loose_eq(a, b), loose_eq(b, a), "loose_eq asymmetry: {a} vs {b}");
+            }
+        }
+    }
 }
