@@ -3199,6 +3199,7 @@ impl Runtime {
     delegate!(prepare_cancellation_scope(task_id: &str, body: Value, protocol: &str) -> Result<(axum::http::StatusCode, Value)>);
     delegate!(deliver_cancellation_scope(task_id: &str, body: Value, protocol: &str) -> Result<(axum::http::StatusCode, Value)>);
     delegate!(prepare_local_activity(task_id: &str, body: Value, protocol: &str) -> Result<(axum::http::StatusCode, Value)>);
+    delegate!(recover_local_activity(task_id: &str, body: Value, protocol: &str) -> Result<(axum::http::StatusCode, Value)>);
     delegate!(local_activity_operation(task_id: &str, attempt_id: &str, operation: super::prepared_local_attempts::Operation, body: Value, protocol: &str) -> Result<(axum::http::StatusCode, Value)>);
     /// `POST /worker/activity-tasks/{taskId}/fail`. With cause admission on,
     /// `raw` must not repeat a member, and after the ordinary validation the

@@ -358,7 +358,7 @@ pub fn router(runtime: Runtime) -> Router {
         // Native lacks the prepared local-activity role: refused as PHP
         // refuses them without it (prepared_local.rs).
         .route("/api/worker/workflow-tasks/{task_id}/local-activities/prepare", post(prepare_local_activity))
-        .route("/api/worker/workflow-tasks/{task_id}/local-activities/recover", post(prepared_local_refused))
+        .route("/api/worker/workflow-tasks/{task_id}/local-activities/recover", post(recover_local_activity))
         .route("/api/worker/workflow-tasks/{task_id}/local-activities/checkpoint", post(checkpoint_local_activities))
         .route("/api/worker/workflow-tasks/{task_id}/local-activities/checkpoint-group", post(prepared_local_group_refused))
         .route("/api/worker/workflow-tasks/{task_id}/local-activities/{attempt_id}/control", post(control_local_activity))
@@ -4110,6 +4110,17 @@ async fn prepare_local_activity(
     body: axum::body::Bytes,
 ) -> Result<(StatusCode, Json<Value>)> {
     let (status, body) = runtime.prepare_local_activity(&task_id, request_json(&body)?, request_protocol(&headers)?).await?;
+    Ok((status, Json(body)))
+}
+
+/// POST …/local-activities/recover (Server #1827).
+async fn recover_local_activity(
+    Extension(runtime): Extension<Runtime>,
+    Path(task_id): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<Value>)> {
+    let (status, body) = runtime.recover_local_activity(&task_id, request_json(&body)?, request_protocol(&headers)?).await?;
     Ok((status, Json(body)))
 }
 

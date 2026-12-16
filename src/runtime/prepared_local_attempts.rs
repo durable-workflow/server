@@ -47,6 +47,18 @@ const PREPARE_RULES: &laravel_rules::Rules = &[
     ("descriptor.cancellation_scope_id", &[Rule::Sometimes, Rule::Required, Rule::String, Rule::Max(255)]),
 ];
 
+const RECOVER_RULES: &laravel_rules::Rules = &[
+    ("lease_owner", &[Rule::Required, Rule::String, Rule::Max(255)]),
+    ("workflow_task_attempt", &[Rule::Required, Rule::Integer, Rule::Min(1)]),
+    ("sequence", &[Rule::Required, Rule::Integer, Rule::Min(1)]),
+    ("worker_attempt_id", &[Rule::Nullable, Rule::String, Rule::Max(255)]),
+    ("descriptor", &[Rule::Required, Rule::Array]),
+    ("descriptor.cancellation_scope_id", &[Rule::Sometimes, Rule::Required, Rule::String, Rule::Max(255)]),
+];
+
+/// `LocalActivityExecutor::recordInterruptedAttempt`'s failure.
+const INTERRUPTED: &str = "Local activity attempt was interrupted before a terminal event.";
+
 /// The descriptor keys `normalizeDescriptor` admits.
 const DESCRIPTOR_KEYS: &[&str] = &["type", "activity_type", "arguments", "payload_codec", "retry_policy",
     "start_to_close_timeout", "schedule_to_close_timeout", "heartbeat_timeout", "execution_mode",
@@ -239,6 +251,56 @@ fn refused_preparation(reason: &str) -> Value {
     preparation(Some(reason), None, None, false, None)
 }
 
+fn refused_recovery(reason: &str) -> Value {
+    json!({"recovered": false, "duplicate": false, "reason": reason, "claim_released": false, "created_task_ids": []})
+}
+
+/// `PortableLocalActivityPreparation::recoveryReceipt`.
+fn recovery_receipt(event_id: &str, event_type: &str, task_id: &Value, recorded_at: &Value, payload: &Value, duplicate: bool) -> Value {
+    json!({
+        "recovered": true,
+        "duplicate": duplicate,
+        "reason": null,
+        "event_id": event_id,
+        "event_type": event_type,
+        "activity_execution_id": payload["activity_execution_id"],
+        "activity_attempt_id": payload["activity_attempt_id"],
+        "workflow_task_id": task_id,
+        "recorded_at": recorded_at,
+        "callback_stop_state": "unknown",
+        "claim_released": event_type == "ActivityRetryScheduled",
+        "created_task_ids": payload["retry_task_id"].as_str().map_or(json!([]), |task| json!([task])),
+    })
+}
+
+/// `LocalActivityExecutor::timeoutKind`: the first due deadline, in Core's order.
+fn local_timeout_kind<DB: super::backend::Backend>(execution: &DB::Row, at: DateTime<Utc>) -> Result<Option<&'static str>> {
+    for (kind, field) in [("schedule_to_close", "schedule_to_close_deadline_at"), ("heartbeat", "heartbeat_deadline_at"),
+        ("start_to_close", "close_deadline_at")]
+    {
+        if DB::optional_instant(execution, field)?.is_some_and(|deadline| at >= deadline) {
+            return Ok(Some(kind));
+        }
+    }
+    Ok(None)
+}
+
+/// `LocalActivityExecutor::timeoutMessage`.
+fn local_timeout_message<DB: super::backend::Backend>(execution: &DB::Row, kind: &str) -> Result<String> {
+    let label = DB::string(execution, "activity_type")?;
+    let at = |field: &str| -> Result<String> {
+        Ok(DB::optional_instant(execution, field)?
+            .map_or_else(|| "unknown".to_owned(), |at| at.to_rfc3339_opts(SecondsFormat::Secs, false)))
+    };
+    Ok(match kind {
+        "schedule_to_close" => format!("Local activity {label} schedule-to-close deadline expired at {}.", at("schedule_to_close_deadline_at")?),
+        "heartbeat" => format!("Local activity {label} heartbeat deadline expired at {} (last heartbeat: {}).",
+            at("heartbeat_deadline_at")?,
+            DB::optional_instant(execution, "last_heartbeat_at")?.map_or_else(|| "never".to_owned(), |at| at.to_rfc3339_opts(SecondsFormat::Secs, false))),
+        _ => format!("Local activity {label} start-to-close deadline expired at {}.", at("close_deadline_at")?),
+    })
+}
+
 /// The controller's reply: the history refresh cursor, and 200 for an
 /// accepted answer, 404 for an unknown task or attempt, otherwise 409
 /// (`PreparedLocalActivityController::reply`).
@@ -383,11 +445,21 @@ store_methods! {
 
     /// POST …/local-activities/prepare.
     pub(crate) async fn prepare_local_activity(&self, task_id: &str, body: Value, protocol: &str) -> Result<(StatusCode, Value)> {
+        self.admit_local_activity(task_id, body, protocol, false).await
+    }
+
+    /// POST …/local-activities/recover.
+    pub(crate) async fn recover_local_activity(&self, task_id: &str, body: Value, protocol: &str) -> Result<(StatusCode, Value)> {
+        self.admit_local_activity(task_id, body, protocol, true).await
+    }
+
+    /// `PreparedLocalActivityController::admit` (contract 1).
+    async fn admit_local_activity(&self, task_id: &str, body: Value, protocol: &str, recover: bool) -> Result<(StatusCode, Value)> {
         if let Some(refusal) = super::prepared_local::protocol_refusal(&body, Some(protocol)) {
             return Ok(refusal);
         }
         let body = laravel_rules::normalize(&body);
-        if let Some(invalid) = validation(&body, PREPARE_RULES) {
+        if let Some(invalid) = validation(&body, if recover { RECOVER_RULES } else { PREPARE_RULES }) {
             return Ok(invalid);
         }
         let raw = &body["descriptor"];
@@ -436,8 +508,12 @@ store_methods! {
             tx.rollback().await?;
             return Ok((StatusCode::CONFLICT, super::cancellation_scopes::enveloped(json!({"reason": "stale_worker_registration"}))));
         }
-        let answer = self.prepare_in(&mut tx, &task, &claim, &owner, task_attempt, sequence, &worker_attempt_id, raw).await?;
-        if answer["prepared"] == true {
+        let answer = if recover {
+            self.recover_in(&mut tx, &task, &owner, task_attempt, sequence, raw).await?
+        } else {
+            self.prepare_in(&mut tx, &task, &claim, &owner, task_attempt, sequence, &worker_attempt_id, raw).await?
+        };
+        if answer["prepared"] == true || answer["recovered"] == true {
             tx.commit().await?;
             self.wake.notify_waiters();
         } else {
@@ -812,6 +888,281 @@ store_methods! {
     }
 
     /// The claim attempt recorded when an attempt was prepared.
+    /// Core's `recoverForContract` (contract 1): a new claim settles the
+    /// attempt its lost original claim left running, as interrupted or timed
+    /// out, and `local_recovery` on that event is the receipt. Recovery fences
+    /// publication; it does not prove the callback stopped.
+    async fn recover_in(&self, tx: &mut Transaction<'_, DB>, task: &DB::Row, owner: &str, task_attempt: i64, sequence: i64,
+        raw: &Value) -> Result<Value>
+    {
+        let refusal = |reason: &str| Ok(refused_recovery(reason));
+        let Some(descriptor) = descriptor(raw) else {
+            return refusal("invalid_local_activity_recovery");
+        };
+        if task_attempt < 1 || sequence < 1 || owner.is_empty() {
+            return refusal("invalid_local_activity_recovery");
+        }
+        let task_id = DB::string(task, "id")?;
+        let run_id = DB::string(task, "workflow_run_id")?;
+        let Some(execution_row) = Self::query("SELECT * FROM activity_executions WHERE workflow_run_id=$1 AND sequence=$2")
+            .bind(&run_id).bind(sequence).fetch_optional(&mut **tx).await?
+        else {
+            return refusal("local_activity_preparation_not_found");
+        };
+        let execution = Rows::execution::<DB>(&execution_row)?;
+        let Some(attempt_id) = execution["current_attempt_id"].as_str().map(str::to_owned) else {
+            return refusal("local_activity_preparation_not_found");
+        };
+        let attempt_row = Self::query("SELECT * FROM activity_attempts WHERE id=$1").bind(&attempt_id).fetch_optional(&mut **tx).await?;
+        let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1").bind(&run_id).fetch_optional(&mut **tx).await?;
+        let (Some(attempt_row), Some(run)) = (attempt_row, run) else {
+            return refusal("local_activity_preparation_not_found");
+        };
+        let attempt = Rows::attempt::<DB>(&attempt_row)?;
+        if attempt["activity_execution_id"] != execution["id"] {
+            return refusal("local_activity_preparation_not_found");
+        }
+        if let Some((event_id, event_type, payload, event_task, recorded_at)) =
+            Self::recovery_event(tx, &run_id, &task_id, task_attempt, owner, sequence).await?
+        {
+            let recovery = &payload["local_recovery"];
+            if recovery["version"] != 1 || recovery["descriptor_fingerprint"] != json!(descriptor.fingerprint)
+                || payload["activity_execution_id"] != execution["id"] || event_task != json!(task_id)
+                || payload["task"]["id"] != json!(task_id) || payload["task"]["lease_owner"] != json!(owner)
+                || payload["task"]["attempt_count"].as_i64() != Some(task_attempt)
+                || recovery["callback_stop_state"] != "unknown"
+            {
+                return refusal("local_activity_recovery_mismatch");
+            }
+            return Ok(recovery_receipt(&event_id, &event_type, &event_task, &recorded_at, &payload, true));
+        }
+        let at = now();
+        if DB::string(task, "task_type")? != "workflow" || DB::string(task, "status")? != "leased"
+            || DB::optional_string(task, "lease_owner")?.as_deref() != Some(owner)
+            || DB::number(task, "attempt_count")? != task_attempt
+        {
+            return refusal("workflow_claim_mismatch");
+        }
+        if DB::optional_instant(task, "lease_expires_at")?.is_none_or(|expires| at >= expires) {
+            return refusal("workflow_claim_expired");
+        }
+        let original_owner = attempt["lease_owner"].as_str().unwrap_or_default().to_owned();
+        let Some(original_attempt) = Self::started_task_attempt(tx, &run_id, &attempt).await? else {
+            return refusal("local_activity_preparation_mismatch");
+        };
+        let started = Self::original_start(tx, &run_id, &execution, &attempt, &original_owner, original_attempt).await?;
+        if started.is_none_or(|(_, started)| started["local_preparation"]["descriptor_fingerprint"] != json!(descriptor.fingerprint))
+            || execution["attempt_count"] != attempt["attempt_number"]
+        {
+            return refusal("local_activity_preparation_mismatch");
+        }
+        // Accepted cancellation fences recovery with the cancellation phases
+        // of Server #1827; until then it refuses.
+        if DB::optional_string(&run, "cancellation_request_command_id")?.is_some() {
+            return refusal("cancellation_requested");
+        }
+        if super::run_observation_store::terminal(&DB::string(&run, "status")?) {
+            return refusal("run_closed");
+        }
+        if [DB::optional_instant(&run, "execution_deadline_at")?, DB::optional_instant(&run, "run_deadline_at")?]
+            .into_iter().flatten().any(|deadline| at >= deadline)
+        {
+            return refusal("run_deadline_expired");
+        }
+        if execution["status"] != "running" || attempt["status"] != "running" {
+            return refusal("local_activity_previous_attempt_unresolved");
+        }
+        let Some(original_expiry) = DB::optional_instant(&attempt_row, "lease_expires_at")?.filter(|expires| at >= *expires) else {
+            return refusal("local_activity_previous_attempt_live");
+        };
+        let original_task_id = attempt["workflow_task_id"].as_str().unwrap_or_default().to_owned();
+        let Some(original_task) = Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(&original_task_id).fetch_optional(&mut **tx).await?
+            .filter(|row| DB::string(row, "workflow_run_id").is_ok_and(|run| run == run_id)
+                && DB::string(row, "task_type").is_ok_and(|kind| kind == "workflow"))
+        else {
+            return refusal("original_workflow_claim_not_found");
+        };
+        let original_status = DB::string(&original_task, "status")?;
+        if original_task_id == task_id {
+            if task_attempt <= original_attempt {
+                return refusal("local_activity_original_claim_not_reclaimed");
+            }
+        } else if original_status == "leased"
+            && DB::optional_instant(&original_task, "lease_expires_at")?.is_some_and(|expires| at < expires)
+        {
+            return refusal("local_activity_original_claim_live");
+        }
+        let recovery = json!({
+            "version": 1,
+            "descriptor_fingerprint": descriptor.fingerprint,
+            "workflow_task_id": task_id,
+            "workflow_task_attempt": task_attempt,
+            "lease_owner": owner,
+            "original_workflow_task_id": original_task_id,
+            "original_workflow_task_attempt": original_attempt,
+            "original_lease_owner": original_owner,
+            "original_lease_expires_at": iso(original_expiry),
+            "callback_stop_state": "unknown",
+        });
+        if original_task_id != task_id && matches!(original_status.as_str(), "ready" | "leased") {
+            Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL WHERE id=$1")
+                .bind(&original_task_id).execute(&mut **tx).await?;
+        }
+        // `recoverPortableAttempt`.
+        Self::query("UPDATE activity_attempts SET status='expired',lease_expires_at=NULL,closed_at=COALESCE(closed_at,$1) WHERE id=$2")
+            .bind(DB::bind_time(at)).bind(&attempt_id).execute(&mut **tx).await?;
+        let kind = local_timeout_kind::<DB>(&execution_row, at)?;
+        self.settle_recovered(tx, &run, &task_id, &execution_row, &attempt_id, kind, recovery, at).await?;
+        let Some((event_id, event_type, payload, event_task, recorded_at)) =
+            Self::recovery_event(tx, &run_id, &task_id, task_attempt, owner, sequence).await?
+        else {
+            return Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, "local_activity_recovery_unrecorded"));
+        };
+        Ok(recovery_receipt(&event_id, &event_type, &event_task, &recorded_at, &payload, false))
+    }
+
+    /// `recordTimeoutOutcome` for a due deadline, else
+    /// `recordInterruptedAttempt`, each with the recovery's metadata; a retry
+    /// releases the recovering claim (`finishPortableRecovery`).
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_recovered(&self, tx: &mut Transaction<'_, DB>, run: &DB::Row, task_id: &str, execution_row: &DB::Row,
+        attempt_id: &str, kind: Option<&'static str>, recovery: Value, at: DateTime<Utc>) -> Result<()>
+    {
+        let run_id = DB::string(run, "id")?;
+        let execution = Rows::execution::<DB>(execution_row)?;
+        let execution_id = DB::string(execution_row, "id")?;
+        let policy = execution["retry_policy"].clone();
+        let max = policy["max_attempts"].as_i64().unwrap_or(1);
+        let attempt = Rows::attempt::<DB>(&Self::query("SELECT * FROM activity_attempts WHERE id=$1").bind(attempt_id).fetch_one(&mut **tx).await?)?;
+        let count = attempt["attempt_number"].as_i64().unwrap_or(1).max(1);
+        let message = match kind {
+            Some(kind) => local_timeout_message::<DB>(execution_row, kind)?,
+            None => INTERRUPTED.to_owned(),
+        };
+        let exception = crate::codec::ValueCodec::new()
+            .and_then(|codec| codec.encode(&crate::codec::Value::String(message.clone())))
+            .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "local_activity_codec_unavailable"))?;
+        let failure = json!({"type": null, "class": "RuntimeException", "message": message, "code": 0});
+        let base = |row: &DB::Row| -> Result<Value> {
+            let mut payload = local_event(json!({
+                "activity_execution_id": execution_id,
+                "activity_attempt_id": attempt_id,
+                "activity_class": execution["activity_class"],
+                "activity_type": execution["activity_type"],
+                "sequence": execution["sequence"],
+                "workflow_task_id": task_id,
+                "activity": Self::local_snapshot(row)?,
+                "activity_attempt": attempt_snapshot(&attempt),
+            }));
+            payload["worker_attempt_id"] = attempt["worker_attempt_id"].clone();
+            payload["local_recovery"] = recovery.clone();
+            Ok(payload)
+        };
+        let retried = count < max && kind != Some("schedule_to_close");
+        let (event_type, payload) = if retried {
+            let backoff = policy["backoff_seconds"].as_array()
+                .and_then(|values| values.get((count - 1) as usize).or_else(|| values.last()))
+                .and_then(Value::as_i64).unwrap_or(0);
+            let available = chrono::Duration::try_seconds(backoff).and_then(|delay| at.checked_add_signed(delay))
+                .ok_or_else(|| refuse(StatusCode::CONFLICT, "invalid_stored_activity_retry_policy"))?;
+            let reason = if kind.is_some() { "timeout" } else { "cold_replay" };
+            Self::query("UPDATE activity_executions SET status='pending',exception=$1,last_heartbeat_at=NULL,close_deadline_at=NULL,heartbeat_deadline_at=NULL WHERE id=$2")
+                .bind(&exception).bind(&execution_id).execute(&mut **tx).await?;
+            let retry_payload = json!({
+                "workflow_wait_kind": "local_activity",
+                "open_wait_id": format!("local-activity:{execution_id}"),
+                "resume_source_kind": "local_activity",
+                "resume_source_id": execution_id,
+                "activity_execution_id": execution_id,
+                "activity_type": execution["activity_type"],
+                "workflow_sequence": execution["sequence"],
+                "execution_mode": "local",
+                "retry_after_attempt_id": attempt_id,
+                "retry_after_attempt": count,
+                "retry_backoff_seconds": backoff,
+                "retry_reason": reason,
+                "timeout_kind": kind,
+            });
+            let queue = DB::optional_string(run, "queue")?.unwrap_or_default();
+            let retry_task = Self::create_task(tx, &run_id, &queue, "workflow", retry_payload).await?;
+            Self::query("UPDATE workflow_tasks SET available_at=$1,ready_origin_at=$2,compatibility=$3 WHERE id=$4")
+                .bind(DB::bind_time(available)).bind(DB::bind_time(available)).bind(DB::optional_string(run, "compatibility")?.as_deref())
+                .bind(&retry_task).execute(&mut **tx).await?;
+            let row = Self::query("SELECT * FROM activity_executions WHERE id=$1").bind(&execution_id).fetch_one(&mut **tx).await?;
+            let mut payload = base(&row)?;
+            for (field, value) in [
+                ("retry_task_id", json!(retry_task)), ("retry_of_task_id", json!(task_id)),
+                ("retry_available_at", json!(super::cancellation_scopes::iso(available))), ("retry_backoff_seconds", json!(backoff)),
+                ("retry_after_attempt_id", json!(attempt_id)), ("retry_after_attempt", json!(count)), ("retry_reason", json!(reason)),
+                ("max_attempts", json!(max)), ("retry_policy", policy.clone()), ("timeout_kind", json!(kind)),
+                ("exception_type", Value::Null), ("exception_class", json!("RuntimeException")), ("message", json!(message)),
+                ("code", json!(0)), ("exception", failure.clone()),
+            ] {
+                payload[field] = value;
+            }
+            Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL WHERE id=$1")
+                .bind(task_id).execute(&mut **tx).await?;
+            ("ActivityRetryScheduled", payload)
+        } else {
+            let failure_id = id();
+            let (category, propagation, class) = match kind {
+                Some(_) => ("timeout", "timeout", "Workflow\\V2\\Exceptions\\ActivityTimeoutException"),
+                None => ("activity", "activity", "RuntimeException"),
+            };
+            tx.charge_rows(1)?;
+            Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,non_retryable,handled,exception_class,message,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'activity_execution',$3,$4,$5,FALSE,FALSE,$6,$7,'',0,'',$8,$9)")
+                .bind(&failure_id).bind(&run_id).bind(&execution_id).bind(propagation).bind(category).bind(class)
+                .bind(super::workflow_failures::stored_message(&message).as_ref())
+                .bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut **tx).await?;
+            let stored_exception = if kind.is_some() { None } else { Some(exception.as_str()) };
+            Self::query("UPDATE activity_executions SET status='failed',exception=COALESCE($1,exception),closed_at=$2,close_deadline_at=NULL,heartbeat_deadline_at=NULL WHERE id=$3")
+                .bind(stored_exception).bind(DB::bind_time(at)).bind(&execution_id).execute(&mut **tx).await?;
+            let row = Self::query("SELECT * FROM activity_executions WHERE id=$1").bind(&execution_id).fetch_one(&mut **tx).await?;
+            let mut payload = base(&row)?;
+            payload["attempt_number"] = json!(count);
+            payload["failure_id"] = json!(failure_id);
+            payload["failure_category"] = json!(category);
+            payload["message"] = json!(message);
+            payload["exception_class"] = json!(class);
+            if let Some(kind) = kind {
+                payload["timeout_kind"] = json!(kind);
+                for field in ["schedule_deadline_at", "close_deadline_at", "schedule_to_close_deadline_at", "heartbeat_deadline_at"] {
+                    payload[field] = json!(DB::optional_instant(&row, field)?.map(|at| at.to_rfc3339_opts(SecondsFormat::Secs, false)));
+                }
+                ("ActivityTimedOut", payload)
+            } else {
+                payload["non_retryable"] = json!(false);
+                payload["exception_type"] = Value::Null;
+                payload["code"] = json!(0);
+                payload["exception"] = failure.clone();
+                ("ActivityFailed", payload)
+            }
+        };
+        Self::append(tx, &run_id, event_type, payload, Some(task_id), None).await?;
+        tx.summary_changed(&run_id);
+        Ok(())
+    }
+
+    /// `findRecoveryEvent`: the event that recorded this claim's recovery of
+    /// the sequence.
+    async fn recovery_event(tx: &mut Transaction<'_, DB>, run_id: &str, task_id: &str, task_attempt: i64, owner: &str, sequence: i64)
+        -> Result<Option<(String, String, Value, Value, Value)>>
+    {
+        for row in Self::query("SELECT id,event_type,payload,workflow_task_id,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityRetryScheduled','ActivityFailed','ActivityTimedOut') ORDER BY sequence")
+            .bind(run_id).fetch_all(&mut **tx).await?
+        {
+            let payload = DB::document_row(&row, "payload")?;
+            let recovery = &payload["local_recovery"];
+            if payload["sequence"].as_i64() == Some(sequence) && recovery["workflow_task_id"] == json!(task_id)
+                && recovery["workflow_task_attempt"].as_i64() == Some(task_attempt) && recovery["lease_owner"] == json!(owner)
+            {
+                return Ok(Some((DB::string(&row, "id")?, DB::string(&row, "event_type")?, payload,
+                    json!(DB::optional_string(&row, "workflow_task_id")?), optional_iso(DB::optional_instant(&row, "recorded_at")?))));
+            }
+        }
+        Ok(None)
+    }
+
     async fn started_task_attempt(tx: &mut Transaction<'_, DB>, run_id: &str, attempt: &Value) -> Result<Option<i64>> {
         for row in Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ActivityStarted' ORDER BY sequence")
             .bind(run_id).fetch_all(&mut **tx).await?

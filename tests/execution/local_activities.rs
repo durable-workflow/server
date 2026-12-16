@@ -399,7 +399,7 @@ async fn prepared_local_routes_are_refused_without_the_prepared_role() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     let base = "/api/worker/workflow-tasks/no-such-task/local-activities";
-    let prepared = ["recover", "attempt-1/acknowledge-cancellation"];
+    let prepared = ["attempt-1/acknowledge-cancellation"];
     for route in prepared {
         let (status, body) = request_protocol(&app, "POST", &format!("{base}/{route}"), json!({"lease_owner": " worker-1 "}), "1.20").await;
         assert_eq!(status, StatusCode::CONFLICT, "{route}: {body}");
