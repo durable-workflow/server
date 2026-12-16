@@ -33,3 +33,6 @@ scripts/ci/test-source-release.mjs
 # Docker Hub tag-list API read that picks the newest release.
 scripts/conformance/distribution_identities.py
 scripts/conformance/replay-published-artifacts.sh
+# Docker Hub page and tag maintenance: manages the listing, pulls nothing.
+.github/workflows/dockerhub-maintenance.yml
+scripts/ci/dockerhub_maintenance.py
