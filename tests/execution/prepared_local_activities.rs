@@ -514,3 +514,52 @@ async fn run_cancellation_fences_the_prepared_attempt_once_and_keeps_the_claim()
     let (status, finished) = finish_task(&app, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Long(1))}])).await;
     assert_ne!(status, StatusCode::NOT_FOUND, "{finished}");
 }
+
+/// After the run's cancellation is delivered, a local activity that proves
+/// that delivery runs as cleanup: it is admitted under the request, its
+/// total timeout is the request's cleanup deadline, and control and outcome
+/// answer it normally until that deadline. A proof that names another
+/// delivery is refused, and a call without one is refused as cancelled.
+#[tokio::test]
+async fn cleanup_proving_the_delivered_request_runs_under_it() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "cleanup-worker", json!(["cooperative_cancellation", PREPARED])).await;
+    let run = start(&app, "prepared-cleanup").await;
+    let task = claim(&app, "cleanup-worker").await;
+    let (status, timer) = finish_task(&app, &task, json!([{"type":"start_timer","delay_seconds":3600}])).await;
+    assert_eq!(status, StatusCode::OK, "{timer}");
+    let (status, requested) = request(&app, "POST", "/api/workflows/prepared-cleanup/request-cancellation",
+        json!({"reason":"stop","cleanup_timeout_seconds":60})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
+    let request_id = requested["cancellation_request"]["request_id"].clone();
+    let resumed = claim(&app, "cleanup-worker").await;
+    let (status, delivered) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/deliver-cancellation", resumed["task_id"].as_str().unwrap()),
+        json!({"lease_owner":resumed["lease_owner"],"workflow_task_attempt":resumed["workflow_task_attempt"],
+            "request_id":request_id,"sequence":1,"call_kind":"timer"}), "1.20").await;
+    assert_eq!((status, delivered["delivered"].clone()), (StatusCode::OK, json!(true)), "{delivered}");
+    let delivery = text_rows(&database,
+        "SELECT id, event_type FROM workflow_history_events WHERE event_type='CooperativeCancellationDelivered'",
+        "SELECT id, event_type FROM workflow_history_events WHERE event_type='CooperativeCancellationDelivered'",
+        "SELECT id, event_type FROM workflow_history_events WHERE event_type='CooperativeCancellationDelivered'").await;
+    let delivery = delivery[0].0.clone();
+
+    let (status, plain) = prepare(&app, &resumed, 2, "plain", descriptor(json!({}))).await;
+    assert_eq!((status, plain["reason"].clone()), (StatusCode::CONFLICT, json!("cancellation_requested")), "{plain}");
+    let (status, forged) = prepare(&app, &resumed, 2, "forged",
+        descriptor(json!({"cancellation_cleanup":{"request_id":request_id,"delivery_history_event_id":"01M9ZZZZZZZZZZZZZZZZZZZZZZ"}}))).await;
+    assert_eq!((status, forged["reason"].clone()), (StatusCode::CONFLICT, json!("local_activity_cleanup_authority_mismatch")), "{forged}");
+
+    let shape = descriptor(json!({"cancellation_cleanup":{"request_id":request_id,"delivery_history_event_id":delivery}}));
+    let (status, cleanup) = prepare(&app, &resumed, 2, "cleanup", shape).await;
+    assert_eq!(status, StatusCode::OK, "{cleanup}");
+    assert_eq!(cleanup["cancellation_cleanup"]["request_id"], request_id, "{cleanup}");
+    assert_eq!(cleanup["schedule_to_close_deadline_at"], cleanup["cancellation_cleanup"]["cleanup_deadline_at"], "{cleanup}");
+    let attempt = cleanup["activity_attempt_id"].clone();
+    let (status, control) = operate(&app, &resumed, &attempt, "control", json!({"renew_lease":true})).await;
+    assert_eq!((status, control["active"].clone(), control["renewed"].clone()), (StatusCode::OK, json!(true), json!(true)), "{control}");
+    let (status, done) = operate(&app, &resumed, &attempt, "outcome", json!({"report":{"outcome":"completed","result":envelope(Payload::Long(4))}})).await;
+    assert_eq!((status, done["event_type"].clone()), (StatusCode::OK, json!("ActivityCompleted")), "{done}");
+    let types = history_types(&run_history(&app, &run["workflow_id"], &run["run_id"]).await);
+    assert!(!types.contains(&"ActivityCancelled".to_owned()), "{types:?}");
+}
