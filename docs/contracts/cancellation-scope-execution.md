@@ -51,10 +51,34 @@ needs worker protocol 1.20 and a claim from a worker that registered
 - A scoped child records the scope on `ChildWorkflowScheduled` and
   `ChildRunStarted`. Its `cancellation_policy` (default `abandon`) decides
   what the scope's cancellation does to it.
-- Signal and condition waits cannot join a scope. Local activities cannot
-  name one (`invalid_cancellation_scope_command`). A scope's shielded cleanup
-  may still record a local activity, outside the scope, including while the
-  run holds a cancellation request (Server #1821).
+- Signal and condition waits cannot join a scope. A recorded local activity
+  (`record_local_activity`) cannot name one
+  (`invalid_cancellation_scope_command`). A scope's shielded cleanup may
+  still record a local activity, outside the scope, including while the run
+  holds a cancellation request (Server #1821).
+- A prepared local activity joins a scope through the descriptor's
+  `cancellation_scope_id` when `member_kinds` lists `local_activity`. That
+  is only while Native advertises `prepared_local_activities`; until then
+  `refused_member_kinds` lists it. The scope must be recorded before the
+  member's sequence (`local_activity_scope_not_recorded`), and a scope whose
+  delivery is prepared admits no new member
+  (`operation_scope_cancellation_prepared`).
+- Once the member's scope holds a request, the member's `control` and
+  `heartbeat` routes prepare the delivery of that scope, or of
+  its outermost unshielded ancestor still undelivered, at the member's
+  sequence with `call_kind: local_activity`. They prepare on the hosting
+  claim, without renewing it, and fence the member under the scope's
+  request. The answer is 200 with `reason: cancellation_scope_requested`
+  (`cancellation_scope_deadline_expired` after the authority deadline),
+  `fenced: true`, the `cancellation_scope` snapshot and the
+  `cancellation_history_event_id`. A `wait_cancellation_completed` member
+  holds the scope's delivery
+  (`cancellation_scope_activity_stop_not_acknowledged`) until
+  `acknowledge-cancellation` names the scope's request.
+- Shielded cleanup inside a delivered scope (a timer, or a prepared local
+  activity) proves that delivery with `cancellation_cleanup` `{scope_id,
+  request_id, delivery_history_event_id}` and is not a member
+  (Server #1808).
 
 ## The `request_scope_cancellation` command
 

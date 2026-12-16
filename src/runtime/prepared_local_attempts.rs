@@ -613,11 +613,11 @@ store_methods! {
         if super::run_observation_store::terminal(&DB::string(&run, "status")?) {
             return Ok(refused_preparation("run_closed"));
         }
-        // A scope admits a local activity only as cleanup proving its
-        // delivery (Server #1808); scope membership is refused.
+        // A scoped local activity is a member of its recorded scope, or
+        // cleanup proving that scope's delivery (Server #1808).
         let operation_scope = descriptor.cancellation_scope_id.as_deref().unwrap_or(super::cancellation_scopes::ROOT);
         let scoped_proof = descriptor.cancellation_cleanup.as_ref().is_some_and(|proof| proof.get("scope_id").is_some());
-        if operation_scope != super::cancellation_scopes::ROOT && !scoped_proof {
+        if !Self::scope_recorded_before(tx, &run_id, operation_scope, sequence).await? {
             return Ok(refused_preparation("local_activity_scope_not_recorded"));
         }
         let cleanup = match &descriptor.cancellation_cleanup {
@@ -634,7 +634,7 @@ store_methods! {
                 }
             }
         };
-        if scoped_proof
+        if operation_scope != super::cancellation_scopes::ROOT
             && let Some(refusal) = Self::operation_admission_refusal(tx, &run_id, operation_scope, sequence, descriptor.cancellation_cleanup.as_ref()).await?
         {
             return Ok(refused_preparation(refusal));
@@ -1631,6 +1631,25 @@ store_methods! {
             return Ok(reply("stale_activity_attempt", &rows));
         }
         let at = now();
+        // An accepted scope fence stands, whatever request or claim came
+        // later. Reading it renews nothing.
+        if rows.execution["status"] == "cancelled" && rows.attempt["status"] == "cancelled" {
+            let fence = Self::query("SELECT id,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ActivityCancelled' ORDER BY sequence")
+                .bind(&run_id).fetch_all(&mut **tx).await?.into_iter()
+                .map(|row| -> Result<(String, Value)> { Ok((DB::string(&row, "id")?, DB::document_row(&row, "payload")?)) })
+                .collect::<Result<Vec<_>>>()?.into_iter()
+                .find(|(_, payload)| payload["activity_attempt_id"] == json!(attempt_id));
+            if let Some((event_id, payload)) = fence.filter(|(_, payload)| payload.get("cancellation_scope").is_some()) {
+                let metadata = payload["cancellation_scope"].clone();
+                let expired = metadata["authority_deadline_at"].as_str().and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+                    .is_none_or(|deadline| at >= deadline.with_timezone(&Utc));
+                let mut fenced = reply(if expired { "cancellation_scope_deadline_expired" } else { "cancellation_scope_requested" }, &rows);
+                fenced["cancellation_scope"] = metadata;
+                fenced["fenced"] = json!(true);
+                fenced["cancellation_history_event_id"] = json!(event_id);
+                return Ok(fenced);
+            }
+        }
         // Cleanup admitted under the run's request runs until its deadline;
         // anything else fences at once.
         let cancelling = DB::optional_string(&run, "cancellation_request_command_id")?.is_some();
@@ -1639,6 +1658,34 @@ store_methods! {
         } else {
             None
         };
+        // A member of a requested scope is fenced by its scope's request.
+        let options = &rows.execution["activity_options"];
+        let scope_id = options["cancellation_scope_id"].as_str().unwrap_or(super::cancellation_scopes::ROOT).to_owned();
+        if scope_id != super::cancellation_scopes::ROOT && options.get("cancellation_cleanup").is_none() {
+            let task_id = DB::string(&task, "id")?;
+            let held = DB::string(&task, "task_type")? == "workflow" && DB::string(&task, "status")? == "leased"
+                && DB::optional_string(&task, "lease_owner")?.as_deref() == Some(owner) && DB::number(&task, "attempt_count")? == task_attempt;
+            let live = DB::optional_instant(&task, "lease_expires_at")?.is_some_and(|expires| at < expires)
+                && DB::optional_instant(&attempt_row, "lease_expires_at")?.is_some_and(|expires| at < expires);
+            let sequence = DB::number(&execution_row, "sequence")?;
+            let execution_id = DB::string(&execution_row, "id")?;
+            if Self::scope_recorded_before(tx, &run_id, &scope_id, sequence).await? {
+                let requested = Self::scope_requested(tx, &run_id, &scope_id).await?;
+                if requested {
+                    if !held {
+                        return Ok(reply("workflow_claim_mismatch", &rows));
+                    }
+                    if !live {
+                        return Ok(reply("workflow_claim_expired", &rows));
+                    }
+                    return match self.local_scope_control(tx, &task_id, &run_id, owner, task_attempt, &execution_id, sequence, &scope_id).await? {
+                        Some(Ok(())) => Box::pin(self.observe(tx, attempt_id, owner, task_attempt, renew, heartbeat)).await,
+                        Some(Err(reason)) => Ok(reply(reason, &rows)),
+                        None => Ok(reply("cancellation_scope_request_history_invalid", &rows)),
+                    };
+                }
+            }
+        }
         if cancelling && (run_cleanup.is_none()
             || DB::optional_instant(&run, "cancellation_deadline_at")?.is_none_or(|deadline| at >= deadline))
         {

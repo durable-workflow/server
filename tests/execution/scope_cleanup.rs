@@ -124,10 +124,10 @@ async fn a_delivered_scope_admits_prepared_local_cleanup_under_the_run_request()
     let descriptor = |cleanup: Value| json!({"type": "record_local_activity", "activity_type": "greet",
         "arguments": envelope(Payload::Long(3)), "cancellation_scope_id": scope, "cancellation_cleanup": cleanup});
 
-    // A scope member that is not cleanup is still refused.
+    // A new member of the delivered scope that is not cleanup is refused.
     let (status, member) = prepare(json!({"type": "record_local_activity", "activity_type": "greet",
         "arguments": envelope(Payload::Long(3)), "cancellation_scope_id": scope})).await;
-    assert_eq!((status, member["reason"].clone()), (StatusCode::CONFLICT, json!("local_activity_scope_not_recorded")), "{member}");
+    assert_eq!((status, member["reason"].clone()), (StatusCode::CONFLICT, json!("operation_scope_cancellation_prepared")), "{member}");
     let mut forged = proof.clone();
     forged["request_id"] = json!("another-request");
     let (status, refused) = prepare(descriptor(forged)).await;
