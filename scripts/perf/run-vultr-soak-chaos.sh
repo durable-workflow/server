@@ -237,7 +237,8 @@ api() {
 }
 
 http_status() {
-  api "$1" "$2" --no-fail-with-body --max-time 15 --output /dev/null --write-out '%{http_code}' || echo 000
+  local method="$1" path="$2"
+  api "$method" "$path" --no-fail-with-body --max-time 15 --output /dev/null --write-out '%{http_code}' || echo 000
 }
 
 list_soak_instances() {

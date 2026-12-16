@@ -59,7 +59,7 @@ ALL_SHAPES = (
 )
 
 CONTAINER_REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
-MEMORY_VALUE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?i?B)", re.IGNORECASE)
+MEMORY_VALUE = re.compile(r"(\d+(?:\.\d+)?)\s*([KMGTP]?i?B)", re.IGNORECASE)
 OUTPUT_DIRECTORY = Path(__file__).resolve().parents[2] / "build" / "perf"
 
 
@@ -303,6 +303,12 @@ def _audit_abandoned_post_cancel(prefix: str, events: list[dict[str, Any]], canc
     return violations
 
 
+def _record_unique_update(seen: set[str], uid: str, label: str, prefix: str, violations: list[str]) -> None:
+    if uid in seen:
+        violations.append(f"{prefix}: duplicate {label} for {uid}")
+    seen.add(uid)
+
+
 def _audit_updates(
     prefix: str, events: list[dict[str, Any]], *, min_applied: int = 0
 ) -> list[str]:
@@ -315,13 +321,9 @@ def _audit_updates(
         if not uid:
             continue
         if etype == "UpdateAccepted":
-            if uid in accepted:
-                violations.append(f"{prefix}: duplicate UpdateAccepted for {uid}")
-            accepted.add(uid)
+            _record_unique_update(accepted, uid, "UpdateAccepted", prefix, violations)
         elif etype == "UpdateApplied":
-            if uid in applied:
-                violations.append(f"{prefix}: duplicate UpdateApplied for {uid}")
-            applied.add(uid)
+            _record_unique_update(applied, uid, "UpdateApplied", prefix, violations)
     if min_applied > 0 and len(applied) < min_applied:
         violations.append(f"{prefix}: expected at least {min_applied} UpdateApplied events, found {len(applied)}")
     if not applied.issubset(accepted):

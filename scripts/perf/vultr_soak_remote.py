@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import secrets
 import subprocess
@@ -31,27 +32,56 @@ OUTPUT_ROOT = ROOT / "build" / "soak-chaos"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from perf_common import http_json  # noqa: E402
 
-VALID_BACKENDS = ("pgsql", "mysql", "sqlite")
+VALID_BACKENDS = {"pgsql": "pgsql", "mysql": "mysql", "sqlite": "sqlite"}
 DB_NAME = "durable_workflow"
 DB_USER = "workflow"
 PREFIX_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,40}")
+IMAGE_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,180}(?::[A-Za-z0-9._-]{1,64})?(?:@sha256:[0-9a-f]{64})?")
+
+
+def validated_prefix(value: str) -> str:
+    match = PREFIX_RE.fullmatch(value)
+    if not match:
+        raise ValueError(f"invalid container prefix: {value!r}")
+    return match.group(0)
+
+
+def validated_image_ref(value: str) -> str:
+    match = IMAGE_REF_RE.fullmatch(value)
+    if not match:
+        raise ValueError(f"invalid Docker image reference: {value!r}")
+    return match.group(0)
 
 
 def load_locked_images() -> dict[str, str]:
     data = json.loads(IMAGES_LOCK.read_text(encoding="utf-8"))
     images = data.get("images") or {}
-    return {name: str(meta["ref"]) for name, meta in images.items() if isinstance(meta, dict) and meta.get("ref")}
+    return {
+        name: validated_image_ref(str(meta["ref"]))
+        for name, meta in images.items()
+        if isinstance(meta, dict) and meta.get("ref")
+    }
 
 
-def _run(cmd: list[str], *, check: bool = True, timeout: int = 600) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, capture_output=True, text=True, check=check, timeout=timeout)
+def _run(
+    cmd: list[str],
+    *,
+    check: bool = True,
+    timeout: int = 600,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = None
+    if extra_env:
+        env = dict(os.environ)
+        env.update(extra_env)
+    return subprocess.run(cmd, capture_output=True, text=True, check=check, timeout=timeout, env=env)
 
 
 def _docker_rm(containers: list[str], network: str | None) -> None:
     if containers:
-        subprocess.run(["docker", "rm", "-f", "-v", *containers], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=60)
+        subprocess.run(["docker", "rm", "-f", "-v", "--", *containers], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=60)
     if network:
-        subprocess.run(["docker", "network", "rm", network], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=30)
+        subprocess.run(["docker", "network", "rm", "--", network], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=30)
 
 
 def _wait_ready(url: str, timeout_seconds: float = 90.0) -> None:
@@ -69,22 +99,24 @@ def _wait_ready(url: str, timeout_seconds: float = 90.0) -> None:
 
 def _wait_db(backend: str, db_container: str, db_auth: str, timeout_seconds: float = 120.0) -> None:
     deadline = time.monotonic() + timeout_seconds
+    env = dict(os.environ)
     if backend == "pgsql":
         probe = ["docker", "exec", db_container, "pg_isready", "-h", "127.0.0.1", "-U", DB_USER, "-d", DB_NAME]
     else:
+        env["MYSQL_PWD"] = db_auth
         probe = [
-            "docker", "exec", "-e", f"MYSQL_PWD={db_auth}", db_container,
+            "docker", "exec", "-e", "MYSQL_PWD", db_container,
             "mysqladmin", "ping", "--silent", "--ssl-mode=REQUIRED", "-h", "127.0.0.1", "-u", DB_USER,
         ]
     while time.monotonic() < deadline:
-        proc = subprocess.run(probe, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=10)
+        proc = subprocess.run(probe, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=10, env=env)
         if proc.returncode == 0:
             return
         time.sleep(1.0)
     raise RuntimeError(f"Database {db_container} ({backend}) did not become ready within {timeout_seconds:.0f}s")
 
 
-def _db_env(backend: str, db_host: str, db_auth: str) -> list[str]:
+def _db_env_flags(backend: str, db_host: str) -> list[str]:
     if backend == "pgsql":
         return [
             "-e", "DB_CONNECTION=pgsql",
@@ -92,7 +124,7 @@ def _db_env(backend: str, db_host: str, db_auth: str) -> list[str]:
             "-e", "DB_PORT=5432",
             "-e", f"DB_DATABASE={DB_NAME}",
             "-e", f"DB_USERNAME={DB_USER}",
-            "-e", f"DB_PASSWORD={db_auth}",
+            "-e", "DB_PASSWORD",
         ]
     if backend == "mysql":
         return [
@@ -101,7 +133,7 @@ def _db_env(backend: str, db_host: str, db_auth: str) -> list[str]:
             "-e", "DB_PORT=3306",
             "-e", f"DB_DATABASE={DB_NAME}",
             "-e", f"DB_USERNAME={DB_USER}",
-            "-e", f"DB_PASSWORD={db_auth}",
+            "-e", "DB_PASSWORD",
             "-e", "DB_SSLMODE=require",
         ]
     return []
@@ -109,32 +141,37 @@ def _db_env(backend: str, db_host: str, db_auth: str) -> list[str]:
 
 def _start_database(backend: str, network: str, db_container: str, locked: dict[str, str], db_auth: str) -> None:
     if backend == "pgsql":
-        _run([
-            "docker", "run", "-d", "--init", "--name", db_container, "--network", network,
-            "--network-alias", "postgres",
-            "-e", f"POSTGRES_DB={DB_NAME}",
-            "-e", f"POSTGRES_USER={DB_USER}",
-            "-e", f"POSTGRES_PASSWORD={db_auth}",
-            locked["postgres"],
-            "postgres", "-c", "fsync=on", "-c", "synchronous_commit=on", "-c", "full_page_writes=on",
-        ])
+        _run(
+            [
+                "docker", "run", "-d", "--init", "--name", db_container, "--network", network,
+                "--network-alias", "postgres",
+                "-e", f"POSTGRES_DB={DB_NAME}",
+                "-e", f"POSTGRES_USER={DB_USER}",
+                "-e", "POSTGRES_PASSWORD",
+                locked["postgres"],
+                "postgres", "-c", "fsync=on", "-c", "synchronous_commit=on", "-c", "full_page_writes=on",
+            ],
+            extra_env={"POSTGRES_PASSWORD": db_auth},
+        )
         _wait_db("pgsql", db_container, db_auth)
         return
     if backend == "mysql":
-        root_auth = secrets.token_hex(16)
-        _run([
-            "docker", "run", "-d", "--init", "--name", db_container, "--network", network,
-            "--network-alias", "mysql",
-            "-e", f"MYSQL_DATABASE={DB_NAME}",
-            "-e", f"MYSQL_USER={DB_USER}",
-            "-e", f"MYSQL_PASSWORD={db_auth}",
-            "-e", f"MYSQL_ROOT_PASSWORD={root_auth}",
-            locked["mysql"],
-            "--innodb-flush-log-at-trx-commit=1",
-            "--sync-binlog=1",
-            "--require-secure-transport=ON",
-            "--log-bin-trust-function-creators=1",
-        ])
+        _run(
+            [
+                "docker", "run", "-d", "--init", "--name", db_container, "--network", network,
+                "--network-alias", "mysql",
+                "-e", f"MYSQL_DATABASE={DB_NAME}",
+                "-e", f"MYSQL_USER={DB_USER}",
+                "-e", "MYSQL_PASSWORD",
+                "-e", "MYSQL_RANDOM_ROOT_PASSWORD=yes",
+                locked["mysql"],
+                "--innodb-flush-log-at-trx-commit=1",
+                "--sync-binlog=1",
+                "--require-secure-transport=ON",
+                "--log-bin-trust-function-creators=1",
+            ],
+            extra_env={"MYSQL_PASSWORD": db_auth},
+        )
         _wait_db("mysql", db_container, db_auth)
 
 
@@ -146,19 +183,21 @@ def _bootstrap_schema(server_image: str, backend: str, network: str, db_auth: st
         [
             "docker", "run", "--rm", "--network", network,
             "-e", "DW_RUST_EXPERIMENTAL=1",
-            *_db_env(backend, host, db_auth),
+            *_db_env_flags(backend, host),
             server_image,
             "schema-bootstrap",
         ],
         check=False,
         timeout=120,
+        extra_env={"DB_PASSWORD": db_auth},
     )
     if proc.returncode != 0:
         raise RuntimeError(f"schema-bootstrap failed for {backend}: {proc.stderr or proc.stdout}")
 
 
 def _build_native_image(source_dir: Path, tag: str) -> None:
-    _run(["docker", "build", "-f", str(source_dir / "Dockerfile.native"), "-t", tag, str(source_dir)], timeout=2400)
+    safe_tag = validated_image_ref(tag)
+    _run(["docker", "build", "-f", str(source_dir / "Dockerfile.native"), "-t", safe_tag, str(source_dir)], timeout=2400)
 
 
 def _start_replicas(
@@ -176,16 +215,19 @@ def _start_replicas(
     for idx in range(replica_count):
         port = 18081 + idx
         name = f"{prefix}-{backend}-srv-{idx + 1}"
-        _run([
-            "docker", "run", "-d", "--init", "--name", name, "--network", network,
-            "-p", f"127.0.0.1:{port}:8080",
-            "-e", "DW_RUST_EXPERIMENTAL=1",
-            "-e", "DW_AUTH_DRIVER=token",
-            "-e", f"DW_AUTH_TOKEN={token}",
-            "-e", "DW_HTTP_ACCESS_LOG=false",
-            *_db_env(backend, host, db_auth),
-            server_image,
-        ])
+        _run(
+            [
+                "docker", "run", "-d", "--init", "--name", name, "--network", network,
+                "-p", f"127.0.0.1:{port}:8080",
+                "-e", "DW_RUST_EXPERIMENTAL=1",
+                "-e", "DW_AUTH_DRIVER=token",
+                "-e", "DW_AUTH_TOKEN",
+                "-e", "DW_HTTP_ACCESS_LOG=false",
+                *_db_env_flags(backend, host),
+                server_image,
+            ],
+            extra_env={"DW_AUTH_TOKEN": token, "DB_PASSWORD": db_auth},
+        )
         containers.append(name)
         urls.append(f"http://127.0.0.1:{port}")
     for url in urls:
@@ -206,24 +248,24 @@ def run_backend_soak(
     seed: int,
     prefix: str,
 ) -> dict[str, Any]:
-    if not PREFIX_RE.fullmatch(prefix):
-        raise ValueError(f"invalid container prefix: {prefix!r}")
-    network = f"{prefix}-{backend}-net"
-    db_container = f"{prefix}-{backend}-db"
+    safe_prefix = validated_prefix(prefix)
+    safe_image = validated_image_ref(server_image)
+    network = f"{safe_prefix}-{backend}-net"
+    db_container = f"{safe_prefix}-{backend}-db"
     created: list[str] = []
     replica_count = 1 if backend == "sqlite" else 2
     token = secrets.token_hex(24)
     db_auth = secrets.token_hex(16)
 
-    _docker_rm([db_container, f"{prefix}-{backend}-srv-1", f"{prefix}-{backend}-srv-2"], network)
+    _docker_rm([db_container, f"{safe_prefix}-{backend}-srv-1", f"{safe_prefix}-{backend}-srv-2"], network)
     _run(["docker", "network", "create", network])
     try:
         if backend in ("pgsql", "mysql"):
             created.append(db_container)
             _start_database(backend, network, db_container, locked, db_auth)
-            _bootstrap_schema(server_image, backend, network, db_auth)
+            _bootstrap_schema(safe_image, backend, network, db_auth)
 
-        replicas, urls = _start_replicas(server_image, backend, network, prefix, token, db_auth, replica_count)
+        replicas, urls = _start_replicas(safe_image, backend, network, safe_prefix, token, db_auth, replica_count)
         created.extend(replicas)
 
         cmd = [
@@ -254,6 +296,29 @@ def run_backend_soak(
         _docker_rm(created, network)
 
 
+def _format_backend_row(res: dict[str, Any]) -> str:
+    chaos = res.get("chaos") or {}
+    peaks = res.get("peak_server_memory_mb") or {}
+    peak_val = f"{max(peaks.values()):.1f}" if peaks else "n/a"
+    p50 = res.get("latency_p50_seconds")
+    p95 = res.get("latency_p95_seconds")
+    p99 = res.get("latency_p99_seconds")
+    lat = (
+        f"{p50:.2f} / {p95:.2f} / {p99:.2f}"
+        if all(isinstance(v, (int, float)) for v in (p50, p95, p99))
+        else "n/a"
+    )
+    verdict = "PASS" if res.get("passed") else "FAIL"
+    return (
+        f"| {res.get('backend')} | {res.get('replicas', 1)} | {verdict} | "
+        f"{res.get('workflows_started', 0)} / {res.get('workflows_completed', 0)} | "
+        f"{res.get('audited_runs', 0)} | {lat} | {peak_val} | "
+        f"{chaos.get('server_restarts', 0)} | {chaos.get('worker_rotations', 0)} | "
+        f"{chaos.get('duplicate_probes', 0)} / {chaos.get('conflict_probes', 0)} | "
+        f"{res.get('violation_count', 0)} |"
+    )
+
+
 def format_markdown_summary(results: list[dict[str, Any]], meta: dict[str, Any]) -> str:
     lines = [
         "## Multi-Replica Chaos Soak Summary",
@@ -264,34 +329,13 @@ def format_markdown_summary(results: list[dict[str, Any]], meta: dict[str, Any])
         "",
         "| Backend | Replicas | Passed | Started / Completed | Audited Runs | p50 / p95 / p99 (s) | Peak Mem (MiB) | Restarts | Rotations | Dup / Conflict Probes | Violations |",
         "| --- | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        *(_format_backend_row(res) for res in results),
     ]
-    for res in results:
-        chaos = res.get("chaos") or {}
-        peaks = res.get("peak_server_memory_mb") or {}
-        peak_val = f"{max(peaks.values()):.1f}" if peaks else "n/a"
-        p50 = res.get("latency_p50_seconds")
-        p95 = res.get("latency_p95_seconds")
-        p99 = res.get("latency_p99_seconds")
-        lat = (
-            f"{p50:.2f} / {p95:.2f} / {p99:.2f}"
-            if all(isinstance(v, (int, float)) for v in (p50, p95, p99))
-            else "n/a"
-        )
-        verdict = "PASS" if res.get("passed") else "FAIL"
-        lines.append(
-            f"| {res.get('backend')} | {res.get('replicas', 1)} | {verdict} | "
-            f"{res.get('workflows_started', 0)} / {res.get('workflows_completed', 0)} | "
-            f"{res.get('audited_runs', 0)} | {lat} | {peak_val} | "
-            f"{chaos.get('server_restarts', 0)} | {chaos.get('worker_rotations', 0)} | "
-            f"{chaos.get('duplicate_probes', 0)} / {chaos.get('conflict_probes', 0)} | "
-            f"{res.get('violation_count', 0)} |"
-        )
     for res in results:
         violations = res.get("violations") or []
         if violations:
             lines.extend(["", f"### Violations ({res.get('backend')})", ""])
-            for item in violations[:25]:
-                lines.append(f"- {item}")
+            lines.extend(f"- {item}" for item in violations[:25])
     return "\n".join(lines) + "\n"
 
 
@@ -309,22 +353,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--plan", default="local")
     parser.add_argument("--region", default="local")
     parser.add_argument("--server-ref", default="HEAD")
-    parser.add_argument("--prefix", default="dw-soak")
+    parser.add_argument("--prefix", type=validated_prefix, default="dw-soak")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    backends = [b.strip() for b in args.backends.split(",") if b.strip()]
-    if not backends or any(b not in VALID_BACKENDS for b in backends):
-        print(f"invalid backends: {backends} (valid: {VALID_BACKENDS})", file=sys.stderr)
+    raw_backends = [b.strip() for b in args.backends.split(",") if b.strip()]
+    if not raw_backends or any(b not in VALID_BACKENDS for b in raw_backends):
+        print(f"invalid backends: {raw_backends} (valid: {tuple(VALID_BACKENDS)})", file=sys.stderr)
         return 2
+    backends = [VALID_BACKENDS[b] for b in raw_backends]
 
     locked = load_locked_images()
-    server_image = args.server_image.strip()
-    if args.build_source or not server_image:
-        server_image = f"{args.prefix}-native:sut"
+    safe_prefix = validated_prefix(args.prefix)
+    raw_image = args.server_image.strip()
+    if args.build_source or not raw_image:
+        server_image = validated_image_ref(f"{safe_prefix}-native:sut")
         _build_native_image(ROOT, server_image)
+    else:
+        server_image = validated_image_ref(raw_image)
 
     OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
     results: list[dict[str, Any]] = []
