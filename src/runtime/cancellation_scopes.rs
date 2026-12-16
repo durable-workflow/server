@@ -52,11 +52,27 @@ pub(super) const CAPABILITY: &str = "cancellation_scopes";
 pub(super) fn capability() -> Value {
     json!({"supported": true, "version": 1, "minimum_protocol_version": "1.20", "worker_capability": "cooperative_cancellation",
         "request_command": REQUEST_COMMAND, "routes": ["open", "checkpoint", "prepare", "deliver"],
-        "member_kinds": ["activity", "timer", "child_workflow"],
-        "refused_member_kinds": ["signal_wait", "condition_wait", "local_activity"],
+        "member_kinds": member_kinds(), "refused_member_kinds": refused_member_kinds(),
         "activity_cancellation_policies": ["try_cancel", "wait_cancellation_completed"],
         "child_cancellation_policies": ["try_cancel", "wait_cancellation_completed", "abandon"],
         "child_request_context": "durable-workflow.cancellation-context/v1", "competing_roots": "conflict_recorded"})
+}
+/// A prepared local activity joins a scope only while prepared local
+/// activities are served (Server #1808).
+fn member_kinds() -> Vec<&'static str> {
+    let mut kinds = vec!["activity", "timer", "child_workflow"];
+    if super::prepared_local::ADVERTISED {
+        kinds.push("local_activity");
+    }
+    kinds
+}
+
+fn refused_member_kinds() -> Vec<&'static str> {
+    let mut kinds = vec!["signal_wait", "condition_wait"];
+    if !super::prepared_local::ADVERTISED {
+        kinds.push("local_activity");
+    }
+    kinds
 }
 use super::memo_limits::COMMAND_BATCH_SIZE as SPAN_LIMIT;
 /// The command types whose `cancellation_scope_id` records membership.
@@ -956,6 +972,8 @@ pub(super) struct Boundary {
     span: i64,
     operation_sequence: Option<i64>,
     operation_span: i64,
+    /// A local member's control prepares without renewing its claim.
+    renew_hosting: bool,
 }
 
 /// `CooperativeCancellationDelivery::validateBoundarySyntax`.
@@ -1729,6 +1747,7 @@ store_methods! {
             span: integer(&body["sequence_span"]).unwrap_or(1),
             operation_sequence: integer(&body["operation_sequence"]),
             operation_span: integer(&body["operation_sequence_span"]).unwrap_or(1),
+            renew_hosting: true,
         };
         let mut tx = self.begin().await?;
         let run = match self.scope_route_gate(&mut tx, task_id, &owner, attempt).await? {
@@ -1926,7 +1945,9 @@ store_methods! {
                     return Err(no(invalid));
                 }
             }
-            self.renew_hosting(tx, run_id, task_id, &existing.payload["authority_deadline_at"]).await?;
+            if boundary.renew_hosting {
+                self.renew_hosting(tx, run_id, task_id, &existing.payload["authority_deadline_at"]).await?;
+            }
             return Ok(existing);
         }
         if preparing && position_reserved(&events, &scopes, boundary.sequence, None)? {
@@ -2002,7 +2023,9 @@ store_methods! {
         let kind = if preparing { "CancellationScopeDeliveryPrepared" } else { "CancellationScopeDelivered" };
         let event_id = Self::append_returning(tx, run_id, kind, payload.clone(), Some(task_id), None).await?;
         Self::scope_progress(tx, run_id).await?;
-        self.renew_hosting(tx, run_id, task_id, &payload["authority_deadline_at"]).await?;
+        if boundary.renew_hosting {
+            self.renew_hosting(tx, run_id, task_id, &payload["authority_deadline_at"]).await?;
+        }
         let sequence = Self::scope_events(tx, run_id).await?.iter().find(|event| event.id == event_id).map_or(0, |event| event.sequence);
         Ok(Event { id: event_id, sequence, kind: kind.to_owned(), payload: Arc::new(payload), command_id: None })
     }
@@ -2391,7 +2414,7 @@ store_methods! {
                 existing
             }
             None if matches!(status.as_str(), "pending" | "running") => {
-                self.record_scoped_activity_cancellation(tx, run_id, &execution, attempt_row.as_ref(), &reference.request_id, metadata).await?
+                self.record_scoped_activity_cancellation(tx, run_id, &execution, attempt_row.as_ref(), &reference.request_id, metadata, task_id).await?
             }
             None => return Err(no("cancellation_scope_activity_terminal_history_not_recorded")),
         };
@@ -2406,11 +2429,12 @@ store_methods! {
     /// `ActivityCancellation::record` with a scope snapshot: the execution,
     /// its live attempt and that attempt's task are cancelled, recorded on
     /// the activity task under the scope's request.
+    #[allow(clippy::too_many_arguments)]
     async fn record_scoped_activity_cancellation(&self, tx: &mut Transaction<'_, DB>, run_id: &str, execution: &DB::Row,
-        attempt: Option<&DB::Row>, request_id: &str, metadata: Value) -> Result<Event>
+        attempt: Option<&DB::Row>, request_id: &str, metadata: Value, claim: &str) -> Result<Event>
     {
         let (payload, activity_task) = Self::cancel_activity_execution(
-            tx, run_id, execution, attempt, now(), Some((request_id, metadata)),
+            tx, run_id, execution, attempt, now(), Some((request_id, metadata)), Some(claim),
         ).await?;
         let event_id = Self::append_returning(tx, run_id, "ActivityCancelled", payload.clone(), Some(&activity_task), Some(request_id)).await?;
         Self::scope_progress(tx, run_id).await?;
@@ -2427,10 +2451,17 @@ store_methods! {
         attempt: Option<&DB::Row>,
         at: DateTime<Utc>,
         scope: Option<(&str, Value)>,
+        claim: Option<&str>,
     ) -> Result<(Value, String)> {
         let execution_id = DB::string(execution, "id")?;
         let running = DB::string(execution, "status")? == "running";
-        let activity_task = if let (true, Some(attempt)) = (running, attempt) {
+        // `retainWorkflowClaim`: a prepared local attempt's task is the
+        // workflow claim hosting it, and it stays.
+        let local = DB::optional_document_row(execution, "activity_options")?
+            .is_some_and(|options| options["execution_mode"] == "local");
+        let activity_task = if let (true, Some(claim)) = (local, claim) {
+            claim.to_owned()
+        } else if let (true, Some(attempt)) = (running, attempt) {
             DB::string(attempt, "workflow_task_id")?
         } else {
             let mut open = Vec::new();
@@ -2465,10 +2496,6 @@ store_methods! {
                 "lease_owner": DB::optional_string(&attempt, "lease_owner")?,
                 "started_at": DB::optional_instant(&attempt, "started_at")?.map(iso), "closed_at": DB::optional_instant(&attempt, "closed_at")?.map(iso)});
         }
-        // `retainWorkflowClaim`: a prepared local attempt's task is the
-        // workflow claim hosting it, and it stays.
-        let local = DB::optional_document_row(execution, "activity_options")?
-            .is_some_and(|options| options["execution_mode"] == "local");
         if !local {
             Self::query("UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL,last_error=NULL WHERE id=$1")
                 .bind(&activity_task).execute(&mut **tx).await?;
@@ -2717,6 +2744,86 @@ store_methods! {
         let scopes = scopes(&events, run_id)?;
         let (_, facts) = Self::scope_run(tx, run_id).await?;
         Ok(scoped_cleanup(&events, &scopes, &facts, proof, sequence, operation_scope))
+    }
+
+    /// `PortableLocalActivityControl::observe` for a prepared local member
+    /// of a requested scope: the scope's delivery, or that of the outermost
+    /// unshielded ancestor whose request is not yet delivered, is prepared at
+    /// the member's sequence on the hosting claim, without renewing it, and
+    /// the member is fenced under its scope's request. None when the scope
+    /// holds no request.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn local_scope_control(&self, tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str, owner: &str, attempt: i64,
+        execution_id: &str, sequence: i64, scope_id: &str) -> Result<Option<std::result::Result<(), &'static str>>>
+    {
+        let events = Self::scope_events(tx, run_id).await?;
+        let tree = scopes(&events, run_id)?;
+        let Some(scope) = context(&events, &tree, run_id, scope_id)? else {
+            return Ok(None);
+        };
+        let Some(request_id) = context_request(&scope).map(str::to_owned) else {
+            return Ok(Some(Err("cancellation_scope_request_history_invalid")));
+        };
+        let lineage = |context: &Value| context["lineage"].as_array().cloned().unwrap_or_default();
+        let mut delivery = (scope_id.to_owned(), request_id.clone());
+        let mut address = scope_id.to_owned();
+        while let Some(current) = find(&tree, &address).filter(|current| !current.shield) {
+            address = current.parent.clone();
+            if address == ROOT {
+                continue;
+            }
+            let Some(ancestor) = context(&events, &tree, run_id, &address)? else {
+                continue;
+            };
+            if recorded(&events, &tree, &address)?.is_some() {
+                continue;
+            }
+            let (outer, inner) = (lineage(&ancestor), lineage(&scope));
+            if ancestor["root_context"] != scope["root_context"] || inner.len() < outer.len() || inner[..outer.len()] != outer[..] {
+                return Ok(Some(Err("cancellation_scope_control_lineage_mismatch")));
+            }
+            let Some(ancestor_request) = context_request(&ancestor) else {
+                return Ok(Some(Err("cancellation_scope_request_history_invalid")));
+            };
+            delivery = (address.clone(), ancestor_request.to_owned());
+        }
+        let boundary = Boundary { sequence, kind: "local_activity".to_owned(), span: 1, operation_sequence: None, operation_span: 1, renew_hosting: false };
+        let preparation = match Box::pin(self.scope_delivery_engine(tx, task_id, run_id, owner, attempt, &delivery.0, &delivery.1, &boundary, true)).await {
+            Ok(response) if response["prepared"] == true => response["preparation_history_event_id"].as_str().map(str::to_owned)
+                .or_else(|| response["history_event_id"].as_str().map(str::to_owned)),
+            Ok(_) => None,
+            Err(RuntimeError::Refused { reason, .. }) => return Ok(Some(Err(reason))),
+            Err(error) => return Err(error),
+        };
+        let Some(preparation) = preparation else {
+            return Ok(Some(Err("cancellation_scope_control_preparation_refused")));
+        };
+        let events = Self::scope_events(tx, run_id).await?;
+        let tree = scopes(&events, run_id)?;
+        let (_, facts) = Self::scope_run(tx, run_id).await?;
+        let Some(reference) = reference(&events, &tree, &facts, scope_id, Some(&preparation))? else {
+            return Ok(Some(Err("cancellation_scope_delivery_not_prepared")));
+        };
+        match self.scoped_activity_fence(tx, task_id, run_id, owner, attempt, execution_id, &reference).await {
+            Ok(_) => Ok(Some(Ok(()))),
+            Err(RuntimeError::Refused { reason, .. }) => Ok(Some(Err(reason))),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Whether the scope holds an accepted cancellation request.
+    pub(super) async fn scope_requested(tx: &mut Transaction<'_, DB>, run_id: &str, scope_id: &str) -> Result<bool> {
+        let events = Self::scope_events(tx, run_id).await?;
+        Ok(accepted(&events, scope_id)?.is_some())
+    }
+
+    /// `CancellationScopeHistory::isRecordedBefore`.
+    pub(super) async fn scope_recorded_before(tx: &mut Transaction<'_, DB>, run_id: &str, scope_id: &str, sequence: i64) -> Result<bool> {
+        if scope_id == ROOT {
+            return Ok(sequence >= 1);
+        }
+        let events = Self::scope_events(tx, run_id).await?;
+        Ok(recorded_before(&scopes(&events, run_id)?, scope_id, sequence))
     }
 
     /// `CancellationScopeDelivery::admissionRefusal` for one operation.

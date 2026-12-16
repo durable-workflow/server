@@ -149,7 +149,7 @@ store_methods! {
             let updates_attempt = attempt.as_ref().map(|row| DB::string(row, "status")).transpose()?
                 .is_some_and(|status| !matches!(status.as_str(), "cancelled" | "completed" | "failed"));
             tx.charge_rows(2 + usize::from(updates_attempt))?;
-            let (payload, activity_task) = Self::cancel_activity_execution(tx, run_id, &execution, attempt.as_ref(), at, None).await?;
+            let (payload, activity_task) = Self::cancel_activity_execution(tx, run_id, &execution, attempt.as_ref(), at, None, None).await?;
             Self::append(tx, run_id, "ActivityCancelled", payload, Some(&activity_task), None).await?;
         } else {
             let timer = Self::query("SELECT * FROM workflow_run_timers WHERE workflow_run_id=$1 AND id=$2")

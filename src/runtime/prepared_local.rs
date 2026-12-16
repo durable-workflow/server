@@ -87,6 +87,9 @@ pub(crate) fn refused(body: &Value, unavailable: &[&str], capability: Capability
 
 /// `PreparedLocalActivityPolicy::CAPABILITY`.
 pub(crate) const CAPABILITY: &str = "prepared_local_activities";
+/// Whether `server_capabilities` serves prepared local activities, and with
+/// them scoped prepared local members (Server #1827, #1808).
+pub(crate) const ADVERTISED: bool = false;
 
 /// Whether a claim that supports cooperative cancellation was also issued to
 /// a worker that registered `prepared_local_activities`

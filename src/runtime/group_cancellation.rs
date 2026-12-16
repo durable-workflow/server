@@ -85,7 +85,7 @@ where
         } else {
             None
         };
-        let (mut payload, task_id) = Self::cancel_activity_execution(tx, run_id, &activity, attempt.as_ref(), at, None).await?;
+        let (mut payload, task_id) = Self::cancel_activity_execution(tx, run_id, &activity, attempt.as_ref(), at, None, None).await?;
         payload[CAUSE] = cause.clone();
         Self::append(tx, run_id, "ActivityCancelled", payload, Some(&task_id), None).await
     }
