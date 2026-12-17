@@ -2229,7 +2229,8 @@ where
         // and a delivered scope boundary its whole span, as a delivered run
         // request does.
         let mut scoped = 0;
-        for row in Self::query("SELECT event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('CancellationScopeOpened','CancellationScopeDelivered')")
+        // A service call's events name its authored sequence (Server #1746).
+        for row in Self::query("SELECT event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('CancellationScopeOpened','CancellationScopeDelivered','ServiceOperationScheduled','ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled')")
             .bind(run_id).fetch_all(&mut **tx).await?
         {
             let payload = DB::document_row(&row, "payload")?;
@@ -2299,7 +2300,8 @@ where
         // and a delivered scope boundary its whole span, as a delivered run
         // request does.
         let mut scoped = 0;
-        for row in Self::query("SELECT event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('CancellationScopeOpened','CancellationScopeDelivered')")
+        // A service call's events name its authored sequence (Server #1746).
+        for row in Self::query("SELECT event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('CancellationScopeOpened','CancellationScopeDelivered','ServiceOperationScheduled','ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled')")
             .bind(run_id).fetch_all(&mut **tx).await?
         {
             let payload = DB::document_row(&row, "payload")?;
@@ -5599,6 +5601,10 @@ where
                 super::external_signals::COMMAND => {
                     super::external_signals::validate(command)?;
                 }
+                // Server #1746: not advertised until every handler kind runs.
+                super::service_calls::authored::COMMAND => {
+                    super::service_calls::authored::validate(index, command)?;
+                }
                 super::cancellation_scopes::REQUEST_COMMAND => {
                     super::cancellation_scopes::request_command(command)?;
                 }
@@ -6010,6 +6016,7 @@ where
             exceptions: &exceptions,
             start_turn: &start_turn,
             grouped_condition_repeats: &grouped_condition_repeats,
+            worker: worker.as_ref(),
         };
         let order = (0..commands.len())
             .filter(|index| !is_terminal(&commands[*index]))
@@ -6245,7 +6252,7 @@ where
         sequence_ref: &mut i64,
         created: &mut Vec<String>,
     ) -> Result<()> {
-        let Apply { run, task, task_id, run_id, attempt, limits, external, local, exceptions, start_turn, codec, grouped_condition_repeats } = *apply;
+        let Apply { run, task, task_id, run_id, attempt, limits, external, local, exceptions, start_turn, codec, grouped_condition_repeats, worker } = *apply;
         let ordered_open = super::wait_timeouts::uses_condition_input_order(command);
         if ordered_open {
             let payload = DB::document_row(task, "payload")?;
@@ -6299,6 +6306,11 @@ where
             // the step event commit with the turn.
             sequence += 1;
             Box::pin(self.request_scope_cancellation(tx, run_id, task, command, sequence)).await?;
+        } else if command["type"] == super::service_calls::authored::COMMAND {
+            // Server #1746: one authored sequence; the call is admitted, its
+            // handler run and its admission event recorded with the turn.
+            sequence += 1;
+            Box::pin(self.apply_authored_service_call(tx, run, task, index, command, sequence, worker, start_turn)).await?;
         } else if command["type"] == super::external_signals::COMMAND {
             // Server #1134: one authored sequence, delivered and resolved in
             // this transaction; the sender's next turn reads the outcome.
@@ -8621,6 +8633,9 @@ pub(super) struct Apply<'a, R> {
     /// The transition codec permit, for command payloads decoded while the
     /// transaction is open.
     pub(super) codec: &'a Arc<Semaphore>,
+    /// The authenticated worker, whose authority admits a service call
+    /// (Server #1746).
+    pub(super) worker: Option<&'a super::runtime_credentials::Principal>,
 }
 
 impl<R> Clone for Apply<'_, R> {

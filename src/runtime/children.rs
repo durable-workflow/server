@@ -37,7 +37,7 @@ pub(super) enum ChildResolution<'a> {
     Failed(&'a Value),
 }
 
-enum ChildParentResume {
+pub(super) enum ChildParentResume {
     New,
     Existing { id: String, status: String },
     UpdateOnly,
@@ -218,7 +218,8 @@ where
     for<'r> i64: Decode<'r, DB>,
     usize: ColumnIndex<DB::Row>,
 {
-    async fn child_parent_resume(
+    /// Also a service call's caller (Server #1746).
+    pub(super) async fn child_parent_resume(
         tx: &mut Transaction<'_, DB>,
         parent: &DB::Row,
         group_wake: Option<&super::workflow_turns::GroupWakeInput>,
@@ -557,6 +558,9 @@ where
         resolution: ChildResolution<'_>,
         closed_at: DateTime<Utc>,
     ) -> Result<()> {
+        // Every closing run passes here: the service calls it is the started
+        // target of close with it (Server #1746).
+        Box::pin(Self::close_linked_service_calls(tx, child, resolution, closed_at)).await?;
         let child_run = DB::string(child, "id")?;
         let started = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='WorkflowStarted' ORDER BY sequence LIMIT 1")
             .bind(&child_run).fetch_one(&mut **tx).await?;

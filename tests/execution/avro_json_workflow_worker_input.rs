@@ -597,10 +597,12 @@ async fn avro_json_workflow_worker_input_stores_what_a_binary_worker_stores_and_
     }
     assert_eq!(continuation_v2(&app, Mode::Json).await, continuation_v2(&app, Mode::Binary).await, "continuation v2");
 
-    // An unserved command still refuses after conversion, as binary does.
+    // An unserved command still refuses after conversion, as binary does:
+    // native runs no authored call with labels yet (Server #1746).
     let task = &refused.workflow;
     let service = |mode| completion(task, json!([{"type":"start_service_operation","endpoint_name":"billing",
-        "service_name":"approvals","operation_name":"approve","request_payload":payload(mode, &value("service"))}]));
+        "service_name":"approvals","operation_name":"approve","request_payload":payload(mode, &value("service")),
+        "labels":{"team":"billing"}}]));
     let rows = table_counts(&database).await;
     let (json_status, json_refusal) = post(&app, &task_path(task, "complete"), service(Mode::Json)).await;
     let (binary_status, binary_refusal) = post(&app, &task_path(task, "complete"), service(Mode::Binary)).await;

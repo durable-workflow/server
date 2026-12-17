@@ -6,9 +6,9 @@
 //! It also counts open calls bound to a workflow run (Nexus workflow-bound
 //! handlers). PHP closes such a call when its linked run ends, and 2.11.5's
 //! maintenance pass repairs one it missed (LinkedServiceCallCloser). Native
-//! serves no workflow-bound handler (Server #794) and closes no linked call,
-//! so one would stay open forever after takeover. The report counts rows and
-//! never names calls.
+//! closes a linked call only in its run's own close (Server #1746) and has no
+//! repair for one PHP missed or scheduled, so takeover still refuses an open
+//! one. The report counts rows and never names calls.
 use crate::runtime::{Result, backend::Backend};
 use serde_json::{Value, json};
 use sqlx::{Executor, IntoArguments};

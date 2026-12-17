@@ -722,8 +722,9 @@ writes its maps in the same order. A side-effect or local-activity result
 written as Avro JSON therefore replays in the order the workflow first saw.
 
 A command that the binary path refuses is refused the same way after
-conversion. For example, Native does not serve `start_service_operation`, so
-it answers `unsupported_workflow_command` in either encoding.
+conversion. For example, Native does not serve a `start_service_operation`
+command with `labels` yet, so it answers `rust_capability_not_implemented` in
+either encoding.
 
 ### Request digests
 

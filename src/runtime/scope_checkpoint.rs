@@ -357,6 +357,12 @@ store_methods! {
             tx.rollback().await?;
             return refusal("signal_external_not_at_checkpoint");
         }
+        // A service call's admission turn belongs to the completion too
+        // (Server #1746).
+        if commands.iter().any(|command| command["type"] == super::service_calls::authored::COMMAND) {
+            tx.rollback().await?;
+            return refusal("service_operation_not_at_checkpoint");
+        }
         let start_turn = std::sync::Mutex::new(None);
         let codec = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let apply = super::store::Apply {
@@ -372,6 +378,7 @@ store_methods! {
             exceptions,
             start_turn: &start_turn,
             grouped_condition_repeats: &grouped_condition_repeats,
+            worker: None,
         };
         let mut created = Vec::new();
         let mut members = Vec::new();

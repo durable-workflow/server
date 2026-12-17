@@ -813,16 +813,20 @@ async def nexus(run):
         finally:
             workers.stop_all()
         # The PHP SDK refuses locally because native does not advertise
-        # start_service_operation.
-        for runtime, marker in (("sdk-php", "service_operations_unavailable"),
-                                ("sdk-python", None if python_refuses else "unsupported_workflow_command")):
-            if marker is None:
+        # start_service_operation. An earlier Python SDK sends it: an image
+        # before Server #1746 refuses the command, and a later one refuses
+        # the caller's activity_execution operation until that kind runs.
+        for runtime, markers in (("sdk-php", ("service_operations_unavailable",)),
+                                 ("sdk-python", None if python_refuses
+                                  else ("unsupported_workflow_command", "rust_capability_not_implemented"))):
+            if markers is None:
                 run.check(f"{runtime} authored caller: the run fails with ServiceOperationsUnavailable",
                           "ServiceOperationsUnavailable" in json.dumps(failures.get(runtime)), failures.get(runtime))
                 continue
             path = [name for name in os.listdir(RESULT_DIR) if name.startswith(f"worker-{runtime}-native-nexus")]
             text = "".join(open(os.path.join(RESULT_DIR, name), encoding="utf8").read() for name in path)
-            run.check(f"{runtime} authored caller: the worker reports {marker}", marker in text, text[-1500:])
+            run.check(f"{runtime} authored caller: the worker reports {' or '.join(markers)}",
+                      any(marker in text for marker in markers), text[-1500:])
 
 
 def check_cli_migrated(run, name, original, source_release):

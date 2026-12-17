@@ -831,6 +831,8 @@ const BLOB_FIELDS: &[(&str, &str)] = &[
     ("start_child_workflow", "arguments"),
     ("continue_as_new", "arguments"),
     ("complete_update", "result"),
+    // The Python SDK sends a request as a string (Server #1746).
+    ("start_service_operation", "request_payload"),
 ];
 
 /// The fields `WorkflowCommandNormalizer::normalize` reads for each command
