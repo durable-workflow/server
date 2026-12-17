@@ -14,9 +14,11 @@
 //! result: `ActivityCompleted`, a terminal `ActivityFailed`, or
 //! `ActivityRetryScheduled`, which releases the claim to a new workflow task.
 //!
-//! Not yet served, so still refused as before: `recover`, cancellation
-//! policies, cleanup proofs, scope membership, groups and contract 2.
-//! `prepared_local_activities` stays unadvertised until they are.
+//! A group checkpoint (`…/checkpoint-group`) admits a group's members
+//! together, pending; prepare then starts each admitted member. When a
+//! sibling's recovery released the claim that hosted the group, an earlier
+//! member's retry passes along the group's chain of recoveries to the final
+//! claim (`retryTaskMatches`). Contract 2 is not served.
 //!
 //! The descriptor and report fingerprints identify a retry of the same
 //! request on this server. Core hashes its own normalized arrays; native
@@ -207,6 +209,14 @@ pub(super) fn group_member_shadow(raw: &Value) -> Option<Value> {
     let Value::Object(mut shadow) = local else { return None };
     for key in ["execution_mode", "cancellation_cleanup", "cancellation_scope_id"] {
         shadow.remove(key);
+    }
+    // PHP's normalizer reads the arguments and their codec as one payload
+    // (the descriptor has already checked they agree); native's activity
+    // command takes that payload as an envelope.
+    if let Some(codec) = shadow.remove("payload_codec") {
+        if let Some(Value::String(blob)) = shadow.get("arguments").cloned() {
+            shadow.insert("arguments".into(), json!({"codec": codec, "blob": blob}));
+        }
     }
     shadow.insert("type".into(), json!("schedule_activity"));
     Some(Value::Object(shadow))
@@ -1183,6 +1193,7 @@ store_methods! {
         // run's current claim takes over a retry task nobody holds.
         let adopted = match retry["retry_task_id"].as_str().filter(|retry_task| *retry_task != task_id) {
             None => None,
+            Some(_) if Self::retry_chain_reaches(tx, &run_id, &task_id, execution, retry_sequence, &retry).await? => None,
             Some(retry_task) => {
                 let open = Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(retry_task).fetch_optional(&mut **tx).await?
                     .map(|row| -> Result<bool> {
@@ -1236,6 +1247,126 @@ store_methods! {
         let task_attempt = DB::number(task, "attempt_count")?;
         let attempt = self.start_prepared_attempt(tx, &run_id, task, execution_row, worker_attempt_id, &descriptor.fingerprint, task_attempt, at).await?;
         Ok(Ok(attempt))
+    }
+
+    /// `retryTaskMatches`: a sibling's cold recovery releases the claim
+    /// that hosted a group, so an earlier member's retry task is completed
+    /// before anyone prepares it. Its authority passes only along the
+    /// immutable chain of recoveries within the same admitted group, each
+    /// scheduled on the task the previous one created, to this claim.
+    async fn retry_chain_reaches(tx: &mut Transaction<'_, DB>, run_id: &str, task_id: &str, execution: &Value,
+        retry_sequence: i64, retry: &Value) -> Result<bool>
+    {
+        let Some(mut cursor) = retry["retry_task_id"].as_str().filter(|cursor| !cursor.is_empty()).map(str::to_owned) else {
+            return Ok(false);
+        };
+        let Some(admission) = Self::group_admission(tx, run_id, execution["id"].as_str().unwrap_or_default()).await? else {
+            return Ok(false);
+        };
+        if retry["local_recovery"]["version"] != 1 {
+            return Ok(false);
+        }
+        let mut after = retry_sequence;
+        let mut visited = std::collections::BTreeSet::new();
+        for _ in 0..100 {
+            if !visited.insert(cursor.clone()) {
+                return Ok(false);
+            }
+            let previous = Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(&cursor).fetch_optional(&mut **tx).await?;
+            let links = Self::query("SELECT sequence,payload,workflow_task_id FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ActivityRetryScheduled' AND workflow_task_id=$2 AND sequence>$3 ORDER BY sequence")
+                .bind(run_id).bind(&cursor).bind(after).fetch_all(&mut **tx).await?;
+            let Some(previous) = previous else {
+                return Ok(false);
+            };
+            if DB::string(&previous, "workflow_run_id")? != run_id || DB::string(&previous, "task_type")? != "workflow"
+                || DB::string(&previous, "status")? != "completed" || links.len() != 1
+            {
+                return Ok(false);
+            }
+            let link = &links[0];
+            let payload = DB::document_row(link, "payload")?;
+            let sibling_id = payload["activity_execution_id"].as_str().unwrap_or_default().to_owned();
+            if Self::group_admission(tx, run_id, &sibling_id).await?.as_ref() != Some(&admission) {
+                return Ok(false);
+            }
+            let Some(attempt) = Self::query("SELECT * FROM activity_attempts WHERE id=$1")
+                .bind(payload["activity_attempt_id"].as_str().unwrap_or_default()).fetch_optional(&mut **tx).await? else {
+                return Ok(false);
+            };
+            let attempt = Rows::attempt::<DB>(&attempt)?;
+            let Some(epoch) = Self::started_task_attempt(tx, run_id, &attempt).await? else {
+                return Ok(false);
+            };
+            let sibling = Self::execution_json(tx, &json!(sibling_id)).await?;
+            let owner = attempt["lease_owner"].as_str().unwrap_or_default().to_owned();
+            let Some((_, started)) = Self::original_start(tx, run_id, &sibling, &attempt, &owner, epoch).await? else {
+                return Ok(false);
+            };
+            let link_task = json!(DB::optional_string(link, "workflow_task_id")?);
+            let recovery = &payload["local_recovery"];
+            let next = payload["retry_task_id"].as_str().filter(|next| !next.is_empty()).map(str::to_owned);
+            // `retryAuthorityMatches` for a contract 1 recovery.
+            let authority = attempt["status"] == "expired" && !attempt["closed_at"].is_null()
+                && recovery["version"] == 1
+                && recovery["descriptor_fingerprint"] == started["local_preparation"]["descriptor_fingerprint"]
+                && recovery["original_workflow_task_id"] == attempt["workflow_task_id"]
+                && recovery["original_workflow_task_attempt"].as_i64() == Some(epoch)
+                && recovery["original_lease_owner"] == attempt["lease_owner"]
+                && recovery["callback_stop_state"] == "unknown"
+                && recovery["workflow_task_id"] == link_task && payload["task"]["id"] == link_task
+                && recovery["workflow_task_attempt"].is_i64()
+                && payload["task"]["attempt_count"] == recovery["workflow_task_attempt"]
+                && recovery["lease_owner"].is_string() && payload["task"]["lease_owner"] == recovery["lease_owner"];
+            if !authority
+                || payload["retry_of_task_id"] != json!(cursor)
+                || payload["retry_after_attempt_id"] != attempt["id"]
+                || payload["retry_after_attempt"] != attempt["attempt_number"]
+            {
+                return Ok(false);
+            }
+            let Some(next) = next.filter(|next| !visited.contains(next)) else {
+                return Ok(false);
+            };
+            if next == task_id {
+                return Ok(true);
+            }
+            cursor = next;
+            after = DB::number(link, "sequence")?;
+        }
+        Ok(false)
+    }
+
+    /// `groupAdmission`: the admission identity on an admitted member's
+    /// `ActivityScheduled`, or None.
+    async fn group_admission(tx: &mut Transaction<'_, DB>, run_id: &str, execution_id: &str) -> Result<Option<Value>> {
+        let Some(row) = Self::query("SELECT * FROM activity_executions WHERE id=$1").bind(execution_id).fetch_optional(&mut **tx).await? else {
+            return Ok(None);
+        };
+        if DB::string(&row, "workflow_run_id")? != run_id
+            || DB::optional_document_row(&row, "parallel_group_path")?.as_ref().and_then(Value::as_array).is_none_or(Vec::is_empty)
+        {
+            return Ok(None);
+        }
+        for event in Self::query("SELECT payload,workflow_task_id FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ActivityScheduled' ORDER BY sequence")
+            .bind(run_id).fetch_all(&mut **tx).await?
+        {
+            let payload = DB::document_row(&event, "payload")?;
+            if payload["activity_execution_id"] != json!(execution_id) {
+                continue;
+            }
+            let admission = &payload["local_group_admission"];
+            let text = |field: &str| admission[field].as_str().is_some_and(|value| !value.is_empty());
+            return Ok(match DB::optional_string(&event, "workflow_task_id")? {
+                Some(task) if admission["version"] == 1 && text("checkpoint_id") && text("batch_fingerprint")
+                    && admission["workflow_task_attempt"].as_i64().is_some_and(|attempt| attempt >= 1) =>
+                {
+                    Some(json!({"task_id": task, "checkpoint_id": admission["checkpoint_id"],
+                        "batch_fingerprint": admission["batch_fingerprint"], "workflow_task_attempt": admission["workflow_task_attempt"]}))
+                }
+                _ => None,
+            });
+        }
+        Ok(None)
     }
 
     /// The claim attempt recorded when an attempt was prepared.

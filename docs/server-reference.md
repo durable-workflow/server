@@ -1713,8 +1713,8 @@ every lease request: workflow-task complete, fail, heartbeat and history;
 activity complete, fail, heartbeat, renew-lease, acknowledge-cancellation,
 continuation history and continuation complete; cancellation scopes and
 deliver-cancellation; the prepared local-activity routes (prepare, recover,
-checkpoint, and each attempt's control, heartbeat, outcome and
-acknowledge-cancellation); query complete and fail; and update-validation
+checkpoint, checkpoint-group, and each attempt's control, heartbeat, outcome
+and acknowledge-cancellation); query complete and fail; and update-validation
 approve and reject. A missing or stale token is refused with
 `409 lease_credential_mismatch`, and such a worker deregisters itself only
 through `POST /api/worker/registrations/{worker_id}/deregister`. Its fleet

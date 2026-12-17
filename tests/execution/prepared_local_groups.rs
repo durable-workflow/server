@@ -37,6 +37,17 @@ fn member(kind: &str, base: i64, size: i64, index: i64) -> Value {
     command
 }
 
+/// The member with its codec named beside its arguments: as PHP's worker
+/// sends it (an envelope), or as encoded text.
+fn encoded(mut command: Value, text: bool) -> Value {
+    let envelope = command["arguments"].clone();
+    if text {
+        command["arguments"] = envelope["blob"].clone();
+    }
+    command["payload_codec"] = envelope["codec"].clone();
+    command
+}
+
 async fn checkpoint_group(app: &Router, task: &Value, id: &str, start: i64, commands: Value) -> (StatusCode, Value) {
     request_protocol(app, "POST", &format!("/api/worker/workflow-tasks/{}/local-activities/checkpoint-group",
         task["task_id"].as_str().unwrap()),
@@ -73,7 +84,8 @@ async fn a_group_admits_its_members_and_prepare_starts_each() {
     let run = start(&app, "group-complete").await;
     let task = claim(&app, "group-worker").await;
 
-    let commands = json!([member("prepare_local_activity", 1, 2, 0), member("prepare_local_activity", 1, 2, 1)]);
+    // The members name their codec as PHP's worker does, the second as text.
+    let commands = json!([encoded(member("prepare_local_activity", 1, 2, 0), false), encoded(member("prepare_local_activity", 1, 2, 1), true)]);
     let (status, receipt) = checkpoint_group(&app, &task, "group-1", 1, commands.clone()).await;
     assert_eq!(status, StatusCode::OK, "{receipt}");
     assert_eq!((receipt["checkpointed"].clone(), receipt["duplicate"].clone(), receipt["reason"].clone(),
@@ -104,7 +116,7 @@ async fn a_group_admits_its_members_and_prepare_starts_each() {
 
     // Each member starts when prepared, and its outcome records once.
     for index in 0..2 {
-        let descriptor = member("record_local_activity", 1, 2, index);
+        let descriptor = encoded(member("record_local_activity", 1, 2, index), index == 1);
         let (status, prepared) = prepare(&app, &task, index + 1, &format!("callback-{index}"), descriptor.clone()).await;
         assert_eq!(status, StatusCode::OK, "{prepared}");
         assert_eq!((prepared["prepared"].clone(), prepared["duplicate"].clone(), prepared["activity_execution_id"].clone()),
@@ -176,4 +188,59 @@ async fn a_group_needs_a_claim_issued_with_groups() {
     assert_eq!(refused["unavailable"], json!(["worker_claim_capability"]), "{refused}");
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     assert!(events(&history, "ActivityScheduled").is_empty(), "{history}");
+}
+
+async fn recover(app: &Router, task: &Value, sequence: i64, descriptor: Value) -> (StatusCode, Value) {
+    request_protocol(app, "POST", &format!("/api/worker/workflow-tasks/{}/local-activities/recover", task["task_id"].as_str().unwrap()),
+        json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],"sequence":sequence,"descriptor":descriptor}),
+        "1.20").await
+}
+
+/// A member with a retry policy, as `kind`.
+fn retrying(kind: &str, index: i64) -> Value {
+    let mut command = member(kind, 1, 2, index);
+    command["retry_policy"] = json!({"max_attempts":3,"backoff_seconds":[0]});
+    command
+}
+
+/// A lost claim leaves both members running. Recovering the first releases
+/// the claim to its retry task; recovering the second there releases that
+/// one in turn. The final claim then prepares both retries: the second's
+/// own, and the first's through the group's chain of recoveries.
+#[tokio::test]
+async fn a_sibling_recovery_hands_the_earlier_retry_to_the_final_claim() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "lost-worker", json!(["cooperative_cancellation", PREPARED, GROUPS])).await;
+    register(&app, "next-worker", json!(["cooperative_cancellation", PREPARED, GROUPS])).await;
+    start(&app, "group-sibling-chain").await;
+    let task = claim(&app, "lost-worker").await;
+    let (status, receipt) = checkpoint_group(&app, &task, "group-1", 1,
+        json!([retrying("prepare_local_activity", 0), retrying("prepare_local_activity", 1)])).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let mut attempts = Vec::new();
+    for index in 0..2 {
+        let (status, prepared) = prepare(&app, &task, index + 1, &format!("first-{index}"), retrying("record_local_activity", index)).await;
+        assert_eq!(status, StatusCode::OK, "{prepared}");
+        attempts.push(prepared["activity_attempt_id"].as_str().unwrap().to_owned());
+    }
+    database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_tasks SET lease_expires_at='2000-01-01 00:00:00.000000' WHERE id='{}'",
+        task["task_id"].as_str().unwrap()))).await;
+    database.execute(sqlx::AssertSqlSafe(format!("UPDATE activity_attempts SET lease_expires_at='2000-01-01 00:00:00.000000' WHERE id IN ('{}','{}')",
+        attempts[0], attempts[1]))).await;
+
+    let next = claim(&app, "next-worker").await;
+    let (status, first) = recover(&app, &next, 1, retrying("record_local_activity", 0)).await;
+    assert_eq!((status, first["event_type"].clone(), first["claim_released"].clone()), (StatusCode::OK, json!("ActivityRetryScheduled"), json!(true)), "{first}");
+    let hop = claim(&app, "next-worker").await;
+    assert_eq!(json!([hop["task_id"].clone()]), first["created_task_ids"], "{hop}");
+    let (status, second) = recover(&app, &hop, 2, retrying("record_local_activity", 1)).await;
+    assert_eq!((status, second["event_type"].clone(), second["claim_released"].clone()), (StatusCode::OK, json!("ActivityRetryScheduled"), json!(true)), "{second}");
+    let last = claim(&app, "next-worker").await;
+    assert_eq!(json!([last["task_id"].clone()]), second["created_task_ids"], "{last}");
+
+    for index in 0..2 {
+        let (status, retried) = prepare(&app, &last, index + 1, &format!("second-{index}"), retrying("record_local_activity", index)).await;
+        assert_eq!((status, retried["attempt_number"].clone()), (StatusCode::OK, json!(2)), "member {index}: {retried}");
+    }
 }

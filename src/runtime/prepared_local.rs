@@ -71,14 +71,14 @@ pub(crate) fn refused(body: &Value, unavailable: &[&str], capability: Capability
 pub(crate) const CAPABILITY: &str = "prepared_local_activities";
 /// Whether `server_capabilities` serves prepared local activities, and with
 /// them the local cancellation policies and scoped prepared local members
-/// (Server #1827, #1808). Groups are not advertised.
+/// (Server #1827, #1808).
 pub(crate) const ADVERTISED: bool = true;
 /// The group checkpoint's capability (`PreparedLocalActivityPolicy::GROUPS_CAPABILITY`).
 pub(crate) const GROUPS_CAPABILITY: &str = "prepared_local_activity_groups";
 /// Whether `server_capabilities` advertises groups of prepared local
-/// activities. The route serves a claim issued to a worker that registered
-/// the capability either way; SDKs ask for groups only once this is true.
-pub(crate) const GROUPS_ADVERTISED: bool = false;
+/// activities (Server #1827). The route serves only a claim issued to a
+/// worker that registered the capability.
+pub(crate) const GROUPS_ADVERTISED: bool = true;
 
 /// Whether a prepared claim was also issued to a worker that registered
 /// [`GROUPS_CAPABILITY`] (`supportsGroups`).

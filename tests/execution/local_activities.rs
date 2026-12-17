@@ -49,10 +49,10 @@ async fn advertised_contract_and_capability_gates() {
     assert_eq!(capabilities["local_activities"]["command"]["attempt_reports"]["required_from_protocol_version"], "1.19");
     assert!(capabilities["supported_workflow_task_commands"].as_array().unwrap().contains(&json!("record_local_activity")));
     // Prepared local activities are served with both local cancellation
-    // policies; groups are not advertised.
+    // policies, and in groups.
     assert_eq!((&capabilities["prepared_local_activities"], &capabilities["prepared_local_activity_groups"],
         &capabilities["prepared_local_activity_cancellation_policies"]),
-        (&json!(true), &json!(false), &json!(["try_cancel", "wait_cancellation_completed"])));
+        (&json!(true), &json!(true), &json!(["try_cancel", "wait_cancellation_completed"])));
 
     local_worker(&app, "plain", json!([])).await;
     start(&app, "local-gates").await;
