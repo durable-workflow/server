@@ -5134,10 +5134,15 @@ where
         // pending update or deliverable signal gets its own task after the
         // acknowledgement, as in PHP; a signal that cannot advance the run
         // stays received.
-        if waiting
-            && (payload["workflow_update_id"].is_string()
-                || Self::cancellation_request(&run)?.is_some())
-        {
+        //
+        // Server #1807: a pending run cancellation does not refuse the
+        // acknowledgement, as PHP accepts it. A worker whose only open waits
+        // are inside a shielded scope cannot deliver the request there. The
+        // acknowledgement below leaves the request undelivered and creates no
+        // task for it (only `resume_undelivered_cancellation`, after a
+        // completion, would), so a shielded member's resolution wakes the
+        // run and the request is delivered at its next wait outside the scope.
+        if waiting && payload["workflow_update_id"].is_string() {
             return Err(refuse(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "development_workflow_task_waiting_messages_unqualified",

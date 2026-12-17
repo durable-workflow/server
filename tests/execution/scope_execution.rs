@@ -408,3 +408,127 @@ async fn a_provisionally_delivered_activity_is_fenced_before_it_starts() {
     assert!(cancelled[0]["payload"]["activity_attempt_id"].is_null(), "{history}");
     assert!(events_of(&history, "ActivityStarted").is_empty(), "{history}");
 }
+
+/// Server #1807: a run cancellation whose only open waits are inside a
+/// shielded scope cannot be delivered there, so the worker acknowledges the
+/// request's workflow task as waiting, as the published PHP Server accepted
+/// it. Nothing reaches the shielded members and no task loops on the request;
+/// each member's resolution wakes the run, and the request is delivered at
+/// the first wait outside the scope.
+#[tokio::test]
+async fn run_cancellation_waits_out_a_shielded_scope_when_its_activity_resolves_first() {
+    run_cancellation_waits_out_a_shielded_scope(Member::Activity).await;
+}
+
+/// The same when the scope's timer fires first.
+#[tokio::test]
+async fn run_cancellation_waits_out_a_shielded_scope_when_its_timer_fires_first() {
+    run_cancellation_waits_out_a_shielded_scope(Member::Timer).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Member {
+    Activity,
+    Timer,
+}
+
+async fn run_cancellation_waits_out_a_shielded_scope(first: Member) {
+    let database = TestDatabase::new().await;
+    let app = scoped_app(&database).await;
+    register_scope_workers(&app).await;
+    let workflow = if first == Member::Activity { "shielded-activity-first" } else { "shielded-timer-first" };
+    let run = start(&app, workflow).await;
+    let initial = claim(&app, "scope-worker", "test").await;
+    let (status, opened) = task_call(&app, &initial, "cancellation-scopes/open",
+        json!({"sequence": 1, "parent_scope_id": "root", "shield_parent": true})).await;
+    assert_eq!((status, &opened["opened"], &opened["shield_parent"]), (StatusCode::OK, &json!(true), &json!(true)), "{opened}");
+    let scope = opened["scope_id"].as_str().unwrap().to_owned();
+    // The member that resolves second stays open long enough to be second.
+    let delay = if first == Member::Timer { 1 } else { 3 };
+    let (status, body) = complete(&app, &initial, json!([activity(&scope),
+        {"type": "start_timer", "delay_seconds": delay, "cancellation_scope_id": scope}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let scheduled = std::time::Instant::now();
+
+    let (status, accepted) = request(&app, "POST", &format!("/api/workflows/{workflow}/request-cancellation"),
+        json!({"reason": "shutting down", "cleanup_timeout_seconds": 300})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let request_id = accepted["cancellation_request"]["request_id"].clone();
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    assert!(events_of(&history, "CancellationScopeRequested").is_empty(), "a shielded scope takes no request: {history}");
+
+    // The request's task: the worker's only open waits are shielded.
+    let resume = claim(&app, "scope-worker", "test").await;
+    assert_eq!(resume["cancellation_request"]["request_id"], request_id, "{resume}");
+    acknowledge_waiting(&app, &database, &run, &resume).await;
+
+    // Nothing reached the shielded members: the activity still runs.
+    let leased = activity_poll(&app).await;
+    assert!(leased.is_object(), "the shielded activity is still runnable");
+    let complete_activity = || async {
+        let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/activity-tasks/{}/complete", leased["task_id"].as_str().unwrap()),
+            json!({"activity_attempt_id": leased["activity_attempt_id"], "lease_owner": leased["lease_owner"],
+                "result": envelope(Payload::String("done".into()))}), PROTOCOL).await;
+        assert_eq!(status, StatusCode::OK, "the shielded activity completes: {body}");
+    };
+    let fire_timer = || async {
+        tokio::time::sleep(std::time::Duration::from_millis(delay * 1000 + 500).saturating_sub(scheduled.elapsed())).await;
+    };
+
+    // The first member's resolution wakes the run, still undelivered. The
+    // scope waits on its other member, so the worker waits again.
+    if first == Member::Activity { complete_activity().await } else { fire_timer().await }
+    let woken = claim(&app, "scope-worker", "test").await;
+    assert!(woken.is_object(), "the first shielded member wakes the run");
+    assert_eq!((woken["cancellation_request"]["request_id"].clone(), woken["cancellation_request"]["delivered_at"].clone()),
+        (request_id.clone(), Value::Null), "{woken}");
+    acknowledge_waiting(&app, &database, &run, &woken).await;
+
+    // The second member's resolution closes the scope, and the request is
+    // delivered at the next wait outside it.
+    if first == Member::Activity { fire_timer().await } else { complete_activity().await }
+    let outside = claim(&app, "scope-worker", "test").await;
+    assert!(outside.is_object(), "the second shielded member wakes the run");
+    assert_eq!(outside["cancellation_request"]["request_id"], request_id, "{outside}");
+    let (status, delivered) = task_call(&app, &outside, "deliver-cancellation",
+        json!({"request_id": request_id, "sequence": 4, "call_kind": "timer"})).await;
+    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+    let (status, body) = complete(&app, &outside, json!([{"type": "complete_workflow", "result": envelope(Payload::Long(1))}])).await;
+    assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("cancelled")), "{body}");
+
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let order: Vec<_> = history.as_array().unwrap().iter().map(|event| event["event_type"].as_str().unwrap()).filter(|kind| matches!(*kind,
+        "ActivityCompleted" | "ActivityCancelled" | "TimerFired" | "TimerCancelled" | "CooperativeCancellationDelivered" | "WorkflowCancelled")).collect();
+    let members = if first == Member::Activity { ["ActivityCompleted", "TimerFired"] } else { ["TimerFired", "ActivityCompleted"] };
+    assert_eq!(order, [members[0], members[1], "CooperativeCancellationDelivered", "WorkflowCancelled"], "{history}");
+    assert_eq!(events_of(&history, "CooperativeCancellationDelivered")[0]["payload"]["sequence"], 4, "{history}");
+}
+
+/// The waiting acknowledgement is accepted under the pending request, keeps
+/// the request undelivered and leaves no workflow task open: the request
+/// does not wake the run again while the shielded member is still open.
+async fn acknowledge_waiting(app: &Router, database: &TestDatabase, run: &Value, task: &Value) {
+    let (status, body) = task_call(app, task, "fail",
+        json!({"failure": {"type": "WorkflowTaskWaitingForHistory", "message": "waiting inside a shielded scope"}})).await;
+    assert_eq!((status, &body["outcome"], &body["next_task_id"]), (StatusCode::OK, &json!("waiting_for_history"), &Value::Null), "{body}");
+    let history = run_history(app, &run["workflow_id"], &run["run_id"]).await;
+    for kind in ["CooperativeCancellationDelivered", "ActivityCancelled", "TimerCancelled"] {
+        assert!(events_of(&history, kind).is_empty(), "{kind}: {history}");
+    }
+    let sql = format!("SELECT id, status FROM workflow_tasks WHERE workflow_run_id='{}' AND task_type='workflow' AND status IN ('ready','leased')",
+        run["run_id"].as_str().unwrap());
+    let open = text_rows(database, &sql, &sql, &sql).await;
+    assert!(open.is_empty(), "the acknowledgement leaves no workflow task open: {open:?}");
+    assert!(claim(app, "scope-worker", "test").await.is_null(), "the pending request does not loop");
+    let (status, described) = request(app, "GET", &format!("/api/workflows/{}/runs/{}", run["workflow_id"].as_str().unwrap(),
+        run["run_id"].as_str().unwrap()), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{described}");
+    assert_eq!(described["status"], "waiting", "{described}");
+}
+
+async fn activity_poll(app: &Router) -> Value {
+    let (status, body) = request_protocol(app, "POST", "/api/worker/activity-tasks/poll",
+        json!({"worker_id": "scope-worker", "task_queue": "test", "timeout_seconds": 0}), PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["task"].clone()
+}
