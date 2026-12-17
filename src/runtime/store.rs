@@ -2161,7 +2161,7 @@ where
     /// `StructuralLimits::guardPendingActivities`, `guardPendingChildren` and
     /// `guardPendingTimers` before the bridge writes one more (Workflow #933):
     /// a run already holding the limit refuses the whole completion.
-    async fn guard_pending(
+    pub(super) async fn guard_pending(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
         kind: super::memo_limits::Pending,
@@ -8743,7 +8743,7 @@ fn capabilities_template() -> Value {
         "worker_deregistration_fencing":{"schema":"durable-workflow.v2.worker-deregistration.v1","supported":true,"receipt_retention_seconds":600,"endpoint":"/worker/registrations/{workerId}/deregister"},
         "workflow_memo_updates": false, "cooperative_cancellation": true, "workflow_cancellation_turn_release": true,
         "prepared_local_activities": super::prepared_local::ADVERTISED,
-        "prepared_local_activity_groups": false,
+        "prepared_local_activity_groups": super::prepared_local::GROUPS_ADVERTISED,
         "prepared_local_activity_cancellation_policies": if super::prepared_local::ADVERTISED { super::prepared_local_attempts::LOCAL_CANCELLATION_POLICIES } else { &[] },
         "worker_sessions": super::worker_sessions::capability(), "worker_session_verbs": ["create", "heartbeat", "close"],
         "sticky_execution": super::sticky_execution::describe(), "sticky_history_suffix": super::sticky_execution::suffix_capability(), "activity_heartbeat_resume": {"supported": true, "version": 1}, "local_activities": super::local_activities::manifest(), "message_streams": super::message_streams::worker_capability(),

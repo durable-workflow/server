@@ -1,16 +1,11 @@
-//! The prepared local-activity worker routes, as a published PHP server
-//! answers them when its installed Workflow bridge lacks the prepared role
-//! (`PreparedLocalActivityController::unavailable` and `refused`, and
-//! `WorkerController::checkpointLocalActivityPrefix` and
-//! `checkpointLocalActivityGroup`).
+//! The prepared local-activity worker routes' refusals, with PHP's 409 body
+//! (`PreparedLocalActivityController::unavailable` and `refused`).
 //!
-//! Native advertises `prepared_local_activities` and the local cancellation
-//! policies (Server #1827), but not groups. A worker that calls a route the
-//! Server doesn't serve to it is refused before any task is read, with PHP's
-//! 409 body:
-//! - `request_protocol` when its protocol version is below 1.20;
-//! - `installed_runtime_prepared_local_activity`, always;
-//! - for `checkpoint-group`, also `installed_runtime_prepared_local_activity_groups`.
+//! Native serves every prepared route (Server #1827): prepare, recover, the
+//! prefix and group checkpoints and each attempt's routes. A request below
+//! protocol 1.20 is refused with `request_protocol`; a claim not issued to a
+//! worker that registered the route's capability is refused with
+//! `worker_claim_capability`.
 //!
 //! A version header native does not support at all is refused earlier, by the
 //! worker protocol gate, with 400 as in PHP. PHP's own server-protocol reason
@@ -37,19 +32,6 @@ pub(crate) enum Capability {
     /// Contract 2's backend-owned retry delay
     /// (`PreparedLocalRetryAdmission::CAPABILITY`).
     Retry,
-}
-
-/// PHP's 409 for a route whose prepared role the installed runtime lacks.
-pub(crate) fn refusal(body: &Value, protocol: Option<&str>, capability: Capability) -> (StatusCode, Value) {
-    let mut unavailable = Vec::new();
-    if !super::worker_admission::at_least(protocol, MINIMUM_PROTOCOL_VERSION) {
-        unavailable.push("request_protocol");
-    }
-    unavailable.push("installed_runtime_prepared_local_activity");
-    if let Capability::Groups = capability {
-        unavailable.push("installed_runtime_prepared_local_activity_groups");
-    }
-    refused(body, &unavailable, capability)
 }
 
 /// `PreparedLocalActivityController::unavailable` for a route native serves:
@@ -91,6 +73,21 @@ pub(crate) const CAPABILITY: &str = "prepared_local_activities";
 /// them the local cancellation policies and scoped prepared local members
 /// (Server #1827, #1808). Groups are not advertised.
 pub(crate) const ADVERTISED: bool = true;
+/// The group checkpoint's capability (`PreparedLocalActivityPolicy::GROUPS_CAPABILITY`).
+pub(crate) const GROUPS_CAPABILITY: &str = "prepared_local_activity_groups";
+/// Whether `server_capabilities` advertises groups of prepared local
+/// activities. The route serves a claim issued to a worker that registered
+/// the capability either way; SDKs ask for groups only once this is true.
+pub(crate) const GROUPS_ADVERTISED: bool = false;
+
+/// Whether a prepared claim was also issued to a worker that registered
+/// [`GROUPS_CAPABILITY`] (`supportsGroups`).
+pub(super) fn claim_groups(payload: &Value) -> bool {
+    claim_prepared(payload)
+        && payload[super::cooperative::CLAIM_KEY]["capabilities"]
+            .as_array()
+            .is_some_and(|capabilities| capabilities.iter().any(|capability| capability == GROUPS_CAPABILITY))
+}
 
 /// Whether a claim that supports cooperative cancellation was also issued to
 /// a worker that registered `prepared_local_activities`
@@ -117,31 +114,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_current_worker_is_refused_for_the_missing_runtime_role_only() {
-        let (status, body) = refusal(&json!({"lease_owner": " worker-1 "}), Some("1.20"), Capability::Prepared);
+    fn a_claim_without_the_capability_is_refused_for_it() {
+        let (status, body) = refused(&json!({"lease_owner": " worker-1 "}), &["worker_claim_capability"], Capability::Prepared);
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["reason"], "prepared_local_activity_not_supported");
         assert_eq!(body["required_capability"], "prepared_local_activities");
         assert_eq!(body["worker_id"], "worker-1");
-        assert_eq!(body["unavailable"], json!(["installed_runtime_prepared_local_activity"]));
+        assert_eq!(body["unavailable"], json!(["worker_claim_capability"]));
     }
 
     #[test]
-    fn an_older_worker_is_also_refused_for_its_protocol() {
-        let (_, body) = refusal(&json!({}), Some("1.19"), Capability::Groups);
+    fn a_group_refusal_names_the_group_capability() {
+        let (_, body) = refused(&json!({}), &["worker_claim_capability"], Capability::Groups);
         assert_eq!(body["reason"], "prepared_local_activity_groups_not_supported");
         assert_eq!(body["required_capability"], "prepared_local_activity_groups");
         assert_eq!(body["worker_id"], "");
-        assert_eq!(
-            body["unavailable"],
-            json!(["request_protocol", "installed_runtime_prepared_local_activity", "installed_runtime_prepared_local_activity_groups"])
-        );
+    }
+
+    #[test]
+    fn an_older_worker_is_refused_for_its_protocol() {
+        let (_, body) = protocol_refusal(&json!({}), Some("1.19")).expect("refused");
+        assert_eq!(body["unavailable"], json!(["request_protocol"]));
+        assert!(protocol_refusal(&json!({}), Some("1.20")).is_none());
     }
 
     #[test]
     fn worker_id_is_php_string_cast_of_lease_owner() {
         for (owner, expected) in [(json!(7), "7"), (json!(true), "1"), (json!(false), ""), (json!(null), ""), (json!(["x"]), "")] {
-            let (_, body) = refusal(&json!({"lease_owner": owner}), Some("1.20"), Capability::Prepared);
+            let (_, body) = refused(&json!({"lease_owner": owner}), &["worker_claim_capability"], Capability::Prepared);
             assert_eq!(body["worker_id"], expected, "{owner}");
         }
     }

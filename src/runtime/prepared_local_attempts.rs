@@ -189,6 +189,45 @@ fn descriptor(raw: &Value) -> Option<Descriptor> {
     })
 }
 
+/// `parsePreparedLocalGroupCommands` for one member: a `prepare_local_activity`
+/// that is a valid local descriptor inside an `all` parallel group, as the
+/// `schedule_activity` shadow the completion rules check. None when Core
+/// refuses the group's commands.
+pub(super) fn group_member_shadow(raw: &Value) -> Option<Value> {
+    let mut local = raw.as_object()?.clone();
+    local.insert("type".into(), json!("record_local_activity"));
+    let local = Value::Object(local);
+    let descriptor = descriptor(&local)?;
+    let path = local["parallel_group_path"].as_array()?;
+    if !descriptor.grouped || path.iter().any(|entry| !entry.is_object()
+        || entry.get("parallel_group_mode").is_some_and(|mode| mode != "all"))
+    {
+        return None;
+    }
+    let Value::Object(mut shadow) = local else { return None };
+    for key in ["execution_mode", "cancellation_cleanup", "cancellation_scope_id"] {
+        shadow.remove(key);
+    }
+    shadow.insert("type".into(), json!("schedule_activity"));
+    Some(Value::Object(shadow))
+}
+
+/// A group member's descriptor: its `prepare_local_activity` read as the
+/// local descriptor `admitGroupMember` normalizes.
+fn group_descriptor(raw: &Value) -> Option<Descriptor> {
+    let mut local = raw.as_object()?.clone();
+    local.insert("type".into(), json!("record_local_activity"));
+    descriptor(&Value::Object(local)).filter(|descriptor| descriptor.grouped)
+}
+
+/// What a group admission adds to its member's `ActivityScheduled`.
+pub(super) struct GroupAdmission<'a> {
+    /// The member's normalized parallel group metadata.
+    metadata: &'a Value,
+    /// `local_group_admission`.
+    admission: Value,
+}
+
 /// `normalizePortableReport` for contract 1, or None when Core answers
 /// `invalid_local_activity_outcome`.
 fn report(raw: &Value) -> Option<Value> {
@@ -661,8 +700,19 @@ store_methods! {
         let (execution, attempt, duplicate) = if let Some(existing) = existing {
             let execution = Rows::execution::<DB>(&existing)?;
             let Some(current) = execution["current_attempt_id"].as_str() else {
-                // A group member admitted without an attempt (phase 4).
-                return Ok(refused_preparation("local_activity_previous_attempt_unresolved"));
+                // A group member its checkpoint admitted without an attempt.
+                if !descriptor.grouped {
+                    return Ok(refused_preparation("local_activity_previous_attempt_unresolved"));
+                }
+                let attempt = match self.prepare_admitted_member(tx, task, &run, &existing, &execution, worker_attempt_id, &descriptor, cleanup.as_ref(), task_attempt, at).await? {
+                    Ok(attempt) => attempt,
+                    Err(refusal) => return Ok(refusal),
+                };
+                if !Self::remember_authority(tx, &task_id, claim, &attempt).await? {
+                    return Ok(refused(&json!({"lease_owner": owner}), &["original_claim_persistence"], Capability::Prepared).1);
+                }
+                let execution = Self::execution_json(tx, &execution["id"]).await?;
+                return Ok(preparation(None, Some(&execution), Some(&attempt), false, Some(task_attempt)));
             };
             let Some(attempt) = Self::query("SELECT * FROM activity_attempts WHERE id=$1").bind(current).fetch_optional(&mut **tx).await? else {
                 return Ok(refused_preparation("local_activity_previous_attempt_unresolved"));
@@ -686,7 +736,7 @@ store_methods! {
             if descriptor.grouped {
                 return Ok(refused_preparation("local_activity_group_not_admitted"));
             }
-            let execution_id = self.create_prepared_execution(tx, &run, &task_id, sequence, &descriptor, cleanup.as_ref(), task_attempt, worker_attempt_id, at).await?;
+            let execution_id = self.create_prepared_execution(tx, &run, &task_id, sequence, &descriptor, cleanup.as_ref(), task_attempt, worker_attempt_id, at, None).await?;
             let execution_row = Self::query("SELECT * FROM activity_executions WHERE id=$1").bind(&execution_id).fetch_one(&mut **tx).await?;
             let attempt = self.start_prepared_attempt(tx, &run_id, task, &execution_row, worker_attempt_id, &descriptor.fingerprint, task_attempt, at).await?;
             (Self::execution_json(tx, &json!(execution_id)).await?, attempt, false)
@@ -695,6 +745,148 @@ store_methods! {
             return Ok(refused(&json!({"lease_owner": owner}), &["original_claim_persistence"], Capability::Prepared).1);
         }
         Ok(preparation(None, Some(&execution), Some(&attempt), duplicate, Some(task_attempt)))
+    }
+
+    /// `admitGroupMember`: one prepared member of a group checkpoint, at the
+    /// next sequence, as a pending local execution with no attempt. Its
+    /// callback starts only when the worker prepares it. Err names Core's
+    /// refusal of the whole checkpoint.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn admit_group_member(&self, tx: &mut Transaction<'_, DB>, run: &DB::Row, task: &DB::Row, sequence: &mut i64,
+        raw: &Value, shadow: &Value, checkpoint_id: &str, batch_fingerprint: &str, task_attempt: i64)
+        -> Result<std::result::Result<Value, &'static str>>
+    {
+        let invalid = "invalid_local_activity_checkpoint_commands";
+        let Some(descriptor) = group_descriptor(raw) else {
+            return Ok(Err(invalid));
+        };
+        let run_id = DB::string(run, "id")?;
+        let task_id = DB::string(task, "id")?;
+        *sequence += 1;
+        let at = *sequence;
+        let metadata = super::selections::metadata(shadow, "activity")?;
+        if super::selections::check_sequence(&metadata, at).is_err() || metadata["parallel_group_path"].as_array().is_none_or(Vec::is_empty) {
+            return Ok(Err(invalid));
+        }
+        let scope = descriptor.cancellation_scope_id.as_deref().unwrap_or(super::cancellation_scopes::ROOT);
+        if !Self::scope_recorded_before(tx, &run_id, scope, at).await? {
+            return Ok(Err("local_activity_scope_not_recorded"));
+        }
+        let cleanup = match &descriptor.cancellation_cleanup {
+            None => None,
+            Some(proof) => match Self::member_cleanup(tx, run, proof, at, scope).await? {
+                Some(snapshot) => Some(snapshot),
+                None => return Ok(Err("local_activity_cleanup_authority_mismatch")),
+            },
+        };
+        let mut admission = json!({
+            "version": 1,
+            "descriptor_fingerprint": descriptor.fingerprint,
+            "checkpoint_id": checkpoint_id,
+            "batch_fingerprint": batch_fingerprint,
+            "workflow_task_attempt": task_attempt,
+        });
+        if let Some(cleanup) = &cleanup {
+            admission["cancellation_cleanup"] = cleanup.clone();
+        }
+        let group = GroupAdmission { metadata: &metadata, admission };
+        let execution_id = self.create_prepared_execution(tx, run, &task_id, at, &descriptor, cleanup.as_ref(), task_attempt, "", now(), Some(&group)).await?;
+        Ok(Ok(json!({"sequence": at, "activity_execution_id": execution_id})))
+    }
+
+    /// A member's cleanup proof as `PortableLocalActivityCleanup::snapshot`
+    /// reads it: scoped when it names a scope, otherwise the run's request.
+    async fn member_cleanup(tx: &mut Transaction<'_, DB>, run: &DB::Row, proof: &Value, sequence: i64, scope: &str) -> Result<Option<Value>> {
+        if proof.get("scope_id").is_some() {
+            Self::scoped_cleanup_snapshot(tx, &DB::string(run, "id")?, proof, sequence, scope).await
+        } else {
+            Self::cleanup_snapshot(tx, run, proof, sequence).await
+        }
+    }
+
+    /// Core's exception for a group after a cancellation request: every
+    /// command is a prepared member whose cleanup belongs to the run's
+    /// request and whose cleanup deadline has not passed. None admits it.
+    pub(super) async fn group_cleanup_refusal(tx: &mut Transaction<'_, DB>, run: &DB::Row, commands: usize,
+        members: &std::collections::BTreeMap<usize, Value>, start_sequence: i64) -> Result<Option<&'static str>>
+    {
+        if members.is_empty() || members.len() != commands {
+            return Ok(Some("cancellation_requested"));
+        }
+        for (index, raw) in members {
+            let sequence = start_sequence + i64::try_from(*index).unwrap_or(i64::MAX - start_sequence);
+            let Some(descriptor) = group_descriptor(raw) else {
+                return Ok(Some("cancellation_requested"));
+            };
+            let Some(proof) = &descriptor.cancellation_cleanup else {
+                return Ok(Some("cancellation_requested"));
+            };
+            let scope = descriptor.cancellation_scope_id.as_deref().unwrap_or(super::cancellation_scopes::ROOT);
+            let Some(snapshot) = Self::member_cleanup(tx, run, proof, sequence, scope).await? else {
+                return Ok(Some("cancellation_requested"));
+            };
+            if !Self::cleanup_belongs(tx, run, &snapshot).await? {
+                return Ok(Some("cancellation_requested"));
+            }
+            if snapshot_deadline(&snapshot).is_some_and(|deadline| now() >= deadline) {
+                return Ok(Some(if proof.get("scope_id").is_some() { "local_activity_cleanup_authority_expired" } else { "cancellation_deadline_expired" }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `prepareAdmittedMember`: the first attempt of a member its group
+    /// checkpoint admitted, when the member, its group's receipt and this
+    /// descriptor all agree.
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_admitted_member(&self, tx: &mut Transaction<'_, DB>, task: &DB::Row, run: &DB::Row, execution_row: &DB::Row,
+        execution: &Value, worker_attempt_id: &str, descriptor: &Descriptor, cleanup: Option<&Value>, task_attempt: i64,
+        at: DateTime<Utc>) -> Result<std::result::Result<Value, Value>>
+    {
+        let mismatch = || Ok(Err(refused_preparation("local_activity_group_admission_mismatch")));
+        let run_id = DB::string(run, "id")?;
+        let mut scheduled = None;
+        for row in Self::query("SELECT payload,workflow_task_id FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ActivityScheduled' ORDER BY sequence")
+            .bind(&run_id).fetch_all(&mut **tx).await?
+        {
+            let payload = DB::document_row(&row, "payload")?;
+            if payload["activity_execution_id"] == execution["id"] {
+                scheduled = Some((payload, DB::optional_string(&row, "workflow_task_id")?));
+                break;
+            }
+        }
+        let Some((scheduled, Some(original_task))) = scheduled else {
+            return mismatch();
+        };
+        let Some(original) = Self::query("SELECT payload FROM workflow_tasks WHERE id=$1").bind(&original_task).fetch_optional(&mut **tx).await? else {
+            return mismatch();
+        };
+        let receipt = &DB::document_row(&original, "payload")?["portable_local_group_checkpoint"];
+        let admission = &scheduled["local_group_admission"];
+        let member = receipt["local_activities"].as_array().is_some_and(|members| members.iter().any(|member| {
+            member["sequence"] == execution["sequence"] && member["activity_execution_id"] == execution["id"]
+        }));
+        let stored_cleanup = &execution["activity_options"]["cancellation_cleanup"];
+        let path = DB::optional_document_row(execution_row, "parallel_group_path")?.unwrap_or(Value::Null);
+        if execution["activity_options"]["execution_mode"] != "local" || execution["status"] != "pending"
+            || execution["attempt_count"] != 0 || !execution["current_attempt_id"].is_null()
+            || admission["version"] != 1 || admission["descriptor_fingerprint"] != json!(descriptor.fingerprint)
+            || admission["checkpoint_id"] != receipt["checkpoint_id"] || admission["batch_fingerprint"] != receipt["fingerprint"]
+            || admission["workflow_task_attempt"] != receipt["workflow_task_attempt"]
+            || receipt["task_id"] != json!(original_task) || receipt["workflow_run_id"] != json!(run_id) || !member
+            || scheduled["sequence"] != execution["sequence"] || scheduled["local_activity"] != true
+            || *stored_cleanup != cleanup.cloned().unwrap_or(Value::Null)
+            || path.as_array().is_none_or(Vec::is_empty) || scheduled["parallel_group_path"] != path
+        {
+            return mismatch();
+        }
+        let deadline = execution["schedule_to_close_deadline_at"].as_str()
+            .and_then(|text| DateTime::parse_from_rfc3339(text).ok()).map(|deadline| deadline.with_timezone(&Utc));
+        if deadline.is_some_and(|deadline| at >= deadline) {
+            return Ok(Err(refused_preparation("local_activity_deadline_expired")));
+        }
+        let attempt = self.start_prepared_attempt(tx, &run_id, task, execution_row, worker_attempt_id, &descriptor.fingerprint, task_attempt, at).await?;
+        Ok(Ok(attempt))
     }
 
     async fn execution_json(tx: &mut Transaction<'_, DB>, execution_id: &Value) -> Result<Value> {
@@ -736,9 +928,12 @@ store_methods! {
     }
 
     /// `createExecution`: a pending local execution and its `ActivityScheduled`.
+    /// A group member keeps its parallel group, and its event carries the
+    /// group admission instead of a preparation.
     #[allow(clippy::too_many_arguments)]
     async fn create_prepared_execution(&self, tx: &mut Transaction<'_, DB>, run: &DB::Row, task_id: &str, sequence: i64,
-        descriptor: &Descriptor, cleanup: Option<&Value>, task_attempt: i64, worker_attempt_id: &str, at: DateTime<Utc>) -> Result<String>
+        descriptor: &Descriptor, cleanup: Option<&Value>, task_attempt: i64, worker_attempt_id: &str, at: DateTime<Utc>,
+        group: Option<&GroupAdmission<'_>>) -> Result<String>
     {
         let run_id = DB::string(run, "id")?;
         let execution_id = id();
@@ -763,12 +958,14 @@ store_methods! {
             options["cancellation_cleanup"] = cleanup.clone();
         }
         tx.charge_rows(1)?;
-        Self::query("INSERT INTO activity_executions(id,workflow_run_id,sequence,activity_class,activity_type,status,payload_codec,arguments,connection,queue,attempt_count,retry_policy,activity_options,schedule_to_close_deadline_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,'pending',$6,$7,$8,$9,0,$10,$11,$12,$13,$14)")
+        let path = group.map_or(Value::Null, |group| group.metadata["parallel_group_path"].clone());
+        Self::query("INSERT INTO activity_executions(id,workflow_run_id,sequence,activity_class,activity_type,status,payload_codec,arguments,connection,queue,attempt_count,retry_policy,activity_options,schedule_to_close_deadline_at,created_at,updated_at,parallel_group_path) VALUES ($1,$2,$3,$4,$5,'pending',$6,$7,$8,$9,0,$10,$11,$12,$13,$14,$15)")
             .bind(&execution_id).bind(&run_id).bind(sequence).bind(&descriptor.fields.activity_type).bind(&descriptor.fields.activity_type)
             .bind(&descriptor.fields.payload_codec).bind(&descriptor.fields.arguments)
             .bind(DB::optional_string(run, "connection")?.as_deref()).bind(DB::optional_string(run, "queue")?.as_deref())
             .bind(descriptor.retry_policy.as_ref().map(DB::document)).bind(DB::document(&options))
             .bind(DB::optional_time(schedule_to_close)).bind(DB::bind_time(at)).bind(DB::bind_time(at))
+            .bind(DB::optional_document(&path))
             .execute(&mut **tx).await?;
         let row = Self::query("SELECT * FROM activity_executions WHERE id=$1").bind(&execution_id).fetch_one(&mut **tx).await?;
         let mut payload = local_event(json!({
@@ -779,15 +976,24 @@ store_methods! {
             "workflow_task_id": task_id,
             "activity": Self::local_snapshot(&row)?,
         }));
-        payload["local_preparation"] = json!({
-            "version": 1,
-            "descriptor_fingerprint": descriptor.fingerprint,
-            "worker_attempt_id": worker_attempt_id,
-            "workflow_task_attempt": task_attempt,
-        });
-        // The preparation PHP records on both events, cleanup included.
-        if let Some(cleanup) = cleanup {
-            payload["local_preparation"]["cancellation_cleanup"] = cleanup.clone();
+        if let Some(group) = group {
+            // `LocalActivityRuntime::eventPayload`: the innermost group's
+            // fields and the path, then the admission (`admitGroupMember`).
+            for (key, value) in super::activity_metadata::payload_for_path(group.metadata) {
+                payload[key] = value;
+            }
+            payload["local_group_admission"] = group.admission.clone();
+        } else {
+            payload["local_preparation"] = json!({
+                "version": 1,
+                "descriptor_fingerprint": descriptor.fingerprint,
+                "worker_attempt_id": worker_attempt_id,
+                "workflow_task_attempt": task_attempt,
+            });
+            // The preparation PHP records on both events, cleanup included.
+            if let Some(cleanup) = cleanup {
+                payload["local_preparation"]["cancellation_cleanup"] = cleanup.clone();
+            }
         }
         Self::append(tx, &run_id, "ActivityScheduled", payload, Some(task_id), None).await?;
         tx.summary_changed(&run_id);

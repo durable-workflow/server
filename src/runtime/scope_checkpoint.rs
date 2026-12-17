@@ -43,6 +43,9 @@ pub(crate) enum Kind {
     /// `…/local-activities/checkpoint`, before a prepared local activity
     /// (`checkpointLocalActivityPrefix`, Server #1827).
     Local,
+    /// `…/local-activities/checkpoint-group`: a group of prepared local
+    /// activities admitted together (`checkpointLocalActivityGroup`).
+    Group,
 }
 
 impl Kind {
@@ -50,7 +53,7 @@ impl Kind {
     fn name(self) -> &'static str {
         match self {
             Kind::Scope => "cancellation_scope",
-            Kind::Local => "local_activity",
+            Kind::Local | Kind::Group => "local_activity",
         }
     }
 
@@ -59,6 +62,7 @@ impl Kind {
         match self {
             Kind::Scope => "portable_scope_checkpoint",
             Kind::Local => "portable_local_checkpoint",
+            Kind::Group => "portable_local_group_checkpoint",
         }
     }
 }
@@ -68,6 +72,9 @@ pub(crate) struct Checkpoint {
     pub(crate) id: String,
     pub(crate) start_sequence: i64,
     pub(crate) kind: Kind,
+    /// For a group, each `prepare_local_activity` as sent, by its command
+    /// index. The completion rules see its scheduling shadow instead.
+    pub(crate) members: std::collections::BTreeMap<usize, Value>,
 }
 
 impl Checkpoint {
@@ -82,6 +89,7 @@ impl Checkpoint {
             id: body["checkpoint_id"].as_str().unwrap_or_default().to_owned(),
             start_sequence: start_sequence.unwrap_or_default(),
             kind,
+            members: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -208,6 +216,10 @@ store_methods! {
         // (`PreparedLocalActivityPolicy::currentClaim`).
         if !Self::claim_supports_cancellation(&task)? {
             tx.rollback().await?;
+            if checkpoint.kind == Kind::Group {
+                let (status, response) = super::prepared_local::refused(body, &["worker_claim_capability"], super::prepared_local::Capability::Groups);
+                return Err(RuntimeError::Protocol { status, response });
+            }
             if checkpoint.kind == Kind::Local {
                 let (status, response) = super::prepared_local::refused(body, &["worker_claim_capability"], super::prepared_local::Capability::Prepared);
                 return Err(RuntimeError::Protocol { status, response });
@@ -217,6 +229,12 @@ store_methods! {
         if checkpoint.kind == Kind::Local && !super::prepared_local::claim_prepared(&DB::document_row(&task, "payload")?) {
             tx.rollback().await?;
             let (status, response) = super::prepared_local::refused(body, &["worker_claim_capability"], super::prepared_local::Capability::Prepared);
+            return Err(RuntimeError::Protocol { status, response });
+        }
+        // A group needs a claim issued to a worker that registered groups.
+        if checkpoint.kind == Kind::Group && !super::prepared_local::claim_groups(&DB::document_row(&task, "payload")?) {
+            tx.rollback().await?;
+            let (status, response) = super::prepared_local::refused(body, &["worker_claim_capability"], super::prepared_local::Capability::Groups);
             return Err(RuntimeError::Protocol { status, response });
         }
         let name = checkpoint.kind.name();
@@ -281,7 +299,14 @@ store_methods! {
             response["reason"] = Value::Null;
             return Ok(response);
         }
-        if DB::optional_string(&run, "cancellation_request_command_id")?.is_some() {
+        if DB::optional_string(&run, "cancellation_request_command_id")?.is_some() && checkpoint.kind == Kind::Group {
+            // An atomic group can prove cleanup on every member; anything
+            // else still needs the root delivery.
+            if let Some(reason) = Self::group_cleanup_refusal(&mut tx, &run, commands.len(), &checkpoint.members, checkpoint.start_sequence).await? {
+                tx.rollback().await?;
+                return refusal(reason);
+            }
+        } else if DB::optional_string(&run, "cancellation_request_command_id")?.is_some() {
             if !Self::root_cleanup_proved(&mut tx, &run, checkpoint.start_sequence).await? {
                 tx.rollback().await?;
                 return refusal("cancellation_requested");
@@ -349,7 +374,19 @@ store_methods! {
             grouped_condition_repeats: &grouped_condition_repeats,
         };
         let mut created = Vec::new();
+        let mut members = Vec::new();
         for (index, command) in commands.iter().enumerate() {
+            if let Some(raw) = checkpoint.members.get(&index) {
+                Self::guard_pending(&mut tx, &run_id, super::memo_limits::Pending::Activities, &limits, &task_id, &body["workflow_task_attempt"]).await?;
+                match self.admit_group_member(&mut tx, &run, &task, &mut sequence, raw, command, &checkpoint.id, &fingerprint, attempt).await? {
+                    Ok(member) => members.push(member),
+                    Err(reason) => {
+                        tx.rollback().await?;
+                        return refusal(reason);
+                    }
+                }
+                continue;
+            }
             match self.apply_non_terminal(&mut tx, &apply, index, command, &mut sequence, &mut created).await {
                 Ok(()) => {}
                 // `parallelCommandsMatchSequences`, and the meter's refusal.
@@ -386,6 +423,9 @@ store_methods! {
             "created_task_ids": created,
             "recorded_at": super::cancellation_scopes::iso(now()),
         });
+        if checkpoint.kind == Kind::Group {
+            receipt["local_activities"] = json!(members);
+        }
         let confirmation = super::condition_resolution_clock::CONFIRMATION;
         if let Some(wait_id) = body.get(confirmation) {
             receipt[confirmation] = wait_id.clone();
