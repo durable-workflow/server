@@ -1332,8 +1332,9 @@ impl super::Runtime {
         let Some(follow_up) = executed.follow_up else {
             return Ok((executed.status, executed.body));
         };
-        if follow_up.deferred {
-            self.dispatch_service_call(&follow_up.call_id).await?;
+        // A dispatch another node holds answers the call; wait for it.
+        if follow_up.deferred && !self.dispatch_service_call(&follow_up.call_id).await? {
+            self.await_service_call(&follow_up.call_id, self.dispatch_wait_seconds()).await?;
         }
         if let Some(seconds) = follow_up.wait_seconds {
             self.await_service_call(&follow_up.call_id, seconds).await?;

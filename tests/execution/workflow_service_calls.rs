@@ -615,3 +615,84 @@ async fn an_update_with_a_validator_is_validated_after_the_callers_turn() {
     runtime.close().await;
     database.remove().await;
 }
+
+/// Fails, on storage, any write that completes a service call.
+async fn refuse_call_completion(database: &TestDatabase) {
+    match database {
+        TestDatabase::Sqlite(_) => database.execute("CREATE TRIGGER refuse_call_completion BEFORE UPDATE ON workflow_service_calls WHEN NEW.status='completed' BEGIN SELECT RAISE(ABORT,'service call completion fault'); END").await,
+        TestDatabase::MySql { .. } => database.execute("CREATE TRIGGER refuse_call_completion BEFORE UPDATE ON workflow_service_calls FOR EACH ROW BEGIN IF NEW.status='completed' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='service call completion fault'; END IF; END").await,
+        TestDatabase::Postgres { .. } => {
+            database.execute("CREATE FUNCTION refuse_call_completion() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.status='completed' THEN RAISE EXCEPTION 'service call completion fault'; END IF; RETURN NEW; END $$").await;
+            database.execute("CREATE TRIGGER refuse_call_completion BEFORE UPDATE ON workflow_service_calls FOR EACH ROW EXECUTE FUNCTION refuse_call_completion()").await;
+        }
+    }
+}
+
+async fn allow_call_completion(database: &TestDatabase) {
+    match database {
+        TestDatabase::Postgres { .. } => database.execute("DROP TRIGGER refuse_call_completion ON workflow_service_calls").await,
+        _ => database.execute("DROP TRIGGER refuse_call_completion").await,
+    }
+}
+
+#[tokio::test]
+async fn a_dispatch_that_fails_on_storage_is_recovered_on_schedule_without_a_restart() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    billing_catalog(&app).await;
+    ledger(&app, "ledger-fault").await;
+    let (caller_run, task) = caller(&app, "fault-caller").await;
+    let (status, body) = finish_task(&app, &task, json!([call_command("status", "ledger-fault", arguments(vec![]))])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The dispatch takes its lease and gets the answer, but recording it
+    // fails on storage: the call stays open under the lease.
+    let query = target_task(&app, "query").await;
+    refuse_call_completion(&database).await;
+    let path = format!("/api/worker/query-tasks/{}/complete", query["query_task_id"].as_str().unwrap());
+    let (status, body) = target(&app, &path, json!({"lease_owner": "ledger-worker", "query_task_attempt": query["query_task_attempt"],
+        "result_envelope": envelope(Payload::String("lost".into()))})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let leased = rows(&database, "SELECT id,status FROM workflow_service_calls").await;
+    assert_eq!(leased.len(), 1);
+    assert_eq!(leased[0].1, "accepted", "{leased:?}");
+    assert!(poll(&app, "caller-worker", "workflow").await.is_null(), "the caller still waits");
+    let call = leased[0].0.clone();
+    let shown = show(&app, "status", &call).await;
+    assert!(shown["metadata"]["service_call_dispatch"]["lease_expires_at"].is_string(), "{shown}");
+
+    // Storage recovers and the lease lapses: the node's periodic recovery
+    // runs the query again, with no restart.
+    allow_call_completion(&database).await;
+    match &database {
+        TestDatabase::Sqlite(_) => database.execute("UPDATE workflow_service_calls SET metadata=json_set(metadata,'$.service_call_dispatch.lease_expires_at','2000-01-01T00:00:00.000000Z')").await,
+        TestDatabase::Postgres { .. } => database.execute("UPDATE workflow_service_calls SET metadata=jsonb_set(metadata::jsonb,'{service_call_dispatch,lease_expires_at}','\"2000-01-01T00:00:00.000000Z\"')::json").await,
+        TestDatabase::MySql { .. } => database.execute("UPDATE workflow_service_calls SET metadata=JSON_SET(metadata,'$.service_call_dispatch.lease_expires_at','2000-01-01T00:00:00.000000Z')").await,
+    }
+    let retried = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let task = target_poll(&app, "query").await;
+            if !task.is_null() {
+                break task;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }).await.expect("the periodic recovery runs the query again");
+    assert_ne!(retried["query_task_id"], query["query_task_id"]);
+    let path = format!("/api/worker/query-tasks/{}/complete", retried["query_task_id"].as_str().unwrap());
+    let (status, body) = target(&app, &path, json!({"lease_owner": "ledger-worker", "query_task_attempt": retried["query_task_attempt"],
+        "result_envelope": envelope(Payload::String("recovered".into()))})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    resumed(&app, &caller_run["run_id"]).await;
+    let history = run_history(&app, &caller_run["workflow_id"], &caller_run["run_id"]).await;
+    let events = service_events(&history);
+    assert_eq!(kinds(&events), [json!("ServiceCallStarted"), json!("ServiceCallCompleted")], "{history}");
+    assert_eq!(events[1]["payload"]["response_payload"], envelope(Payload::String("recovered".into())), "{history}");
+    let shown = show(&app, "status", &call).await;
+    assert_eq!((shown["status"].clone(), shown["retry_attempt_count"].clone(), shown["metadata"].get("service_call_dispatch").is_none()),
+        (json!("completed"), json!(1), true), "{shown}");
+    runtime.close().await;
+    database.remove().await;
+}

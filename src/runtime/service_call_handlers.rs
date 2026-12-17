@@ -24,11 +24,12 @@
 //!
 //! A deferred handler is recorded on the call's metadata
 //! (`service_call_dispatch`) in the call's transaction. A node runs it after
-//! the commit under a lease, so one dispatch runs at a time. A node that
-//! opens runs any deferred handler whose lease has lapsed, which covers a
-//! node that stopped mid-dispatch. A query repeated after such a stop is
-//! harmless, being read-only; an update is keyed by its call, so a repeat
-//! finds the same update.
+//! the commit under a lease, taken under the transition lock, so one
+//! dispatch runs at a time across nodes. Every node's background loop runs,
+//! every few seconds, any deferred handler whose lease has lapsed: a dispatch
+//! that failed on storage after taking its lease, or a node that stopped
+//! mid-dispatch. A query repeated this way is harmless, being read-only; an
+//! update is keyed by its call, so a repeat finds the same update.
 //!
 //! Differences from the engine:
 //! - The engine runs a query inline (protocol 1.20) or schedules it after
@@ -45,10 +46,19 @@ use tokio::sync::Semaphore;
 /// The call metadata key holding a deferred handler.
 pub(super) const DISPATCH: &str = "service_call_dispatch";
 
-/// The deferred calls a caller's completion admitted, or every one a node
-/// recovers at open. A dispatch's lease is in its metadata.
+/// The deferred calls a caller's completion admitted. A dispatch's lease is
+/// in its metadata.
 pub(super) const DEFERRED_SQL: &str = "SELECT id,metadata FROM workflow_service_calls WHERE caller_workflow_run_id=$1 AND status='accepted' AND resolved_binding_kind IN ('workflow_query','workflow_update')";
-pub(super) const RECOVERABLE_SQL: &str = "SELECT id,metadata FROM workflow_service_calls WHERE status='accepted' AND resolved_binding_kind IN ('workflow_query','workflow_update')";
+/// Every deferred call, for the periodic recovery: one read on
+/// `wf_service_calls_binding_kind_idx`.
+pub(super) const RECOVERABLE_SQL: &str = "SELECT id,metadata,updated_at FROM workflow_service_calls WHERE status='accepted' AND resolved_binding_kind IN ('workflow_query','workflow_update')";
+
+/// How often a node looks for deferred handlers to recover.
+pub(crate) const RECOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long the recovery leaves a deferred handler that has never been
+/// leased to the node that admitted it, which runs it after its commit.
+const UNCLAIMED_GRACE_SECONDS: i64 = 30;
 
 /// One call by id, with its deadline.
 pub(super) const CALL_SQL: &str = "SELECT c.*,d.call_deadline_at FROM workflow_service_calls c LEFT JOIN dw_service_call_deadlines d ON d.service_call_id=c.id WHERE c.id=$1";
@@ -532,17 +542,42 @@ store_methods! {
         Ok(json!({"accepted": true, "kind": kind, "workflow_instance_id": instance, label: name, "dispatch": "after_commit"}))
     }
 
-    /// The deferred calls a caller run admitted, or, with no run, every
-    /// deferred call a node can recover.
-    pub(crate) async fn deferred_service_calls(&self, caller_run: Option<&str>) -> Result<Vec<String>> {
-        let rows = match caller_run {
-            Some(run) => Self::query(DEFERRED_SQL).bind(run).fetch_all(&self.pool).await?,
-            None => Self::query(RECOVERABLE_SQL).fetch_all(&self.pool).await?,
-        };
+    /// The deferred calls a caller run admitted.
+    pub(crate) async fn deferred_service_calls(&self, caller_run: &str) -> Result<Vec<String>> {
+        let rows = Self::query(DEFERRED_SQL).bind(caller_run).fetch_all(&self.pool).await?;
         let mut ids = Vec::new();
         for row in rows {
             let metadata = DB::optional_document_row(&row, "metadata")?.unwrap_or(Value::Null);
             if at(&metadata, DISPATCH).is_object() {
+                ids.push(DB::string(&row, "id")?);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// The deferred calls the periodic recovery runs, in every namespace:
+    /// those whose lease has lapsed, and those never leased once the node
+    /// that admitted them has had its turn. A live lease is left to its
+    /// holder. Nothing is read under storage pressure.
+    pub(crate) async fn recoverable_service_calls(&self) -> Result<Vec<String>> {
+        if !self.storage_admission.snapshot().accepts_new_work() {
+            return Ok(Vec::new());
+        }
+        let now = crate::runtime::store::now();
+        let rows = Self::query(RECOVERABLE_SQL).fetch_all(&self.pool).await?;
+        let mut ids = Vec::new();
+        for row in rows {
+            let metadata = DB::optional_document_row(&row, "metadata")?.unwrap_or(Value::Null);
+            let dispatch = at(&metadata, DISPATCH);
+            if !dispatch.is_object() {
+                continue;
+            }
+            let due = match at(dispatch, "lease_expires_at").as_str() {
+                Some(lease) => DateTime::parse_from_rfc3339(lease).is_ok_and(|lease| lease <= now),
+                None => DB::optional_instant(&row, "updated_at")?
+                    .is_none_or(|updated| updated <= now - chrono::Duration::seconds(UNCLAIMED_GRACE_SECONDS)),
+            };
+            if due {
                 ids.push(DB::string(&row, "id")?);
             }
         }
@@ -716,10 +751,12 @@ impl crate::runtime::Runtime {
 
     /// Runs one call's deferred handler through its target namespace's own
     /// route path, then records the answer. A call another dispatch holds,
-    /// or one already closed, is left alone.
-    pub(crate) async fn dispatch_service_call(&self, call_id: &str) -> Result<()> {
+    /// or one already closed, is left alone: the answer is whether this
+    /// dispatch ran. A storage failure after the lease is taken leaves the
+    /// call to the periodic recovery once the lease lapses.
+    pub(crate) async fn dispatch_service_call(&self, call_id: &str) -> Result<bool> {
         let Some(dispatch) = self.claim_service_call_dispatch(call_id, self.dispatch_lease_seconds()).await? else {
-            return Ok(());
+            return Ok(false);
         };
         let target = self.in_namespace(&dispatch.namespace);
         let input = match &dispatch.blob {
@@ -755,7 +792,14 @@ impl crate::runtime::Runtime {
             }
             Err(error) => return Err(error),
         };
-        self.finish_service_call_dispatch(&dispatch.call_id, dispatched).await
+        self.finish_service_call_dispatch(&dispatch.call_id, dispatched).await?;
+        Ok(true)
+    }
+
+    /// How long a client request waits for a deferred handler another
+    /// dispatch holds.
+    pub(crate) fn dispatch_wait_seconds(&self) -> i64 {
+        self.dispatch_lease_seconds()
     }
 
     /// Runs, off the request, the deferred handlers a caller's completion
@@ -763,38 +807,32 @@ impl crate::runtime::Runtime {
     pub(crate) fn spawn_service_call_dispatches(&self, caller_run: String) {
         let runtime = self.clone();
         tokio::spawn(async move {
-            let calls = match runtime.deferred_service_calls(Some(&caller_run)).await {
-                Ok(calls) => calls,
-                Err(error) => return eprintln!("service_call_dispatch_failed: {error}"),
-            };
-            for call in calls {
-                let runtime = runtime.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = runtime.dispatch_service_call(&call).await {
-                        eprintln!("service_call_dispatch_failed: {error}");
-                    }
-                });
+            match runtime.deferred_service_calls(&caller_run).await {
+                Ok(calls) => runtime.spawn_dispatches(calls),
+                Err(error) => eprintln!("service_call_dispatch_failed: {error}"),
             }
         });
     }
 
-    /// Runs, off the request, every deferred handler whose lease has
-    /// lapsed: a node that opens recovers dispatches a stopped node left.
-    pub(crate) fn spawn_service_call_recovery(&self) {
-        let runtime = self.clone();
-        tokio::spawn(async move {
-            let Ok(calls) = runtime.deferred_service_calls(None).await else {
-                return;
-            };
-            for call in calls {
-                let runtime = runtime.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = runtime.dispatch_service_call(&call).await {
-                        eprintln!("service_call_dispatch_failed: {error}");
-                    }
-                });
-            }
-        });
+    /// One pass of the periodic recovery: every deferred handler whose lease
+    /// has lapsed, or that was never leased, runs again off the pass. The
+    /// lease, taken under the transition lock, lets one node run it.
+    pub(crate) async fn recover_service_call_dispatches(&self) {
+        match self.recoverable_service_calls().await {
+            Ok(calls) => self.spawn_dispatches(calls),
+            Err(error) => eprintln!("service_call_dispatch_recovery_failed: {error}"),
+        }
+    }
+
+    fn spawn_dispatches(&self, calls: Vec<String>) {
+        for call in calls {
+            let runtime = self.clone();
+            tokio::spawn(async move {
+                if let Err(error) = runtime.dispatch_service_call(&call).await {
+                    eprintln!("service_call_dispatch_failed: {error}");
+                }
+            });
+        }
     }
 }
 

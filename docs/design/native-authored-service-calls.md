@@ -305,13 +305,21 @@ the path a request to the target namespace takes, never a copy of it:
   (kind, instance, name and request) in its transaction and stays
   `accepted`. A caller's completion that admitted calls spawns their
   dispatch after it commits; the client path runs it before it answers. A
-  dispatch takes a lease on the call under the transition lock, so one runs
-  at a time. Its answer is recorded in a new transaction, which records the
-  call's one attempt and delivers a closed call to its caller. A node that
-  opens runs every deferred handler whose lease has lapsed, which recovers a
-  dispatch a stopped node left. A query repeated this way is harmless, being
-  read-only, and an update is keyed by its call, so a repeat finds the same
-  update.
+  dispatch takes a lease on the call under the transition lock, which
+  serializes transitions across nodes, so one dispatch runs at a time. Its
+  answer is recorded in a new transaction, which records the call's one
+  attempt and delivers a closed call to its caller.
+- **Recovery.** Every node runs a background loop beside its ticker, under
+  the same stop and storage-pressure gate, which every 5 seconds reads the
+  deferred calls (one read on `wf_service_calls_binding_kind_idx`, returning
+  nothing when no call is deferred). It runs again each whose lease has
+  lapsed, and each never leased 30 seconds after it was recorded, leaving a
+  live lease to its holder. This recovers a dispatch that failed on storage
+  after taking its lease (a deadlock, a dropped connection, a lock timeout)
+  once the lease lapses, without a restart, and a dispatch a stopped node
+  left. A query repeated this way is harmless, being read-only, and an
+  update is keyed by its call, so a repeat finds the same update. A client
+  request whose dispatch another node holds waits for the call to close.
 - **Client path waits.** A sync update's call (or one whose request says
   `wait_for: completed`) waits after commit up to `wait_timeout_seconds`,
   else the update wait default, for the update's outcome to close it, as
