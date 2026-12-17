@@ -4059,8 +4059,9 @@ where
             return Ok(None);
         }
         // `workerCanSatisfySession`: a session-bound activity goes only to
-        // a worker on protocol 1.8 or newer, on the session's queue, with
-        // every requirement among its capabilities.
+        // a worker on protocol 1.8 or newer that registered worker sessions
+        // (Server #1880), on the session's queue, with every requirement
+        // among its capabilities.
         let session = match activity.as_ref() {
             Some(activity) => DB::optional_document_row(activity, "activity_options")?
                 .and_then(|options| super::worker_sessions::CommandSession::from_snapshot(&options["worker_session"])),
@@ -4071,14 +4072,17 @@ where
             None => queue.to_owned(),
         };
         if let Some(session) = &session {
-            let capabilities: Vec<String> = DB::optional_document_row(worker, "capabilities")?
+            let listed = DB::optional_document_row(worker, "capabilities")?;
+            let opted_in = super::sticky_execution::registration_supports(listed.as_ref(),
+                DB::optional_document_row(worker, "capability_manifest")?.as_ref(), super::worker_sessions::CAPABILITY);
+            let capabilities: Vec<String> = listed
                 .as_ref()
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
                 .filter_map(|value| value.as_str().map(str::to_owned))
                 .collect();
-            if !session.claimable_by(protocol_version, &DB::string(worker, "task_queue")?, &activity_queue, &capabilities) {
+            if !session.claimable_by(protocol_version, opted_in, &DB::string(worker, "task_queue")?, &activity_queue, &capabilities) {
                 return Ok(None);
             }
         }

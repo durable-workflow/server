@@ -9,6 +9,14 @@
 //! its own `failure_reason => null` out, so a reused or reacquired session
 //! keeps its old failure reason (Server #737). Native clears it, as that code
 //! intends; the shared fixture bounds the difference explicitly.
+//!
+//! Native also closes a published gap in the activity claim: PHP's
+//! `ActivityTaskPoller::workerCanSatisfySession` checks only the session's
+//! queue and requirements, so a worker that never registered
+//! `worker_sessions` can claim a session activity and be recorded as the
+//! holder of a session it never renews or closes. Native offers a session
+//! activity only to a registration that lists and supports `worker_sessions`
+//! (Server #1880).
 use super::laravel_validation::{Rule, failure_messages, rule_errors};
 use super::transaction::Transaction;
 use super::{Result, RuntimeError, store::now};
@@ -29,6 +37,8 @@ pub(super) const MAX_CONCURRENT_ACTIVITIES: i64 = 1_000;
 const DEFAULT_TTL_SECONDS: i64 = 1800;
 const DEFAULT_MAX_CONCURRENT_ACTIVITIES: i64 = 1;
 const MINIMUM_PROTOCOL: (u64, u64) = (1, 8);
+/// The registration capability a worker opts in to holding sessions with.
+pub(super) const CAPABILITY: &str = "worker_sessions";
 
 const SESSION_BY_ID: &str = "SELECT id,session_id,connection,queue,requirements,status,lease_owner,lease_expires_at,ttl_expires_at,closed_at,failure_reason,lease_seconds,ttl_seconds,max_concurrent_activities,CASE WHEN create_if_missing THEN 1 ELSE 0 END AS create_if_missing_flag,CASE WHEN allow_reacquire_after_failure THEN 1 ELSE 0 END AS allow_reacquire_flag,last_heartbeat_at,created_at,updated_at FROM workflow_worker_sessions WHERE namespace=$1 AND session_id=$2";
 const SESSIONS_TO_REFRESH: &str = "SELECT session_id FROM workflow_worker_sessions WHERE namespace=$1 AND (status='active' OR (status<>'closed' AND ttl_expires_at<=$2 AND (failure_reason IS NULL OR failure_reason<>'ttl_expired'))) ORDER BY id";
@@ -327,9 +337,12 @@ impl CommandSession {
     }
 
     /// `workerCanSatisfySession`: the claiming worker's protocol, task queue
-    /// and capabilities.
-    pub(super) fn claimable_by(&self, protocol: &str, worker_queue: &str, activity_queue: &str, capabilities: &[String]) -> bool {
+    /// and capabilities. `opted_in` is whether its registration lists and
+    /// supports `worker_sessions`, which published PHP doesn't check
+    /// (Server #1880).
+    pub(super) fn claimable_by(&self, protocol: &str, opted_in: bool, worker_queue: &str, activity_queue: &str, capabilities: &[String]) -> bool {
         sessions_gate(protocol).is_ok()
+            && opted_in
             && self.queue.as_deref().unwrap_or(activity_queue) == worker_queue
             && missing_from(&self.requirements, capabilities).is_empty()
     }
@@ -1246,7 +1259,15 @@ mod tests {
         let stored = CommandSession::from_snapshot(&json!({"session_id":"s","requirements":body["requirements"]})).unwrap();
         assert_eq!(stored.requirements, options.requirements);
         let capabilities = options.requirements.clone();
-        assert!(stored.claimable_by("1.20", "q", "q", &capabilities));
-        assert!(!stored.claimable_by("1.20", "q", "q", &capabilities[1..]));
+        assert!(stored.claimable_by("1.20", true, "q", "q", &capabilities));
+        assert!(!stored.claimable_by("1.20", true, "q", "q", &capabilities[1..]));
+    }
+
+    #[test]
+    fn only_an_opted_in_worker_can_claim_a_session_activity() {
+        let open = CommandSession::from_snapshot(&json!({"session_id":"s"})).unwrap();
+        assert!(open.claimable_by("1.20", true, "q", "q", &[]));
+        assert!(!open.claimable_by("1.20", false, "q", "q", &[]));
+        assert!(!open.claimable_by("1.7", true, "q", "q", &[]));
     }
 }
