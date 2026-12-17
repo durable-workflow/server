@@ -133,7 +133,6 @@ store_methods! {
     }
 
     pub(super) async fn release_unsupported_sdk_behavior_flag(&self, task_id: &str, body: Value) -> Result<Value> {
-        use subtle::ConstantTimeEq;
 
         if !self.workflow_turn_mode.reads_sdk_behavior_flags() {
             return Err(refuse(StatusCode::CONFLICT, "sdk_behavior_flags_reader_not_negotiated"));
@@ -146,7 +145,7 @@ store_methods! {
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
         }
         let token = self.workflow_reader_registration_token(&mut tx, report.worker).await?.ok_or_else(lost)?;
-        if !bool::from(token.as_bytes().ct_eq(report.token.as_bytes())) {
+        if !super::constant_time::eq_str(&token, report.token) {
             return Err(lost());
         }
         let run_id = DB::string(&task, "workflow_run_id")?;

@@ -1926,7 +1926,6 @@ where
         &self, task_id: &str, body: &Value, config: &QueryTaskConfig,
     ) -> Result<Value> {
         use super::workflow_turns::{UNSUPPORTED_PATCH, unsupported_patch_report};
-        use subtle::ConstantTimeEq;
 
         if !self.workflow_turn_mode.negotiates() {
             return Err(refuse(StatusCode::CONFLICT, "staged_workflow_patches_not_negotiated"));
@@ -1944,7 +1943,7 @@ where
         let (registration, proof) = Self::query_worker_registration(&mut *tx, self.namespace.as_ref(), owner, config)
             .await?.ok_or_else(lost)?;
         let active = DB::string(&registration, "token")?;
-        if !bool::from(active.as_bytes().ct_eq(token.as_bytes())) {
+        if !super::constant_time::eq_str(&active, token) {
             return Err(lost());
         }
         let receipt = json!({"query_task_id":task_id,"query_task_attempt":attempt,

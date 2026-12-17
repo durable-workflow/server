@@ -12,7 +12,6 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use subtle::ConstantTimeEq;
 
 use super::command_context::CommandRequest;
 use super::http_request_metrics::{self, HttpRequestMetrics};
@@ -535,7 +534,7 @@ fn authenticate_static(runtime: &Runtime, provided: Option<&str>) -> Option<(Pri
     let matches = |secret: Option<&str>| {
         secret
             .filter(|secret| !secret.is_empty())
-            .is_some_and(|secret| bool::from(provided.as_bytes().ct_eq(secret.as_bytes())))
+            .is_some_and(|secret| super::constant_time::eq_str(provided, secret))
     };
     for (secret, role) in runtime.role_tokens.iter().zip(["worker", "operator", "admin"]) {
         if matches(secret.as_deref()) {

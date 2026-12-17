@@ -222,9 +222,9 @@ pub(crate) fn incarnation_digest(token: &str) -> String {
     Sha256::digest(token.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Equal tokens, compared without an early exit (`hash_equals`).
+/// Equal tokens, compared in constant time via SHA-256 digests.
 fn same_token(left: &str, right: &str) -> bool {
-    left.len() == right.len() && left.bytes().zip(right.bytes()).fold(0, |differs, (a, b)| differs | (a ^ b)) == 0
+    super::constant_time::eq_str(left, right)
 }
 
 fn string_value(value: &Value) -> Option<String> {

@@ -626,7 +626,6 @@ where
     }
 
     pub(super) async fn release_unsupported_workflow_patch(&self, task_id: &str, body: Value) -> Result<Value> {
-        use subtle::ConstantTimeEq;
 
         if !self.workflow_turn_mode.negotiates() {
             return Err(refuse(StatusCode::CONFLICT, "staged_workflow_patches_not_negotiated"));
@@ -642,7 +641,7 @@ where
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
         }
         let token = self.workflow_reader_registration_token(&mut tx, worker).await?.ok_or_else(lost)?;
-        if !bool::from(token.as_bytes().ct_eq(supplied.as_bytes())) {
+        if !super::constant_time::eq_str(&token, supplied) {
             return Err(lost());
         }
         let run_id = DB::string(&task, "workflow_run_id")?;

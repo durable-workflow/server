@@ -90,9 +90,9 @@ impl LeaseCredentialPolicy {
     }
 }
 
-/// Constant-time token comparison.
+/// Constant-time token comparison via SHA-256 digests (no length leak).
 fn same_token(left: &str, right: &str) -> bool {
-    left.len() == right.len() && left.bytes().zip(right.bytes()).fold(0, |differs, (a, b)| differs | (a ^ b)) == 0
+    super::constant_time::eq_str(left, right)
 }
 
 /// The refusal for a missing or wrong lease credential. It names neither the

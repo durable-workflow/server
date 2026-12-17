@@ -403,10 +403,9 @@ pub(super) fn hmac(canonical: &str, key: &str) -> String {
     hex(&mac.finalize().into_bytes())
 }
 
-/// `hash_equals`.
+/// `hash_equals` via SHA-256 digests so lengths do not short-circuit.
 fn equal(left: &str, right: &str) -> bool {
-    use subtle::ConstantTimeEq;
-    left.len() == right.len() && bool::from(left.as_bytes().ct_eq(right.as_bytes()))
+    super::constant_time::eq_str(left, right)
 }
 
 fn check_integrity(raw: Option<&Php>, unsigned: &PhpArray, key: Option<&str>, findings: &mut Findings) -> Value {
