@@ -785,12 +785,15 @@ async def nexus(run):
             started = bound.get("accepted") is True and bound.get("status") == "started"
             run.check(f"{name} SDK sees native refuse or start a workflow-bound handler", refusal or started, bound)
 
-        # Authored caller workflows: native does not run them yet (Server #1746).
-        # Python SDK 2.46.0 and later refuse in workflow code and fail the
-        # run with ServiceOperationsUnavailable (sdk-python#518); earlier ones
-        # send the command, and native refuses it.
+        # Authored caller workflows: native does not advertise them yet
+        # (Server #1746). Python SDK 2.46.0 and later refuse in workflow code
+        # and fail the run with ServiceOperationsUnavailable (sdk-python#518);
+        # earlier ones send the command. An image before Server #1746's third
+        # slice refuses it; a later one admits the caller's activity_execution
+        # call, whose activity no worker here runs, so the caller waits.
         python_refuses = version_at_least(importlib.metadata.version("durable-workflow"), (2, 46, 0))
         failures = {}
+        admitted = {}
         workers = Workers()
         try:
             for runtime in ("sdk-php", "sdk-python"):
@@ -808,8 +811,12 @@ async def nexus(run):
                                                                   "describe": described,
                                                                   "failure": failures[runtime]}
                 fails_run = runtime == "sdk-python" and python_refuses
-                run.check(f"{runtime} authored caller: native admits no service call from workflow code",
-                          started.get("ok") and not any(str(e).startswith("ServiceCall") for e in events)
+                sends = runtime == "sdk-python" and not python_refuses
+                admitted[runtime] = any(str(e) == "ServiceCallStarted" for e in events)
+                called = any(str(e).startswith("ServiceCall") for e in events)
+                run.check(f"{runtime} authored caller: native admits no service call from workflow code"
+                          + (", or admits its activity call" if sends else ""),
+                          started.get("ok") and (not called or (sends and admitted[runtime]))
                           and (described.get("status") == "failed" if fails_run
                                else described.get("status") not in ("completed", "failed")),
                           {"events": events, "describe": described})
@@ -817,14 +824,17 @@ async def nexus(run):
             workers.stop_all()
         # The PHP SDK refuses locally because native does not advertise
         # start_service_operation. An earlier Python SDK sends it: an image
-        # before Server #1746 refuses the command, and a later one refuses
-        # the caller's activity_execution operation until that kind runs.
+        # before Server #1746 refuses the command, a later one refused the
+        # caller's activity_execution operation until its third slice, and
+        # one since admits it.
         for runtime, markers in (("sdk-php", ("service_operations_unavailable",)),
                                  ("sdk-python", None if python_refuses
                                   else ("unsupported_workflow_command", "rust_capability_not_implemented"))):
             if markers is None:
                 run.check(f"{runtime} authored caller: the run fails with ServiceOperationsUnavailable",
                           "ServiceOperationsUnavailable" in json.dumps(failures.get(runtime)), failures.get(runtime))
+                continue
+            if admitted.get(runtime):
                 continue
             path = [name for name in os.listdir(RESULT_DIR) if name.startswith(f"worker-{runtime}-native-nexus")]
             text = "".join(open(os.path.join(RESULT_DIR, name), encoding="utf8").read() for name in path)

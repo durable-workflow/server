@@ -1,9 +1,11 @@
 use super::*;
 
-// Nexus service-call execution, show and cancel for the handler kinds that
-// stay accepted (`activity_execution`, `invocable_http`), with the boundary's
-// refusals, retries, deadlines and idempotent replays. The shared
-// `service-calls` fixture records the same requests against published 2.11.1.
+// Nexus service-call execution, show and cancel for the handler kinds whose
+// call stays accepted at execute (`activity_execution`, `invocable_http`),
+// with the boundary's refusals, retries, deadlines and idempotent replays.
+// The shared `service-calls` fixture records the same requests against
+// published 2.11.1. An activity call's activity now runs, and its close
+// closes the call (Server #1746, `activity_service_calls`).
 
 const OPERATIONS: &str = "/api/service-endpoints/pay/services/billing/operations";
 
@@ -57,7 +59,10 @@ async fn executed_calls_stay_accepted_with_their_handler_stamped() {
     assert_eq!(call["id"], call["service_call_id"]);
     assert!(is_upper_ulid(&call["resolved_target_reference"]), "{call}");
     assert_eq!(call["handler"], json!({"accepted": true, "kind": "activity_execution",
-        "activity_execution_id": call["resolved_target_reference"], "activity_class": "charge-activity", "activity_type": "charge-activity"}));
+        "activity_execution_id": call["resolved_target_reference"], "activity_class": "charge-activity", "activity_type": "charge-activity",
+        "activity_id": format!("service-call:{}", call["id"].as_str().unwrap()), "workflow_run_id": call["linked_workflow_run_id"],
+        "task_queue": "qx", "namespace": "default"}));
+    assert!(call["linked_workflow_run_id"].is_string(), "the call is linked to its activity's host run: {call}");
     assert_eq!((call["metadata"]["boundary_key"].clone(), call["metadata"]["connection"].clone(), call["metadata"]["queue"].clone()),
         (json!("Partner-NS|default|pay|billing|charge"), json!("cx"), json!("qx")));
     assert_eq!((call["caller_principal_subject"].clone(), call["caller_principal_roles"].clone(), call["caller_principal_claims"].clone()),
@@ -388,7 +393,8 @@ async fn catalog_reads_list_the_recorded_calls() {
     assert_eq!((shown["caller_link"].clone(), shown["payloads_in_observer_namespace"].clone(), shown["result_envelope"].clone(),
         shown["failure_type"].clone(), shown["linked_run_ref"].clone(), shown["deadline_policy"].clone()),
         (json!({"namespace": "partner", "workflow_instance_id": "wf-caller", "workflow_run_id": null, "in_observer_namespace": false}),
-            json!(true), Value::Null, Value::Null, Value::Null, json!([])));
+            json!(true), Value::Null, Value::Null, json!({"namespace": "default", "workflow_instance_id": second["linked_workflow_instance_id"],
+                "workflow_run_id": second["linked_workflow_run_id"], "in_observer_namespace": true}), json!([])));
     let (status, refused_shown) = request(&app, "GET", &format!("/api/service-catalog/calls/{}", refused["service_call_id"].as_str().unwrap()),
         Value::Null).await;
     assert_eq!((status, refused_shown["outcome"].clone()), (StatusCode::OK, json!("rejected_forbidden")));

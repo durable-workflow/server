@@ -559,9 +559,9 @@ where
         closed_at: DateTime<Utc>,
     ) -> Result<()> {
         // Every closing run passes here: the service calls it is the started
-        // target of close with it (Server #1746).
-        Box::pin(Self::close_linked_service_calls(tx, child, resolution, closed_at)).await?;
+        // target of, or hosts the activity of, close with it (Server #1746).
         let child_run = DB::string(child, "id")?;
+        Box::pin(Self::close_linked_service_calls(tx, &child_run, resolution, closed_at)).await?;
         let started = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='WorkflowStarted' ORDER BY sequence LIMIT 1")
             .bind(&child_run).fetch_one(&mut **tx).await?;
         let original = DB::document_row(&started, "payload")?;

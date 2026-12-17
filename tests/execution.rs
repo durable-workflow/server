@@ -365,6 +365,8 @@ mod service_calls;
 mod authored_service_calls;
 #[path = "execution/workflow_service_calls.rs"]
 mod workflow_service_calls;
+#[path = "execution/activity_service_calls.rs"]
+mod activity_service_calls;
 #[path = "execution/task_queue_build_ids.rs"]
 mod task_queue_build_ids;
 #[path = "execution/start_timeouts.rs"]

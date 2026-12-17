@@ -25,9 +25,12 @@
 //! `workflow_update` closes with its update's outcome; `workflow_query`
 //! completes with its answer, which a node fetches after the caller's turn
 //! commits. A binding without an instance takes the command's
-//! `target_workflow_instance_id`. Not yet run, refused 501
+//! `target_workflow_instance_id`. An `activity_execution` binding schedules
+//! its activity in the target namespace (`activities`), whose host run's
+//! close closes the call. Not yet run, refused 501
 //! `rust_capability_not_implemented` before anything is written:
-//! - the activity and invocable carrier handler kinds;
+//! - the invocable carrier handler kind, and an activity binding that names
+//!   an already issued activity;
 //! - an external request payload reference;
 //! - the options `service_call_id`, `target_workflow_run_id`, `labels`,
 //!   `memo`, `search_attributes`, `duplicate_start_policy` and
@@ -72,8 +75,9 @@ const PRINCIPAL_FIELDS: &[&str] = &["principal_subject", "principal_method", "pr
 const LATER: &[&str] = &["service_call_id", "target_workflow_run_id", "labels", "memo", "search_attributes",
     "duplicate_start_policy", "request_payload_reference"];
 
-/// Open calls a closing run is the linked target of.
-pub(super) const LINKED_CALLS_SQL: &str = "SELECT c.*,d.call_deadline_at FROM workflow_service_calls c LEFT JOIN dw_service_call_deadlines d ON d.service_call_id=c.id WHERE c.linked_workflow_run_id=$1 AND c.resolved_binding_kind='workflow_run' AND c.status IN ('pending','accepted','started') ORDER BY c.created_at,c.id";
+/// Open calls a closing run is the linked target of: a run a call started,
+/// or the host run of an activity a call scheduled.
+pub(super) const LINKED_CALLS_SQL: &str = "SELECT c.*,d.call_deadline_at FROM workflow_service_calls c LEFT JOIN dw_service_call_deadlines d ON d.service_call_id=c.id WHERE c.linked_workflow_run_id=$1 AND c.resolved_binding_kind IN ('workflow_run','activity_execution') AND c.status IN ('pending','accepted','started') ORDER BY c.created_at,c.id";
 
 /// The admission events a caller's run recorded for its calls.
 pub(super) const ADMISSIONS_SQL: &str = "SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ServiceOperationScheduled','ServiceCallStarted') ORDER BY sequence";
@@ -495,7 +499,8 @@ store_methods! {
         if let Some(message) = deadline_policy_error(&array_or_null(operation.document("deadline_policy"))) {
             return Err(invalid("deadline_policy", message));
         }
-        if !super::handlers::workflow_bound(kind) {
+        let activity = super::activities::runs(kind, &operation);
+        if !super::handlers::workflow_bound(kind) && !activity {
             return Err(not_implemented());
         }
         // An authored call's concurrency lease lives until it expires, as an
@@ -515,9 +520,14 @@ store_methods! {
                 let target_instance = trimmed(command, "target_workflow_instance_id");
                 let business_key = trimmed(command, "business_key");
                 let input = super::handlers::HandlerInput { blob: Some(&authored.blob), target_instance: target_instance.as_deref(),
-                    business_key: business_key.as_deref(), codec, limits, attempt: 1, max: 1 };
+                    business_key: business_key.as_deref(), queue: execution.queue.as_deref(),
+                    connection: execution.connection.as_deref(), codec, limits, attempt: 1, max: 1 };
                 let attempted = crate::runtime::store::now();
-                handler = self.run_workflow_handler(tx, &mut call, &operation, &input).await?;
+                handler = if activity {
+                    self.schedule_activity(tx, &mut call, &operation, &input).await?
+                } else {
+                    self.run_workflow_handler(tx, &mut call, &operation, &input).await?
+                };
                 // A deferred handler's attempt is recorded when it runs.
                 if at(&call.metadata, super::handlers::DISPATCH).is_null() {
                     let entry = Self::attempt_entry(&call, &handler, 1, attempted, false, None);
@@ -614,17 +624,23 @@ store_methods! {
     }
 
     /// `LinkedServiceCallCloser::closeForTerminalEvent`: the open calls a
-    /// closing run is the started target of close with it, and their callers
-    /// receive the outcome. A call past its deadline times out instead.
+    /// closing run is the started target of, or hosts the activity of, close
+    /// with it, and their callers receive the outcome. A call past its
+    /// deadline times out instead.
     pub(crate) async fn close_linked_service_calls(
         tx: &mut Transaction<'_, DB>,
-        run: &DB::Row,
+        run_id: &str,
         resolution: ChildResolution<'_>,
         closed_at: DateTime<Utc>,
     ) -> Result<()> {
-        let calls = Self::query(LINKED_CALLS_SQL).bind(DB::string(run, "id")?).fetch_all(&mut **tx).await?;
+        let calls = Self::query(LINKED_CALLS_SQL).bind(run_id).fetch_all(&mut **tx).await?;
         for row in calls {
             let mut call = Self::service_call_row(&row)?;
+            // An activity call that only records an owning workflow is not
+            // closed by that workflow's close.
+            if call.binding_kind.as_deref() == Some("activity_execution") && !super::activities::hosted_by(&call, run_id) {
+                continue;
+            }
             if !call.expire(closed_at) {
                 close_linked(&mut call, resolution, closed_at);
             }

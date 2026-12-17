@@ -112,6 +112,10 @@ pub(crate) struct HandlerInput<'a> {
     /// binding without an instance falls back to.
     pub(crate) target_instance: Option<&'a str>,
     pub(crate) business_key: Option<&'a str>,
+    /// The request's `queue` and `connection`, which an activity binding
+    /// without its own falls back to.
+    pub(crate) queue: Option<&'a str>,
+    pub(crate) connection: Option<&'a str>,
     pub(crate) codec: Arc<Semaphore>,
     pub(crate) limits: crate::runtime::memo_limits::StructuralLimits,
     pub(crate) attempt: i64,
