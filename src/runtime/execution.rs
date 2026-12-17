@@ -153,7 +153,7 @@ impl TimerScheduler {
                             Storage::MySql(store) => store.for_maintenance().retention_maintenance().await,
                         };
                         if let Err(error) = result {
-                            eprintln!("retention_maintenance_failed: {error}");
+                            error.log_background_failure("retention_maintenance_failed");
                         }
                     }
                 }
@@ -212,7 +212,7 @@ impl TimerScheduler {
                             Storage::MySql(store) => { let store = store.for_maintenance(); if store.run_summaries.sweep_due() { Some(store.sweep_run_summary_outbox().await) } else { None } },
                         };
                         if let Some(Err(error)) = swept {
-                            eprintln!("run_summary_sweep_failed: {error}");
+                            error.log_background_failure("run_summary_sweep_failed");
                         }
                     }
                 }

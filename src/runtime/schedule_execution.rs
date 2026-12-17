@@ -190,7 +190,7 @@ where
             Err(error) => {
                 return Err(RuntimeError::Protocol {
                     status: StatusCode::INTERNAL_SERVER_ERROR,
-                    response: json!({"schedule_id":schedule,"outcome":"trigger_failed","reason":error.to_string()}),
+                    response: json!({"schedule_id":schedule,"outcome":"trigger_failed","reason":error.safe_reason()}),
                 });
             }
         };
@@ -647,18 +647,10 @@ where
         if super::worker_incarnations::transient_reason(&error).is_some() {
             return Err(error);
         }
-        let reason = match &error {
-            // Database text can carry stored payloads. The schedule's visible
-            // actions get the HTTP surface's bounded reason, and the log gets
-            // only the bounded driver diagnostic.
-            RuntimeError::Database(_) | RuntimeError::Migration(_) => {
-                if let Some(diagnostic) = error.storage_diagnostic() {
-                    eprintln!("{diagnostic}");
-                }
-                "storage_unavailable".to_owned()
-            }
-            _ => error.to_string(),
-        };
+        // Database/IO/JSON text can carry stored payloads. The schedule's
+        // visible actions get the HTTP surface's bounded reason, and the log
+        // gets only the bounded driver diagnostic.
+        let reason = error.safe_reason();
         // A failure to record it is a storage failure of its own: the tick
         // fails and the occurrence is retried.
         self.record_failure(key, &reason).await

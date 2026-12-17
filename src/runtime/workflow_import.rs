@@ -1460,6 +1460,12 @@ fn cast_enum<'a>(allowed: &[&str], name: &str, value: Option<&'a str>) -> std::r
     }
 }
 
+/// Redacts SQL/driver error text before it can enter an import report, logging
+/// only the bounded storage diagnostic.
+fn storage_reason(error: impl Into<super::RuntimeError>) -> String {
+    error.into().safe_reason()
+}
+
 store_methods! {
     /// The run with this id in any namespace: PHP's lookup is global, and a
     /// run id is unique across the store.
@@ -1497,13 +1503,13 @@ store_methods! {
     /// `writeBundle` in one transaction: the written row counts, or the
     /// message of whatever failed (nothing stays).
     pub(crate) async fn import_write(&self, plan: &Plan) -> std::result::Result<Rows, ImportFailure> {
-        let mut tx = self.begin().await.map_err(|error| error.to_string())?;
+        let mut tx = self.begin().await.map_err(storage_reason)?;
         // Write transitions are serialized, so this judgement holds for the
         // rest of the transaction; a refusal drops it with nothing written.
         let target = Target::of(&plan.bundle, &plan.summary);
         if plan.revision == Revision::WorkflowTurns
             && Self::query("SELECT name FROM workflow_namespaces WHERE name=$1")
-                .bind(self.namespace.as_ref()).fetch_optional(&mut *tx).await.map_err(|error| error.to_string())?.is_none()
+                .bind(self.namespace.as_ref()).fetch_optional(&mut *tx).await.map_err(storage_reason)?.is_none()
         {
             return Err(ImportFailure::Refused(TargetRefusal {
                 rule: "target.namespace_missing",
@@ -1512,9 +1518,9 @@ store_methods! {
         }
         if plan.revision == Revision::WorkflowTurns
             && let Some(existing) = Self::query("SELECT import_source,import_dedupe_key,namespace FROM workflow_runs WHERE id=$1")
-                .bind(&target.run_id).fetch_optional(&mut *tx).await.map_err(|error| error.to_string())?
+                .bind(&target.run_id).fetch_optional(&mut *tx).await.map_err(storage_reason)?
         {
-            let field = |name| DB::optional_string(&existing, name).map_err(|error| error.to_string());
+            let field = |name| DB::optional_string(&existing, name).map_err(storage_reason);
             if field("import_source")?.as_deref() == Some(PORTABLE_IMPORT_SOURCE)
                 && field("namespace")?.as_deref() == Some(self.namespace.as_ref())
                 && field("import_dedupe_key")?.as_deref() == text(plan.bundle.get("dedupe_key"))
@@ -1532,7 +1538,7 @@ store_methods! {
         }
         let rows = Self::import_rows(&mut tx, plan, self.namespace.as_ref()).await?;
         if let Some(projection) = &plan.projection {
-            Self::restore_workflow_turns(&mut tx, &target.run_id, projection).await.map_err(|error| error.to_string())?;
+            Self::restore_workflow_turns(&mut tx, &target.run_id, projection).await.map_err(storage_reason)?;
         }
         // Workflow re-resolves after the write (durable-workflow/workflow#1356,
         // and #1361 for an imported live run):
@@ -1552,14 +1558,14 @@ store_methods! {
         }
         let run_id = plan.summary.run_id.as_deref().unwrap_or_default();
         tx.summary_changed(run_id);
-        tx.commit().await.map_err(|error| error.to_string())?;
+        tx.commit().await.map_err(storage_reason)?;
         self.wake.notify_waiters();
         Ok(rows)
     }
 
     /// The target rules outside a transaction, for a dry run's answer.
     pub(crate) async fn import_target_preflight(&self, target: &Target) -> std::result::Result<Option<TargetRefusal>, String> {
-        let mut connection = self.pool.acquire().await.map_err(|error| error.to_string())?;
+        let mut connection = self.pool.acquire().await.map_err(storage_reason)?;
         Ok(Self::import_target_refusal(&mut connection, target, self.namespace.as_ref()).await?.0)
     }
 
@@ -1572,8 +1578,8 @@ store_methods! {
         target: &Target,
         namespace: &str,
     ) -> std::result::Result<(Option<TargetRefusal>, Option<String>), String> {
-        let db = |error: sqlx::Error| error.to_string();
-        let field = |row: &DB::Row, name: &str| DB::optional_string(row, name).map_err(|error| error.to_string());
+        let db = |error: sqlx::Error| storage_reason(error);
+        let field = |row: &DB::Row, name: &str| DB::optional_string(row, name).map_err(storage_reason);
         let run_id = target.run_id.as_str();
         let instance_id = target.instance_id.as_str();
         let Some(instance) = Self::query("SELECT current_run_id FROM workflow_instances WHERE id=$1 AND namespace=$2")
@@ -1658,8 +1664,8 @@ store_methods! {
 
     async fn run_status(connection: &mut DB::Connection, run_id: &str) -> std::result::Result<String, String> {
         Ok(Self::query("SELECT status FROM workflow_runs WHERE id=$1")
-            .bind(run_id).fetch_optional(&mut *connection).await.map_err(|error| error.to_string())?
-            .map(|row| DB::optional_string(&row, "status")).transpose().map_err(|error| error.to_string())?
+            .bind(run_id).fetch_optional(&mut *connection).await.map_err(storage_reason)?
+            .map(|row| DB::optional_string(&row, "status")).transpose().map_err(storage_reason)?
             .flatten().unwrap_or_default())
     }
 
@@ -1670,9 +1676,9 @@ store_methods! {
         instance_id: &str,
         namespace: &str,
     ) -> std::result::Result<Vec<ResolvedRun>, String> {
-        let db = |error: sqlx::Error| error.to_string();
-        let text_field = |row: &DB::Row, name: &str| DB::optional_string(row, name).map_err(|error| error.to_string());
-        let instant = |row: &DB::Row, name: &str| DB::optional_instant(row, name).map_err(|error| error.to_string());
+        let db = |error: sqlx::Error| storage_reason(error);
+        let text_field = |row: &DB::Row, name: &str| DB::optional_string(row, name).map_err(storage_reason);
+        let instant = |row: &DB::Row, name: &str| DB::optional_instant(row, name).map_err(storage_reason);
         let mut runs = Vec::new();
         for row in Self::query("SELECT id,namespace,run_number,status,started_at,created_at FROM workflow_runs WHERE workflow_instance_id=$1 ORDER BY id")
             .bind(instance_id).fetch_all(&mut *connection).await.map_err(db)?
@@ -1684,7 +1690,7 @@ store_methods! {
             let status = text_field(&row, "status")?.unwrap_or_default();
             runs.push(ResolvedRun {
                 id: text_field(&row, "id")?.unwrap_or_default(),
-                run_number: DB::number(&row, "run_number").map_err(|error| error.to_string())?,
+                run_number: DB::number(&row, "run_number").map_err(storage_reason)?,
                 live: !TERMINAL_STATUSES.contains(&status.as_str()),
                 started: instant(&row, "started_at")?.map(|at| at.timestamp_millis()).or(created).unwrap_or(0),
                 created: created.unwrap_or(0),
@@ -1696,7 +1702,7 @@ store_methods! {
             .bind(instance_id).fetch_all(&mut *connection).await.map_err(db)?
         {
             let owner = text_field(&row, "workflow_run_id")?.unwrap_or_default();
-            let payload = DB::document_row(&row, "payload").map_err(|error| error.to_string())?;
+            let payload = DB::document_row(&row, "payload").map_err(storage_reason)?;
             let Some(run) = runs.iter_mut().find(|run| run.id == owner) else {
                 continue;
             };
@@ -1722,10 +1728,10 @@ store_methods! {
         run_id: &str,
         instance_id: &str,
     ) -> std::result::Result<(), String> {
-        let field = |row: &DB::Row, name: &str| DB::optional_string(row, name).map_err(|error| error.to_string());
+        let field = |row: &DB::Row, name: &str| DB::optional_string(row, name).map_err(storage_reason);
         for (path, requested) in requested_runs(bundle, run_id) {
             let found = Self::query("SELECT namespace,workflow_instance_id FROM workflow_runs WHERE id=$1")
-                .bind(requested).fetch_optional(&mut **tx).await.map_err(|error| error.to_string())?;
+                .bind(requested).fetch_optional(&mut **tx).await.map_err(storage_reason)?;
             let same_workflow = match &found {
                 Some(found) => field(found, "namespace")?.as_deref() == Some(namespace)
                     && field(found, "workflow_instance_id")?.as_deref() == Some(instance_id),
@@ -1743,7 +1749,7 @@ store_methods! {
         tx: &mut super::transaction::Transaction<'_, DB>,
         bundle: &Php,
     ) -> std::result::Result<(), String> {
-        let db = |error: sqlx::Error| error.to_string();
+        let db = |error: sqlx::Error| storage_reason(error);
         let failures = BundleIds::of(bundle).failures;
         for (index, update) in list(bundle.get("updates")).into_iter().enumerate() {
             if enumerated(UPDATE_STATUSES, update.get("status")).is_none() {
@@ -1772,8 +1778,8 @@ store_methods! {
         other_instance: &str,
         other_run: &str,
     ) -> std::result::Result<bool, String> {
-        let db = |error: sqlx::Error| error.to_string();
-        let field = |row: &DB::Row, name: &str| DB::optional_string(row, name).map_err(|error| error.to_string());
+        let db = |error: sqlx::Error| storage_reason(error);
+        let field = |row: &DB::Row, name: &str| DB::optional_string(row, name).map_err(storage_reason);
         if let Some(related) = Self::query("SELECT namespace,workflow_instance_id FROM workflow_runs WHERE id=$1")
             .bind(other_run).fetch_optional(&mut **tx).await.map_err(db)?
         {
@@ -1795,7 +1801,7 @@ store_methods! {
     }
 
     async fn import_rows(tx: &mut super::transaction::Transaction<'_, DB>, plan: &Plan, namespace: &str) -> std::result::Result<Rows, String> {
-        let db = |error: sqlx::Error| error.to_string();
+        let db = |error: sqlx::Error| storage_reason(error);
         let mut rows: Rows = [0; 15];
         let bundle = &plan.bundle;
         let summary = &plan.summary;
@@ -1842,13 +1848,13 @@ store_methods! {
             .bind(instance_id).fetch_optional(&mut **tx).await.map_err(db)?;
         let (current_run, run_count, last_message) = match &instance {
             Some(instance) => {
-                let owner = DB::optional_string(instance, "namespace").map_err(|error| error.to_string())?;
+                let owner = DB::optional_string(instance, "namespace").map_err(storage_reason)?;
                 if owner.as_deref() != Some(namespace) {
                     return Err(format!("Workflow instance [{instance_id}] belongs to another namespace."));
                 }
-                (DB::optional_string(instance, "current_run_id").map_err(|error| error.to_string())?,
-                    DB::number(instance, "run_count").map_err(|error| error.to_string())?,
-                    DB::number(instance, "last_message_sequence").map_err(|error| error.to_string())?)
+                (DB::optional_string(instance, "current_run_id").map_err(storage_reason)?,
+                    DB::number(instance, "run_count").map_err(storage_reason)?,
+                    DB::number(instance, "last_message_sequence").map_err(storage_reason)?)
             }
             None => {
                 Self::query("INSERT INTO workflow_instances(id,workflow_class,workflow_type,namespace,business_key,visibility_labels,memo,current_run_id,run_count,last_message_sequence,started_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,NULL,$8,$9,$10,$11,$12)")
@@ -2147,15 +2153,15 @@ store_methods! {
                 if let Some(existing) = Self::query("SELECT link_type,sequence,parent_workflow_instance_id,parent_workflow_run_id,child_workflow_instance_id,child_workflow_run_id,CASE WHEN is_primary_parent THEN 1 ELSE 0 END AS primary_flag FROM workflow_links WHERE id=$1")
                     .bind(link_id.as_str()).fetch_optional(&mut **tx).await.map_err(db)?
                 {
-                    let read = |name: &str| DB::optional_string(&existing, name).map_err(|error| error.to_string());
+                    let read = |name: &str| DB::optional_string(&existing, name).map_err(storage_reason);
                     let checks: [(&str, bool); 7] = [
                         ("link_type", read("link_type")?.as_deref() == Some(link_type)),
-                        ("sequence", DB::optional_number(&existing, "sequence").map_err(|error| error.to_string())? == sequence),
+                        ("sequence", DB::optional_number(&existing, "sequence").map_err(storage_reason)? == sequence),
                         ("parent_workflow_instance_id", read("parent_workflow_instance_id")?.as_deref() == Some(parent_instance)),
                         ("parent_workflow_run_id", read("parent_workflow_run_id")?.as_deref() == Some(parent_run)),
                         ("child_workflow_instance_id", read("child_workflow_instance_id")?.as_deref() == Some(child_instance)),
                         ("child_workflow_run_id", read("child_workflow_run_id")?.as_deref() == Some(child_run)),
-                        ("is_primary_parent", (DB::number(&existing, "primary_flag").map_err(|error| error.to_string())? != 0) == primary),
+                        ("is_primary_parent", (DB::number(&existing, "primary_flag").map_err(storage_reason)? != 0) == primary),
                     ];
                     if let Some((field, _)) = checks.iter().find(|(_, same)| !same) {
                         return Err(format!("Imported workflow link [{link_id}] conflicts on [{field}]."));

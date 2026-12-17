@@ -219,7 +219,7 @@ where
                 }
                 Err(error) if error.is_storage_unavailable() => return Err(error),
                 Err(error) => {
-                    let reason = error.to_string();
+                    let reason = error.safe_reason();
                     self.record_failure(&key, &reason).await?;
                     result.insert("outcome".into(), json!("failed"));
                     result.insert("reason".into(), json!(reason));

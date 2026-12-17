@@ -512,7 +512,7 @@ store_methods! {
                     continue;
                 }
                 Ok(Recovered::Nothing | Recovered::ExpireLease) => continue,
-                Err(error) => error.to_string(),
+                Err(error) => error.safe_reason(),
             };
             self.record_task_error(task_id, &message).await;
             record_failure(&mut report, "existing_task_failures", "candidate_id", task_id, message);
@@ -525,7 +525,7 @@ store_methods! {
                     continue;
                 }
                 Ok(Recovered::Nothing | Recovered::ExpireLease) => continue,
-                Err(error) => error.to_string(),
+                Err(error) => error.safe_reason(),
             };
             record_failure(&mut report, "missing_run_failures", "run_id", run_id, message);
         }
@@ -542,7 +542,7 @@ store_methods! {
                         bump(&mut report, "cancellation_deadlines_enforced");
                     }
                 }
-                Err(error) => record_failure(&mut report, "deadline_expired_failures", "run_id", run_id, error.to_string()),
+                Err(error) => record_failure(&mut report, "deadline_expired_failures", "run_id", run_id, error.safe_reason()),
             }
         }
         let calls = self.expired_service_call_ids(request, now()).await?;
@@ -551,7 +551,7 @@ store_methods! {
             match self.expire_service_call(call_id).await {
                 Ok(true) => bump(&mut report, "service_call_timeouts_enforced"),
                 Ok(false) => {}
-                Err(error) => record_failure(&mut report, "service_call_timeout_failures", "call_id", call_id, error.to_string()),
+                Err(error) => record_failure(&mut report, "service_call_timeout_failures", "call_id", call_id, error.safe_reason()),
             }
         }
         let activities = self.scoped_expired_activity_ids(request, now()).await?;
@@ -567,7 +567,7 @@ store_methods! {
                 Ok(super::activity_deadlines::Enforcement::Skipped(reason)) => {
                     record_failure(&mut report, "activity_timeout_failures", "execution_id", activity_id, reason.to_owned());
                 }
-                Err(error) => record_failure(&mut report, "activity_timeout_failures", "execution_id", activity_id, error.to_string()),
+                Err(error) => record_failure(&mut report, "activity_timeout_failures", "execution_id", activity_id, error.safe_reason()),
             }
         }
         self.wake.notify_waiters();
