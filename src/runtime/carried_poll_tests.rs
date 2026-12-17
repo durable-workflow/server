@@ -42,10 +42,26 @@ fn assert_store_poll_matches(answer: &Value, mut poll: Value, workflow: bool) {
 
 store_methods! {
     async fn carrier_workers(&self) {
+        self.carrier_workers_with(json!({})).await;
+    }
+
+    /// Carrier workers that opted in to worker sessions, so they can hold
+    /// one (Server #1880).
+    async fn carrier_session_workers(&self) {
+        let unsupported = json!({"supported":false,"minimum_protocol_version":"1.18"});
+        self.carrier_workers_with(json!({"capabilities":["worker_sessions"],"capability_manifest":{
+            "local_activities":unsupported,"sticky_execution":unsupported,
+            "worker_sessions":{"supported":true,"minimum_protocol_version":"1.18"}}})).await;
+    }
+
+    async fn carrier_workers_with(&self, extra: Value) {
         for worker in ["owner", "other"] {
-            self.register(json!({"worker_id":worker,"task_queue":"carried","runtime":"php",
-                "supported_workflow_types":["carried"],"supported_activity_types":["carried"]}),
-                &super::QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+            let mut body = json!({"worker_id":worker,"task_queue":"carried","runtime":"php",
+                "supported_workflow_types":["carried"],"supported_activity_types":["carried"]});
+            for (key, value) in extra.as_object().into_iter().flatten() {
+                body[key] = value.clone();
+            }
+            self.register(body, &super::QueryTaskConfig::default(), Some("1.20")).await.unwrap();
         }
     }
 
@@ -103,7 +119,7 @@ store_methods! {
 
     async fn qualify_activity_offer_session(&self) {
         let store = self.in_namespace("offer-session");
-        store.carrier_workers().await;
+        store.carrier_session_workers().await;
         let mut runs = vec![];
         for name in ["offer-first", "offer-second"] {
             let task = store.carrier_task(name).await;

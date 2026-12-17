@@ -493,3 +493,36 @@ async fn a_same_id_replacement_reacquires_a_session_through_an_activity_claim() 
     assert_eq!((status, shown["session"]["status"].clone(), shown["session"]["failure_reason"].clone()),
         (StatusCode::OK, json!("active"), Value::Null), "{shown}");
 }
+
+// Only a worker that registered `worker_sessions` can hold a session
+// (Server #1880). A protocol 1.8+ worker without the opt-in never renews or
+// closes a session, so it doesn't see a session activity, even one with no
+// requirements, and no session is created for it; it still takes the run's
+// ordinary activity. The opted-in worker claims the session activity and
+// becomes its holder.
+#[tokio::test]
+async fn only_an_opted_in_worker_claims_a_session_activity_and_holds_the_session() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    session_worker(&app, "plain", json!([])).await;
+    session_worker(&app, "opted", json!(["worker_sessions"])).await;
+    start(&app, "opt-in-run").await;
+    let task = poll(&app, "opted", "workflow").await;
+    let ordinary = json!({"type":"schedule_activity","activity_type":"act","arguments":envelope(Payload::Array(vec![]))});
+    let (status, done) = finish_task(&app, &task, json!([bound(json!({"session_id":"opt-in"})), ordinary])).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+
+    let taken = poll(&app, "plain", "activity").await;
+    assert!(taken["task_id"].is_string(), "the ordinary activity is unaffected: {taken}");
+    assert!(taken.get("worker_session").is_none_or(Value::is_null), "{taken}");
+    assert!(poll(&app, "plain", "activity").await.is_null(), "a worker without the opt-in doesn't see the session activity");
+    let (status, _) = request(&app, "GET", "/api/worker-sessions/opt-in", Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "no session for a worker that didn't opt in");
+
+    let held = poll(&app, "opted", "activity").await;
+    assert_eq!((held["worker_session"]["session_id"].clone(), held["worker_session"]["lease_owner"].clone()),
+        (json!("opt-in"), json!("opted")), "{held}");
+    let (status, shown) = request(&app, "GET", "/api/worker-sessions/opt-in", Value::Null).await;
+    assert_eq!((status, shown["session"]["status"].clone(), shown["session"]["lease_owner"].clone()),
+        (StatusCode::OK, json!("active"), json!("opted")), "{shown}");
+}
