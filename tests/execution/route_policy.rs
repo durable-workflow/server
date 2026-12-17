@@ -102,7 +102,44 @@ fn lease_proofs_are_declared_only_on_worker_routes() {
             assert_eq!(row["roles"], serde_json::json!(["worker"]), "{}", row["path"]);
         }
     }
-    assert_eq!(proven, 27, "reviewed lease-proof route count changed");
+    assert_eq!(proven, 34, "reviewed lease-proof route count changed");
+}
+
+/// Every `/api/worker/*` route without `registration_token` proof must be in
+/// this reviewed non-lease set (registration, polling/offers, read-only status,
+/// unfenced legacy deregistration, or unimplemented refusal stubs). A newly
+/// added worker lease route with `lease_proof: "none"` fails here.
+#[test]
+fn every_worker_route_without_lease_proof_is_explicitly_reviewed() {
+    let allowed_unproven: BTreeSet<(&str, &str)> = BTreeSet::from([
+        ("POST", "/api/worker/register"),
+        ("DELETE", "/api/worker/registrations/{worker_id}"),
+        ("POST", "/api/worker/workflow-tasks/poll"),
+        ("POST", "/api/worker/workflow-tasks/offers"),
+        ("POST", "/api/worker/activity-tasks/poll"),
+        ("POST", "/api/worker/activity-tasks/offers"),
+        ("POST", "/api/worker/activity-tasks/{task_id}/status"),
+        ("POST", "/api/worker/query-tasks/poll"),
+        ("POST", "/api/worker/query-tasks/offers"),
+        ("GET", "/api/worker/query-tasks/{task_id}/status"),
+        ("POST", "/api/worker/update-validation-tasks/poll"),
+        ("POST", "/api/worker/update-validation-tasks/offers"),
+        // Always refuses before reading any task row.
+        ("POST", "/api/worker/workflow-tasks/{task_id}/local-activities/checkpoint-group"),
+    ]);
+    let rows = inventory();
+    let observed_unproven: BTreeSet<(&str, &str)> = rows
+        .iter()
+        .filter(|row| {
+            row["path"].as_str().unwrap().starts_with("/api/worker/")
+                && row["lease_proof"].as_str().unwrap() == "none"
+        })
+        .map(|row| (row["method"].as_str().unwrap(), row["path"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        observed_unproven, allowed_unproven,
+        "unproven /api/worker/* routes drifted; new lease routes must verify registration_token"
+    );
 }
 
 /// A principal bound to a tenant keeps every `/api/system/*` read

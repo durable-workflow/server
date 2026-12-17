@@ -313,3 +313,181 @@ async fn a_declaring_worker_proves_workflow_task_failure_and_history_reads() {
     runtime.close().await;
     database.remove().await;
 }
+
+/// Even after a run is cancelled, `heartbeat_activity` must still prove the
+/// registration token before returning lease/run details.
+#[tokio::test]
+async fn activity_heartbeat_on_cancelled_run_still_requires_registration_token() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let (token, activity) = declaring_activity_lease(&app, "cancelled-hb-worker", "keyed-cancelled-hb").await;
+    let task_id = activity["task_id"].as_str().unwrap();
+    let (cancel_status, cancel_body) = request(&app, "POST", "/api/workflows/keyed-cancelled-hb/cancel", json!({})).await;
+    assert_eq!(cancel_status, StatusCode::OK, "{cancel_body}");
+
+    let lease = json!({"lease_owner":"cancelled-hb-worker","activity_attempt_id":activity["activity_attempt_id"]});
+    for presented in [None, Some("0123456789abcdef0123456789abcdef")] {
+        let (status, body) = request(&app, "POST", &format!("/api/worker/activity-tasks/{task_id}/heartbeat"),
+            with_token(lease.clone(), presented)).await;
+        assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some("lease_credential_mismatch")), "{body}");
+    }
+    let (status, body) = request(&app, "POST", &format!("/api/worker/activity-tasks/{task_id}/heartbeat"),
+        with_token(lease, Some(&token))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cancel_requested"], true, "{body}");
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// Prepared local-activity routes (checkpoint, prepare, control, heartbeat and
+/// outcome) all require the declaring worker's registration token.
+#[tokio::test]
+async fn a_declaring_worker_proves_prepared_local_activity_routes() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let (status, registered) = request_protocol(
+        &app,
+        "POST",
+        "/api/worker/register",
+        json!({
+            "worker_id": "local-keyed-worker",
+            "task_queue": "test",
+            "runtime": "php",
+            "supported_workflow_types": ["echo"],
+            "supported_activity_types": [],
+            "capabilities": ["lease_registration_token", "cooperative_cancellation", "prepared_local_activities"],
+        }),
+        "1.20",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{registered}");
+    let token = registered["registration_token"].as_str().expect("registration token").to_owned();
+    start(&app, "keyed-local-activity").await;
+    let (poll_status, polled) = request_protocol(
+        &app,
+        "POST",
+        "/api/worker/workflow-tasks/poll",
+        json!({"worker_id":"local-keyed-worker","task_queue":"test","timeout_seconds":0,"registration_token":token}),
+        "1.20",
+    )
+    .await;
+    assert_eq!(poll_status, StatusCode::OK, "{polled}");
+    let task = polled["task"].clone();
+    let task_id = task["task_id"].as_str().unwrap();
+    let wrong = "0123456789abcdef0123456789abcdef";
+
+    let checkpoint_body = json!({
+        "lease_owner": "local-keyed-worker",
+        "workflow_task_attempt": task["workflow_task_attempt"],
+        "checkpoint_id": "cp-1",
+        "start_sequence": 1,
+        "commands": [{"type":"record_side_effect","result":envelope(Payload::Long(1))}],
+    });
+    for presented in [None, Some(wrong)] {
+        let (status, body) = request_protocol(&app, "POST",
+            &format!("/api/worker/workflow-tasks/{task_id}/local-activities/checkpoint"),
+            with_token(checkpoint_body.clone(), presented), "1.20").await;
+        assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some("lease_credential_mismatch")), "checkpoint: {body}");
+    }
+    let (status, body) = request_protocol(&app, "POST",
+        &format!("/api/worker/workflow-tasks/{task_id}/local-activities/checkpoint"),
+        with_token(checkpoint_body, Some(&token)), "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let prepare_body = json!({
+        "lease_owner": "local-keyed-worker",
+        "workflow_task_attempt": task["workflow_task_attempt"],
+        "sequence": 2,
+        "worker_attempt_id": "wa-1",
+        "descriptor": {"type":"record_local_activity","activity_type":"greet","arguments":envelope(Payload::Long(3))},
+    });
+    for presented in [None, Some(wrong)] {
+        let (status, body) = request_protocol(&app, "POST",
+            &format!("/api/worker/workflow-tasks/{task_id}/local-activities/prepare"),
+            with_token(prepare_body.clone(), presented), "1.20").await;
+        assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some("lease_credential_mismatch")), "prepare: {body}");
+    }
+    let (status, prepared) = request_protocol(&app, "POST",
+        &format!("/api/worker/workflow-tasks/{task_id}/local-activities/prepare"),
+        with_token(prepare_body, Some(&token)), "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    let attempt_id = prepared["activity_attempt_id"].as_str().expect("attempt id");
+
+    let control_body = json!({
+        "lease_owner": "local-keyed-worker",
+        "workflow_task_attempt": task["workflow_task_attempt"],
+        "renew_lease": true,
+    });
+    let hb_body = json!({
+        "lease_owner": "local-keyed-worker",
+        "workflow_task_attempt": task["workflow_task_attempt"],
+        "progress": {"message": "working"},
+    });
+    let outcome_body = json!({
+        "lease_owner": "local-keyed-worker",
+        "workflow_task_attempt": task["workflow_task_attempt"],
+        "report": {"outcome": "completed", "result": envelope(Payload::Long(9))},
+    });
+    for (op, body) in [("control", control_body.clone()), ("heartbeat", hb_body.clone()), ("outcome", outcome_body.clone())] {
+        for presented in [None, Some(wrong)] {
+            let (status, answer) = request_protocol(&app, "POST",
+                &format!("/api/worker/workflow-tasks/{task_id}/local-activities/{attempt_id}/{op}"),
+                with_token(body.clone(), presented), "1.20").await;
+            assert_eq!((status, answer["reason"].as_str()), (StatusCode::CONFLICT, Some("lease_credential_mismatch")), "{op}: {answer}");
+        }
+    }
+    for (op, body) in [("control", control_body), ("heartbeat", hb_body), ("outcome", outcome_body)] {
+        let (status, answer) = request_protocol(&app, "POST",
+            &format!("/api/worker/workflow-tasks/{task_id}/local-activities/{attempt_id}/{op}"),
+            with_token(body, Some(&token)), "1.20").await;
+        assert_eq!(status, StatusCode::OK, "{op}: {answer}");
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// An empty configured token or empty bearer credential must never authenticate
+/// any request (defense against GHSA-jxp2-f3xw-mgpf class failures).
+#[tokio::test]
+async fn empty_tokens_never_authenticate() {
+    let database = TestDatabase::new().await;
+    assert!(database.open_with_token("").await.is_err(), "empty primary token must be refused");
+    let runtime = database
+        .open()
+        .await
+        .unwrap()
+        .with_role_tokens(Some(String::new()), Some(String::new()), Some(String::new()))
+        .with_viewer_token(Some(String::new()))
+        .with_metrics_token(Some(String::new()));
+    let app = router(runtime.clone());
+    for auth_header in [None, Some(""), Some("Bearer "), Some("Bearer")] {
+        let mut builder = Request::builder()
+            .method("GET")
+            .uri("/api/workflows")
+            .header("x-durable-workflow-control-plane-version", "2");
+        if let Some(value) = auth_header {
+            builder = builder.header("authorization", value);
+        }
+        let response = app.clone().oneshot(builder.body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "header={auth_header:?}");
+    }
+    // Empty role tokens do not block or degrade a valid primary credential.
+    let ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/workflows")
+                .header("authorization", "Bearer test-token")
+                .header("x-durable-workflow-control-plane-version", "2")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    runtime.close().await;
+    database.remove().await;
+}

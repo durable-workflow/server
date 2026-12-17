@@ -113,6 +113,7 @@ mod input_envelope;
 mod history_presentation;
 mod http;
 mod http_request_metrics;
+pub mod http_server;
 mod laravel_validation;
 mod lease_credentials;
 mod list_pages;

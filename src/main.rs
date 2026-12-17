@@ -198,7 +198,7 @@ fn auth_setting(primary: &str, legacy: &str) -> Result<Option<String>, Box<dyn E
 /// an `Authorization` header, so every request would fail as unauthorized.
 /// The refusal names the setting, never the value.
 fn token_setting(primary: &str, legacy: &str) -> Result<Option<String>, Box<dyn Error>> {
-    let value = auth_setting(primary, legacy)?;
+    let value = auth_setting(primary, legacy)?.filter(|value| !value.is_empty());
     if let Some(token) = &value {
         token_shape(primary, legacy, token)?;
     }
@@ -1066,11 +1066,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
             bytes.div_ceil(1024)
         );
     }
-    axum::serve(
+    durable_workflow_server::runtime::http_server::serve(
         listener,
-        router(runtime.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        router(runtime.clone()),
+        durable_workflow_server::runtime::http_server::header_read_timeout(),
+        shutdown_signal(),
     )
-    .with_graceful_shutdown(shutdown_signal())
     .await?;
     runtime.close().await;
     Ok(())
