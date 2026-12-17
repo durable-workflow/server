@@ -66,6 +66,20 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.10.0 / Server 3.63.0 (native)
+
+Chart 6.10.0 selects [native Server 3.63.0](../../../../docs/releases/3.63.0.md).
+It uses the same database schema as 3.62.0, so an upgrade from chart 6.9.x
+needs no schema step, and the chart's values are unchanged.
+
+- A fix: a workflow task for a signal that was claimed before a child workflow
+  won the same selection could still record the signal as the winner. Native
+  now refuses that completion with `409 signal_queued_behind_selection`, and
+  delivers the task again (#1875).
+- Signal and condition waits can join cancellation scopes. The
+  `cancellation_scopes` capability stays at version 1 and adds
+  `delivery_call_kinds` (#1808).
+
 ### Chart 6.9.0 / Server 3.62.0 (native)
 
 Chart 6.9.0 selects [native Server 3.62.0](../../../../docs/releases/3.62.0.md).
