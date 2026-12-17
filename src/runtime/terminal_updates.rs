@@ -94,6 +94,9 @@ where
             if let Some(command) = &command {
                 payload["command"] = Self::terminal_update_command_snapshot(command, &name)?;
             }
+            // Server #1746: a service call's update fails its call with it.
+            let context = command.as_ref().map(|command| DB::optional_document_row(command, "context")).transpose()?.flatten();
+            let closed = super::service_calls::handlers::context_call(context.as_ref()).is_some().then(|| payload.clone());
             Self::append(
                 tx,
                 run_id,
@@ -103,6 +106,9 @@ where
                 command_id.as_deref(),
             )
             .await?;
+            if let Some(closed) = closed {
+                Self::close_update_service_call(tx, context.as_ref(), &update_id, run_id, &closed).await?;
+            }
             Self::query("UPDATE workflow_updates SET status='failed',outcome='update_failed',failure_id=$1,failure_message=$2,closed_at=$3 WHERE id=$4")
                 .bind(&failure_id).bind(&message).bind(DB::bind_time(closed_at)).bind(&update_id).execute(&mut **tx).await?;
             if let Some(command) = command {

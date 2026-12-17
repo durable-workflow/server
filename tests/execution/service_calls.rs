@@ -199,12 +199,14 @@ async fn the_boundary_refuses_and_records_every_decision() {
         limited["outcome_metadata"].clone()), (json!("rejected_concurrency_limited"), json!("concurrency_limit_exceeded"), json!(1),
         json!({"failure_reason": "policy_rejection", "admission_scope": "boundary", "observed_in_flight": 1, "max_in_flight": 1})));
 
-    // A later slice: workflow-bound handlers.
+    // A workflow-bound handler runs too (Server #1746): this one starts its
+    // run. `workflow_service_calls` covers the other kinds.
     let (status, start) = execute(&app, "start", json!({})).await;
-    assert_eq!((status, start["reason"].clone()), (StatusCode::NOT_IMPLEMENTED, json!("rust_capability_not_implemented")));
+    assert_eq!((status, start["status"].clone(), start["resolved_binding_kind"].clone()),
+        (StatusCode::OK, json!("started"), json!("workflow_run")), "{start}");
     let rows = text_rows(&database, "SELECT id, status FROM workflow_service_calls ORDER BY id",
         "SELECT id, status FROM workflow_service_calls ORDER BY id", "SELECT id, status FROM workflow_service_calls ORDER BY id").await;
-    assert_eq!(rows.len(), 7, "one audit row per decision, none for a 501: {rows:?}");
+    assert_eq!(rows.len(), 8, "one audit row per decision: {rows:?}");
 }
 
 #[tokio::test]

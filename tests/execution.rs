@@ -363,6 +363,8 @@ mod service_endpoints;
 mod service_calls;
 #[path = "execution/authored_service_calls.rs"]
 mod authored_service_calls;
+#[path = "execution/workflow_service_calls.rs"]
+mod workflow_service_calls;
 #[path = "execution/task_queue_build_ids.rs"]
 mod task_queue_build_ids;
 #[path = "execution/start_timeouts.rs"]

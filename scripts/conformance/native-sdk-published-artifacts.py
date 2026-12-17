@@ -670,7 +670,8 @@ NEXUS_OPERATIONS = {
     "expire": {"handler_binding_kind": "activity_execution", "handler_target_reference": "billing.invoice",
                "handler_binding": {"activity_type": "billing.invoice", "queue": "billing"},
                "deadline_policy": {"timeout_seconds": 1}},
-    # Workflow-bound handlers are refused by native (Server #794).
+    # A workflow-bound handler: refused before Server #1746's second slice,
+    # run since.
     "start-invoice": {"handler_binding_kind": "start_workflow", "handler_target_reference": "billing.invoice",
                       "handler_binding": {"workflow_type": "billing.invoice", "queue": "billing"}},
 }
@@ -773,14 +774,16 @@ async def nexus(run):
                   code == 200 and {item[1] for item in calls.values()} <= listed,
                   {"http": code, "listed": sorted(item for item in listed if item)})
 
-        # Workflow-bound handler kinds are refused explicitly, not accepted.
+        # Workflow-bound handler kinds: an image before Server #1746's second
+        # slice refuses them explicitly; a later one starts the bound run.
         for name, caller in (("PHP", php), ("Python", python)):
             bound = await caller({"action": "service-execute", "operation": "start-invoice",
                                   "arguments": [{"order": "o-3"}], **target})
             run.observations[f"{name}-workflow-bound"] = bound
-            refusal = bound.get("status") == 501 or bound.get("reason") == "rust_capability_not_implemented"
-            run.check(f"{name} SDK sees native refuse a workflow-bound handler", not bound.get("accepted") and refusal,
-                      bound)
+            refusal = not bound.get("accepted") and (bound.get("status") == 501
+                                                     or bound.get("reason") == "rust_capability_not_implemented")
+            started = bound.get("accepted") is True and bound.get("status") == "started"
+            run.check(f"{name} SDK sees native refuse or start a workflow-bound handler", refusal or started, bound)
 
         # Authored caller workflows: native does not run them yet (Server #1746).
         # Python SDK 2.46.0 and later refuse in workflow code and fail the

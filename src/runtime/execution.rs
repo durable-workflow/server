@@ -1009,6 +1009,8 @@ impl Runtime {
             return Err(error);
         }
         runtime.scheduler.start(runtime.storage.clone());
+        // Server #1746: service-call handlers a stopped node left mid-dispatch.
+        runtime.spawn_service_call_recovery();
         if let Some(keys) = runtime.offer_keys.as_ref() {
             let refreshed = refresh_offer_window(&runtime.storage, keys).await;
             runtime.offer_window.replace(logged_offer_window(refreshed, &mut None));
@@ -1312,7 +1314,7 @@ impl Runtime {
 
     /// A signal, update or query's arguments: the plain input encoded, or the
     /// envelope's blob.
-    async fn command_arguments(&self, body: &Value) -> Result<String> {
+    pub(super) async fn command_arguments(&self, body: &Value) -> Result<String> {
         match self.plain_arguments(body).await? {
             Some(blob) => Ok(blob),
             None => super::envelope(body, "input"),
@@ -2896,7 +2898,20 @@ impl Runtime {
         // they do in PHP, so the claim's own fields are well formed.
         let claim = json!({"lease_owner": body["lease_owner"], "workflow_task_attempt": body["workflow_task_attempt"],
             "registration_token": body["registration_token"]});
-        match self.complete_or_checkpoint_checked(task_id, body, worker, protocol, checkpoint).await {
+        // Server #1746: a completion that admitted service calls runs their
+        // deferred handlers after it commits. Only such a completion pays
+        // for the lookup.
+        let authored_calls = body["commands"].as_array()
+            .is_some_and(|commands| commands.iter().any(|command| command["type"] == super::service_calls::authored::COMMAND));
+        let completed = self.complete_or_checkpoint_checked(task_id, body, worker, protocol, checkpoint).await;
+        if authored_calls
+            && let Ok(answer) = &completed
+            && answer["recorded"] == true
+            && let Some(run) = answer["run_id"].as_str()
+        {
+            self.spawn_service_call_dispatches(run.to_owned());
+        }
+        match completed {
             Err(error) if super::workflow_task_guard::body_refusal(&error) => {
                 let stale = match &*self.storage {
                     Storage::Sqlite(store) => store.stale_claim_refusal(task_id, &claim).await,
@@ -3232,7 +3247,13 @@ impl Runtime {
     delegate!(service_operation_exists(names: [&str; 3]) -> Result<()>);
     delegate!(service_call_exists(names: [&str; 3], id: &str) -> Result<()>);
     delegate!(validate_service_call_search_attributes(attributes: Value) -> Result<()>);
-    delegate!(execute_service_call(names: [&str; 3], execution: super::service_calls::Execution, caller: super::service_calls::Caller) -> Result<(StatusCode, Value)>);
+    delegate!(execute_service_call(names: [&str; 3], execution: super::service_calls::Execution, caller: super::service_calls::Caller,
+        codec: Arc<Semaphore>, limits: super::StructuralLimits) -> Result<super::service_calls::Executed>);
+    delegate!(executed_service_call(names: [&str; 3], id: String, handler: Option<Value>) -> Result<(StatusCode, Value)>);
+    delegate!(deferred_service_calls(caller_run: Option<&str>) -> Result<Vec<String>>);
+    delegate!(claim_service_call_dispatch(call_id: &str, lease_seconds: i64) -> Result<Option<super::service_calls::handlers::Dispatch>>);
+    delegate!(finish_service_call_dispatch(call_id: &str, dispatched: super::service_calls::handlers::Dispatched) -> Result<()>);
+    delegate!(await_service_call(call_id: &str, seconds: i64) -> Result<()>);
     delegate!(show_service_call(names: [&str; 3], id: &str) -> Result<Value>);
     delegate!(cancel_service_call(names: [&str; 3], id: &str, reason: Option<String>) -> Result<(StatusCode, Value)>);
     delegate!(import_existing_run(run_id: &str) -> Result<Option<super::workflow_import::ExistingRun>>);
