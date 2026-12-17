@@ -66,6 +66,19 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.10.1 / Server 3.63.2 (native)
+
+Chart 6.10.1 selects [native Server 3.63.2](../../../../docs/releases/3.63.2.md).
+It uses the same database schema as 3.63.0, so an upgrade from chart 6.10.0
+needs no schema step, and the chart's values are unchanged. It carries three
+fixes:
+
+- A signal that a scope's cancellation kept on its wait is applied on its own
+  workflow task. Native 3.63.0 could leave it undelivered (3.63.1, #1882).
+- Only workers that opted in to worker sessions can hold a session (#1880).
+- A worker's waiting acknowledgement is accepted while a run cancellation is
+  pending (#1807).
+
 ### Chart 6.10.0 / Server 3.63.0 (native)
 
 Chart 6.10.0 selects [native Server 3.63.0](../../../../docs/releases/3.63.0.md).
