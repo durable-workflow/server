@@ -66,6 +66,19 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.9.0 / Server 3.62.0 (native)
+
+Chart 6.9.0 selects [native Server 3.62.0](../../../../docs/releases/3.62.0.md).
+It uses the same database schema as 3.61.0, so an upgrade from chart 6.8.x
+needs no schema step, and the chart's values are unchanged.
+
+- A fix: workflow stream items that workflow code emits are now applied.
+  Earlier releases accepted a `record_side_effect` command carrying a
+  `workflow_stream` directive and dropped the directive, so those items,
+  closes and errors were lost (#1870).
+- Cluster info advertises `workflow_stream_directives: true`, which SDKs
+  check before emitting from workflow code.
+
 ### Chart 6.8.1 / Server 3.61.0 (native)
 
 Chart 6.8.1 is chart 6.8.0 with its Artifact Hub change notes corrected:
