@@ -1,10 +1,12 @@
 # Cancellation scope execution
 
 Workflow code can open a cancellation scope, request its cancellation, and
-have the cancellation reach the scope's activities, timers and child
-workflows while the workflow keeps running (Server #1800). The design note
-is `docs/design/cancellation-scope-execution.md`. This contract describes
-what Native serves and advertises.
+have the cancellation reach the scope's activities, timers, child workflows,
+local activities and signal and condition waits while the workflow keeps
+running (Server #1800, #1808). The design notes are
+`docs/design/cancellation-scope-execution.md` and
+`docs/design/cancellation-scope-v2.md`. This contract describes what Native
+serves and advertises.
 
 ## Discovery
 
@@ -20,8 +22,9 @@ Cluster info also sets the flag `capabilities.cancellation_scopes: true`.
   "worker_capability": "cooperative_cancellation",
   "request_command": "request_scope_cancellation",
   "routes": ["open", "checkpoint", "prepare", "deliver"],
-  "member_kinds": ["activity", "timer", "child_workflow", "local_activity"],
-  "refused_member_kinds": ["signal_wait", "condition_wait"],
+  "member_kinds": ["activity", "timer", "child_workflow", "local_activity", "signal_wait", "condition_wait"],
+  "refused_member_kinds": [],
+  "delivery_call_kinds": ["activity", "local_activity", "timer", "condition", "signal", "child", "parallel", "selection_handle"],
   "activity_cancellation_policies": ["try_cancel", "wait_cancellation_completed"],
   "child_cancellation_policies": ["try_cancel", "wait_cancellation_completed", "abandon"],
   "child_request_context": "durable-workflow.cancellation-context/v1",
@@ -33,7 +36,11 @@ Cluster info also sets the flag `capabilities.cancellation_scopes: true`.
 `supported_workflow_task_commands`. A server without this block refuses the
 command with `unsupported_workflow_command` and refuses a scoped
 `start_child_workflow`. An SDK checks the block before it lets workflow code
-cancel a scope or start a child inside one. Every route and command below
+cancel a scope or start a child inside one. It puts a signal or condition
+wait in a scope only when `member_kinds` lists `signal_wait` or
+`condition_wait`, and delivers at a selection handle only when
+`delivery_call_kinds` lists `selection_handle`. A server whose block has no
+`delivery_call_kinds` delivers at every kind except `selection_handle`. Every route and command below
 needs worker protocol 1.20 and a claim from a worker that registered
 `cooperative_cancellation`.
 
@@ -43,15 +50,24 @@ needs worker protocol 1.20 and a claim from a worker that registered
   `CancellationScopeOpened` at the next authored sequence, with
   `parent_scope_id` (default `root`) and `shield_parent`. Replay returns the
   same scope.
-- `schedule_activity`, `start_timer` and `start_child_workflow` join a scope
-  through `cancellation_scope_id`. The scope must be opened before the
+- `schedule_activity`, `start_timer`, `start_child_workflow`,
+  `open_signal_wait` and `open_condition_wait` join a scope through
+  `cancellation_scope_id`. The scope must be opened before the
   command's sequence (`operation_scope_not_recorded`).
 - A scoped activity with `cancellation_policy: abandon` is refused with 409
   `cancellation_scope_activity_abandon_not_supported`.
 - A scoped child records the scope on `ChildWorkflowScheduled` and
   `ChildRunStarted`. Its `cancellation_policy` (default `abandon`) decides
   what the scope's cancellation does to it.
-- Signal and condition waits cannot join a scope. A recorded local activity
+- A scoped wait records `cancellation_scope_id` on `SignalWaitOpened` or
+  `ConditionWaitOpened`, and its timeout records it on `TimerScheduled` and
+  on the timer task. Every opening of a condition wait occurrence names the
+  same scope (409 `condition_wait_occurrence_mismatch`), and an occurrence
+  its scope cancelled cannot be reopened (409
+  `condition_wait_occurrence_cancelled`). A scoped condition wait cannot use
+  the task-start resolution clock
+  (`invalid_condition_wait_resolution_clock_policy`).
+- A recorded local activity
   (`record_local_activity`) cannot name one
   (`invalid_cancellation_scope_command`). A scope's shielded cleanup may
   still record a local activity, outside the scope, including while the run
@@ -136,9 +152,18 @@ Delivery is the existing protocol. On a later task the SDK calls `prepare` at
 the await the cancellation interrupts, with the scope's `request_id`, and
 then `deliver` at the same boundary.
 
+- **Boundary.** `call_kind` is one of `delivery_call_kinds`. A
+  `selection_handle` boundary sits at the next authored sequence and names
+  an `operation_sequence` and `operation_sequence_span` already authored
+  below it. A span of one must not have resolved before the request; a
+  wider span is checked as a `parallel` boundary.
 - **Preparation** (`CancellationScopeDeliveryPrepared`,
   `…-preparation/v5`) freezes `activity_members`, `timer_members`,
-  `child_members` and the unshielded `descendant_members`. Each child member
+  `wait_members`, `child_members` and the unshielded `descendant_members`.
+  Each wait member is `kind` (`signal` or `condition`), `sequence`,
+  `wait_id`, `timer_id` (its timeout, or null) and `descriptor_hash`, as in
+  the engine's `ScopedWaitCancellation::members`. A wait's timeout is also a
+  timer member. Each child member
   is `sequence`, `child_call_id`, `child_workflow_instance_id`,
   `child_workflow_run_id` (from the latest `ChildRunStarted`),
   `cancellation_policy` and `descriptor_hash`. The hash is SHA-256 over PHP's
@@ -146,6 +171,17 @@ then `deliver` at the same boundary.
   child_call_id, child instance, child run, policy, parent_close_policy,
   child_workflow_type, last ChildRunStarted event id, parallel group path]`,
   as in the engine's `ScopedChildCancellation::members`.
+- **Waits** are fenced first. An open wait is cancelled with
+  `SignalWaitCancelled` or `ConditionWaitCancelled`, carrying the opening's
+  identity fields, `timer_id`, `cancelled_at` and a `cancellation_scope`
+  block of schema `durable-workflow.scoped-wait-cancellation/v1` that names
+  the request and the preparation. Its pending timeout is fenced with a
+  scoped `TimerCancelled` in the same transaction. A wait that already has
+  an outcome (a received or applied signal, a satisfied or timed-out
+  condition, a fired timeout, or a cancelled selection) keeps it. The
+  workflow observes the cancellation at its await. A signal that arrives
+  after the fence is not applied to the cancelled wait; it stays buffered
+  for a later wait of the same name.
 - **Activities** are fenced with `ActivityCancelled`
   (`activity-scope-cancellation/v1`). An activity leased for provisional
   delivery and not yet admitted is cancelled with a null attempt. Its admit
@@ -183,6 +219,9 @@ then `deliver` at the same boundary.
   "cancellation_scope_child_completion_not_established"`, with the receipts
   recorded so far. The child's close resolves the parent's child call and
   wakes the parent, and the SDK delivers again.
+- The `deliver` response lists `wait_cancellations`, one per frozen wait:
+  `kind`, `wait_id`, `sequence`, `cancelled` (false when the wait kept its
+  own outcome) and `history_event_id` (the outcome's event).
 - The `deliver` response lists `child_cancellations`, one per frozen child:
   `child_call_id`, `child_workflow_run_id`, `history_event_id`,
   `resolution_history_event_id`, `request_id`, `policy` and `ready`. A
@@ -210,6 +249,9 @@ already cancelled no longer fails a run cancellation.
 
 ## Versioning
 
-This is `cancellation_scopes` version 1. The worker protocol stays 1.20. The
+This is `cancellation_scopes` version 1. Wait members, `wait_cancellations`,
+`delivery_call_kinds` and selection-handle delivery are additive within it
+(Server #1808): an SDK reads `member_kinds` and `delivery_call_kinds` rather
+than the version. The worker protocol stays 1.20. The
 worker OpenAPI document declares it in
 `x-durable-workflow-cancellation-scope-execution`.

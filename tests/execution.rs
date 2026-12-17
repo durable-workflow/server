@@ -184,6 +184,8 @@ mod scope_cleanup;
 mod scope_local_members;
 #[path = "execution/scope_groups.rs"]
 mod scope_groups;
+#[path = "execution/scope_waits.rs"]
+mod scope_waits;
 #[path = "execution/sdk_behavior_flags.rs"]
 mod sdk_behavior_flags;
 #[path = "execution/child_policies.rs"]

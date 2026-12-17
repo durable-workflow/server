@@ -674,15 +674,17 @@ HTTP signals that use it are refused with `422 request_id_reserved`. See the
 `capabilities.cancellation_scopes`) cancels a cancellation scope that the
 worker opened earlier in the run through `…/cancellation-scopes/open`. It
 takes a `scope_id`, an optional `reason` and an optional
-`cleanup_timeout_seconds` (1 to 3600, default 30). Activities, timers and
-child workflows join a scope with `cancellation_scope_id`. The completion
-records the scope's request and `ScopeCancellationRequested` at the command's
-sequence, and leaves the run a workflow task. On that task the SDK prepares
-and delivers the cancellation through `…/cancellation-scopes/prepare` and
-`…/deliver`. Delivery fences the scope's activities and timers and asks its
-child workflows to cancel, under each child's `cancellation_policy`. The
-workflow keeps running. Signal and condition waits, local activities and
-scoped `abandon` activities stay refused. See the
+`cleanup_timeout_seconds` (1 to 3600, default 30). Activities, timers,
+child workflows, prepared local activities and signal and condition waits
+join a scope with `cancellation_scope_id`. The completion records the
+scope's request and `ScopeCancellationRequested` at the command's sequence,
+and leaves the run a workflow task. On that task the SDK prepares and
+delivers the cancellation through `…/cancellation-scopes/prepare` and
+`…/deliver`, at the await it interrupts or at a selection handle. Delivery
+cancels the scope's open waits with their timeouts, fences its activities
+and timers, and asks its child workflows to cancel, under each child's
+`cancellation_policy`. The workflow keeps running. Recorded local activities
+and scoped `abandon` activities stay refused. See the
 [cancellation scope execution contract](contracts/cancellation-scope-execution.md).
 
 While a run holds a cooperative cancellation request, a workflow task
