@@ -248,6 +248,29 @@ fn distinct_metrics_token(metrics: Option<&str>, others: &[Option<&str>]) -> Res
     }
 }
 
+/// Warns at startup when legacy `DW_AUTH_TOKEN` is the only configured
+/// credential, because it grants full worker, operator and admin access.
+fn legacy_only_token_warning(
+    anonymous: bool,
+    runtime_credentials: bool,
+    role_tokens: &[Option<&str>],
+    viewer_token: Option<&str>,
+    metrics_token: Option<&str>,
+) -> Option<&'static str> {
+    if !anonymous
+        && !runtime_credentials
+        && role_tokens.iter().all(Option::is_none)
+        && viewer_token.is_none()
+        && metrics_token.is_none()
+    {
+        Some(
+            "Warning: DW_AUTH_TOKEN is the only configured credential and grants full worker, operator and admin access. Configure role-scoped tokens (DW_WORKER_TOKEN, DW_OPERATOR_TOKEN, DW_ADMIN_TOKEN, DW_VIEWER_TOKEN) or DW_RUNTIME_CREDENTIALS_ENABLED=true for least-privilege access.",
+        )
+    } else {
+        None
+    }
+}
+
 fn token_shape(primary: &str, legacy: &str, token: &str) -> Result<(), String> {
     if token.trim() != token || token.chars().any(char::is_control) {
         return Err(format!(
@@ -970,6 +993,15 @@ async fn run() -> Result<(), Box<dyn Error>> {
         viewer_token.as_deref(),
         &[Some(token.as_str()), worker_token.as_deref(), operator_token.as_deref(), admin_token.as_deref(), metrics_token.as_deref()],
     )?;
+    if let Some(warning) = legacy_only_token_warning(
+        anonymous,
+        runtime_credentials,
+        &[worker_token.as_deref(), operator_token.as_deref(), admin_token.as_deref()],
+        viewer_token.as_deref(),
+        metrics_token.as_deref(),
+    ) {
+        eprintln!("{warning}");
+    }
     // DW_AUTH_FAILURE_* and DW_TRUSTED_PROXIES, refused before storage opens.
     let auth_guard = durable_workflow_server::runtime::AuthGuardSettings::from_lookup(|key| env::var(key).ok())?;
     // DW_WATERLINE_* (server#1691), refused before storage opens.
@@ -1330,6 +1362,21 @@ mod startup_tests {
         assert!(auth_driver_allowed("none", true).unwrap_err().contains("refused in a release build"));
         assert!(auth_driver_allowed("signature", true).is_err());
         assert!(auth_driver_allowed("signature", false).is_err());
+    }
+
+    #[test]
+    fn legacy_only_token_emits_a_startup_warning() {
+        let warning = legacy_only_token_warning(false, false, &[None, None, None], None, None)
+            .expect("legacy-only config warns");
+        assert!(warning.contains("DW_AUTH_TOKEN"));
+        assert!(warning.contains("DW_WORKER_TOKEN"));
+        assert!(legacy_only_token_warning(false, false, &[Some("w"), None, None], None, None).is_none());
+        assert!(legacy_only_token_warning(false, false, &[None, Some("o"), None], None, None).is_none());
+        assert!(legacy_only_token_warning(false, false, &[None, None, Some("a")], None, None).is_none());
+        assert!(legacy_only_token_warning(false, false, &[None, None, None], Some("v"), None).is_none());
+        assert!(legacy_only_token_warning(false, false, &[None, None, None], None, Some("m")).is_none());
+        assert!(legacy_only_token_warning(false, true, &[None, None, None], None, None).is_none());
+        assert!(legacy_only_token_warning(true, false, &[None, None, None], None, None).is_none());
     }
 }
 
