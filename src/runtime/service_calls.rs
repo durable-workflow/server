@@ -27,6 +27,10 @@
 //! `array_replace` does. Show builds the controller half from the row as
 //! read before a lazy expiry, as PHP does.
 //!
+//! A call written in workflow code (`start_service_operation`) is admitted
+//! through the same boundary by the `authored` module (Server #1746), which
+//! runs the `start_workflow` binding.
+//!
 //! Not in this slice, refused 501 `rust_capability_not_implemented` before
 //! anything is written:
 //! - a workflow-bound handler kind (start, signal, update, query workflow);
@@ -101,6 +105,12 @@ fn global_rules() -> Value {
 const SHARED_POLICY: &str = "server.shared-service-boundary";
 const DEFAULT_POLICY: &str = "workflow.default-service-boundary";
 const TIMED_OUT: &str = "Service call deadline expired.";
+/// The first call under an idempotency key in a target operation.
+pub(super) const KEYED_CALL_SQL: &str = "SELECT c.*,d.call_deadline_at FROM workflow_service_calls c LEFT JOIN dw_service_call_deadlines d ON d.service_call_id=c.id WHERE c.target_namespace=$1 AND c.endpoint_name=$2 AND c.service_name=$3 AND c.operation_name=$4 AND c.idempotency_key=$5 ORDER BY c.created_at,c.id LIMIT 1";
+
+/// Server #1746: the `start_service_operation` workflow task command.
+#[path = "authored_service_calls.rs"]
+pub(super) mod authored;
 
 // ---------------------------------------------------------------------------
 // PHP value helpers.
@@ -989,6 +999,10 @@ fn plane_view(call: &Call) -> Map<String, Value> {
         ("failure_message", json!(call.failure_message)),
     ];
     let mut view: Map<String, Value> = pairs.into_iter().map(|(key, value)| (key.to_owned(), value)).collect();
+    let result = result_envelope(call);
+    if !result.is_null() {
+        view.insert("result_envelope".into(), result);
+    }
     if let Some(kind) = failure_type(&array_value(&call.outcome_metadata)) {
         for key in ["error_type", "failure_type", "service_error_type"] {
             view.insert(key.into(), json!(kind));
@@ -1302,6 +1316,7 @@ store_methods! {
         let expired = call.expire(super::store::now());
         if expired {
             Self::save_service_call(&mut tx, &mut call).await?;
+            Self::deliver_service_call(&mut tx, &call).await?;
         }
         tx.commit().await?;
         Ok(expired)
@@ -1418,9 +1433,11 @@ store_methods! {
 
     /// `LinkedServiceCallCloser::reconcile` for these handler kinds: the lazy
     /// deadline expiry of an open call.
-    async fn reconcile_service_call(connection: &mut DB::Connection, call: &mut Call) -> Result<()> {
+    /// An authored call's caller also receives the timeout (Server #1746).
+    async fn reconcile_service_call(tx: &mut super::transaction::Transaction<'_, DB>, call: &mut Call) -> Result<()> {
         if call.expire(super::store::now()) {
-            Self::save_service_call(connection, call).await?;
+            Self::save_service_call(&mut **tx, call).await?;
+            Box::pin(Self::deliver_service_call(tx, call)).await?;
         }
         Ok(())
     }
@@ -1490,11 +1507,8 @@ store_methods! {
         // operation, not to a caller. The first call under it is found
         // whoever made it, and only its owner may replay it (Workflow #931).
         if let Some(key) = execution.idempotency_key.as_deref().map(str::trim).filter(|key| !key.is_empty())
-            && let Some(mut prior) = Self::query("SELECT c.*,d.call_deadline_at FROM workflow_service_calls c LEFT JOIN dw_service_call_deadlines d ON d.service_call_id=c.id WHERE c.target_namespace=$1 AND c.endpoint_name=$2 AND c.service_name=$3 AND c.operation_name=$4 AND c.idempotency_key=$5 ORDER BY c.created_at,c.id LIMIT 1")
-                .bind(self.namespace.as_ref()).bind(endpoint.row.name.as_str()).bind(service.row.name.as_str())
-                .bind(operation.row.name.as_str()).bind(key)
-                .fetch_optional(&mut *tx).await?
-                .map(|row| Self::service_call_row(&row)).transpose()?
+            && let Some(mut prior) = Self::keyed_service_call(&mut tx, self.namespace.as_ref(),
+                [&endpoint.row.name, &service.row.name, &operation.row.name], key).await?
         {
             if !replay_owner(&prior, &execution, [&endpoint.row.id, &service.row.id, &operation.row.id]) {
                 return Err(service_operation_forbidden());
@@ -1522,24 +1536,9 @@ store_methods! {
         if !matches!(kind, Some("activity_execution" | "invocable_carrier_request")) {
             return Err(not_implemented());
         }
-        let mut decision = request.base_decision();
+        let (decision, reserved) = Self::admission_decision(&mut tx, &request).await?;
         // A sync call's concurrency lease, released when the request ends.
-        let mut lease = None;
-        if decision.allowed() {
-            decision = match request.limits() {
-                Err(()) => Decision::unavailable(),
-                Ok(limits) if limits.rate.is_none() && limits.concurrency.is_none() => {
-                    Decision::allow(SHARED_POLICY, decision.metadata)
-                }
-                Ok(limits) => {
-                    let (admitted, reserved) = Self::admit_with_counters(&mut tx, &request, limits, decision.metadata).await?;
-                    if mode == "sync" {
-                        lease = reserved;
-                    }
-                    admitted
-                }
-            };
-        }
+        let lease = reserved.filter(|_| mode == "sync");
         let mut call = self.admission_row(&request, &execution, kind, &decision);
         Self::insert_service_call(&mut tx, &call).await?;
         if !decision.allowed() {
@@ -1563,6 +1562,30 @@ store_methods! {
         let plane = with(plane_view(&call), json!({"accepted": accepted, "idempotent_replay": false, "handler": handler, "reason": reason}));
         Ok((if accepted { StatusCode::OK } else { StatusCode::CONFLICT },
             replaced(controller_view(&call, &endpoint, &service, &operation), plane)))
+    }
+
+    /// `ServiceCallIdempotency::find`: the first call under a key, in the
+    /// target namespace and operation, whoever made it.
+    async fn keyed_service_call(connection: &mut DB::Connection, namespace: &str, [endpoint, service, operation]: [&String; 3], key: &str)
+        -> Result<Option<Call>> {
+        Self::query(KEYED_CALL_SQL)
+            .bind(namespace).bind(endpoint.as_str()).bind(service.as_str()).bind(operation.as_str()).bind(key)
+            .fetch_optional(&mut *connection).await?
+            .map(|row| Self::service_call_row(&row)).transpose()
+    }
+
+    /// The boundary's decision for a new call: authorization and the
+    /// circuit, then the shared limits, with any concurrency lease taken.
+    async fn admission_decision(connection: &mut DB::Connection, request: &BoundaryRequest<'_>) -> Result<(Decision, Option<String>)> {
+        let decision = request.base_decision();
+        if !decision.allowed() {
+            return Ok((decision, None));
+        }
+        Ok(match request.limits() {
+            Err(()) => (Decision::unavailable(), None),
+            Ok(limits) if limits.rate.is_none() && limits.concurrency.is_none() => (Decision::allow(SHARED_POLICY, decision.metadata), None),
+            Ok(limits) => Self::admit_with_counters(connection, request, limits, decision.metadata).await?,
+        })
     }
 
     /// A shared admission counter: its value until it expires, else 0.
@@ -1917,6 +1940,7 @@ store_methods! {
         };
         let refusal = if call.expire(super::store::now()) {
             Self::save_service_call(&mut tx, &mut call).await?;
+            Self::deliver_service_call(&mut tx, &call).await?;
             Some("service_call_terminal")
         } else if call.is_terminal() {
             Some("service_call_terminal")
@@ -1943,6 +1967,7 @@ store_methods! {
             call.cancelled_at = call.cancelled_at.or_else(|| Some(super::store::now()));
             call.failure_message = reason.or_else(|| call.failure_message.clone());
             Self::save_service_call(&mut tx, &mut call).await?;
+            Self::deliver_service_call(&mut tx, &call).await?;
         }
         Self::reconcile_service_call(&mut tx, &mut call).await?;
         tx.commit().await?;

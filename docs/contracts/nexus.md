@@ -17,8 +17,8 @@ underlying contract remains authoritative for shape evolution.
 
 ## Native Server status
 
-The native Server does not publish `nexus_contract` yet, and it does not run a
-service call written in workflow code (Server #1746). Its
+The native Server does not publish `nexus_contract` yet, and it runs a service
+call written in workflow code for only one handler kind (Server #1746). Its
 `GET /api/cluster/info` therefore reports `capabilities.nexus: false` and
 explains why in `native_unqualified["capabilities.nexus"]`. The parts it does
 serve have their own capability names:
@@ -28,12 +28,15 @@ serve have their own capability names:
 | `service_catalog` | Endpoint, service and operation registration and catalog reads. |
 | `service_execution` | Client execute, describe and cancel of a service call, with admission, idempotent replay and deadline expiry. Workflow-bound handler kinds answer 501 `rust_capability_not_implemented`, and an `activity_execution` call stays `accepted` with its stamped activity execution id. |
 | `nexus_caller_history` | `GET /api/workflows/{workflowId}/nexus-operations` and its per-run form. |
+| None (not advertised) | The `start_service_operation` workflow task command for a `start_workflow` operation. The call is admitted at the target operation's boundary. The target run starts in the target namespace, and the caller receives `ServiceCallStarted` and then `ServiceCallCompleted`, `ServiceCallFailed` or `ServiceCallCancelled` at the command's sequence. Deadline expiry and an operator's cancel of the call reach the caller. Other handler kinds, the `service_call_id`, `target_workflow_*`, `labels`, `memo`, `search_attributes`, `duplicate_start_policy` and `request_payload_reference` options, and external request payloads answer 501 before anything is written. |
 
 A workflow worker learns whether it can send `start_service_operation` from
 `worker_protocol.server_capabilities.supported_workflow_task_commands`, which
-does not list it on native yet. The rest of this document describes the
-published PHP 2.x Server's contract, which native's `nexus: true` will mean
-once it publishes the manifest.
+does not list it on native yet. Native adds it once every handler kind runs
+and caller cancellation is handled; the slices are in
+`docs/design/native-authored-service-calls.md`. The rest of this document
+describes the published PHP 2.x Server's contract, which native's
+`nexus: true` will mean once it publishes the manifest.
 
 ## Machine-readable contract
 

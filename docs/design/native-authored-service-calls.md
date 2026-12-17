@@ -1,0 +1,406 @@
+# Native authored service calls
+
+Design for [Server #1746](https://github.com/durable-workflow/server/issues/1746):
+run a cross-namespace service call (Nexus) that workflow code makes. It
+unblocks the PHP SDK's `WorkflowContext::serviceOperation`, the Python SDK's
+`call_nexus_service` and `start_nexus_operation`, and the Go caller
+([sdk-go#295](https://github.com/durable-workflow/sdk-go/issues/295)).
+
+Native references are to `src/runtime/` on `main` at `74ef6c01`. Engine
+references are to the published `durable-workflow/workflow` package at
+`9f17394` (`src/V2/Support/`). SDK references are to sdk-php `608cabf` and
+sdk-python `4a8580f`.
+
+## Summary
+
+- Workflow code sends the workflow-task command `start_service_operation`.
+  The command names an endpoint, service and operation, and optionally a
+  target namespace. Before this work, Native refused it with
+  `422 unsupported_workflow_command`.
+- Native admits the call at the operation's service boundary, inside the
+  caller's completion transaction. It runs the handler in the target
+  namespace, then records one admission event at the command's sequence.
+- When the call closes, Native appends the terminal event at the same
+  sequence and gives the caller a workflow task. SDK replay reads these
+  events unchanged, because their shape is the published engine's.
+- The first slice (this PR) runs the `start_workflow` (`workflow_run`)
+  binding end to end. Every other handler kind is refused with `501` before
+  anything is written.
+- Native does not advertise `start_service_operation` yet, and
+  `capabilities.nexus` stays `false`. Both change only once every handler
+  kind runs and caller cancellation is handled (slice 5).
+
+## What exists
+
+| Surface | Before this work | After slice 1 |
+| --- | --- | --- |
+| Client execute, describe and cancel (`service_calls.rs`) | Admission, idempotent replay, deadline expiry. `activity_execution` and `invocable_http` stay `accepted` with a stamped id. Workflow-bound kinds answer 501. | Unchanged, except that a cancel or expiry of an authored call now reaches its caller. |
+| `start_service_operation` in `Runtime::complete` (`store.rs`) | `422 unsupported_workflow_command`, from the validation loop. | Validated, then applied by `apply_authored_service_call` (`authored_service_calls.rs`). |
+| `workflow_run` binding | 501 on the client path. | Runs on the authored path. The client path still answers 501. |
+| Caller history | No `ServiceCall*` events are ever written. | `ServiceCallStarted` / `ServiceCallFailed` at admission, then `ServiceCallCompleted` / `ServiceCallFailed` / `ServiceCallCancelled`. |
+| Linked-run close (`LinkedServiceCallCloser`) | None. The repair report says so (`repair_pass.rs`). | `resolve_child` closes the calls the closing run is the started target of. |
+| Advertised | `capabilities.nexus: false`. The command is not in `supported_workflow_task_commands`. | Unchanged. |
+
+## The command contract
+
+Both SDKs send the same command type. Neither sends a `sequence`, because
+the server assigns it.
+
+**PHP SDK.** `WorkflowContext::serviceOperation` is at
+`src/Worker/WorkflowContext.php:194`, and `WorkflowCommand::serviceOperation`
+is at `src/Worker/WorkflowCommand.php:169`. It sends:
+
+```json
+{"type": "start_service_operation",
+ "endpoint_name": "billing", "service_name": "invoices", "operation_name": "create",
+ "request_payload": {"codec": "avro", "blob": "<base64 Avro>"},
+ "mode_override": "sync", "wait_for": "completed",
+ "idempotency_key": "php-service-operation:<sha256>",
+ "namespace": "<target namespace, optional>",
+ "metadata": {"caller_sdk_language": "sdk-php"}}
+```
+
+Apart from these, it can send only the allowed options: `wait_timeout_seconds`,
+`target_workflow_instance_id`, `target_workflow_run_id`, `connection`,
+`queue`, `business_key`, `labels`, `memo`, `search_attributes` and
+`duplicate_start_policy`. The SDK refuses to author the command unless the
+poll response's `server_capabilities.supported_workflow_task_commands`
+lists it (`src/Worker.php:4537-4546`, error `service_operations_unavailable`).
+
+**Python SDK.** `NexusServiceCall.to_server_command` (`workflow.py:1411`)
+sends the same fields. Two of them differ:
+- `request_payload` is a bare base64 string, with a top-level
+  `payload_codec: "avro"`.
+- `metadata` can also carry `target_namespace`, `service_sdk_language`,
+  `artifact_tuple` and `published_artifact_worker_execution`.
+
+Python 2.46.0 and later check the same capability list, read from cluster
+info (`worker.py:1730`). They raise `ServiceOperationsUnavailable` in workflow
+code instead of sending the command.
+
+**Rules.** These are `WorkflowCommandNormalizer`'s rules (lines 878-1002).
+Native applies them in `authored_service_calls::validate`, after the shared
+payload checks:
+- `endpoint_name`, `service_name` and `operation_name` must be non-empty
+  strings.
+- `request_payload` must be a string or an Avro envelope. Native gives a
+  string its envelope (`completion_rules::BLOB_FIELDS`).
+- `mode_override` must be `sync` or `async`, and `wait_for` must be
+  `accepted` or `completed`. Both are case-insensitive.
+- `wait_timeout_seconds` must be an integer from 0 to 60.
+- The optional strings must be non-empty, and `labels`, `memo`,
+  `search_attributes` and `metadata` must be objects.
+- `principal_*` fields are refused. Caller authority comes from the
+  authenticated worker (`WorkflowServiceOperationAuthority::options`).
+- `caller_namespace`, when sent, must equal the leased run's namespace. This
+  is the PHP Server's `authorizeServiceOperationCommands`.
+
+A refusal is a 422 that names `commands.N.<field>`. It writes nothing and
+leaves the task leased.
+
+## Authority and target resolution
+
+The target namespace is the command's `namespace`, or the caller's own
+namespace when it is absent. The archived PHP Server authorized each command
+against the target namespace before Core ran it
+(`WorkerController::authorizeServiceOperationCommands`). Native applies the
+same rule with its own principal model: a namespace-bound credential
+(`Principal::visible_tenant`) reaches only its own namespace. Any other
+target answers `403 service_operation_forbidden` and writes nothing.
+
+The catalog operation is resolved in the target namespace. If the endpoint,
+service or operation is missing, the call is still recorded, as the engine's
+`markResolutionFailure` records it: `failed`, `rejected_not_found`, reason
+`unknown_target`. The caller receives `ServiceCallFailed`.
+
+The boundary then decides, exactly as on the client path. Native shares
+`BoundaryRequest`, `admission_decision` and `admission_row`. It checks
+required roles, caller-namespace allow and deny lists and the circuit
+breaker, then applies the shared rate and concurrency limits. The caller in
+the audit row is the worker's principal. A refusal is recorded on the call
+row and in the caller's history as `ServiceCallFailed`, whose
+`exception_type` is the refusal reason (for example `missing_required_role`).
+
+## History Native records
+
+### Admission
+
+The admission event is recorded with the caller's turn, at the command's
+authored sequence. The engine's `serviceOperationEventTypeForSurface`
+chooses its type from the call's state:
+
+| Call after admission | Event |
+| --- | --- |
+| `started` (the handler ran) | `ServiceCallStarted` |
+| `failed`: a refusal, unknown target, handler failure or a deadline already past | `ServiceCallFailed` |
+
+The payload is the engine's `serviceOperationEventPayload`
+(`DefaultWorkflowTaskBridge.php:4513`), with nulls removed:
+- `sequence`, `service_call_id`;
+- `workflow_instance_id`, `workflow_run_id`, `caller_workflow_instance_id`,
+  `caller_workflow_run_id`;
+- `caller_sdk_language` (the command's metadata, else `workflow-php`),
+  `service_sdk_language`;
+- `endpoint_name`, `service_name`, `operation_name`, as the command wrote
+  them;
+- `request_payload` as the stored string, `response_payload` and
+  `payload_codec`;
+- `operation_mode` and `wait_for`;
+- `status`, `outcome`, `resolved_binding_kind`, `resolved_target_reference`,
+  and the `linked_workflow_*` ids;
+- `service_call` and `response_or_failure_surface`. Both hold the control
+  plane's `serialize` view of the call (`plane_view`), plus `accepted`,
+  `idempotent_replay`, `reason` and `handler`.
+
+A failure adds `exception_type`, `exception_class: "RuntimeException"`,
+`message`, `code: 0` and `exception {class, type, message, code}`. These come
+from `serviceOperationFailurePayload`. Native also records `task`, as its
+other step events do. The terminal payload drops it.
+
+Native never records `ServiceOperationScheduled`. The engine records it only
+on protocol 1.21 and later, when the handler is scheduled after commit
+rather than run inline. Native runs the handler inline, in the caller's
+transaction, which is the engine's protocol 1.20 shape. That is also the
+shape both SDKs' replay fixtures use:
+- sdk-php `tests/fixtures/replay-regressions/nexus-waiting-caller-terminal-result.json`;
+- sdk-python `tests/fixtures/replay_regressions/nexus-terminal-delivery-cold-replay.json`.
+
+Both SDKs build a pending step from `ServiceCallStarted`. They reserve a
+sequence for `ServiceOperationScheduled` but do not build a step from it.
+
+### Terminal
+
+When the call closes, Native appends `ServiceCallCompleted`,
+`ServiceCallFailed` (failed or timed out) or `ServiceCallCancelled` to the
+caller. It uses the same sequence and builds the payload with the engine's
+`ServiceCallWorkflowDelivery::terminalPayload`
+(`ServiceCallWorkflowDelivery.php:213`):
+- The payload starts as a copy of the admission payload, without `task`.
+- The `service_call` surface is replaced with the terminal status, outcome,
+  timestamps, typed error fields and `result_envelope`.
+- The top-level `status`, `outcome` and `response_payload` are replaced. On
+  success, `response_payload` is the `{codec, blob}` result envelope.
+- A failure or cancellation adds the same `exception_*` fields.
+  `exception_type` is `service_call_cancelled` for a cancellation, and
+  `ServiceCallTimedOut` for an expired deadline.
+
+The SDKs resolve as follows:
+- **PHP** (`ServiceOperationHistory.php:139-159`) decides failure by event
+  type. It throws `ServiceOperationFailed` with `exception_type` and
+  `message`.
+- **Python** (`nexus.py:256-267`) decides failure from the surface's
+  `status`, `outcome` and typed error fields. It raises
+  `NexusOperationFailed`.
+
+Native fills both.
+
+## How each handler kind runs in the target namespace
+
+| Binding | Engine (`DefaultServiceControlPlane`) | Native |
+| --- | --- | --- |
+| `workflow_run` (`start_workflow`, `workflow_class`) | `dispatchWorkflowRun` (line 1352) starts a run in the target namespace and marks the call `started`. `LinkedServiceCallCloser` closes the call when that run closes. | **Slice 1, done.** See below. |
+| `activity_execution` | Schedules the activity in the target namespace. The call closes with the activity. | Client path: stays `accepted` with a stamped id, and nothing runs. Authored path: 501. Slice 3. |
+| `workflow_signal` (`signal_workflow`) | Signals the bound run; the call completes on delivery. | 501 on both paths. Slice 2. |
+| `workflow_update` (`update_workflow`) | Submits an update and waits for its outcome; `UpdateCompleted` or `UpdateRejected` closes the call. | 501 on both paths. Slice 2. |
+| `workflow_query` (`query_workflow`) | Dispatches a query task and completes with its answer. | 501 on both paths. Slice 2. |
+| `invocable_carrier_request` (`invocable_http`) | Carrier request. | Client path stays `accepted`. Authored path: 501. Slice 3. |
+
+**`workflow_run` in slice 1.** `start_target` in `authored_service_calls.rs`
+works like this:
+- **Type.** The workflow type comes from the binding's `workflow_type`,
+  `workflow_class` or `type`, else the operation's
+  `handler_target_reference`.
+- **Instance and queue.** The instance id is the binding's
+  `workflow_instance_id` or `instance_id`, else a new ULID. The queue is the
+  binding's `queue`, else `default`.
+- **Start options.** `business_key` comes from the binding, else the
+  command. The execution and run timeouts come from the binding.
+- **Arguments.** The request payload is the new run's arguments.
+- **Start.** The run starts through `Store::start_in`, the same transition a
+  client start uses, inside the caller's transaction.
+- **`started_new`.** The call becomes `started`, with `linked_workflow_*`
+  and `resolved_target_reference` set to the new run. Its metadata gains
+  `workflow_type` and `control_plane`, and one attempt is recorded.
+- **Failure.** Any other start answer, or a start refusal, is a handler
+  failure (`workflow_start_rejected` or `workflow_start_exception`).
+  `handler_target_missing` means no type resolved.
+
+**Closing.** The close runs in the same transaction as the target's
+terminal event. `resolve_child` (`children.rs`) is the one function every
+run close passes through:
+- completion (`store.rs`);
+- failure (`workflow_failures.rs`);
+- cancellation and termination (`cancellation.rs`);
+- timeout (`cancellation.rs`);
+- cooperative cancellation (`cooperative.rs`).
+
+It now first calls `close_linked_service_calls`, which selects the open
+`workflow_run` calls linked to the closing run (indexed by
+`wf_service_calls_linked_run_idx`). Each call is mapped as
+`LinkedServiceCallCloser::closeForTerminalEvent` maps it:
+
+| Target close | Call |
+| --- | --- |
+| Completed | `completed`. The output is stored as `metadata.nexus_result`. |
+| Cancelled | `cancelled` |
+| Failed, terminated or timed out | `failed` / `handler_failed`. The typed error is the target's `exception_type`, else `exception_class`; the message is its `message`. |
+
+A call already past its deadline times out instead, because expiry wins.
+
+## How the caller resumes
+
+The engine's `serviceOperationEventIsWorkflowVisible` decides whether the
+caller resumes at admission. Native follows it:
+- **Terminal admission event.** A refusal, unknown target, handler failure
+  or past deadline gives the caller its next turn at once.
+- **`ServiceCallStarted`.** The caller resumes at admission when the command
+  asked for `wait_for: accepted` or `mode_override: async`, or when the
+  call's mode is async. In that case Native records no terminal event later,
+  as `ServiceCallWorkflowDelivery::enqueue` skips such calls. The SDK
+  resolves the call from `ServiceCallStarted`, with the call id and no
+  result.
+- **Otherwise** the caller waits. It has no workflow task until the call
+  closes.
+
+At admission, the turn uses the completion's start-turn slot, which a child
+started with `await: started` also uses. `child_start_turn` then creates one
+task after the batch, unless a ready task already replays the run.
+
+At close, `deliver_service_call` runs only when all of these hold:
+- the call is terminal;
+- it was authored (its metadata has `workflow_sequence`);
+- its caller is still its instance's open current run.
+
+It appends the terminal event at each sequence that admitted the call and
+waits for it. It then resumes the caller as a child's close resumes a
+parent: it reuses a ready workflow task, or creates one with
+`resume_source_kind: service_call`, `service_call_id`, `workflow_event_type`
+and `workflow_sequence`.
+
+Delivery runs from every path that closes a call:
+- the linked run's close;
+- deadline expiry (the repair pass, `expire_service_call`, and the lazy
+  expiry on show, cancel and replay, `reconcile_service_call`);
+- an operator's cancel of the call.
+
+A closed caller receives nothing. A call that continues past its caller's
+close stays as it is, as in the engine.
+
+## Cancellation and deadlines
+
+- **Deadline.** The operation's `deadline_policy` is stamped at admission
+  (`dw_service_call_deadlines`), as on the client path. Expiry fails the call
+  with `timed_out` and `ServiceCallTimedOut`. The caller gets one
+  `ServiceCallFailed`. The target is not cancelled, and its later close
+  changes nothing.
+- **Operator cancel of the call.** The caller gets `ServiceCallCancelled`.
+  The linked target keeps running. A call whose `cancellation_policy`
+  propagates to the linked workflow still answers 501, as before.
+- **Hard cancel or terminate of the caller.** The engine does not touch the
+  call. Native does the same: the call and target continue, and the closed
+  caller receives nothing.
+- **Cooperative cancellation of a caller with an open call** (slice 4). The
+  engine (`ServiceOperationCancellation::unsupportedReason`, line 23)
+  refuses a cooperative request with
+  `nexus_cooperative_cancellation_not_supported` while a sync call waits for
+  completion. The exception is a call whose `cancellation_policy` allows
+  cancel and propagates to a target it started
+  (`ServiceCallCancellationOrigin`). In that case the cancellation reaches
+  the target. Native does not apply this rule yet.
+- **Target continue-as-new** (slice 4). The engine moves an open
+  `workflow_run` call to the next run (`advanceForContinuation`, line 327).
+  Native does not yet: such a call stays linked to the first run and closes
+  only by deadline or cancel.
+
+## Idempotency and cold replay
+
+Exactly one invocation holds on every path:
+- **A retried completion** replays the task's recorded receipt
+  (`duplicate_receipt`). It never reaches the command arm, so no second call
+  or target is admitted.
+- **Each call has one key.** The key is the command's `idempotency_key` (both
+  SDKs always send one), else the engine's default,
+  `workflow-service-operation:{instance}:{run}:{sequence}`.
+- **Repeated key.** A later command with the same key, from the same caller
+  run and catalog operation, reuses the call (`keyed_service_call`): Native
+  records an admission event for it and starts nothing. Another caller's
+  repeat, or a repeat the current policy refuses, answers `403
+  service_operation_forbidden` and writes nothing.
+- **Cold replay.** A worker that replays the caller from scratch reads
+  `ServiceCallStarted` and the terminal event at the same sequence. It does
+  not author the command again.
+- **Sequence counter.** `authored_sequence` counts service-call events, so
+  the next command after a call takes the next sequence.
+
+## What to advertise
+
+- **`start_service_operation` in `supported_workflow_task_commands`.** This
+  opens both SDK guards. Advertise it only when an authored call to any
+  registered operation either runs or fails as a typed failure, and never
+  loops on a 501. That needs slices 2 and 3 (every handler kind) and slice 4
+  (caller cancellation).
+- **`capabilities.nexus: true`.** This additionally needs the
+  `nexus_contract` manifest, ported with `host_runner_contract` pointing at
+  `scripts/conformance/native-sdk-published-artifacts.sh --scope nexus`. It
+  also needs that script's two authored-caller checks to become execution
+  checks for PHP→PHP, PHP→Python, Python→PHP and Python→Python, with one
+  invocation after cold replay.
+
+Until then, a worker that sends the command anyway (Python before 2.46.0, or
+a direct protocol client) gets the slice-1 behaviour: `workflow_run` calls
+run, and everything else answers 501.
+
+## Slices, in order
+
+1. **The command, history, caller resume and the `workflow_run` binding**
+   (this PR):
+   - command validation and authority;
+   - admission at the boundary with idempotent reuse;
+   - the target start and the linked-run close;
+   - admission and terminal events with caller resume;
+   - deadline and operator-cancel delivery.
+
+   Tested on every backend in `tests/execution/authored_service_calls.rs`.
+2. **Workflow-bound handlers on both paths.**
+   - `signal_workflow` completes on delivery.
+   - `update_workflow` waits for the update outcome; `UpdateCompleted` or
+     `UpdateRejected` closes the call, as `LinkedServiceCallCloser` does for
+     updates.
+   - `query_workflow` dispatches a query task.
+   - Lift the client path's 501 for all four workflow kinds, including
+     `workflow_run`.
+3. **`activity_execution` and invocable carrier execution.** Schedule the
+   activity in the target namespace and close the call with it, on both
+   paths.
+4. **Cancellation and continuation.**
+   - The cooperative-cancellation rule for open sync calls, and propagation
+     to a target this call started (`nexus_cooperative_cancellation`).
+   - Linked-workflow propagation on operator cancel, which today answers
+     501.
+   - Moving an open `workflow_run` call to the target's continue-as-new
+     successor.
+5. **Contract and flip.**
+   - Advertise `start_service_operation`, and publish `nexus_contract` with
+     `capabilities.nexus: true`.
+   - Flip the conformance script's authored-caller checks to execution
+     checks, and lift the options slice 1 refuses: `service_call_id`
+     reattach, `target_workflow_*`, `labels`, `memo`, `search_attributes`,
+     `duplicate_start_policy` and external request payloads.
+   - Remove the docs site caution.
+
+## Differences from the engine
+
+- **History shape.** Native records the inline (protocol 1.20) history:
+  `ServiceCallStarted`, never `ServiceOperationScheduled`.
+- **When the terminal event is written.** Native appends it when the call
+  closes, not when the caller's resume task is claimed. The payload is the
+  same.
+- **Start retries.** A target start that fails is one attempt. Native does
+  not retry a start inside the caller's completion.
+- **Externally stored output.** A completed target whose output is stored
+  externally reaches the caller as that reference. The engine re-stores it
+  in the caller's namespace (`resultForCaller`).
+- **Linked terminal event id.** `metadata.linked_terminal_event_id` is not
+  stamped on the call.
+- **Concurrency lease.** An authored call's lease lives until it expires, as
+  an async client call's does.

@@ -359,6 +359,8 @@ mod nexus_operations;
 mod service_endpoints;
 #[path = "execution/service_calls.rs"]
 mod service_calls;
+#[path = "execution/authored_service_calls.rs"]
+mod authored_service_calls;
 #[path = "execution/task_queue_build_ids.rs"]
 mod task_queue_build_ids;
 #[path = "execution/start_timeouts.rs"]

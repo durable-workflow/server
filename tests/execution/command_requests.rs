@@ -82,8 +82,8 @@ async fn update_wait_timeout_is_bounded_before_admission() {
 // Server #775: a service operation bound to a workflow update hands its wait
 // to the update admission. Published 2.11.3 bounds an execute request's wait
 // at 60 seconds before routing, so a longer one is a validation failure.
-// Native dispatches no workflow-bound handler yet, so a wait within the bound
-// reaches the unserved handler kind, and the workflow-task command is refused.
+// The workflow-task command takes the engine normalizer's 60-second ceiling
+// (Server #1746). Native dispatches no update-bound handler yet.
 #[tokio::test]
 async fn service_operations_cannot_carry_an_update_wait_past_the_ceiling() {
     let database = TestDatabase::new().await;
@@ -92,9 +92,11 @@ async fn service_operations_cannot_carry_an_update_wait_past_the_ceiling() {
     start(&app, "service-caller").await;
     let task = poll(&app, "worker", "workflow").await;
     let (status, refused) = finish_task(&app, &task, json!([{"type":"start_service_operation","endpoint_name":"billing",
-        "service_name":"approvals","operation_name":"approve","wait_for":"completed","wait_timeout_seconds":86400}])).await;
+        "service_name":"approvals","operation_name":"approve","wait_for":"completed","wait_timeout_seconds":86400,
+        "request_payload":envelope(Payload::Null)}])).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
-    assert_eq!(refused["reason"], "unsupported_workflow_command", "{refused}");
+    assert_eq!(refused["errors"], json!({"commands.0.wait_timeout_seconds":
+        ["Workflow task command field [wait_timeout_seconds] must not exceed 60 seconds."]}), "{refused}");
     for (path, body) in [
         ("/api/service-endpoints", json!({"endpoint_name": "billing"})),
         ("/api/service-endpoints/billing/services", json!({"service_name": "approvals"})),

@@ -474,7 +474,9 @@ where
         // leased and answered from its history (continue-transfers fixture).
         // Core moves only open calls with the `workflow_run` binding to the
         // next run (`LinkedServiceCallCloser::advanceForContinuation`). Native
-        // resolves no call to that binding, and takeover refuses an open one.
+        // does not move one yet (Server #1746, a later slice): it stays linked
+        // to this run and closes by its deadline or a cancel. Takeover
+        // refuses an open one.
         // A call linked to this run through an `activity_execution` binding
         // stays with the predecessor, as in Core.
         let memos = Self::inheritable_memos(tx, &old).await?;

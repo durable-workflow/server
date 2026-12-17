@@ -154,8 +154,9 @@ signal is refused `403 forbidden` without changing history.
   Authored caller workflows get no service call: the PHP SDK refuses locally
   (`service_operations_unavailable`). Python SDK 2.46.0 and later fail the run
   with `ServiceOperationsUnavailable`; earlier Python SDKs send the command
-  and native refuses it (`unsupported_workflow_command`). Native authored
-  Nexus support is Server #1746. Rust-involving Nexus directions are covered
+  and native refuses it: `unsupported_workflow_command` before Server #1746,
+  and `rust_capability_not_implemented` for the scope's `activity_execution`
+  operation after it. Native authored Nexus support is Server #1746. Rust-involving Nexus directions are covered
   by the Rust SDK's `tests/nexus/run.sh`.
 - `migration`: in-flight runs written through both SDKs before an upgrade.
   Each run has a signal applied, a signal accepted while no worker ran, and a
