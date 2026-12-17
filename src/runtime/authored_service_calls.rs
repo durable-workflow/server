@@ -19,16 +19,19 @@
 //! appended at the same sequence with a workflow task. A call that resumed at
 //! admission records no terminal event, as in the engine.
 //!
-//! This slice runs the `workflow_run` binding (`start_workflow`): the target
-//! run starts in the target namespace with the request as its arguments, and
-//! its close closes the call. Not in this slice, refused 501
+//! The workflow-bound bindings run here (`handlers`, shared with the client
+//! execute path): `workflow_run` starts the target run, whose close closes
+//! the call; `workflow_signal` completes when its signal is accepted;
+//! `workflow_update` closes with its update's outcome; `workflow_query`
+//! completes with its answer, which a node fetches after the caller's turn
+//! commits. A binding without an instance takes the command's
+//! `target_workflow_instance_id`. Not yet run, refused 501
 //! `rust_capability_not_implemented` before anything is written:
-//! - the other handler kinds (activity, invocable carrier, signal, update and
-//!   query workflow);
+//! - the activity and invocable carrier handler kinds;
 //! - an external request payload reference;
-//! - the options `service_call_id`, `target_workflow_instance_id`,
-//!   `target_workflow_run_id`, `labels`, `memo`, `search_attributes`,
-//!   `duplicate_start_policy` and `request_payload_reference`;
+//! - the options `service_call_id`, `target_workflow_run_id`, `labels`,
+//!   `memo`, `search_attributes`, `duplicate_start_policy` and
+//!   `request_payload_reference`;
 //! - a call made in a cancellation scope checkpoint.
 //!
 //! Differences from the engine:
@@ -66,8 +69,8 @@ const OBJECTS: &[&str] = &["labels", "memo", "search_attributes", "metadata"];
 const PRINCIPAL_FIELDS: &[&str] = &["principal_subject", "principal_method", "principal_roles", "principal_tenant", "principal_claims"];
 
 /// Options a later slice applies.
-const LATER: &[&str] = &["service_call_id", "target_workflow_instance_id", "target_workflow_run_id", "labels", "memo",
-    "search_attributes", "duplicate_start_policy", "request_payload_reference"];
+const LATER: &[&str] = &["service_call_id", "target_workflow_run_id", "labels", "memo", "search_attributes",
+    "duplicate_start_policy", "request_payload_reference"];
 
 /// Open calls a closing run is the linked target of.
 pub(super) const LINKED_CALLS_SQL: &str = "SELECT c.*,d.call_deadline_at FROM workflow_service_calls c LEFT JOIN dw_service_call_deadlines d ON d.service_call_id=c.id WHERE c.linked_workflow_run_id=$1 AND c.resolved_binding_kind='workflow_run' AND c.status IN ('pending','accepted','started') ORDER BY c.created_at,c.id";
@@ -406,6 +409,8 @@ store_methods! {
         sequence: i64,
         worker: Option<&Principal>,
         start_turn: &std::sync::Mutex<Option<Value>>,
+        codec: std::sync::Arc<tokio::sync::Semaphore>,
+        limits: crate::runtime::memo_limits::StructuralLimits,
     ) -> Result<()> {
         let Some(principal) = worker else {
             return Err(not_implemented());
@@ -443,6 +448,7 @@ store_methods! {
             caller_run: Some(authored.run.clone()),
             connection: trimmed(command, "connection"),
             queue: trimmed(command, "queue"),
+            ..Execution::default()
         };
         let names = ["endpoint_name", "service_name", "operation_name"].map(|name| trimmed(command, name).unwrap_or_default());
         let target = self.in_namespace(&authored.target_namespace);
@@ -489,7 +495,7 @@ store_methods! {
         if let Some(message) = deadline_policy_error(&array_or_null(operation.document("deadline_policy"))) {
             return Err(invalid("deadline_policy", message));
         }
-        if kind != Some("workflow_run") {
+        if !super::handlers::workflow_bound(kind) {
             return Err(not_implemented());
         }
         // An authored call's concurrency lease lives until it expires, as an
@@ -504,7 +510,19 @@ store_methods! {
             if call.expire(crate::runtime::store::now()) {
                 Self::save_service_call(&mut **tx, &mut call).await?;
             } else {
-                handler = self.start_target(tx, &mut call, &operation, &authored).await?;
+                // One attempt: a failed start is not retried inside the
+                // caller's completion.
+                let target_instance = trimmed(command, "target_workflow_instance_id");
+                let business_key = trimmed(command, "business_key");
+                let input = super::handlers::HandlerInput { blob: Some(&authored.blob), target_instance: target_instance.as_deref(),
+                    business_key: business_key.as_deref(), codec, limits, attempt: 1, max: 1 };
+                let attempted = crate::runtime::store::now();
+                handler = self.run_workflow_handler(tx, &mut call, &operation, &input).await?;
+                // A deferred handler's attempt is recorded when it runs.
+                if at(&call.metadata, super::handlers::DISPATCH).is_null() {
+                    let entry = Self::attempt_entry(&call, &handler, 1, attempted, false, None);
+                    Self::record_attempt(&mut **tx, &mut call, entry).await?;
+                }
             }
         }
         Self::record_admission(tx, &authored, &call, false, handler, task, start_turn).await
@@ -568,68 +586,6 @@ store_methods! {
             updated_at: Some(now),
             ..Call::default()
         }
-    }
-
-    /// `dispatchWorkflowRun`: one attempt to start the target run in the
-    /// target namespace, recorded on the call. Returns the handler result.
-    async fn start_target(&self, tx: &mut Transaction<'_, DB>, call: &mut Call, operation: &Operation, authored: &Authored<'_>) -> Result<Value> {
-        let binding = array_value(operation.document("handler_binding"));
-        let attempted = crate::runtime::store::now();
-        let target = operation.target().and_then(|target| string_from(&json!(target)));
-        let Some(workflow_type) = binding_string(&binding, &["workflow_type", "workflow_class", "type"]).or(target) else {
-            let result = Self::handler_failure(&mut **tx, call, "handler_target_missing", "Workflow start binding has no workflow type.", 1, 1).await?;
-            Self::record_attempt(&mut **tx, call, Self::attempt_entry(call, &result, 1, attempted, false, None)).await?;
-            return Ok(result);
-        };
-        let instance = binding_string(&binding, &["workflow_instance_id", "instance_id"]).unwrap_or_else(crate::runtime::store::id);
-        let mut body = json!({"workflow_id": instance, "workflow_type": workflow_type,
-            "task_queue": binding_string(&binding, &["queue"]).unwrap_or_else(|| "default".into())});
-        if let Some(key) = binding_string(&binding, &["business_key"]).or_else(|| trimmed(authored.command, "business_key")) {
-            body["business_key"] = json!(key);
-        }
-        for timeout in ["execution_timeout_seconds", "run_timeout_seconds"] {
-            if let Some(seconds) = at(&binding, timeout).as_i64() {
-                body[timeout] = json!(seconds);
-            }
-        }
-        let metadata = crate::runtime::store::StartMetadata { memo: None, search_attributes: None, instance_id: None };
-        let started = Self::start_in(tx, &body, &authored.target_namespace, metadata, Some(&authored.blob), None,
-            self.worker_stale_after_seconds).await;
-        let failure = match started {
-            Ok(started) if started["outcome"] == "started_new" => {
-                // `markStarted`.
-                let run_id = string_from(&started["run_id"]);
-                call.status = "started".into();
-                call.outcome = Some("accepted".into());
-                call.outcome_category = Some("accepted".into());
-                call.binding_kind = Some("workflow_run".into());
-                call.target_reference = run_id.clone().or_else(|| Some(workflow_type.clone()));
-                call.linked_instance = string_from(&started["workflow_id"]);
-                call.linked_run = run_id;
-                call.linked_update = None;
-                call.started_at = Some(crate::runtime::store::now());
-                let control_plane = json!({"started": true, "workflow_instance_id": started["workflow_id"],
-                    "workflow_run_id": started["run_id"], "workflow_type": workflow_type, "namespace": started["namespace"],
-                    "outcome": started["outcome"]});
-                call.metadata = merge_metadata(&call.metadata, &json!({"workflow_type": workflow_type, "control_plane": control_plane}));
-                Self::save_service_call(&mut **tx, call).await?;
-                let mut result = json!({"accepted": true, "kind": "workflow_run"});
-                for (key, value) in control_plane.as_object().expect("an object") {
-                    result[key] = value.clone();
-                }
-                Self::record_attempt(&mut **tx, call, Self::attempt_entry(call, &result, 1, attempted, false, None)).await?;
-                return Ok(result);
-            }
-            Ok(refused) => (string_from(&refused["reason"]).unwrap_or_else(|| "workflow_start_rejected".into()),
-                string_from(&refused["message"]).unwrap_or_else(|| "The target workflow start was rejected.".into())),
-            Err(RuntimeError::Protocol { response, .. }) => ("workflow_start_exception".into(),
-                string_from(&response["message"]).or_else(|| string_from(&response["reason"])).unwrap_or_else(|| "workflow_start_exception".into())),
-            Err(RuntimeError::Refused { reason, .. }) => ("workflow_start_exception".into(), reason.into()),
-            Err(error) => return Err(error),
-        };
-        let result = Self::handler_failure(&mut **tx, call, &failure.0, &failure.1, 1, 1).await?;
-        Self::record_attempt(&mut **tx, call, Self::attempt_entry(call, &result, 1, attempted, false, None)).await?;
-        Ok(result)
     }
 
     /// Records the call's admission event at the command's sequence, and

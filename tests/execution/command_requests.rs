@@ -83,7 +83,7 @@ async fn update_wait_timeout_is_bounded_before_admission() {
 // to the update admission. Published 2.11.3 bounds an execute request's wait
 // at 60 seconds before routing, so a longer one is a validation failure.
 // The workflow-task command takes the engine normalizer's 60-second ceiling
-// (Server #1746). Native dispatches no update-bound handler yet.
+// (Server #1746), as the execute request does.
 #[tokio::test]
 async fn service_operations_cannot_carry_an_update_wait_past_the_ceiling() {
     let database = TestDatabase::new().await;
@@ -110,6 +110,8 @@ async fn service_operations_cannot_carry_an_update_wait_past_the_ceiling() {
     let (status, refused) = request(&app, "POST", execute, json!({"wait_timeout_seconds":61})).await;
     assert_eq!((status, refused["reason"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!("validation_failed")), "{refused}");
     assert_eq!(refused["errors"]["wait_timeout_seconds"][0], "The wait timeout seconds field must not be greater than 60.", "{refused}");
-    let (status, unserved) = request(&app, "POST", execute, json!({"wait_timeout_seconds":60})).await;
-    assert_eq!((status, unserved["reason"].clone()), (StatusCode::NOT_IMPLEMENTED, json!("rust_capability_not_implemented")), "{unserved}");
+    // At the ceiling the update handler runs (Server #1746): this binding
+    // names no instance, a typed handler failure.
+    let (status, failed) = request(&app, "POST", execute, json!({"wait_timeout_seconds":60})).await;
+    assert_eq!((status, failed["reason"].clone()), (StatusCode::CONFLICT, json!("handler_target_missing")), "{failed}");
 }

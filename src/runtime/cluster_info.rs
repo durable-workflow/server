@@ -245,7 +245,7 @@ pub(super) fn unqualified() -> Value {
         "discovery.diagnostics_query": "Native serves no include=diagnostics view.",
         "discovery.diagnostics_path": "Native serves no include=diagnostics view.",
         "structural_limits.external_payload_transaction_bytes": "Native reads no DW_V2_LIMIT_EXTERNAL_PAYLOAD_TRANSACTION_BYTES.",
-        "capabilities.nexus": "Native runs no service call written in workflow code and publishes no nexus_contract (Server #1746). It serves the client service-call routes, advertised as service_catalog, service_execution and nexus_caller_history.",
+        "capabilities.nexus": "Native does not advertise start_service_operation, does not run the activity_execution and invocable handler kinds, and publishes no nexus_contract (Server #1746). It serves the client service-call routes, advertised as service_catalog, service_execution and nexus_caller_history.",
         "conformance_manifests": "Native publishes none of PHP's *_contract, platform_conformance_suite, platform_protocol_specs or migration manifests beyond those listed in this document.",
     })
 }

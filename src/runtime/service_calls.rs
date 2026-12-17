@@ -27,13 +27,18 @@
 //! `array_replace` does. Show builds the controller half from the row as
 //! read before a lazy expiry, as PHP does.
 //!
+//! A workflow-bound operation (start, signal, update or query workflow) runs
+//! its handler in the target namespace through the `handlers` module
+//! (Server #1746), with the execute `arguments` as the request. A sync
+//! update's call waits for the update's outcome, and a query's call for its
+//! answer, before the response.
+//!
 //! A call written in workflow code (`start_service_operation`) is admitted
-//! through the same boundary by the `authored` module (Server #1746), which
-//! runs the `start_workflow` binding.
+//! through the same boundary by the `authored` module, which runs the same
+//! workflow-bound handlers.
 //!
 //! Not in this slice, refused 501 `rust_capability_not_implemented` before
 //! anything is written:
-//! - a workflow-bound handler kind (start, signal, update, query workflow);
 //! - an `external_payload` reference in `arguments`;
 //! - cancelling a call whose policy propagates to a linked workflow.
 //!
@@ -111,6 +116,10 @@ pub(super) const KEYED_CALL_SQL: &str = "SELECT c.*,d.call_deadline_at FROM work
 /// Server #1746: the `start_service_operation` workflow task command.
 #[path = "authored_service_calls.rs"]
 pub(super) mod authored;
+
+/// Server #1746: the workflow-bound handler kinds, on both paths.
+#[path = "service_call_handlers.rs"]
+pub(super) mod handlers;
 
 // ---------------------------------------------------------------------------
 // PHP value helpers.
@@ -1186,6 +1195,31 @@ pub(crate) struct Execution {
     caller_run: Option<String>,
     connection: Option<String>,
     queue: Option<String>,
+    /// The workflow-bound handlers' inputs (Server #1746): the request's
+    /// `arguments` as one blob, the target instance, the business key, and
+    /// how long an update's call waits for its outcome.
+    arguments: Option<String>,
+    target_instance: Option<String>,
+    business_key: Option<String>,
+    wait_for: Option<String>,
+    wait_timeout_seconds: Option<i64>,
+}
+
+/// What `execute_service_call` answers, and what a workflow-bound call still
+/// does after its transaction commits.
+pub(crate) struct Executed {
+    pub(crate) status: StatusCode,
+    pub(crate) body: Value,
+    pub(crate) follow_up: Option<FollowUp>,
+}
+
+/// A workflow-bound call's work after commit: its deferred handler, then a
+/// wait for its update's outcome, then the response read again.
+pub(crate) struct FollowUp {
+    pub(crate) call_id: String,
+    pub(crate) handler: Value,
+    pub(crate) deferred: bool,
+    pub(crate) wait_seconds: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1272,6 +1306,14 @@ impl super::Runtime {
             self.validate_service_call_search_attributes(attributes.clone()).await?;
         }
         let text = |key: &str| at(&validated, key).as_str().map(str::to_owned);
+        // A workflow-bound handler reads the arguments as one blob: an
+        // envelope's, or a list of plain values encoded (Server #1746).
+        let arguments = match at(&validated, "arguments") {
+            Value::Null => None,
+            Value::String(blob) => Some(blob.clone()),
+            Value::Object(fields) if fields.contains_key("codec") => fields.get("blob").and_then(Value::as_str).map(str::to_owned),
+            values => self.command_arguments(&json!({"input": values})).await.ok(),
+        };
         let execution = Execution {
             caller_namespace: text("caller_namespace").unwrap_or_else(|| self.namespace().to_owned()),
             mode_override: text("mode_override"),
@@ -1280,8 +1322,25 @@ impl super::Runtime {
             caller_run: text("caller_workflow_run_id"),
             connection: text("connection"),
             queue: text("queue"),
+            arguments,
+            target_instance: text("target_workflow_instance_id"),
+            business_key: text("business_key"),
+            wait_for: text("wait_for"),
+            wait_timeout_seconds: at(&validated, "wait_timeout_seconds").as_i64(),
         };
-        self.execute_service_call(names, execution, caller).await
+        let executed = self.execute_service_call(names, execution, caller, self.transition_codec.clone(), self.structural).await?;
+        let Some(follow_up) = executed.follow_up else {
+            return Ok((executed.status, executed.body));
+        };
+        // A dispatch another node holds answers the call; wait for it.
+        if follow_up.deferred && !self.dispatch_service_call(&follow_up.call_id).await? {
+            self.await_service_call(&follow_up.call_id, self.dispatch_wait_seconds()).await?;
+        }
+        if let Some(seconds) = follow_up.wait_seconds {
+            self.await_service_call(&follow_up.call_id, seconds).await?;
+        }
+        let handler = (!follow_up.deferred).then_some(follow_up.handler);
+        self.executed_service_call(names, follow_up.call_id, handler).await
     }
 
     /// `ServiceCatalogController::serviceCallCancel`: the call first, then the
@@ -1486,7 +1545,16 @@ store_methods! {
     }
 
     /// The rest of `executeOperation`: idempotent replay, admission, dispatch.
-    pub(crate) async fn execute_service_call(&self, names: [&str; 3], execution: Execution, caller: Caller) -> Result<(StatusCode, Value)> {
+    /// A workflow-bound call's response comes after its follow-up.
+    pub(crate) async fn execute_service_call(
+        &self,
+        names: [&str; 3],
+        execution: Execution,
+        caller: Caller,
+        codec: std::sync::Arc<tokio::sync::Semaphore>,
+        limits: super::memo_limits::StructuralLimits,
+    ) -> Result<Executed> {
+        let answered = |status: StatusCode, body: Value| Executed { status, body, follow_up: None };
         let mut tx = self.begin().await?;
         let (endpoint, service, operation) = self.required_operation(&mut tx, names).await?;
         let mode = match execution.mode_override.as_deref().or(Some(operation.mode())).map(|mode| mode.trim().to_ascii_lowercase()) {
@@ -1519,7 +1587,7 @@ store_methods! {
                 let call = self.admission_row(&request, &execution, kind, &decision);
                 Self::insert_service_call(&mut tx, &call).await?;
                 tx.commit().await?;
-                return Ok((decision.http_status(), rejection_view(&call, &decision, &endpoint, &service, &operation)));
+                return Ok(answered(decision.http_status(), rejection_view(&call, &decision, &endpoint, &service, &operation)));
             }
             // Native commits a call's dispatch with its admission, so an
             // accepted call here has issued its handler.
@@ -1528,12 +1596,13 @@ store_methods! {
             tx.commit().await?;
             let body = with(json!({"accepted": accepted, "idempotent_replay": true, "reason": null}).as_object().cloned().unwrap_or_default(),
                 Value::Object(with(Map::from_iter([("found".to_owned(), json!(true))]), Value::Object(plane_view(&prior)))));
-            return Ok((if accepted { StatusCode::OK } else { StatusCode::CONFLICT }, Value::Object(body)));
+            return Ok(answered(if accepted { StatusCode::OK } else { StatusCode::CONFLICT }, Value::Object(body)));
         }
         if let Some(message) = deadline_policy_error(&array_or_null(operation.document("deadline_policy"))) {
             return Err(invalid("deadline_policy", message));
         }
-        if !matches!(kind, Some("activity_execution" | "invocable_carrier_request")) {
+        let workflow_bound = handlers::workflow_bound(kind);
+        if !workflow_bound && !matches!(kind, Some("activity_execution" | "invocable_carrier_request")) {
             return Err(not_implemented());
         }
         let (decision, reserved) = Self::admission_decision(&mut tx, &request).await?;
@@ -1543,7 +1612,7 @@ store_methods! {
         Self::insert_service_call(&mut tx, &call).await?;
         if !decision.allowed() {
             tx.commit().await?;
-            return Ok((decision.http_status(), rejection_view(&call, &decision, &endpoint, &service, &operation)));
+            return Ok(answered(decision.http_status(), rejection_view(&call, &decision, &endpoint, &service, &operation)));
         }
         // `markAccepted` writes nothing new; then an already-past deadline.
         if call.expire(super::store::now()) {
@@ -1551,17 +1620,54 @@ store_methods! {
             tx.commit().await?;
             self.release_lease(lease).await?;
             let plane = with(plane_view(&call), json!({"accepted": true, "idempotent_replay": false, "reason": call.outcome_reason}));
-            return Ok((StatusCode::OK, replaced(controller_view(&call, &endpoint, &service, &operation), plane)));
+            return Ok(answered(StatusCode::OK, replaced(controller_view(&call, &endpoint, &service, &operation), plane)));
         }
         // PHP releases in a `finally`, so a failed dispatch returns it too.
-        let dispatched = self.dispatch_service_call(tx, &mut call, &operation, &execution).await;
+        let dispatched = self.dispatch_service_call(tx, &mut call, &operation, &execution, codec, limits).await;
         self.release_lease(lease).await?;
         let handler = dispatched?;
+        if workflow_bound {
+            // A deferred handler runs after commit. An update's call waits
+            // for the update's outcome as `dispatchWorkflowUpdate` does: a
+            // sync call by default, any call that asks to.
+            let deferred = call.is_open() && at(&call.metadata, handlers::DISPATCH).is_object();
+            let waits = execution.wait_for.as_deref().unwrap_or(if mode == "sync" { "completed" } else { "accepted" }) == "completed";
+            let wait_seconds = (kind == Some("workflow_update") && waits && call.is_open())
+                .then(|| execution.wait_timeout_seconds.unwrap_or(self.update_wait_seconds));
+            if deferred || wait_seconds.is_some() {
+                return Ok(Executed { status: StatusCode::OK, body: Value::Null,
+                    follow_up: Some(FollowUp { call_id: call.id.clone(), handler, deferred, wait_seconds }) });
+            }
+        }
+        Ok(Self::executed_view(&call, &endpoint, &service, &operation, handler))
+    }
+
+    /// The execute response for an admitted call.
+    fn executed_view(call: &Call, endpoint: &Endpoint, service: &Service, operation: &Operation, handler: Value) -> Executed {
         let reason = call.is_failed().then(|| call.outcome_reason.clone().unwrap_or_else(|| "handler_failed".into()));
         let accepted = call.accepted_shape();
-        let plane = with(plane_view(&call), json!({"accepted": accepted, "idempotent_replay": false, "handler": handler, "reason": reason}));
-        Ok((if accepted { StatusCode::OK } else { StatusCode::CONFLICT },
-            replaced(controller_view(&call, &endpoint, &service, &operation), plane)))
+        let plane = with(plane_view(call), json!({"accepted": accepted, "idempotent_replay": false, "handler": handler, "reason": reason}));
+        Executed { status: if accepted { StatusCode::OK } else { StatusCode::CONFLICT },
+            body: replaced(controller_view(call, endpoint, service, operation), plane), follow_up: None }
+    }
+
+    /// A workflow-bound call's execute response, read after its follow-up.
+    /// A deferred handler's result is the one its call recorded.
+    pub(crate) async fn executed_service_call(&self, names: [&str; 3], id: String, handler: Option<Value>) -> Result<(StatusCode, Value)> {
+        let mut tx = self.begin_read().await?;
+        let (endpoint, service, operation) = self.required_operation(&mut tx, names).await?;
+        let row = Self::query(handlers::CALL_SQL).bind(id.as_str()).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        let call = Self::service_call_row(&row)?;
+        let handler = handler.unwrap_or_else(|| {
+            let mut handler = json!({"accepted": call.accepted_shape(), "kind": call.binding_kind});
+            for (key, value) in at(&call.metadata, "control_plane").as_object().cloned().unwrap_or_default() {
+                handler[key] = value;
+            }
+            handler
+        });
+        let executed = Self::executed_view(&call, &endpoint, &service, &operation, handler);
+        Ok((executed.status, executed.body))
     }
 
     /// `ServiceCallIdempotency::find`: the first call under a key, in the
@@ -1728,6 +1834,8 @@ store_methods! {
         call: &mut Call,
         operation: &Operation,
         execution: &Execution,
+        codec: std::sync::Arc<tokio::sync::Semaphore>,
+        limits: super::memo_limits::StructuralLimits,
     ) -> Result<Value> {
         let max = max_attempts(&call.retry_policy);
         let mut result = Value::Null;
@@ -1740,8 +1848,19 @@ store_methods! {
                 return Ok(json!({"accepted": call.accepted_shape(), "reason": call.outcome_reason, "retry_scheduled": false}));
             }
             let started = super::store::now();
-            result = Self::dispatch_attempt(&mut tx, call, operation, execution, attempt, max).await?;
+            result = if handlers::workflow_bound(binding_kind(operation.kind())) {
+                let input = handlers::HandlerInput { blob: execution.arguments.as_deref(),
+                    target_instance: execution.target_instance.as_deref(), business_key: execution.business_key.as_deref(),
+                    codec: codec.clone(), limits, attempt, max };
+                self.run_workflow_handler(&mut tx, call, operation, &input).await?
+            } else {
+                Self::dispatch_attempt(&mut tx, call, operation, execution, attempt, max).await?
+            };
             Self::reconcile_service_call(&mut tx, call).await?;
+            // A deferred handler's attempt is recorded when it runs.
+            if call.is_open() && at(&call.metadata, handlers::DISPATCH).is_object() {
+                break;
+            }
             let retry = attempt < max && result["retry_scheduled"] == json!(true);
             let backoff = retry.then(|| backoff_seconds(&call.retry_policy, attempt));
             let entry = Self::attempt_entry(call, &result, attempt, started, retry, backoff);

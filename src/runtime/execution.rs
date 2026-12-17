@@ -99,6 +99,8 @@ struct TimerScheduler {
     /// prune never delays timers (Server #633).
     retention: Mutex<Option<JoinHandle<()>>>,
     offers: Mutex<Option<JoinHandle<()>>>,
+    /// Server #1746: the deferred service-call handler recovery.
+    service_calls: Mutex<Option<JoinHandle<()>>>,
     healthy: Arc<AtomicBool>,
     /// Whether the ticker also runs the repair pass (`maintenance_repair_enabled`).
     repair: Arc<AtomicBool>,
@@ -123,6 +125,7 @@ impl TimerScheduler {
             task: Mutex::new(None),
             retention: Mutex::new(None),
             offers: Mutex::new(None),
+            service_calls: Mutex::new(None),
             healthy: Arc::new(AtomicBool::new(true)),
             repair: Arc::new(AtomicBool::new(maintenance_repair_enabled())),
         }
@@ -250,6 +253,24 @@ impl TimerScheduler {
         *self.offers.lock().unwrap() = Some(task);
     }
 
+    /// Server #1746: every `RECOVERY_INTERVAL`, the deferred service-call
+    /// handlers whose lease has lapsed run again, beside the ticker and under
+    /// the same stop. A dispatch needs the runtime's query and update routes,
+    /// which the ticker's storage alone does not reach.
+    fn start_service_call_recovery(&self, runtime: Runtime) {
+        let mut stop = self.stop.subscribe();
+        let task = tokio::spawn(async move {
+            loop {
+                runtime.recover_service_call_dispatches().await;
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    _ = tokio::time::sleep(super::service_calls::handlers::RECOVERY_INTERVAL) => {}
+                }
+            }
+        });
+        *self.service_calls.lock().unwrap() = Some(task);
+    }
+
     async fn close(&self) {
         self.stop.send_replace(true);
         let task = self.task.lock().unwrap().take();
@@ -263,6 +284,10 @@ impl TimerScheduler {
         let offers = self.offers.lock().unwrap().take();
         if let Some(offers) = offers {
             let _ = offers.await;
+        }
+        let service_calls = self.service_calls.lock().unwrap().take();
+        if let Some(service_calls) = service_calls {
+            let _ = service_calls.await;
         }
 
     }
@@ -281,6 +306,9 @@ impl Drop for TimerScheduler {
             task.abort();
         }
         if let Some(task) = self.offers.get_mut().unwrap().take() {
+            task.abort();
+        }
+        if let Some(task) = self.service_calls.get_mut().unwrap().take() {
             task.abort();
         }
     }
@@ -1009,6 +1037,10 @@ impl Runtime {
             return Err(error);
         }
         runtime.scheduler.start(runtime.storage.clone());
+        // Server #1746: deferred service-call handlers whose lease lapsed. The
+        // loop's runtime has its own idle scheduler, so the loop does not
+        // keep this one alive.
+        runtime.scheduler.start_service_call_recovery(Runtime { scheduler: Arc::new(TimerScheduler::new()), ..runtime.clone() });
         if let Some(keys) = runtime.offer_keys.as_ref() {
             let refreshed = refresh_offer_window(&runtime.storage, keys).await;
             runtime.offer_window.replace(logged_offer_window(refreshed, &mut None));
@@ -1312,7 +1344,7 @@ impl Runtime {
 
     /// A signal, update or query's arguments: the plain input encoded, or the
     /// envelope's blob.
-    async fn command_arguments(&self, body: &Value) -> Result<String> {
+    pub(super) async fn command_arguments(&self, body: &Value) -> Result<String> {
         match self.plain_arguments(body).await? {
             Some(blob) => Ok(blob),
             None => super::envelope(body, "input"),
@@ -2896,7 +2928,20 @@ impl Runtime {
         // they do in PHP, so the claim's own fields are well formed.
         let claim = json!({"lease_owner": body["lease_owner"], "workflow_task_attempt": body["workflow_task_attempt"],
             "registration_token": body["registration_token"]});
-        match self.complete_or_checkpoint_checked(task_id, body, worker, protocol, checkpoint).await {
+        // Server #1746: a completion that admitted service calls runs their
+        // deferred handlers after it commits. Only such a completion pays
+        // for the lookup.
+        let authored_calls = body["commands"].as_array()
+            .is_some_and(|commands| commands.iter().any(|command| command["type"] == super::service_calls::authored::COMMAND));
+        let completed = self.complete_or_checkpoint_checked(task_id, body, worker, protocol, checkpoint).await;
+        if authored_calls
+            && let Ok(answer) = &completed
+            && answer["recorded"] == true
+            && let Some(run) = answer["run_id"].as_str()
+        {
+            self.spawn_service_call_dispatches(run.to_owned());
+        }
+        match completed {
             Err(error) if super::workflow_task_guard::body_refusal(&error) => {
                 let stale = match &*self.storage {
                     Storage::Sqlite(store) => store.stale_claim_refusal(task_id, &claim).await,
@@ -3232,7 +3277,14 @@ impl Runtime {
     delegate!(service_operation_exists(names: [&str; 3]) -> Result<()>);
     delegate!(service_call_exists(names: [&str; 3], id: &str) -> Result<()>);
     delegate!(validate_service_call_search_attributes(attributes: Value) -> Result<()>);
-    delegate!(execute_service_call(names: [&str; 3], execution: super::service_calls::Execution, caller: super::service_calls::Caller) -> Result<(StatusCode, Value)>);
+    delegate!(execute_service_call(names: [&str; 3], execution: super::service_calls::Execution, caller: super::service_calls::Caller,
+        codec: Arc<Semaphore>, limits: super::StructuralLimits) -> Result<super::service_calls::Executed>);
+    delegate!(executed_service_call(names: [&str; 3], id: String, handler: Option<Value>) -> Result<(StatusCode, Value)>);
+    delegate!(deferred_service_calls(caller_run: &str) -> Result<Vec<String>>);
+    delegate!(recoverable_service_calls() -> Result<Vec<String>>);
+    delegate!(claim_service_call_dispatch(call_id: &str, lease_seconds: i64) -> Result<Option<super::service_calls::handlers::Dispatch>>);
+    delegate!(finish_service_call_dispatch(call_id: &str, dispatched: super::service_calls::handlers::Dispatched) -> Result<()>);
+    delegate!(await_service_call(call_id: &str, seconds: i64) -> Result<()>);
     delegate!(show_service_call(names: [&str; 3], id: &str) -> Result<Value>);
     delegate!(cancel_service_call(names: [&str; 3], id: &str, reason: Option<String>) -> Result<(StatusCode, Value)>);
     delegate!(import_existing_run(run_id: &str) -> Result<Option<super::workflow_import::ExistingRun>>);

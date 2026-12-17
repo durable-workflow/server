@@ -17,18 +17,19 @@ underlying contract remains authoritative for shape evolution.
 
 ## Native Server status
 
-The native Server does not publish `nexus_contract` yet, and it runs a service
-call written in workflow code for only one handler kind (Server #1746). Its
-`GET /api/cluster/info` therefore reports `capabilities.nexus: false` and
-explains why in `native_unqualified["capabilities.nexus"]`. The parts it does
-serve have their own capability names:
+The native Server does not publish `nexus_contract` yet, and it does not yet
+run every handler kind or advertise service calls written in workflow code
+(Server #1746). Its `GET /api/cluster/info` therefore reports
+`capabilities.nexus: false` and explains why in
+`native_unqualified["capabilities.nexus"]`. The parts it does serve have their
+own capability names:
 
 | Capability | Surface |
 |---|---|
 | `service_catalog` | Endpoint, service and operation registration and catalog reads. |
-| `service_execution` | Client execute, describe and cancel of a service call, with admission, idempotent replay and deadline expiry. Workflow-bound handler kinds answer 501 `rust_capability_not_implemented`, and an `activity_execution` call stays `accepted` with its stamped activity execution id. |
+| `service_execution` | Client execute, describe and cancel of a service call, with admission, idempotent replay and deadline expiry. The workflow-bound handler kinds run in the target namespace: `start_workflow` starts the bound run, `signal_workflow` completes when its signal is accepted, `update_workflow` closes with the update's result or failure (a sync call waits up to `wait_timeout_seconds` for it), and `query_workflow` completes with the query's answer. A binding without an instance takes the request's `target_workflow_instance_id`. A missing or closed target fails the call with a typed failure, such as `instance_not_found`, `run_not_active` or `unknown_update`. An `activity_execution` call stays `accepted` with its stamped activity execution id. |
 | `nexus_caller_history` | `GET /api/workflows/{workflowId}/nexus-operations` and its per-run form. |
-| None (not advertised) | The `start_service_operation` workflow task command for a `start_workflow` operation. The call is admitted at the target operation's boundary. The target run starts in the target namespace, and the caller receives `ServiceCallStarted` and then `ServiceCallCompleted`, `ServiceCallFailed` or `ServiceCallCancelled` at the command's sequence. Deadline expiry and an operator's cancel of the call reach the caller. Other handler kinds, the `service_call_id`, `target_workflow_*`, `labels`, `memo`, `search_attributes`, `duplicate_start_policy` and `request_payload_reference` options, and external request payloads answer 501 before anything is written. |
+| None (not advertised) | The `start_service_operation` workflow task command for the same four workflow-bound handler kinds. The call is admitted at the target operation's boundary, and the caller receives `ServiceCallStarted` and then `ServiceCallCompleted`, `ServiceCallFailed` or `ServiceCallCancelled` at the command's sequence. A signal's call, and any call that fails at admission, records its terminal event in the caller's turn instead. A query runs after the caller's turn commits. Deadline expiry and an operator's cancel of the call reach the caller. The `activity_execution` and invocable handler kinds, the `service_call_id`, `target_workflow_run_id`, `labels`, `memo`, `search_attributes`, `duplicate_start_policy` and `request_payload_reference` options, and external request payloads answer 501 before anything is written. |
 
 A workflow worker learns whether it can send `start_service_operation` from
 `worker_protocol.server_capabilities.supported_workflow_task_commands`, which

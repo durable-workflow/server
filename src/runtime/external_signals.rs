@@ -53,14 +53,15 @@ pub(super) fn command_key(run_id: &str, sequence: i64) -> String {
     format!("{}{run_id}:{sequence}", super::command_intent::WORKFLOW_SIGNAL_KEY_PREFIX)
 }
 
-/// The recorded outcome of one signal-external command.
-struct Resolution {
-    outcome: &'static str,
-    reason: Option<String>,
-    message: Option<String>,
-    target_run: Option<String>,
-    target_command: Option<String>,
-    target_signal: Option<String>,
+/// The recorded outcome of one signal-external command, or of a service
+/// call's signal (Server #1746).
+pub(super) struct Resolution {
+    pub(super) outcome: &'static str,
+    pub(super) reason: Option<String>,
+    pub(super) message: Option<String>,
+    pub(super) target_run: Option<String>,
+    pub(super) target_command: Option<String>,
+    pub(super) target_signal: Option<String>,
     retained: bool,
 }
 
@@ -123,7 +124,7 @@ where
             let context = json!({"caller": {"type": "workflow", "label": "Workflow"},
                 "auth": {"status": "not_applicable", "method": "none"},
                 "workflow": {"parent_instance_id": sender, "parent_run_id": run_id, "sequence": sequence}});
-            self.deliver_external(tx, target, requested_run, name, &prepared, codec, limits, &context, &key).await?
+            self.deliver_external(tx, target, requested_run, name, &prepared, codec, limits, &context, &key, "workflow").await?
         };
         let mut payload = json!({"sequence": sequence, "target_workflow_instance_id": target,
             "target_workflow_run_id": resolution.target_run, "signal_name": name, "request_id": key,
@@ -146,10 +147,12 @@ where
 
     /// The target's admission, as an HTTP signal's (`Store::signal`): the
     /// instance, the command key's receipt, the run gate and the reserved
-    /// name, then `admit_signal_from` under the workflow source. A refusal
-    /// that writes nothing on the target is still an outcome.
+    /// name, then `admit_signal_from` under `source`: `workflow` for
+    /// `signal_external_workflow`, `control_plane` for a service call's
+    /// signal (Server #1746). A refusal that writes nothing on the target is
+    /// still an outcome.
     #[allow(clippy::too_many_arguments)]
-    async fn deliver_external(
+    pub(super) async fn deliver_external(
         &self,
         tx: &mut Transaction<'_, DB>,
         target: &str,
@@ -160,6 +163,7 @@ where
         limits: super::memo_limits::StructuralLimits,
         context: &Value,
         key: &str,
+        source: &str,
     ) -> Result<Resolution> {
         let Some(instance) = Self::query("SELECT current_run_id,last_message_sequence FROM workflow_instances WHERE id=$1 AND namespace=$2")
             .bind(target).bind(self.namespace.as_ref()).fetch_optional(&mut **tx).await?
@@ -197,7 +201,7 @@ where
         let token = super::command_intent::key_token("signal", key);
         let admitted = self
             .admit_signal_from(tx, target, &current_run, DB::number(&instance, "last_message_sequence")?, name, prepared, codec,
-                context, "workflow", limits, Some(&token), Some(&digest), true, None)
+                context, source, limits, Some(&token), Some(&digest), true, None)
             .await;
         match admitted {
             Ok(Ok(response)) => self.delivered(tx, &response, false).await,

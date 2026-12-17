@@ -12,9 +12,10 @@
 #                    undeclared and mistyped requests, and the completed run.
 #   nexus            The PHP and Python SDK service-call clients against the
 #                    native service catalog: admission, idempotent replay,
-#                    describe, cancel, deadline expiry, and the explicit
-#                    refusals of workflow-bound handlers and of authored caller
-#                    workflows (native does not run them yet). The CLI
+#                    describe, cancel, deadline expiry, a workflow-bound
+#                    handler (refused before Server #1746's second slice, run
+#                    since), and the explicit refusal of authored caller
+#                    workflows (native does not advertise them yet). The CLI
 #                    describes the same calls.
 #   migration        The two ways onto the native release: upgrade-takeover of a
 #                    PHP 2.x SQLite database and schema-upgrade of each earlier

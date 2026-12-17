@@ -23,9 +23,12 @@ sdk-python `4a8580f`.
 - When the call closes, Native appends the terminal event at the same
   sequence and gives the caller a workflow task. SDK replay reads these
   events unchanged, because their shape is the published engine's.
-- The first slice (this PR) runs the `start_workflow` (`workflow_run`)
-  binding end to end. Every other handler kind is refused with `501` before
-  anything is written.
+- The first slice ran the `start_workflow` (`workflow_run`) binding end to
+  end. The second runs the other workflow-bound kinds, `signal_workflow`,
+  `update_workflow` and `query_workflow`, on both the authored path and the
+  client execute path, which no longer answers 501 for any of the four.
+  `activity_execution` and invocable carrier operations are still refused
+  with `501` on the authored path before anything is written.
 - Native does not advertise `start_service_operation` yet, and
   `capabilities.nexus` stays `false`. Both change only once every handler
   kind runs and caller cancellation is handled (slice 5).
@@ -36,7 +39,8 @@ sdk-python `4a8580f`.
 | --- | --- | --- |
 | Client execute, describe and cancel (`service_calls.rs`) | Admission, idempotent replay, deadline expiry. `activity_execution` and `invocable_http` stay `accepted` with a stamped id. Workflow-bound kinds answer 501. | Unchanged, except that a cancel or expiry of an authored call now reaches its caller. |
 | `start_service_operation` in `Runtime::complete` (`store.rs`) | `422 unsupported_workflow_command`, from the validation loop. | Validated, then applied by `apply_authored_service_call` (`authored_service_calls.rs`). |
-| `workflow_run` binding | 501 on the client path. | Runs on the authored path. The client path still answers 501. |
+| `workflow_run` binding | 501 on the client path. | Runs on the authored path. The client path still answers 501 until slice 2, which runs it there too. |
+| `workflow_signal`, `workflow_update`, `workflow_query` bindings | 501 on both paths. | Slice 2: run on both paths through `service_call_handlers.rs`. |
 | Caller history | No `ServiceCall*` events are ever written. | `ServiceCallStarted` / `ServiceCallFailed` at admission, then `ServiceCallCompleted` / `ServiceCallFailed` / `ServiceCallCancelled`. |
 | Linked-run close (`LinkedServiceCallCloser`) | None. The repair report says so (`repair_pass.rs`). | `resolve_child` closes the calls the closing run is the started target of. |
 | Advertised | `capabilities.nexus: false`. The command is not in `supported_workflow_task_commands`. | Unchanged. |
@@ -198,15 +202,15 @@ Native fills both.
 
 | Binding | Engine (`DefaultServiceControlPlane`) | Native |
 | --- | --- | --- |
-| `workflow_run` (`start_workflow`, `workflow_class`) | `dispatchWorkflowRun` (line 1352) starts a run in the target namespace and marks the call `started`. `LinkedServiceCallCloser` closes the call when that run closes. | **Slice 1, done.** See below. |
+| `workflow_run` (`start_workflow`, `workflow_class`) | `dispatchWorkflowRun` (line 1352) starts a run in the target namespace and marks the call `started`. `LinkedServiceCallCloser` closes the call when that run closes. | **Slice 1, done** on the authored path; slice 2 on the client path. See below. |
 | `activity_execution` | Schedules the activity in the target namespace. The call closes with the activity. | Client path: stays `accepted` with a stamped id, and nothing runs. Authored path: 501. Slice 3. |
-| `workflow_signal` (`signal_workflow`) | Signals the bound run; the call completes on delivery. | 501 on both paths. Slice 2. |
-| `workflow_update` (`update_workflow`) | Submits an update and waits for its outcome; `UpdateCompleted` or `UpdateRejected` closes the call. | 501 on both paths. Slice 2. |
-| `workflow_query` (`query_workflow`) | Dispatches a query task and completes with its answer. | 501 on both paths. Slice 2. |
+| `workflow_signal` (`signal_workflow`) | `dispatchWorkflowSignal` (line 1553) signals the bound instance; the call completes on acceptance with a null result. | **Slice 2, done.** See below. |
+| `workflow_update` (`update_workflow`) | `dispatchWorkflowUpdate` (line 1437) submits the update, waiting only for acceptance inside a transaction; `UpdateCompleted` closes the call with its result or failure. | **Slice 2, done.** See below. |
+| `workflow_query` (`query_workflow`) | `dispatchWorkflowQuery` (line 1648) runs the query and completes with its answer. | **Slice 2, done.** See below. |
 | `invocable_carrier_request` (`invocable_http`) | Carrier request. | Client path stays `accepted`. Authored path: 501. Slice 3. |
 
-**`workflow_run` in slice 1.** `start_target` in `authored_service_calls.rs`
-works like this:
+**`workflow_run` in slice 1.** `start_target`, now in
+`service_call_handlers.rs`, works like this:
 - **Type.** The workflow type comes from the binding's `workflow_type`,
   `workflow_class` or `type`, else the operation's
   `handler_target_reference`.
@@ -246,6 +250,84 @@ It now first calls `close_linked_service_calls`, which selects the open
 | Failed, terminated or timed out | `failed` / `handler_failed`. The typed error is the target's `exception_type`, else `exception_class`; the message is its `message`. |
 
 A call already past its deadline times out instead, because expiry wins.
+
+**Slice 2: signal, update and query.** The handlers live in
+`service_call_handlers.rs`, and the client execute path and the authored
+path call the same `run_workflow_handler`. Each acts on its target through
+the path a request to the target namespace takes, never a copy of it:
+- **Target.** The instance is the binding's `workflow_instance_id`,
+  `instance_id` or `target_instance_id`, else the request's
+  `target_workflow_instance_id` (the authored command's option, which slice 2
+  stops refusing, or the execute request's field). The name is the binding's
+  `signal_name`, `update_name` or `query_name`, else `name`, else the
+  operation's `handler_target_reference`, else the operation name. No
+  instance is `handler_target_missing`.
+- **Arguments.** The request payload (the command's `request_payload`, or
+  the execute request's `arguments` as a blob or a list of values) is the
+  signal's, update's or query's argument list. One that does not decode to a
+  list is `workflow_signal_exception` or `workflow_update_exception`.
+- **Signal.** Admitted on the target's current run in the call's transaction
+  by `deliver_external`, the in-transaction admission
+  `signal_external_workflow` uses, under the `control_plane` source and the
+  reserved key `workflow-signal:service-call:{call id}`. A delivered signal
+  completes the call (`markCompleted`) with the engine's result, the codec's
+  null value, and `resolved_target_reference` set to the target's command id.
+  A missing instance (`instance_not_found`), a closed run (`run_not_active`,
+  with the target's `SignalRejected`), or another refusal fails the call
+  with that reason.
+- **Update.** Admitted on the target's current run in the call's transaction
+  by `admit_update_in`, the admission the update route now shares, keyed by
+  the call and waiting for acceptance only, as the engine does inside a
+  transaction. An accepted update marks the call `started`, linked to the
+  update and its run. Its `UpdateCompleted` closes the call in the same
+  transaction: `apply_update` for the worker's `complete_update` or
+  `fail_update`, and `close_pending_updates` when the run closes first. The
+  update's command context names the call, so only such an update pays for
+  the lookup. A result completes the call with the update's result envelope;
+  a failure fails it with the update's `exception_type`, else its
+  `exception_class`, and its message. A rejection at admission (a closed run,
+  an unknown update, invalid arguments) or a refusal (`instance_not_found`)
+  fails the call with the rejection's reason.
+- **Update with a validator.** The validator must decide before the update
+  is accepted, and a worker cannot answer inside the call's transaction. The
+  call stays `accepted` with its handler deferred (below), and the update
+  runs through the update route's own path, validator included, after
+  commit. An approved update is then linked and closed as above; a rejected
+  one fails the call with `update_validator_rejected`.
+- **Query.** The instance must exist in the target namespace, else the call
+  fails with `instance_not_found` at once. The query itself needs a worker's
+  answer, so it is deferred: it runs after commit through the query route's
+  own path, which routes it to a query-capable worker and waits up to the
+  query timeout. The answer completes the call with its result envelope; the
+  worker's failure, an unknown query, invalid arguments or a timeout fail it
+  with the route's reason.
+- **Deferred handlers.** The call records `metadata.service_call_dispatch`
+  (kind, instance, name and request) in its transaction and stays
+  `accepted`. A caller's completion that admitted calls spawns their
+  dispatch after it commits; the client path runs it before it answers. A
+  dispatch takes a lease on the call under the transition lock, which
+  serializes transitions across nodes, so one dispatch runs at a time. Its
+  answer is recorded in a new transaction, which records the call's one
+  attempt and delivers a closed call to its caller.
+- **Recovery.** Every node runs a background loop beside its ticker, under
+  the same stop and storage-pressure gate, which every 5 seconds reads the
+  deferred calls (one read on `wf_service_calls_binding_kind_idx`, returning
+  nothing when no call is deferred). It runs again each whose lease has
+  lapsed, and each never leased 30 seconds after it was recorded, leaving a
+  live lease to its holder. This recovers a dispatch that failed on storage
+  after taking its lease (a deadlock, a dropped connection, a lock timeout)
+  once the lease lapses, without a restart, and a dispatch a stopped node
+  left. A query repeated this way is harmless, being read-only, and an
+  update is keyed by its call, so a repeat finds the same update. A client
+  request whose dispatch another node holds waits for the call to close.
+- **Client path waits.** A sync update's call (or one whose request says
+  `wait_for: completed`) waits after commit up to `wait_timeout_seconds`,
+  else the update wait default, for the update's outcome to close it, as
+  `dispatchWorkflowUpdate` waits outside a transaction. A query's call
+  answers once its dispatch has. The response is the call as it then stands.
+- **Retries.** On the client path, `retry_policy` retries the
+  in-transaction handlers (start, signal, update) as for the other kinds. A
+  deferred handler is one attempt. The authored path makes one attempt.
 
 ## How the caller resumes
 
@@ -347,8 +429,8 @@ Exactly one invocation holds on every path:
   invocation after cold replay.
 
 Until then, a worker that sends the command anyway (Python before 2.46.0, or
-a direct protocol client) gets the slice-1 behaviour: `workflow_run` calls
-run, and everything else answers 501.
+a direct protocol client) gets the current behaviour: the four workflow-bound
+kinds run, and `activity_execution` and invocable operations answer 501.
 
 ## Slices, in order
 
@@ -361,14 +443,17 @@ run, and everything else answers 501.
    - deadline and operator-cancel delivery.
 
    Tested on every backend in `tests/execution/authored_service_calls.rs`.
-2. **Workflow-bound handlers on both paths.**
+2. **Workflow-bound handlers on both paths** (done, see "Slice 2" above).
    - `signal_workflow` completes on delivery.
-   - `update_workflow` waits for the update outcome; `UpdateCompleted` or
-     `UpdateRejected` closes the call, as `LinkedServiceCallCloser` does for
-     updates.
-   - `query_workflow` dispatches a query task.
-   - Lift the client path's 501 for all four workflow kinds, including
-     `workflow_run`.
+   - `update_workflow` closes with the update's outcome, as
+     `LinkedServiceCallCloser` does for updates; one with a validator is
+     validated after commit.
+   - `query_workflow` runs its query after commit and completes with the
+     answer.
+   - The client path runs all four workflow kinds, including
+     `workflow_run`, through the same handlers.
+
+   Tested on every backend in `tests/execution/workflow_service_calls.rs`.
 3. **`activity_execution` and invocable carrier execution.** Schedule the
    activity in the target namespace and close the call with it, on both
    paths.
@@ -389,6 +474,14 @@ run, and everything else answers 501.
    - Remove the docs site caution.
 
 ## Differences from the engine
+
+- **Queries.** The engine runs a query inline (protocol 1.20) or schedules
+  it after commit (1.21). Native always runs it after commit. An authored
+  call that waits only for acceptance therefore resumes at admission without
+  the answer, as on 1.21, and a query's admission event is
+  `ServiceCallStarted` with status `accepted`.
+- **Updates with a validator** run after commit, as above, where the engine
+  would wait for the validator inside the caller's transaction.
 
 - **History shape.** Native records the inline (protocol 1.20) history:
   `ServiceCallStarted`, never `ServiceOperationScheduled`.
