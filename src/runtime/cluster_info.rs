@@ -87,6 +87,10 @@ pub(super) fn capabilities() -> Value {
         // false until native runs authored calls and publishes `nexus_contract`.
         NEXUS_CALLER_HISTORY,
         "workflow_streams",
+        // Server #1870: a completion applies `record_side_effect`'s
+        // `workflow_stream` directive. Earlier releases dropped it, so an
+        // SDK emits from workflow code only where this is true.
+        super::workflow_streams::DIRECTIVES_CAPABILITY,
         "message_streams",
         "principal_attribution_contract",
         "embedded_v2_import",

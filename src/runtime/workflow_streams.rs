@@ -29,6 +29,7 @@ use super::{
     store::{Store, now},
 };
 use super::json_body::Json;
+use super::transaction::Transaction;
 use axum::{
     Extension,
     extract::{Path, Query},
@@ -39,6 +40,10 @@ use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::{collections::HashMap, time::Duration};
 use tokio::time::Instant;
+
+/// The capability that says a workflow task completion applies a
+/// `record_side_effect` command's `workflow_stream` directive (Server #1870).
+pub(super) const DIRECTIVES_CAPABILITY: &str = "workflow_stream_directives";
 
 /// `WorkflowStreamService::DEFAULT_MAX_PENDING_ITEMS`.
 const DEFAULT_MAX_PENDING_ITEMS: i64 = 10_000;
@@ -133,6 +138,90 @@ pub(crate) enum Appended {
     /// The run is gone, or retention has pruned its details: it has no
     /// streams to write (Server #774).
     RunPruned,
+}
+
+/// What a `workflow_stream` directive does to its stream.
+#[derive(Debug, PartialEq)]
+pub(super) enum Operation {
+    Append,
+    Close,
+    Error,
+}
+
+/// A validated `workflow_stream` directive of a `record_side_effect`
+/// command (Server #1870).
+#[derive(Debug)]
+pub(crate) struct Directive {
+    operation: Operation,
+    name: String,
+    items: Vec<StreamItem>,
+    max_pending: i64,
+    error_reason: Option<String>,
+    retention_seconds: Option<i64>,
+}
+
+/// The `workflow_stream` directive of a `record_side_effect` command, or
+/// nothing when it has none. `completion_rules` has already checked the
+/// fields' types and bounds; this refuses, as
+/// `invalid_workflow_stream_command`, a directive that cannot be applied.
+/// Items take `workflow_command` as their origin whatever they name.
+pub(super) fn directive(command: &Value) -> Result<Option<Directive>> {
+    let raw = match command.get("workflow_stream") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(raw) => super::start_request::normalized(raw.clone()),
+    };
+    let invalid = |message: &str| {
+        protocol(StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"message": message, "reason": "invalid_workflow_stream_command", "recorded": false}))
+    };
+    if !raw.is_object() {
+        return Err(invalid("workflow_stream must be an object."));
+    }
+    let text = |field: &str| raw.get(field).and_then(Value::as_str).filter(|value| !value.is_empty()).map(str::to_owned);
+    let name = text("stream_name").filter(|name| valid_name(name)).ok_or_else(|| invalid("workflow_stream.stream_name is not a valid stream name."))?;
+    if text("command_identity").is_none() || !raw.get("command_ordinal").and_then(integer).is_some_and(|ordinal| ordinal >= 0) {
+        return Err(invalid("workflow_stream needs its command_identity and command_ordinal."));
+    }
+    let operation = match raw.get("operation").and_then(Value::as_str) {
+        Some("append") => Operation::Append,
+        Some("close") => Operation::Close,
+        Some("error") => Operation::Error,
+        _ => return Err(invalid("workflow_stream.operation must be append, close or error.")),
+    };
+    let listed = !matches!(raw.get("items"), None | Some(Value::Null));
+    let error_reason = text("error_reason");
+    let mut items = Vec::new();
+    match operation {
+        Operation::Append => {
+            if error_reason.is_some() || raw.get("retention_seconds").is_some_and(|value| !value.is_null()) {
+                return Err(invalid("A workflow_stream append takes no error_reason or retention_seconds."));
+            }
+            references(&raw)?;
+            items = validated_items(&raw)?;
+            if items.is_empty() {
+                return Err(invalid("A workflow_stream append requires at least one item."));
+            }
+            for item in &mut items {
+                item.origin = Some("workflow_command".to_owned());
+            }
+        }
+        Operation::Close | Operation::Error => {
+            if listed || raw.get("max_pending_items").is_some_and(|value| !value.is_null()) {
+                return Err(invalid("A workflow_stream close or error takes no items or max_pending_items."));
+            }
+            if (operation == Operation::Error) != error_reason.is_some() {
+                return Err(invalid("A workflow_stream error requires an error_reason, and a close takes none."));
+            }
+        }
+    }
+    Ok(Some(Directive {
+        operation,
+        name,
+        items,
+        max_pending: raw.get("max_pending_items").and_then(integer).unwrap_or(DEFAULT_MAX_PENDING_ITEMS),
+        error_reason,
+        retention_seconds: raw.get("retention_seconds").and_then(integer),
+    }))
 }
 
 /// One retention pass over a namespace's due streams.
@@ -289,44 +378,65 @@ where
         items: Vec<StreamItem>,
         max_pending: i64,
     ) -> Result<Appended> {
-        let at = now().trunc_subsecs(0);
         let mut tx = self.begin().await?;
+        let appended = Self::append_in(&mut tx, self.namespace.as_ref(), workflow_id, run_id, name, items, max_pending).await?;
+        // A refusal drops the transaction, which rolls back a stream the
+        // append would have opened.
+        if matches!(appended, Appended::Accepted { .. }) {
+            tx.commit().await?;
+        }
+        Ok(appended)
+    }
+
+    /// The append in the caller's transaction: an HTTP append's own, or a
+    /// workflow task completion's for a `workflow_stream` directive (Server
+    /// #1870). The caller commits an accepted append and drops a refused one.
+    async fn append_in(
+        tx: &mut Transaction<'_, DB>,
+        namespace: &str,
+        workflow_id: &str,
+        run_id: &str,
+        name: &str,
+        items: Vec<StreamItem>,
+        max_pending: i64,
+    ) -> Result<Appended> {
+        let at = now().trunc_subsecs(0);
         // Run retention deletes a run's streams and marks its details pruned
         // under the same transition lock, so an append after it must not open
         // a stream on the pruned run, as PHP's `lockStream` refuses it.
         let pruned = Self::query("SELECT details_pruned_at FROM workflow_runs WHERE id=$1 AND namespace=$2")
             .bind(run_id)
-            .bind(self.namespace.as_ref())
-            .fetch_optional(&mut *tx)
+            .bind(namespace)
+            .fetch_optional(&mut **tx)
             .await?;
         match pruned {
             Some(row) if DB::optional_instant(&row, "details_pruned_at")?.is_none() => {}
             _ => return Ok(Appended::RunPruned),
         }
         let found = Self::query(STREAM_BY_NAME)
-            .bind(self.namespace.as_ref())
+            .bind(namespace)
             .bind(run_id)
             .bind(name)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?;
         let row = match found {
             Some(row) => row,
             None => {
                 Self::query("INSERT INTO workflow_durable_streams(namespace,workflow_instance_id,workflow_run_id,stream_name,status,last_offset,total_items,pending_items,opened_at,created_at,updated_at) VALUES ($1,$2,$3,$4,'open',-1,0,0,$5,$6,$7)")
-                    .bind(self.namespace.as_ref())
+                    .bind(namespace)
                     .bind(workflow_id)
                     .bind(run_id)
                     .bind(name)
                     .bind(DB::bind_time(at))
                     .bind(DB::bind_time(at))
                     .bind(DB::bind_time(at))
-                    .execute(&mut *tx)
+                    .execute(&mut **tx)
                     .await?;
                 Self::query(STREAM_BY_NAME)
-                    .bind(self.namespace.as_ref())
+                    .bind(namespace)
                     .bind(run_id)
                     .bind(name)
-                    .fetch_one(&mut *tx)
+                    .fetch_one(&mut **tx)
                     .await?
             }
         };
@@ -354,7 +464,7 @@ where
             match item.idempotency_key.as_deref() {
                 Some(key) if stored.contains_key(key) => {}
                 Some(key) => {
-                    let existing = Self::scalar(DB::STREAM_ITEM_BY_KEY).bind(stream_id).bind(key).fetch_optional(&mut *tx).await?;
+                    let existing = Self::scalar(DB::STREAM_ITEM_BY_KEY).bind(stream_id).bind(key).fetch_optional(&mut **tx).await?;
                     if existing.is_none() {
                         fresh += 1;
                     }
@@ -364,7 +474,6 @@ where
             }
         }
         if fresh > 0 && pending + fresh > max_pending {
-            // Dropping the transaction rolls back a stream this append opened.
             return Ok(Appended::Full { pending_items: pending });
         }
         let mut offsets = Vec::with_capacity(items.len());
@@ -380,7 +489,7 @@ where
             last_offset += 1;
             Self::query(DB::STREAM_ITEM_INSERT)
                 .bind(stream_id)
-                .bind(self.namespace.as_ref())
+                .bind(namespace)
                 .bind(run_id)
                 .bind(name)
                 .bind(last_offset)
@@ -395,7 +504,7 @@ where
                 .bind(DB::bind_time(at))
                 .bind(DB::bind_time(at))
                 .bind(DB::bind_time(at))
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             if let Some(key) = item.idempotency_key.as_deref() {
                 stored.insert(key, Some(last_offset));
@@ -415,11 +524,10 @@ where
                 .bind(DB::bind_time(at))
                 .bind(DB::bind_time(at))
                 .bind(stream_id)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
         }
-        let row = Self::query(STREAM_BY_ID).bind(stream_id).fetch_one(&mut *tx).await?;
-        tx.commit().await?;
+        let row = Self::query(STREAM_BY_ID).bind(stream_id).fetch_one(&mut **tx).await?;
         Ok(Appended::Accepted { stream: Self::stream_json(&row)?, offsets, accepted, deduped })
     }
 
@@ -554,14 +662,45 @@ where
         retention_seconds: Option<i64>,
     ) -> Result<Option<Value>> {
         let mut tx = self.begin().await?;
-        let Some(row) = Self::query(STREAM_BY_NAME)
-            .bind(self.namespace.as_ref())
-            .bind(run_id)
-            .bind(name)
-            .fetch_optional(&mut *tx)
-            .await?
-        else {
-            return Ok(None);
+        let closed = Self::close_in(&mut tx, self.namespace.as_ref(), None, run_id, name, error_reason, retention_seconds).await?;
+        if closed.is_some() {
+            tx.commit().await?;
+        }
+        Ok(closed)
+    }
+
+    /// The close in the caller's transaction. Nothing when the stream does
+    /// not exist or has expired, unless `open_in` names the run's workflow:
+    /// a workflow's close directive opens a stream it never appended to, so
+    /// readers see it end (Server #1870). A closed or errored stream is
+    /// answered as it is.
+    async fn close_in(
+        tx: &mut Transaction<'_, DB>,
+        namespace: &str,
+        open_in: Option<&str>,
+        run_id: &str,
+        name: &str,
+        error_reason: Option<String>,
+        retention_seconds: Option<i64>,
+    ) -> Result<Option<Value>> {
+        let at = now().trunc_subsecs(0);
+        let found = Self::query(STREAM_BY_NAME).bind(namespace).bind(run_id).bind(name).fetch_optional(&mut **tx).await?;
+        let row = match (found, open_in) {
+            (Some(row), _) => row,
+            (None, None) => return Ok(None),
+            (None, Some(workflow_id)) => {
+                Self::query("INSERT INTO workflow_durable_streams(namespace,workflow_instance_id,workflow_run_id,stream_name,status,last_offset,total_items,pending_items,opened_at,created_at,updated_at) VALUES ($1,$2,$3,$4,'open',-1,0,0,$5,$6,$7)")
+                    .bind(namespace)
+                    .bind(workflow_id)
+                    .bind(run_id)
+                    .bind(name)
+                    .bind(DB::bind_time(at))
+                    .bind(DB::bind_time(at))
+                    .bind(DB::bind_time(at))
+                    .execute(&mut **tx)
+                    .await?;
+                Self::query(STREAM_BY_NAME).bind(namespace).bind(run_id).bind(name).fetch_one(&mut **tx).await?
+            }
         };
         if Self::stream_expired(&row, now())? {
             return Ok(None);
@@ -569,7 +708,6 @@ where
         if DB::string(&row, "status")? != "open" {
             return Ok(Some(Self::stream_json(&row)?));
         }
-        let at = now().trunc_subsecs(0);
         let retention = match retention_seconds {
             Some(seconds) if seconds > 0 => seconds,
             _ => DB::optional_number(&row, "retention_seconds")?.unwrap_or(DEFAULT_CLOSED_RETENTION_SECONDS),
@@ -582,19 +720,42 @@ where
             .bind(retention)
             .bind(DB::bind_time(at))
             .bind(stream_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         // The retention pass's deadline: the instant the stream expires.
         Self::query("INSERT INTO dw_stream_reclaims(stream_id,namespace,workflow_run_id,reclaim_at) VALUES ($1,$2,$3,$4)")
             .bind(stream_id)
-            .bind(self.namespace.as_ref())
+            .bind(namespace)
             .bind(run_id)
             .bind(DB::bind_time(at + chrono::Duration::seconds(retention)))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
-        let row = Self::query(STREAM_BY_ID).bind(stream_id).fetch_one(&mut *tx).await?;
-        tx.commit().await?;
+        let row = Self::query(STREAM_BY_ID).bind(stream_id).fetch_one(&mut **tx).await?;
         Ok(Some(Self::stream_json(&row)?))
+    }
+
+    /// Applies a `record_side_effect` command's `workflow_stream` directive
+    /// in the completion's transaction (Server #1870), so the stream changes
+    /// commit with the recorded side effect. A refusal refuses the whole
+    /// completion, which then records nothing.
+    pub(super) async fn apply_stream_directive(
+        tx: &mut Transaction<'_, DB>,
+        namespace: &str,
+        workflow_id: &str,
+        run_id: &str,
+        directive: Directive,
+    ) -> Result<()> {
+        let Directive { operation, name, items, max_pending, error_reason, retention_seconds } = directive;
+        if operation != Operation::Append {
+            return match Self::close_in(tx, namespace, Some(workflow_id), run_id, &name, error_reason, retention_seconds).await? {
+                Some(_) => Ok(()),
+                None => Err(stream_not_found()),
+            };
+        }
+        match Self::append_in(tx, namespace, workflow_id, run_id, &name, items, max_pending).await? {
+            Appended::Accepted { .. } => Ok(()),
+            refused => Err(append_refusal(refused, max_pending)),
+        }
     }
 }
 
@@ -604,6 +765,21 @@ fn protocol(status: StatusCode, response: Value) -> RuntimeError {
 
 fn run_not_found() -> RuntimeError {
     protocol(StatusCode::NOT_FOUND, json!({"message":"Workflow run not found.","reason":"instance_not_found"}))
+}
+
+/// The answer to a refused append, over HTTP and for a directive.
+fn append_refusal(refused: Appended, max_pending: i64) -> RuntimeError {
+    match refused {
+        Appended::Full { pending_items } => protocol(StatusCode::TOO_MANY_REQUESTS, json!({
+            "message": "Stream pending-items cap reached; consumer is draining too slowly.",
+            "reason": "stream_full",
+            "pending_items": pending_items,
+            "max_pending_items": max_pending,
+        })),
+        Appended::Closed => protocol(StatusCode::CONFLICT, json!({"message":"Stream is closed.","reason":"stream_closed"})),
+        Appended::Errored => protocol(StatusCode::CONFLICT, json!({"message":"Stream is errored.","reason":"stream_errored"})),
+        Appended::Expired | Appended::RunPruned | Appended::Accepted { .. } => stream_not_found(),
+    }
 }
 
 fn stream_not_found() -> RuntimeError {
@@ -852,15 +1028,7 @@ pub(super) async fn append(
             "accepted": accepted,
             "deduped": deduped,
         }))),
-        Appended::Full { pending_items } => Err(protocol(StatusCode::TOO_MANY_REQUESTS, json!({
-            "message": "Stream pending-items cap reached; consumer is draining too slowly.",
-            "reason": "stream_full",
-            "pending_items": pending_items,
-            "max_pending_items": max_pending,
-        }))),
-        Appended::Expired | Appended::RunPruned => Err(stream_not_found()),
-        Appended::Closed => Err(protocol(StatusCode::CONFLICT, json!({"message":"Stream is closed.","reason":"stream_closed"}))),
-        Appended::Errored => Err(protocol(StatusCode::CONFLICT, json!({"message":"Stream is errored.","reason":"stream_errored"}))),
+        refused => Err(append_refusal(refused, max_pending)),
     }
 }
 

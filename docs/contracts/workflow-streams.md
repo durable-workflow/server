@@ -22,6 +22,10 @@ and requires a `version` bump in `App\Support\WorkflowStreamsContract`.
 - Schema: `durable-workflow.v2.workflow-streams.contract`
 - Version: `1`
 - Capability flag: `workflow_streams`
+- Workflow producer capability flag: `workflow_stream_directives`. A
+  Server that sets it applies `record_side_effect.workflow_stream`
+  directives (Server #1870). SDKs emit from workflow code only when it
+  is true.
 
 ## Surface
 
@@ -188,6 +192,19 @@ responses.
   transaction. SDKs derive each `idempotency_key` from the durable
   workflow command identity, stream-command ordinal, and batch index;
   replay consumes the side effect without appending again.
+  - A directive's `operation` is `append` (with 1 to 100 `items` and
+    an optional `max_pending_items`), `close`, or `error` (with an
+    `error_reason`). A close or error may carry `retention_seconds`.
+  - It carries the `command_identity` and `command_ordinal` its keys
+    derive from. Its items take `origin` `workflow_command`.
+  - A close or error opens a stream the run never appended to, so
+    readers see it end.
+  - A directive the stream refuses (`stream_full` 429, `stream_closed`
+    or `stream_errored` 409, `stream_not_found` 404) refuses the whole
+    completion. Nothing is recorded, and the task keeps its lease.
+  - A malformed directive answers `422 invalid_workflow_stream_command`.
+  - Native releases before Server #1870 dropped the directive and
+    recorded only the side effect.
 - **External producer** may use the typed append client directly and
   should supply its own stable `idempotency_key`.
 - **Consumer** should process an item idempotently and persist the
