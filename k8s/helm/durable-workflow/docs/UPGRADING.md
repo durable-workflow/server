@@ -66,6 +66,26 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.8.0 / Server 3.61.0 (native)
+
+Chart 6.8.0 selects [native Server 3.61.0](../../../../docs/releases/3.61.0.md).
+It uses the same database schema as 3.60.1, so an upgrade from chart 6.7.x
+needs no schema step, and the chart's values are unchanged.
+
+- Groups of prepared local activities are served and advertised
+  (`prepared_local_activity_groups: true`), so a PHP worker with prepared
+  local activities can await local activities in an `all()` group (#1827).
+- An empty token setting is now unset, and an empty bearer token never
+  authenticates. If a token Secret holds an empty value, set a real token
+  before upgrading.
+- HTTP/1 request headers must arrive within
+  `DW_HTTP_HEADER_READ_TIMEOUT_SECONDS` (default 30), and Waterline sign-in
+  bodies within `DW_HTTP_BODY_READ_TIMEOUT_SECONDS` (#1863).
+- A fix: a workflow or schedule list query with some non-ASCII text no
+  longer closes its connection without a response (#1856).
+- Long runs commit faster, because each transition resumes the run's
+  summary fold instead of rereading its history (#1683).
+
 ### Chart 6.7.0 / Server 3.60.1 (native)
 
 Chart 6.7.0 selects [native Server 3.60.1](../../../../docs/releases/3.60.1.md).
