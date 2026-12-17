@@ -49,10 +49,10 @@ async fn advertised_contract_and_capability_gates() {
     assert_eq!(capabilities["local_activities"]["command"]["attempt_reports"]["required_from_protocol_version"], "1.19");
     assert!(capabilities["supported_workflow_task_commands"].as_array().unwrap().contains(&json!("record_local_activity")));
     // Prepared local activities are served with both local cancellation
-    // policies; groups are not advertised.
+    // policies, and in groups.
     assert_eq!((&capabilities["prepared_local_activities"], &capabilities["prepared_local_activity_groups"],
         &capabilities["prepared_local_activity_cancellation_policies"]),
-        (&json!(true), &json!(false), &json!(["try_cancel", "wait_cancellation_completed"])));
+        (&json!(true), &json!(true), &json!(["try_cancel", "wait_cancellation_completed"])));
 
     local_worker(&app, "plain", json!([])).await;
     start(&app, "local-gates").await;
@@ -393,19 +393,18 @@ async fn a_long_run_of_local_activity_records_keeps_its_order() {
     }
 }
 
-/// The group checkpoint answers as a PHP server whose bridge lacks the group
-/// role: refused with 409 before any task is read, in the worker envelope.
+/// The prepared routes below protocol 1.20 answer PHP's refusal, and a
+/// version native does not support at all is the protocol gate's 400. The
+/// group checkpoint is served (`prepared_local_groups`).
 #[tokio::test]
-async fn prepared_local_groups_are_refused_without_the_group_role() {
+async fn prepared_local_routes_answer_the_protocol_gate() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     let base = "/api/worker/workflow-tasks/no-such-task/local-activities";
-    let (status, body) = request_protocol(&app, "POST", &format!("{base}/checkpoint-group"), json!({"lease_owner": 7}), "1.20").await;
+    let (status, body) = request_protocol(&app, "POST", &format!("{base}/checkpoint-group"), json!({"lease_owner": 7}), "1.19").await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["reason"], "prepared_local_activity_groups_not_supported", "{body}");
-    assert_eq!(body["required_capability"], "prepared_local_activity_groups");
-    assert_eq!(body["worker_id"], "7");
-    assert_eq!(body["unavailable"], json!(["installed_runtime_prepared_local_activity", "installed_runtime_prepared_local_activity_groups"]));
+    assert_eq!((body["reason"].clone(), body["unavailable"].clone()),
+        (json!("prepared_local_activity_not_supported"), json!(["request_protocol"])), "{body}");
 
     // A version native does not support at all is the protocol gate's 400.
     let (status, body) = request_protocol(&app, "POST", &format!("{base}/prepare"), json!({}), "2.0").await;

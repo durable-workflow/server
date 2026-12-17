@@ -360,7 +360,7 @@ pub fn router(runtime: Runtime) -> Router {
         .route("/api/worker/workflow-tasks/{task_id}/local-activities/prepare", post(prepare_local_activity))
         .route("/api/worker/workflow-tasks/{task_id}/local-activities/recover", post(recover_local_activity))
         .route("/api/worker/workflow-tasks/{task_id}/local-activities/checkpoint", post(checkpoint_local_activities))
-        .route("/api/worker/workflow-tasks/{task_id}/local-activities/checkpoint-group", post(prepared_local_group_refused))
+        .route("/api/worker/workflow-tasks/{task_id}/local-activities/checkpoint-group", post(checkpoint_local_group))
         .route("/api/worker/workflow-tasks/{task_id}/local-activities/{attempt_id}/control", post(control_local_activity))
         .route("/api/worker/workflow-tasks/{task_id}/local-activities/{attempt_id}/heartbeat", post(heartbeat_local_activity))
         .route("/api/worker/workflow-tasks/{task_id}/local-activities/{attempt_id}/outcome", post(outcome_local_activity))
@@ -4183,16 +4183,57 @@ async fn acknowledge_local_activity_cancellation(
     local_activity_operation(runtime, task_id, attempt_id, headers, body, super::prepared_local_attempts::Operation::Acknowledge).await
 }
 
-/// POST …/local-activities/checkpoint-group: refused before any task is
-/// read, as a PHP server whose bridge lacks the group role refuses it.
-async fn prepared_local_group_refused(headers: HeaderMap, body: axum::body::Bytes) -> Result<(StatusCode, Json<Value>)> {
-    prepared_local(&headers, &body, super::prepared_local::Capability::Groups)
-}
-
-fn prepared_local(headers: &HeaderMap, body: &[u8], capability: super::prepared_local::Capability) -> Result<(StatusCode, Json<Value>)> {
-    let protocol = headers.get("x-durable-workflow-protocol-version").and_then(|value| value.to_str().ok());
-    let (status, response) = super::prepared_local::refusal(&request_json(body)?, protocol, capability);
-    Ok((status, Json(response)))
+/// POST …/local-activities/checkpoint-group (`checkpointLocalActivityGroup`,
+/// Server #1827): a group's prepared local members are admitted together in
+/// one retained-claim checkpoint, with the commands authored before them.
+/// The completion rules check each member as its `schedule_activity` shadow
+/// (`parsePreparedLocalGroupCommands`); the members themselves are admitted
+/// as local executions that start when the worker prepares them.
+async fn checkpoint_local_group(
+    Extension(runtime): Extension<Runtime>,
+    request: CommandRequest,
+    Path(task_id): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<Value>)> {
+    let mut body = request_json(&body)?;
+    let protocol = request_protocol(&headers)?;
+    if let Some((status, response)) = super::prepared_local::protocol_refusal(&body, Some(protocol)) {
+        return Ok((status, Json(response)));
+    }
+    let normalized = super::laravel_rules::normalize(&body);
+    super::laravel_rules::validate(&normalized, super::scope_checkpoint::RULES).map_err(worker_refusal)?;
+    let mut checkpoint = super::scope_checkpoint::Checkpoint::of(&normalized, super::scope_checkpoint::Kind::Group);
+    let mut invalid = false;
+    if let Some(commands) = body.get_mut("commands").and_then(Value::as_array_mut) {
+        for (index, command) in commands.iter_mut().enumerate() {
+            if command["type"] != "prepare_local_activity" {
+                continue;
+            }
+            match super::prepared_local_attempts::group_member_shadow(command) {
+                Some(shadow) => {
+                    checkpoint.members.insert(index, std::mem::replace(command, shadow));
+                }
+                None => invalid = true,
+            }
+        }
+    }
+    if invalid || checkpoint.members.is_empty() {
+        let refused = json!({"checkpointed": false, "duplicate": false, "task_id": task_id,
+            "reason": "invalid_local_activity_checkpoint_commands", "history_refresh_page_token": "MA=="});
+        return Ok((StatusCode::CONFLICT, Json(worker_response(refused))));
+    }
+    let body = completion_checks(&task_id, &headers, body)?;
+    let attempt = body["workflow_task_attempt"].clone();
+    let mut response = runtime
+        .checkpoint_cancellation_scope(&task_id, body, Some(request.principal().clone()), Some(protocol), &checkpoint)
+        .await
+        .map_err(|error| completion_refusal(error, &task_id, "workflow_task_attempt", attempt, "Workflow task not found."))?;
+    let status = super::scope_checkpoint::status(&response);
+    if response.get("history_refresh_page_token").is_none() {
+        response["history_refresh_page_token"] = json!("MA==");
+    }
+    Ok((status, Json(worker_response(response))))
 }
 
 async fn acknowledge_activity_cancellation(

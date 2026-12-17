@@ -174,6 +174,8 @@ mod cancellation_turn_repair;
 mod scope_checkpoints;
 #[path = "execution/prepared_local_activities.rs"]
 mod prepared_local_activities;
+#[path = "execution/prepared_local_groups.rs"]
+mod prepared_local_groups;
 #[path = "execution/scope_execution.rs"]
 mod scope_execution;
 #[path = "execution/scope_cleanup.rs"]
