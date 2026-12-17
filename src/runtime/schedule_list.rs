@@ -454,7 +454,7 @@ fn decode_token(token: &str, secret: &str) -> Option<Token> {
     if encoded.is_empty() || given.contains('.') || !hex64(given) {
         return None;
     }
-    if !bool::from(subtle::ConstantTimeEq::ct_eq(signature(encoded, secret).as_bytes(), given.as_bytes())) {
+    if !super::constant_time::eq_str(&signature(encoded, secret), given) {
         return None;
     }
     if !encoded.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-') {

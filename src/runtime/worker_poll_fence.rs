@@ -148,10 +148,9 @@ impl WorkerPollFence {
     }
 
     pub(super) fn owns_incarnation(&self, supplied: &str) -> bool {
-        use subtle::ConstantTimeEq;
         supplied.len() == 32
             && supplied.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            && self.incarnation.as_ref().is_some_and(|token| bool::from(token.as_bytes().ct_eq(supplied.as_bytes())))
+            && self.incarnation.as_ref().is_some_and(|token| super::constant_time::eq_str(token, supplied))
     }
 
     /// Whether the snapshot's registration lists a capability flag.

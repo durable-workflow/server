@@ -39,7 +39,6 @@ use chrono::{TimeZone, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use tower::ServiceExt;
 
 use super::{
@@ -604,7 +603,7 @@ impl Front {
     async fn current_principal(&self, record: &SessionRecord) -> super::Result<Option<Principal>> {
         let runtime = &self.runtime;
         let matches = |token: Option<&str>| token.is_some_and(|token| {
-            bool::from(self.fingerprint(token).as_bytes().ct_eq(record.token_fingerprint.as_bytes()))
+            super::constant_time::eq_str(&self.fingerprint(token), &record.token_fingerprint)
         });
         let principal = match record.credential_kind.as_str() {
             "legacy" if !runtime.auth.anonymous && matches(Some(&runtime.token)) => {
@@ -781,7 +780,7 @@ fn csrf_refusal(headers: &HeaderMap, id: &str) -> Option<(&'static str, Response
     }
     let expected = csrf_token(id);
     let sent = headers.get(CSRF_HEADER).map(HeaderValue::as_bytes).unwrap_or_default();
-    (!bool::from(sent.ct_eq(expected.as_bytes()))).then(|| (
+    (!super::constant_time::eq_bytes(sent, expected.as_bytes())).then(|| (
         "csrf_token_mismatch",
         refusal(
             StatusCode::FORBIDDEN,

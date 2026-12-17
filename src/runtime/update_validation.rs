@@ -17,7 +17,6 @@ use serde_json::{Map, Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::sync::OnceLock;
 use std::time::Duration;
-use subtle::ConstantTimeEq;
 
 pub(super) const CAPABILITY: &str = "update_validation_tasks";
 pub(super) const PROTECTED_SIGNAL_CAPABILITY: &str = "protected_signal_validation_v1";
@@ -1176,7 +1175,7 @@ where
                 .bind(self.namespace.as_ref()).bind(owner).fetch_optional(&mut *tx).await?.ok_or_else(lost)?;
             let token = DB::optional_string(&row, "incarnation_token")?.ok_or_else(lost)?;
             if !self.registration(&row)?.fresh || !body["registration_token"].as_str()
-                .is_some_and(|supplied| bool::from(token.as_bytes().ct_eq(supplied.as_bytes())))
+                .is_some_and(|supplied| super::constant_time::eq_str(&token, supplied))
             {
                 return Err(lost());
             }
