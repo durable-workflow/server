@@ -87,6 +87,10 @@ pub(super) fn capabilities() -> Value {
         // false until native runs authored calls and publishes `nexus_contract`.
         NEXUS_CALLER_HISTORY,
         "workflow_streams",
+        // Server #1870: a completion applies `record_side_effect`'s
+        // `workflow_stream` directive. Earlier releases dropped it, so an
+        // SDK emits from workflow code only where this is true.
+        super::workflow_streams::DIRECTIVES_CAPABILITY,
         "message_streams",
         "principal_attribution_contract",
         "embedded_v2_import",
@@ -263,9 +267,11 @@ mod tests {
         // command request keys, open-run version usage, guarded build
         // retirement, the Prometheus text scrape, signal-with-start,
         // signal-external, the task-attention workflow list filter, timeout
-        // cleanup, the Nexus caller history and cancellation scopes.
-        assert_eq!(caps.as_object().unwrap().len(), 73);
+        // cleanup, the Nexus caller history, cancellation scopes and
+        // workflow stream directives (Server #1870).
+        assert_eq!(caps.as_object().unwrap().len(), 74);
         assert_eq!(caps[super::super::cancellation_scopes::CAPABILITY], json!(true));
+        assert_eq!(caps[super::super::workflow_streams::DIRECTIVES_CAPABILITY], json!(true));
         // Server #1746: no authored Nexus calls and no nexus_contract, so no
         // `nexus`; the caller-history route it does serve has its own name.
         assert_eq!(caps["nexus"], json!(false));

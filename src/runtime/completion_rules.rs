@@ -851,7 +851,10 @@ const READS: &[(&str, &[&str])] = &[
     ("continue_as_new", &["arguments", "payload_codec", "workflow_type", "queue", "target_build"]),
     ("complete_update", &["update_id", "result", "payload_codec"]),
     ("fail_update", &["update_id", "message", "exception_class", "exception_type", "non_retryable"]),
-    ("record_side_effect", &["result", "payload_codec"]),
+    // PHP's WorkflowStreamCommandProcessor took the directive out before
+    // its normalizer ran and applied it after the completion; native keeps
+    // it on the command and applies it in the completion (Server #1870).
+    ("record_side_effect", &["result", "payload_codec", "workflow_stream"]),
     ("record_version_marker", &["change_id", "version", "min_supported", "max_supported"]),
     ("upsert_search_attributes", &["attributes", "attribute_types"]),
     ("upsert_memo", &["entries"]),

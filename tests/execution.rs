@@ -345,6 +345,8 @@ mod run_deadlines;
 mod waterline_projection_guards;
 #[path = "execution/workflow_stream_bounds.rs"]
 mod workflow_stream_bounds;
+#[path = "execution/workflow_stream_directives.rs"]
+mod workflow_stream_directives;
 #[path = "execution/operator_dashboard.rs"]
 mod operator_dashboard;
 #[path = "execution/waterline_reads.rs"]

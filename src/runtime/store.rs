@@ -5519,8 +5519,10 @@ where
                     version_marker_payload(command)?;
                 }
                 "record_side_effect" => {
-                    reject_fields(command, &["type", "result", "payload_codec"])?;
+                    reject_fields(command, &["type", "result", "payload_codec", "workflow_stream"])?;
                     side_effect_result(command, external.get(&(index, "result")))?;
+                    // Server #1870: a stream directive commits with its side effect.
+                    super::workflow_streams::directive(command)?;
                 }
                 "upsert_search_attributes" => {
                     reject_fields(command, &["type", "attributes", "attribute_types"])?;
@@ -6286,6 +6288,10 @@ where
             }
             let payload = json!({"sequence": sequence, "result": wire(&result), "task": Self::task_snapshot(&task)?});
             Self::append(tx, &run_id, "SideEffectRecorded", payload, Some(task_id), None).await?;
+            if let Some(directive) = super::workflow_streams::directive(command)? {
+                Self::apply_stream_directive(tx, self.namespace.as_ref(), &DB::string(&run, "workflow_instance_id")?, &run_id, directive)
+                    .await?;
+            }
         } else if command["type"] == "record_version_marker" {
             sequence += 1;
             let mut payload = version_marker_payload(command)?;
