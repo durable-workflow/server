@@ -36,11 +36,11 @@ struct Caller {
 
 /// A parent's request to a child: accepted or rejected, the command that
 /// records it, and a refusal's diagnostics.
-struct RequestOutcome {
-    outcome: &'static str,
-    rejection: Option<&'static str>,
-    command_id: String,
-    diagnostics: Option<Value>,
+pub(super) struct RequestOutcome {
+    pub(super) outcome: &'static str,
+    pub(super) rejection: Option<&'static str>,
+    pub(super) command_id: String,
+    pub(super) diagnostics: Option<Value>,
 }
 
 /// The child at a delivery's sequence, from its consistent link.
@@ -576,7 +576,7 @@ where
     /// The cascade loads the child's run, so its request targets that run as
     /// a PHP API command. A parent-close policy loads the child's instance
     /// and asks under `policy_caller`, the workflow command context.
-    async fn request_child_cancellation_from_parent(
+    pub(super) async fn request_child_cancellation_from_parent(
         tx: &mut Transaction<'_, DB>,
         boundary: &ChildBoundary,
         parent: &Value,
@@ -612,6 +612,14 @@ where
         if !matches!(DB::string(&run, "status")?.as_str(), "pending" | "running" | "waiting") {
             let command_id = Self::record_rejected_request(tx, &run, &caller, "run_not_active", None, codec).await?;
             return Ok(RequestOutcome { outcome: "rejected", rejection: Some("run_not_active"), command_id, diagnostics: None });
+        }
+        // `ServiceOperationCancellation::unsupportedReason` (Server #1746): a
+        // run waiting on a service call that cannot carry the request under
+        // this root refuses it.
+        if let Some(unsupported) = Self::nexus_cancellation_unsupported(tx, &run, parent["root_request_id"].as_str()).await? {
+            let reason = super::service_calls::cancellation::NOT_SUPPORTED;
+            let command_id = Self::record_rejected_request(tx, &run, &caller, reason, Some(unsupported.clone()), codec).await?;
+            return Ok(RequestOutcome { outcome: "rejected", rejection: Some(reason), command_id, diagnostics: Some(unsupported) });
         }
         let deadline = parent["cleanup_deadline_at"]
             .as_str()

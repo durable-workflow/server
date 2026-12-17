@@ -9,7 +9,9 @@ unblocks the PHP SDK's `WorkflowContext::serviceOperation`, the Python SDK's
 Native references are to `src/runtime/` on `main` at `74ef6c01`. Engine
 references are to the published `durable-workflow/workflow` package at
 `9f17394` (`src/V2/Support/`). SDK references are to sdk-php `608cabf` and
-sdk-python `4a8580f`.
+sdk-python `4a8580f`. Slice 5's Server references
+(`NexusCooperativeCancellationPolicy`, `CooperativeCancellationController`)
+are to the archived PHP Server on Workflow 2.15.12.
 
 ## Summary
 
@@ -32,9 +34,13 @@ sdk-python `4a8580f`.
   carrier operations, and an activity binding that names an already issued
   activity, are still refused with `501` on the authored path before
   anything is written.
+- Slice 5 runs cancellation and continuation: an operator's cancel that
+  propagates cancels the linked workflow, an open call follows its target's
+  continue-as-new, and a cooperative cancellation of a waiting caller reaches
+  the target the call started.
 - Native does not advertise `start_service_operation` yet, and
-  `capabilities.nexus` stays `false`. Both change only once every handler
-  kind runs and caller cancellation is handled (slice 6).
+  `capabilities.nexus` stays `false`. Both change in the final slice
+  (slice 6).
 
 ## What exists
 
@@ -46,7 +52,8 @@ sdk-python `4a8580f`.
 | `workflow_signal`, `workflow_update`, `workflow_query` bindings | 501 on both paths. | Slice 2: run on both paths through `service_call_handlers.rs`. |
 | `activity_execution` binding | Client path: stays `accepted` with a stamped id. Authored path: 501. | Slice 3: runs on both paths through `service_call_activities.rs`. |
 | Caller history | No `ServiceCall*` events are ever written. | `ServiceCallStarted` / `ServiceCallFailed` at admission, then `ServiceCallCompleted` / `ServiceCallFailed` / `ServiceCallCancelled`. |
-| Linked-run close (`LinkedServiceCallCloser`) | None. The repair report says so (`repair_pass.rs`). | `resolve_child` closes the calls the closing run is the started target of. |
+| Linked-run close (`LinkedServiceCallCloser`) | None. The repair report says so (`repair_pass.rs`). | `resolve_child` closes the calls the closing run is the started target of. Slice 5: a continue-as-new moves them to the successor. |
+| Cancellation (`cooperative.rs`, `service_calls.rs`) | An operator's cancel that propagates answers 501. A cooperative request ignores open calls. | Slice 5: see "Cancellation and deadlines". |
 | Advertised | `capabilities.nexus: false`. The command is not in `supported_workflow_task_commands`. | Unchanged. |
 
 ## The command contract
@@ -431,10 +438,10 @@ The handler is in `service_call_activities.rs`, and both paths call the same
   the call's stamp commit in one transaction. From then on the activity
   scheduler, the lease and timeout passes, and the host run's close own the
   call.
-- **Not changed.** An operator's cancel of an activity call cancels the call
-  and leaves the activity running, as for a started workflow. A call whose
-  `cancellation_policy` propagates to its linked workflow still answers 501
-  (slice 5).
+- **Cancel.** An operator's cancel of an activity call cancels the call and
+  leaves the activity running, as for a started workflow. One whose
+  `cancellation_policy` propagates to its linked workflow cancels the host
+  run (slice 5), whose close cancels the activity and the call.
 
 **Invocable carriers.** An `invocable_http` binding names an HTTP endpoint
 that runs an activity task envelope (`InvocableHttpAdapter`,
@@ -494,28 +501,194 @@ close stays as it is, as in the engine.
   with `timed_out` and `ServiceCallTimedOut`. The caller gets one
   `ServiceCallFailed`. The target is not cancelled, and its later close
   changes nothing.
-- **Operator cancel of the call.** The caller gets `ServiceCallCancelled`.
-  The linked target keeps running. A call whose `cancellation_policy`
-  propagates to the linked workflow still answers 501, as before.
 - **Hard cancel or terminate of the caller.** The engine does not touch the
   call. Native does the same: the call and target continue, and the closed
   caller receives nothing.
-- **Cooperative cancellation of a caller with an open call** (slice 5). The
-  engine (`ServiceOperationCancellation::unsupportedReason`, line 23)
-  refuses a cooperative request with
-  `nexus_cooperative_cancellation_not_supported` while a sync call waits for
-  completion. The exception is a call whose `cancellation_policy` allows
-  cancel and propagates to a target it started
-  (`ServiceCallCancellationOrigin`). In that case the cancellation reaches
-  the target. Native does not apply this rule yet.
-- **Target continue-as-new** (slice 5). The engine moves an open
-  `workflow_run` call to the next run (`advanceForContinuation`, line 327).
-  Native does not yet: such a call stays linked to the first run and closes
-  only by deadline or cancel.
+
+### Operator cancel of a call (slice 5)
+
+`cancelCall` (`DefaultServiceControlPlane.php:387`), on the client path's
+cancel route, for any call:
+
+- A call that is closed or past its deadline answers `409
+  service_call_terminal`, and one whose policy forbids cancel `409
+  cancellation_not_allowed`, as before.
+- **Without propagation** the call becomes `cancelled`
+  (`cancelled_by_request`), the caller gets `ServiceCallCancelled`, and the
+  target keeps running.
+- **With propagation** (`cancellation_policy.propagate_to_linked_workflow:
+  true` and a linked instance), the linked workflow is cancelled first, as
+  `DefaultWorkflowControlPlane::cancel` cancels it: a hard cancel of the
+  instance's current run in the target namespace, with the request's
+  `reason`, else `service_call_cancelled`, under the control-plane command
+  context. Native runs it through `close_workflow_in`, the transition the
+  cancel route uses, in the call's transaction. Before slice 5 this answered
+  501.
+  - The target's close closes the call as `LinkedServiceCallCloser` maps a
+    `WorkflowCancelled` (`cancelled`), and its caller receives
+    `ServiceCallCancelled` at the call's sequence with a workflow task, once.
+  - The cancel's public result (`publicResult`: the cancel response with
+    `accepted`, `workflow_instance_id`, `workflow_command_id`,
+    `command_reason`, `reason` and `status`, without payloads) is recorded as
+    `metadata.linked_cancel`.
+  - The call is then read again. If the target's close closed it, the cancel
+    is accepted when the call is `cancelled`, and one the close failed
+    answers `409 service_call_terminal`, as in the engine. A target that was
+    already closed, or is missing, records its refusal in `linked_cancel`,
+    and the call is cancelled by request.
+  - The call follows its target's continue-as-new (below), so the cancel
+    reaches the instance's current run.
+
+### Continue-as-new of the target (slice 5)
+
+`LinkedServiceCallCloser::advanceForContinuation` (line 327) runs for every
+`WorkflowContinuedAsNew` the engine records. Native runs it in
+`continue_run`, in the continue-as-new's transaction, right after the
+predecessor's `WorkflowContinuedAsNew`:
+
+- Each open (`pending`, `accepted`, `started`) `workflow_run` call linked to
+  the continued run, in its namespace and instance, moves to the successor:
+  `linked_workflow_run_id` and `resolved_target_reference` become the new
+  run, and the metadata records `linked_initial_workflow_run_id` (the first
+  run, kept across hops) and `linked_continuation_event_id`.
+- A call already past its deadline times out instead, and its caller
+  receives `ServiceCallFailed`.
+- The successor's close then closes the call, and the caller resumes with
+  its outcome, as for the first run.
+- `activity_execution` calls stay with their host run, and `workflow_update`
+  calls follow their update, as in the engine.
+- The control plane's start record (`metadata.control_plane`) still names
+  the first run, so a moved call no longer carries a cooperative
+  cancellation (`nexus_cancellation_target_not_created_by_call`), as in the
+  engine.
+
+The engine also walks up to 32 continuations at a time when it reconciles a
+call a pass missed (`reconcile`, `repairDue`). Native moves the call in the
+continuation's own transaction, so there is nothing to catch up for its own
+calls. Takeover still refuses a PHP source with an open `workflow_run` call
+(`upgrade_source_service_calls_workflow_bound_open`): Native has no repair
+pass for a close or continuation PHP missed, and takeover does not carry
+calls into Native yet (Server #794).
+
+### Cooperative cancellation of a caller (slice 5)
+
+The engine supports it for one kind of call only: a sync call that waits for
+completion and started its target as a new run under a policy that allows
+cancel and propagates it (`ServiceCallCancellationOrigin`). Native does the
+same.
+
+**Request** (`POST /api/workflows/{id}/request-cancellation`). Before any
+write, after the run-not-active check, the Server's
+`NexusCooperativeCancellationPolicy::requestUnavailable` runs for a caller
+with an open sync call that waits for completion (a `ServiceCallStarted`
+without a terminal event at its sequence). The request is refused, with
+nothing written, when:
+
+- the call cannot carry it (`ServiceOperationCancellation::unsupportedReason`):
+  - `nexus_cancellation_binding_or_policy_not_supported`: not a
+    `workflow_run` binding, or its policy lacks `allow_cancel: true` and
+    `propagate_to_linked_workflow: true`;
+  - `nexus_cancellation_owner_target_mismatch`: the call's caller or target
+    ids differ from the runs;
+  - `nexus_cancellation_original_admission_missing`: no sync,
+    completion-waiting admission names the call;
+  - `nexus_cancellation_target_not_created_by_call`: the call did not start
+    the run it links (`control_plane.outcome: started_new`);
+  - `nexus_cancellation_target_root_conflict`: the open target already has
+    a request under another root;
+  - `nexus_cancellation_owner_unavailable`: the target run or instance is
+    missing, or the target is open but no longer its instance's current run;
+- the open target cannot take it (`targetUnavailable`): a live claim
+  without cooperative cancellation (`target_active_claim_cancellation_not_supported`)
+  or without a fresh registration (`target_active_claim_incarnation_unavailable`),
+  or, with no claim, no fresh worker on its queue for its type, build and
+  pinned definition (`target_matching_worker_unavailable`, retryable) or none
+  of those that advertises `cooperative_cancellation`, and
+  `nexus_cooperative_cancellation` when the target waits on a call of its own
+  (`target_worker_cancellation_not_supported`);
+- the caller cannot take the delivery: a live claim without
+  `nexus_cooperative_cancellation` (`active_claim_nexus_cancellation`), or,
+  with no claim, no fresh worker for its type and build that advertises both
+  capabilities (`capable_workflow_worker_unavailable`).
+
+The refusal is `409 nexus_cooperative_cancellation_not_supported`, or `503
+nexus_cooperative_cancellation_temporarily_unavailable` with `retryable:
+true` when only a target worker is missing. The body has the Server's
+fields: `required_capabilities`, `minimum_protocol_version`, `call_kind:
+service_operation`, `service_call` (sequence, id, names and binding kind),
+`unavailable`, `active_claims`, `available_workers`, and `target` for a
+target refusal, and the Server's `message`.
+
+A cascaded request (a parent's child cascade, a parent-close policy, a scope,
+or this slice's request to a target) runs `unsupportedReason` with the
+incoming root, as `WorkflowStub::recordCancellationRequest` does. A refusal
+records a rejected `request_cancellation` command with reason
+`nexus_cooperative_cancellation_not_supported` and the diagnostic as its
+payload.
+
+**Delivery** (`call_kind: service_operation`). The worker delivers the
+request at the call's sequence, as for any other call:
+
+- A claim without `nexus_cooperative_cancellation` answers `409
+  nexus_cooperative_cancellation_not_supported` with `unavailable:
+  [active_claim_nexus_cancellation]`, as the Server's controller does.
+- `validateCallBoundary`: the step at the sequence must be a service call
+  (`ServiceCallStarted` and its terminal events), and one that resolved
+  before the request is not eligible. The next sequence, not yet authored,
+  takes the delivery at once.
+- `ServiceOperationCancellation::prepare`: the target is asked to cancel as
+  `attemptRequestCancellationFromServiceCall` asks it, with the caller's
+  context as a descendant (`forDescendant`): the root's request, reason,
+  requester, source, request time and cleanup deadline, with the target
+  appended to the lineage. The target's request is a run-targeted PHP API
+  command, as a child cascade's is, and it creates a workflow task for the
+  target when none is open. A target that already holds a request under the
+  same root keeps it. A refused request (another root, a closed run, a call
+  of its own it cannot carry) refuses the delivery with
+  `nexus_cancellation_target_request_refused:<reason>`.
+- The delivery then waits: it answers `200` with `delivered: false`, reason
+  `cancellation_waiting_for_service_operation` and `claim_released: true`.
+  The claim is released, the run waits, and the released task records
+  `cancellation_service_wait` (request, root, deadline, sequence, call and
+  target).
+- When the target closes, its close closes the call, and the caller
+  receives the call's terminal event with a workflow task, as for any close.
+  Its next delivery at the same sequence finds the target and the call
+  closed and records `CooperativeCancellationDelivered`. A retried delivery
+  replays it.
+- `validateBoundary`: while a delivery is held for a call, a delivery for
+  the same request elsewhere answers `cancellation_wait_boundary_mismatch`,
+  one under a changed context `cancellation_wait_context_mismatch`, and one
+  whose call no longer links the recorded target
+  `cancellation_wait_target_mismatch`.
+
+**Scopes.** An authored call cannot be a cancellation-scope member. The
+engine's normalizer accepts `cancellation_scope_id` only on
+`schedule_activity`, `start_timer`, `start_child_workflow`,
+`open_signal_wait` and `open_condition_wait`, so a scope can never hold a
+service call. Native's scope guard already refuses one, with `409
+invalid_cancellation_scope_command` before anything is written; slice 5
+keeps that. A call made inside a scope is a root member: the scope's
+cancellation does not reach it, and a root delivery does.
+
+**Not covered.** A service call as a member of a parallel group or a
+selection handle is not a delivery member: such a delivery answers
+`cancellation_delivery_sequence_mismatch`. The engine reaches it through
+`callKindAt`. The Server's replay gate for a run that needs the Nexus
+capability (`WorkflowReplayEligibility`) is not applied to polls yet, and
+the run debug view's cancellation cascade does not follow a service call.
 
 ## Idempotency and cold replay
 
 Exactly one invocation holds on every path:
+- **Cancellation.** A propagated cancel and a cooperative request each
+  write in one transaction. A repeated operator cancel finds the call closed
+  (`service_call_terminal`) and cancels nothing more. A repeated cooperative
+  delivery while the call is open finds the target's request under the same
+  root and keeps it, and one after the delivery replays the recorded
+  `CooperativeCancellationDelivered`. None of them writes caller history a
+  cold replay does not already read: the caller's events are the call's
+  terminal event and the delivery, at the same sequences.
 - **A retried completion** replays the task's recorded receipt
   (`duplicate_receipt`). It never reaches the command arm, so no second call
   or target is admitted.
@@ -539,8 +712,8 @@ Exactly one invocation holds on every path:
   opens both SDK guards. Advertise it only when an authored call to any
   registered operation either runs or fails as a typed failure, and never
   loops on a 501. That needs slices 2 to 4 (every handler kind) and slice 5
-  (caller cancellation). An issued-activity binding then needs a typed
-  failure instead of its 501.
+  (caller cancellation, now done). An issued-activity binding then needs a
+  typed failure instead of its 501.
 - **`capabilities.nexus: true`.** This additionally needs the
   `nexus_contract` manifest, ported with `host_runner_contract` pointing at
   `scripts/conformance/native-sdk-published-artifacts.sh --scope nexus`. It
@@ -585,16 +758,23 @@ issued-activity bindings answer 501.
    the carrier's result envelope. This needs an outbound HTTP client with the
    carrier contract's timeouts and an egress guard, and publishing
    `invocable_carrier_contract`.
-5. **Cancellation and continuation.**
+5. **Cancellation and continuation** (done, see "Cancellation and
+   deadlines").
    - The cooperative-cancellation rule for open sync calls, and propagation
-     to a target this call started (`nexus_cooperative_cancellation`).
-   - Linked-workflow propagation on operator cancel, which today answers
-     501.
+     to a target this call started.
+   - Linked-workflow propagation on operator cancel, which answered 501.
    - Moving an open `workflow_run` call to the target's continue-as-new
      successor.
+
+   Tested on every backend in `tests/execution/service_call_cancellation.rs`.
 6. **Contract and flip.**
    - Advertise `start_service_operation`, and publish `nexus_contract` with
      `capabilities.nexus: true`.
+   - Advertise `nexus_cooperative_cancellation: true` and
+     `nexus_cooperative_cancellation_binding_kinds: ["workflow_run"]` in the
+     worker protocol's server capabilities, and apply the Server's replay
+     gate (`WorkflowReplayEligibility`) to polls of a run that needs the
+     capability.
    - Flip the conformance script's authored-caller checks to execution
      checks, and lift the options slice 1 refuses: `service_call_id`
      reattach, `target_workflow_*`, `labels`, `memo`, `search_attributes`,
@@ -630,3 +810,20 @@ issued-activity bindings answer 501.
   stamped on the call.
 - **Concurrency lease.** An authored call's lease lives until it expires, as
   an async client call's does.
+- **Cooperative cancellation** (slice 5):
+  - An open sync call with no linked target run refuses the request with
+    `nexus_cancellation_owner_unavailable`. The engine accepts one still
+    `accepted`, because its 1.21 scheduler cancels an undispatched call when
+    its caller is cancelled (`caller_cancellation_requested`). Native runs
+    every handler at admission and has no such scheduler, so such a
+    delivery could never prepare.
+  - A delivery at a call that already closed (for example by its deadline
+    after the request) is delivered at once. The engine would ask an open
+    target to cancel and then wait for a close the closed call never
+    delivers.
+  - A refused preparation answers `409` with the delivery body and the
+    `nexus_cancellation_*` reason. The engine raises a `LogicException`.
+  - The target's active-claim check reads a fresh registration of the
+    claim's worker, not the registration incarnation's hash.
+- **Propagated cancel.** The linked workflow's cancel and the call's update
+  share one transaction. The engine commits the workflow cancel first.

@@ -98,8 +98,9 @@ pub(super) fn encode_command_now(value: Value) -> Result<String> {
                     .map(|(key, value)| (key, datum(value)))
                     .collect::<BTreeMap<_, _>>(),
             ),
-            // There are no numeric fields in the authored root context.
-            Value::Number(_) => unreachable!("server-authored root cancellation context"),
+            // The authored root context has no numbers; a Nexus refusal's
+            // diagnostics name a whole sequence (Server #1746).
+            Value::Number(number) => number.as_i64().map_or_else(|| Datum::Double(number.as_f64().unwrap_or_default()), Datum::Long),
         }
     }
     ValueCodec::new()
@@ -128,6 +129,17 @@ const VALIDATION_REASONS: [&str; 9] = [
     "cancellation_delivery_not_eligible",
     "cancellation_delivery_requires_scope",
 ];
+
+/// A refused delivery whose reason is not one of the fixed validation
+/// reasons: a held service-call wait or a refused preparation (Server #1746).
+fn delivery_refusal(task_id: &str, run_id: &str, reason: String) -> RuntimeError {
+    RuntimeError::Protocol {
+        status: StatusCode::CONFLICT,
+        response: json!({"delivered":false,"task_id":task_id,"workflow_run_id":run_id,"request_id":null,
+            "sequence":null,"call_kind":null,"sequence_span":null,"operation_sequence":null,
+            "operation_sequence_span":null,"reason":reason}),
+    }
+}
 
 fn validation_refusal(task_id: &str, run_id: &str, error: RuntimeError) -> RuntimeError {
     match error {
@@ -193,6 +205,11 @@ fn matches_call_shape(call_kind: &str, event_type: &str, payload: &Value) -> boo
             matches!(event_type, "ActivityScheduled" | "ActivityRetryScheduled" | "ActivityCompleted"
                 | "ActivityFailed" | "ActivityCancelled" | "ActivityTimedOut")
                 && (payload["execution_mode"] == "local" || payload["local_activity"] == true)
+        }
+        // `WorkflowStepHistory::SERVICE_OPERATION`.
+        "service_operation" => {
+            matches!(event_type, "ServiceOperationScheduled" | "ServiceCallStarted" | "ServiceCallCompleted"
+                | "ServiceCallFailed" | "ServiceCallCancelled")
         }
         "timer" => {
             matches!(event_type, "TimerScheduled" | "TimerFired" | "TimerCancelled")
@@ -339,7 +356,7 @@ where
                 .filter(|span| (1..=PARALLEL_SPAN_LIMIT).contains(span) && sequence.checked_add(*span).is_some())
                 .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_cancellation_delivery"))?,
         };
-        if !matches!(call_kind, "timer" | "child" | "parallel" | "selection_handle" | "condition" | "signal" | "activity" | "local_activity") {
+        if !matches!(call_kind, "timer" | "child" | "parallel" | "selection_handle" | "condition" | "signal" | "activity" | "local_activity" | "service_operation") {
             return Err(refuse(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "cancellation_delivery_boundary_not_available",
@@ -376,6 +393,11 @@ where
                 StatusCode::CONFLICT,
                 "active_claim_cancellation_not_supported",
             ));
+        }
+        // The Server's guard for a delivery at a service call (Server #1746).
+        if call_kind == "service_operation" && !Self::claim_supports_nexus_cancellation(&task)? {
+            return Err(RuntimeError::Protocol { status: StatusCode::CONFLICT, response: json!({"delivered": false,
+                "reason": super::service_calls::cancellation::NOT_SUPPORTED, "unavailable": ["active_claim_nexus_cancellation"]}) });
         }
         // `WorkerPollFence::isFresh`, with the configured stale window.
         let owner = super::text(&body, "lease_owner")?;
@@ -456,6 +478,11 @@ where
                 "cancellation_delivery_history_missing",
             )));
         }
+        // `ServiceOperationCancellation::validateBoundary`: a delivery held
+        // for a service call resumes only there (Server #1746).
+        if let Some(reason) = Self::service_wait_boundary(&mut tx, &run, request_id, sequence, call_kind).await? {
+            return Err(delivery_refusal(task_id, &run_id, reason.to_owned()));
+        }
         let next = Self::authored_sequence(&mut tx, &run_id)
             .await?
             .checked_add(1)
@@ -470,6 +497,7 @@ where
         // delivery until their workers acknowledge the stop (Server #958).
         let mut waits: Vec<String> = Vec::new();
         let mut waiting_for_child = false;
+        let mut waiting_for_service: Option<Value> = None;
         if call_kind == "parallel" {
             // `parallelEligibility`; a boundary at the next sequence has no
             // authored member yet.
@@ -512,6 +540,19 @@ where
                 // delivery and releases the claim until the child closes.
                 waiting_for_child = boundary.policy != "abandon"
                     && Self::prepare_child_cancellation(&mut tx, &task, request_id, &requested["cancellation"], sequence, &boundary, codec).await?;
+            }
+        } else if call_kind == "service_operation" {
+            // `validateCallBoundary`, then `ServiceOperationCancellation::prepare`:
+            // the target the call started is asked to cancel, and the
+            // delivery waits for the call to close (Server #1746).
+            Self::validate_call_boundary(&mut tx, &run_id, sequence, call_kind, sequence < next, request_sequence)
+                .await
+                .map_err(refusal)?;
+            if sequence < next {
+                match Self::prepare_service_operation_cancellation(&mut tx, &run, request_id, &requested["cancellation"], sequence, codec).await? {
+                    Ok(wait) => waiting_for_service = wait,
+                    Err(reason) => return Err(delivery_refusal(task_id, &run_id, reason)),
+                }
             }
         } else if call_kind == "activity" {
             // `validateCallBoundary`, then `cancelOpenWaitAtSequence` under
@@ -569,13 +610,20 @@ where
                 Self::cancel_root_timer(&mut tx, &run, request_id, &timer, Some(task_id), now()).await?;
             }
         }
-        if waiting_for_child || !waits.is_empty() {
+        if waiting_for_child || waiting_for_service.is_some() || !waits.is_empty() {
             let task_payload = DB::optional_document_row(&task, "payload")?;
             let turn = task_payload.as_ref().and_then(|payload| payload[super::workflow_turns::CLAIM_ORDINAL].as_i64());
             let at = now();
             Self::query("UPDATE workflow_runs SET status='waiting',last_progress_at=$1 WHERE id=$2")
                 .bind(DB::bind_time(at)).bind(&run_id).execute(&mut *tx).await?;
-            let reason = if waiting_for_child {
+            let reason = if let Some(wait) = waiting_for_service {
+                // The released task holds the call it waits on.
+                let mut held = task_payload.filter(Value::is_object).unwrap_or_else(|| json!({}));
+                held[super::service_calls::cancellation::SERVICE_WAIT] = wait;
+                Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL,payload=$1 WHERE id=$2")
+                    .bind(DB::document(&held)).bind(task_id).execute(&mut *tx).await?;
+                "cancellation_waiting_for_service_operation"
+            } else if waiting_for_child {
                 Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL WHERE id=$1")
                     .bind(task_id).execute(&mut *tx).await?;
                 "cancellation_waiting_for_child"
@@ -1530,6 +1578,17 @@ where
             "pending" | "running" | "waiting"
         ) {
             return Err(refuse(StatusCode::CONFLICT, "run_not_active"));
+        }
+        // The Server's `NexusCooperativeCancellationPolicy::requestUnavailable`
+        // (Server #1746): an open sync service call must be able to carry the
+        // request to the target it started.
+        if let Some((status, mut response)) = self.nexus_request_unavailable(&mut tx, &run).await? {
+            response["message"] = json!(if status == StatusCode::SERVICE_UNAVAILABLE {
+                "The original Nexus target has no eligible live workflow Worker. Retry after its Worker becomes available. No cancellation was accepted."
+            } else {
+                "The original Nexus call requires an installed cooperative runtime and a capable workflow Worker. See the call and Worker diagnostics."
+            });
+            return Err(RuntimeError::Protocol { status, response });
         }
         let claims = Self::query("SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='leased' AND lease_expires_at>$2 ORDER BY id LIMIT 1001")
             .bind(run_id).bind(DB::bind_time(now())).fetch_all(&mut *tx).await?;

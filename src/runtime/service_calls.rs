@@ -41,10 +41,12 @@
 //! through the same boundary by the `authored` module, which runs the same
 //! workflow-bound and activity handlers.
 //!
+//! A cancel of a call whose policy propagates to its linked workflow first
+//! cancels that workflow in the target namespace (`cancellation`, Server
+//! #1746), and records the result as `metadata.linked_cancel`.
+//!
 //! Not in this slice, refused 501 `rust_capability_not_implemented` before
-//! anything is written:
-//! - an `external_payload` reference in `arguments`;
-//! - cancelling a call whose policy propagates to a linked workflow.
+//! anything is written: an `external_payload` reference in `arguments`.
 //!
 //! Differences:
 //! - Native writes the audit row and the dispatch stamps in one serialized
@@ -128,6 +130,10 @@ pub(super) mod handlers;
 /// Server #1746: the `activity_execution` handler kind, on both paths.
 #[path = "service_call_activities.rs"]
 pub(crate) mod activities;
+
+/// Server #1746: cancellation and continuation of linked calls.
+#[path = "service_call_cancellation.rs"]
+pub(crate) mod cancellation;
 
 // ---------------------------------------------------------------------------
 // PHP value helpers.
@@ -2084,12 +2090,35 @@ store_methods! {
         } else {
             None
         };
+        let mut refusal = refusal;
         if refusal.is_none()
             && at(&array_value(&call.cancellation_policy), "propagate_to_linked_workflow") == &Value::Bool(true)
             && call.linked_instance.as_deref().is_some_and(|instance| !instance.is_empty())
         {
-            // Cancelling the linked workflow comes with the workflow-bound handlers.
-            return Err(not_implemented());
+            // Server #1746: the linked workflow is cancelled first, in this
+            // transaction. Its close may close the call, which is then read
+            // again; the result is recorded on the call either way.
+            let linked = self.cancel_linked_workflow(&mut tx, &call, reason.as_deref()).await?;
+            let row = Self::query(handlers::CALL_SQL).bind(call.id.as_str()).fetch_one(&mut *tx).await?;
+            call = Self::service_call_row(&row)?;
+            call.metadata = php_document(merge_policy(&[&array_value(&call.metadata), &json!({"linked_cancel": linked})]));
+            if call.expire(super::store::now()) {
+                Self::save_service_call(&mut tx, &mut call).await?;
+                Self::deliver_service_call(&mut tx, &call).await?;
+                refusal = Some("service_call_terminal");
+            } else if call.is_terminal() {
+                Self::save_service_call(&mut tx, &mut call).await?;
+                if call.status != "cancelled" {
+                    refusal = Some("service_call_terminal");
+                }
+                Self::reconcile_service_call(&mut tx, &mut call).await?;
+                tx.commit().await?;
+                self.wake.notify_waiters();
+                let accepted = refusal.is_none();
+                let plane = with(plane_view(&call), json!({"accepted": accepted, "reason": refusal}));
+                return Ok((if accepted { StatusCode::OK } else { StatusCode::CONFLICT },
+                    replaced(controller_view(&call, &endpoint, &service, &operation), plane)));
+            }
         }
         if refusal.is_none() {
             call.status = "cancelled".into();
@@ -2106,6 +2135,7 @@ store_methods! {
         }
         Self::reconcile_service_call(&mut tx, &mut call).await?;
         tx.commit().await?;
+        self.wake.notify_waiters();
         let accepted = refusal.is_none();
         let plane = with(plane_view(&call), json!({"accepted": accepted, "reason": refusal}));
         Ok((if accepted { StatusCode::OK } else { StatusCode::CONFLICT },

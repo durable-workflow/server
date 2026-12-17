@@ -473,12 +473,11 @@ where
         // caller), and a query admitted against the predecessor is still
         // leased and answered from its history (continue-transfers fixture).
         // Core moves only open calls with the `workflow_run` binding to the
-        // next run (`LinkedServiceCallCloser::advanceForContinuation`). Native
-        // does not move one yet (Server #1746, a later slice): it stays linked
-        // to this run and closes by its deadline or a cancel. Takeover
-        // refuses an open one.
-        // A call linked to this run through an `activity_execution` binding
-        // stays with the predecessor, as in Core.
+        // next run (`LinkedServiceCallCloser::advanceForContinuation`), and
+        // so does Native (Server #1746), in this transaction once the
+        // predecessor records its continuation below. A call linked to this
+        // run through an `activity_execution` binding stays with the
+        // predecessor, as in Core.
         let memos = Self::inheritable_memos(tx, &old).await?;
         // Validate the selected typed authority off the executor before any
         // successor mutation. Stale portable bytes retain the legacy fallback.
@@ -561,7 +560,8 @@ where
         if let Some(transition) = &build.transition {
             predecessor_closed["build_transition"] = transition.clone();
         }
-        Self::append(tx,&old,"WorkflowContinuedAsNew",predecessor_closed,Some(&task_id),None).await?;
+        let continued = Self::append_returning(tx,&old,"WorkflowContinuedAsNew",predecessor_closed,Some(&task_id),None).await?;
+        Self::advance_service_calls_for_continuation(tx, run, &next, &continued, started).await?;
         // `PendingUpdateCloser::closeForTerminalRun`: updates already applied
         // but not completed stay with the predecessor and close there.
         Self::close_pending_updates(tx, &old, Some(task)).await?;

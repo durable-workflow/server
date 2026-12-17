@@ -221,8 +221,30 @@ where
         context: Option<Value>,
     ) -> Result<(StatusCode, Value)> {
         let mut tx = self.begin().await?;
+        let answer = self.close_workflow_in(&mut tx, command, workflow_id, selected_run, reason, blob, context).await?;
+        tx.commit().await?;
+        if answer.0 == StatusCode::OK {
+            self.wake.notify_waiters();
+        }
+        Ok(answer)
+    }
+
+    /// [`close_workflow`](Self::close_workflow) in the caller's transaction,
+    /// in this store's namespace. A service call whose cancellation
+    /// propagates cancels its linked workflow this way (Server #1746).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn close_workflow_in(
+        &self,
+        tx: &mut Transaction<'_, DB>,
+        command: TerminalCommand,
+        workflow_id: &str,
+        selected_run: Option<&str>,
+        reason: Option<String>,
+        blob: Option<String>,
+        context: Option<Value>,
+    ) -> Result<(StatusCode, Value)> {
         let run = Self::query("SELECT r.* FROM workflow_instances i JOIN workflow_runs r ON r.id=i.current_run_id WHERE i.id=$1 AND i.namespace=$2")
-            .bind(workflow_id).bind(self.namespace.as_ref()).fetch_optional(&mut *tx).await?
+            .bind(workflow_id).bind(self.namespace.as_ref()).fetch_optional(&mut **tx).await?
             .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "instance_not_found"))?;
         let run_id = DB::string(&run, "id")?;
         if selected_run.is_some_and(|id| id != run_id) {
@@ -256,23 +278,20 @@ where
             .bind(DB::string(&run,"workflow_type")?).bind(if closed {None} else {blob.as_deref()}).bind(command_sequence)
             .bind(status).bind(DB::bind_time(at)).bind(status).bind(DB::bind_time(at))
             .bind(status).bind(DB::bind_time(at)).bind(DB::optional_document(context.as_ref().unwrap_or(&Value::Null)))
-            .execute(&mut *tx).await?;
+            .execute(&mut **tx).await?;
         Self::query("UPDATE workflow_runs SET last_command_sequence=$1 WHERE id=$2")
             .bind(command_sequence)
             .bind(&run_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         let response = json!({"workflow_id":workflow_id,"run_id":run_id,"requested_run_id":null,"resolved_run_id":run_id,
             "workflow_type":DB::string(&run,"workflow_type")?,"command_id":command_id,"command_sequence":command_sequence,
             "command_status":status,"command_source":"control_plane","target_scope":"instance","outcome":if closed {Some("rejected_not_active")} else {outcome},
             "reason":if closed {rejection} else {reason.as_deref()},"rejection_reason":rejection,"validation_errors":[]});
         if closed {
-            tx.commit().await?;
             return Ok((StatusCode::CONFLICT, response));
         }
-        Self::finish_close(&mut tx, &run, command, &command_id, reason.as_deref(), at, 0).await?;
-        tx.commit().await?;
-        self.wake.notify_waiters();
+        Self::finish_close(tx, &run, command, &command_id, reason.as_deref(), at, 0).await?;
         Ok((StatusCode::OK, response))
     }
 
