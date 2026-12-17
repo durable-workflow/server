@@ -213,9 +213,31 @@ where
         if let Some(prepared) = &external {
             self.claim_external_in(&mut tx, &prepared.reference, &prepared.uri).await?;
         }
+        let started = self.start_standalone_in(&mut tx, request, arguments, context).await?;
+        // A running activity returned under `use-existing`: the transaction
+        // rolls back, so any claimed external input is released and nothing
+        // is written.
+        if started["outcome"] == "returned_existing_active" {
+            return Ok(started);
+        }
+        tx.commit().await?;
+        self.wake.notify_waiters();
+        Ok(started)
+    }
+
+    /// The writes of a standalone activity start, in `tx`, in this store's
+    /// namespace. A service call's `activity_execution` handler starts its
+    /// activity here, in the call's transaction (Server #1746).
+    pub(crate) async fn start_standalone_in(
+        &self,
+        tx: &mut Transaction<'_, DB>,
+        request: StartRequest,
+        arguments: Option<String>,
+        context: Value,
+    ) -> Result<Value> {
         let activity_id = request.activity_id.clone().unwrap_or_else(id);
         let existing = Self::query("SELECT i.namespace,i.workflow_type,i.run_count,i.current_run_id,r.status AS run_status,r.run_number FROM workflow_instances i LEFT JOIN workflow_runs r ON r.id=i.current_run_id WHERE i.id=$1")
-            .bind(&activity_id).fetch_optional(&mut *tx).await?;
+            .bind(&activity_id).fetch_optional(&mut **tx).await?;
         // `TaskQueueRoutingGate`, after the identifier reservation check.
         let reserved = match &existing {
             Some(instance) => DB::optional_string(instance, "namespace")?.as_deref() != Some(self.namespace.as_ref()),
@@ -229,7 +251,7 @@ where
                     .is_some_and(|status| matches!(status.as_str(), "pending" | "running" | "waiting")),
             _ => false,
         };
-        if !reserved && !running && let Some(block) = Self::routing_block(&mut tx, &self.namespace, &request.task_queue, self.worker_stale_after_seconds).await? {
+        if !reserved && !running && let Some(block) = Self::routing_block(tx, &self.namespace, &request.task_queue, self.worker_stale_after_seconds).await? {
             let mut response = json!({"message":format!("Task queue [{}] is draining and cannot accept new standalone activity starts until an active worker cohort is available.", request.task_queue),
                 "reason":"task_queue_draining","activity_type":request.activity_type,"task_queue":request.task_queue});
             response.as_object_mut().expect("object").extend(block);
@@ -244,7 +266,7 @@ where
                 Self::query("INSERT INTO workflow_instances(id,workflow_type,workflow_class,current_run_id,run_count,created_at,updated_at,started_at,namespace) VALUES ($1,$2,$3,$4,1,$5,$6,$7,$8)")
                     .bind(&activity_id).bind(HOST_TYPE).bind(HOST_TYPE).bind(&run_id).bind(DB::bind_time(started_at))
                     .bind(DB::bind_time(started_at)).bind(DB::bind_time(started_at)).bind(self.namespace.as_ref())
-                    .execute(&mut *tx).await?;
+                    .execute(&mut **tx).await?;
                 1
             }
             Some(instance) => {
@@ -267,8 +289,7 @@ where
                 {
                     let current = DB::optional_string(instance, "current_run_id")?.unwrap_or_default();
                     if request.use_existing {
-                        // The transaction rolls back: any claimed external
-                        // input is released and nothing is written.
+                        // The route rolls the transaction back.
                         return Ok(json!({"activity_id":activity_id,"workflow_run_id":current,
                             "outcome":"returned_existing_active"}));
                     }
@@ -280,7 +301,7 @@ where
                     + 1;
                 Self::query("UPDATE workflow_instances SET current_run_id=$1,run_count=$2,updated_at=$3 WHERE id=$4")
                     .bind(&run_id).bind(number).bind(DB::bind_time(started_at)).bind(&activity_id)
-                    .execute(&mut *tx).await?;
+                    .execute(&mut **tx).await?;
                 number
             }
         };
@@ -289,12 +310,12 @@ where
             .bind(&run_id).bind(&activity_id).bind(HOST_TYPE).bind(HOST_TYPE).bind(run_number).bind(arguments.as_deref())
             .bind(queue).bind(DB::bind_time(started_at)).bind(DB::bind_time(started_at)).bind(DB::bind_time(started_at))
             .bind(self.namespace.as_ref()).bind(DB::bind_time(started_at)).bind(request.business_key.as_deref())
-            .execute(&mut *tx).await?;
+            .execute(&mut **tx).await?;
         let command_id = id();
         Self::query("INSERT INTO workflow_commands(id,workflow_instance_id,workflow_run_id,resolved_workflow_run_id,command_type,source,status,outcome,workflow_type,payload_codec,payload,command_sequence,accepted_at,applied_at,context) VALUES ($1,$2,$3,$4,'start','control_plane','accepted','started_new',$5,'avro',$6,1,$7,$8,$9)")
             .bind(&command_id).bind(&activity_id).bind(&run_id).bind(&run_id).bind(HOST_TYPE).bind(arguments.as_deref())
             .bind(DB::bind_time(started_at)).bind(DB::bind_time(started_at)).bind(DB::document(&context))
-            .execute(&mut *tx).await?;
+            .execute(&mut **tx).await?;
         let identity = json!({"workflow_instance_id":activity_id,"workflow_run_id":run_id,
             "workflow_class":HOST_TYPE,"workflow_type":HOST_TYPE,"workflow_command_id":command_id,
             "business_key":request.business_key});
@@ -303,11 +324,11 @@ where
             ("search_attributes", Value::Null), ("outcome", json!("started_new"))] {
             accepted[key] = value;
         }
-        Self::append(&mut tx, &run_id, "StartAccepted", accepted, None, Some(&command_id)).await?;
-        Self::append(&mut tx, &run_id, "WorkflowStarted", identity, None, Some(&command_id)).await?;
+        Self::append(tx, &run_id, "StartAccepted", accepted, None, Some(&command_id)).await?;
+        Self::append(tx, &run_id, "WorkflowStarted", identity, None, Some(&command_id)).await?;
         let execution_id = id();
         let mut options = None;
-        self.capture_activity_timeout_fallback(&mut tx, &request.policy, &mut options).await?;
+        self.capture_activity_timeout_fallback(tx, &request.policy, &mut options).await?;
         let schedule_deadline = super::activity_deadlines::deadline(&request.policy, "schedule_to_start_timeout", started_at)?;
         let close_deadline = super::activity_deadlines::deadline(&request.policy, "schedule_to_close_timeout", started_at)?;
         Self::query("INSERT INTO activity_executions(id,workflow_run_id,sequence,activity_type,activity_class,status,attempt_count,payload_codec,arguments,queue,retry_policy,schedule_deadline_at,schedule_to_close_deadline_at,activity_options) VALUES ($1,$2,1,$3,$4,'pending',0,'avro',$5,$6,$7,$8,$9,$10)")
@@ -315,19 +336,17 @@ where
             .bind(arguments.as_deref()).bind(queue).bind(DB::document(&request.policy))
             .bind(DB::optional_time(schedule_deadline)).bind(DB::optional_time(close_deadline))
             .bind(options.as_ref().map(DB::document))
-            .execute(&mut *tx).await?;
+            .execute(&mut **tx).await?;
         let activity = Self::query("SELECT * FROM activity_executions WHERE id=$1")
             .bind(&execution_id)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
         let scheduled_at = now();
-        Self::append_at(&mut tx, &run_id, "ActivityScheduled", Self::scheduled_activity_payload(&activity)?, None, None, Some(scheduled_at)).await?;
+        Self::append_at(tx, &run_id, "ActivityScheduled", Self::scheduled_activity_payload(&activity)?, None, None, Some(scheduled_at)).await?;
         // PHP dispatches this task when it creates it.
-        let task_id = Self::create_task(&mut tx, &run_id, queue, "activity", json!({"activity_execution_id": execution_id})).await?;
-        Self::create_activity_wait(&mut tx, &activity, &activity_id, &task_id, scheduled_at).await?;
+        let task_id = Self::create_task(tx, &run_id, queue, "activity", json!({"activity_execution_id": execution_id})).await?;
+        Self::create_activity_wait(tx, &activity, &activity_id, &task_id, scheduled_at).await?;
         tx.summary_changed(&run_id);
-        tx.commit().await?;
-        self.wake.notify_waiters();
         let time = |at: Option<chrono::DateTime<chrono::Utc>>| super::task_queues::json_time(at);
         Ok(json!({"activity_id":activity_id,"activity_execution_id":execution_id,"workflow_id":activity_id,
             "workflow_run_id":run_id,"workflow_type":HOST_TYPE,"activity_type":request.activity_type,
@@ -401,11 +420,21 @@ where
         run_id: &str,
         close: HostClose<'_>,
     ) -> Result<bool> {
-        let run = Self::run_columns(tx, run_id, "SELECT workflow_type,workflow_class FROM workflow_runs WHERE id=$1").await?;
+        let run = Self::run_columns(tx, run_id, "SELECT workflow_type,workflow_class,workflow_instance_id FROM workflow_runs WHERE id=$1").await?;
         if DB::string(&run, "workflow_type")? != HOST_TYPE && DB::string(&run, "workflow_class")? != HOST_TYPE {
             return Ok(false);
         }
         let at = now();
+        // Server #1746: the service call whose activity this run hosts closes
+        // with it, as the engine's closer maps the host's terminal event.
+        // Only a host a call started, which its id names, pays for the lookup.
+        if DB::string(&run, "workflow_instance_id")?.starts_with(super::service_calls::activities::HOST_PREFIX) {
+            let resolution = match &close {
+                HostClose::Completed { output } => super::children::ChildResolution::Completed(output),
+                HostClose::Failed { payload, .. } => super::children::ChildResolution::Failed(payload),
+            };
+            Box::pin(Self::close_linked_service_calls(tx, run_id, resolution, at)).await?;
+        }
         match close {
             HostClose::Completed { output } => {
                 Self::query("UPDATE workflow_runs SET status='completed',closed_reason='completed',output=$1,closed_at=$2,last_progress_at=$3 WHERE id=$4")

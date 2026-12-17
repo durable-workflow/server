@@ -26,12 +26,15 @@ sdk-python `4a8580f`.
 - The first slice ran the `start_workflow` (`workflow_run`) binding end to
   end. The second runs the other workflow-bound kinds, `signal_workflow`,
   `update_workflow` and `query_workflow`, on both the authored path and the
-  client execute path, which no longer answers 501 for any of the four.
-  `activity_execution` and invocable carrier operations are still refused
-  with `501` on the authored path before anything is written.
+  client execute path, which no longer answers 501 for any of the four. The
+  third runs `activity_execution` on both paths: the activity is scheduled
+  in the target namespace, and its outcome closes the call. Invocable
+  carrier operations, and an activity binding that names an already issued
+  activity, are still refused with `501` on the authored path before
+  anything is written.
 - Native does not advertise `start_service_operation` yet, and
   `capabilities.nexus` stays `false`. Both change only once every handler
-  kind runs and caller cancellation is handled (slice 5).
+  kind runs and caller cancellation is handled (slice 6).
 
 ## What exists
 
@@ -41,6 +44,7 @@ sdk-python `4a8580f`.
 | `start_service_operation` in `Runtime::complete` (`store.rs`) | `422 unsupported_workflow_command`, from the validation loop. | Validated, then applied by `apply_authored_service_call` (`authored_service_calls.rs`). |
 | `workflow_run` binding | 501 on the client path. | Runs on the authored path. The client path still answers 501 until slice 2, which runs it there too. |
 | `workflow_signal`, `workflow_update`, `workflow_query` bindings | 501 on both paths. | Slice 2: run on both paths through `service_call_handlers.rs`. |
+| `activity_execution` binding | Client path: stays `accepted` with a stamped id. Authored path: 501. | Slice 3: runs on both paths through `service_call_activities.rs`. |
 | Caller history | No `ServiceCall*` events are ever written. | `ServiceCallStarted` / `ServiceCallFailed` at admission, then `ServiceCallCompleted` / `ServiceCallFailed` / `ServiceCallCancelled`. |
 | Linked-run close (`LinkedServiceCallCloser`) | None. The repair report says so (`repair_pass.rs`). | `resolve_child` closes the calls the closing run is the started target of. |
 | Advertised | `capabilities.nexus: false`. The command is not in `supported_workflow_task_commands`. | Unchanged. |
@@ -203,11 +207,11 @@ Native fills both.
 | Binding | Engine (`DefaultServiceControlPlane`) | Native |
 | --- | --- | --- |
 | `workflow_run` (`start_workflow`, `workflow_class`) | `dispatchWorkflowRun` (line 1352) starts a run in the target namespace and marks the call `started`. `LinkedServiceCallCloser` closes the call when that run closes. | **Slice 1, done** on the authored path; slice 2 on the client path. See below. |
-| `activity_execution` | Schedules the activity in the target namespace. The call closes with the activity. | Client path: stays `accepted` with a stamped id, and nothing runs. Authored path: 501. Slice 3. |
+| `activity_execution` | `dispatchActivityExecution` (line 1783) stamps an activity execution id and leaves the call `accepted`. The engine ships no lane that runs it. | **Slice 3, done.** The activity runs as a standalone activity in the target namespace. See below. |
 | `workflow_signal` (`signal_workflow`) | `dispatchWorkflowSignal` (line 1553) signals the bound instance; the call completes on acceptance with a null result. | **Slice 2, done.** See below. |
 | `workflow_update` (`update_workflow`) | `dispatchWorkflowUpdate` (line 1437) submits the update, waiting only for acceptance inside a transaction; `UpdateCompleted` closes the call with its result or failure. | **Slice 2, done.** See below. |
 | `workflow_query` (`query_workflow`) | `dispatchWorkflowQuery` (line 1648) runs the query and completes with its answer. | **Slice 2, done.** See below. |
-| `invocable_carrier_request` (`invocable_http`) | Carrier request. | Client path stays `accepted`. Authored path: 501. Slice 3. |
+| `invocable_carrier_request` (`invocable_http`) | `dispatchInvocableCarrierRequest` (line 1857) stamps a carrier request id and leaves the call `accepted`. The engine ships no lane that sends it. | Client path stays `accepted`. Authored path: 501. A later slice. See below. |
 
 **`workflow_run` in slice 1.** `start_target`, now in
 `service_call_handlers.rs`, works like this:
@@ -329,6 +333,121 @@ the path a request to the target namespace takes, never a copy of it:
   in-transaction handlers (start, signal, update) as for the other kinds. A
   deferred handler is one attempt. The authored path makes one attempt.
 
+**Slice 3: `activity_execution`.** The engine's control plane only resolves
+an activity binding. `dispatchActivityExecution` stamps the execution id,
+class, type, connection and queue on the call and leaves it `accepted`.
+`hasIssuedHandler` reads that state as "an issued activity that its lane has
+not started yet". The engine leaves the lane to the host. Its architecture
+document says activity and carrier bindings "resolve and persist a stable
+target reference without launching an external effect in this control
+plane; a future execution lane must consume the same attempt identity". The
+archived PHP Server never bound one, so on PHP such a call stayed `accepted`
+until its deadline.
+
+Native runs the lane with the engine's own primitive for an activity that no
+workflow owns: the standalone activity (`StandaloneActivityStartService`).
+The handler is in `service_call_activities.rs`, and both paths call the same
+`schedule_activity`:
+- **Activity.** The type is the binding's `activity_type` or `type`, else
+  its `activity_class` or `class`, else the operation's
+  `handler_target_reference`. The class defaults to the type. With no type,
+  the call fails with `handler_target_missing`, as in the engine.
+- **Queue.** The task queue is the binding's `task_queue` or `queue`, else
+  the request's `queue`, else `default`.
+- **Retries and timeouts.** The retry policy is the binding's
+  `retry_policy`, else the operation's: `max_attempts`, `backoff_seconds`
+  and `non_retryable_error_types`. The binding may also set these timeouts:
+  - `start_to_close_timeout_seconds`;
+  - `schedule_to_start_timeout_seconds`;
+  - `schedule_to_close_timeout_seconds`;
+  - `heartbeat_timeout_seconds`.
+
+  The standalone start's own rules check these values. If they refuse the
+  binding, the call fails with `activity_binding_invalid` and the rule's
+  message.
+- **Arguments.** The request payload is the activity's arguments: the
+  command's `request_payload`, or the execute request's `arguments`. An
+  execute request without arguments schedules the activity with none.
+- **Start.** `Store::start_standalone_in` writes the activity's records in
+  the call's transaction, in the target namespace:
+  - the host run, of type `dw.standalone_activity`;
+  - its `StartAccepted`, `WorkflowStarted` and `ActivityScheduled` events;
+  - the pending activity and its ready task.
+
+  This is the same transition `POST /api/activities` uses. The standalone
+  activity id is `service-call:{call id}`, and the host run's start command
+  records the call in its context. If the queue refuses the
+  start (for example with `task_queue_draining`), the call fails with that
+  reason.
+- **Stamp.** The call stays `accepted`, as `stampBindingResolution` leaves
+  it:
+  - Its target reference is the activity execution id.
+  - It is linked to the host run, the workflow run that hosts the activity,
+    as the architecture document's linked-reference table says.
+  - Its metadata gains the execution id, class, type and queue, the
+    standalone activity id, and the host run (`activity_workflow_run_id`).
+  - One attempt is recorded.
+- **Running.** Any activity worker in the target namespace polls, claims,
+  heartbeats, completes or fails the activity, as it would any other. The
+  activity's own retries and timeouts apply (`ActivityRetryPolicy`,
+  `ActivityTimeoutEnforcer`). The existing scheduler and repair pass enforce
+  them.
+- **Closing.** The activity's terminal outcome closes its host run
+  (`closeStandaloneHostRun`, `closeStandaloneHostRunAfterTimeout`). In the
+  same transaction, `close_standalone_host` first closes the calls linked to
+  that host run. It looks for them only when the host's id has the
+  `service-call:` prefix, so another activity's completion, failure or
+  timeout pays nothing. Each call is mapped as
+  `LinkedServiceCallCloser::closeForTerminalEvent` maps the host's terminal
+  event:
+
+  | Activity outcome | Host run | Call |
+  | --- | --- | --- |
+  | Completed | `WorkflowCompleted` | `completed`, with the activity's result as `metadata.nexus_result`. |
+  | Failed after its last retry, or a non-retryable failure | `WorkflowFailed` | `failed` / `handler_failed`. The typed error is the failure's `exception_type`, else its `exception_class`. The message is the failure's `message`. |
+  | Timed out (schedule-to-start, start-to-close or schedule-to-close) with no retry left | `WorkflowFailed` | `failed` / `handler_failed`, typed `Workflow\V2\Exceptions\ActivityTimeoutException`. |
+  | Host run cancelled or terminated through the workflow routes | Closed by `resolve_child` | `cancelled`, or `failed` / `handler_failed`. |
+
+  A retryable failure retries only the activity, and the call stays open.
+  If the call is already past its own deadline, it times out instead,
+  because expiry wins. The caller then receives the terminal event at the
+  call's sequence, with a workflow task, as for every other kind.
+- **Issued activities.** Some bindings name an activity that is already
+  issued, which the engine only records. Such a binding names an
+  `activity_execution_id` or an owning workflow (`workflow_instance_id`,
+  `owning_workflow_instance_id`, `workflow_run_id` or
+  `owning_workflow_run_id`).
+  - The client path records the call as before and runs nothing. The call
+    is linked to the owning workflow, and that workflow's close does not
+    close it.
+  - The authored path refuses the command with 501 before anything is
+    written, because its caller would only wait for the deadline.
+- **Client path.** The execute response is the call as the handler left
+  it: `accepted`, with a handler result that names the execution, the
+  standalone activity id, the host run and the queue. As in the engine, the
+  request does not wait for the activity, whatever the mode. A later `show`
+  reads the call as the activity's close left it.
+- **Recovery.** There is no work after commit. The activity, its task and
+  the call's stamp commit in one transaction. From then on the activity
+  scheduler, the lease and timeout passes, and the host run's close own the
+  call.
+- **Not changed.** An operator's cancel of an activity call cancels the call
+  and leaves the activity running, as for a started workflow. A call whose
+  `cancellation_policy` propagates to its linked workflow still answers 501
+  (slice 5).
+
+**Invocable carriers.** An `invocable_http` binding names an HTTP endpoint
+that runs an activity task envelope (`InvocableHttpAdapter`,
+`InvocableActivityHandler`). The request is an `external-task-input`
+envelope, and the response is an `external-task-result` envelope. Running
+one means the server makes outbound HTTP requests to URLs operators
+register, with the carrier contract's timeouts and failure kinds, an egress
+policy and an SSRF guard. Native has no outbound HTTP client and does not
+publish `invocable_carrier_contract`, so carriers are a slice of their own
+(slice 4). Until then, the client path stamps a carrier request id and the
+call stays `accepted`, as the engine leaves it. The authored path answers
+501.
+
 ## How the caller resumes
 
 The engine's `serviceOperationEventIsWorkflowVisible` decides whether the
@@ -381,7 +500,7 @@ close stays as it is, as in the engine.
 - **Hard cancel or terminate of the caller.** The engine does not touch the
   call. Native does the same: the call and target continue, and the closed
   caller receives nothing.
-- **Cooperative cancellation of a caller with an open call** (slice 4). The
+- **Cooperative cancellation of a caller with an open call** (slice 5). The
   engine (`ServiceOperationCancellation::unsupportedReason`, line 23)
   refuses a cooperative request with
   `nexus_cooperative_cancellation_not_supported` while a sync call waits for
@@ -389,7 +508,7 @@ close stays as it is, as in the engine.
   cancel and propagates to a target it started
   (`ServiceCallCancellationOrigin`). In that case the cancellation reaches
   the target. Native does not apply this rule yet.
-- **Target continue-as-new** (slice 4). The engine moves an open
+- **Target continue-as-new** (slice 5). The engine moves an open
   `workflow_run` call to the next run (`advanceForContinuation`, line 327).
   Native does not yet: such a call stays linked to the first run and closes
   only by deadline or cancel.
@@ -419,8 +538,9 @@ Exactly one invocation holds on every path:
 - **`start_service_operation` in `supported_workflow_task_commands`.** This
   opens both SDK guards. Advertise it only when an authored call to any
   registered operation either runs or fails as a typed failure, and never
-  loops on a 501. That needs slices 2 and 3 (every handler kind) and slice 4
-  (caller cancellation).
+  loops on a 501. That needs slices 2 to 4 (every handler kind) and slice 5
+  (caller cancellation). An issued-activity binding then needs a typed
+  failure instead of its 501.
 - **`capabilities.nexus: true`.** This additionally needs the
   `nexus_contract` manifest, ported with `host_runner_contract` pointing at
   `scripts/conformance/native-sdk-published-artifacts.sh --scope nexus`. It
@@ -430,7 +550,8 @@ Exactly one invocation holds on every path:
 
 Until then, a worker that sends the command anyway (Python before 2.46.0, or
 a direct protocol client) gets the current behaviour: the four workflow-bound
-kinds run, and `activity_execution` and invocable operations answer 501.
+kinds and `activity_execution` run, and invocable operations and
+issued-activity bindings answer 501.
 
 ## Slices, in order
 
@@ -454,17 +575,24 @@ kinds run, and `activity_execution` and invocable operations answer 501.
      `workflow_run`, through the same handlers.
 
    Tested on every backend in `tests/execution/workflow_service_calls.rs`.
-3. **`activity_execution` and invocable carrier execution.** Schedule the
-   activity in the target namespace and close the call with it, on both
-   paths.
-4. **Cancellation and continuation.**
+3. **`activity_execution`** (done, see "Slice 3" above). The activity runs
+   as a standalone activity in the target namespace, and its host run's
+   close closes the call, on both paths.
+
+   Tested on every backend in `tests/execution/activity_service_calls.rs`.
+4. **Invocable carrier execution.** Send an `invocable_http` binding's
+   activity task envelope to its carrier endpoint and close the call with
+   the carrier's result envelope. This needs an outbound HTTP client with the
+   carrier contract's timeouts and an egress guard, and publishing
+   `invocable_carrier_contract`.
+5. **Cancellation and continuation.**
    - The cooperative-cancellation rule for open sync calls, and propagation
      to a target this call started (`nexus_cooperative_cancellation`).
    - Linked-workflow propagation on operator cancel, which today answers
      501.
    - Moving an open `workflow_run` call to the target's continue-as-new
      successor.
-5. **Contract and flip.**
+6. **Contract and flip.**
    - Advertise `start_service_operation`, and publish `nexus_contract` with
      `capabilities.nexus: true`.
    - Flip the conformance script's authored-caller checks to execution
@@ -482,6 +610,11 @@ kinds run, and `activity_execution` and invocable operations answer 501.
   `ServiceCallStarted` with status `accepted`.
 - **Updates with a validator** run after commit, as above, where the engine
   would wait for the validator inside the caller's transaction.
+- **Activities.** The engine stamps an activity call and runs nothing.
+  Native runs the activity as a standalone activity, and its outcome closes
+  the call. The call stays `accepted` while the activity runs. Native does
+  not mark it `started` when a worker claims the activity, which keeps the
+  activity claim path unchanged.
 
 - **History shape.** Native records the inline (protocol 1.20) history:
   `ServiceCallStarted`, never `ServiceOperationScheduled`.

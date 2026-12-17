@@ -11,12 +11,16 @@
 //!   per caller boundary refuse 429 once spent; an invalid limit answers 503
 //!   `service_boundary_admission_unavailable`, as PHP does.
 //!
-//! An admitted `activity_execution` or `invocable_http` operation is then
-//! dispatched: the call stays `accepted`, stamped with an activity execution
-//! or carrier request id (an uppercase ULID unless the binding names one).
-//! A binding with no target is a handler failure, retried in the request as
-//! the operation's `retry_policy` allows. The execute `arguments` are checked
-//! and then dropped, as PHP drops them for these kinds.
+//! An admitted `invocable_http` operation, or an `activity_execution` one
+//! whose binding names an already issued activity, is then dispatched: the
+//! call stays `accepted`, stamped with an activity execution or carrier
+//! request id (an uppercase ULID unless the binding names one). A binding
+//! with no target is a handler failure, retried in the request as the
+//! operation's `retry_policy` allows. The execute `arguments` are checked and
+//! then dropped, as PHP drops them for these kinds. Any other
+//! `activity_execution` operation runs its activity in the target namespace
+//! through the `activities` module (Server #1746), with the `arguments` as
+//! the activity's.
 //!
 //! A deadline policy sets `call_deadline_at` at admission. An open call past
 //! its deadline fails as `timed_out` on the next execute, replay, show or
@@ -35,7 +39,7 @@
 //!
 //! A call written in workflow code (`start_service_operation`) is admitted
 //! through the same boundary by the `authored` module, which runs the same
-//! workflow-bound handlers.
+//! workflow-bound and activity handlers.
 //!
 //! Not in this slice, refused 501 `rust_capability_not_implemented` before
 //! anything is written:
@@ -120,6 +124,10 @@ pub(super) mod authored;
 /// Server #1746: the workflow-bound handler kinds, on both paths.
 #[path = "service_call_handlers.rs"]
 pub(super) mod handlers;
+
+/// Server #1746: the `activity_execution` handler kind, on both paths.
+#[path = "service_call_activities.rs"]
+pub(crate) mod activities;
 
 // ---------------------------------------------------------------------------
 // PHP value helpers.
@@ -1626,6 +1634,10 @@ store_methods! {
         let dispatched = self.dispatch_service_call(tx, &mut call, &operation, &execution, codec, limits).await;
         self.release_lease(lease).await?;
         let handler = dispatched?;
+        if activities::runs(kind, &operation) {
+            // An activity worker long-polling the target queue finds it now.
+            self.wake.notify_waiters();
+        }
         if workflow_bound {
             // A deferred handler runs after commit. An update's call waits
             // for the update's outcome as `dispatchWorkflowUpdate` does: a
@@ -1848,11 +1860,15 @@ store_methods! {
                 return Ok(json!({"accepted": call.accepted_shape(), "reason": call.outcome_reason, "retry_scheduled": false}));
             }
             let started = super::store::now();
-            result = if handlers::workflow_bound(binding_kind(operation.kind())) {
-                let input = handlers::HandlerInput { blob: execution.arguments.as_deref(),
-                    target_instance: execution.target_instance.as_deref(), business_key: execution.business_key.as_deref(),
-                    codec: codec.clone(), limits, attempt, max };
+            let kind = binding_kind(operation.kind());
+            let input = handlers::HandlerInput { blob: execution.arguments.as_deref(),
+                target_instance: execution.target_instance.as_deref(), business_key: execution.business_key.as_deref(),
+                queue: execution.queue.as_deref(), connection: execution.connection.as_deref(),
+                codec: codec.clone(), limits, attempt, max };
+            result = if handlers::workflow_bound(kind) {
                 self.run_workflow_handler(&mut tx, call, operation, &input).await?
+            } else if activities::runs(kind, operation) {
+                self.schedule_activity(&mut tx, call, operation, &input).await?
             } else {
                 Self::dispatch_attempt(&mut tx, call, operation, execution, attempt, max).await?
             };

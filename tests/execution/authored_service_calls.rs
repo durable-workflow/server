@@ -293,12 +293,12 @@ async fn unsupported_authored_calls_are_refused_before_anything_is_written() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
-    billing_catalog(&app, &[("charge", json!({"handler_binding_kind": "activity_execution", "handler_target_reference": "charge"})),
-        ("invoice", start_invoice())]).await;
+    billing_catalog(&app, &[("notify", json!({"handler_binding_kind": "invocable_http",
+        "handler_target_reference": "https://carrier.example/notify"})), ("invoice", start_invoice())]).await;
     let (caller_run, task) = caller(&app, "authored-unsupported").await;
     for (command, status, field) in [
-        // Later slices: these handler kinds and options.
-        (call_command("charge", json!({})), StatusCode::NOT_IMPLEMENTED, None),
+        // Later slices: the invocable carrier kind, and these options.
+        (call_command("notify", json!({})), StatusCode::NOT_IMPLEMENTED, None),
         (call_command("invoice", json!({"memo": {"a": "b"}})), StatusCode::NOT_IMPLEMENTED, None),
         // The engine's command rules.
         (call_command("invoice", json!({"wait_for": "forever"})), StatusCode::UNPROCESSABLE_ENTITY, Some("wait_for")),
