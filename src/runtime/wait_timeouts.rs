@@ -591,6 +591,15 @@ where
         }) {
             return Err(mismatch());
         }
+        // Server #1808: an occurrence stays in the scope of its first
+        // opening, and a scope's cancellation closes it.
+        let scope = |value: &Value| value["cancellation_scope_id"].as_str().unwrap_or(super::cancellation_scopes::ROOT).to_owned();
+        if chain.iter().any(|wait| waits.scope_cancelled(&wait.id)) {
+            return Err(refuse(StatusCode::CONFLICT, "condition_wait_occurrence_cancelled"));
+        }
+        if chain.iter().any(|wait| waits.condition_opening(&wait.id).is_some_and(|opening| scope(&opening.payload) != scope(command))) {
+            return Err(mismatch());
+        }
         let unavailable = || refuse(StatusCode::CONFLICT, "condition_wait_anchor_unavailable");
         let Some(budget) = budget else {
             // Omitting the policy on an anchored chain is a mismatch.
@@ -695,6 +704,12 @@ where
             .as_object_mut()
             .unwrap()
             .extend(wait_fields(wait).as_object().unwrap().clone());
+        // A scoped wait's timeout joins its scope, and its task names it, as
+        // the engine records them (Server #1808).
+        let scope = wait.get("cancellation_scope_id").filter(|scope| !scope.is_null()).cloned();
+        if let Some(scope) = &scope {
+            payload["cancellation_scope_id"] = scope.clone();
+        }
         // A grouped condition's timeout carries its group (Server #1142).
         let group = super::activity_metadata::payload_for_path(wait);
         payload.as_object_mut().unwrap().extend(group.clone());
@@ -733,6 +748,9 @@ where
         } else {
             let mut task_payload = wait_fields(wait);
             task_payload["timer_id"] = json!(timer_id);
+            if let Some(scope) = scope {
+                task_payload["cancellation_scope_id"] = scope;
+            }
             task_payload.as_object_mut().unwrap().extend(group);
             let timer_task = Self::create_task(
                 tx,

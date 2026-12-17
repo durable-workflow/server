@@ -11,12 +11,10 @@
 //! every member, then recording the barrier). Scope delivery never closes the
 //! run, releases the claim or creates a task.
 //!
-//! Native delivers activity and timer members. Scoped waits and children
-//! remain refused at completion, and a scope that holds one (only possible in
-//! history written by PHP before a takeover) is refused explicitly with
-//! `cancellation_scope_delivery_unavailable`, as are selection boundaries
-//! below the next sequence. A parallel boundary below it is checked as PHP's
-//! `parallelEligibility` does (Server #1808).
+//! Native delivers activity, timer, child, prepared local activity, signal
+//! wait and condition wait members (`ScopedWaitCancellation`, Server #1808).
+//! A parallel boundary below the next sequence, and a selection handle over a
+//! range below it, are checked as PHP's `validateCallBoundary` does.
 use super::store::{capabilities, id, now};
 use super::transaction::Transaction;
 use super::{RuntimeError, refuse};
@@ -36,6 +34,7 @@ const SCOPED_CONTEXT_SCHEMA: &str = "durable-workflow.scoped-cancellation-contex
 const ACTIVITY_SCOPE_SCHEMA: &str = "durable-workflow.activity-scope-cancellation/v1";
 const TIMER_SCOPE_SCHEMA: &str = "durable-workflow.scoped-timer-cancellation/v1";
 const CHILD_SCOPE_SCHEMA: &str = "durable-workflow.scoped-child-cancellation/v1";
+const WAIT_SCOPE_SCHEMA: &str = "durable-workflow.scoped-wait-cancellation/v1";
 /// Server #1800: workflow code requests a scope's cancellation.
 pub(super) const REQUEST_COMMAND: &str = "request_scope_cancellation";
 /// The command's step event, at its authored sequence.
@@ -53,28 +52,35 @@ pub(super) const CAPABILITY: &str = "cancellation_scopes";
 pub(super) fn capability() -> Value {
     json!({"supported": true, "version": 1, "minimum_protocol_version": "1.20", "worker_capability": "cooperative_cancellation",
         "request_command": REQUEST_COMMAND, "routes": ["open", "checkpoint", "prepare", "deliver"],
-        "member_kinds": member_kinds(), "refused_member_kinds": refused_member_kinds(),
+        "member_kinds": member_kinds(), "refused_member_kinds": refused_member_kinds(), "delivery_call_kinds": DELIVERY_CALL_KINDS,
         "activity_cancellation_policies": ["try_cancel", "wait_cancellation_completed"],
         "child_cancellation_policies": ["try_cancel", "wait_cancellation_completed", "abandon"],
         "child_request_context": "durable-workflow.cancellation-context/v1", "competing_roots": "conflict_recorded"})
 }
 /// A prepared local activity joins a scope only while prepared local
 /// activities are served (Server #1808).
+/// Signal and condition waits join a scope too (Server #1808).
 fn member_kinds() -> Vec<&'static str> {
     let mut kinds = vec!["activity", "timer", "child_workflow"];
     if super::prepared_local::ADVERTISED {
         kinds.push("local_activity");
     }
+    kinds.extend(["signal_wait", "condition_wait"]);
     kinds
 }
 
 fn refused_member_kinds() -> Vec<&'static str> {
-    let mut kinds = vec!["signal_wait", "condition_wait"];
+    let mut kinds = Vec::new();
     if !super::prepared_local::ADVERTISED {
         kinds.push("local_activity");
     }
     kinds
 }
+
+/// The boundary kinds scope delivery accepts (Server #1808). An SDK that
+/// finds no such list assumes every kind but `selection_handle`.
+const DELIVERY_CALL_KINDS: &[&str] =
+    &["activity", "local_activity", "timer", "condition", "signal", "child", "parallel", "selection_handle"];
 use super::memo_limits::COMMAND_BATCH_SIZE as SPAN_LIMIT;
 /// The command types whose `cancellation_scope_id` records membership.
 const MEMBER_COMMANDS: &[&str] = &["schedule_activity", "start_timer", "start_child_workflow", "open_signal_wait", "open_condition_wait"];
@@ -727,14 +733,157 @@ fn child_members(events: &[Event], run: &RunFacts, scope_id: &str) -> Result<Vec
     Ok(members)
 }
 
-/// Native delivers activity, timer and child members; a scope holding a
-/// signal or condition wait is refused.
-fn refuse_other_members(events: &[Event], scope_id: &str) -> Result<()> {
-    let other = events.iter().any(|event| {
-        matches!(event.kind.as_str(), "SignalWaitOpened" | "ConditionWaitOpened")
-            && membership(event).as_deref() == Some(scope_id)
-    });
-    if other { Err(no("cancellation_scope_delivery_unavailable")) } else { Ok(()) }
+/// `ScopedWaitCancellation::members` (Server #1808): each signal and
+/// condition wait of the scope itself, resolved ones included, with its one
+/// timeout timer and its descriptor hash.
+fn wait_members(events: &[Event], scope_id: &str) -> Result<Vec<Value>> {
+    let invalid = || no("cancellation_scope_wait_history_invalid");
+    let mut members = Vec::new();
+    let mut ids = BTreeSet::new();
+    for event in events {
+        let kind = match event.kind.as_str() {
+            "SignalWaitOpened" => "signal",
+            "ConditionWaitOpened" => "condition",
+            _ => continue,
+        };
+        let payload: &Value = &event.payload;
+        if payload["cancellation_scope_id"].as_str().unwrap_or(ROOT) != scope_id {
+            continue;
+        }
+        let key = format!("{kind}_wait_id");
+        let id = payload[key.as_str()].as_str().filter(|id| !id.is_empty()).ok_or_else(invalid)?;
+        let sequence = payload["sequence"].as_i64().filter(|sequence| *sequence >= 1).ok_or_else(invalid)?;
+        if !ids.insert(id.to_owned()) {
+            return Err(invalid());
+        }
+        let mut timers = events.iter().filter(|timer| timer.kind == "TimerScheduled" && timer.payload[key.as_str()] == id);
+        let timer = timers.next();
+        if timers.next().is_some() {
+            return Err(invalid());
+        }
+        if let Some(timer) = timer
+            && (timer.payload["timer_kind"] != format!("{kind}_timeout").as_str()
+                || timer.payload["sequence"] != sequence
+                || timer.sequence <= event.sequence
+                || timer.payload["cancellation_scope_id"].as_str().unwrap_or(ROOT) != scope_id
+                || !timer.payload["timer_id"].as_str().is_some_and(|id| !id.is_empty()))
+        {
+            return Err(invalid());
+        }
+        let timer_id = timer.map_or(Value::Null, |timer| timer.payload["timer_id"].clone());
+        let field = |key: &str| payload.get(key).cloned().unwrap_or(Value::Null);
+        let hash = descriptor_hash(
+            &[json!(scope_id), json!(event.id), json!(kind), json!(sequence), json!(id), timer.map_or(Value::Null, |timer| json!(timer.id)),
+                timer_id.clone(), field("timeout_seconds"), field("signal_name"), field("condition_wait_occurrence_id"),
+                field("condition_key"), field("condition_definition_fingerprint")],
+            Some(&parallel_path_json(payload)),
+        );
+        members.push(json!({"kind": kind, "sequence": sequence, "wait_id": id, "timer_id": timer_id, "descriptor_hash": hash}));
+    }
+    Ok(members)
+}
+
+/// A wait's cancellation by a scope: the engine's `SignalWaitCancelled` or
+/// `ConditionWaitCancelled` with its scope block. A condition wait cancelled
+/// by a failed `all()` group carries the group cause instead, and is an
+/// outcome like any other.
+fn wait_cancelled(event: &Event) -> bool {
+    matches!(event.kind.as_str(), "SignalWaitCancelled" | "ConditionWaitCancelled") && event.payload.get("cancellation_scope").is_some()
+}
+
+/// `ScopedWaitCancellation::terminal`: the wait's first outcome in history.
+fn wait_terminal<'a>(events: &'a [Event], member: &Value) -> Result<Option<&'a Event>> {
+    let signal = member["kind"] == "signal";
+    let key = if signal { "signal_wait_id" } else { "condition_wait_id" };
+    let names = |event: &Event| event.payload[key] == member["wait_id"];
+    let times = |event: &Event| !member["timer_id"].is_null() && event.payload["timer_id"] == member["timer_id"];
+    let mut cancellations = events.iter().filter(|event| wait_cancelled(event) && names(event));
+    let cancelled = cancellations.next();
+    if cancellations.next().is_some()
+        || cancelled.is_some() && events.iter().any(|event| {
+            names(event) && matches!(event.kind.as_str(), "SignalReceived" | "SignalApplied" | "ConditionWaitSatisfied" | "ConditionWaitTimedOut")
+                || times(event) && event.kind == "TimerFired"
+        })
+    {
+        return Err(no("cancellation_scope_wait_history_invalid"));
+    }
+    let outcomes: &[&str] = if signal {
+        &["SignalReceived", "SignalApplied", "SignalWaitCancelled"]
+    } else {
+        &["ConditionWaitSatisfied", "ConditionWaitTimedOut", "ConditionWaitCancelled"]
+    };
+    let sequence = member["sequence"].as_i64().unwrap_or_default();
+    Ok(events.iter().find(|event| {
+        names(event) && outcomes.contains(&event.kind.as_str())
+            || times(event) && (event.kind == "TimerFired" || signal && event.kind == "TimerCancelled")
+            || event.kind == "SelectionOperationCancelled"
+                && event.payload["member_base_sequence"].as_i64().zip(event.payload["member_size"].as_i64())
+                    .is_some_and(|(base, size)| sequence >= base && size > sequence - base)
+    }))
+}
+
+/// `ScopedWaitCancellation::assertReceipt`: a wait cancellation recorded for
+/// this preparation, with the opening's identity.
+fn wait_receipt(events: &[Event], run: &RunFacts, reference: &Reference, terminal: &Event, member: &Value) -> Result<()> {
+    let refused = || no("cancellation_scope_wait_fence_not_established");
+    let snapshot = &terminal.payload["cancellation_scope"];
+    let opening = if member["kind"] == "signal" { ("SignalWaitOpened", "signal_wait_id") } else { ("ConditionWaitOpened", "condition_wait_id") };
+    let opened = events.iter().find(|event| event.kind == opening.0 && event.payload[opening.1] == member["wait_id"]).ok_or_else(refused)?;
+    let cancelled_at = instant(&terminal.payload["cancelled_at"]);
+    if snapshot["schema"] != WAIT_SCOPE_SCHEMA
+        || snapshot["workflow_run_id"] != run.id.as_str()
+        || snapshot["scope_id"] != reference.scope_id.as_str()
+        || snapshot["request_id"] != reference.request_id.as_str()
+        || snapshot["request_history_event_id"] != reference.request_event_id.as_str()
+        || snapshot["preparation_history_event_id"] != reference.event_id.as_str()
+        || snapshot["authority_deadline_at"] != reference.authority_deadline_at.as_str()
+        || snapshot["cancellation"] != reference.context
+        || terminal.payload["sequence"] != member["sequence"]
+        || terminal.payload["timer_id"] != member["timer_id"]
+        || terminal.sequence <= reference.history_sequence
+        || ["signal_name", "condition_wait_occurrence_id", "condition_key", "condition_definition_fingerprint", "timeout_seconds"]
+            .iter().any(|field| terminal.payload[*field] != opened.payload[*field])
+        || parallel_path_json(&terminal.payload) != parallel_path_json(&opened.payload)
+        || cancelled_at.is_none_or(|at| terminal.payload["cancelled_at"] != iso(at).as_str()
+            || instant(&json!(reference.authority_deadline_at)).is_none_or(|deadline| at >= deadline))
+        || accepted(events, &reference.scope_id)?.is_none_or(|request| request.id != reference.request_event_id)
+    {
+        return Err(refused());
+    }
+    Ok(())
+}
+
+/// `ScopedWaitCancellation::assertReady` for one reference: every wait has
+/// an outcome, and a scope cancellation is this preparation's.
+fn waits_ready(events: &[Event], run: &RunFacts, reference: &Reference) -> Result<()> {
+    for member in &reference.wait_members {
+        let terminal = wait_terminal(events, member)?.ok_or_else(|| no("cancellation_scope_wait_fence_not_established"))?;
+        if wait_cancelled(terminal) {
+            wait_receipt(events, run, reference, terminal, member)?;
+        }
+    }
+    Ok(())
+}
+
+/// `ScopedWaitCancellation::hasTimerWaitProof`: the timer is a frozen wait's
+/// timeout and that wait has an outcome.
+fn timer_wait_proof(events: &[Event], run: &RunFacts, reference: &Reference, timer_id: &str) -> Result<bool> {
+    let Some(member) = reference.wait_members.iter().find(|member| member["timer_id"] == timer_id) else {
+        return Ok(false);
+    };
+    let Some(terminal) = wait_terminal(events, member)? else {
+        return Ok(false);
+    };
+    if wait_cancelled(terminal) {
+        wait_receipt(events, run, reference, terminal, member)?;
+    }
+    Ok(true)
+}
+
+/// The receipt a wait's outcome gives.
+fn wait_cancellation(member: &Value, terminal: &Event) -> Value {
+    json!({"kind": member["kind"], "wait_id": member["wait_id"], "sequence": member["sequence"], "cancelled": wait_cancelled(terminal),
+        "history_event_id": terminal.id})
 }
 
 /// `CancellationScopeDescendants::members`: each unshielded descendant's
@@ -755,12 +904,11 @@ fn descendant_members(events: &[Event], scopes: &[Scope], run: &RunFacts, scope_
                 deadline = deadline.min(ceiling);
             }
         }
-        refuse_other_members(events, &scope.id)?;
         members.push(json!({"scope_id": scope.id, "parent_scope_id": scope.parent, "scope_history_event_id": scope.event_id,
             "request_history_event_id": request.id, "request_id": context_request(&context),
             "propagation_history_event_id": propagation, "authority_deadline_at": iso(deadline), "cancellation": context,
             "activity_members": activity_members(events, &scope.id)?, "timer_members": timer_members(events, &scope.id)?,
-            "wait_members": [], "child_members": child_members(events, run, &scope.id)?}));
+            "wait_members": wait_members(events, &scope.id)?, "child_members": child_members(events, run, &scope.id)?}));
     }
     Ok(members)
 }
@@ -1032,7 +1180,7 @@ fn call_boundary(events: &[Event], next: i64, request: &Event, boundary: &Bounda
     match boundary.kind.as_str() {
         "parallel" if boundary.sequence == next => return None,
         "parallel" => return parallel_eligibility(events, boundary.sequence, boundary.span, request.sequence),
-        "selection_handle" => return Some("cancellation_scope_delivery_unavailable"),
+        "selection_handle" => return selection_boundary(events, next, request, boundary),
         _ => {}
     }
     let typed: Vec<&Event> = events
@@ -1043,6 +1191,31 @@ fn call_boundary(events: &[Event], next: i64, request: &Event, boundary: &Bounda
         return Some("cancellation_delivery_shape_mismatch");
     }
     resolved_before(events, boundary.sequence, request.sequence).then_some("cancellation_delivery_not_eligible")
+}
+
+/// `validateCallBoundary` for a selection handle (Server #1808): the handle
+/// is awaited at the next sequence over an operation range already authored
+/// below it. A range of one is eligible unless it resolved before the
+/// request; a wider range is one group, checked as a parallel boundary.
+fn selection_boundary(events: &[Event], next: i64, request: &Event, boundary: &Boundary) -> Option<&'static str> {
+    let start = boundary.operation_sequence?;
+    let span = boundary.operation_span;
+    if boundary.sequence != next || start >= next || span > next - start {
+        return Some("cancellation_delivery_sequence_mismatch");
+    }
+    // `callKindAt`: an operation is recorded at the range's start.
+    let operation = events.iter().any(|event| {
+        event.payload["sequence"] == start
+            && matches!(event.kind.as_str(), "ActivityScheduled" | "ConditionWaitOpened" | "SignalWaitOpened" | "ChildWorkflowScheduled"
+                | "ChildWorkflowAwaited" | "ServiceOperationScheduled" | "ServiceCallStarted" | "TimerScheduled")
+    });
+    if !operation {
+        return Some("cancellation_delivery_sequence_mismatch");
+    }
+    if span > 1 {
+        return parallel_eligibility(events, start, span, request.sequence);
+    }
+    resolved_before(events, start, request.sequence).then_some("cancellation_delivery_not_eligible")
 }
 
 /// `ParallelChildGroup::metadataPathForSequence`: the group path recorded
@@ -1153,6 +1326,7 @@ struct Reference {
     authority_deadline_at: String,
     activity_members: Vec<Value>,
     timer_members: Vec<Value>,
+    wait_members: Vec<Value>,
     child_members: Vec<Value>,
 }
 
@@ -1207,6 +1381,7 @@ fn reference(events: &[Event], scopes: &[Scope], run: &RunFacts, scope_id: &str,
         authority_deadline_at: snapshot["authority_deadline_at"].as_str().unwrap_or_default().to_owned(),
         activity_members: list("activity_members"),
         timer_members: list("timer_members"),
+        wait_members: list("wait_members"),
         child_members: list("child_members"),
     }))
 }
@@ -1231,6 +1406,7 @@ fn earlier(events: &[Event], scopes: &[Scope], run: &RunFacts, current: &Referen
             || original.context != current.context
             || original.activity_members != current.activity_members
             || original.timer_members != current.timer_members
+            || original.wait_members != current.wait_members
             || original.child_members != current.child_members
         {
             return Err(no("cancellation_scope_descendant_delivery_membership_mismatch"));
@@ -1276,11 +1452,17 @@ fn timer_terminal<'a>(events: &'a [Event], timer_id: &str, sequence: i64) -> Res
     if terminals.next().is_some() {
         return Err(invalid());
     }
+    // A wait's zero timeout fires in its opening completion, and that
+    // `TimerFired` records `fired_at` in place of `fire_at`.
+    let inline = |terminal: &Event| {
+        terminal.kind == "TimerFired" && terminal.payload.get("fire_at").is_none() && terminal.payload["fired_at"].is_string()
+            && matches!(scheduled.payload["timer_kind"].as_str(), Some("signal_timeout" | "condition_timeout"))
+    };
     if let Some(terminal) = terminal
         && (terminal.payload["sequence"] != sequence
             || terminal.sequence <= scheduled.sequence
             || terminal.payload["delay_seconds"] != scheduled.payload["delay_seconds"]
-            || terminal.payload["fire_at"] != scheduled.payload["fire_at"])
+            || (terminal.payload["fire_at"] != scheduled.payload["fire_at"] && !inline(terminal)))
     {
         return Err(invalid());
     }
@@ -1332,6 +1514,10 @@ fn receipts(events: &[Event], reference: &Reference, delivery: &Event) -> Result
         result.timers.push(json!({"fenced": cancelled, "history_event_id": if cancelled { json!(terminal.id) } else { Value::Null },
             "timer_id": timer_id, "sequence": member["sequence"]}));
     }
+    for member in &reference.wait_members {
+        let terminal = wait_terminal(&prefix, member)?.ok_or_else(|| no("cancellation_scope_wait_fence_not_established"))?;
+        result.waits.push(wait_cancellation(member, terminal));
+    }
     for member in &reference.activity_members {
         let execution = &member["activity_execution_id"];
         let scheduled = prefix.iter().find(|event| event.kind == "ActivityScheduled" && &event.payload["activity_execution_id"] == execution);
@@ -1359,6 +1545,7 @@ fn receipts(events: &[Event], reference: &Reference, delivery: &Event) -> Result
 struct Receipts {
     activities: Vec<Value>,
     timers: Vec<Value>,
+    waits: Vec<Value>,
     children: Vec<Value>,
 }
 
@@ -1905,6 +2092,7 @@ store_methods! {
             if let Some((original, delivery)) = completed(&events, &earlier, None) {
                 match receipts(&events, &original, delivery) {
                     Ok(receipts) => {
+                        Self::scope_extend(&mut response, "wait_cancellations", receipts.waits);
                         Self::scope_extend(&mut response, "timer_cancellations", receipts.timers);
                         Self::scope_extend(&mut response, "activity_cancellations", receipts.activities);
                         Self::scope_extend(&mut response, "child_cancellations", receipts.children);
@@ -1912,6 +2100,20 @@ store_methods! {
                     Err(error) => return Self::scope_partial(response, error),
                 }
                 continue;
+            }
+            // `PortableCancellationScopeDelivery`: waits first, so each wait
+            // and its timeout's fence commit together (Server #1808).
+            for member in &reference.wait_members {
+                let wait_id = member["wait_id"].as_str().unwrap_or_default();
+                match self.scoped_wait_fence(tx, task_id, run_id, owner, attempt, wait_id, reference).await {
+                    Ok(mut receipt) => {
+                        if let Some(fields) = receipt.as_object_mut() {
+                            fields.remove("timer_cancellation");
+                        }
+                        Self::scope_extend(&mut response, "wait_cancellations", vec![receipt]);
+                    }
+                    Err(error) => return Self::scope_partial(response, error),
+                }
             }
             for member in &reference.timer_members {
                 let timer_id = member["timer_id"].as_str().unwrap_or_default();
@@ -2044,11 +2246,10 @@ store_methods! {
             "operation_sequence_span": boundary.operation_span,
             "authority_deadline_at": preparation.as_ref().map_or_else(|| json!(deadline), |preparation| preparation.payload["authority_deadline_at"].clone())});
         if preparing {
-            refuse_other_members(&events, scope_id)?;
             let authority_deadline = instant(&json!(deadline)).ok_or_else(|| no("cancellation_scope_authority_expired"))?;
             payload["activity_members"] = json!(activity_members(&events, scope_id)?);
             payload["timer_members"] = json!(timer_members(&events, scope_id)?);
-            payload["wait_members"] = json!([]);
+            payload["wait_members"] = json!(wait_members(&events, scope_id)?);
             payload["child_members"] = json!(child_members(&events, &facts, scope_id)?);
             payload["descendant_members"] = json!(descendant_members(&events, &scopes, &facts, scope_id, authority_deadline)?);
             if events.iter().any(|event| {
@@ -2106,6 +2307,7 @@ store_methods! {
         }
         let own = reference(events, scopes, facts, preparation.payload["scope_id"].as_str().unwrap_or_default(), Some(&preparation.id))?
             .ok_or_else(|| no("cancellation_scope_preparation_reference_invalid"))?;
+        waits_ready(events, facts, &own)?;
         Self::timers_ready(tx, events, facts, &own).await?;
         children_ready(events, &own)?;
         for member in preparation.payload["descendant_members"].as_array().into_iter().flatten() {
@@ -2117,6 +2319,7 @@ store_methods! {
                 || member["authority_deadline_at"] != descendant.authority_deadline_at.as_str()
                 || member["activity_members"].as_array() != Some(&descendant.activity_members)
                 || member["timer_members"].as_array() != Some(&descendant.timer_members)
+                || member["wait_members"].as_array() != Some(&descendant.wait_members)
                 || member["child_members"].as_array() != Some(&descendant.child_members)
             {
                 return Err(no("cancellation_scope_descendant_delivery_membership_mismatch"));
@@ -2131,6 +2334,7 @@ store_methods! {
             for activity in &descendant.activity_members {
                 Self::activity_ready(tx, events, facts, &descendant.context, activity["sequence"].as_i64().unwrap_or_default()).await?;
             }
+            waits_ready(events, facts, &descendant)?;
             Self::timers_ready(tx, events, facts, &descendant).await?;
             children_ready(events, &descendant)?;
         }
@@ -2284,7 +2488,11 @@ store_methods! {
             if terminal.kind == "TimerFired" {
                 continue;
             }
-            timer_receipt(events, facts, reference, terminal)?;
+            // A wait's timeout cancelled with its wait's outcome (the
+            // signal that resolved it, say) carries no scope block.
+            if terminal.payload.get("cancellation_scope").is_some() || !timer_wait_proof(events, facts, reference, timer_id)? {
+                timer_receipt(events, facts, reference, terminal)?;
+            }
             let timer = Self::query("SELECT workflow_run_id,sequence,status FROM workflow_run_timers WHERE id=$1")
                 .bind(timer_id).fetch_optional(&mut **tx).await?;
             let tasks = Self::timer_tasks(tx, &facts.id, timer_id).await?;
@@ -2321,6 +2529,12 @@ store_methods! {
     async fn scoped_timer_fence(&self, tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str, owner: &str, attempt: i64, timer_id: &str,
         reference: &Reference) -> Result<Value>
     {
+        // Every entry point keeps a wait and its timeout's fence together.
+        if let Some(wait) = reference.wait_members.iter().find(|member| member["timer_id"] == timer_id) {
+            let wait_id = wait["wait_id"].as_str().unwrap_or_default();
+            let receipt = self.scoped_wait_fence(tx, task_id, run_id, owner, attempt, wait_id, reference).await?;
+            return Ok(receipt["timer_cancellation"].clone());
+        }
         let tasks = Self::timer_tasks(tx, run_id, timer_id).await?;
         let [timer_task] = tasks.as_slice() else {
             return Err(no("cancellation_scope_timer_task_mismatch"));
@@ -2381,6 +2595,130 @@ store_methods! {
             .bind(DB::string(timer_task, "id")?).execute(&mut **tx).await?;
         tx.summary_changed(run_id);
         Ok(receipt(true, Some(&event_id)))
+    }
+
+    /// `ScopedWaitCancellation::fence` (Server #1808): an open wait is
+    /// cancelled under the scope's request, and its pending timeout fenced in
+    /// the same transaction. A wait that already has an outcome keeps it.
+    /// The receipt carries the timeout's receipt as `timer_cancellation`.
+    #[allow(clippy::too_many_arguments)]
+    async fn scoped_wait_fence(&self, tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str, owner: &str, attempt: i64, wait_id: &str,
+        reference: &Reference) -> Result<Value>
+    {
+        let claim = Self::scope_claim(tx, task_id, run_id, owner, attempt).await?;
+        let (_, facts) = Self::scope_run(tx, run_id).await?;
+        let events = Self::scope_events(tx, run_id).await?;
+        let scopes = scopes(&events, run_id)?;
+        let scope_id = reference.scope_id.as_str();
+        let context = context(&events, &scopes, run_id, scope_id)?
+            .filter(|context| context_request(context) == Some(reference.request_id.as_str()))
+            .ok_or_else(|| no("cancellation_scope_request_mismatch"))?;
+        let preparation = self::reference(&events, &scopes, &facts, scope_id, Some(&reference.event_id))?
+            .ok_or_else(|| no("cancellation_scope_wait_not_prepared"))?;
+        let member = preparation.wait_members.iter().find(|member| member["wait_id"] == wait_id).cloned()
+            .ok_or_else(|| no("cancellation_scope_wait_not_prepared"))?;
+        if pending(&events, &scopes, &facts, &preparation, None)? {
+            return Err(no("cancellation_scope_descendant_delivery_pending"));
+        }
+        authority(&facts, &events, &scopes, scope_id)?.usable()?;
+        if instant(&json!(preparation.authority_deadline_at)).is_none_or(|at| now() >= at) {
+            return Err(no("cancellation_scope_authority_expired"));
+        }
+        let sequence = member["sequence"].as_i64().unwrap_or_default();
+        let timer_id = member["timer_id"].as_str().map(str::to_owned);
+        // The timeout's row, its one task (none once a zero timeout fired
+        // inline) and its outcome so far.
+        let mut timer = None;
+        if let Some(timer_id) = &timer_id {
+            let row = Self::query("SELECT * FROM workflow_run_timers WHERE id=$1").bind(timer_id).fetch_optional(&mut **tx).await?;
+            let row = match row {
+                Some(row) if DB::string(&row, "workflow_run_id")? == run_id && DB::number(&row, "sequence")? == sequence => row,
+                _ => return Err(no("cancellation_scope_timer_projection_mismatch")),
+            };
+            let terminal = timer_terminal(&events, timer_id, sequence)?.cloned();
+            let task = match Self::timer_tasks(tx, run_id, timer_id).await?.as_slice() {
+                [] if terminal.as_ref().is_some_and(|terminal| terminal.kind == "TimerFired") => None,
+                [task] => Some((DB::string(task, "id")?, DB::string(task, "status")?)),
+                _ => return Err(no("cancellation_scope_timer_task_mismatch")),
+            };
+            timer = Some((timer_id.clone(), row, task, terminal));
+        }
+        let request = accepted(&events, scope_id)?.ok_or_else(|| no("cancellation_scope_request_history_invalid"))?;
+        let terminal = match wait_terminal(&events, &member)?.cloned() {
+            Some(terminal) => {
+                if wait_cancelled(&terminal) {
+                    wait_receipt(&events, &facts, &preparation, &terminal, &member)?;
+                }
+                terminal
+            }
+            None => {
+                let signal = member["kind"] == "signal";
+                let (opening, key, kind) = if signal {
+                    ("SignalWaitOpened", "signal_wait_id", "SignalWaitCancelled")
+                } else {
+                    ("ConditionWaitOpened", "condition_wait_id", "ConditionWaitCancelled")
+                };
+                let opened = events.iter().find(|event| event.kind == opening && event.payload[key] == wait_id)
+                    .ok_or_else(|| no("cancellation_scope_wait_history_invalid"))?;
+                let mut payload = serde_json::Map::new();
+                for field in ["signal_name", "signal_wait_id", "condition_wait_id", "condition_wait_occurrence_id", "condition_key",
+                    "condition_definition_fingerprint", "sequence", "timeout_seconds"]
+                {
+                    if let Some(value) = opened.payload.get(field).filter(|value| !value.is_null()) {
+                        payload.insert(field.to_owned(), value.clone());
+                    }
+                }
+                if let Some(timer_id) = &timer_id {
+                    payload.insert("timer_id".into(), json!(timer_id));
+                }
+                payload.insert("cancelled_at".into(), json!(iso(now())));
+                payload.insert("cancellation_scope".into(), json!({"schema": WAIT_SCOPE_SCHEMA, "workflow_run_id": run_id,
+                    "scope_id": scope_id, "request_id": reference.request_id, "request_history_event_id": request.id,
+                    "preparation_history_event_id": preparation.event_id, "cancellation": context,
+                    "authority_deadline_at": preparation.authority_deadline_at}));
+                payload.extend(super::activity_metadata::payload_for_path(&opened.payload));
+                let payload = Value::Object(payload);
+                let event_id = Self::append_returning(tx, run_id, kind, payload.clone(), Some(task_id), None).await?;
+                Self::scope_progress(tx, run_id).await?;
+                Event { id: event_id, sequence: 0, kind: kind.to_owned(), payload: Arc::new(payload), command_id: None }
+            }
+        };
+        let mut timer_cancellation = Value::Null;
+        if let Some((timer_id, row, task, terminal)) = timer {
+            let terminal = match terminal {
+                Some(terminal) => terminal,
+                None => {
+                    if DB::string(&row, "status")? != "pending" || !task.as_ref().is_some_and(|(_, status)| matches!(status.as_str(), "ready" | "leased")) {
+                        return Err(no("cancellation_scope_timer_terminal_history_not_recorded"));
+                    }
+                    let at = now();
+                    let mut payload = Self::timer_cancellation_payload(tx, run_id, &row, at).await?;
+                    payload["cancelled_at"] = json!(iso(at));
+                    payload["cancellation_scope"] = json!({"schema": TIMER_SCOPE_SCHEMA, "workflow_run_id": run_id,
+                        "scope_id": scope_id, "request_id": reference.request_id, "request_history_event_id": request.id,
+                        "preparation_history_event_id": preparation.event_id, "cancellation": context,
+                        "authority_deadline_at": preparation.authority_deadline_at});
+                    payload["task"] = Self::task_snapshot(&claim)?;
+                    let event_id = Self::append_returning(tx, run_id, "TimerCancelled", payload.clone(), Some(task_id), None).await?;
+                    Self::scope_progress(tx, run_id).await?;
+                    Event { id: event_id, sequence: 0, kind: "TimerCancelled".into(), payload: Arc::new(payload), command_id: None }
+                }
+            };
+            let cancelled = terminal.kind == "TimerCancelled";
+            if cancelled {
+                Self::query("UPDATE workflow_run_timers SET status='cancelled',fired_at=NULL WHERE id=$1").bind(&timer_id).execute(&mut **tx).await?;
+                if let Some((task, _)) = &task {
+                    Self::query("UPDATE workflow_tasks SET status='cancelled',lease_owner=NULL,lease_expires_at=NULL WHERE id=$1")
+                        .bind(task).execute(&mut **tx).await?;
+                }
+            }
+            timer_cancellation = json!({"fenced": cancelled, "history_event_id": if cancelled { json!(terminal.id) } else { Value::Null },
+                "timer_id": timer_id, "sequence": sequence});
+        }
+        tx.summary_changed(run_id);
+        let mut receipt = wait_cancellation(&member, &terminal);
+        receipt["timer_cancellation"] = timer_cancellation;
+        Ok(receipt)
     }
 
     /// `ScopedActivityCancellation::fence`.

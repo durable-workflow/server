@@ -5432,10 +5432,12 @@ where
             // `cancellation_scope_id` is checked by the scope admission guard
             // after ownership, before PHP's normalizer reads field scopes.
             // Native records activity, timer and child membership
-            // (Server #1800), so a scoped wait keeps its field refusal.
+            // (Server #1800), and signal and condition wait membership
+            // (Server #1808).
             let unscoped;
+            let authored = command;
             let scoped = command.get("cancellation_scope_id").is_some();
-            let command = if scoped && !matches!(command["type"].as_str(), Some("open_signal_wait" | "open_condition_wait")) {
+            let command = if scoped {
                 let mut stripped = command.clone();
                 if let Some(fields) = stripped.as_object_mut() {
                     fields.remove("cancellation_scope_id");
@@ -5566,7 +5568,7 @@ where
                     super::wait_timeouts::timeout_for(command, "invalid_condition_timeout")?;
                     super::wait_timeouts::occurrence_deadline(command)?;
                     super::wait_timeouts::validate_condition_input_order(command)?;
-                    super::condition_resolution_clock::validate_open(command)?;
+                    super::condition_resolution_clock::validate_open(authored)?;
                 }
                 super::external_signals::COMMAND => {
                     super::external_signals::validate(command)?;

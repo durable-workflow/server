@@ -158,7 +158,8 @@ pub(super) struct Waits {
     signal_openings: HashMap<(String, String), Opening>,
     /// Condition openings by explicit id.
     condition_openings: HashMap<String, Opening>,
-    /// Ids a `SignalWaitCancelled` names (`ScopedWaitCancellation::cancelled`).
+    /// Ids a `SignalWaitCancelled`, or a scope's `ConditionWaitCancelled`,
+    /// names (`ScopedWaitCancellation::cancelled`).
     scope_cancelled: HashSet<String>,
     /// The history sequence of each signal's `SignalReceived`.
     received: HashMap<String, i64>,
@@ -324,6 +325,10 @@ impl Waits {
             }
             "ConditionWaitCancelled" => {
                 let Some(id) = condition_id(payload) else { return };
+                // A scope's cancellation closes the occurrence (Server #1808).
+                if payload.get("cancellation_scope").is_some() {
+                    self.scope_cancelled.insert(id.clone());
+                }
                 if let Some(wait) = self.condition_index.get(&id).map(|index| &mut self.conditions[*index]).filter(|wait| wait.is_open()) {
                     wait.status = ConditionStatus::Cancelled;
                 }

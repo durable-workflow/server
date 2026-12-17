@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "97"
+  version: "98"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -229,8 +229,29 @@ x-durable-workflow-cancellation-scope-execution:
       unknown_scope: { status: 409, reason: operation_scope_not_recorded }
       expired_authority: { status: 409, reason: cancellation_scope_authority_expired }
       in_checkpoint: { status: 409, reason: invalid_cancellation_scope_checkpoint_commands }
-  member_kinds: [activity, timer, child_workflow]
-  refused_member_kinds: [signal_wait, condition_wait, local_activity]
+  member_kinds: [activity, timer, child_workflow, local_activity, signal_wait, condition_wait]
+  refused_member_kinds: []
+  delivery_call_kinds: [activity, local_activity, timer, condition, signal, child, parallel, selection_handle]
+  wait_members:
+    issue: https://github.com/durable-workflow/server/issues/1808
+    fields: [kind, sequence, wait_id, timer_id, descriptor_hash]
+    kinds: [signal, condition]
+    membership: [SignalWaitOpened.cancellation_scope_id, ConditionWaitOpened.cancellation_scope_id, timeout_TimerScheduled.cancellation_scope_id]
+    occurrence_scope_change: { status: 409, reason: condition_wait_occurrence_mismatch }
+    cancelled_occurrence_reopen: { status: 409, reason: condition_wait_occurrence_cancelled }
+  wait_delivery:
+    order: waits_before_timers_activities_and_children
+    receipt_schema: durable-workflow.scoped-wait-cancellation/v1
+    events: [SignalWaitCancelled, ConditionWaitCancelled]
+    timeout: scoped_TimerCancelled_in_the_same_transaction
+    resolved_wait: keeps_its_outcome
+    late_signal: buffered_not_applied_to_the_cancelled_wait
+    response_field: wait_cancellations
+  selection_handle_boundary:
+    sequence: next_authored_sequence
+    operation_range: authored_below_the_boundary
+    span_one: not_resolved_before_request
+    wider_span: parallel_eligibility
   scoped_abandon_activity: { status: 409, reason: cancellation_scope_activity_abandon_not_supported }
   child_members:
     fields: [sequence, child_call_id, child_workflow_instance_id, child_workflow_run_id, cancellation_policy, descriptor_hash]

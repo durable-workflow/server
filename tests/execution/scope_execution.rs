@@ -103,8 +103,9 @@ async fn scope_execution_is_advertised() {
     let capabilities = &body["server_capabilities"];
     assert_eq!(capabilities["cancellation_scopes"], json!({"supported": true, "version": 1, "minimum_protocol_version": "1.20",
         "worker_capability": "cooperative_cancellation", "request_command": "request_scope_cancellation",
-        "routes": ["open", "checkpoint", "prepare", "deliver"], "member_kinds": ["activity", "timer", "child_workflow", "local_activity"],
-        "refused_member_kinds": ["signal_wait", "condition_wait"],
+        "routes": ["open", "checkpoint", "prepare", "deliver"], "member_kinds": ["activity", "timer", "child_workflow", "local_activity", "signal_wait", "condition_wait"],
+        "refused_member_kinds": [],
+        "delivery_call_kinds": ["activity", "local_activity", "timer", "condition", "signal", "child", "parallel", "selection_handle"],
         "activity_cancellation_policies": ["try_cancel", "wait_cancellation_completed"],
         "child_cancellation_policies": ["try_cancel", "wait_cancellation_completed", "abandon"],
         "child_request_context": "durable-workflow.cancellation-context/v1", "competing_roots": "conflict_recorded"}));
