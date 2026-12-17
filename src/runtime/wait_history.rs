@@ -22,12 +22,31 @@ pub(super) enum SignalStatus {
     Cancelled,
 }
 
+/// Which signal waits a received signal already holds still take that
+/// signal when the run's next message is chosen
+/// (`includeReceivedProjectedSignalWait`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HeldWaits {
+    /// None: an open wait only.
+    Excluded,
+    /// Only a wait opened in a cancellation scope (Server #1882). A scope's
+    /// fence keeps a received signal as its wait's outcome
+    /// (`ScopedWaitCancellation`), and the signal must still be applied on
+    /// its own task. When it arrived while another task was open, nothing
+    /// offered it that task.
+    Scoped,
+    /// Every held wait.
+    Included,
+}
+
 #[derive(Debug)]
 pub(super) struct SignalWait {
     pub(super) id: String,
     pub(super) name: String,
     pub(super) sequence: Option<i64>,
     pub(super) status: SignalStatus,
+    /// Its opening named a cancellation scope other than the root.
+    scoped: bool,
 }
 
 /// The first `SignalWaitOpened` / `ConditionWaitOpened` that named a wait's
@@ -239,7 +258,8 @@ impl Waits {
                 if explicit.is_some() {
                     self.signal_openings.entry((name.clone(), id.clone())).or_insert_with(|| opening(at, payload));
                 }
-                let wait = SignalWait { id: id.clone(), name: name.clone(), sequence, status: SignalStatus::Open };
+                let scoped = string(&payload["cancellation_scope_id"]).is_some_and(|scope| scope != super::cancellation_scopes::ROOT);
+                let wait = SignalWait { id: id.clone(), name: name.clone(), sequence, status: SignalStatus::Open, scoped };
                 match self.signal_index.get(&id) {
                     Some(index) => self.signals[*index] = wait,
                     None => {
@@ -383,11 +403,19 @@ impl Waits {
 
     /// `advanceableSignalWaitsById`: whether a signal wait of this name
     /// under this id can take a signal; one a received signal holds counts
-    /// only when `include_received`.
-    pub(super) fn signal_advanceable(&self, name: &str, id: &str, include_received: bool) -> bool {
+    /// as `held` says.
+    pub(super) fn signal_advanceable(&self, name: &str, id: &str, held: HeldWaits) -> bool {
         self.signal(id).is_some_and(|wait| {
             wait.name == name
-                && (wait.status == SignalStatus::Open || include_received && wait.status == SignalStatus::Received)
+                && match wait.status {
+                    SignalStatus::Open => true,
+                    SignalStatus::Received => match held {
+                        HeldWaits::Excluded => false,
+                        HeldWaits::Scoped => wait.scoped,
+                        HeldWaits::Included => true,
+                    },
+                    _ => false,
+                }
         })
     }
 
@@ -730,5 +758,35 @@ mod tests {
         assert_eq!(waits.signal("a").unwrap().sequence, Some(2), "the fold keeps the latest opening's state");
         assert!(waits.condition_opening("k").is_none());
         assert_eq!(waits.condition_opening("c").unwrap().payload["condition_key"], "first");
+    }
+
+    // Server #1882: a held wait takes its signal as `held` says. `Scoped`
+    // counts one opened in a cancellation scope, never one in the root or
+    // without a scope, and never a wait that is no longer open or held.
+    #[test]
+    fn held_waits_count_by_scope() {
+        let waits = fold(&[
+            ("SignalWaitOpened", json!({"signal_name":"go","signal_wait_id":"plain","sequence":1})),
+            ("SignalWaitOpened", json!({"signal_name":"go","signal_wait_id":"root","sequence":2,"cancellation_scope_id":"root"})),
+            ("SignalWaitOpened", json!({"signal_name":"go","signal_wait_id":"scoped","sequence":3,"cancellation_scope_id":"scope-1"})),
+            ("SignalWaitOpened", json!({"signal_name":"go","signal_wait_id":"cancelled","sequence":4,"cancellation_scope_id":"scope-1"})),
+            ("SignalWaitOpened", json!({"signal_name":"go","signal_wait_id":"open","sequence":5,"cancellation_scope_id":"scope-1"})),
+            ("SignalReceived", json!({"signal_name":"go","signal_wait_id":"plain"})),
+            ("SignalReceived", json!({"signal_name":"go","signal_wait_id":"root"})),
+            ("SignalReceived", json!({"signal_name":"go","signal_wait_id":"scoped"})),
+            ("SignalWaitCancelled", json!({"signal_name":"go","signal_wait_id":"cancelled"})),
+        ]);
+        let advanceable = |id: &str, held| waits.signal_advanceable("go", id, held);
+        for (id, excluded, scoped, included) in [
+            ("plain", false, false, true),
+            ("root", false, false, true),
+            ("scoped", false, true, true),
+            ("cancelled", false, false, false),
+            ("open", true, true, true),
+        ] {
+            assert_eq!((advanceable(id, HeldWaits::Excluded), advanceable(id, HeldWaits::Scoped), advanceable(id, HeldWaits::Included)),
+                (excluded, scoped, included), "{id}");
+        }
+        assert!(!waits.signal_advanceable("other", "scoped", HeldWaits::Included), "a wait takes only its own name");
     }
 }
