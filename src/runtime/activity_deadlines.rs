@@ -196,7 +196,7 @@ pub(super) fn pass_report(outcomes: Vec<(String, Result<Enforcement>)>) -> (Valu
             }
             Err(error) => {
                 failed += 1;
-                json!({"execution_id": id, "outcome": "error", "reason": error.to_string()})
+                json!({"execution_id": id, "outcome": "error", "reason": error.safe_reason()})
             }
         })
         .collect();
@@ -855,5 +855,18 @@ mod tests {
             .unwrap();
         assert_eq!(policy["max_attempts"], 1);
         assert_eq!(policy["heartbeat_timeout"], 1);
+    }
+
+    #[test]
+    fn pass_report_redacts_database_errors() {
+        let (report, failed) = pass_report(vec![(
+            "exec-1".to_owned(),
+            Err(super::super::RuntimeError::Database(sqlx::Error::Protocol(
+                "SQLSTATE[42S22] SELECT private_secret FROM workflow_runs".into(),
+            ))),
+        )]);
+        assert!(failed);
+        assert_eq!(report["results"][0]["outcome"], "error");
+        assert_eq!(report["results"][0]["reason"], "storage_unavailable");
     }
 }

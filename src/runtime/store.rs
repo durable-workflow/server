@@ -3065,7 +3065,7 @@ where
             .expire_worker_registrations(super::worker_management::INLINE_EXPIRY_LIMIT)
             .await
         {
-            eprintln!("worker_registration_expiry_failed: {error}");
+            error.log_background_failure("worker_registration_expiry_failed");
         }
         Ok(
             json!({"worker_id": worker_id, "registration_token":token, "registered": true, "namespace": self.namespace.as_ref(), "task_queue": queue,

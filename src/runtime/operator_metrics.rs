@@ -1309,7 +1309,7 @@ where
             let at = Self::database_utc_now(&self.pool).await?;
             self.review_due_offer_receipts(at).await
         }.await {
-            eprintln!("task_offer_receipt_review_failed: {error}");
+            error.log_background_failure("task_offer_receipt_review_failed");
         }
         let namespaces = Self::query("SELECT name FROM workflow_namespaces ORDER BY name")
             .fetch_all(&self.pool)
@@ -1320,14 +1320,14 @@ where
         for namespace in namespaces {
             let store = self.in_namespace(&namespace);
             if let Err(error) = store.retention_maintenance_pass().await {
-                eprintln!("retention_maintenance_failed: {error}");
+                error.log_background_failure("retention_maintenance_failed");
             }
             // Registrations without a heartbeat past their retention (#553).
             if let Err(error) = store
                 .expire_worker_registrations(super::worker_management::MAINTENANCE_EXPIRY_LIMIT)
                 .await
             {
-                eprintln!("worker_registration_expiry_failed: {error}");
+                error.log_background_failure("worker_registration_expiry_failed");
             }
         }
         Ok(())
@@ -1393,7 +1393,7 @@ where
         if run_ids.is_empty()
             && let Err(error) = self.prune_expired_streams(limit, limit * 100).await
         {
-            eprintln!("workflow_stream_retention_failed: {error}");
+            error.log_background_failure("workflow_stream_retention_failed");
         }
         let policy = self.retention_policy().await?;
         let report = self.prune_runs(&policy, limit, run_ids).await?;
@@ -1448,7 +1448,7 @@ where
         if retention::inline_stream_pass_due(self.namespace.as_ref()) {
             let (streams, items) = super::workflow_streams::INLINE_SWEEP;
             if let Err(error) = self.prune_expired_streams(streams, items).await {
-                eprintln!("workflow_stream_retention_failed: {error}");
+                error.log_background_failure("workflow_stream_retention_failed");
             }
         }
         let policy = self.retention_policy().await?;
@@ -1476,7 +1476,7 @@ where
         for run_id in run_ids {
             let outcome = match self.prune_run(policy, &run_id).await {
                 Ok(outcome) => outcome,
-                Err(error) => retention::Outcome::Error(error.to_string()),
+                Err(error) => retention::Outcome::Error(error.safe_reason()),
             };
             outcomes.push((run_id, outcome));
         }

@@ -404,6 +404,43 @@ impl RuntimeError {
             "transient_reason":worker_incarnations::transient_reason(self)}),
         )
     }
+
+    /// A client- and operator-safe error reason that never exposes raw SQL,
+    /// database driver text, filesystem paths, or stored payload fragments.
+    /// Storage/IO/JSON/migration failures emit only the bounded
+    /// `storage_diagnostic()` JSON to stderr and return `"storage_unavailable"`.
+    pub(crate) fn safe_reason(&self) -> String {
+        if let Some(diagnostic) = self.storage_diagnostic() {
+            eprintln!("{diagnostic}");
+            return "storage_unavailable".to_owned();
+        }
+        match self {
+            Self::Refused { reason, .. } => (*reason).to_owned(),
+            Self::Protocol { .. } => "protocol operation refused".to_owned(),
+            Self::ProtectedSignalValidation(_) => {
+                "protected signal requires argument validation".to_owned()
+            }
+            Self::Database(_)
+            | Self::Io(_)
+            | Self::Json(_)
+            | Self::Migration(_)
+            | Self::TransitionQueueTimeout => "storage_unavailable".to_owned(),
+        }
+    }
+
+    /// Bounded log line for background maintenance failures: never formats
+    /// raw SQL, driver messages, filesystem paths or stored payloads.
+    pub(crate) fn background_failure_line(&self, event: &str) -> String {
+        if let Some(diagnostic) = self.storage_diagnostic() {
+            format!("{event}: {diagnostic}")
+        } else {
+            format!("{event}: {}", self.safe_reason())
+        }
+    }
+
+    pub(crate) fn log_background_failure(&self, event: &str) {
+        eprintln!("{}", self.background_failure_line(event));
+    }
 }
 
 impl IntoResponse for RuntimeError {
@@ -582,6 +619,51 @@ mod error_diagnostic_tests {
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
             json!({"reason":"storage_unavailable","message":"storage_unavailable"})
+        );
+    }
+
+    #[test]
+    fn safe_reason_and_background_logs_redact_storage_and_driver_text() {
+        let db = RuntimeError::Database(sqlx::Error::Protocol(
+            "SQLSTATE[42S22] SELECT secret_token FROM dw_runtime_credentials".into(),
+        ));
+        assert_eq!(db.safe_reason(), "storage_unavailable");
+        let line = db.background_failure_line("retention_maintenance_failed");
+        assert!(line.starts_with("retention_maintenance_failed: "), "{line}");
+        assert!(line.contains("\"error_kind\":\"database_protocol\""), "{line}");
+        assert!(!line.contains("SQLSTATE"), "{line}");
+        assert!(!line.contains("secret_token"), "{line}");
+
+        let io = RuntimeError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "/etc/private/secret.key",
+        ));
+        assert_eq!(io.safe_reason(), "storage_unavailable");
+        let io_line = io.background_failure_line("run_summary_sweep_failed");
+        assert!(!io_line.contains("/etc/private/secret.key"), "{io_line}");
+
+        let json_err = RuntimeError::Json(serde_json::from_str::<Value>("{bad").unwrap_err());
+        assert_eq!(json_err.safe_reason(), "storage_unavailable");
+
+        assert_eq!(
+            RuntimeError::TransitionQueueTimeout.safe_reason(),
+            "storage_unavailable"
+        );
+        assert_eq!(
+            RuntimeError::Refused {
+                status: StatusCode::CONFLICT,
+                reason: "already_exists",
+            }
+            .safe_reason(),
+            "already_exists"
+        );
+        assert_eq!(
+            RuntimeError::Protocol {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                response: json!({"reason": "validation_failed"}),
+            }
+            .safe_reason(),
+            "protocol operation refused"
         );
     }
 }

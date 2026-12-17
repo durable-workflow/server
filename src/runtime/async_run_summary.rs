@@ -235,7 +235,7 @@ where
             }
             let runs: Vec<String> = batch.iter().map(|(_, run)| run.clone()).collect();
             if let Err(error) = Store::<DB>::project_outbox_runs(&pool, budget, &runs).await {
-                eprintln!("run_summary_projection_failed: {error}");
+                error.log_background_failure("run_summary_projection_failed");
             }
             let done = batch.last().map_or(0, |(epoch, _)| *epoch);
             {
