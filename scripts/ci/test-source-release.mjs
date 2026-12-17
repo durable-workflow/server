@@ -142,8 +142,13 @@ test('a simulated next release fans out without rewriting history or retaining s
     assert.equal(write.status, 0, write.stderr);
     assert.match(write.stdout, new RegExp(`Helm chart ${literal(nextChart)} and Server ${literal(nextChartApp)}`));
 
-    const check = runGenerator(temporaryRoot, ['--check']);
-    assert.equal(check.status, 0, check.stderr);
+    assert.ok(
+      write.stderr.includes(`name "Server ${nextChartApp}"`),
+      'a pairing whose change log names another Server must be pointed at it',
+    );
+    const unannounced = runGenerator(temporaryRoot, ['--check']);
+    assert.equal(unannounced.status, 1, 'the change log must name the Server the chart selects');
+    assert.ok(unannounced.stderr.includes('artifacthub.io/changes'), unannounced.stderr);
 
     assert.equal(
       await readFile(join(temporaryRoot, upgradingPath), 'utf8'),
@@ -185,6 +190,33 @@ test('a simulated next release fans out without rewriting history or retaining s
         `prior-current Server identity remains outside immutable history: ${stale.join(', ')}`,
       );
     }
+
+    // The release author writes the change log; then the pairing checks.
+    await writeFile(
+      join(temporaryRoot, chartPath),
+      chartAfter.replace(
+        /^( {6}description: ")/m,
+        `$1Selects native Server ${nextChartApp}. `,
+      ),
+    );
+    const check = runGenerator(temporaryRoot, ['--check']);
+    assert.equal(check.status, 0, check.stderr);
+    // A longer version that merely starts with the Server's is not a match.
+    await writeFile(
+      join(temporaryRoot, chartPath),
+      chartAfter.replace(
+        /^( {6}description: ")/m,
+        `$1Selects native Server ${nextChartApp}0. `,
+      ),
+    );
+    assert.equal(runGenerator(temporaryRoot, ['--check']).status, 1);
+    await writeFile(
+      join(temporaryRoot, chartPath),
+      chartAfter.replace(
+        /^( {6}description: ")/m,
+        `$1Selects native Server ${nextChartApp}. `,
+      ),
+    );
 
     const valuesPath = join(temporaryRoot, 'k8s/helm/durable-workflow/values.yaml');
     await writeFile(

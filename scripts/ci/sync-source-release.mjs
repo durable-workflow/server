@@ -146,9 +146,38 @@ export async function renderSourceRelease(repositoryRoot, release) {
   return rendered;
 }
 
+const chartPath = 'k8s/helm/durable-workflow/Chart.yaml';
+
+// Artifact Hub shows the chart's `artifacthub.io/changes` block as the
+// release's change log. The generator never writes that prose, so a pairing
+// that forgets it ships the previous Server's notes in an immutable package
+// (chart 6.8.0 described Server 3.60.1). Its latest entries must name the
+// Server the chart now selects.
+export function changesNameServer(chartSource, appVersion) {
+  const lines = chartSource.split('\n');
+  const start = lines.findIndex((line) => /^ {2}artifacthub\.io\/changes: \|\s*$/.test(line));
+  if (start === -1) {
+    return false;
+  }
+  const block = [];
+  for (const line of lines.slice(start + 1)) {
+    if (!/^ {4}/.test(line)) {
+      break;
+    }
+    block.push(line);
+  }
+  const escaped = appVersion.replaceAll('.', String.raw`\.`);
+  return new RegExp(String.raw`Server ${escaped}(?!\.?[0-9A-Za-z])`).test(block.join('\n'));
+}
+
+function changesRefusal(release) {
+  return `${chartPath} artifacthub.io/changes must describe the Server it selects: name "Server ${release.chartAppVersion}" in its entries (the generator does not write this prose)`;
+}
+
 async function synchronize(repositoryRoot, write) {
   const release = await sourceRelease(repositoryRoot);
   const rendered = await renderSourceRelease(repositoryRoot, release);
+  const changesCurrent = changesNameServer(rendered.get(chartPath), release.chartAppVersion);
   const stale = [];
   for (const [path, expected] of rendered) {
     const current = await readFile(resolve(repositoryRoot, path), 'utf8');
@@ -162,6 +191,9 @@ async function synchronize(repositoryRoot, write) {
       `source release metadata drift:\n - ${stale.join('\n - ')}\nRemediation: ${remediation}`,
     );
   }
+  if (!write && !changesCurrent) {
+    fail(changesRefusal(release));
+  }
   if (write) {
     for (const path of stale) {
       await writeFile(resolve(repositoryRoot, path), rendered.get(path));
@@ -169,6 +201,9 @@ async function synchronize(repositoryRoot, write) {
     process.stdout.write(
       `Synchronized ${stale.length} source release consumer(s) for Helm chart ${release.chartVersion} and Server ${release.chartAppVersion}.\n`,
     );
+    if (!changesCurrent) {
+      process.stderr.write(`Next: ${changesRefusal(release)}.\n`);
+    }
     return;
   }
   process.stdout.write(

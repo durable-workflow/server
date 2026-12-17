@@ -66,6 +66,12 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.8.1 / Server 3.61.0 (native)
+
+Chart 6.8.1 is chart 6.8.0 with its Artifact Hub change notes corrected:
+6.8.0 packaged Server 3.61.0 but carried the 3.60.1 notes. The templates,
+values and image are the same, so 6.8.0 and 6.8.1 behave identically.
+
 ### Chart 6.8.0 / Server 3.61.0 (native)
 
 Chart 6.8.0 selects [native Server 3.61.0](../../../../docs/releases/3.61.0.md).
