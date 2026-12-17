@@ -68,7 +68,6 @@ async fn a_workflow_stream_directive_appends_closes_and_errors_with_its_side_eff
     let history = run_history(&app, &json!("stream-emit"), &json!(run)).await;
     let kinds: Vec<_> = history.as_array().unwrap().iter().map(|event| event["event_type"].as_str().unwrap().to_owned()).collect();
     assert_eq!(kinds.iter().filter(|kind| *kind == "SideEffectRecorded").count(), 4, "{kinds:?}");
-    database.remove().await;
 }
 
 #[tokio::test]
@@ -110,7 +109,6 @@ async fn a_refused_directive_records_neither_the_side_effect_nor_the_stream() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let (_, listed) = request(&app, "GET", &path, Value::Null).await;
     assert_eq!(listed["streams"].as_array().unwrap().len(), 2, "{listed}");
-    database.remove().await;
 }
 
 #[tokio::test]
@@ -129,5 +127,4 @@ async fn a_retried_completion_keeps_each_item_at_its_first_offset() {
     assert_eq!(status, StatusCode::OK, "{repeated}");
     let (_, described) = request(&app, "GET", &format!("{}/tokens", streams_path("stream-retry", &run)), Value::Null).await;
     assert_eq!((&described["stream"]["total_items"], &described["stream"]["last_offset"]), (&json!(2), &json!(1)), "{described}");
-    database.remove().await;
 }
