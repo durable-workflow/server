@@ -518,19 +518,16 @@ pub(super) enum Credential {
     Anonymous,
 }
 
-/// `ConfiguredAuthProvider::authenticate` for a bearer token: the principal
-/// it authenticates, or `None`. An error is a runtime credential lookup that
-/// failed; the caller decides how to answer it.
-pub(super) async fn authenticate(runtime: &Runtime, provided: Option<&str>) -> Result<Option<(Principal, Credential)>> {
+/// Static (in-memory) credential check: anonymous driver, role tokens, viewer,
+/// metrics, and legacy token. Never touches the database.
+fn authenticate_static(runtime: &Runtime, provided: Option<&str>) -> Option<(Principal, Credential)> {
     // The none driver admits every request as the anonymous administrator.
     if runtime.auth.anonymous {
         let mut principal = Principal::role("admin", "none", true);
         principal.subject = "anonymous".into();
-        return Ok(Some((principal, Credential::Anonymous)));
+        return Some((principal, Credential::Anonymous));
     }
-    let Some(provided) = provided.filter(|token| !token.is_empty()) else {
-        return Ok(None);
-    };
+    let provided = provided.filter(|token| !token.is_empty())?;
     // Match configured roles before the legacy credential, matching PHP's
     // collision precedence. Equal-length secret contents use constant-time
     // comparison; empty secrets never authenticate; secrets never enter
@@ -542,27 +539,39 @@ pub(super) async fn authenticate(runtime: &Runtime, provided: Option<&str>) -> R
     };
     for (secret, role) in runtime.role_tokens.iter().zip(["worker", "operator", "admin"]) {
         if matches(secret.as_deref()) {
-            return Ok(Some((Principal::role(role, "token", false), Credential::Role(role))));
+            return Some((Principal::role(role, "token", false), Credential::Role(role)));
         }
     }
     // The read-only credential (server#1691). Startup refuses a value
     // shared with any other token, so the order cannot widen it.
     if matches(runtime.viewer_token.as_deref()) {
-        return Ok(Some((Principal::role("viewer", "token", false), Credential::Role("viewer"))));
+        return Some((Principal::role("viewer", "token", false), Credential::Role("viewer")));
     }
     // The scrape-only credential (Server #534). Startup refuses a value
     // shared with any other token, so the order cannot widen it.
     if matches(runtime.metrics_token.as_deref()) {
-        return Ok(Some((Principal::role("metrics", "token", false), Credential::Metrics)));
+        return Some((Principal::role("metrics", "token", false), Credential::Metrics));
     }
     if matches(Some(&*runtime.token)) {
         let mut principal = Principal::role("admin", "token", runtime.role_tokens.iter().all(Option::is_none));
         principal.subject = "legacy-token".into();
         principal.claims = json!({"legacy_credential": true});
-        return Ok(Some((principal, Credential::Legacy)));
+        return Some((principal, Credential::Legacy));
+    }
+    None
+}
+
+/// `ConfiguredAuthProvider::authenticate` for a bearer token: the principal
+/// it authenticates, or `None`. An error is a runtime credential lookup that
+/// failed; the caller decides how to answer it.
+pub(super) async fn authenticate(runtime: &Runtime, provided: Option<&str>) -> Result<Option<(Principal, Credential)>> {
+    if let Some(authenticated) = authenticate_static(runtime, provided) {
+        return Ok(Some(authenticated));
     }
     // Database runtime credentials follow the configured tokens.
-    if runtime.auth.runtime_credentials {
+    if runtime.auth.runtime_credentials
+        && let Some(provided) = provided.filter(|token| !token.is_empty())
+    {
         return Ok(runtime.runtime_credential_principal(provided).await?.map(|principal| (principal, Credential::Runtime)));
     }
     Ok(None)
@@ -577,6 +586,12 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
     let worker = path == "/api/worker" || path.starts_with("/api/worker/");
     let payload =
         path == "/api/external-payloads/v1" || path.starts_with("/api/external-payloads/v1/");
+    let peer_ip = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|axum::extract::ConnectInfo(address)| address.ip());
+    let client_ip = runtime.auth_guard.client_ip(peer_ip, request.headers());
+    let route_group = super::auth_guard::route_group(&path, false);
     // A Waterline session (server#1691) authenticated this request already;
     // only the Waterline front inserts its principal.
     let session = request.extensions_mut().remove::<super::waterline::SessionPrincipal>();
@@ -588,31 +603,75 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
         .map(str::to_owned);
     let authenticated = match session {
         Some(super::waterline::SessionPrincipal(principal)) => Some((principal, false)),
-        None => match authenticate(&runtime, provided.as_deref()).await {
-            Ok(authenticated) => authenticated.map(|(principal, credential)| (principal, credential == Credential::Legacy)),
-            // A database that cannot be reached for now, as during a failover,
-            // is retryable: the same 503 shape and Retry-After as other
-            // transient storage refusals. Only bounded driver codes reach the
-            // log, never the token or the error text.
-            Err(error) if super::worker_incarnations::transient_reason(&error).is_some() => {
-                if let Some(diagnostic) = error.storage_diagnostic() {
-                    eprintln!("{diagnostic}");
-                }
-                let reason = super::worker_incarnations::transient_reason(&error).expect("checked transient");
-                let mut response = admission_error(request, worker, StatusCode::SERVICE_UNAVAILABLE,
-                    json!({"reason":reason,"retryable":true,"retry_after_seconds":CREDENTIAL_RETRY_AFTER_SECONDS,
-                        "message":"Database runtime credential authentication is temporarily unavailable. Retry the request."})).await;
-                response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(CREDENTIAL_RETRY_AFTER_SECONDS));
+        None => {
+            if let Some((principal, credential)) = authenticate_static(&runtime, provided.as_deref()) {
+                Some((principal, credential == Credential::Legacy))
+            } else if let Some(retry_after) = runtime.auth_guard.retry_after(client_ip.as_deref()) {
+                // Static tokens already matched above without DB cost. Once a
+                // client IP exceeds the failed-auth budget, short-circuit before
+                // querying runtime credentials so bad tokens cannot load the DB.
+                runtime.auth_guard.record_failure(
+                    route_group,
+                    "auth_rate_limited",
+                    StatusCode::TOO_MANY_REQUESTS,
+                    client_ip.as_deref(),
+                );
+                let mut response = admission_error(
+                    request,
+                    worker,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    json!({
+                        "reason": "auth_rate_limited",
+                        "message": "Too many failed authentication attempts. Wait, then retry.",
+                        "retry_after_seconds": retry_after,
+                    }),
+                )
+                .await;
+                response
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from(retry_after));
                 return response;
+            } else if runtime.auth.runtime_credentials
+                && let Some(token) = provided.as_deref().filter(|token| !token.is_empty())
+            {
+                match runtime.runtime_credential_principal(token).await {
+                    Ok(principal) => principal.map(|principal| (principal, false)),
+                    // A database that cannot be reached for now, as during a failover,
+                    // is retryable: the same 503 shape and Retry-After as other
+                    // transient storage refusals. Only bounded driver codes reach the
+                    // log, never the token or the error text. Transient storage
+                    // failures never count against the failed-auth rate limit.
+                    Err(error) if super::worker_incarnations::transient_reason(&error).is_some() => {
+                        if let Some(diagnostic) = error.storage_diagnostic() {
+                            eprintln!("{diagnostic}");
+                        }
+                        let reason = super::worker_incarnations::transient_reason(&error).expect("checked transient");
+                        let mut response = admission_error(request, worker, StatusCode::SERVICE_UNAVAILABLE,
+                            json!({"reason":reason,"retryable":true,"retry_after_seconds":CREDENTIAL_RETRY_AFTER_SECONDS,
+                                "message":"Database runtime credential authentication is temporarily unavailable. Retry the request."})).await;
+                        response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(CREDENTIAL_RETRY_AFTER_SECONDS));
+                        return response;
+                    }
+                    Err(_) => {
+                        return admission_error(request, worker, StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({"reason":"server_error",
+                                "message":"Database runtime credential authentication is enabled but unavailable."})).await;
+                    }
+                }
+            } else {
+                None
             }
-            Err(_) => {
-                return admission_error(request, worker, StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({"reason":"server_error",
-                        "message":"Database runtime credential authentication is enabled but unavailable."})).await;
-            }
-        },
+        }
     };
     let Some((principal, _legacy_credential)) = authenticated else {
+        runtime.auth_guard.record_auth_failure_attempt(client_ip.as_deref());
+        let failure_reason = if payload { "external_payload_unauthorized" } else { "unauthorized" };
+        runtime.auth_guard.record_failure(
+            route_group,
+            failure_reason,
+            StatusCode::UNAUTHORIZED,
+            client_ip.as_deref(),
+        );
         if payload {
             return admission_error(
                 request,
@@ -662,6 +721,12 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
         _ => None,
     };
     if !principal.allows(allowed_roles, &requested_namespace, target_namespace.as_deref(), namespace_family) {
+        runtime.auth_guard.record_failure(
+            route_group,
+            "forbidden",
+            StatusCode::FORBIDDEN,
+            client_ip.as_deref(),
+        );
         return admission_error(request, worker, StatusCode::FORBIDDEN, json!({
             "reason":"forbidden", "message":"Authenticated role is not allowed to access this endpoint.",
             "role":principal.primary_role(), "allowed_roles":allowed_roles,
@@ -2940,6 +3005,7 @@ async fn prometheus_exposition(
             // namespace-bound credential must never see other tenants' timing.
             if principal.tenant.is_none() && runtime.namespace() == "default" {
                 request_metrics.append_exposition(&mut text);
+                runtime.auth_guard.append_exposition(&mut text);
                 if runtime.strict_metrics_enabled() {
                     runtime.strict_declines().append_exposition(&mut text);
                 }

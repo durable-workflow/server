@@ -233,11 +233,6 @@ where
             "updated_at":iso(DB::optional_instant(row,"updated_at")?)}))
     }
 
-    /// `RuntimeCredential::activeForToken` and its `principal`.
-    pub(crate) async fn runtime_credential_principal(&self, token: &str) -> Result<Option<Principal>> {
-        self.runtime_credential_principal_for_hash(&hash_token(token)).await
-    }
-
     /// The active credential whose stored token hash is `token_hash`, as a
     /// Waterline session re-checks it (server#1691).
     pub(crate) async fn runtime_credential_principal_for_hash(&self, token_hash: &str) -> Result<Option<Principal>> {

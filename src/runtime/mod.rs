@@ -126,6 +126,7 @@ mod observability_context;
 mod history_meter;
 mod standalone_activities;
 mod archive;
+mod auth_guard;
 pub mod backup_hold;
 mod command_payloads;
 mod condition_resolution_clock;
@@ -300,6 +301,7 @@ mod workflow_task_guard;
 mod workflow_turn_import;
 mod workflow_turns;
 
+pub use auth_guard::{AuthGuardSettings, TrustedProxies};
 pub use execution::Runtime;
 pub use external_config::ExternalPayloadConfig;
 pub use memo_limits::StructuralLimits;

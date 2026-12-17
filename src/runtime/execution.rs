@@ -61,6 +61,9 @@ pub struct Runtime {
     pub(crate) waterline_ui: Option<Arc<super::WaterlineUi>>,
     /// `DW_AUTH_DRIVER=none` and `DW_RUNTIME_CREDENTIALS_ENABLED`.
     pub(crate) auth: AuthOptions,
+    /// Process-local failed-auth throttling, trusted proxies, negative token
+    /// cache and auth-failure metrics/logging.
+    pub(crate) auth_guard: Arc<super::auth_guard::AuthGuard>,
     scheduler: Arc<TimerScheduler>,
     pub(super) signal_codec: Arc<Semaphore>,
     // Codec work done while holding the transition lock takes this permit,
@@ -774,6 +777,17 @@ impl Runtime {
         self
     }
 
+    pub fn with_auth_guard(mut self, settings: super::AuthGuardSettings) -> Self {
+        self.auth_guard = Arc::new(super::auth_guard::AuthGuard::new(settings));
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn auth_guard_negative_cache_contains(&self, token: &str) -> bool {
+        let hash = super::runtime_credentials::token_hash(token);
+        self.auth_guard.is_negatively_cached(&hash)
+    }
+
     fn validate_token(token: &str) -> Result<()> {
         if token.trim().is_empty() {
             return Err(refuse(
@@ -944,6 +958,7 @@ impl Runtime {
             waterline: None,
             waterline_ui: None,
             auth: AuthOptions::default(),
+            auth_guard: Arc::new(super::auth_guard::AuthGuard::new(super::AuthGuardSettings::default())),
             scheduler: Arc::new(TimerScheduler::new()),
             signal_codec: Arc::new(Semaphore::new(1)),
             transition_codec: Arc::new(Semaphore::new(1)),
@@ -1070,6 +1085,7 @@ impl Runtime {
             waterline: self.waterline.clone(),
             waterline_ui: self.waterline_ui.clone(),
             auth: self.auth,
+            auth_guard: self.auth_guard.clone(),
             scheduler: self.scheduler.clone(),
             signal_codec: self.signal_codec.clone(),
             transition_codec: self.transition_codec.clone(),
@@ -1151,12 +1167,53 @@ impl Runtime {
     delegate!(activity_timeout_pass(limit: i64, ids: Vec<String>) -> Result<(Value, bool)>);
     delegate!(create_namespace(body: Value) -> Result<Value>);
     delegate!(list_search_attributes() -> Result<Value>);
-    delegate!(runtime_credential_principal(token: &str) -> Result<Option<super::runtime_credentials::Principal>>);
     delegate!(list_runtime_credentials() -> Result<Value>);
     delegate!(show_runtime_credential(id: &str) -> Result<Value>);
-    delegate!(upsert_runtime_credential(id: &str, body: Value) -> Result<(axum::http::StatusCode, Value)>);
-    delegate!(rotate_runtime_credential(id: &str, body: Value) -> Result<Value>);
     delegate!(revoke_runtime_credential(id: &str) -> Result<Value>);
+
+    pub(crate) async fn runtime_credential_principal(&self, token: &str) -> Result<Option<super::runtime_credentials::Principal>> {
+        let hash = super::runtime_credentials::token_hash(token);
+        if self.auth_guard.is_negatively_cached(&hash) {
+            return Ok(None);
+        }
+        let principal = self.runtime_credential_principal_for_hash(&hash).await?;
+        if principal.is_none() {
+            self.auth_guard.cache_negative_token(&hash);
+        }
+        Ok(principal)
+    }
+
+    pub(crate) async fn upsert_runtime_credential(&self, id: &str, body: Value) -> Result<(axum::http::StatusCode, Value)> {
+        let token_hash = body["token"]
+            .as_str()
+            .filter(|token| !token.is_empty())
+            .map(super::runtime_credentials::token_hash);
+        let result = match &*self.storage {
+            Storage::Sqlite(store) => store.upsert_runtime_credential(id, body).await,
+            Storage::Postgres(store) => store.upsert_runtime_credential(id, body).await,
+            Storage::MySql(store) => store.upsert_runtime_credential(id, body).await,
+        }?;
+        if let Some(hash) = token_hash {
+            self.auth_guard.invalidate_negative_token(&hash);
+        }
+        Ok(result)
+    }
+
+    pub(crate) async fn rotate_runtime_credential(&self, id: &str, body: Value) -> Result<Value> {
+        let token_hash = body["token"]
+            .as_str()
+            .filter(|token| !token.is_empty())
+            .map(super::runtime_credentials::token_hash);
+        let result = match &*self.storage {
+            Storage::Sqlite(store) => store.rotate_runtime_credential(id, body).await,
+            Storage::Postgres(store) => store.rotate_runtime_credential(id, body).await,
+            Storage::MySql(store) => store.rotate_runtime_credential(id, body).await,
+        }?;
+        if let Some(hash) = token_hash {
+            self.auth_guard.invalidate_negative_token(&hash);
+        }
+        Ok(result)
+    }
     delegate!(
         storage_test_round_trip(
             local: &crate::external_payload::LocalStorage,
