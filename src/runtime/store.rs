@@ -2644,6 +2644,12 @@ where
             }
             return Ok(None);
         }
+        // Server #1875: every path that applies a signal refuses one behind
+        // a selection resolved after its task's history. Completion and the
+        // waiting acknowledgement release such a task first.
+        if Self::signal_behind_selection(tx, run_id, task).await?.is_some() {
+            return Err(refuse(StatusCode::CONFLICT, super::updates::SIGNAL_BEHIND_SELECTION));
+        }
         let signal_id = text(&payload, "workflow_signal_id")?;
         // The signal's own command, never one of another workflow (Server #765).
         let Some(signal) = Self::query("SELECT s.*,c.message_sequence FROM workflow_signal_records s JOIN workflow_commands c ON c.id=s.workflow_command_id AND c.workflow_instance_id=s.workflow_instance_id WHERE s.id=$1 AND s.workflow_run_id=$2")
@@ -4428,8 +4434,9 @@ where
                     "task_id":task_id,"run_id":run_id,"lease_owner":worker_id,"attempt":attempt});
             }
             // Server #1811: the history an update task is delivered, which
-            // its completion is checked against.
-            if kind == "workflow" && update_task(&task_payload) {
+            // its completion is checked against. A signal task's too, for a
+            // selection another member wins meanwhile (Server #1875).
+            if kind == "workflow" && (update_task(&task_payload) || task_payload["resume_source_kind"] == "workflow_signal") {
                 task_payload[super::cooperative::CLAIM_KEY][super::updates::CLAIM_HISTORY_CUT] =
                     json!(DB::number(&run, "last_history_sequence")?);
             }
@@ -5252,6 +5259,12 @@ where
         }
         // `acknowledgeWorkflowTaskWaitingForHistory` completes a signal task
         // through the bridge, which records its signal as applied.
+        if let Some(resolved) = Self::signal_behind_selection(&mut tx, &run_id, &task).await? {
+            let response = Self::release_signal_behind_selection(&mut tx, &run_id, &task, &body["workflow_task_attempt"], resolved).await?;
+            tx.commit().await?;
+            self.wake.notify_waiters();
+            return Err(super::RuntimeError::Protocol { status: StatusCode::CONFLICT, response });
+        }
         let confirmation = super::condition_resolution_clock::confirmation(Some(&body))?;
         let selection_winner =
             Self::apply_task_inputs(&mut tx, &run_id, task_id, &task, transition_codec, false, &[], signal, Some(&body)).await?;
@@ -5805,6 +5818,17 @@ where
                 return Err(refuse(StatusCode::CONFLICT, super::updates::QUEUED_BEHIND_WAKE));
             }
             let response = Self::release_update_behind_wake(&mut tx, &run_id, &task, &body["workflow_task_attempt"], resolved).await?;
+            tx.commit().await?;
+            self.wake.notify_waiters();
+            return Err(super::RuntimeError::Protocol { status: StatusCode::CONFLICT, response });
+        }
+        // Server #1875: likewise a signal applied to a selection that another
+        // member won after the history its task was delivered.
+        if let Some(resolved) = Self::signal_behind_selection(&mut tx, &run_id, &task).await? {
+            if deferred {
+                return Err(refuse(StatusCode::CONFLICT, super::updates::SIGNAL_BEHIND_SELECTION));
+            }
+            let response = Self::release_signal_behind_selection(&mut tx, &run_id, &task, &body["workflow_task_attempt"], resolved).await?;
             tx.commit().await?;
             self.wake.notify_waiters();
             return Err(super::RuntimeError::Protocol { status: StatusCode::CONFLICT, response });

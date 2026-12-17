@@ -43,6 +43,14 @@ pub(super) const QUEUED_BEHIND_WAKE: &str = "update_queued_behind_wake";
 /// The event types are `CooperativeCancellationDelivery::RESOLUTION_TYPES`.
 const RESOLUTION_AFTER_CUT_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND (workflow_task_id IS NULL OR workflow_task_id<>$3) AND event_type IN ('ActivityCompleted','ActivityFailed','ActivityCancelled','ActivityTimedOut','TimerFired','TimerCancelled','ConditionWaitSatisfied','ConditionWaitTimedOut','SignalApplied','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','SelectionResolved','SelectionOperationCancelled') ORDER BY sequence";
 
+/// Server #1875: a signal task's completion refused because a selection
+/// resolved after the history the task was delivered. Its worker applied
+/// the signal to a member of a selection another member had already won.
+pub(super) const SIGNAL_BEHIND_SELECTION: &str = "signal_queued_behind_selection";
+/// The selection resolutions other writers recorded after a claim's history
+/// cut: a child or child group wins without a workflow task.
+const SELECTION_AFTER_CUT_SQL: &str = "SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND (workflow_task_id IS NULL OR workflow_task_id<>$3) AND event_type='SelectionResolved' ORDER BY sequence";
+
 fn carries_update(payload: &Value) -> bool {
     payload["resume_source_kind"] == "workflow_update"
 }
@@ -1568,6 +1576,46 @@ where
         Ok(None)
     }
 
+    /// Server #1875: the first selection resolution recorded after the
+    /// history a signal task was delivered, by any writer but the task
+    /// itself, while the task's signal is still unapplied. Its worker
+    /// decided the selection from that history: a signal member, or a
+    /// condition the signal wakes, won. Recording the signal after another
+    /// member's win would leave commands that don't follow from the
+    /// recorded winner. A claim from before the cut was recorded is not
+    /// fenced.
+    pub(super) async fn signal_behind_selection(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        task: &DB::Row,
+    ) -> Result<Option<i64>> {
+        let payload = DB::document_row(task, "payload")?;
+        if payload["resume_source_kind"] != "workflow_signal" {
+            return Ok(None);
+        }
+        let Some(cut) = payload[super::cooperative::CLAIM_KEY][CLAIM_HISTORY_CUT].as_i64() else {
+            return Ok(None);
+        };
+        let Some(signal_id) = payload["workflow_signal_id"].as_str() else {
+            return Ok(None);
+        };
+        let status = Self::query("SELECT status FROM workflow_signal_records WHERE id=$1 AND workflow_run_id=$2")
+            .bind(signal_id)
+            .bind(run_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+        if status.map(|row| DB::string(&row, "status")).transpose()?.as_deref() != Some("received") {
+            return Ok(None);
+        }
+        let resolved = Self::query(SELECTION_AFTER_CUT_SQL)
+            .bind(run_id)
+            .bind(cut)
+            .bind(DB::string(task, "id")?)
+            .fetch_optional(&mut **tx)
+            .await?;
+        resolved.map(|row| DB::number(&row, "sequence")).transpose()
+    }
+
     /// Server #1811: whether an update task waits behind another workflow
     /// task of its run. That is a task holding a lease, which may record a
     /// wait's resolution, or a ready task that resumes a resolution already
@@ -1623,6 +1671,35 @@ where
         attempt: &Value,
         resolved: i64,
     ) -> Result<Value> {
+        Self::release_behind_resolution(tx, run_id, task, attempt, resolved, QUEUED_BEHIND_WAKE,
+            "A wait resolved after the history this update task was delivered. The update is delivered again after that resolution.").await
+    }
+
+    /// Server #1875: returns a signal task whose completion came after a
+    /// selection resolved to polling, unchanged, as an update behind a wake
+    /// is returned. Its signal stays received, and the task is delivered
+    /// again with the resolution in its history, where the signal reaches
+    /// the losing member.
+    pub(super) async fn release_signal_behind_selection(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        task: &DB::Row,
+        attempt: &Value,
+        resolved: i64,
+    ) -> Result<Value> {
+        Self::release_behind_resolution(tx, run_id, task, attempt, resolved, SIGNAL_BEHIND_SELECTION,
+            "A selection resolved after the history this signal task was delivered. The signal is delivered again after that resolution.").await
+    }
+
+    async fn release_behind_resolution(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        task: &DB::Row,
+        attempt: &Value,
+        resolved: i64,
+        reason: &str,
+        error: &str,
+    ) -> Result<Value> {
         use super::workflow_turns::{CLAIM_CURSOR_KEY, CLAIM_ORDINAL, CLAIM_SNAPSHOT};
         let task_id = DB::string(task, "id")?;
         let mut payload = DB::document_row(task, "payload")?;
@@ -1632,15 +1709,15 @@ where
                 map.remove(key);
             }
         }
-        Self::release_workflow_reader_lease(tx, &task_id, run_id, &payload, QUEUED_BEHIND_WAKE).await?;
+        Self::release_workflow_reader_lease(tx, &task_id, run_id, &payload, reason).await?;
         Self::query("UPDATE workflow_run_waits SET task_status='ready',updated_at=$1 WHERE workflow_run_id=$2 AND task_id=$3 AND kind='update' AND status='open'")
             .bind(DB::bind_time(now())).bind(run_id).bind(&task_id).execute(&mut **tx).await?;
         if let Some(ordinal) = turn {
             Self::advance_workflow_turn(tx, run_id, ordinal, &task_id).await?;
         }
         Ok(json!({"task_id":task_id,"workflow_task_attempt":attempt.as_i64().map_or(Value::Null, Value::from),
-            "error":"A wait resolved after the history this update task was delivered. The update is delivered again after that resolution.",
-            "reason":QUEUED_BEHIND_WAKE,"protocol_version":super::WORKER_PROTOCOL_VERSION,
+            "error":error,
+            "reason":reason,"protocol_version":super::WORKER_PROTOCOL_VERSION,
             "server_capabilities":super::store::capabilities(),"recorded":false,"run_id":run_id,"task_status":"ready",
             "resolved_sequence":resolved}))
     }
