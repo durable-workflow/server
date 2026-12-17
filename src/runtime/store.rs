@@ -1,6 +1,7 @@
 //! One durable execution state machine for typed database adapters.
 use super::signal_payloads::{PreparedSignal, ResolvedSignalPayload};
 use super::transaction::{ClaimTarget, RunTags, Transaction};
+use super::wait_history::HeldWaits;
 use super::{Result, backend::Backend, envelope, refuse, side_effect_result, text, wire};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
@@ -2066,7 +2067,7 @@ where
         Self::append(tx, write.run_id, "SignalReceived", json!({"workflow_command_id":write.command_id,"signal_id":write.signal_id,
             "workflow_instance_id":write.workflow_id,"workflow_run_id":write.run_id,"signal_name":write.name,"signal_wait_id":wait_id,
             "arguments":wire(arguments),"payload_codec":"avro"}), None, Some(write.command_id)).await?;
-        Self::enqueue_next_message(tx, write.run_id, queue, true).await
+        Self::enqueue_next_message(tx, write.run_id, queue, HeldWaits::Included).await
     }
 
     /// The command a caller key already admitted on this instance (Server
@@ -2402,21 +2403,24 @@ where
     /// held under the signal's identity takes its own; a run whose durable
     /// contract declares the name takes it without a wait.
     ///
-    /// A wait a received signal already holds counts only when
-    /// `include_received` (`includeReceivedProjectedSignalWait`): true when a
-    /// signal or update is accepted, false after a workflow task completes,
-    /// so a held signal Core cannot apply is not delivered again and again.
+    /// A wait a received signal already holds counts as `held` says
+    /// (`includeReceivedProjectedSignalWait`): every such wait when a signal
+    /// or update is accepted. After a workflow task completes or
+    /// acknowledges waiting, only a scoped one (Server #1882): a scope's
+    /// fence keeps that signal as the wait's outcome, so it must still get
+    /// its own task, while an unscoped held signal Core cannot apply is not
+    /// delivered again and again. A close checks none.
     fn signal_can_advance(
         waits: &super::wait_history::Waits,
         declared: Option<&[String]>,
         signal_id: &str,
         name: &str,
         signal_wait_id: Option<&str>,
-        include_received: bool,
+        held: HeldWaits,
     ) -> bool {
         waits.advanceable_condition()
             || waits.ordered_condition_can_consume(signal_id)
-            || signal_wait_id.is_some_and(|signal_wait_id| waits.signal_advanceable(name, signal_wait_id, include_received))
+            || signal_wait_id.is_some_and(|signal_wait_id| waits.signal_advanceable(name, signal_wait_id, held))
             || declared.is_some_and(|names| names.iter().any(|declared| declared == name))
     }
 
@@ -2437,7 +2441,7 @@ where
         run_id: &str,
         applied: Option<&str>,
     ) -> Result<bool> {
-        Ok(Self::next_eligible_signal(tx, run_id, applied, false).await?.is_some())
+        Ok(Self::next_eligible_signal(tx, run_id, applied, HeldWaits::Excluded).await?.is_some())
     }
 
     /// `PendingMessageTask::nextEligibleSignal`: the first received signal,
@@ -2448,7 +2452,7 @@ where
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
         attempted: Option<&str>,
-        include_received: bool,
+        held: HeldWaits,
     ) -> Result<Option<DB::Row>> {
         let signals = Self::query(RECEIVED_SIGNALS).bind(run_id).fetch_all(&mut **tx).await?;
         if signals.is_empty() {
@@ -2468,7 +2472,7 @@ where
                 &DB::string(&signal, "id")?,
                 &DB::string(&signal, "signal_name")?,
                 DB::optional_string(&signal, "signal_wait_id")?.as_deref(),
-                include_received,
+                held,
             ) {
                 continue;
             }
@@ -2486,10 +2490,10 @@ where
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
         queue: &str,
-        include_received: bool,
+        held: HeldWaits,
     ) -> Result<()> {
         if Self::open_run_status(&Self::read_run_status(tx, run_id).await?) {
-            Self::next_message_task(tx, run_id, queue, None, include_received).await?;
+            Self::next_message_task(tx, run_id, queue, None, held).await?;
         }
         Ok(())
     }
@@ -2509,7 +2513,7 @@ where
         run_id: &str,
         queue: &str,
         attempted: Option<&str>,
-        include_received: bool,
+        held: HeldWaits,
     ) -> Result<Option<String>> {
         let open = Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
             .bind(run_id).fetch_one(&mut **tx).await?;
@@ -2555,7 +2559,7 @@ where
             .await?;
             return Ok(Some(task_id));
         }
-        let Some(signal) = Self::next_eligible_signal(tx, run_id, attempted, include_received).await? else {
+        let Some(signal) = Self::next_eligible_signal(tx, run_id, attempted, held).await? else {
             return Ok(None);
         };
         {
@@ -5289,7 +5293,7 @@ where
             .execute(&mut *tx)
             .await?;
         // PHP releases the run and schedules its next message together.
-        Self::enqueue_next_message(&mut tx, &run_id, &DB::string(&run, "queue")?, false).await?;
+        Self::enqueue_next_message(&mut tx, &run_id, &DB::string(&run, "queue")?, HeldWaits::Scoped).await?;
         if payload["resume_source_kind"] == "workflow_signal" {
             Self::enqueue_condition_evaluation(&mut tx, &run_id, &DB::string(&run, "queue")?, task_id, false).await?;
         }
@@ -6103,10 +6107,11 @@ where
                 created.push(successor);
             }
             // PHP reports the run's next message task with the tasks the
-            // commands created.
+            // commands created. A signal a scope's fence kept on its wait
+            // gets its task here (Server #1882).
             let attempted = task_payload["workflow_signal_id"].as_str().or_else(|| task_payload["resume_source_id"].as_str())
                 .filter(|signal| !signal.is_empty());
-            if let Some(next) = Self::next_message_task(&mut tx, &run_id, &queue, attempted, false).await? {
+            if let Some(next) = Self::next_message_task(&mut tx, &run_id, &queue, attempted, HeldWaits::Scoped).await? {
                 created.push(next);
             }
             let start_turn = start_turn.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
