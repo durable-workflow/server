@@ -970,6 +970,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
         viewer_token.as_deref(),
         &[Some(token.as_str()), worker_token.as_deref(), operator_token.as_deref(), admin_token.as_deref(), metrics_token.as_deref()],
     )?;
+    // DW_AUTH_FAILURE_* and DW_TRUSTED_PROXIES, refused before storage opens.
+    let auth_guard = durable_workflow_server::runtime::AuthGuardSettings::from_lookup(|key| env::var(key).ok())?;
     // DW_WATERLINE_* (server#1691), refused before storage opens.
     let waterline = durable_workflow_server::runtime::WaterlineSettings::from_lookup(|key| env::var(key).ok())?;
     // A build without the UI refuses DW_WATERLINE_ENABLED=true, also before
@@ -1027,6 +1029,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .with_waterline(waterline.clone())
         .with_waterline_ui(waterline_ui)
         .with_auth_options(anonymous, runtime_credentials)
+        .with_auth_guard(auth_guard)
         .with_avro_json_activity_poll(avro_json_activity_arguments)
         .with_avro_json_signal_input(avro_json_signal_input)
         .with_avro_json_selected_run_signal_input(avro_json_selected_run_signal_input)

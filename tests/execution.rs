@@ -49,6 +49,8 @@ mod admission;
 
 #[path = "execution/role_tokens.rs"]
 mod role_tokens;
+#[path = "execution/auth_hardening.rs"]
+mod auth_hardening;
 #[path = "execution/viewer_role.rs"]
 mod viewer_role;
 #[path = "execution/waterline_sessions.rs"]

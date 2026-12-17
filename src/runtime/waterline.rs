@@ -314,9 +314,24 @@ impl Front {
         response
     }
 
+    fn client_ip(&self, request: &Request) -> Option<String> {
+        let peer = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(address)| address.ip());
+        self.runtime.auth_guard.client_ip(peer, request.headers())
+    }
+
     /// `POST {base}/session`.
     async fn sign_in(&self, request: Request) -> Response {
+        let client_ip = self.client_ip(&request);
         if !same_site(request.headers()) {
+            self.runtime.auth_guard.record_failure(
+                "waterline",
+                "cross_site_request",
+                StatusCode::FORBIDDEN,
+                client_ip.as_deref(),
+            );
             return cross_site();
         }
         let json_body = request.headers().get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok())
@@ -324,8 +339,7 @@ impl Front {
         if !json_body {
             return refusal(StatusCode::UNSUPPORTED_MEDIA_TYPE, "json_required", "Send the sign-in request as application/json.");
         }
-        let client = request.extensions().get::<ConnectInfo<SocketAddr>>()
-            .map_or_else(|| "unknown".to_owned(), |ConnectInfo(address)| address.ip().to_string());
+        let client = client_ip.clone().unwrap_or_else(|| "unknown".to_owned());
         let previous = match self.session_id(request.headers()) {
             Ok(id) => id.map(|id| hash(&id)),
             Err(response) => return response,
@@ -418,12 +432,20 @@ impl Front {
 
     /// A failed sign-in: counted, and answered `429` after a short delay
     /// while the client has used its failures for the window.
-    async fn failed_sign_in(&self, client: &str, status: StatusCode, reason: &str, message: &str) -> Response {
+    async fn failed_sign_in(&self, client: &str, status: StatusCode, reason: &'static str, message: &str) -> Response {
+        let logged_ip = (client != "unknown").then_some(client);
         if let Some(seconds) = self.failures.retry_after(client) {
+            self.runtime.auth_guard.record_failure(
+                "waterline",
+                "too_many_sign_in_attempts",
+                StatusCode::TOO_MANY_REQUESTS,
+                logged_ip,
+            );
             tokio::time::sleep(LIMITED_FAILURE_DELAY).await;
             return too_many(seconds, "too_many_sign_in_attempts", "Too many failed sign-in attempts. Wait, then try again.");
         }
         self.failures.record(client);
+        self.runtime.auth_guard.record_failure("waterline", reason, status, logged_ip);
         refusal(status, reason, message)
     }
 
@@ -441,9 +463,18 @@ impl Front {
 
     /// `GET {base}/session`: who the session is and what it may do.
     async fn show(&self, request: Request) -> Response {
+        let client_ip = self.client_ip(&request);
         match self.session(request.headers()).await {
             Ok(Some((id, record, principal))) => Json(self.document(&id, &record, &principal)).into_response(),
-            Ok(None) => self.session_required(),
+            Ok(None) => {
+                self.runtime.auth_guard.record_failure(
+                    "waterline",
+                    "session_required",
+                    StatusCode::UNAUTHORIZED,
+                    client_ip.as_deref(),
+                );
+                self.session_required()
+            }
             Err(response) => response,
         }
     }
@@ -451,6 +482,7 @@ impl Front {
     /// `DELETE {base}/session`: signs out. Signing out of a session that has
     /// already ended succeeds too.
     async fn sign_out(&self, request: Request) -> Response {
+        let client_ip = self.client_ip(&request);
         let id = match self.session_id(request.headers()) {
             Ok(Some(id)) => id,
             Ok(None) => return self.signed_out(),
@@ -461,7 +493,13 @@ impl Front {
             Err(error) => return storage_failure(error),
         };
         if found.is_some() {
-            if let Some(refused) = csrf_refusal(request.headers(), &id) {
+            if let Some((reason, refused)) = csrf_refusal(request.headers(), &id) {
+                self.runtime.auth_guard.record_failure(
+                    "waterline",
+                    reason,
+                    StatusCode::FORBIDDEN,
+                    client_ip.as_deref(),
+                );
                 return refused;
             }
             if let Err(error) = self.runtime.delete_waterline_session(&hash(&id)).await {
@@ -473,6 +511,7 @@ impl Front {
 
     /// `{base}/api/*`: the `/api/*` request, authenticated by the session.
     async fn through_mount(&self, mut request: Request, suffix: &str) -> Response {
+        let client_ip = self.client_ip(&request);
         if request.headers().contains_key(header::AUTHORIZATION) {
             return refusal(StatusCode::BAD_REQUEST, "authorization_header_not_accepted",
                 "The Waterline API authenticates with the session cookie. Send bearer tokens to /api/* instead.");
@@ -484,12 +523,26 @@ impl Front {
         }
         let (id, record, principal) = match self.session(request.headers()).await {
             Ok(Some(session)) => session,
-            Ok(None) => return self.session_required(),
+            Ok(None) => {
+                self.runtime.auth_guard.record_failure(
+                    "waterline",
+                    "session_required",
+                    StatusCode::UNAUTHORIZED,
+                    client_ip.as_deref(),
+                );
+                return self.session_required();
+            }
             Err(response) => return response,
         };
         if !matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS)
-            && let Some(refused) = csrf_refusal(request.headers(), &id)
+            && let Some((reason, refused)) = csrf_refusal(request.headers(), &id)
         {
+            self.runtime.auth_guard.record_failure(
+                "waterline",
+                reason,
+                StatusCode::FORBIDDEN,
+                client_ip.as_deref(),
+            );
             return refused;
         }
         let target = match request.uri().query() {
@@ -722,14 +775,20 @@ fn csrf_token(id: &str) -> String {
 
 /// The refusal for a mutating request without the session's CSRF token, or
 /// one a browser marks as cross-site.
-fn csrf_refusal(headers: &HeaderMap, id: &str) -> Option<Response> {
+fn csrf_refusal(headers: &HeaderMap, id: &str) -> Option<(&'static str, Response)> {
     if !same_site(headers) {
-        return Some(cross_site());
+        return Some(("cross_site_request", cross_site()));
     }
     let expected = csrf_token(id);
     let sent = headers.get(CSRF_HEADER).map(HeaderValue::as_bytes).unwrap_or_default();
-    (!bool::from(sent.ct_eq(expected.as_bytes()))).then(|| refusal(StatusCode::FORBIDDEN, "csrf_token_mismatch",
-        "Send the session's csrf_token in the X-DW-CSRF-Token header."))
+    (!bool::from(sent.ct_eq(expected.as_bytes()))).then(|| (
+        "csrf_token_mismatch",
+        refusal(
+            StatusCode::FORBIDDEN,
+            "csrf_token_mismatch",
+            "Send the session's csrf_token in the X-DW-CSRF-Token header.",
+        ),
+    ))
 }
 
 /// Browsers mark each request with `Sec-Fetch-Site`. Only a same-origin

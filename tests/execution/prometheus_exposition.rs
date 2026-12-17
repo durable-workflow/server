@@ -56,7 +56,7 @@ fn well_formed(text: &str) {
         } else if let Some(rest) = line.strip_prefix("# TYPE ") {
             let (name, kind) = rest.split_once(' ').unwrap();
             assert_eq!(name, current, "TYPE follows its HELP");
-            assert!(matches!(kind, "gauge" | "histogram"), "{line}");
+            assert!(matches!(kind, "gauge" | "histogram" | "counter"), "{line}");
         } else {
             let (series, value) = line.rsplit_once(' ').unwrap_or_else(|| panic!("sample line: {line}"));
             assert!(value == "+Inf" || value.parse::<f64>().is_ok(), "{line}");
@@ -66,7 +66,7 @@ fn well_formed(text: &str) {
                 .find_map(|suffix| name.strip_suffix(suffix).filter(|family| *family == current))
                 .unwrap_or(name);
             assert_eq!(family, current, "{line} follows its own family");
-            if current != "dw_http_request_duration_seconds" {
+            if !matches!(current.as_str(), "dw_http_request_duration_seconds" | "dw_auth_failures_total") {
                 assert!(series.contains("{namespace=\""), "{line}");
             }
             for id in ["workflow_id", "run_id", "task_id"] {
