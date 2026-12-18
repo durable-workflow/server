@@ -413,6 +413,9 @@ mod task_retry;
 #[path = "execution/selections.rs"]
 mod selections;
 
+#[path = "execution/selection_pairs.rs"]
+mod selection_pairs;
+
 #[path = "execution/condition_occurrences.rs"]
 mod condition_occurrences;
 

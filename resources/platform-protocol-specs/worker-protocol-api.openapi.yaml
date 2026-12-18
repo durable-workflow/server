@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "99"
+  version: "100"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -268,7 +268,15 @@ x-durable-workflow-cancellation-scope-execution:
     operation_range: authored_below_the_boundary
     span_one: not_resolved_before_request
     wider_span: parallel_eligibility
-  scoped_abandon_activity: { status: 409, reason: cancellation_scope_activity_abandon_not_supported }
+  activity_cancellation_policies: [try_cancel, wait_cancellation_completed, abandon]
+  scoped_abandon_activity:
+    issue: https://github.com/durable-workflow/server/issues/1808
+    admission: remote_activity_with_finite_schedule_to_close_timeout
+    receipt: { fenced: false, abandoned: true, waiting_for_stop: false, history_event_id: null }
+    history: none
+    ready: on_receipt
+    lifetime: original_finite_schedule_to_close_timeout
+    invalid_member: { status: 409, reason: cancellation_scope_activity_abandon_not_supported }
   child_members:
     fields: [sequence, child_call_id, child_workflow_instance_id, child_workflow_run_id, cancellation_policy, descriptor_hash]
     run: latest_child_run_started_before_preparation
@@ -277,6 +285,7 @@ x-durable-workflow-cancellation-scope-execution:
     events: [ChildCancellationRequested, ChildCancellationResolved]
     request_outcomes: [accepted, already_terminal, abandoned]
     child_request_context: durable-workflow.cancellation-context/v1
+    child_request_context_v2: not_sent_children_may_be_replayed_by_sdks_that_read_only_v1
     ready: { try_cancel: on_receipt, abandon: on_receipt, wait_cancellation_completed: on_resolution, already_terminal: on_resolution }
     not_ready: { status: 409, delivered: false, reason: cancellation_scope_child_completion_not_established }
     competing_child_root: { status: 409, reason: cancellation_scope_child_request_refused, recorded: false }
@@ -2375,6 +2384,15 @@ components:
           type: integer
           const: 1
           description: Discovery and registration advertise the direct activity/timer selection contract, including activity retries, terminal failure resolution, and explicit cancellation of the losing operation.
+        selection_member_pairs:
+          type: array
+          x-durable-workflow-issue: https://github.com/durable-workflow/server/issues/1808
+          items:
+            type: array
+            minItems: 2
+            maxItems: 2
+            items: { type: string, enum: [activity, child, group, timer, signal, condition] }
+          description: The member kinds a two-member selection may pair, each in either order. A group is an all() group of children. A worker that finds no list assumes activity/timer, child/signal, child/condition, group/signal, group/condition and signal/signal. Server #1808 adds child/timer, group/timer and timer/condition. A timer that fires while a receipt-ordered condition member is open is a SelectionCandidateReady, as a child terminal is.
         workflow_task_poll_request_idempotency: { type: boolean, const: true }
         workflow_memo_updates:
           $ref: "#/components/schemas/WorkflowMemoUpdateCapability"
@@ -4651,10 +4669,10 @@ components:
               type: { const: cancel_selection_operation }
             required: [type]
           then:
-            description: Cancels the exact losing activity or timer of a recorded two-member Native selection. A terminal loser keeps its existing outcome. A successful cancellation records SelectionOperationCancelled on the applying workflow task.
+            description: Cancels the exact losing activity or timer of a recorded two-member Native selection. A timer loses to an activity, a child, a group of children or a condition wait; an activity loses to a timer. Member 0 is at the selection's first sequence and member 1 at its last. A terminal loser keeps its existing outcome. A successful cancellation records SelectionOperationCancelled on the applying workflow task.
             required: [selection_group_id, member_key, member_index, member_base_sequence, member_size, operation_kind, operation_identity]
             properties:
-              selection_group_id: { type: string, pattern: "^select-calls:[1-9][0-9]*:2$" }
+              selection_group_id: { type: string, pattern: "^select-calls:[1-9][0-9]*:[1-9][0-9]*$" }
               member_key:
                 oneOf:
                   - { type: string, minLength: 1 }

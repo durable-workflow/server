@@ -106,7 +106,7 @@ async fn scope_execution_is_advertised() {
         "routes": ["open", "checkpoint", "prepare", "deliver"], "member_kinds": ["activity", "timer", "child_workflow", "local_activity", "signal_wait", "condition_wait"],
         "refused_member_kinds": [],
         "delivery_call_kinds": ["activity", "local_activity", "timer", "condition", "signal", "child", "parallel", "selection_handle"],
-        "activity_cancellation_policies": ["try_cancel", "wait_cancellation_completed"],
+        "activity_cancellation_policies": ["try_cancel", "wait_cancellation_completed", "abandon"],
         "child_cancellation_policies": ["try_cancel", "wait_cancellation_completed", "abandon"],
         "child_request_context": "durable-workflow.cancellation-context/v1", "competing_roots": "conflict_recorded"}));
     assert!(capabilities["supported_workflow_task_commands"].as_array().unwrap().contains(&json!("request_scope_cancellation")));
@@ -215,7 +215,7 @@ async fn a_scope_request_is_refused_before_anything_is_written() {
     let task = claim(&app, "scope-worker", "test").await;
     let scope = open_scope(&app, &task, 1, "root").await;
     let before = run_history(&app, &run["workflow_id"], &run["run_id"]).await.as_array().unwrap().len();
-    let mut cases = vec![
+    let cases = vec![
         (json!({"type": "request_scope_cancellation", "scope_id": scope, "extra": 1}), StatusCode::UNPROCESSABLE_ENTITY, "invalid_scope_cancellation_request"),
         (json!({"type": "request_scope_cancellation", "scope_id": scope, "cleanup_timeout_seconds": 0}), StatusCode::UNPROCESSABLE_ENTITY, "invalid_scope_cancellation_request"),
         (json!({"type": "request_scope_cancellation", "scope_id": scope, "reason": "x".repeat(1001)}), StatusCode::UNPROCESSABLE_ENTITY, "invalid_scope_cancellation_request"),
@@ -224,10 +224,13 @@ async fn a_scope_request_is_refused_before_anything_is_written() {
         (json!({"type": "request_scope_cancellation", "scope_id": "missing"}), StatusCode::CONFLICT, "operation_scope_not_recorded"),
         (json!({"type": "request_scope_cancellation", "scope_id": scope, "cancellation_scope_id": scope}), StatusCode::CONFLICT, "invalid_cancellation_scope_command"),
     ];
+    // Server #1808: a scoped `abandon` activity is admitted, but still needs
+    // the finite schedule-to-close lifetime every abandoned activity needs.
     let mut abandoned = activity(&scope);
     abandoned["cancellation_policy"] = json!("abandon");
-    abandoned["schedule_to_close_timeout"] = json!(60);
-    cases.push((abandoned, StatusCode::CONFLICT, "cancellation_scope_activity_abandon_not_supported"));
+    let (answered, body) = complete(&app, &task, json!([abandoned])).await;
+    assert_eq!(answered, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body["errors"]["commands.0.schedule_to_close_timeout"].is_array(), "{body}");
     for (command, status, reason) in cases {
         let (answered, body) = complete(&app, &task, json!([command])).await;
         assert_eq!((answered, body["reason"].as_str()), (status, Some(reason)), "{command} {body}");
@@ -362,6 +365,68 @@ async fn an_abandoned_child_is_left_running() {
     let child_run = events_of(&history, "ChildWorkflowScheduled")[0]["payload"].clone();
     let child_history = run_history(&app, &child_run["child_workflow_instance_id"], &child_run["child_workflow_run_id"]).await;
     assert!(events_of(&child_history, "CooperativeCancellationRequested").is_empty());
+}
+
+/// Server #1808: a scoped activity under `abandon` is left running, as the
+/// engine's `ScopedActivityCancellation::fence` leaves it. Its receipt says
+/// `abandoned` with no history event, delivery does not wait for it, and its
+/// later result is recorded as an ordinary outcome.
+#[tokio::test]
+async fn an_abandoned_scoped_activity_is_left_running() {
+    let database = TestDatabase::new().await;
+    let app = scoped_app(&database).await;
+    register_scope_workers(&app).await;
+    let run = start(&app, "scope-abandoned-activity").await;
+    let first = claim(&app, "scope-worker", "test").await;
+    let scope = open_scope(&app, &first, 1, "root").await;
+    let mut abandoned = activity(&scope);
+    abandoned["cancellation_policy"] = json!("abandon");
+    abandoned["schedule_to_close_timeout"] = json!(600);
+    let (status, body) = complete(&app, &first, json!([abandoned, timer(&scope), cancel(&scope)])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let leased = activity_poll(&app).await;
+    assert!(leased.is_object(), "the abandoned activity is runnable");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let step = requested(&history);
+    let execution = events_of(&history, "ActivityScheduled")[0]["payload"]["activity_execution_id"].clone();
+
+    let resume = claim(&app, "scope-worker", "test").await;
+    let at = boundary(&scope, &step["request_id"], 2, "activity");
+    let (status, prepared) = task_call(&app, &resume, "cancellation-scopes/prepare", at.clone()).await;
+    assert_eq!((status, &prepared["prepared"]), (StatusCode::OK, &json!(true)), "{prepared}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let members = &events_of(&history, "CancellationScopeDeliveryPrepared")[0]["payload"]["activity_members"];
+    assert_eq!((members[0]["activity_execution_id"].clone(), members[0]["sequence"].clone()), (execution.clone(), json!(2)), "{members}");
+
+    let (status, delivered) = task_call(&app, &resume, "cancellation-scopes/deliver", at.clone()).await;
+    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+    assert_eq!(delivered["activity_cancellations"], json!([{"fenced": false, "abandoned": true, "waiting_for_stop": false,
+        "history_event_id": null, "sequence": 2, "activity_execution_id": execution}]), "{delivered}");
+    assert_eq!(delivered["timer_cancellations"][0]["fenced"], true, "{delivered}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    assert!(events_of(&history, "ActivityCancelled").is_empty(), "{history}");
+
+    // A repeated delivery answers the same receipt and writes nothing.
+    let count = history.as_array().unwrap().len();
+    let (status, again) = task_call(&app, &resume, "cancellation-scopes/deliver", at).await;
+    assert_eq!((status, &again["history_event_id"]), (StatusCode::OK, &delivered["history_event_id"]), "{again}");
+    assert_eq!(again["activity_cancellations"], delivered["activity_cancellations"]);
+    assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await.as_array().unwrap().len(), count);
+
+    // The activity is not asked to stop, and its result is recorded.
+    let (status, beat) = request_protocol(&app, "POST", &format!("/api/worker/activity-tasks/{}/heartbeat", leased["task_id"].as_str().unwrap()),
+        json!({"activity_attempt_id": leased["activity_attempt_id"], "lease_owner": leased["lease_owner"]}), PROTOCOL).await;
+    assert_eq!((status, &beat["cancel_requested"]), (StatusCode::OK, &json!(false)), "{beat}");
+    let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/activity-tasks/{}/complete", leased["task_id"].as_str().unwrap()),
+        json!({"activity_attempt_id": leased["activity_attempt_id"], "lease_owner": leased["lease_owner"],
+            "result": envelope(Payload::String("done".into()))}), PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "the abandoned activity completes: {body}");
+
+    // The parent continues at the next authored sequence.
+    let (status, body) = complete(&app, &resume, json!([{"type": "complete_workflow", "result": envelope(Payload::Long(1))}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    assert_eq!((events_of(&history, "ActivityCompleted").len(), events_of(&history, "WorkflowCompleted").len()), (1, 1), "{history}");
 }
 
 /// An activity leased for provisional delivery and not yet admitted is

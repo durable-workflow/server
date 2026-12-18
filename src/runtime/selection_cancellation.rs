@@ -1,5 +1,5 @@
-//! Cancel one retained loser of the bounded Native activity/timer selection.
-use super::{Result, RuntimeError, refuse, selections, store::now, transaction::Transaction};
+//! Cancel one retained activity or timer loser of a bounded Native selection.
+use super::{Result, RuntimeError, memo_limits::COMMAND_BATCH_SIZE, refuse, selections, store::now, transaction::Transaction};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
@@ -20,6 +20,10 @@ struct Member<'a> {
     key: &'a Value,
     index: i64,
     sequence: i64,
+    /// The selection's first sequence and its number of leaves, from the
+    /// group id. A group of children member makes it more than two.
+    base: i64,
+    size: i64,
     kind: &'a str,
     identity: &'a str,
 }
@@ -49,7 +53,7 @@ impl<'a> Member<'a> {
             .ok_or_else(invalid)?;
         let sequence = command["member_base_sequence"]
             .as_i64()
-            .filter(|base| *base > index)
+            .filter(|sequence| *sequence > index)
             .ok_or_else(invalid)?;
         let kind = command["operation_kind"]
             .as_str()
@@ -59,10 +63,18 @@ impl<'a> Member<'a> {
             .as_str()
             .filter(|id| !id.is_empty())
             .ok_or_else(invalid)?;
-        let base = sequence - index;
+        // `select-calls:{base}:{size}`, in its canonical spelling. Member 0
+        // opens the selection and member 1 closes it.
+        let (base, size) = group
+            .strip_prefix("select-calls:")
+            .and_then(|rest| rest.split_once(':'))
+            .and_then(|(base, size)| Some((base.parse::<i64>().ok()?, size.parse::<i64>().ok()?)))
+            .filter(|(base, size)| *base >= 1 && (2..=COMMAND_BATCH_SIZE).contains(size))
+            .ok_or_else(invalid)?;
+        let last = base.checked_add(size - 1).ok_or_else(invalid)?;
         if command["member_size"] != 1
-            || base.checked_add(2).is_none()
-            || group != format!("select-calls:{base}:2")
+            || group != format!("select-calls:{base}:{size}")
+            || sequence != if index == 0 { base } else { last }
             || !(key.as_str().is_some_and(|key| !key.is_empty())
                 || key.as_i64().is_some_and(|key| key >= 0))
         {
@@ -73,6 +85,8 @@ impl<'a> Member<'a> {
             key,
             index,
             sequence,
+            base,
+            size,
             kind,
             identity,
         })
@@ -83,7 +97,7 @@ impl<'a> Member<'a> {
             && metadata["parallel_group_id"] == self.group
             && metadata["parallel_group_kind"] == "mixed"
             && metadata["parallel_group_mode"] == "select"
-            && metadata["parallel_group_index"] == self.index
+            && metadata["parallel_group_index"] == self.sequence - self.base
             && metadata["selection_member_index"] == self.index
             && metadata["selection_member_key"] == *self.key
             && metadata["selection_member_base_sequence"] == self.sequence
@@ -91,22 +105,22 @@ impl<'a> Member<'a> {
             && metadata["selection_member_size"] == 1
     }
 
+    /// The recorded winner is the other member, of a kind this loser may be
+    /// paired with (Server #1808: a timer also loses to a child, a group of
+    /// children or a condition wait).
     fn lost_to(&self, winner: &Value) -> bool {
-        let base = self.sequence - self.index;
         let winner_index = 1 - self.index;
-        let winner_kind = if self.kind == "activity" {
-            "timer"
-        } else {
-            "activity"
-        };
+        let winner_base = if self.index == 0 { self.base + 1 } else { self.base };
         winner["selection_group_id"] == self.group
-            && winner["selection_group_base_sequence"] == base
-            && winner["selection_group_size"] == 2
+            && winner["selection_group_base_sequence"] == self.base
+            && winner["selection_group_size"] == self.size
             && winner["member_index"] == winner_index
-            && winner["member_base_sequence"] == base + winner_index
-            && winner["member_size"] == 1
+            && winner["member_base_sequence"] == winner_base
+            && winner["member_size"] == self.size - 1
             && winner["member_key"] != *self.key
-            && winner["operation_kind"] == winner_kind
+            && winner["operation_kind"].as_str().is_some_and(|kind| {
+                kind != self.kind && selections::pair_kind(self.kind, kind).is_some()
+            })
             && winner["operation_identity"]
                 .as_str()
                 .is_some_and(|id| !id.is_empty())

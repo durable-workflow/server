@@ -151,14 +151,30 @@ pub(super) fn child_status_failed(status: &str) -> bool {
     matches!(status, "failed" | "cancelled" | "terminated")
 }
 
-fn pair_kind(first: &str, second: &str) -> Option<&'static str> {
-    match (first, second) {
-        ("activity", "timer") | ("timer", "activity") | ("child", "signal") | ("signal", "child")
-        | ("child" | "group", "condition") | ("condition", "child" | "group")
-        | ("group", "signal") | ("signal", "group") => Some("mixed"),
-        ("signal", "signal") => Some("signal"),
-        _ => None,
-    }
+/// The member kinds a two-member selection may pair, in either order, and
+/// the selection's `parallel_group_kind`. Server #1808 added the timer races
+/// against a child, a group of children and a condition wait.
+const PAIRS: [(&str, &str, &str); 9] = [
+    ("activity", "timer", "mixed"),
+    ("child", "signal", "mixed"),
+    ("child", "condition", "mixed"),
+    ("group", "signal", "mixed"),
+    ("group", "condition", "mixed"),
+    ("signal", "signal", "signal"),
+    ("child", "timer", "mixed"),
+    ("group", "timer", "mixed"),
+    ("timer", "condition", "mixed"),
+];
+
+/// `server_capabilities.selection_member_pairs`: each admitted pair, in
+/// either order. A worker that finds no list assumes the first six.
+pub(super) fn capability() -> Value {
+    Value::Array(PAIRS.iter().map(|(first, second, _)| json!([first, second])).collect())
+}
+
+pub(super) fn pair_kind(first: &str, second: &str) -> Option<&'static str> {
+    PAIRS.iter().find(|(one, two, _)| (*one, *two) == (first, second) || (*two, *one) == (first, second))
+        .map(|(_, _, kind)| *kind)
 }
 
 pub(super) fn metadata(value: &Value, kind: &str) -> Result<Value> {
@@ -563,14 +579,15 @@ where
             "operation_identity":identity,"outcome":outcome(event_type),
             "resolution_event_id":DB::string(&event,"id")?,"resolution_event_type":event_type,
         });
-        if kind == "child"
+        if matches!(kind, "child" | "timer")
             && Self::ordered_selection_has_open_condition(tx, run_id, group_id).await?
         {
             if Self::query(DB::SELECTION_CANDIDATE_SQL).bind(run_id).bind(group_id)
                 .fetch_optional(&mut **tx).await?.is_none()
             {
-                // The child terminal is authoritative. The winner waits for
-                // the parent's predicate over inputs received before it.
+                // The child terminal or timer fire is authoritative. The
+                // winner waits for the parent's predicate over inputs
+                // received before it (a timer since Server #1808).
                 resolution["resolution_event_sequence"] = json!(DB::number(&event, "sequence")?);
                 Self::append(tx, run_id, "SelectionCandidateReady", resolution, None, None).await?;
             }

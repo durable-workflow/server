@@ -683,8 +683,10 @@ delivers the cancellation through `…/cancellation-scopes/prepare` and
 `…/deliver`, at the await it interrupts or at a selection handle. Delivery
 cancels the scope's open waits with their timeouts, fences its activities
 and timers, and asks its child workflows to cancel, under each child's
-`cancellation_policy`. The workflow keeps running. Recorded local activities
-and scoped `abandon` activities stay refused. See the
+`cancellation_policy`. A scoped activity under `abandon` is left running
+until its own `schedule_to_close_timeout`, with an `abandoned` receipt. The
+workflow keeps running. Recorded local activities stay refused. A child
+receives a `cancellation-context/v1`; Native does not send v2. See the
 [cancellation scope execution contract](contracts/cancellation-scope-execution.md).
 
 While a run holds a cooperative cancellation request, a workflow task
@@ -2136,6 +2138,19 @@ as the resolution. A failure reported by an activity after the timer has won
 preserves the timer's winner and does not schedule another workflow task.
 Worker discovery and the registration receipt advertise this contract with
 `activity_timer_selection` set to `1`.
+
+A selection has two members. `server_capabilities.selection_member_pairs`
+lists the member kinds that can be paired, each pair in either order:
+activity and timer, child and signal, child and condition, group and signal,
+group and condition, two signals, and (since Server #1808) child and timer,
+group and timer, and timer and condition. A group is an `all()` group of
+children. Any other pair is refused with `422
+development_selection_shape_unqualified`. A worker that finds no list
+assumes the first six. A timer that loses to a child, a group or a
+condition can be cancelled with `cancel_selection_operation` as above. A
+timer that fires while a receipt-ordered condition member is still open is
+recorded as `SelectionCandidateReady`, as a child's close is, and the
+condition decides first.
 
 Start-boundary command ordering is part of the worker replay contract. When a
 signal or update is accepted after the run is persisted but before the first

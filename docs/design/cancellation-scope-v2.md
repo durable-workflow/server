@@ -271,3 +271,211 @@ These stay on Server #1808 or move to their own issues:
 - `cancellation-context/v2` for children.
 - SDK adoption. Each SDK lifts its refusal of scoped waits and selection
   handles in its own issue once Native ships this.
+
+The next section decides the first three.
+
+## Remaining gaps: selection pairs, scoped abandon, child context
+
+After waits and selection handles shipped (Native 3.63.0), three gaps were
+left on Server #1808. This section decides each one. The workflow engine
+(the PHP `workflow` package behind the archived Laravel Server) is the
+reference where it had the behaviour.
+
+| Gap | Engine | Native decision | Version |
+| --- | --- | --- | --- |
+| Selection pairs | Any mix of activity, child, timer, signal, condition and group members, any count | Add child/timer, group/timer and timer/condition now. Other shapes later, one at a time | Additive. New `selection_member_pairs` list |
+| Scoped `abandon` activity | Supported for a remote activity with a schedule-to-close deadline | Supported, as the engine does it | Additive within `cancellation_scopes` v1. `abandon` joins `activity_cancellation_policies` |
+| Child `cancellation-context/v2` | Sent to every scoped child | Not supported, permanently. Children keep v1 | None. `child_request_context` stays v1 |
+
+### Selection pairs
+
+**Today.** Native admits a selection of exactly two members, in one of six
+pairs: activity/timer, child/signal, child/condition, group/signal,
+group/condition and signal/signal. A group is an `all()` group of
+children. Any other shape is refused with 422
+`development_selection_shape_unqualified`. So a child, scoped or not,
+cannot race a timer, and a timer cannot race a condition.
+
+**Engine.** `SelectCall` accepts any number of activity, child, timer,
+signal, condition and nested group members, in any mix
+(`AllCall::supports`). The worker command normalizer accepts the same
+member kinds.
+
+**Decision.** Native adds three pairs now:
+
+- child and timer;
+- group (of children) and timer;
+- timer and condition.
+
+These are the races Server #1808 names, and they need no new history. Every
+member kind already resolves a selection the same way: its terminal event
+records `SelectionResolved` if the selection has no winner yet
+(`resolve_selection`). The timer fire, the child close and the condition
+outcome each already do this for their existing pairs. The loser keeps
+running, as a losing child or wait does today, and its later outcome is
+recorded without changing the winner.
+
+Two rules carry over from the existing pairs:
+
+- **Loser cancellation.** `cancel_selection_operation` cancels a losing
+  activity or timer. A timer may now lose to a child, a group or a
+  condition, and the command finds the loser at the selection's first or
+  last sequence (a group member makes the selection longer than two). A
+  losing child or condition wait is not cancelled by this command, as
+  before.
+- **Receipt-ordered conditions.** When a condition member uses
+  `condition_wait_input_order: durable_receipt_order`, a racing child's
+  close is only a `SelectionCandidateReady`: the condition decides first,
+  over the inputs received before the close. A racing timer's fire is
+  treated the same way. The worker then resolves the condition as satisfied
+  (the condition wins) or not, naming the timer's `TimerFired` as the
+  competing resolution (the timer wins). Without this, a signal received
+  just before the timer could lose to it.
+
+The other shapes stay refused for now: activity with child, signal or
+condition; timer with signal or timer; two children; more than two
+members; and groups of anything other than children. Each needs its own
+loser and ordering rules (for example an activity racing a receipt-ordered
+condition, or the signal buffering rules when a timer beats a signal
+wait). They stay on Server #1808 and are added one pair at a time.
+
+**Scopes.** Nothing scope-specific is needed. Each member joins its scope
+with `cancellation_scope_id` as usual. Delivery fences each member, and the
+selection handle is already a delivery boundary.
+
+**History and contract.** No new events or fields. The selection is still
+`parallel_group_kind: mixed`. `SelectionCandidateReady` can now name a
+timer.
+
+**Capability.** Worker `server_capabilities` adds
+`selection_member_pairs`, a list of two-kind arrays, each pair in either
+order:
+
+```json
+"selection_member_pairs": [["activity", "timer"], ["child", "signal"], ["child", "condition"],
+  ["group", "signal"], ["group", "condition"], ["signal", "signal"],
+  ["child", "timer"], ["group", "timer"], ["timer", "condition"]]
+```
+
+`activity_timer_selection: 1` is unchanged. This is not part of
+`cancellation_scopes`, so it needs no version.
+
+**SDKs.** An SDK lets workflow code author a two-member selection only when
+`selection_member_pairs` lists the pair. A server without the list admits
+only the first six. Today Go hard-codes the six pairs, and PHP, Python and
+Rust send any shape and leave the refusal to the server; they gain the new
+pairs without a change. Go needs to read the list. Go also refuses a
+selection inside a scope, which this change makes worth lifting.
+
+### Scoped `abandon` activities
+
+**Today.** A scoped `schedule_activity` with `cancellation_policy: abandon`
+is refused at completion with 409
+`cancellation_scope_activity_abandon_not_supported`.
+
+**Engine.** Supported. `ScopedActivityCancellation::fence` returns
+`fenced: false`, `abandoned: true`, `waiting_for_stop: false` and
+`history_event_id: null` for an `abandon` member, and writes nothing.
+`ScopedActivityDeliveryPolicy::assertReady` treats it as ready at once. It
+requires a remote activity (not local) with a recorded
+`schedule_to_close_deadline_at`, and no `ActivityCancelled` for it.
+
+**Decision.** Native supports it the same way:
+
+- Admission drops the refusal. The existing rule for every `abandon`
+  activity still applies: it needs a finite `schedule_to_close_timeout`
+  (422 otherwise). Prepared local activities still cannot use `abandon`.
+- Preparation freezes it as an ordinary activity member, with its policy
+  already part of the descriptor hash.
+- Delivery writes nothing for it and answers the engine's receipt. The
+  member is ready at once.
+- The activity is never asked to stop. It keeps running until its own
+  schedule-to-close deadline, and its outcome is recorded as usual.
+- A repeated or fresh delivery rebuilds the same receipt from history.
+
+One deliberate difference: the engine refuses delivery when an `abandon`
+member already has an `ActivityCancelled`, for example from a group's
+`cancel_remaining`. Native keeps that cancellation as the member's outcome
+and delivers. It refuses only a history in which a scope fenced an
+`abandon` member, or one with no schedule-to-close deadline, with
+`cancellation_scope_activity_abandon_not_supported`.
+
+**What the workflow observes.** As for other members, the cancellation is
+raised at the delivery boundary. The SDK rule for an await of the
+abandoned activity: if its outcome is in history before
+`CancellationScopeDelivered`, the await returns that outcome; otherwise it
+raises the scoped cancellation, and an outcome recorded later never
+changes what replay returns. The later outcome still wakes the run, as
+any activity outcome does, and the replay finds nothing new to do. If the
+run closes while the activity runs, the run's close rules apply: only a
+cooperative-cancellation close leaves an `abandon` activity running
+(Server #971); any other close settles it with the run's open work.
+
+**Version.** Additive within `cancellation_scopes` version 1. The v1 design
+listed `abandon` as refused and said a later version may add policies.
+`activity_cancellation_policies` adds `abandon`. No history shape changes:
+an SDK that reads v1 history never sees an abandoned member unless it
+authored one.
+
+**SDKs.** An SDK puts an `abandon` activity in a scope only when
+`activity_cancellation_policies` lists `abandon`. PHP already decides from
+that list. Go, Python and Rust refuse it before they read the list, so
+each must drop that hard-coded check. No SDK reads `activity_cancellations`
+receipts today, so delivery needs no change; each SDK adds the await rule
+above.
+
+### `cancellation-context/v2` for children
+
+**Today.** A child that a scope cancels receives a
+`durable-workflow.cancellation-context/v1` on its
+`CooperativeCancellationRequested`, as a child of a whole-run cancellation
+does. Its root is the scope request's root, its lineage has one entry per
+run, and its deadline is the earlier of the scope's deadline and the
+preparation's authority.
+
+**Engine.** Sends `cancellation-context/v2`: the same fields plus
+`scope_origin` (the parent's full scoped context) and
+`scope_authority_deadline_at`, with `parent_request_id` set to the scope
+request.
+
+**Decision.** Native does not send v2, and will not. Children keep v1.
+
+The reasons, in plain terms:
+
+- **The child may run on a different SDK.** The context is written into
+  the child's own history, which the child's worker replays. The child can
+  be written in another language than its parent. The Go SDK accepts only
+  v1 there (`workflow cancellation has an invalid recorded context`). A v2
+  record would make that child's history fail to replay, and history
+  cannot be rewritten.
+- **The child does not need the scope origin to clean up.** v1 already
+  gives it the root request, the reason, the requester, the lineage and a
+  deadline capped by the scope's authority.
+- **The origin is not lost.** The parent's `ChildCancellationRequested`
+  records the full scope origin (`scoped-child-cancellation/v1`), so
+  inspection and support tools can see which scope cancelled the child.
+
+What guides can say: on Native, a child cancelled by its parent's scope
+sees an ordinary cancellation context, and its `scope_origin` is always
+empty. To find the scope, read the parent's `ChildCancellationRequested`.
+
+**Version and detection.** No change.
+`cancellation_scopes.child_request_context` stays
+`durable-workflow.cancellation-context/v1`, and SDKs read it to know what a
+child receives. A server that ever sent v2 would have to change this field
+first.
+
+### Qualification
+
+Execution tests on SQLite, and on PostgreSQL and MySQL:
+
+- `selection_pairs`: the capability list and refusals of other pairs; a
+  timer beating a child that keeps running; a child and a group beating a
+  timer, then cancelling it; a timer beating a condition; a timer racing a
+  receipt-ordered condition, both outcomes; and a scoped child racing a
+  scoped timer, delivered at the selection handle.
+- `scope_execution`: an abandoned scoped activity left running, its
+  receipt, a repeated delivery, its heartbeat and its later result; the
+  schedule-to-close admission rule; the capability.
+
+The worker OpenAPI document moves to version 100.
