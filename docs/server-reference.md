@@ -1809,6 +1809,14 @@ the version-2 endpoint, commands, required worker capabilities
 default-off in the SDKs. See
 [activity workflow continuation v2](contracts/activity-workflow-continuation-v2.md).
 
+History events never change once recorded. A worker's history adds one member
+to a recorded event: `workflow_sequence` on `SignalReceived`, after the signal
+has been applied. It is the sequence of the wait that consumed the signal. An
+SDK that compares a retained event with a fresh read must accept that one
+addition. The run's history route and the history export show the event as
+recorded. See
+[the late `workflow_sequence` on a worker's `SignalReceived`](contracts/signal-received-late-sequence.md).
+
 Long-poll wake-ups use short-lived cache-backed signal keys plus periodic
 reprobes. Multi-node deployments therefore need a shared cache backend for
 prompt wake behavior; without one, correctness still comes from the periodic
