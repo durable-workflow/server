@@ -116,6 +116,13 @@ pub(crate) struct HandlerInput<'a> {
     /// without its own falls back to.
     pub(crate) queue: Option<&'a str>,
     pub(crate) connection: Option<&'a str>,
+    /// The start options a `workflow_run` binding without its own takes
+    /// (`workflowStartOptions`): visibility labels, memo, search attributes
+    /// and the duplicate start policy.
+    pub(crate) labels: Option<&'a Value>,
+    pub(crate) memo: Option<&'a Value>,
+    pub(crate) search_attributes: Option<&'a Value>,
+    pub(crate) duplicate_start_policy: Option<&'a str>,
     pub(crate) codec: Arc<Semaphore>,
     pub(crate) limits: crate::runtime::memo_limits::StructuralLimits,
     pub(crate) attempt: i64,
@@ -356,13 +363,48 @@ store_methods! {
                 body[timeout] = json!(seconds);
             }
         }
-        let metadata = crate::runtime::store::StartMetadata { memo: None, search_attributes: None, instance_id: None };
+        // `workflowStartOptions`: the binding's start options, else the
+        // request's. `return_existing_active` links a running instance the
+        // binding names instead of refusing the duplicate.
+        let option = |key: &str, requested: Option<&Value>| match at(&binding, key) {
+            Value::Null => requested.filter(|value| value.is_object() || value.is_array()).cloned(),
+            value => (value.is_object() || value.is_array()).then(|| value.clone()),
+        };
+        let labels = option("labels", input.labels);
+        let memo = option("memo", input.memo);
+        let attributes = option("search_attributes", input.search_attributes);
+        if binding_string(&binding, &["duplicate_start_policy"]).as_deref().or(input.duplicate_start_policy) == Some("return_existing_active") {
+            body["duplicate_policy"] = json!("use-existing");
+        }
         let namespace = call.target_namespace.clone().unwrap_or_default();
+        let prepared = match &memo {
+            Some(memo) => crate::runtime::memos::prepare_initial(input.codec.clone(), memo.clone()).await.map(Some),
+            None => Ok(None),
+        };
+        let validated = match &attributes {
+            Some(attributes) => Self::validate_start_search_attributes(tx, &namespace, attributes).await,
+            None => Ok(None),
+        };
+        let (prepared, validated) = match (prepared, validated) {
+            (Ok(prepared), Ok(validated)) => (prepared, validated),
+            (Err(error), _) | (_, Err(error)) => {
+                let (_, message, _) = refusal(error, "workflow_start_exception")?;
+                return Self::handler_failure(&mut **tx, call, "workflow_start_exception", &message, attempt, max).await;
+            }
+        };
+        if let Some(memo) = &memo {
+            body["memo"] = memo.clone();
+        }
+        if let Some(attributes) = &attributes {
+            body["search_attributes"] = attributes.clone();
+        }
+        let metadata = crate::runtime::store::StartMetadata { memo: prepared.as_ref(), search_attributes: validated.as_ref(),
+            instance_id: None, labels: labels.as_ref() };
         // A request without arguments starts the run with none.
         let arguments = Self::request_arguments(input).await?;
         let started = Self::start_in(tx, &body, &namespace, metadata, Some(&arguments), None, self.worker_stale_after_seconds).await;
         let failure = match started {
-            Ok(started) if started["outcome"] == "started_new" => {
+            Ok(started) if started["outcome"] == "started_new" || started["outcome"] == "returned_existing_active" => {
                 // `markStarted`.
                 let run_id = string_from(&started["run_id"]);
                 call.status = "started".into();

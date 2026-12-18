@@ -395,7 +395,7 @@ async fn a_client_activity_call_is_scheduled_and_closes_with_its_activity() {
 }
 
 #[tokio::test]
-async fn bindings_native_does_not_run_are_refused_on_the_authored_path_before_anything_is_written() {
+async fn bindings_native_does_not_run_fail_the_authored_call_with_a_typed_failure() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -407,15 +407,32 @@ async fn bindings_native_does_not_run_are_refused_on_the_authored_path_before_an
             "activity_execution_id": "act-fixed-1"}})),
     ]).await;
     let (caller_run, task) = caller(&app, "activity-unsupported").await;
-    for operation in ["notify", "owned", "issued"] {
-        let (status, body) = finish_task(&app, &task, json!([call_command(operation, json!({}))])).await;
-        assert_eq!((status, body["reason"].clone()), (StatusCode::NOT_IMPLEMENTED, json!("rust_capability_not_implemented")),
-            "{operation}: {body}");
-    }
+    // Each call is admitted at its boundary and fails with a typed reason,
+    // so workflow code catches it instead of the completion being refused.
+    let commands: Vec<Value> = ["notify", "owned", "issued"].iter().map(|operation| call_command(operation, json!({}))).collect();
+    let (status, body) = finish_task(&app, &task, json!(commands)).await;
+    assert_eq!((status, body["recorded"].clone()), (StatusCode::OK, json!(true)), "{body}");
+    let resumed = poll(&app, "caller-worker", "workflow").await;
+    assert_eq!(resumed["run_id"], caller_run["run_id"], "a typed failure resumes the caller: {resumed}");
     let history = run_history(&app, &caller_run["workflow_id"], &caller_run["run_id"]).await;
-    assert!(service_events(&history).is_empty(), "{history}");
-    assert!(rows(&database, "SELECT id,status FROM workflow_service_calls").await.is_empty());
-    assert!(rows(&database, HOST_RUNS).await.is_empty());
+    let events = service_events(&history);
+    assert_eq!(events.iter().map(|event| (event["event_type"].clone(), event["payload"]["sequence"].clone(),
+        event["payload"]["outcome"].clone(), event["payload"]["exception_type"].clone(),
+        event["payload"]["resolved_binding_kind"].clone())).collect::<Vec<_>>(),
+        [(json!("ServiceCallFailed"), json!(1), json!("handler_failed"), json!("invocable_carrier_unavailable"),
+            json!("invocable_carrier_request")),
+            (json!("ServiceCallFailed"), json!(2), json!("handler_failed"), json!("issued_activity_unavailable"), json!("activity_execution")),
+            (json!("ServiceCallFailed"), json!(3), json!("handler_failed"), json!("issued_activity_unavailable"), json!("activity_execution"))],
+        "{history}");
+    for event in &events {
+        let message = event["payload"]["message"].as_str().unwrap_or_default();
+        assert!(message.starts_with("Native "), "{event}");
+        assert_eq!(event["payload"]["service_call"]["outcome_reason"], event["payload"]["exception_type"], "{event}");
+    }
+    let calls = rows(&database, "SELECT id,status FROM workflow_service_calls").await;
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert!(calls.iter().all(|(_, status)| status == "failed"), "{calls:?}");
+    assert!(rows(&database, HOST_RUNS).await.is_empty(), "nothing is scheduled");
     runtime.close().await;
     database.remove().await;
 }

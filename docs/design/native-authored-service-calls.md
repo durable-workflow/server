@@ -32,15 +32,16 @@ are to the archived PHP Server on Workflow 2.15.12.
   third runs `activity_execution` on both paths: the activity is scheduled
   in the target namespace, and its outcome closes the call. Invocable
   carrier operations, and an activity binding that names an already issued
-  activity, are still refused with `501` on the authored path before
-  anything is written.
+  activity, were refused with `501` on the authored path until slice 6.
 - Slice 5 runs cancellation and continuation: an operator's cancel that
   propagates cancels the linked workflow, an open call follows its target's
   continue-as-new, and a cooperative cancellation of a waiting caller reaches
   the target the call started.
-- Native does not advertise `start_service_operation` yet, and
-  `capabilities.nexus` stays `false`. Both change in the final slice
-  (slice 6).
+- Slice 6, the contract and the flip, advertises the command, sets
+  `capabilities.nexus: true` and publishes `nexus_contract`. It gates replay
+  of a caller whose cancellation needs the Nexus capability, gives what
+  Native cannot run a typed failure instead of a 501, and runs the options
+  earlier slices refused. See "Slice 6: the contract and the flip".
 
 ## What exists
 
@@ -54,7 +55,7 @@ are to the archived PHP Server on Workflow 2.15.12.
 | Caller history | No `ServiceCall*` events are ever written. | `ServiceCallStarted` / `ServiceCallFailed` at admission, then `ServiceCallCompleted` / `ServiceCallFailed` / `ServiceCallCancelled`. |
 | Linked-run close (`LinkedServiceCallCloser`) | None. The repair report says so (`repair_pass.rs`). | `resolve_child` closes the calls the closing run is the started target of. Slice 5: a continue-as-new moves them to the successor. |
 | Cancellation (`cooperative.rs`, `service_calls.rs`) | An operator's cancel that propagates answers 501. A cooperative request ignores open calls. | Slice 5: see "Cancellation and deadlines". |
-| Advertised | `capabilities.nexus: false`. The command is not in `supported_workflow_task_commands`. | Unchanged. |
+| Advertised | `capabilities.nexus: false`. The command is not in `supported_workflow_task_commands`. | Slice 6: the command, `nexus_cooperative_cancellation`, `capabilities.nexus: true` and `nexus_contract`. |
 
 ## The command contract
 
@@ -218,7 +219,7 @@ Native fills both.
 | `workflow_signal` (`signal_workflow`) | `dispatchWorkflowSignal` (line 1553) signals the bound instance; the call completes on acceptance with a null result. | **Slice 2, done.** See below. |
 | `workflow_update` (`update_workflow`) | `dispatchWorkflowUpdate` (line 1437) submits the update, waiting only for acceptance inside a transaction; `UpdateCompleted` closes the call with its result or failure. | **Slice 2, done.** See below. |
 | `workflow_query` (`query_workflow`) | `dispatchWorkflowQuery` (line 1648) runs the query and completes with its answer. | **Slice 2, done.** See below. |
-| `invocable_carrier_request` (`invocable_http`) | `dispatchInvocableCarrierRequest` (line 1857) stamps a carrier request id and leaves the call `accepted`. The engine ships no lane that sends it. | Client path stays `accepted`. Authored path: 501. A later slice. See below. |
+| `invocable_carrier_request` (`invocable_http`) | `dispatchInvocableCarrierRequest` (line 1857) stamps a carrier request id and leaves the call `accepted`. The engine ships no lane that sends it. | Client path stays `accepted`. Authored path: the typed failure `invocable_carrier_unavailable` (slice 6). Running carriers is slice 4. See below. |
 
 **`workflow_run` in slice 1.** `start_target`, now in
 `service_call_handlers.rs`, works like this:
@@ -427,8 +428,10 @@ The handler is in `service_call_activities.rs`, and both paths call the same
   - The client path records the call as before and runs nothing. The call
     is linked to the owning workflow, and that workflow's close does not
     close it.
-  - The authored path refuses the command with 501 before anything is
-    written, because its caller would only wait for the deadline.
+  - The authored path admits the call at its boundary and fails it at once
+    with the typed failure `issued_activity_unavailable` (slice 6), because
+    its caller would only wait for the deadline. Before slice 6 it refused
+    the command with 501.
 - **Client path.** The execute response is the call as the handler left
   it: `accepted`, with a handler result that names the execution, the
   standalone activity id, the host run and the queue. As in the engine, the
@@ -451,9 +454,12 @@ one means the server makes outbound HTTP requests to URLs operators
 register, with the carrier contract's timeouts and failure kinds, an egress
 policy and an SSRF guard. Native has no outbound HTTP client and does not
 publish `invocable_carrier_contract`, so carriers are a slice of their own
-(slice 4). Until then, the client path stamps a carrier request id and the
-call stays `accepted`, as the engine leaves it. The authored path answers
-501.
+(slice 4), with its own security review. Until then, the client path stamps a
+carrier request id and the call stays `accepted`, as the engine leaves it.
+The authored path admits the call at its boundary and fails it at once with
+the typed failure `invocable_carrier_unavailable`, whose message says Native
+has no outbound HTTP client yet, so workflow code catches it instead of
+waiting for the deadline.
 
 ## How the caller resumes
 
@@ -675,8 +681,9 @@ cancellation does not reach it, and a root delivery does.
 selection handle is not a delivery member: such a delivery answers
 `cancellation_delivery_sequence_mismatch`. The engine reaches it through
 `callKindAt`. The Server's replay gate for a run that needs the Nexus
-capability (`WorkflowReplayEligibility`) is not applied to polls yet, and
-the run debug view's cancellation cascade does not follow a service call.
+capability (`WorkflowReplayEligibility`) is applied to polls in slice 6
+(see "Slice 6"). The run debug view's cancellation cascade does not follow a
+service call.
 
 ## Idempotency and cold replay
 
@@ -708,23 +715,28 @@ Exactly one invocation holds on every path:
 
 ## What to advertise
 
-- **`start_service_operation` in `supported_workflow_task_commands`.** This
-  opens both SDK guards. Advertise it only when an authored call to any
-  registered operation either runs or fails as a typed failure, and never
-  loops on a 501. That needs slices 2 to 4 (every handler kind) and slice 5
-  (caller cancellation, now done). An issued-activity binding then needs a
-  typed failure instead of its 501.
-- **`capabilities.nexus: true`.** This additionally needs the
-  `nexus_contract` manifest, ported with `host_runner_contract` pointing at
-  `scripts/conformance/native-sdk-published-artifacts.sh --scope nexus`. It
-  also needs that script's two authored-caller checks to become execution
-  checks for PHP→PHP, PHP→Python, Python→PHP and Python→Python, with one
-  invocation after cold replay.
+Slice 6 advertises the feature, because an authored call to any registered
+operation now either runs or fails as a typed failure, and never loops on a
+501:
 
-Until then, a worker that sends the command anyway (Python before 2.46.0, or
-a direct protocol client) gets the current behaviour: the four workflow-bound
-kinds and `activity_execution` run, and invocable operations and
-issued-activity bindings answer 501.
+- **`start_service_operation`** in
+  `worker_protocol.server_capabilities.supported_workflow_task_commands`, on
+  cluster info and on every worker-plane answer. This opens the PHP SDK's
+  guard (`service_operations_unavailable`) and Python's
+  (`ServiceOperationsUnavailable`).
+- **`nexus_cooperative_cancellation: true`** and
+  **`nexus_cooperative_cancellation_binding_kinds: ["workflow_run"]`** in the
+  same server capabilities, as the PHP Server's
+  `WorkerProtocol::serverCapabilities` published them
+  (`NexusCooperativeCancellationPolicy::serverSupported`).
+- **`capabilities.nexus: true`**, with the `native_unqualified` entry
+  removed, and **`nexus_contract`** in cluster info: the PHP Server's
+  `NexusContract::manifest`, member for member, except
+  `host_runner_contract`, which names
+  `scripts/conformance/native-sdk-published-artifacts.sh --scope nexus` and
+  its `nexus-result.json`, keeps the PHP-stack runner as `retired_runner`,
+  and lists the native runners. The bundled document is
+  `src/runtime/nexus-contract.v2.json`.
 
 ## Slices, in order
 
@@ -767,19 +779,101 @@ issued-activity bindings answer 501.
      successor.
 
    Tested on every backend in `tests/execution/service_call_cancellation.rs`.
-6. **Contract and flip.**
-   - Advertise `start_service_operation`, and publish `nexus_contract` with
-     `capabilities.nexus: true`.
-   - Advertise `nexus_cooperative_cancellation: true` and
-     `nexus_cooperative_cancellation_binding_kinds: ["workflow_run"]` in the
-     worker protocol's server capabilities, and apply the Server's replay
-     gate (`WorkflowReplayEligibility`) to polls of a run that needs the
-     capability.
-   - Flip the conformance script's authored-caller checks to execution
-     checks, and lift the options slice 1 refuses: `service_call_id`
-     reattach, `target_workflow_*`, `labels`, `memo`, `search_attributes`,
-     `duplicate_start_policy` and external request payloads.
-   - Remove the docs site caution.
+6. **Contract and flip** (done, see "Slice 6" below).
+   - Advertise `start_service_operation` and `nexus_cooperative_cancellation`,
+     and publish `nexus_contract` with `capabilities.nexus: true`.
+   - Apply the Server's replay gate (`WorkflowReplayEligibility`) to polls.
+   - Give issued-activity bindings, invocable carriers and external request
+     payloads typed failures instead of 501.
+   - Lift the options slice 1 refused.
+   - Turn the conformance script's authored-caller checks into execution
+     checks for the four PHP/Python pairs.
+   - The docs site caution is removed after the Native release that ships
+     this.
+
+   Tested on every backend in `tests/execution/nexus_contract.rs`.
+
+## Slice 6: the contract and the flip
+
+### The replay gate
+
+The PHP Server's `WorkflowReplayEligibility::allows` refuses a run with a
+cooperative cancellation request to a worker without cooperative
+cancellation, and, when `NexusCooperativeCancellationPolicy::
+requiresCapabilityForReplay` holds, to one without
+`nexus_cooperative_cancellation`. Native already applied the first clause
+(`task_eligibility`, `definition_routing::replay_eligible`); slice 6 adds the
+second to both, so the workflow task poll, the cross-kind and carried polls,
+the definition-routing peers and the run diagnostics all apply it.
+
+`requiresCapabilityForReplay` holds for a run that holds a request and:
+- recorded a `CooperativeCancellationDelivered` at a service call
+  (`call_kind: service_operation`); or
+- has a `ServiceCallStarted` for a sync call that waits for completion and
+  either has no terminal event at its sequence, or resolved after the
+  request's `CooperativeCancellationRequested` while no delivery is
+  recorded yet.
+
+A worker that registered before the advertisement, or an SDK that does not
+declare the capability, is therefore never offered such a task, so it cannot
+claim it and fail on a delivery it cannot replay.
+
+**Cost.** The check runs only for a workflow task of a run whose row holds
+`cancellation_request_command_id`, and only when the polling worker lacks the
+capability; the capability test is in memory. Then it is one read of the
+run's service-call and cooperative cancellation events
+(`REPLAY_EVENTS_SQL`, on the run index). Every other claim reads nothing
+more.
+
+### Typed failures instead of 501
+
+What Native admits but cannot run is admitted at its boundary, like any
+call, and then fails as a handler failure (`handler_failed`, one attempt)
+with a typed reason. The caller receives `ServiceCallFailed` at the command's
+sequence with that reason as `exception_type`, and resumes at once:
+
+| Reason | When |
+| --- | --- |
+| `invocable_carrier_unavailable` | An `invocable_http` operation. Native has no outbound HTTP client yet (slice 4). |
+| `issued_activity_unavailable` | An `activity_execution` binding that names an `activity_execution_id` or an owning workflow, which nothing runs for a workflow caller. |
+| `external_request_payload_unsupported` | A `request_payload` stored by reference (`{codec, external_payload}`). |
+
+A boundary refusal still wins: a forbidden or throttled call fails with its
+refusal reason instead. A provider `external_storage` reference is refused
+with `422 external_payload_unsupported`, as on every other command payload.
+
+### The options
+
+| Option | Native |
+| --- | --- |
+| `service_call_id` | Reattaches a call (`existingCall` in the target namespace): the caller's own call through the same operation, under the current policy and its own key, is recorded again at this sequence and nothing starts. Another caller's call, or another key, answers `403 service_operation_forbidden`. No call answers `ServiceCallFailed` with `service_call_not_found`, and nothing is written. Without `idempotency_key`, no default key is derived, as in the engine. |
+| `labels`, `memo`, `search_attributes` | A `workflow_run` target's start options, the binding's first (`workflowStartOptions`): the target's `visibility_labels` on its run, instance, `StartAccepted` and `WorkflowStarted`, its memo and its search attributes, validated in the target namespace. A refused memo or search attribute fails the call as `workflow_start_exception`. The client execute path passes them too. |
+| `duplicate_start_policy` | `return_existing_active` starts the binding's instance with `use-existing`, so a running instance is linked (`control_plane.outcome: returned_existing_active`) instead of refused; `reject_duplicate`, the default, fails the call with `instance_already_started`. |
+| `request_payload_reference` | The call's `input_payload_reference`. |
+| `target_workflow_run_id` | Accepted. As in the engine, no handler reads it; the SDKs compare it on replay. |
+
+Not lifted: a request payload stored by reference. The engine re-stores it in
+the target namespace (`ExternalPayloads::externalizeForNamespace`). Native's
+external payload registry is per namespace, so a reference registered by the
+caller cannot be read by the target's workers, and a signal, update or query
+handler needs the bytes inline. Carrying it is a slice of its own; until then
+the call fails with `external_request_payload_unsupported`.
+
+### Conformance
+
+`native-sdk-published-artifacts.sh --scope nexus` reads the worker protocol
+of the image under test. When it lists `start_service_operation`, the scope
+checks `capabilities.nexus`, `nexus_contract` and the Nexus cooperative
+cancellation, then runs one authored call for each caller and service pair:
+PHP→PHP, PHP→Python, Python→PHP and Python→Python. The service is an
+`activity_execution` operation in `billing` whose activity the service
+runtime's worker runs. For each pair the caller's worker is SIGKILLed once the
+call is admitted, the service then runs it, and a fresh caller worker replays
+the run from its history and completes with the service's result. The checks
+are: one `ServiceCallStarted` and one `ServiceCallCompleted` for one call, one
+caller-history row, and exactly one service invocation, counted from the
+service workers' logs. An image that does not list the command is still
+checked for its explicit refusal.
 
 ## Differences from the engine
 
@@ -827,3 +921,9 @@ issued-activity bindings answer 501.
     claim's worker, not the registration incarnation's hash.
 - **Propagated cancel.** The linked workflow's cancel and the call's update
   share one transaction. The engine commits the workflow cancel first.
+- **Typed failures** (slice 6). An invocable carrier operation, an issued
+  activity binding and a request stored by reference fail the authored call
+  at admission. The engine leaves the first two `accepted` until their
+  deadline, and re-stores the third in the target namespace.
+- **An unknown `service_call_id`** records `ServiceCallFailed` with
+  `status: failed` on its surface. The engine's surface has no status there.

@@ -40,9 +40,16 @@ mod build_identity_tests {
     }
 }
 
-/// The caller-history route of outbound service calls, which native serves
-/// without the rest of the Nexus surface (Server #1746).
+/// The caller-history route of outbound service calls, advertised on its own
+/// since before native ran the whole Nexus surface (Server #1746).
 pub(super) const NEXUS_CALLER_HISTORY: &str = "nexus_caller_history";
+
+/// The PHP Server's `NexusContract::manifest` (Server #1746), published at
+/// `nexus_contract` beside `capabilities.nexus`. Its `host_runner_contract`
+/// names the native runner; the PHP-stack runner was retired in Server #1727.
+pub(super) fn nexus_contract() -> Value {
+    serde_json::from_str(include_str!("nexus-contract.v2.json")).expect("valid bundled Nexus contract")
+}
 
 /// PHP's capability map, answered for native. `true` where native serves the
 /// feature; `false` where it does not, including each `*_contract` member
@@ -82,9 +89,12 @@ pub(super) fn capabilities() -> Value {
         "workflow_activity_result_inspection",
         "service_catalog",
         "service_execution",
+        // Server #1746: the whole Nexus surface, as PHP's `nexus` meant it:
+        // authored calls from workflow code (`start_service_operation`), the
+        // client service-call routes and the `nexus_contract` manifest.
+        "nexus",
         // Server #1746: GET /api/workflows/{id}/nexus-operations, the caller
-        // history of a workflow's outbound service calls. `nexus` itself stays
-        // false until native runs authored calls and publishes `nexus_contract`.
+        // history of a workflow's outbound service calls.
         NEXUS_CALLER_HISTORY,
         "workflow_streams",
         // Server #1870: a completion applies `record_side_effect`'s
@@ -135,10 +145,6 @@ pub(super) fn capabilities() -> Value {
         "workflow_update_runtime_contract",
     ];
     let mut map = serde_json::Map::new();
-    // Server #1746: PHP's `nexus` meant the whole Nexus surface, with its
-    // `nexus_contract` manifest and authored caller workflows. Native serves
-    // the client service-call routes, not the authored calls, so it says no.
-    map.insert("nexus".into(), Value::Bool(false));
     for name in served {
         map.insert(name.into(), Value::Bool(true));
     }
@@ -245,7 +251,6 @@ pub(super) fn unqualified() -> Value {
         "discovery.diagnostics_query": "Native serves no include=diagnostics view.",
         "discovery.diagnostics_path": "Native serves no include=diagnostics view.",
         "structural_limits.external_payload_transaction_bytes": "Native reads no DW_V2_LIMIT_EXTERNAL_PAYLOAD_TRANSACTION_BYTES.",
-        "capabilities.nexus": "Native does not advertise start_service_operation, does not run the activity_execution and invocable handler kinds, and publishes no nexus_contract (Server #1746). It serves the client service-call routes, advertised as service_catalog, service_execution and nexus_caller_history.",
         "conformance_manifests": "Native publishes none of PHP's *_contract, platform_conformance_suite, platform_protocol_specs or migration manifests beyond those listed in this document.",
     })
 }
@@ -272,9 +277,10 @@ mod tests {
         assert_eq!(caps.as_object().unwrap().len(), 74);
         assert_eq!(caps[super::super::cancellation_scopes::CAPABILITY], json!(true));
         assert_eq!(caps[super::super::workflow_streams::DIRECTIVES_CAPABILITY], json!(true));
-        // Server #1746: no authored Nexus calls and no nexus_contract, so no
-        // `nexus`; the caller-history route it does serve has its own name.
-        assert_eq!(caps["nexus"], json!(false));
+        // Server #1746: authored Nexus calls and the nexus_contract manifest;
+        // the caller-history route also has its own name.
+        assert_eq!(caps["nexus"], json!(true));
+        assert!(unqualified().get("capabilities.nexus").is_none());
         assert_eq!(caps[NEXUS_CALLER_HISTORY], json!(true));
         assert_eq!(caps[super::super::timeout_cleanup::CAPABILITY], json!({"supported": true, "version": 1}));
         assert_eq!(caps[super::super::task_attention::VISIBILITY_FILTER_CAPABILITY], json!(true));
@@ -294,6 +300,21 @@ mod tests {
         assert_eq!(caps["response_compression"], json!(["gzip", "deflate"]));
         assert_eq!(caps["timer_runtime_contract"], json!(false));
         assert_eq!(caps["principal_attribution_contract"], json!(true));
+    }
+
+    #[test]
+    fn the_nexus_contract_is_the_php_servers_with_the_native_runner() {
+        let contract = nexus_contract();
+        assert_eq!((contract["schema"].clone(), contract["version"].clone(), contract["capability_flag"].clone(),
+            contract["cluster_info_key"].clone()),
+            (json!("durable-workflow.v2.nexus.contract"), json!(2), json!("nexus"), json!("nexus_contract")));
+        let runner = &contract["host_runner_contract"];
+        assert_eq!(runner["runner_path"], "scripts/conformance/native-sdk-published-artifacts.sh");
+        assert_eq!(runner["retired_runner"]["runner_path"], "scripts/conformance/nexus-published-artifacts.sh");
+        // PHP's members, in PHP's order.
+        let keys: Vec<&str> = contract.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys.first(), Some(&"schema"));
+        assert_eq!(keys.len(), 31, "{keys:?}");
     }
 
     #[test]

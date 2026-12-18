@@ -1607,6 +1607,7 @@ async fn cluster(
         "auth_composition_contract": auth_composition,
         "principal_attribution_contract": principal_attribution,
         "service_catalog_read_contract": service_catalog,
+        "nexus_contract": super::cluster_info::nexus_contract(),
         "message_streams_contract": super::message_streams::manifest(),
         "payload_codec": "avro", "qualified_for_php_takeover": false}),
     ))

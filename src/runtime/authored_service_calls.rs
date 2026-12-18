@@ -27,15 +27,28 @@
 //! commits. A binding without an instance takes the command's
 //! `target_workflow_instance_id`. An `activity_execution` binding schedules
 //! its activity in the target namespace (`activities`), whose host run's
-//! close closes the call. Not yet run, refused 501
-//! `rust_capability_not_implemented` before anything is written:
-//! - the invocable carrier handler kind, and an activity binding that names
-//!   an already issued activity;
-//! - an external request payload reference;
-//! - the options `service_call_id`, `target_workflow_run_id`, `labels`,
-//!   `memo`, `search_attributes`, `duplicate_start_policy` and
-//!   `request_payload_reference`;
-//! - a call made in a cancellation scope checkpoint.
+//! close closes the call.
+//!
+//! The command's options run as the engine runs them: `service_call_id`
+//! reattaches the caller's own call (`service_call_not_found` when there is
+//! none), `labels`, `memo`, `search_attributes` and `duplicate_start_policy`
+//! are a `workflow_run` target's start options, `request_payload_reference` is
+//! the call's input reference, and `target_workflow_run_id` is recorded by the
+//! SDK and read by no handler, as in the engine.
+//!
+//! What native admits but cannot run fails the call with a typed failure at
+//! admission (`handler_failed`), so workflow code catches it instead of its
+//! completion being refused:
+//! - `invocable_carrier_unavailable`: an invocable carrier operation
+//!   (`invocable_http`). Native has no outbound HTTP client yet.
+//! - `issued_activity_unavailable`: an activity binding that names an
+//!   already issued activity, which no lane runs for a workflow caller.
+//! - `external_request_payload_unsupported`: a request payload stored by
+//!   reference (`external_payload`), which native does not carry into the
+//!   target namespace yet.
+//!
+//! A call made in a cancellation scope checkpoint is refused 409
+//! `service_operation_not_at_checkpoint` before anything is written.
 //!
 //! Differences from the engine:
 //! - Native records the engine's inline (protocol 1.20) history: the handler
@@ -71,9 +84,17 @@ const OBJECTS: &[&str] = &["labels", "memo", "search_attributes", "metadata"];
 /// (`WorkflowServiceOperationAuthority::options`).
 const PRINCIPAL_FIELDS: &[&str] = &["principal_subject", "principal_method", "principal_roles", "principal_tenant", "principal_claims"];
 
-/// Options a later slice applies.
-const LATER: &[&str] = &["service_call_id", "target_workflow_run_id", "labels", "memo", "search_attributes",
-    "duplicate_start_policy", "request_payload_reference"];
+/// The typed failures of a call native admits but cannot run: the reason and
+/// the message the caller's `ServiceCallFailed` carries.
+const CARRIER_UNAVAILABLE: (&str, &str) = ("invocable_carrier_unavailable",
+    "Native does not send invocable carrier requests (invocable_http): it has no outbound HTTP client yet. Bind the operation to a workflow or an activity type instead.");
+const ISSUED_ACTIVITY_UNAVAILABLE: (&str, &str) = ("issued_activity_unavailable",
+    "Native does not run an activity_execution binding that names an already issued activity (activity_execution_id or an owning workflow): no lane runs it for a workflow caller. Bind the operation to an activity type instead.");
+const EXTERNAL_REQUEST_UNSUPPORTED: (&str, &str) = ("external_request_payload_unsupported",
+    "Native does not carry a request payload stored by reference into the target namespace yet. Send the request inline, below the external payload threshold.");
+
+/// A call by its id in the target namespace (`existingCall`).
+pub(super) const EXPLICIT_CALL_SQL: &str = "SELECT c.*,d.call_deadline_at FROM workflow_service_calls c LEFT JOIN dw_service_call_deadlines d ON d.service_call_id=c.id WHERE c.id=$1 AND c.namespace=$2";
 
 /// Open calls a closing run is the linked target of: a run a call started,
 /// or the host run of an activity a call scheduled.
@@ -103,8 +124,9 @@ fn whole(value: &Value) -> Option<i64> {
 }
 
 /// `WorkflowCommandNormalizer`'s `start_service_operation` rules, then the
-/// worker controller's refusal of caller authority fields, then what native
-/// does not run yet. Nothing is read from the database.
+/// worker controller's refusal of caller authority fields, then the runtime
+/// transport's refusal of a provider `external_storage` reference, as for
+/// every other command payload. Nothing is read from the database.
 pub(crate) fn validate(index: usize, command: &Value) -> Result<()> {
     let mut errors = Vec::new();
     for name in ["endpoint_name", "service_name", "operation_name"] {
@@ -154,11 +176,15 @@ pub(crate) fn validate(index: usize, command: &Value) -> Result<()> {
     if let Some(error) = crate::runtime::laravel_validation::failure_messages(errors) {
         return Err(error);
     }
-    let external = command["request_payload"].get("external_payload").is_some() || command["request_payload"].get("external_storage").is_some();
-    if external || LATER.iter().any(|name| !command[*name].is_null()) {
-        return Err(not_implemented());
+    if command["request_payload"].get("external_storage").is_some() {
+        return Err(crate::runtime::external_transport::provider_reference());
     }
     Ok(())
+}
+
+/// A request payload stored by reference (`external_payload`).
+fn external_request(command: &Value) -> bool {
+    command["request_payload"].get("external_payload").is_some()
 }
 
 /// A resolved caller identity and the command's options.
@@ -169,7 +195,10 @@ struct Authored<'a> {
     target_namespace: String,
     instance: String,
     run: String,
-    blob: String,
+    /// The request as one Avro blob, or none when it is stored by reference.
+    blob: Option<String>,
+    /// The request as the admission event records it.
+    request: Value,
 }
 
 impl Authored<'_> {
@@ -206,7 +235,7 @@ impl Authored<'_> {
             "service_name": trimmed(self.command, "service_name"),
             "operation_name": trimmed(self.command, "operation_name"),
             "service_sdk_language": metadata_string(&surface, "service_sdk_language").or_else(|| metadata_string(metadata, "service_sdk_language")),
-            "request_payload": crate::runtime::external_resolution::stored_envelope(&self.blob).unwrap_or_else(|| json!(self.blob)),
+            "request_payload": self.request.clone(),
             "response_payload": response,
             "payload_codec": "avro",
             "operation_mode": string_from(at(&surface, "operation_mode")).or_else(|| trimmed(self.command, "mode_override")),
@@ -416,8 +445,10 @@ store_methods! {
         codec: std::sync::Arc<tokio::sync::Semaphore>,
         limits: crate::runtime::memo_limits::StructuralLimits,
     ) -> Result<()> {
+        // Caller authority comes from the authenticated worker; a completion
+        // without one has none to admit a call under.
         let Some(principal) = worker else {
-            return Err(not_implemented());
+            return Err(service_operation_forbidden());
         };
         let caller_namespace = DB::optional_string(run, "namespace")?.unwrap_or_else(|| "default".into()).to_lowercase();
         // `authorizeServiceOperationCommands`.
@@ -431,6 +462,12 @@ store_methods! {
         if principal.visible_tenant().is_some_and(|tenant| tenant != target_namespace) {
             return Err(service_operation_forbidden());
         }
+        let external = external_request(command);
+        let blob = if external { None } else { Some(crate::runtime::envelope(command, "request_payload")?) };
+        let request_payload = match &blob {
+            Some(blob) => crate::runtime::external_resolution::stored_envelope(blob).unwrap_or_else(|| json!(blob)),
+            None => command["request_payload"].clone(),
+        };
         let authored = Authored {
             command,
             sequence,
@@ -438,16 +475,20 @@ store_methods! {
             target_namespace,
             instance: DB::string(run, "workflow_instance_id")?,
             run: DB::string(run, "id")?,
-            blob: crate::runtime::envelope(command, "request_payload")?,
+            blob,
+            request: request_payload,
         };
         let caller = Caller::from_principal(principal);
         let mode_override = trimmed(command, "mode_override").map(|mode| mode.to_ascii_lowercase());
+        // `serviceOperationControlPlaneOptions`: a command that names its
+        // call reattaches it, and gets no default key.
+        let explicit = trimmed(command, "service_call_id");
         let execution = Execution {
             caller_namespace: authored.caller_namespace.clone(),
             mode_override: mode_override.clone(),
             // `defaultIdempotencyKey`: the caller run and its sequence.
-            idempotency_key: Some(trimmed(command, "idempotency_key")
-                .unwrap_or_else(|| format!("workflow-service-operation:{}:{}:{sequence}", authored.instance, authored.run))),
+            idempotency_key: trimmed(command, "idempotency_key").or_else(|| explicit.is_none()
+                .then(|| format!("workflow-service-operation:{}:{}:{sequence}", authored.instance, authored.run))),
             caller_instance: Some(authored.instance.clone()),
             caller_run: Some(authored.run.clone()),
             connection: trimmed(command, "connection"),
@@ -484,13 +525,33 @@ store_methods! {
             mode,
         };
         let kind = binding_kind(operation.kind());
+        let ids = [&endpoint.row.id, &service.row.id, &operation.row.id];
+        // `existingCall` and `authorizeWorkflowCall`: a named call is the
+        // caller's own, through the same operation, under the current policy
+        // and under its own key. It is recorded again at this sequence and
+        // nothing starts; a name with no call is `service_call_not_found`.
+        if let Some(id) = explicit {
+            let Some(mut prior) = Self::query(EXPLICIT_CALL_SQL).bind(id.as_str()).bind(request.target_namespace.as_str())
+                .fetch_optional(&mut **tx).await?.map(|row| Self::service_call_row(&row)).transpose()?
+            else {
+                let call = Self::missing_call(&authored, &execution, &names, &id, mode);
+                return Self::record_admission(tx, &authored, &call, false, Value::Null, task, start_turn).await;
+            };
+            let other_key = execution.idempotency_key.as_ref()
+                .is_some_and(|key| prior.idempotency_key.as_ref().is_some_and(|own| own != key));
+            if other_key || !replay_owner(&prior, &execution, ids) || !request.base_decision().allowed() {
+                return Err(service_operation_forbidden());
+            }
+            Self::reconcile_service_call(tx, &mut prior).await?;
+            return Self::record_admission(tx, &authored, &prior, false, Value::Null, task, start_turn).await;
+        }
         // `authorizeServiceOperationReplays`: a key names one call, which
         // only its own caller run may reuse, under the current policy.
         let key = execution.idempotency_key.clone().expect("a key");
         if let Some(mut prior) = Self::keyed_service_call(&mut **tx, &request.target_namespace,
             [&endpoint.row.name, &service.row.name, &operation.row.name], &key).await?
         {
-            if !replay_owner(&prior, &execution, [&endpoint.row.id, &service.row.id, &operation.row.id]) || !request.base_decision().allowed() {
+            if !replay_owner(&prior, &execution, ids) || !request.base_decision().allowed() {
                 return Err(service_operation_forbidden());
             }
             Self::reconcile_service_call(tx, &mut prior).await?;
@@ -500,14 +561,24 @@ store_methods! {
             return Err(invalid("deadline_policy", message));
         }
         let activity = super::activities::runs(kind, &operation);
-        if !super::handlers::workflow_bound(kind) && !activity {
+        // What native admits but cannot run fails as a typed failure.
+        let unavailable = if external {
+            Some(EXTERNAL_REQUEST_UNSUPPORTED)
+        } else if kind == Some("invocable_carrier_request") {
+            Some(CARRIER_UNAVAILABLE)
+        } else if kind == Some("activity_execution") && !activity {
+            Some(ISSUED_ACTIVITY_UNAVAILABLE)
+        } else if !super::handlers::workflow_bound(kind) && !activity {
             return Err(not_implemented());
-        }
+        } else {
+            None
+        };
         // An authored call's concurrency lease lives until it expires, as an
         // async call's does.
         let (decision, _lease) = Self::admission_decision(&mut **tx, &request).await?;
         let mut call = self.admission_row(&request, &execution, kind, &decision);
         call.payload_codec = Some("avro".into());
+        call.input_reference = trimmed(command, "request_payload_reference");
         call.metadata = merge_metadata(&Self::caller_metadata(&authored), &call.metadata);
         Self::insert_service_call(&mut **tx, &call).await?;
         let mut handler = Value::Null;
@@ -519,14 +590,18 @@ store_methods! {
                 // caller's completion.
                 let target_instance = trimmed(command, "target_workflow_instance_id");
                 let business_key = trimmed(command, "business_key");
-                let input = super::handlers::HandlerInput { blob: Some(&authored.blob), target_instance: target_instance.as_deref(),
+                let duplicate_start_policy = trimmed(command, "duplicate_start_policy");
+                let document = |name: &str| Some(&command[name]).filter(|value| value.is_object() || value.is_array());
+                let input = super::handlers::HandlerInput { blob: authored.blob.as_deref(), target_instance: target_instance.as_deref(),
                     business_key: business_key.as_deref(), queue: execution.queue.as_deref(),
-                    connection: execution.connection.as_deref(), codec, limits, attempt: 1, max: 1 };
+                    connection: execution.connection.as_deref(), labels: document("labels"), memo: document("memo"),
+                    search_attributes: document("search_attributes"), duplicate_start_policy: duplicate_start_policy.as_deref(),
+                    codec, limits, attempt: 1, max: 1 };
                 let attempted = crate::runtime::store::now();
-                handler = if activity {
-                    self.schedule_activity(tx, &mut call, &operation, &input).await?
-                } else {
-                    self.run_workflow_handler(tx, &mut call, &operation, &input).await?
+                handler = match unavailable {
+                    Some((reason, message)) => Self::handler_failure(&mut **tx, &mut call, reason, message, 1, 1).await?,
+                    None if activity => self.schedule_activity(tx, &mut call, &operation, &input).await?,
+                    None => self.run_workflow_handler(tx, &mut call, &operation, &input).await?,
                 };
                 // A deferred handler's attempt is recorded when it runs.
                 if at(&call.metadata, super::handlers::DISPATCH).is_null() {
@@ -591,9 +666,35 @@ store_methods! {
             principal_tenant: caller.tenant.clone(),
             principal_claims: if values(&caller.claims).is_empty() { Value::Null } else { caller.claims.clone() },
             failure_message: Some(message),
+            input_reference: trimmed(authored.command, "request_payload_reference"),
             failed_at: Some(now),
             created_at: Some(now),
             updated_at: Some(now),
+            ..Call::default()
+        }
+    }
+
+    /// The control plane's answer for a `service_call_id` that names no call
+    /// in the target namespace: not accepted, `service_call_not_found`, and
+    /// nothing written. Only the caller's history records it.
+    fn missing_call(authored: &Authored<'_>, execution: &Execution, names: &[String; 3], id: &str, mode: &str) -> Call {
+        let message = format!("Service call [{id}] was not found.");
+        Call {
+            id: id.to_owned(),
+            namespace: Some(authored.target_namespace.clone()),
+            endpoint_name: names[0].to_lowercase(),
+            service_name: names[1].to_lowercase(),
+            operation_name: names[2].to_lowercase(),
+            caller_namespace: Some(authored.caller_namespace.clone()),
+            caller_instance: execution.caller_instance.clone(),
+            caller_run: execution.caller_run.clone(),
+            target_namespace: Some(authored.target_namespace.clone()),
+            status: "failed".into(),
+            operation_mode: mode.into(),
+            payload_codec: Some("avro".into()),
+            outcome_reason: Some("service_call_not_found".into()),
+            outcome_message: Some(message.clone()),
+            failure_message: Some(message),
             ..Call::default()
         }
     }
@@ -693,7 +794,9 @@ mod tests {
 
     #[test]
     fn mysql_converts_the_authored_call_statements() {
-        for (sql, positions) in [(LINKED_CALLS_SQL, 1), (ADMISSIONS_SQL, 1), (OPEN_CALLER_SQL, 1), (KEYED_CALL_SQL, 5)] {
+        for (sql, positions) in [(LINKED_CALLS_SQL, 1), (ADMISSIONS_SQL, 1), (OPEN_CALLER_SQL, 1), (KEYED_CALL_SQL, 5),
+            (EXPLICIT_CALL_SQL, 2)]
+        {
             assert_eq!(sqlx::MySql::statement(sql).matches('?').count(), positions, "{sql}");
         }
     }
@@ -720,8 +823,24 @@ mod tests {
         assert_eq!(refused(json!({"operation_name": " ", "labels": "x"})).1, ["commands.3.operation_name", "commands.3.labels"]);
         assert_eq!(refused(json!({"request_payload": null})).1, ["commands.3.request_payload"]);
         assert_eq!(refused(json!({"principal_roles": ["admin"]})).1, ["commands.3.principal_roles"]);
-        assert_eq!(refused(json!({"memo": {"a": 1}})), (StatusCode::NOT_IMPLEMENTED, vec!["rust_capability_not_implemented".to_owned()]));
-        assert_eq!(refused(json!({"request_payload": {"codec": "avro", "external_payload": {}}})).0, StatusCode::NOT_IMPLEMENTED);
+        // Server #1746: every engine option runs, and a request stored by
+        // reference fails the call as a typed failure at admission.
+        for options in [json!({"memo": {"a": 1}}), json!({"labels": ["a"], "search_attributes": {"region": "eu"}}),
+            json!({"service_call_id": "01JCALL", "target_workflow_run_id": "01JRUN", "duplicate_start_policy": "return_existing_active",
+                "request_payload_reference": "s3://request"}),
+            json!({"request_payload": {"codec": "avro", "external_payload": {}}})]
+        {
+            let mut changed = command.clone();
+            for (key, value) in options.as_object().unwrap() {
+                changed[key] = value.clone();
+            }
+            assert!(validate(0, &changed).is_ok(), "{options}");
+            assert_eq!(external_request(&changed), options.get("request_payload").is_some(), "{options}");
+        }
+        // A provider reference is refused as on every other command payload.
+        let mut provider = command.clone();
+        provider["request_payload"] = json!({"codec": "avro", "external_storage": {"uri": "s3://bucket/key"}});
+        assert!(matches!(validate(0, &provider), Err(RuntimeError::Protocol { status: StatusCode::UNPROCESSABLE_ENTITY, .. })));
     }
 
     #[test]

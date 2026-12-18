@@ -32,8 +32,8 @@
 //! A binding that names an `activity_execution_id` or an owning workflow
 //! refers to an activity that is already issued, which the engine records
 //! and nothing runs. The client path records it as before; the authored path
-//! refuses it with 501 before anything is written, since its caller would
-//! wait for nothing.
+//! fails the call at admission with the typed failure
+//! `issued_activity_unavailable`, since its caller would wait for nothing.
 use super::*;
 use crate::runtime::transaction::Transaction;
 

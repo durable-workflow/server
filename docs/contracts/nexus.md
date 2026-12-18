@@ -17,28 +17,38 @@ underlying contract remains authoritative for shape evolution.
 
 ## Native Server status
 
-The native Server does not publish `nexus_contract` yet, and it does not yet
-run every handler kind or advertise service calls written in workflow code
-(Server #1746). Its `GET /api/cluster/info` therefore reports
-`capabilities.nexus: false` and explains why in
-`native_unqualified["capabilities.nexus"]`. The parts it does serve have their
-own capability names:
+**Shipped** (Server #1746). The native Server runs the whole Nexus surface:
+service calls written in workflow code, the client service-call routes and
+the caller history. Its `GET /api/cluster/info` reports `capabilities.nexus:
+true` and publishes `nexus_contract`, and its worker protocol lists
+`start_service_operation` in
+`worker_protocol.server_capabilities.supported_workflow_task_commands`, with
+`nexus_cooperative_cancellation: true` and
+`nexus_cooperative_cancellation_binding_kinds: ["workflow_run"]`. The parts
+also keep their own capability names:
 
 | Capability | Surface |
 |---|---|
 | `service_catalog` | Endpoint, service and operation registration and catalog reads. |
-| `service_execution` | Client execute, describe and cancel of a service call, with admission, idempotent replay and deadline expiry. The workflow-bound handler kinds run in the target namespace: `start_workflow` starts the bound run, `signal_workflow` completes when its signal is accepted, `update_workflow` closes with the update's result or failure (a sync call waits up to `wait_timeout_seconds` for it), and `query_workflow` completes with the query's answer. A binding without an instance takes the request's `target_workflow_instance_id`. A missing or closed target fails the call with a typed failure, such as `instance_not_found`, `run_not_active` or `unknown_update`. An `activity_execution` call schedules its activity in the target namespace, as a standalone activity on the binding's task queue, with the request's arguments and the binding's retry policy and timeouts. Any activity worker there runs it. The call stays `accepted` while the activity runs. The activity's result completes the call. A failure after its last retry, or a timeout, fails the call with a typed failure: the failure's `exception_type`, else its `exception_class`. A binding that names an already issued activity (an `activity_execution_id` or an owning workflow) is only recorded. An `invocable_http` call stays `accepted` with its stamped carrier request id. A cancel of a call whose `cancellation_policy` sets `propagate_to_linked_workflow` first cancels the linked workflow's current run in the target namespace, and records the result on the call as `metadata.linked_cancel`. An open `start_workflow` call follows its target's continue-as-new to the successor run, which then closes it. |
+| `service_execution` | Client execute, describe and cancel of a service call, with admission, idempotent replay and deadline expiry. The workflow-bound handler kinds run in the target namespace: `start_workflow` starts the bound run, with the request's `labels`, `memo`, `search_attributes` and `duplicate_start_policy`; `signal_workflow` completes when its signal is accepted; `update_workflow` closes with the update's result or failure (a sync call waits up to `wait_timeout_seconds` for it); and `query_workflow` completes with the query's answer. A binding without an instance takes the request's `target_workflow_instance_id`. A missing or closed target fails the call with a typed failure, such as `instance_not_found`, `run_not_active` or `unknown_update`. An `activity_execution` call schedules its activity in the target namespace, as a standalone activity on the binding's task queue, with the request's arguments and the binding's retry policy and timeouts. Any activity worker there runs it. The call stays `accepted` while the activity runs. The activity's result completes the call. A failure after its last retry, or a timeout, fails the call with a typed failure: the failure's `exception_type`, else its `exception_class`. A binding that names an already issued activity (an `activity_execution_id` or an owning workflow) is only recorded. An `invocable_http` call stays `accepted` with its stamped carrier request id. A cancel of a call whose `cancellation_policy` sets `propagate_to_linked_workflow` first cancels the linked workflow's current run in the target namespace, and records the result on the call as `metadata.linked_cancel`. An open `start_workflow` call follows its target's continue-as-new to the successor run, which then closes it. |
 | `nexus_caller_history` | `GET /api/workflows/{workflowId}/nexus-operations` and its per-run form. |
-| None (not advertised) | The `start_service_operation` workflow task command for the same four workflow-bound handler kinds and `activity_execution`. The call is admitted at the target operation's boundary, and the caller receives `ServiceCallStarted` and then `ServiceCallCompleted`, `ServiceCallFailed` or `ServiceCallCancelled` at the command's sequence. A signal's call, and any call that fails at admission, records its terminal event in the caller's turn instead. A query runs after the caller's turn commits. An activity's call closes when the activity does. Deadline expiry and an operator's cancel of the call reach the caller. A cooperative cancellation request (`POST /api/workflows/{workflowId}/request-cancellation`) for a caller waiting on a sync call is accepted only when that call started its target as a new run under a policy that allows cancel and propagates it, and the caller's and target's workers can take it; otherwise it answers `409 nexus_cooperative_cancellation_not_supported`, or `503 nexus_cooperative_cancellation_temporarily_unavailable` while no target worker is registered, naming what is unavailable. The caller's delivery at the call (`call_kind: service_operation`, from a claim with the `nexus_cooperative_cancellation` capability) asks the target to cancel under the caller's root request and budget, and answers `cancellation_waiting_for_service_operation` with the claim released until the call closes. A call cannot be a cancellation-scope member. The invocable handler kind, an activity binding that names an already issued activity, the `service_call_id`, `target_workflow_run_id`, `labels`, `memo`, `search_attributes`, `duplicate_start_policy` and `request_payload_reference` options, and external request payloads answer 501 before anything is written. |
+| `nexus` | The `start_service_operation` workflow task command, for every handler kind. The call is admitted at the target operation's boundary, and the caller receives `ServiceCallStarted` and then `ServiceCallCompleted`, `ServiceCallFailed` or `ServiceCallCancelled` at the command's sequence. A signal's call, and any call that fails at admission, records its terminal event in the caller's turn instead. A query runs after the caller's turn commits. An activity's call closes when the activity does. Deadline expiry and an operator's cancel of the call reach the caller. Every command option runs: `service_call_id` reattaches the caller's own call (`service_call_not_found` when there is none), `labels`, `memo`, `search_attributes` and `duplicate_start_policy` are a started workflow's start options, and `request_payload_reference` is the call's input reference. A cooperative cancellation request (`POST /api/workflows/{workflowId}/request-cancellation`) for a caller waiting on a sync call is accepted only when that call started its target as a new run under a policy that allows cancel and propagates it, and the caller's and target's workers can take it; otherwise it answers `409 nexus_cooperative_cancellation_not_supported`, or `503 nexus_cooperative_cancellation_temporarily_unavailable` while no target worker is registered, naming what is unavailable. The caller's delivery at the call (`call_kind: service_operation`, from a claim with the `nexus_cooperative_cancellation` capability) asks the target to cancel under the caller's root request and budget, and answers `cancellation_waiting_for_service_operation` with the claim released until the call closes. While such a request is open, or after it was delivered at a call, the caller's workflow tasks go only to workers that declare `nexus_cooperative_cancellation` (`WorkflowReplayEligibility`). A call cannot be a cancellation-scope member. |
 
-A workflow worker learns whether it can send `start_service_operation` from
-`worker_protocol.server_capabilities.supported_workflow_task_commands`, which
-does not list it on native yet. Native adds it, with the
-`nexus_cooperative_cancellation` server capability, in the final slice; the
-slices are in
+What Native admits but cannot run fails the authored call at admission with
+a typed failure, so workflow code catches it (`ServiceOperationFailed` in
+PHP, `NexusOperationFailed` in Python) instead of its completion being
+refused:
+
+| `exception_type` | When |
+|---|---|
+| `invocable_carrier_unavailable` | The operation is an invocable carrier (`invocable_http`). Native has no outbound HTTP client yet: running carriers needs one with the carrier contract's timeouts and an egress guard, and is a separate, security-reviewed change. Native does not publish `invocable_carrier_contract`. Bind the operation to a workflow or an activity type instead. |
+| `issued_activity_unavailable` | The `activity_execution` binding names an already issued activity (`activity_execution_id`, or an owning workflow), which no lane runs for a workflow caller. |
+| `external_request_payload_unsupported` | The request payload is stored by reference (`{codec, external_payload}`). Native does not yet carry it into the target namespace; send the request inline. |
+
+The slices that built this are in
 `docs/design/native-authored-service-calls.md`. The rest of this document
-describes the published PHP 2.x Server's contract, which native's
-`nexus: true` will mean once it publishes the manifest.
+describes the contract the published PHP 2.x Server defined, which native's
+`nexus: true` now means.
 
 ## Machine-readable contract
 
@@ -73,17 +83,18 @@ The authoritative machine-readable contract is published from
   `scenario_evidence_requirements`, and `coverage_gate` — the
   published-artifact conformance cells and pass evidence a host runner
   must exercise before Nexus can count as passing product evidence.
-- `host_runner_contract` — the source-free handoff at
-  `scripts/conformance/nexus-published-artifacts.sh`, which started the PHP
-  2.x Server stack and was retired with it in Server #1727. On native,
-  `scripts/conformance/native-sdk-published-artifacts.sh --scope nexus`
-  drives the service-call surface through the published PHP and Python
-  SDK clients and checks native's current refusals. Native does not publish
-  `nexus_contract` or run authored caller workflows yet, so it reports
-  `capabilities.nexus: false` (Server #1746). If a host reaches
-  this handoff but leaves required cells uncovered, the handoff records
-  focused `not_covered` findings with `runnerBlocked=false` rather than
-  another runner-blocked ledger row.
+- `host_runner_contract` — on native,
+  `scripts/conformance/native-sdk-published-artifacts.sh --scope nexus
+  --result-dir <result-dir>`, which writes `nexus-result.json`. It drives the
+  service-call surface through the published PHP and Python SDK clients and
+  the CLI, and runs authored caller workflows for PHP→PHP, PHP→Python,
+  Python→PHP and Python→Python, each invoking its service exactly once across
+  a SIGKILL and cold replay of the caller's worker. `retired_runner` names
+  the PHP-stack handoff at `scripts/conformance/nexus-published-artifacts.sh`,
+  retired in Server #1727, and `native_runners` lists the native runners. If
+  a host reaches this handoff but leaves required cells uncovered, the
+  handoff records focused `not_covered` findings with `runnerBlocked=false`
+  rather than another runner-blocked ledger row.
 - `result_gate` and `finding_policy` — the pass requirements and
   root-cause routing for failures, unsupported cells, and coverage gaps.
   The gate rejects `pass` when any required artifact version is missing,

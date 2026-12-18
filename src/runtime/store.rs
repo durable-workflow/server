@@ -960,7 +960,7 @@ where
             &body,
             &self.namespace,
             StartMetadata {
-                memo: Some(&memo), search_attributes: search_attributes.as_ref(), instance_id: None,
+                memo: Some(&memo), search_attributes: search_attributes.as_ref(), instance_id: None, labels: None,
             },
             arguments.as_deref(),
             context.as_ref(),
@@ -992,7 +992,7 @@ where
         stale_after: i64,
     ) -> Result<Value> {
         let request = super::start_request::validate(body)?;
-        let StartMetadata { memo, search_attributes, instance_id } = metadata;
+        let StartMetadata { memo, search_attributes, instance_id, labels } = metadata;
         // PHP names an instance the request leaves unnamed.
         let workflow_id = request.workflow_id.clone().or_else(|| instance_id.map(str::to_owned)).unwrap_or_else(id);
         let workflow_id = workflow_id.as_str();
@@ -1016,7 +1016,8 @@ where
             }
             return Self::start_existing(tx, &existing, &request, workflow_id, namespace, &arguments, context).await;
         }
-        Self::seed_run_in(tx, body, &request, workflow_id, namespace, memo, search_attributes, &arguments, context, None, stale_after, None).await
+        Self::seed_run_in(tx, body, &request, workflow_id, namespace, memo, search_attributes, &arguments, context, None, stale_after, None, labels)
+            .await
     }
 
     /// A new run of `request`: its first run on a new instance, or, with
@@ -1040,6 +1041,7 @@ where
         proposed_run_id: Option<&str>,
         stale_after: i64,
         successor: Option<i64>,
+        labels: Option<&Value>,
     ) -> Result<Value> {
         let workflow_type = request.workflow_type.as_str();
         let queue = request.task_queue.as_str();
@@ -1083,11 +1085,12 @@ where
             .unwrap_or(Value::Null);
         let run_number = successor.unwrap_or(1);
         if successor.is_none() {
-            Self::query("INSERT INTO workflow_instances(id,workflow_type,workflow_class,current_run_id,run_count,execution_timeout_seconds,created_at,updated_at,started_at,namespace,memo,business_key) VALUES ($1,$2,$3,$4,1,NULLIF($5,0),$6,$7,$8,$9,$10,$11)")
+            Self::query("INSERT INTO workflow_instances(id,workflow_type,workflow_class,current_run_id,run_count,execution_timeout_seconds,created_at,updated_at,started_at,namespace,memo,business_key,visibility_labels) VALUES ($1,$2,$3,$4,1,NULLIF($5,0),$6,$7,$8,$9,$10,$11,$12)")
                 // Timeouts are at least one second; zero binds "no timeout".
                 .bind(workflow_id).bind(workflow_type).bind(workflow_type).bind(&run_id).bind(execution_timeout.unwrap_or(0))
                 .bind(DB::bind_time(started_at)).bind(DB::bind_time(started_at)).bind(DB::bind_time(started_at)).bind(namespace)
-                .bind(DB::optional_document(&authored_memo)).bind(request.business_key.as_deref()).execute(&mut **tx).await?;
+                .bind(DB::optional_document(&authored_memo)).bind(request.business_key.as_deref())
+                .bind(DB::optional_document(labels.unwrap_or(&Value::Null))).execute(&mut **tx).await?;
         } else {
             Self::query("UPDATE workflow_instances SET current_run_id=$1,run_count=$2,execution_timeout_seconds=NULLIF($3,0),updated_at=$4,started_at=$5,memo=$6,business_key=$7 WHERE id=$8")
                 .bind(&run_id).bind(run_number).bind(execution_timeout.unwrap_or(0)).bind(DB::bind_time(started_at))
@@ -1095,12 +1098,13 @@ where
                 .bind(workflow_id).execute(&mut **tx).await?;
         }
         // PHP records the start as the run's first progress.
-        Self::query("INSERT INTO workflow_runs(id,workflow_instance_id,workflow_type,workflow_class,run_number,status,payload_codec,arguments,queue,run_timeout_seconds,execution_deadline_at,run_deadline_at,started_at,created_at,updated_at,namespace,last_progress_at,business_key,priority,fairness_key,fairness_weight,compatibility) VALUES ($1,$2,$3,$4,$5,'pending','avro',$6,$7,NULLIF($8,0),$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)")
+        Self::query("INSERT INTO workflow_runs(id,workflow_instance_id,workflow_type,workflow_class,run_number,status,payload_codec,arguments,queue,run_timeout_seconds,execution_deadline_at,run_deadline_at,started_at,created_at,updated_at,namespace,last_progress_at,business_key,priority,fairness_key,fairness_weight,compatibility,visibility_labels) VALUES ($1,$2,$3,$4,$5,'pending','avro',$6,$7,NULLIF($8,0),$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)")
             .bind(&run_id).bind(workflow_id).bind(workflow_type).bind(workflow_type).bind(run_number).bind(arguments)
             .bind(queue).bind(run_timeout.unwrap_or(0)).bind(DB::optional_time(execution_deadline)).bind(DB::optional_time(run_deadline))
             .bind(DB::bind_time(started_at)).bind(DB::bind_time(started_at)).bind(DB::bind_time(started_at)).bind(namespace)
             .bind(DB::bind_time(started_at)).bind(request.business_key.as_deref()).bind(request.priority)
-            .bind(request.fairness_key.as_deref()).bind(request.fairness_weight).bind(pin.as_deref()).execute(&mut **tx).await?;
+            .bind(request.fairness_key.as_deref()).bind(request.fairness_weight).bind(pin.as_deref())
+            .bind(DB::optional_document(labels.unwrap_or(&Value::Null))).execute(&mut **tx).await?;
         if let Some(memo) = memo {
             for (key, value) in memo {
                 Self::query(DB::MEMO_INITIAL_INSERT)
@@ -1134,7 +1138,7 @@ where
             "memo":authored_memo});
         let mut accepted = identity.clone();
         accepted["business_key"] = json!(request.business_key);
-        accepted["visibility_labels"] = Value::Null;
+        accepted["visibility_labels"] = labels.cloned().unwrap_or(Value::Null);
         // The values as the request named them, nulls included.
         let authored_attributes = search_attributes.map(|attributes| Value::Object(attributes.authored.clone())).unwrap_or(Value::Null);
         accepted["search_attributes"] = authored_attributes.clone();
@@ -1166,6 +1170,7 @@ where
         }
         started["compatibility"] = json!(pin);
         started["search_attributes"] = authored_attributes;
+        started["visibility_labels"] = labels.cloned().unwrap_or(Value::Null);
         // PHP filters null fields out of the started payload, then adds the
         // declared contract.
         if let Some(fields) = started.as_object_mut() {
@@ -3985,6 +3990,21 @@ where
                     ) || DB::string(worker, "status")? != "active"
                         || DB::instant(worker, "last_heartbeat_at")?
                             <= now() - chrono::Duration::seconds(60)))
+        {
+            return Ok(None);
+        }
+        // `WorkflowReplayEligibility::allows` (Server #1746): a caller whose
+        // cancellation request reaches an open sync service call, or was
+        // delivered at one, replays only on a worker with the Nexus
+        // capability. A capable worker, and a run without a request, read
+        // nothing more.
+        if cancellation.is_some()
+            && kind == "workflow"
+            && !super::service_calls::cancellation::supports(
+                &DB::optional_document_row(worker, "capabilities")?.unwrap_or(Value::Null),
+                protocol_version,
+            )
+            && Self::nexus_capability_required_for_replay(connection, run).await?
         {
             return Ok(None);
         }
@@ -8857,6 +8877,15 @@ fn capabilities_template() -> Value {
         .expect("commands")
         .push(json!(super::cancellation_scopes::REQUEST_COMMAND));
     value[super::cancellation_scopes::CAPABILITY] = super::cancellation_scopes::capability();
+    // Server #1746: workflow code calls a service in another namespace, and
+    // a caller's cooperative cancellation reaches the run its call started,
+    // as the PHP Server's `WorkerProtocol::serverCapabilities` advertised.
+    value["supported_workflow_task_commands"]
+        .as_array_mut()
+        .expect("commands")
+        .push(json!(super::service_calls::authored::COMMAND));
+    value[super::service_calls::cancellation::NEXUS_CAPABILITY] = json!(true);
+    value[super::service_calls::cancellation::BINDING_KINDS_CAPABILITY] = json!(super::service_calls::cancellation::BINDING_KINDS);
     value["typed_search_attributes"] = json!({"supported":true,
         "minimum_worker_protocol_version":super::search_attribute_upserts::MINIMUM_PROTOCOL_VERSION,
         "worker_capability":super::search_attribute_upserts::CAPABILITY,
@@ -8895,6 +8924,9 @@ pub(super) struct StartMetadata<'a> {
     /// when the request names none. It is bounded by the 191-character
     /// column, not the request's 128-character `workflow_id` rule.
     pub(super) instance_id: Option<&'a str>,
+    /// Visibility labels the start records on the run and instance: a
+    /// service call's `labels` (Server #1746). The start route sends none.
+    pub(super) labels: Option<&'a Value>,
 }
 
 #[cfg(test)]
