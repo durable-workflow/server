@@ -9021,6 +9021,8 @@ fn capabilities_template() -> Value {
         "condition_wait_occurrence_deadline": true,
         "workflow_task_completion_activity_poll": true, "activity_completion_workflow_poll": true, "workflow_task_completion_workflow_poll": true});
     value[super::children::CAPABILITY_EXPLICIT_ID] = json!(true);
+    // Server #1808: the two-member selection pairs, beyond activity/timer.
+    value["selection_member_pairs"] = super::selections::capability();
     value[super::activity_deliveries::CAPABILITY] = super::activity_deliveries::capability();
     value[super::wait_timeouts::CONDITION_INPUT_ORDER_FIELD] = json!(super::wait_timeouts::DURABLE_RECEIPT_ORDER);
     value[super::wait_timeouts::UPDATE_CONDITION_SETTLEMENT] = json!(true);

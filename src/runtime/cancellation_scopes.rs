@@ -53,7 +53,7 @@ pub(super) fn capability() -> Value {
     json!({"supported": true, "version": 1, "minimum_protocol_version": "1.20", "worker_capability": "cooperative_cancellation",
         "request_command": REQUEST_COMMAND, "routes": ["open", "checkpoint", "prepare", "deliver"],
         "member_kinds": member_kinds(), "refused_member_kinds": refused_member_kinds(), "delivery_call_kinds": DELIVERY_CALL_KINDS,
-        "activity_cancellation_policies": ["try_cancel", "wait_cancellation_completed"],
+        "activity_cancellation_policies": ["try_cancel", "wait_cancellation_completed", "abandon"],
         "child_cancellation_policies": ["try_cancel", "wait_cancellation_completed", "abandon"],
         "child_request_context": "durable-workflow.cancellation-context/v1", "competing_roots": "conflict_recorded"})
 }
@@ -1488,6 +1488,20 @@ fn timer_receipt(events: &[Event], run: &RunFacts, reference: &Reference, termin
     Ok(())
 }
 
+/// `ScopedActivityDeliveryPolicy`'s abandon rule (Server #1808): a remote
+/// activity with its own finite schedule-to-close deadline, which no scope
+/// fence ever reached. A group or selection cancellation is its outcome.
+fn abandon_member(events: &[Event], scheduled: &Event, execution: &str) -> Result<()> {
+    let local = scheduled.payload["local_activity"] == true || scheduled.payload["execution_mode"] == "local";
+    let deadline = scheduled.payload["activity"]["schedule_to_close_deadline_at"].as_str().filter(|deadline| !deadline.is_empty());
+    let fenced = events.iter().any(|event| event.kind == "ActivityCancelled" && event.payload["activity_execution_id"] == execution
+        && event.payload.get("cancellation_scope").is_some());
+    if local || deadline.is_none() || fenced {
+        return Err(no("cancellation_scope_activity_abandon_not_supported"));
+    }
+    Ok(())
+}
+
 /// The activity receipt fields of a fenced activity.
 fn fenced_activity(event: &Event, context: &Value) -> Value {
     let snapshot = &event.payload["cancellation_scope"];
@@ -1521,12 +1535,14 @@ fn receipts(events: &[Event], reference: &Reference, delivery: &Event) -> Result
     for member in &reference.activity_members {
         let execution = &member["activity_execution_id"];
         let scheduled = prefix.iter().find(|event| event.kind == "ActivityScheduled" && &event.payload["activity_execution_id"] == execution);
-        let cancelled = prefix.iter().find(|event| event.kind == "ActivityCancelled" && &event.payload["activity_execution_id"] == execution);
+        let abandoned = scheduled.is_some_and(|scheduled| scheduled.payload["activity"]["cancellation_policy"] == "abandon");
+        // An abandoned member is never fenced; a group's cancellation of it
+        // is its own outcome, not this delivery's receipt.
+        let cancelled = prefix.iter().find(|event| !abandoned && event.kind == "ActivityCancelled"
+            && &event.payload["activity_execution_id"] == execution);
         let mut receipt = match cancelled {
             Some(cancelled) => fenced_activity(cancelled, &reference.context),
-            None => json!({"fenced": false,
-                "abandoned": scheduled.is_some_and(|scheduled| scheduled.payload["activity"]["cancellation_policy"] == "abandon"),
-                "waiting_for_stop": false, "history_event_id": null}),
+            None => json!({"fenced": false, "abandoned": abandoned, "waiting_for_stop": false, "history_event_id": null}),
         };
         receipt["sequence"] = member["sequence"].clone();
         receipt["activity_execution_id"] = execution.clone();
@@ -1604,8 +1620,9 @@ fn child_base(run_id: &str, reference: &Reference, member: &Value) -> Value {
 }
 
 /// The `cancellation-context/v1` a scoped child receives as its parent's
-/// request (a Native divergence: the engine sends v2 with the scope
-/// origin). Its root is the scope's root, its lineage the scope lineage's
+/// request. The engine sends v2 with the scope origin; Native keeps v1 on
+/// purpose, because a child's history may be replayed by an SDK that reads
+/// only v1 (Server #1808). Its root is the scope's root, its lineage the scope lineage's
 /// first entry for each run, and its deadline the earlier of the scope's
 /// and the preparation's authority.
 fn child_parent_context(origin: &Value, authority_deadline_at: &str) -> Value {
@@ -2452,7 +2469,9 @@ store_methods! {
             let policy = scheduled.payload["activity"].get("cancellation_policy").cloned().unwrap_or(json!("try_cancel"));
             let policy = policy.as_str().filter(|policy| matches!(*policy, "try_cancel" | "wait_cancellation_completed" | "abandon")).ok_or_else(invalid)?;
             if policy == "abandon" {
-                return Err(no("cancellation_scope_activity_abandon_not_supported"));
+                // Server #1808: an abandoned member is ready without a fence.
+                abandon_member(events, scheduled, execution)?;
+                continue;
             }
             let cancelled = events.iter().find(|event| event.kind == "ActivityCancelled" && event.payload["activity_execution_id"] == execution);
             if cancelled.is_none() && activity_resolved(events, facts, execution) {
@@ -2772,7 +2791,10 @@ store_methods! {
         let policy = scheduled.and_then(|event| event.payload["activity"]["cancellation_policy"].as_str()).unwrap_or("try_cancel").to_owned();
         let unfenced = json!({"fenced": false, "abandoned": false, "waiting_for_stop": false, "history_event_id": null});
         if policy == "abandon" {
-            return Err(no("cancellation_scope_activity_abandon_not_supported"));
+            // Server #1808: the activity keeps running to its own finite
+            // schedule-to-close deadline. Nothing is fenced or written.
+            abandon_member(&events, scheduled.ok_or_else(|| no("cancellation_scope_activity_history_invalid"))?, execution_id)?;
+            return Ok(json!({"fenced": false, "abandoned": true, "waiting_for_stop": false, "history_event_id": null}));
         }
         if matches!(status.as_str(), "completed" | "failed") {
             if !activity_resolved(&events, &facts, execution_id) {
@@ -3095,14 +3117,6 @@ store_methods! {
             let scopes = scopes(&events, &run_id)?;
             let next = Self::authored_sequence(tx, &run_id).await? + 1;
             reason = request_refusal(&scopes, &requests, next);
-        }
-        // Server #1800: scope delivery cannot abandon an activity, so a
-        // scoped one is refused before it exists, not when it is delivered.
-        if reason.is_none() && commands.iter().any(|command| {
-            command["type"] == "schedule_activity" && command["cancellation_policy"] == "abandon"
-                && command["cancellation_scope_id"].as_str().is_some_and(|scope| scope != ROOT)
-        }) {
-            reason = Some("cancellation_scope_activity_abandon_not_supported");
         }
         if reason.is_none() && commands.iter().any(|command| command.get("cancellation_scope_id").is_some()) {
             let run_id = DB::string(task, "workflow_run_id")?;

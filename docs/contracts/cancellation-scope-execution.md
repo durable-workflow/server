@@ -25,7 +25,7 @@ Cluster info also sets the flag `capabilities.cancellation_scopes: true`.
   "member_kinds": ["activity", "timer", "child_workflow", "local_activity", "signal_wait", "condition_wait"],
   "refused_member_kinds": [],
   "delivery_call_kinds": ["activity", "local_activity", "timer", "condition", "signal", "child", "parallel", "selection_handle"],
-  "activity_cancellation_policies": ["try_cancel", "wait_cancellation_completed"],
+  "activity_cancellation_policies": ["try_cancel", "wait_cancellation_completed", "abandon"],
   "child_cancellation_policies": ["try_cancel", "wait_cancellation_completed", "abandon"],
   "child_request_context": "durable-workflow.cancellation-context/v1",
   "competing_roots": "conflict_recorded"
@@ -40,7 +40,9 @@ cancel a scope or start a child inside one. It puts a signal or condition
 wait in a scope only when `member_kinds` lists `signal_wait` or
 `condition_wait`, and delivers at a selection handle only when
 `delivery_call_kinds` lists `selection_handle`. A server whose block has no
-`delivery_call_kinds` delivers at every kind except `selection_handle`. Every route and command below
+`delivery_call_kinds` delivers at every kind except `selection_handle`. It
+puts an `abandon` activity in a scope only when
+`activity_cancellation_policies` lists `abandon`. Every route and command below
 needs worker protocol 1.20 and a claim from a worker that registered
 `cooperative_cancellation`.
 
@@ -54,8 +56,10 @@ needs worker protocol 1.20 and a claim from a worker that registered
   `open_signal_wait` and `open_condition_wait` join a scope through
   `cancellation_scope_id`. The scope must be opened before the
   command's sequence (`operation_scope_not_recorded`).
-- A scoped activity with `cancellation_policy: abandon` is refused with 409
-  `cancellation_scope_activity_abandon_not_supported`.
+- A scoped remote activity may use `cancellation_policy: abandon` (Server
+  #1808). As for any abandoned activity, it needs a finite
+  `schedule_to_close_timeout` (422 otherwise). A prepared local activity
+  cannot use `abandon`.
 - A scoped child records the scope on `ChildWorkflowScheduled` and
   `ChildRunStarted`. Its `cancellation_policy` (default `abandon`) decides
   what the scope's cancellation does to it.
@@ -185,7 +189,14 @@ then `deliver` at the same boundary.
 - **Activities** are fenced with `ActivityCancelled`
   (`activity-scope-cancellation/v1`). An activity leased for provisional
   delivery and not yet admitted is cancelled with a null attempt. Its admit
-  or release is then refused.
+  or release is then refused. An `abandon` activity is not fenced: delivery
+  writes nothing for it, and its receipt is `fenced: false`, `abandoned:
+  true`, `waiting_for_stop: false`, `history_event_id: null`. It is ready at
+  once. The activity is not asked to stop, keeps running until its own
+  schedule-to-close deadline, and its outcome is recorded as usual. A
+  history in which a scope fenced an `abandon` activity, or one without a
+  schedule-to-close deadline, fails delivery with
+  `cancellation_scope_activity_abandon_not_supported`.
 - **Timers** are fenced with `TimerCancelled`
   (`scoped-timer-cancellation/v1`). A timer that has already fired is
   reported with `fenced: false`.
@@ -209,8 +220,10 @@ then `deliver` at the same boundary.
   root is the scope request's root, and its lineage is the scope lineage's
   first entry per run, followed by the child. Its cleanup deadline is the
   earlier of the scope's deadline and the preparation's authority. The
-  engine sends a v2 context with the scope origin instead. The parent's
-  receipt keeps the full scope origin.
+  engine sent a v2 context with the scope origin instead. Native always
+  sends v1 and will not send v2: the child's history can be replayed by a
+  worker in another language than the parent's, and some SDKs read only v1.
+  The parent's receipt keeps the full scope origin.
 - **Barrier.** `CancellationScopeDelivered` is recorded once every member
   is ready. `try_cancel` and `abandon` children are ready when their receipt
   is recorded. A `wait_cancellation_completed` child, or one that was
@@ -250,8 +263,9 @@ already cancelled no longer fails a run cancellation.
 ## Versioning
 
 This is `cancellation_scopes` version 1. Wait members, `wait_cancellations`,
-`delivery_call_kinds` and selection-handle delivery are additive within it
-(Server #1808): an SDK reads `member_kinds` and `delivery_call_kinds` rather
+`delivery_call_kinds`, selection-handle delivery and `abandon` in
+`activity_cancellation_policies` are additive within it (Server #1808): an
+SDK reads `member_kinds`, `delivery_call_kinds` and the policy lists rather
 than the version. The worker protocol stays 1.20. The
 worker OpenAPI document declares it in
 `x-durable-workflow-cancellation-scope-execution`.
