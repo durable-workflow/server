@@ -95,6 +95,13 @@ pub(super) struct ConditionWait {
     /// (`condition_wait_timeout_budget_seconds`), Server #269.
     policy: Option<String>,
     budget: Option<i64>,
+    /// The history sequence of its opening.
+    opened_at: i64,
+    /// Its opening named a cancellation scope other than the root.
+    scoped: bool,
+    /// The history sequence of the `ConditionWaitCancelled` its scope's
+    /// fence recorded while it was open.
+    fenced_at: Option<i64>,
 }
 
 impl ConditionWait {
@@ -323,7 +330,7 @@ impl Waits {
                 if let Some(explicit) = string(&payload["condition_wait_id"]) {
                     self.condition_openings.entry(explicit).or_insert_with(|| opening(at, payload));
                 }
-                let wait = Self::condition(id.clone(), payload);
+                let wait = Self::condition(id.clone(), payload, at);
                 match self.condition_index.get(&id) {
                     Some(index) => self.conditions[*index] = wait,
                     None => {
@@ -334,7 +341,7 @@ impl Waits {
             }
             "TimerScheduled" | "TimerFired" if timer => {
                 let Some(id) = condition_id(payload) else { return };
-                let wait = self.condition_or_new(id, payload);
+                let wait = self.condition_or_new(id, payload, at);
                 if event == "TimerFired" && wait.status == ConditionStatus::Cancelled {
                     return;
                 }
@@ -346,16 +353,20 @@ impl Waits {
             "ConditionWaitCancelled" => {
                 let Some(id) = condition_id(payload) else { return };
                 // A scope's cancellation closes the occurrence (Server #1808).
-                if payload.get("cancellation_scope").is_some() {
+                let fenced = payload.get("cancellation_scope").is_some();
+                if fenced {
                     self.scope_cancelled.insert(id.clone());
                 }
                 if let Some(wait) = self.condition_index.get(&id).map(|index| &mut self.conditions[*index]).filter(|wait| wait.is_open()) {
                     wait.status = ConditionStatus::Cancelled;
+                    if fenced {
+                        wait.fenced_at = Some(at);
+                    }
                 }
             }
             "ConditionWaitSatisfied" | "ConditionWaitTimedOut" => {
                 let Some(id) = condition_id(payload) else { return };
-                let wait = self.condition_or_new(id, payload);
+                let wait = self.condition_or_new(id, payload, at);
                 if wait.status != ConditionStatus::Cancelled {
                     wait.status = ConditionStatus::Resolved;
                     wait.fill(payload);
@@ -373,7 +384,7 @@ impl Waits {
     }
 
     /// `ConditionWaits::openWait` / `wait`.
-    fn condition(id: String, payload: &Value) -> ConditionWait {
+    fn condition(id: String, payload: &Value, at: i64) -> ConditionWait {
         ConditionWait {
             id,
             sequence: int(&payload["sequence"]),
@@ -386,15 +397,18 @@ impl Waits {
             occurrence: string(&payload["condition_wait_occurrence_id"]),
             policy: string(&payload["deadline_policy"]),
             budget: int(&payload["condition_wait_timeout_budget_seconds"]),
+            opened_at: at,
+            scoped: string(&payload["cancellation_scope_id"]).is_some_and(|scope| scope != super::cancellation_scopes::ROOT),
+            fenced_at: None,
         }
     }
 
-    fn condition_or_new(&mut self, id: String, payload: &Value) -> &mut ConditionWait {
+    fn condition_or_new(&mut self, id: String, payload: &Value, at: i64) -> &mut ConditionWait {
         let index = match self.condition_index.get(&id) {
             Some(index) => *index,
             None => {
                 self.condition_index.insert(id.clone(), self.conditions.len());
-                self.conditions.push(Self::condition(id, payload));
+                self.conditions.push(Self::condition(id, payload, at));
                 self.conditions.len() - 1
             }
         };
@@ -473,6 +487,25 @@ impl Waits {
                 && self.condition_opening(&wait.id).is_some_and(|opening| {
                     super::wait_timeouts::uses_condition_input_order(&opening.payload)
                 })
+        })
+    }
+
+    /// Server #1895: a condition wait opened in a cancellation scope could
+    /// take this signal when it was received (open, its timeout unfired),
+    /// and the scope's fence then cancelled it while the signal stayed
+    /// received. The signal arrived while another workflow task was open,
+    /// so it had no task of its own, and the scope-request task took the
+    /// next turn. The workflow's replay may have run its handler there, so
+    /// the signal keeps the turn that wait gave it: it still advances the
+    /// run, and a close waits for it, as one a recorded contract declares.
+    /// A signal received after the fence is buffered as usual.
+    pub(super) fn fenced_condition_input(&self, signal_id: &str) -> bool {
+        let Some(receipt) = self.received_at(signal_id) else { return false };
+        self.conditions.iter().any(|wait| {
+            wait.scoped
+                && wait.opened_at < receipt
+                && wait.fenced_at.is_some_and(|fenced| receipt < fenced)
+                && wait.fired_at.is_none_or(|fired| receipt < fired)
         })
     }
 
@@ -788,5 +821,56 @@ mod tests {
                 (excluded, scoped, included), "{id}");
         }
         assert!(!waits.signal_advanceable("other", "scoped", HeldWaits::Included), "a wait takes only its own name");
+    }
+
+    // Server #1895: a signal received while a scoped condition wait was
+    // open keeps that turn once the scope's fence cancels the wait. Not one
+    // received before the wait opened or after the fence, nor one an
+    // unscoped wait, a root-scoped wait or a cancellation without a scope
+    // block could take.
+    #[test]
+    fn a_fenced_condition_keeps_the_turn_of_a_signal_received_while_it_was_open() {
+        let fence = json!({"schema": "durable-workflow.scoped-wait-cancellation/v1"});
+        let waits = fold(&[
+            ("SignalReceived", json!({"signal_name":"go","signal_id":"early"})),
+            ("ConditionWaitOpened", json!({"condition_wait_id":"scoped","sequence":1,"cancellation_scope_id":"scope-1"})),
+            ("ConditionWaitOpened", json!({"condition_wait_id":"root","sequence":2,"cancellation_scope_id":"root"})),
+            ("ConditionWaitOpened", json!({"condition_wait_id":"plain","sequence":3})),
+            ("SignalReceived", json!({"signal_name":"go","signal_id":"during"})),
+            ("ConditionWaitCancelled", json!({"condition_wait_id":"scoped","sequence":1,"cancellation_scope":fence})),
+            ("ConditionWaitCancelled", json!({"condition_wait_id":"root","sequence":2,"cancellation_scope":fence})),
+            ("ConditionWaitCancelled", json!({"condition_wait_id":"plain","sequence":3})),
+            ("SignalReceived", json!({"signal_name":"go","signal_id":"late"})),
+        ]);
+        assert!(waits.fenced_condition_input("during"));
+        for signal in ["early", "late", "unknown"] {
+            assert!(!waits.fenced_condition_input(signal), "{signal}");
+        }
+        let unscoped = fold(&[
+            ("ConditionWaitOpened", json!({"condition_wait_id":"root","sequence":1,"cancellation_scope_id":"root"})),
+            ("ConditionWaitOpened", json!({"condition_wait_id":"plain","sequence":2})),
+            ("ConditionWaitOpened", json!({"condition_wait_id":"group","sequence":3,"cancellation_scope_id":"scope-1"})),
+            ("SignalReceived", json!({"signal_name":"go","signal_id":"during"})),
+            ("ConditionWaitCancelled", json!({"condition_wait_id":"root","sequence":1,"cancellation_scope":fence})),
+            ("ConditionWaitCancelled", json!({"condition_wait_id":"plain","sequence":2,"cancellation_scope":fence})),
+            ("ConditionWaitCancelled", json!({"condition_wait_id":"group","sequence":3})),
+        ]);
+        assert!(!unscoped.fenced_condition_input("during"));
+        // A wait the signal satisfied before the fence was not fenced while
+        // open, and one whose timeout fired first could not take the signal.
+        let resolved = fold(&[
+            ("ConditionWaitOpened", json!({"condition_wait_id":"scoped","sequence":1,"cancellation_scope_id":"scope-1"})),
+            ("SignalReceived", json!({"signal_name":"go","signal_id":"during"})),
+            ("ConditionWaitSatisfied", json!({"condition_wait_id":"scoped","sequence":1})),
+            ("ConditionWaitCancelled", json!({"condition_wait_id":"scoped","sequence":1,"cancellation_scope":fence})),
+        ]);
+        assert!(!resolved.fenced_condition_input("during"));
+        let fired = fold(&[
+            ("ConditionWaitOpened", json!({"condition_wait_id":"scoped","sequence":1,"cancellation_scope_id":"scope-1"})),
+            ("TimerFired", json!({"condition_wait_id":"scoped","sequence":1,"timer_kind":"condition_timeout"})),
+            ("SignalReceived", json!({"signal_name":"go","signal_id":"after"})),
+            ("ConditionWaitCancelled", json!({"condition_wait_id":"scoped","sequence":1,"cancellation_scope":fence})),
+        ]);
+        assert!(!fired.fenced_condition_input("after"));
     }
 }
