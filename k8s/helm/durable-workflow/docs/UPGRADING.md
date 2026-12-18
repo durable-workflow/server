@@ -66,6 +66,21 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.12.0 / Server 3.65.0 (native)
+
+Chart 6.12.0 selects [native Server 3.65.0](../../../../docs/releases/3.65.0.md).
+It uses the same database schema as 3.64.0, so an upgrade from chart 6.11.x
+needs no schema step, and the chart's values are unchanged.
+
+- With `DW_WORKFLOW_TURN_ENROLLMENT=true`, Native records a turn input when a
+  service call or an external signal resumes a run, for workers that
+  negotiate the `command_outcome_turn_inputs` capability (worker protocol
+  1.24). Released SDKs don't, so their histories are unchanged (#1906,
+  #1907).
+- History import accepts six more event types Native records, and the
+  embedded v2 import refuses event types it can't carry instead of dropping
+  them (#1908, #1909, #1910, #1911).
+
 ### Chart 6.11.0 / Server 3.64.0 (native)
 
 Chart 6.11.0 selects [native Server 3.64.0](../../../../docs/releases/3.64.0.md).
