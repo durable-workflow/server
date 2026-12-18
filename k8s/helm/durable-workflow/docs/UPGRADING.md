@@ -66,6 +66,21 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.14.0 / Server 3.67.0 (native)
+
+Chart 6.14.0 selects [native Server 3.67.0](../../../../docs/releases/3.67.0.md).
+It uses the same database schema as 3.66.0, so an upgrade from chart 6.13.x
+needs no schema step, and the chart's values are unchanged.
+
+- A selection can race a child workflow or a group of child workflows against
+  a timer, and a timer against a condition wait, in either order. The Server
+  lists every pair it admits in `server_capabilities.selection_member_pairs`
+  (#1808, #1927).
+- An activity inside a cancellation scope can use the `abandon` cancellation
+  policy, which `cancellation_scopes.activity_cancellation_policies` now
+  lists. Like any abandoned activity, it needs a finite
+  `schedule_to_close_timeout` (#1808, #1927).
+
 ### Chart 6.13.0 / Server 3.66.0 (native)
 
 Chart 6.13.0 selects [native Server 3.66.0](../../../../docs/releases/3.66.0.md).
