@@ -243,7 +243,7 @@ impl<'a> Evidence<'a> {
             _ => false,
         };
         if self.sequence.checked_add(1) != Some(sequence) || !prefix_valid
-            || !super::workflow_import::HISTORY_EVENT_TYPES.contains(&event_type)
+            || !super::workflow_import::carried_event_type(event_type)
         {
             self.history_available = false;
         }
@@ -602,6 +602,19 @@ mod tests {
         e.event(2,"VersionMarkerRecorded",Some(&marker("pricing-v2",1).to_string()));
         e.event(3,"FutureHistoryEvent",None);
         assert_eq!(e.classify(1), Usage::Unknown(Unknown::HistoryUnavailable));
+    }
+
+    /// Workflow's `VersionUsageQuery::EVENT_TYPES` reads past the two types
+    /// an embedded v2 import carries (Server #1910).
+    #[test]
+    fn carried_workflow_events_keep_the_history_available() {
+        for carried in ["ActivityOutcomeRejected", "ServiceOperationScheduled"] {
+            let mut e = Evidence::new("pricing-v2", true);
+            e.event(1,"WorkflowStarted",None);
+            e.event(2,"VersionMarkerRecorded",Some(&marker("pricing-v2",1).to_string()));
+            e.event(3,carried,None);
+            assert_eq!(e.classify(1), Usage::Current(1), "{carried}");
+        }
     }
 
     #[test]

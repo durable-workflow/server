@@ -491,6 +491,8 @@ mod worker_sessions;
 mod workflow_import_fences;
 #[path = "execution/workflow_import_live_run.rs"]
 mod workflow_import_live_run;
+#[path = "execution/workflow_import_unknown_events.rs"]
+mod workflow_import_unknown_events;
 
 #[path = "execution/large_command_batches.rs"]
 mod large_command_batches;

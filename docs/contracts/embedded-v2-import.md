@@ -26,6 +26,18 @@ Eligibility:
   delivers one later, so it refuses such a run with
   `history_events.external_signal_unresolved` until Workflow records the
   outcome.
+- Every history event must have a type the server imports. Workflow skips an
+  event whose type it does not know; the server refuses the bundle instead
+  with `history_events.event_type_unsupported`, whose message lists each such
+  type. A run that lost events on import would no longer replay as it was
+  recorded.
+- A non-terminal run must not hold `ServiceOperationScheduled`. Workflow
+  runs a scheduled service operation's handler after the completion that
+  schedules it. The server runs a call's handler inside the completion that
+  admits it, records `ServiceCallStarted` instead, and never runs a call
+  scheduled before the import. It refuses such a run with
+  `history_events.service_operation_scheduled`. A terminal run imports with
+  the event.
 
 Signing keys:
 
@@ -74,11 +86,19 @@ durable-workflow/workflow#1355, #1359 and #1361; #1355 shipped in Workflow
 
 Source of truth:
 
-- `history_events` are copied as the authoritative replay/audit log. As in
-  Workflow, an event of a type the server does not write is skipped:
-  `ServiceOperationScheduled` and `ActivityOutcomeRejected`, which the server
-  neither records nor resumes. A portable history import
-  (`POST /api/workflows/import/history`) refuses any such history instead.
+- `history_events` are copied as the authoritative replay/audit log, every
+  event unchanged. That includes the two Workflow types the server never
+  records itself:
+  - `ActivityOutcomeRejected`, an audit of an activity outcome Workflow
+    refused. It claims no workflow sequence and resolves no step, so replay,
+    the timeline and version usage read past it, as Workflow's readers do.
+  - `ServiceOperationScheduled`, in a terminal run only (see Eligibility).
+    Replay reserves its sequence for the call, and the timeline shows it as
+    a service call.
+
+  As in Workflow, a failed run holding either type cannot be redriven
+  (`unsupported_history`). A portable history import
+  (`POST /api/workflows/import/history`) refuses both types.
 - Workflow, payload, task, activity, timer, command, signal, update, failure,
   and lineage rows are reconstructed from the bundle.
 - Server summary, wait, timer, timeline, and lineage projections are rebuilt
