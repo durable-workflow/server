@@ -20,6 +20,12 @@ Eligibility:
   before import.
 - Redacted bundles are not importable as server-managed state.
 - Terminal runs require `history_complete=true`.
+- In a non-terminal run, every `ExternalSignalRequested` needs its
+  `ExternalSignalDelivered` or `ExternalSignalFailed` outcome. The server
+  records the outcome in the completion that requests the signal and never
+  delivers one later, so it refuses such a run with
+  `history_events.external_signal_unresolved` until Workflow records the
+  outcome.
 
 Signing keys:
 
@@ -68,7 +74,11 @@ durable-workflow/workflow#1355, #1359 and #1361; #1355 shipped in Workflow
 
 Source of truth:
 
-- `history_events` are copied as the authoritative replay/audit log.
+- `history_events` are copied as the authoritative replay/audit log. As in
+  Workflow, an event of a type the server does not write is skipped:
+  `ServiceOperationScheduled` and `ActivityOutcomeRejected`, which the server
+  neither records nor resumes. A portable history import
+  (`POST /api/workflows/import/history`) refuses any such history instead.
 - Workflow, payload, task, activity, timer, command, signal, update, failure,
   and lineage rows are reconstructed from the bundle.
 - Server summary, wait, timer, timeline, and lineage projections are rebuilt

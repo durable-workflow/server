@@ -24,6 +24,11 @@
 //! such a bundle (`reject_foreign_references`, `check_store_references`)
 //! and links only runs of one namespace. And native reads the signing key
 //! only from the body, never from the URL.
+//!
+//! Native also writes the event types recorded since Workflow 2.10.2 that a
+//! native run can hold (`HISTORY_EVENT_TYPES`), and refuses a live run whose
+//! external signal request has no outcome yet, which native would never
+//! deliver (`reject_unresolved_external_signals`, Server #1908).
 use super::bundle_verifier::{self, Decoded};
 use super::execution::Runtime;
 use super::history_export::Revision;
@@ -53,21 +58,34 @@ fn import_source(revision: Revision) -> &'static str {
 
 const RUN_STATUSES: &[&str] = &["pending", "running", "waiting", "cancelled", "terminated", "completed", "failed"];
 const TERMINAL_STATUSES: &[&str] = &["cancelled", "terminated", "completed", "failed"];
+/// The event types an import writes: Workflow 2.10.2's `HistoryEventType`,
+/// then the types recorded since by both engines (`WorkflowTimeoutCleanupStarted`,
+/// `ChildWorkflowAwaited` and the `signal_external_workflow` events) and by
+/// native alone (`SdkBehaviorFlagsActivated`, `ScopeCancellationRequested`,
+/// `SelectionCandidateReady`), so a run native recorded moves between Servers
+/// (Server #1908). A portable import refuses a history with any other type;
+/// an embedded v2 import, as PHP's, skips the event. Later Workflow releases
+/// also record two types native neither records nor resumes:
+/// `ServiceOperationScheduled`, whose call Workflow delivers after the
+/// completion that schedules it while native runs the handler inside that
+/// completion, and `ActivityOutcomeRejected`, an audit Workflow rolls out to
+/// its own readers with no native adoption.
 pub(super) const HISTORY_EVENT_TYPES: &[&str] = &[
     "StartAccepted", "StartRejected", "WorkflowStarted", "WorkflowContinuedAsNew", "ChildWorkflowScheduled",
+    "ChildWorkflowAwaited", "ExternalSignalRequested", "ExternalSignalDelivered", "ExternalSignalFailed",
     "ChildCancellationRequested", "ChildCancellationResolved", "ChildRunStarted", "ChildRunCompleted", "ChildRunFailed",
     "ChildRunCancelled", "ChildRunTerminated", "ServiceCallStarted", "ServiceCallCompleted", "ServiceCallFailed",
     "ServiceCallCancelled", "ConditionWaitOpened", "ConditionWaitSatisfied", "ConditionWaitTimedOut",
     "ConditionWaitCancelled", "SignalWaitOpened", "SignalWaitCancelled", "SignalReceived", "SignalApplied",
     "SignalRejected", "UpdateAccepted", "UpdateRejected", "UpdateApplied", "UpdateCompleted", "RepairRequested",
     "CancelRequested", "CooperativeCancellationRequested", "CooperativeCancellationDelivered", "CancellationScopeOpened",
-    "CancellationScopeRequested", "CancellationScopeDeliveryPrepared", "CancellationScopeDelivered",
+    "ScopeCancellationRequested", "CancellationScopeRequested", "CancellationScopeDeliveryPrepared", "CancellationScopeDelivered",
     "CancellationScopeRequestConflicted", "WorkflowCancelled", "TerminateRequested", "WorkflowTerminated",
     "ArchiveRequested", "WorkflowArchived", "ActivityScheduled", "ActivityStarted", "ActivityHeartbeatRecorded",
     "ActivityRetryScheduled", "ActivityCompleted", "ActivityFailed", "ActivityCancelled",
     "ActivityCancellationAcknowledged", "ActivityTimedOut", "FailureHandled", "SideEffectRecorded",
-    "VersionMarkerRecorded", SDK_BEHAVIOR_FLAGS_ACTIVATED, "TimerScheduled", "TimerFired", "TimerCancelled", "SelectionResolved",
-    "SelectionOperationCancelled", "SearchAttributesUpserted", "MemoUpserted", "WorkflowTimedOut",
+    "VersionMarkerRecorded", SDK_BEHAVIOR_FLAGS_ACTIVATED, "TimerScheduled", "TimerFired", "TimerCancelled", "SelectionCandidateReady",
+    "SelectionResolved", "SelectionOperationCancelled", "SearchAttributesUpserted", "MemoUpserted", "WorkflowTimedOut",
     "WorkflowTimeoutCleanupStarted", "WorkflowCompleted",
     "WorkflowFailed", "ParentClosePolicyApplied", "ParentClosePolicyFailed", "ParentCloseCancellationRequested",
     "MessageCursorAdvanced", "ScheduleCreated", "SchedulePaused", "ScheduleResumed", "ScheduleUpdated",
@@ -92,10 +110,13 @@ const TIMER_STATUSES: &[&str] = &["pending", "cancelled", "fired"];
 const FAILURE_CATEGORIES: &[&str] = &[
     "application", "cancelled", "terminated", "timeout", "activity", "child_workflow", "task_failure", "internal", "structural_limit",
 ];
-/// `EmbeddedV2HistoryImport::HISTORY_EVENT_PAYLOAD_FIELDS`.
+/// `EmbeddedV2HistoryImport::HISTORY_EVENT_PAYLOAD_FIELDS`, and the
+/// arguments an `ExternalSignalRequested` carries, which Workflow does not
+/// inspect: the codec of each must be one native replays.
 const HISTORY_EVENT_PAYLOAD_FIELDS: &[(&str, &[&str])] = &[
     ("ActivityCompleted", &["result"]),
     ("ChildRunCompleted", &["output", "result"]),
+    ("ExternalSignalRequested", &["arguments"]),
     ("MemoUpserted", &["entries", "merged"]),
     ("ServiceCallStarted", &["request_payload", "response_payload"]),
     ("ServiceCallCompleted", &["request_payload", "response_payload"]),
@@ -381,6 +402,7 @@ fn eligibility(bundle: &PhpArray, integrity: &str, signature_verified: bool, sum
     }
     reject_unsupported_payload_codecs(&root, causes, &mut errors);
     reject_open_leases(&root, &mut errors);
+    reject_unresolved_external_signals(&root, summary, &mut errors);
     if revision == Revision::Legacy && list(bundle.get("history_events")).iter().any(|event| {
         matches!(event.at(&["payload", "staged_workflow_patch"]), Some(Php::Bool(true)))
     }) {
@@ -535,6 +557,30 @@ fn reject_open_leases(bundle: &Php, errors: &mut Vec<Value>) {
     }
 }
 
+/// Native delivers a `signal_external_workflow` signal in the completion
+/// that requests it and records the outcome there (Server #1134). Workflow
+/// delivers after that completion, so its export of a live run can hold a
+/// request with no outcome yet, which no native task would ever deliver.
+/// Native refuses such a request until its outcome is recorded (Server
+/// #1908); a closed run never resumes, so its history imports as it is.
+fn reject_unresolved_external_signals(bundle: &Php, summary: &Summary, errors: &mut Vec<Value>) {
+    if summary.terminal() {
+        return;
+    }
+    let events = list(bundle.get("history_events"));
+    let sequence = |event: &Php| int(event.at(&["payload", "sequence"]));
+    let resolved: HashSet<i64> = events.iter()
+        .filter(|event| matches!(text(event.get("type")), Some("ExternalSignalDelivered" | "ExternalSignalFailed")))
+        .filter_map(|event| sequence(event))
+        .collect();
+    for (index, event) in events.iter().enumerate() {
+        if text(event.get("type")) == Some("ExternalSignalRequested") && !sequence(event).is_some_and(|at| resolved.contains(&at)) {
+            errors.push(finding("history_events.external_signal_unresolved", &format!(
+                "Bundle history_events.{index} requests an external signal with no recorded outcome. This Server records the outcome in the completion that requests it.")));
+        }
+    }
+}
+
 /// The ids of the rows the writer imports, selected as it selects them.
 #[derive(Default)]
 struct BundleIds<'a> {
@@ -547,6 +593,8 @@ struct BundleIds<'a> {
     attempts: HashSet<&'a str>,
     timers: HashSet<&'a str>,
     failures: HashSet<&'a str>,
+    /// Each `CancellationScopeRequested` event's id and request id.
+    scope_requests: HashMap<&'a str, &'a str>,
 }
 
 impl<'a> BundleIds<'a> {
@@ -570,6 +618,13 @@ impl<'a> BundleIds<'a> {
         ids.activities = collect("activities", &|row| enumerated(ACTIVITY_STATUSES, row.get("status")).is_some());
         ids.timers = collect("timers", &|row| enumerated(TIMER_STATUSES, row.get("status")).is_some());
         ids.failures = collect("failures", &|_| true);
+        for event in list(bundle.get("history_events")) {
+            if let (Some("CancellationScopeRequested"), Some(id), Some(request)) =
+                (text(event.get("type")), text(event.get("id")), text(event.at(&["payload", "request_id"])))
+            {
+                ids.scope_requests.insert(id, request);
+            }
+        }
         // The writer imports the attempts of every activity with an id.
         for activity in list(bundle.get("activities")).into_iter().filter(|activity| text(activity.get("id")).is_some()) {
             for attempt in list(activity.get("attempts")) {
@@ -613,11 +668,13 @@ const TASK_PAYLOAD_REFERENCES: &[(&str, &str)] = &[
 /// joins or updates the rows they name: a signal or update applies to its
 /// command by id, a lost activity lease settles the activity its task names,
 /// a lineage row puts a related run into history exports. So each copied
-/// reference must name a row this import writes, of the expected kind. A
-/// requested run may also be another run of the same workflow, and a failed
-/// update a failure no run holds; the write checks those and lineage
-/// against the store. History event payloads are history, not references:
-/// what the runtime resolves from them stays within the run.
+/// reference must name a row this import writes, of the expected kind; a
+/// scope cancellation's resume task names a request this bundle's history
+/// records instead of a command. A requested run may also be another run of
+/// the same workflow, and a failed update a failure no run holds; the write
+/// checks those and lineage against the store. History event payloads are
+/// history, not references: what the runtime resolves from them stays within
+/// the run.
 fn reject_foreign_references(bundle: &Php, summary: &Summary, errors: &mut Vec<Value>) {
     let mut check = References { ids: BundleIds::of(bundle), run_id: summary.run_id.as_deref(), errors };
     if let Some(id) = text(summary.get("archive_command_id"))
@@ -739,9 +796,21 @@ impl References<'_, '_> {
             let Some(payload) = task.get("payload").filter(|payload| payload.is_array()) else {
                 continue;
             };
+            // A scope cancellation's resume task names its request event and
+            // that request's id, which is no command (Server #1908).
+            let scope_request = text(payload.get("resume_source_kind")) == Some("cancellation_scope_request");
             for (key, kind) in TASK_PAYLOAD_REFERENCES {
+                if scope_request && *key == "workflow_command_id" {
+                    continue;
+                }
                 if text(payload.get(key)).is_some_and(|id| !self.names(key, id)) {
                     self.unresolved(format!("tasks.{index}.payload.{key}"), kind);
+                }
+            }
+            if scope_request {
+                let request = text(payload.get("resume_source_id")).and_then(|id| self.ids.scope_requests.get(id));
+                if request.is_none_or(|request| text(payload.get("workflow_command_id")) != Some(*request)) {
+                    self.unresolved(format!("tasks.{index}.payload.resume_source_id"), "the cancellation scope request it resumes");
                 }
             }
             // A wait's resume source, for the kinds the bundle itself carries.

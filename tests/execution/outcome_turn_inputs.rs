@@ -305,8 +305,8 @@ async fn a_portable_import_keeps_a_recorded_outcome_input_on_its_applying_turn()
     let source = router(source_runtime.clone());
     billing(&source).await;
     reader(&source, "default", "caller", "test", json!(["echo"]), true).await;
-    // Portable import doesn't accept external signal events yet, so this
-    // uses a service call that resumes its caller at admission.
+    // A service call that resumes its caller at admission. An external
+    // signal's outcome input moves in `workflow_import_event_types`.
     let caller = call_from(&source, "portable-caller", "caller", "test", "accepted").await;
     let resumed = claim(&source, "default", "caller", "test").await;
     let expected = json!({"history_sequence":sequence_of(&source, &caller, "ServiceCallStarted").await,"turn_sequence":2});

@@ -533,6 +533,9 @@ mod signal_external;
 #[cfg(debug_assertions)]
 #[path = "execution/outcome_turn_inputs.rs"]
 mod outcome_turn_inputs;
+#[cfg(debug_assertions)]
+#[path = "execution/workflow_import_event_types.rs"]
+mod workflow_import_event_types;
 #[path = "execution/carried_polls.rs"]
 mod carried_polls;
 #[path = "execution/continuations_v1.rs"]

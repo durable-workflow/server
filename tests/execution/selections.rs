@@ -226,7 +226,7 @@ pub(super) fn mixed_commands(base: i64) -> Value {
     json!([{"type":"record_version_marker","change_id":"pending-repair","version":1,"min_supported":1,"max_supported":1}, activity, timer])
 }
 
-fn selection_pair(base: usize, group_kind: &str, members: [(Value, &str, &str); 2]) -> Value {
+pub(super) fn selection_pair(base: usize, group_kind: &str, members: [(Value, &str, &str); 2]) -> Value {
     let commands = members.into_iter().enumerate().map(|(index, (mut command, key, kind))| {
         let member = json!({
             "parallel_group_id": format!("select-calls:{base}:2"),
@@ -416,7 +416,7 @@ async fn explicit_selection_cancellation_preserves_the_winner_and_fence() {
     }
 }
 
-fn child_and_signal_selection() -> Value {
+pub(super) fn child_and_signal_selection() -> Value {
     let child = json!({
         "type": "start_child_workflow",
         "workflow_type": "selection-child",
