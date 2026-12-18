@@ -13,9 +13,9 @@
 #   nexus            The PHP and Python SDK service-call clients against the
 #                    native service catalog: admission, idempotent replay,
 #                    describe, cancel, deadline expiry, a workflow-bound
-#                    handler (refused before Server #1746's second slice, run
-#                    since), and the explicit refusal of authored caller
-#                    workflows (native does not advertise them yet). The CLI
+#                    handler, and authored caller workflows for all four
+#                    PHP/Python caller and service pairs, each invoking its
+#                    service once across a cold replay (Server #1746). The CLI
 #                    describes the same calls.
 #   migration        The two ways onto the native release: upgrade-takeover of a
 #                    PHP 2.x SQLite database and schema-upgrade of each earlier

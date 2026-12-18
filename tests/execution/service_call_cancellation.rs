@@ -421,18 +421,19 @@ async fn a_cooperative_cancellation_the_call_cannot_carry_is_refused_before_anyt
     let target_history = scoped_history(&app, BILLING, &unattended.target_instance, &unattended.target_run).await;
     assert!(events(&target_history, "CooperativeCancellationRequested").is_empty(), "{target_history}");
 
-    // Once a capable worker is back the request is accepted, and a claim
-    // without the Nexus capability cannot deliver it at the call.
+    // Once a capable worker is back the request is accepted. A worker
+    // without the Nexus capability is never offered the caller's task
+    // (`WorkflowReplayEligibility`, slice 6), so only a capable claim can
+    // deliver it at the call.
     register_worker(&app, "default", "caller-worker", "test", "echo", nexus_capable()).await;
     let (status, requested) = request(&app, "POST", "/api/workflows/unattended-caller/request-cancellation", json!({})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
     register_worker(&app, "default", "cooperative-only", "test", "echo", json!(["cooperative_cancellation"])).await;
-    let task = claim(&app, "default", "cooperative-only", "test").await;
+    assert!(poll_once(&app, "default", "cooperative-only", "test").await.is_null(), "the older worker claims nothing");
+    let task = claim(&app, "default", "caller-worker", "test").await;
     assert_eq!(task["run_id"], unattended.caller["run_id"], "{task}");
-    let (status, refused) = deliver(&app, "default", &task, &requested["cancellation_request"]["request_id"], 1, "service_operation").await;
-    assert_eq!((status, refused["delivered"].clone(), refused["reason"].clone(), refused["unavailable"].clone()),
-        (StatusCode::CONFLICT, json!(false), json!("nexus_cooperative_cancellation_not_supported"), json!(["active_claim_nexus_cancellation"])),
-        "{refused}");
+    let (status, waiting) = deliver(&app, "default", &task, &requested["cancellation_request"]["request_id"], 1, "service_operation").await;
+    assert_eq!((status, waiting["reason"].clone()), (StatusCode::OK, json!("cancellation_waiting_for_service_operation")), "{waiting}");
     runtime.close().await;
     database.remove().await;
 }

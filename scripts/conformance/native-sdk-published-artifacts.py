@@ -675,6 +675,15 @@ NEXUS_OPERATIONS = {
     "start-invoice": {"handler_binding_kind": "start_workflow", "handler_target_reference": "billing.invoice",
                       "handler_binding": {"workflow_type": "billing.invoice", "queue": "billing"}},
 }
+# The authored callers' service: one activity_execution operation for each
+# service runtime, run by that runtime's worker in `billing` (Server #1746).
+SERVICE = "conformance.native.invoice"
+RUNTIMES = ("sdk-php", "sdk-python")
+for _runtime in RUNTIMES:
+    NEXUS_OPERATIONS[f"invoice-{_runtime}"] = {
+        "handler_binding_kind": "activity_execution", "handler_target_reference": SERVICE,
+        "handler_binding": {"activity_type": SERVICE, "task_queue": f"native-nexus-service-{_runtime}"},
+        "deadline_policy": {"timeout_seconds": 300}}
 
 
 async def nexus(run):
@@ -785,61 +794,202 @@ async def nexus(run):
             started = bound.get("accepted") is True and bound.get("status") == "started"
             run.check(f"{name} SDK sees native refuse or start a workflow-bound handler", refusal or started, bound)
 
-        # Authored caller workflows: native does not advertise them yet
-        # (Server #1746). Python SDK 2.46.0 and later refuse in workflow code
-        # and fail the run with ServiceOperationsUnavailable (sdk-python#518);
-        # earlier ones send the command. An image before Server #1746's third
-        # slice refuses it; a later one admits the caller's activity_execution
-        # call, whose activity no worker here runs, so the caller waits.
-        python_refuses = version_at_least(importlib.metadata.version("durable-workflow"), (2, 46, 0))
-        failures = {}
-        admitted = {}
-        workers = Workers()
-        try:
-            for runtime in ("sdk-php", "sdk-python"):
-                queue = f"native-nexus-{runtime}-{uuid.uuid4().hex[:6]}"
-                workers.start(runtime, queue, namespace="orders")
-                workflow_id = f"native-nexus-caller-{runtime}-{uuid.uuid4().hex[:8]}"
-                started = await PythonClient(orders)({"action": "start", "workflow_type": CALLER,
-                                                      "workflow_id": workflow_id, "task_queue": queue,
-                                                      "input": ["o-4"]})
-                await asyncio.sleep(6)
-                _, events = history_events(workflow_id, started.get("run_id"), namespace="orders")
-                described = await PythonClient(orders)({"action": "describe", "workflow_id": workflow_id})
-                failures[runtime] = workflow_failure(workflow_id, started.get("run_id"), "orders")
-                run.observations[f"{runtime}-authored-caller"] = {"start": started, "events": events,
-                                                                  "describe": described,
-                                                                  "failure": failures[runtime]}
-                fails_run = runtime == "sdk-python" and python_refuses
-                sends = runtime == "sdk-python" and not python_refuses
-                admitted[runtime] = any(str(e) == "ServiceCallStarted" for e in events)
-                called = any(str(e).startswith("ServiceCall") for e in events)
-                run.check(f"{runtime} authored caller: native admits no service call from workflow code"
-                          + (", or admits its activity call" if sends else ""),
-                          started.get("ok") and (not called or (sends and admitted[runtime]))
-                          and (described.get("status") == "failed" if fails_run
-                               else described.get("status") not in ("completed", "failed")),
-                          {"events": events, "describe": described})
-        finally:
-            workers.stop_all()
-        # The PHP SDK refuses locally because native does not advertise
-        # start_service_operation. An earlier Python SDK sends it: an image
-        # before Server #1746 refuses the command, a later one refused the
-        # caller's activity_execution operation until its third slice, and
-        # one since admits it.
-        for runtime, markers in (("sdk-php", ("service_operations_unavailable",)),
-                                 ("sdk-python", None if python_refuses
-                                  else ("unsupported_workflow_command", "rust_capability_not_implemented"))):
-            if markers is None:
-                run.check(f"{runtime} authored caller: the run fails with ServiceOperationsUnavailable",
-                          "ServiceOperationsUnavailable" in json.dumps(failures.get(runtime)), failures.get(runtime))
-                continue
-            if admitted.get(runtime):
-                continue
-            path = [name for name in os.listdir(RESULT_DIR) if name.startswith(f"worker-{runtime}-native-nexus")]
-            text = "".join(open(os.path.join(RESULT_DIR, name), encoding="utf8").read() for name in path)
-            run.check(f"{runtime} authored caller: the worker reports {' or '.join(markers)}",
-                      any(marker in text for marker in markers), text[-1500:])
+        # Authored caller workflows (Server #1746). A Server that lists
+        # start_service_operation in its worker protocol runs them, which is
+        # checked for every caller and service pair; an earlier one is
+        # checked for its explicit refusal.
+        if server_runs_service_operations():
+            await authored_execution(run, orders)
+        else:
+            await authored_refusals(run, orders)
+
+
+def server_runs_service_operations():
+    status, info = http("GET", "/api/cluster/info")
+    capabilities = ((info or {}).get("worker_protocol") or {}).get("server_capabilities") if isinstance(info, dict) else None
+    commands = (capabilities or {}).get("supported_workflow_task_commands") if isinstance(capabilities, dict) else None
+    return status == 200 and isinstance(commands, list) and "start_service_operation" in commands
+
+
+def caller_call_rows(workflow_id):
+    """The caller-indexed service calls of a workflow in `orders`."""
+    status, body = http("GET", f"/api/workflows/{urllib.parse.quote(workflow_id, safe='')}/nexus-operations",
+                        namespace="orders")
+    return body.get("nexus_operations", []) if status == 200 and isinstance(body, dict) else []
+
+
+def service_call_events(workflow_id, run_id):
+    """A caller run's ServiceCall* events, each [event_type, payload]."""
+    status, body = http("GET", f"/api/workflows/{workflow_id}/runs/{run_id}/history", namespace="orders")
+    if status != 200 or not isinstance(body, dict):
+        return []
+    return [[event.get("event_type"), event.get("payload") or {}] for event in body.get("events", [])
+            if str(event.get("event_type")).startswith(("ServiceCall", "ServiceOperation"))]
+
+
+def service_invocations(service_runtime, order):
+    """The service activity's invocations for an order, from its workers' logs."""
+    prefix = f"nexus-{service_runtime}-native-nexus-service-{service_runtime}"
+    count = 0
+    for name in sorted(os.listdir(RESULT_DIR)):
+        if not name.startswith(prefix):
+            continue
+        with open(os.path.join(RESULT_DIR, name), encoding="utf8", errors="replace") as log:
+            for line in log:
+                if '"service-invoked"' in line and order in line:
+                    count += 1
+    return count
+
+
+async def authored_execution(run, orders):
+    """Every PHP/Python caller and service pair, each across a cold replay of its caller."""
+    status, info = http("GET", "/api/cluster/info")
+    info = info if isinstance(info, dict) else {}
+    contract = info.get("nexus_contract") if isinstance(info.get("nexus_contract"), dict) else {}
+    runner = contract.get("host_runner_contract") if isinstance(contract.get("host_runner_contract"), dict) else {}
+    server = (info.get("worker_protocol") or {}).get("server_capabilities") or {}
+    run.check("cluster info advertises Nexus: capabilities.nexus, nexus_contract and the cooperative cancellation",
+              status == 200 and (info.get("capabilities") or {}).get("nexus") is True
+              and contract.get("schema") == "durable-workflow.v2.nexus.contract" and contract.get("version") == 2
+              and runner.get("runner_path") == "scripts/conformance/native-sdk-published-artifacts.sh"
+              and server.get("nexus_cooperative_cancellation") is True
+              and server.get("nexus_cooperative_cancellation_binding_kinds") == ["workflow_run"],
+              {"http": status, "nexus": (info.get("capabilities") or {}).get("nexus"), "schema": contract.get("schema"),
+               "runner": runner.get("runner_path"),
+               "nexus_cooperative_cancellation": server.get("nexus_cooperative_cancellation"),
+               "binding_kinds": server.get("nexus_cooperative_cancellation_binding_kinds")})
+    client = PythonClient(orders)
+    workers = Workers(prefix="nexus")
+    try:
+        for caller_runtime in RUNTIMES:
+            for service_runtime in RUNTIMES:
+                await authored_pair(run, client, workers, caller_runtime, service_runtime)
+    finally:
+        workers.stop_all()
+
+
+async def authored_pair(run, client, workers, caller_runtime, service_runtime):
+    """One authored call from a caller workflow to a service in another
+    namespace. The caller's worker is killed once the call is admitted, the
+    service runs it, and a fresh worker replays the caller from scratch."""
+    label = f"{caller_runtime} caller -> {service_runtime} service"
+    tag = uuid.uuid4().hex[:8]
+    order = f"o-{caller_runtime}-{service_runtime}-{tag}"
+    caller_queue = f"native-nexus-caller-{caller_runtime}-{tag}"
+    service_queue = f"native-nexus-service-{service_runtime}"
+    workflow_id = f"native-nexus-pair-{caller_runtime}-{service_runtime}-{tag}"
+    evidence = {"caller_runtime": caller_runtime, "service_runtime": service_runtime, "order": order,
+                "workflow_id": workflow_id, "operation": f"invoice-{service_runtime}"}
+    run.observations[f"authored-{caller_runtime}-{service_runtime}"] = evidence
+    evidence["first_caller_worker"] = workers.start(caller_runtime, caller_queue, namespace="orders")
+    started = await client({"action": "start", "workflow_type": CALLER, "workflow_id": workflow_id,
+                            "task_queue": caller_queue, "input": [order, f"invoice-{service_runtime}"]})
+    evidence["start"] = started
+    run_id = started.get("run_id")
+    # No service worker runs yet, so the admitted call stays open and the
+    # caller waits on it.
+    admitted = await until(lambda: asyncio.to_thread(service_call_events, workflow_id, run_id),
+                           lambda events: any(kind == "ServiceCallStarted" for kind, _ in events), 60)
+    evidence["admitted_events"] = [kind for kind, _ in admitted]
+    evidence["call_issued_at"] = now()
+    workers.kill(caller_runtime, caller_queue)
+    evidence["caller_worker_stopped_at"] = now()
+    run.check(f"{label}: the authored call is admitted as ServiceCallStarted",
+              started.get("ok") and [kind for kind, _ in admitted] == ["ServiceCallStarted"], evidence)
+
+    # The service runs the call in `billing` while the caller has no worker.
+    evidence["service_worker"] = workers.start(service_runtime, service_queue, namespace="billing")
+    rows = await until(lambda: asyncio.to_thread(caller_call_rows, workflow_id),
+                       lambda rows: len(rows) == 1 and rows[0].get("status") == "completed", 90)
+    evidence["call_completed_at"] = now()
+    evidence["caller_history_rows"] = rows
+
+    # A fresh caller worker replays the run from its history and finishes it.
+    evidence["caller_worker_restarted_at"] = now()
+    evidence["second_caller_worker"] = workers.start(caller_runtime, caller_queue, namespace="orders")
+    result = await client({"action": "result", "workflow_id": workflow_id, "run_id": run_id, "timeout": 90})
+    evidence["result"] = result
+    workers.kill(caller_runtime, caller_queue)
+    workers.kill(service_runtime, service_queue)
+    events = service_call_events(workflow_id, run_id)
+    rows = caller_call_rows(workflow_id)
+    invocations = service_invocations(service_runtime, order)
+    evidence.update({"events": events, "caller_history_rows": rows, "service_invocation_count": invocations})
+    call_ids = {payload.get("service_call_id") for _, payload in events}
+    sequences = {payload.get("sequence") for _, payload in events}
+    rendered = json.dumps(result.get("value"), sort_keys=True, default=str)
+    run.check(f"{label}: the caller completes with the service's result after a cold replay",
+              result.get("ok") is True and order in rendered and service_runtime in rendered,
+              {"result": result})
+    run.check(f"{label}: the caller's history holds one ServiceCallStarted and one ServiceCallCompleted for one call",
+              [kind for kind, _ in events] == ["ServiceCallStarted", "ServiceCallCompleted"]
+              and len(call_ids) == 1 and None not in call_ids and len(sequences) == 1,
+              {"events": [[kind, payload.get("sequence"), payload.get("service_call_id")] for kind, payload in events]})
+    run.check(f"{label}: the caller history route lists the one completed call",
+              len(rows) == 1 and rows[0].get("service_call_id") in call_ids and rows[0].get("status") == "completed"
+              and rows[0].get("target_namespace") == "billing",
+              rows)
+    run.check(f"{label}: the service ran the call exactly once", invocations == 1, {"service_invocation_count": invocations})
+
+
+async def authored_refusals(run, orders):
+    """An image that does not advertise start_service_operation.
+
+    Python SDK 2.46.0 and later refuse in workflow code and fail the run with
+    ServiceOperationsUnavailable (sdk-python#518); earlier ones send the
+    command. An image before Server #1746's third slice refuses it; a later
+    one admits the caller's activity_execution call, whose activity no worker
+    here runs, so the caller waits.
+    """
+    python_refuses = version_at_least(importlib.metadata.version("durable-workflow"), (2, 46, 0))
+    failures = {}
+    admitted = {}
+    workers = Workers()
+    try:
+        for runtime in RUNTIMES:
+            queue = f"native-nexus-{runtime}-{uuid.uuid4().hex[:6]}"
+            workers.start(runtime, queue, namespace="orders")
+            workflow_id = f"native-nexus-caller-{runtime}-{uuid.uuid4().hex[:8]}"
+            started = await PythonClient(orders)({"action": "start", "workflow_type": CALLER,
+                                                  "workflow_id": workflow_id, "task_queue": queue,
+                                                  "input": ["o-4"]})
+            await asyncio.sleep(6)
+            _, events = history_events(workflow_id, started.get("run_id"), namespace="orders")
+            described = await PythonClient(orders)({"action": "describe", "workflow_id": workflow_id})
+            failures[runtime] = workflow_failure(workflow_id, started.get("run_id"), "orders")
+            run.observations[f"{runtime}-authored-caller"] = {"start": started, "events": events,
+                                                              "describe": described,
+                                                              "failure": failures[runtime]}
+            fails_run = runtime == "sdk-python" and python_refuses
+            sends = runtime == "sdk-python" and not python_refuses
+            admitted[runtime] = any(str(e) == "ServiceCallStarted" for e in events)
+            called = any(str(e).startswith("ServiceCall") for e in events)
+            run.check(f"{runtime} authored caller: native admits no service call from workflow code"
+                      + (", or admits its activity call" if sends else ""),
+                      started.get("ok") and (not called or (sends and admitted[runtime]))
+                      and (described.get("status") == "failed" if fails_run
+                           else described.get("status") not in ("completed", "failed")),
+                      {"events": events, "describe": described})
+    finally:
+        workers.stop_all()
+    # The PHP SDK refuses locally because the image does not advertise
+    # start_service_operation. An earlier Python SDK sends it: an image
+    # before Server #1746 refuses the command, a later one refused the
+    # caller's activity_execution operation until its third slice, and
+    # one since admits it.
+    for runtime, markers in (("sdk-php", ("service_operations_unavailable",)),
+                             ("sdk-python", None if python_refuses
+                              else ("unsupported_workflow_command", "rust_capability_not_implemented"))):
+        if markers is None:
+            run.check(f"{runtime} authored caller: the run fails with ServiceOperationsUnavailable",
+                      "ServiceOperationsUnavailable" in json.dumps(failures.get(runtime)), failures.get(runtime))
+            continue
+        if admitted.get(runtime):
+            continue
+        path = [name for name in os.listdir(RESULT_DIR) if name.startswith(f"worker-{runtime}-native-nexus")]
+        text = "".join(open(os.path.join(RESULT_DIR, name), encoding="utf8").read() for name in path)
+        run.check(f"{runtime} authored caller: the worker reports {' or '.join(markers)}",
+                  any(marker in text for marker in markers), text[-1500:])
 
 
 def check_cli_migrated(run, name, original, source_release):

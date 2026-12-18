@@ -94,12 +94,13 @@ async fn an_authored_start_workflow_call_runs_its_target_and_resumes_the_caller_
     let app = router(runtime.clone());
     billing_catalog(&app, &[("invoice", start_invoice())]).await;
     let (caller_run, task) = caller(&app, "authored-caller").await;
-    // Native does not advertise the command until every handler kind runs.
+    // Native advertises the command, and the Nexus capability, now that
+    // every handler kind runs or fails as a typed failure.
     let (status, info) = request(&app, "GET", "/api/cluster/info", Value::Null).await;
     let commands = &info["worker_protocol"]["server_capabilities"]["supported_workflow_task_commands"];
     assert!(status == StatusCode::OK && commands.as_array().is_some_and(|commands| !commands.is_empty()), "{info}");
-    assert!(!commands.as_array().unwrap().contains(&json!("start_service_operation")), "{commands}");
-    assert_eq!(info["capabilities"]["nexus"], false, "{info}");
+    assert!(commands.as_array().unwrap().contains(&json!("start_service_operation")), "{commands}");
+    assert_eq!(info["capabilities"]["nexus"], true, "{info}");
 
     let (status, body) = finish_task(&app, &task, json!([call_command("invoice", json!({}))])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -289,17 +290,13 @@ async fn boundary_refusals_fail_the_call_in_the_callers_history() {
 }
 
 #[tokio::test]
-async fn unsupported_authored_calls_are_refused_before_anything_is_written() {
+async fn invalid_authored_calls_are_refused_before_anything_is_written() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
-    billing_catalog(&app, &[("notify", json!({"handler_binding_kind": "invocable_http",
-        "handler_target_reference": "https://carrier.example/notify"})), ("invoice", start_invoice())]).await;
+    billing_catalog(&app, &[("invoice", start_invoice())]).await;
     let (caller_run, task) = caller(&app, "authored-unsupported").await;
     for (command, status, field) in [
-        // Later slices: the invocable carrier kind, and these options.
-        (call_command("notify", json!({})), StatusCode::NOT_IMPLEMENTED, None),
-        (call_command("invoice", json!({"memo": {"a": "b"}})), StatusCode::NOT_IMPLEMENTED, None),
         // The engine's command rules.
         (call_command("invoice", json!({"wait_for": "forever"})), StatusCode::UNPROCESSABLE_ENTITY, Some("wait_for")),
         (call_command("invoice", json!({"mode_override": "parallel"})), StatusCode::UNPROCESSABLE_ENTITY, Some("mode_override")),
@@ -307,6 +304,8 @@ async fn unsupported_authored_calls_are_refused_before_anything_is_written() {
         (call_command("invoice", json!({"wait_timeout_seconds": -1})), StatusCode::UNPROCESSABLE_ENTITY, Some("wait_timeout_seconds")),
         (call_command("invoice", json!({"principal_subject": "admin"})), StatusCode::UNPROCESSABLE_ENTITY, Some("principal_subject")),
         (call_command("invoice", json!({"caller_namespace": "other"})), StatusCode::UNPROCESSABLE_ENTITY, Some("caller_namespace")),
+        (call_command("invoice", json!({"memo": "plain"})), StatusCode::UNPROCESSABLE_ENTITY, Some("memo")),
+        (call_command("invoice", json!({"duplicate_start_policy": "replace"})), StatusCode::UNPROCESSABLE_ENTITY, Some("duplicate_start_policy")),
     ] {
         let (answer, body) = finish_task(&app, &task, json!([command])).await;
         assert_eq!(answer, status, "{command}: {body}");

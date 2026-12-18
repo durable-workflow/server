@@ -149,14 +149,19 @@ signal is refused `403 forbidden` without changing history.
   `timed_out` past its operation deadline. `dw service-call:describe` and
   Waterline's service-call rows (operator and viewer) show the admitted,
   cancelled and timed-out calls as the SDK clients do, and Waterline's call
-  list has all three. Native's current boundary is checked explicitly.
-  Workflow-bound handlers are refused 501 `rust_capability_not_implemented`.
-  Authored caller workflows get no service call: the PHP SDK refuses locally
-  (`service_operations_unavailable`). Python SDK 2.46.0 and later fail the run
-  with `ServiceOperationsUnavailable`; earlier Python SDKs send the command
-  and native refuses it: `unsupported_workflow_command` before Server #1746,
-  and `rust_capability_not_implemented` for the scope's `activity_execution`
-  operation after it. Native authored Nexus support is Server #1746. Rust-involving Nexus directions are covered
+  list has all three. A workflow-bound handler starts its bound run. On an
+  image that lists `start_service_operation` in its worker protocol (Server
+  #1746), the scope checks `capabilities.nexus` and `nexus_contract`, then
+  runs authored caller workflows for PHP→PHP, PHP→Python, Python→PHP and
+  Python→Python against an `activity_execution` service in another
+  namespace. Each caller's worker is SIGKILLed once its call is admitted, the
+  service runs the call, and a fresh worker replays the caller and completes
+  it with the service's result: one `ServiceCallStarted`, one
+  `ServiceCallCompleted`, one caller-history row and exactly one service
+  invocation. An earlier image is checked for its explicit refusal: the PHP
+  SDK refuses locally (`service_operations_unavailable`), Python SDK 2.46.0
+  and later fail the run with `ServiceOperationsUnavailable`, and earlier
+  Python SDKs send the command. Rust-involving Nexus directions are covered
   by the Rust SDK's `tests/nexus/run.sh`.
 - `migration`: in-flight runs written through both SDKs before an upgrade.
   Each run has a signal applied, a signal accepted while no worker ran, and a

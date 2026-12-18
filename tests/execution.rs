@@ -369,6 +369,8 @@ mod workflow_service_calls;
 mod activity_service_calls;
 #[path = "execution/service_call_cancellation.rs"]
 mod service_call_cancellation;
+#[path = "execution/nexus_contract.rs"]
+mod nexus_contract;
 #[path = "execution/task_queue_build_ids.rs"]
 mod task_queue_build_ids;
 #[path = "execution/start_timeouts.rs"]

@@ -37,6 +37,13 @@ use tokio::sync::Semaphore;
 
 /// The capability a worker advertises to take a Nexus cancellation.
 pub(crate) const NEXUS_CAPABILITY: &str = "nexus_cooperative_cancellation";
+/// The server capability naming the binding kinds a Nexus cancellation
+/// reaches, and those kinds (`NexusCooperativeCancellationPolicy`).
+pub(crate) const BINDING_KINDS_CAPABILITY: &str = "nexus_cooperative_cancellation_binding_kinds";
+pub(crate) const BINDING_KINDS: &[&str] = &["workflow_run"];
+/// A run's service-call and cooperative cancellation events, for the replay
+/// gate (`requiresCapabilityForReplay`).
+pub(super) const REPLAY_EVENTS_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','CooperativeCancellationRequested','CooperativeCancellationDelivered') ORDER BY sequence";
 const COOPERATIVE_CAPABILITY: &str = "cooperative_cancellation";
 const MINIMUM_PROTOCOL_VERSION: &str = "1.20";
 /// The task payload key that holds a delivery waiting on a call.
@@ -147,6 +154,46 @@ fn ownership_failure(call: &Call, caller: (&str, &str, &str), target: (&str, &st
     None
 }
 
+/// The Server's `NexusCooperativeCancellationPolicy::supports`: cooperative
+/// cancellation at protocol 1.20, and the Nexus capability.
+pub(crate) fn supports(capabilities: &Value, protocol: &str) -> bool {
+    crate::runtime::cooperative::supports(capabilities, protocol)
+        && capabilities.as_array().is_some_and(|items| items.iter().any(|item| item == NEXUS_CAPABILITY))
+}
+
+/// `NexusCooperativeCancellationPolicy::requiresCapabilityForReplay` over a
+/// run's service-call and cooperative cancellation events, each `(history
+/// sequence, type, payload)` in history order. A run that holds a
+/// cancellation request needs the capability to replay it when it delivered
+/// a request at a service call, or has a sync call that waits for completion
+/// and either has not resolved or resolved after the request with no delivery
+/// recorded yet.
+pub(crate) fn requires_capability_for_replay(events: &[(i64, String, Value)], request_command: &str, delivery_sequence: Option<i64>) -> bool {
+    if !events.iter().any(|(_, kind, _)| kind == "ServiceCallStarted") {
+        return false;
+    }
+    let mut calls = Vec::new();
+    let mut outcomes = std::collections::BTreeMap::new();
+    let mut request_sequence = None;
+    for (sequence, kind, payload) in events {
+        match kind.as_str() {
+            "CooperativeCancellationDelivered" if payload["call_kind"] == "service_operation" => return true,
+            "CooperativeCancellationRequested" if payload["workflow_command_id"] == request_command => request_sequence = Some(*sequence),
+            "ServiceCallStarted" if payload["operation_mode"] == "sync" && payload["wait_for"] == "completed" => {
+                calls.push(payload["sequence"].as_i64());
+            }
+            "ServiceCallCompleted" | "ServiceCallFailed" | "ServiceCallCancelled" => {
+                outcomes.insert(payload["sequence"].as_i64(), *sequence);
+            }
+            _ => {}
+        }
+    }
+    calls.iter().any(|call| match outcomes.get(call) {
+        None => true,
+        Some(outcome) => delivery_sequence.is_none() && request_sequence.is_none_or(|request| *outcome > request),
+    })
+}
+
 fn string_list(value: Option<Value>) -> Vec<String> {
     value.and_then(|value| value.as_array().cloned()).unwrap_or_default().iter()
         .filter_map(|item| item.as_str().map(str::to_owned)).collect()
@@ -164,6 +211,21 @@ struct Worker {
 }
 
 store_methods! {
+    /// `WorkflowReplayEligibility::allows`' Nexus clause for a run that holds
+    /// a cancellation request: whether its history needs a worker with the
+    /// Nexus capability. One indexed read of the run's service-call and
+    /// cooperative cancellation events; a run without a request reads nothing.
+    pub(crate) async fn nexus_capability_required_for_replay(connection: &mut DB::Connection, run: &DB::Row) -> Result<bool> {
+        let Some(request) = DB::optional_string(run, "cancellation_request_command_id")? else {
+            return Ok(false);
+        };
+        let rows = Self::query(REPLAY_EVENTS_SQL).bind(DB::string(run, "id")?.as_str()).fetch_all(&mut *connection).await?;
+        let events = rows.iter()
+            .map(|row| Ok((DB::number(row, "sequence")?, DB::string(row, "event_type")?, DB::document_row(row, "payload")?)))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(requires_capability_for_replay(&events, &request, DB::optional_number(run, "cancellation_delivery_sequence")?))
+    }
+
     async fn caller_admissions(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Admissions> {
         let mut admissions = Admissions { events: Vec::new(), resolved: Vec::new() };
         for row in Self::query(CALLER_EVENTS_SQL).bind(run_id).fetch_all(&mut **tx).await? {
@@ -629,10 +691,43 @@ mod tests {
     #[test]
     fn mysql_converts_the_cancellation_statements() {
         for (sql, positions) in [(CALLER_EVENTS_SQL, 1), (CALLER_CALL_SQL, 4), (TARGET_RUN_SQL, 3), (TARGET_INSTANCE_SQL, 2),
-            (LIVE_CLAIMS_SQL, 2), (QUEUE_WORKERS_SQL, 2), (STARTED_SQL, 1), (HELD_TASKS_SQL, 1), (CONTINUED_CALLS_SQL, 1)]
+            (LIVE_CLAIMS_SQL, 2), (QUEUE_WORKERS_SQL, 2), (STARTED_SQL, 1), (HELD_TASKS_SQL, 1), (CONTINUED_CALLS_SQL, 1),
+            (REPLAY_EVENTS_SQL, 1)]
         {
             assert_eq!(sqlx::MySql::statement(sql).matches('?').count(), positions, "{sql}");
         }
+    }
+
+    #[test]
+    fn a_requested_cancellation_needs_the_nexus_capability_while_a_sync_call_is_open_or_resolved_after_it() {
+        let started = |sequence: i64, call: i64, mode: &str, wait: &str| (sequence, "ServiceCallStarted".to_owned(),
+            json!({"sequence": call, "operation_mode": mode, "wait_for": wait}));
+        let closed = |sequence: i64, call: i64| (sequence, "ServiceCallCompleted".to_owned(), json!({"sequence": call}));
+        let requested = |sequence: i64, command: &str| (sequence, "CooperativeCancellationRequested".to_owned(),
+            json!({"workflow_command_id": command}));
+        // No service call: nothing to gate.
+        assert!(!requires_capability_for_replay(&[requested(3, "req")], "req", None));
+        // An open sync call that waits for completion.
+        assert!(requires_capability_for_replay(&[started(4, 1, "sync", "completed"), requested(5, "req")], "req", None));
+        // An async call, or one that waits only for acceptance, carries nothing.
+        assert!(!requires_capability_for_replay(&[started(4, 1, "async", "completed"), requested(5, "req")], "req", None));
+        assert!(!requires_capability_for_replay(&[started(4, 1, "sync", "accepted"), requested(5, "req")], "req", None));
+        // Resolved before the request: replayable without it.
+        assert!(!requires_capability_for_replay(&[started(4, 1, "sync", "completed"), closed(5, 1), requested(6, "req")], "req", None));
+        // Resolved after the request and not yet delivered.
+        let after = [started(4, 1, "sync", "completed"), requested(5, "req"), closed(6, 1)];
+        assert!(requires_capability_for_replay(&after, "req", None));
+        assert!(!requires_capability_for_replay(&after, "req", Some(2)));
+        // Another request's event does not place this one.
+        assert!(requires_capability_for_replay(&[started(4, 1, "sync", "completed"), closed(5, 1), requested(6, "other")], "req", None));
+        // A delivery at a service call always needs it.
+        let delivered = (7, "CooperativeCancellationDelivered".to_owned(), json!({"call_kind": "service_operation"}));
+        assert!(requires_capability_for_replay(&[started(4, 1, "sync", "completed"), closed(5, 1), requested(6, "req"), delivered],
+            "req", Some(1)));
+        // The worker side: cooperative cancellation at 1.20 and the Nexus capability.
+        assert!(supports(&json!(["cooperative_cancellation", NEXUS_CAPABILITY]), "1.20"));
+        assert!(!supports(&json!(["cooperative_cancellation"]), "1.20"));
+        assert!(!supports(&json!(["cooperative_cancellation", NEXUS_CAPABILITY]), "1.19"));
     }
 
     #[test]

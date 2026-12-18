@@ -4,8 +4,9 @@ declare(strict_types=1);
 
 // Application fixture for native-sdk-published-artifacts.sh, run with the
 // published durable-workflow/sdk package that the probe image installed from
-// Packagist. `worker <queue>` serves the Counter workflow; `client` reads one
-// JSON request on stdin and prints one JSON result.
+// Packagist. `worker <queue>` serves the Counter workflow, the Nexus caller
+// workflow and the Nexus service activity; `client` reads one JSON request on
+// stdin and prints one JSON result.
 
 require '/opt/php/vendor/autoload.php';
 
@@ -13,11 +14,13 @@ use DurableWorkflow\Client;
 use DurableWorkflow\Codec\AvroPayloadCodec;
 use DurableWorkflow\Model\ServiceOperationOptions;
 use DurableWorkflow\Worker;
+use DurableWorkflow\Worker\ActivityContext;
 use DurableWorkflow\Worker\QueryContext;
 use DurableWorkflow\Worker\WorkflowContext;
 
 const COUNTER = 'conformance.native.counter';
 const CALLER = 'conformance.native.nexus-caller';
+const INVOICE = 'conformance.native.invoice';
 
 function client(?string $namespace = null): Client
 {
@@ -167,9 +170,18 @@ $worker->declareSignal(COUNTER, 'set', static fn (int $value): null => null);
 $worker->declareSignal(COUNTER, 'finish');
 $worker->registerQuery(COUNTER, 'current', static fn (QueryContext $context): array => counterState($context, $codec));
 // An authored cross-namespace service call, as the docs-site guide shows.
-$worker->registerWorkflow(CALLER, static function (WorkflowContext $context, string $order): array {
-    $result = $context->serviceOperation('billing', 'invoices', 'create', ['order' => $order], ['namespace' => 'billing']);
+// The operation defaults to the scope's activity_execution operation.
+$worker->registerWorkflow(CALLER, static function (WorkflowContext $context, string $order, string $operation = 'create'): array {
+    $result = $context->serviceOperation('billing', 'invoices', $operation, [['order' => $order]], ['namespace' => 'billing']);
 
-    return ['result' => (array) $result];
+    return ['result' => $result->responsePayload, 'service_call_id' => $result->serviceCallId, 'caller_runtime' => 'sdk-php'];
+});
+// The service: the activity an activity_execution operation runs in the
+// target namespace. Each invocation is logged once, so the probe counts them.
+$worker->registerActivity(INVOICE, static function (ActivityContext $context, array $request): array {
+    fwrite(STDERR, json_encode(['event' => 'service-invoked', 'activity' => INVOICE, 'order' => $request['order'] ?? null,
+        'pid' => getmypid()], JSON_THROW_ON_ERROR)."\n");
+
+    return ['order' => $request['order'] ?? null, 'service_runtime' => 'sdk-php'];
 });
 $worker->run(1);

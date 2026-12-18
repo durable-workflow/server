@@ -176,7 +176,9 @@ where
         let protocol = DB::optional_document_row(worker, "process_metrics")?
             .and_then(|metrics| trimmed(metrics[super::worker_management::PROTOCOL_METRIC].as_str()));
         if Self::cancellation_request(run)?.is_some()
-            && !super::cooperative::supports(&capabilities, protocol.as_deref().unwrap_or(""))
+            && (!super::cooperative::supports(&capabilities, protocol.as_deref().unwrap_or(""))
+                || !super::service_calls::cancellation::supports(&capabilities, protocol.as_deref().unwrap_or(""))
+                    && Self::nexus_capability_required_for_replay(connection, run).await?)
         {
             return Ok(false);
         }

@@ -1217,6 +1217,11 @@ pub(crate) struct Execution {
     business_key: Option<String>,
     wait_for: Option<String>,
     wait_timeout_seconds: Option<i64>,
+    /// A `workflow_run` binding's start options (`workflowStartOptions`).
+    labels: Option<Value>,
+    memo: Option<Value>,
+    search_attributes: Option<Value>,
+    duplicate_start_policy: Option<String>,
 }
 
 /// What `execute_service_call` answers, and what a workflow-bound call still
@@ -1320,6 +1325,7 @@ impl super::Runtime {
             self.validate_service_call_search_attributes(attributes.clone()).await?;
         }
         let text = |key: &str| at(&validated, key).as_str().map(str::to_owned);
+        let document = |key: &str| Some(at(&validated, key).clone()).filter(|value| value.is_object() || value.is_array());
         // A workflow-bound handler reads the arguments as one blob: an
         // envelope's, or a list of plain values encoded (Server #1746).
         let arguments = match at(&validated, "arguments") {
@@ -1341,6 +1347,10 @@ impl super::Runtime {
             business_key: text("business_key"),
             wait_for: text("wait_for"),
             wait_timeout_seconds: at(&validated, "wait_timeout_seconds").as_i64(),
+            labels: document("labels"),
+            memo: document("memo"),
+            search_attributes: document("search_attributes"),
+            duplicate_start_policy: text("duplicate_start_policy"),
         };
         let executed = self.execute_service_call(names, execution, caller, self.transition_codec.clone(), self.structural).await?;
         let Some(follow_up) = executed.follow_up else {
@@ -1870,7 +1880,9 @@ store_methods! {
             let input = handlers::HandlerInput { blob: execution.arguments.as_deref(),
                 target_instance: execution.target_instance.as_deref(), business_key: execution.business_key.as_deref(),
                 queue: execution.queue.as_deref(), connection: execution.connection.as_deref(),
-                codec: codec.clone(), limits, attempt, max };
+                labels: execution.labels.as_ref(), memo: execution.memo.as_ref(),
+                search_attributes: execution.search_attributes.as_ref(),
+                duplicate_start_policy: execution.duplicate_start_policy.as_deref(), codec: codec.clone(), limits, attempt, max };
             result = if handlers::workflow_bound(kind) {
                 self.run_workflow_handler(&mut tx, call, operation, &input).await?
             } else if activities::runs(kind, operation) {
