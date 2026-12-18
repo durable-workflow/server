@@ -8195,16 +8195,24 @@ where
     }
 
     pub(super) fn event(row: DB::Row) -> Result<Value> {
+        Self::event_in(row, None)
+    }
+
+    /// An event, and with `namespace` the event as a task delivers it: the
+    /// member `present_task_history` gives a workflow task's events.
+    fn event_in(row: DB::Row, namespace: Option<&str>) -> Result<Value> {
         let event_type = DB::string(&row, "event_type")?;
         let payload =
             super::history_presentation::payload(DB::document_row(&row, "payload")?, &event_type);
-        Ok(
-            json!({"id": DB::string(&row,"id")?, "sequence": DB::number(&row,"sequence")?, "event_type": DB::string(&row,"event_type")?,
+        let mut event = json!({"id": DB::string(&row,"id")?, "sequence": DB::number(&row,"sequence")?, "event_type": DB::string(&row,"event_type")?,
         "payload": payload,
         // A Waterline v1 projection may hold untimed events; PHP reads them as null.
         "recorded_at": DB::optional_instant(&row,"recorded_at")?.map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)),
-        "workflow_task_id": DB::optional_string(&row,"workflow_task_id")?, "workflow_command_id": DB::optional_string(&row,"workflow_command_id")?}),
-        )
+        "workflow_task_id": DB::optional_string(&row,"workflow_task_id")?, "workflow_command_id": DB::optional_string(&row,"workflow_command_id")?});
+        if let Some(namespace) = namespace {
+            event["namespace"] = json!(namespace);
+        }
+        Ok(event)
     }
 
     /// The worker uses each event's namespace to prove retained-claim
@@ -8332,6 +8340,16 @@ where
     pub(super) async fn history_page_through(
         connection: &mut DB::Connection, run_id: &str, after_sequence: i64, page_size: i64, total: i64,
     ) -> Result<(Vec<Value>, Option<i64>)> {
+        Self::task_history_page_through(connection, run_id, after_sequence, page_size, total, None).await
+    }
+
+    /// `history_page_through`, each event naming `namespace` as a workflow
+    /// task's events do. Query and update-validation tasks carry this
+    /// history: SDK scope replay checks every event's namespace (Server #1920).
+    pub(super) async fn task_history_page_through(
+        connection: &mut DB::Connection, run_id: &str, after_sequence: i64, page_size: i64, total: i64,
+        namespace: Option<&str>,
+    ) -> Result<(Vec<Value>, Option<i64>)> {
         if after_sequence >= total {
             return Ok((Vec::new(), None));
         }
@@ -8362,7 +8380,7 @@ where
         }
         let next = (last < total).then_some(last);
         Ok((
-            rows.into_iter().map(Self::event).collect::<Result<_>>()?,
+            rows.into_iter().map(|row| Self::event_in(row, namespace)).collect::<Result<_>>()?,
             next,
         ))
     }

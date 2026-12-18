@@ -1075,27 +1075,29 @@ where
             .fetch_optional(&mut *connection)
             .await?
         {
-            // `workflowReplayPayload`: the whole history, unpaged.
+            // `workflowReplayPayload`: the whole history, unpaged, through the
+            // sequence the payload names. Each event names the task's
+            // namespace, as on a workflow task (Server #1920).
+            let through = match history_cut {
+                Some(cut) => cut,
+                None => DB::optional_number(&run, "last_history_sequence")?.unwrap_or(0),
+            };
+            let namespace = DB::string(&task, "namespace")?;
             let mut history = Vec::new();
             let mut after = 0;
             loop {
-                let (page, next) = if let Some(cut) = history_cut {
-                    let (page, next) = Self::history_page_through(connection, &run_id, after, 1000, cut).await?;
-                    (page, next.is_some())
-                } else {
-                    let (page, next) = Self::history_page_connection(connection, &run_id, after, 1000).await?;
-                    (page, next.is_some())
-                };
+                let (page, next) =
+                    Self::task_history_page_through(connection, &run_id, after, 1000, through, Some(&namespace)).await?;
                 after = page.last().and_then(|event| event["sequence"].as_i64()).unwrap_or(after);
                 history.extend(page);
-                if !next {
+                if next.is_none() {
                     break;
                 }
             }
             payload = json!({"workflow_class":DB::optional_string(&run, "workflow_class")?,
                 "workflow_arguments":DB::optional_string(&run, "arguments")?.as_deref().map(wire),
                 "run_status":DB::string(&run, "status")?,
-                "last_history_sequence":history_cut.unwrap_or(DB::optional_number(&run, "last_history_sequence")?.unwrap_or(0)),
+                "last_history_sequence":through,
                 "history_events":history});
             if let Some(snapshot) = snapshot {
                 for field in ["run_status", "workflow_task_turns", "workflow_task_turn_inputs"] {
