@@ -5,11 +5,11 @@ type: application
 # The chart's own semver version. Bumped on every chart release; treated as
 # independent of the server image version (appVersion). Breaking-change rules
 # for this version live in docs/UPGRADING.md alongside the chart.
-version: 6.13.0
+version: 6.14.0
 # The immutable native Durable Workflow Server this chart release packages.
 # The onboarding default in values.yaml and appVersion are generated from the
 # checked-in source release record (helm_chart.app_version).
-appVersion: "3.66.0"
+appVersion: "3.67.0"
 kubeVersion: ">=1.27.0-0"
 home: https://durable-workflow.github.io/docs/2.0/deployment
 sources:
@@ -28,10 +28,10 @@ annotations:
   # exact commit that most recently changed the packaged chart.
   org.opencontainers.image.source: https://github.com/durable-workflow/server
   dev.durable-workflow.source-revision: "unreleased"
-  dev.durable-workflow.image-reference: "docker.io/durableworkflow/server:3.66.0"
+  dev.durable-workflow.image-reference: "docker.io/durableworkflow/server:3.67.0"
   artifacthub.io/license: MIT
   artifacthub.io/category: integration-delivery
   # Free-form changelog for the current chart release shown by Artifact Hub.
   artifacthub.io/changes: |
     - kind: added
-      description: "Selects Server 3.66.0 (native): worker answers cost about 5 to 10 times less to build, with unchanged bytes (#1915, #1916, #1918). Workflow lists no longer refuse a page holding build-pinned runs (#1791, #1919). Query, update-validation and continuation history name each event's namespace and carry a SignalReceived event's late workflow_sequence (#1920, #1921, #1922, #1923). Same schema as 3.65.0; values are unchanged. See docs/UPGRADING.md."
+      description: "Selects Server 3.67.0 (native): selections can race a child workflow or a group of children against a timer, and a timer against a condition wait, and list the pairs they admit in server_capabilities.selection_member_pairs (#1808, #1927). Activities in a cancellation scope can use the abandon cancellation policy (#1808, #1927). Same schema as 3.66.0; values are unchanged. See docs/UPGRADING.md."
