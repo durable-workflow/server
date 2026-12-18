@@ -103,6 +103,15 @@ only member read from configuration, and per set of advertised response
 projections. A change to either renders them again, so the digest changes
 exactly when the capabilities do.
 
+Handlers do not build the object either (#1916). A handler puts a slot where
+the object goes: a short string with a random per-process nonce that names the
+document (the base capabilities, or those with a set of advertised
+projections). The digest layer writes the cached compact text of that document
+in the slot's place, or the digest or the tagged copy for a worker that opted
+in. An answer is the same bytes it was when handlers built the object. A
+response projection measures an answer with each slot as its text, so its
+bounds are unchanged. A slot is never stored.
+
 The OpenAPI document (`worker-protocol-api.openapi.yaml`, version 99 and later)
 describes the header as `ServerCapabilitiesDigestHeader`, a digest string as
 `ServerCapabilitiesDigest`, and the opt-in as

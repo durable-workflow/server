@@ -681,7 +681,10 @@ DELETE FROM dw_poll_receipts WHERE (namespace,worker_id,kind,request_id) IN (
         time.map(Self::bind_time)
     }
     fn document(value: &Value) -> String {
-        value.to_string()
+        let document = value.to_string();
+        #[cfg(debug_assertions)]
+        super::capabilities_digest::debug_assert_unslotted(&document);
+        document
     }
     fn string(row: &Self::Row, field: &str) -> Result<String> {
         Ok(row.try_get(field)?)

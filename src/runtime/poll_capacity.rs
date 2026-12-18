@@ -187,7 +187,7 @@ fn exhausted(pool: Pool, namespace: &str, task_queue: &str, task_kind: &str) -> 
             "retry_after_seconds": RETRY_AFTER_SECONDS,
             "retryable": true,
             "protocol_version": super::WORKER_PROTOCOL_VERSION,
-            "server_capabilities": super::store::capabilities(),
+            "server_capabilities": super::store::capabilities_slot(),
         }),
     }
 }

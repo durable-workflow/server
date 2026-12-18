@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use super::command_context::CommandRequest;
 use super::http_request_metrics::{self, HttpRequestMetrics};
 use super::runtime_credentials::Principal;
-use super::{Result, Runtime, cancellation::TerminalCommand, refuse, store::capabilities};
+use super::{Result, Runtime, cancellation::TerminalCommand, refuse, store::{capabilities, capabilities_slot}};
 
 use super::avro_json_ingress::{
     ActivityComplete, ActivityFail, ActivityHeartbeat, ActivityWorkerBody, ContinuationComplete, ControlBody,
@@ -892,7 +892,7 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
 
 /// Every answer on a plane carries its version header, and every worker
 /// answer its body envelope.
-async fn finish_answer(mut response: Response, worker: bool, header: &'static str, version: &'static str) -> Response {
+pub(super) async fn finish_answer(mut response: Response, worker: bool, header: &'static str, version: &'static str) -> Response {
     if worker && response.extensions().get::<ExactTaskOfferRefusal>().is_none() {
         response = worker_protocol_envelope(response).await;
     }
@@ -942,17 +942,20 @@ fn complete_worker_envelope(bytes: &[u8]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(bytes).ok()?;
     // Values are kept as their raw text and never parsed into numbers.
     let ObjectMembers(members) = serde_json::from_str(text).ok()?;
-    let envelope = [
-        ("protocol_version", json!(super::WORKER_PROTOCOL_VERSION)),
-        ("server_capabilities", capabilities()),
+    // Each value is made only when it is set; the capabilities are a slot
+    // the digest layer writes (#1916).
+    let envelope: [(&str, fn() -> Value); 2] = [
+        ("protocol_version", || json!(super::WORKER_PROTOCOL_VERSION)),
+        ("server_capabilities", capabilities_slot),
     ];
     // As in PHP's decoded array, the last of duplicate names is the value.
     let value = |name: &str| {
         members.iter().rev().find(|(key, _)| key == name).map(|(_, raw)| raw.get())
     };
-    let unset: Vec<&(&str, Value)> = envelope
+    let unset: Vec<(&str, Value)> = envelope
         .iter()
         .filter(|(name, _)| value(name).is_none_or(|raw| raw == "null"))
+        .map(|(name, make)| (*name, make()))
         .collect();
     if unset.is_empty() {
         return None;
@@ -1454,7 +1457,7 @@ pub(super) async fn admission_error(
 ) -> Response {
     let (header, version) = if worker {
         body["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
-        body["server_capabilities"] = capabilities();
+        body["server_capabilities"] = capabilities_slot();
         ("x-durable-workflow-protocol-version", super::WORKER_PROTOCOL_VERSION)
     } else {
         body = super::control_plane::admission_response(request, body).await;
@@ -2507,7 +2510,7 @@ async fn register(
     }
     let confirmation = super::avro_json_strict::confirmation(runtime.strict_phases(), &body);
     let registered = runtime.register(body, Some(protocol)).await.map_err(worker_refusal)?;
-    let mut response = worker_response(registered);
+    let mut response = worker_envelope(registered, capabilities());
     if strict {
         response["avro_json_strict"] = confirmation;
     }
@@ -2621,7 +2624,7 @@ async fn workflow_task_response(
 /// against: every capabilities copy as the digest layer leaves it, less a
 /// digest member that layer may add to each.
 fn projection_envelope(runtime: &Runtime, headers: &HeaderMap, mut answer: Value) -> (Value, super::avro_json_workflow_egress::Bounds) {
-    let current = runtime.advertised_projections().capabilities();
+    let current = runtime.advertised_projections().slot();
     if answer["protocol_version"].is_null() {
         answer["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
     }
@@ -2665,7 +2668,7 @@ async fn strict_projection(
     let protocol = request_protocol(headers).map_err(|_| Decline::Transient)?;
     let (answer, bounds) = projection_envelope(runtime, headers, answer.clone());
     if !super::avro_json_workflow_egress::any_payload(&answer) {
-        return serde_json::to_vec(&answer).map_err(|_| Decline::Transient);
+        return serde_json::to_vec(&super::capabilities_digest::Spliced(&answer)).map_err(|_| Decline::Transient);
     }
     runtime.project_workflow_response(requester, &answer, page, bounds, protocol, super::avro_json_strict_workflow::CODEC_WAIT)
         .await.map_err(super::avro_json_strict_workflow::decline)
@@ -2744,7 +2747,7 @@ async fn strict_answer(
             let ineligible = json!({"task_id": answer["task_id"], "activity_attempt_id": answer["activity_attempt_id"],
                 "continuation": {"version": 1, "eligible": false, "reason": "avro_json_projection"},
                 "protocol_version": super::WORKER_PROTOCOL_VERSION,
-                "server_capabilities": runtime.advertised_projections().capabilities()});
+                "server_capabilities": runtime.advertised_projections().slot()});
             (status, Json(ineligible)).into_response()
         }
         _ => worker_refusal(super::avro_json_strict_workflow::retry_later()).into_response(),
@@ -2831,9 +2834,14 @@ fn poll_surface(answer: &Value) -> super::avro_json_workflow_egress::Surface {
     }
 }
 
-fn worker_response(mut body: Value) -> Value {
+pub(super) fn worker_response(body: Value) -> Value {
+    worker_envelope(body, capabilities_slot())
+}
+
+/// `body` with the worker protocol version and these capabilities.
+fn worker_envelope(mut body: Value, capabilities: Value) -> Value {
     body["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
-    body["server_capabilities"] = capabilities();
+    body["server_capabilities"] = capabilities;
     body
 }
 /// A worker session answer: PHP's status, its body repeating it, and the
@@ -3612,7 +3620,7 @@ async fn poll_activity(
         if answer["protocol_version"].is_null() {
             answer["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
         }
-        answer["server_capabilities"] = runtime.advertised_projections().capabilities();
+        answer["server_capabilities"] = runtime.advertised_projections().slot();
     }
     let answer = std::sync::Arc::new(answer);
     let growth = super::capabilities_digest::activity_poll_response_growth(&headers);
@@ -3633,7 +3641,7 @@ async fn strict_activity_delivery(
     if answer["protocol_version"].is_null() {
         answer["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
     }
-    answer["server_capabilities"] = runtime.advertised_projections().capabilities();
+    answer["server_capabilities"] = runtime.advertised_projections().slot();
     let answer = std::sync::Arc::new(answer);
     let growth = super::capabilities_digest::activity_poll_response_growth(headers);
     let decline = match token {
@@ -3695,7 +3703,7 @@ async fn strict_activity_poll(
         tokio::time::sleep(remaining - std::time::Duration::from_secs(whole)).await;
         if whole == 0 {
             let mut empty = super::store::activity_server_time("activity",
-                json!({"task": null, "poll_status": "empty", "server_capabilities": capabilities()}));
+                json!({"task": null, "poll_status": "empty", "server_capabilities": capabilities_slot()}));
             empty["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
             return Ok(Json(empty).into_response());
         }
@@ -4071,7 +4079,7 @@ fn completion_refusal(
             reason: "task_not_found",
         } if status == StatusCode::NOT_FOUND => {
             let mut response = json!({"task_id":task_id,"error":message,"reason":"task_not_found",
-                "protocol_version":super::WORKER_PROTOCOL_VERSION,"server_capabilities":capabilities()});
+                "protocol_version":super::WORKER_PROTOCOL_VERSION,"server_capabilities":capabilities_slot()});
             response[attempt_field] = attempt;
             super::RuntimeError::Protocol { status, response }
         }
@@ -4678,8 +4686,10 @@ async fn unavailable() -> Response {
 mod worker_envelope_tests {
     use super::*;
 
+    /// The completed body as the digest layer sends it, its slot written.
     fn complete(text: &str) -> Option<String> {
-        complete_worker_envelope(text.as_bytes()).map(|bytes| String::from_utf8(bytes).unwrap())
+        complete_worker_envelope(text.as_bytes())
+            .map(|bytes| super::super::capabilities_digest::write_all_slots(&String::from_utf8(bytes).unwrap()))
     }
 
     #[test]

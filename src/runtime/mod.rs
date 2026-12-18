@@ -59,6 +59,8 @@ mod cancellation;
 mod cancellation_cascade;
 mod cancellation_turn_repair;
 mod capabilities_digest;
+#[cfg(test)]
+mod capabilities_bench;
 mod cancellation_scopes;
 mod json_order;
 mod scope_checkpoint;
@@ -311,6 +313,16 @@ pub use waterline::{WaterlineEnvironment, WaterlineSettings};
 pub use waterline_ui::WaterlineUi;
 #[doc(hidden)]
 pub use http::route_roles;
+
+/// Debug builds only: whether handlers build the `server_capabilities`
+/// object into each worker answer, as before #1916, rather than a slot the
+/// digest layer writes. Every answer's bytes are the same either way; a
+/// test compares them.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn inline_server_capabilities(inline: bool) {
+    capabilities_digest::set_inline(inline);
+}
 
 /// The worker protocol version native implements and advertises.
 pub const WORKER_PROTOCOL_VERSION: &str = "1.20";

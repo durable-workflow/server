@@ -10,7 +10,7 @@ use super::laravel_rules::{self, Rule};
 use super::transaction::Transaction;
 use super::{
     Result, RuntimeError,
-    store::{capabilities, now},
+    store::{capabilities_slot, now},
 };
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -350,6 +350,6 @@ struct CooperativeContext {
 
 fn with_protocol(mut response: Value) -> Value {
     response["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
-    response["server_capabilities"] = capabilities();
+    response["server_capabilities"] = capabilities_slot();
     response
 }

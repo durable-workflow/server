@@ -411,7 +411,8 @@ impl<T: Serialize + ?Sized> Serialize for Replace<'_, T> {
         let mut map = serializer.serialize_map(Some(self.members.len()))?;
         for (key, value) in self.members {
             if key != self.field {
-                map.serialize_entry(key, value)?;
+                // Measured as sent: a capabilities slot as its text (#1916).
+                map.serialize_entry(key, &super::capabilities_digest::Spliced(value))?;
             } else if !self.last {
                 map.serialize_entry(key, self.value)?;
             }
@@ -824,7 +825,9 @@ mod tests {
         );
         assert!(std::str::from_utf8(&projected).unwrap().contains("-0.0"));
         json["task"]["arguments"] = first["task"]["arguments"].clone();
-        assert_eq!(json, *first);
+        // The projection writes the capabilities slot as its text (#1916).
+        let sent = serde_json::to_vec(&super::super::capabilities_digest::Spliced(&first)).unwrap();
+        assert_eq!(json, serde_json::from_slice::<Value>(&sent).unwrap());
 
         assert_eq!(response(&store, &first, None, TEST_BUDGET).await, binary);
         assert_eq!(

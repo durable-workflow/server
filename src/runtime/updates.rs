@@ -1807,7 +1807,7 @@ where
         Ok(json!({"task_id":task_id,"workflow_task_attempt":attempt.as_i64().map_or(Value::Null, Value::from),
             "error":error,
             "reason":reason,"protocol_version":super::WORKER_PROTOCOL_VERSION,
-            "server_capabilities":super::store::capabilities(),"recorded":false,"run_id":run_id,"task_status":"ready",
+            "server_capabilities":super::store::capabilities_slot(),"recorded":false,"run_id":run_id,"task_status":"ready",
             "resolved_sequence":resolved}))
     }
 

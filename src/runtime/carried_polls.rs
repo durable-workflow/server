@@ -57,7 +57,7 @@ impl Outcome {
             Self::Empty => Some(json!({"leased":false})),
             Self::Leased(mut task) => {
                 if workflow { super::history_pages::compress(&mut task, encoding)?; }
-                let answer = leased_answer(task, super::store::capabilities());
+                let answer = leased_answer(task, super::store::capabilities_slot());
                 let answer = if workflow { workflow_answer(answer) } else { super::store::activity_server_time("activity", answer) };
                 Some(leased(answer))
             }
@@ -76,6 +76,12 @@ fn leased_answer(task: Value, capabilities: Value) -> Value {
     answer.insert("server_capabilities".into(), capabilities);
     answer.insert("protocol_version".into(), json!(super::WORKER_PROTOCOL_VERSION));
     Value::Object(answer)
+}
+
+/// A carried activity poll's leased answer, as `Outcome::response` builds it.
+#[cfg(test)]
+pub(super) fn bench_leased_activity(task: Value, capabilities: Value) -> Value {
+    leased(super::store::activity_server_time("activity", leased_answer(task, capabilities)))
 }
 
 /// `{"leased": true, "answer": answer}`, without copying `answer`.

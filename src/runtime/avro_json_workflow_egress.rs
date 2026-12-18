@@ -11,6 +11,7 @@
 //! See `docs/contracts/avro-json-workflow-task-responses.md`.
 
 use super::Result;
+use super::capabilities_digest::Spliced;
 use crate::codec::ValueCodec;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
@@ -421,10 +422,11 @@ fn attempt(mut answer: Value, bounds: Bounds, holder: Option<&[&'static str]>) -
     let expanded = expand_pages(&mut answer)?;
     let codec = ValueCodec::new().map_err(|_| Reason::Unavailable)?;
     convert(&mut answer, bounds, &codec)?;
-    let size = serde_json::to_vec(&answer).map_err(|_| Reason::Unavailable)?.len();
+    // Measured and sent with each capabilities slot as its text (#1916).
+    let size = serde_json::to_vec(&Spliced(&answer)).map_err(|_| Reason::Unavailable)?.len();
     if size <= bounds.response_bytes {
         compress_pages(&mut answer, &expanded).map_err(|_| Reason::Unavailable)?;
-        return serde_json::to_vec(&answer).map(Attempt::Fits).map_err(|_| Reason::Unavailable);
+        return serde_json::to_vec(&Spliced(&answer)).map(Attempt::Fits).map_err(|_| Reason::Unavailable);
     }
     let holder = holder.ok_or(Reason::ResponseOverBudget)?;
     let mut page = &answer;

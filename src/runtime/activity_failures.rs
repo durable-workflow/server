@@ -438,7 +438,7 @@ where
                 status: StatusCode::CONFLICT,
                 response: json!({"task_id":task_id,"activity_attempt_id":attempt_id,"outcome":reported,
                     "recorded":false,"reason":"stale_attempt","next_task_id":null,
-                    "protocol_version":super::WORKER_PROTOCOL_VERSION,"server_capabilities":super::store::capabilities()}),
+                    "protocol_version":super::WORKER_PROTOCOL_VERSION,"server_capabilities":super::store::capabilities_slot()}),
             });
         }
         Self::closed_run_outcome(&mut tx, &task, &body, reported).await?;
@@ -689,7 +689,7 @@ store_methods! {
             response: json!({"task_id":task_id,"activity_attempt_id":attempt_id,"outcome":"failed","recorded":false,
                 "reason":super::failure_causes::READER_UNAVAILABLE,"next_task_id":null,
                 "message":"No qualified cause reader can claim this workflow run. Report the failure again without causes.",
-                "protocol_version":super::WORKER_PROTOCOL_VERSION,"server_capabilities":super::store::capabilities()}),
+                "protocol_version":super::WORKER_PROTOCOL_VERSION,"server_capabilities":super::store::capabilities_slot()}),
         })
     }
 }

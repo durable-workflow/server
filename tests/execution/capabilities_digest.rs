@@ -222,3 +222,80 @@ async fn the_digest_changes_exactly_when_the_capabilities_change() {
     runtime.close().await;
     database.remove().await;
 }
+
+/// Server #1916: every worker answer of one workflow (registration, both
+/// polls, both carried-poll completions, the final completion and a
+/// heartbeat), for each way a worker can hold the digest, from a plain
+/// instance and from one that advertises a response projection.
+async fn wire_answers() -> Vec<(String, Vec<u8>)> {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let mut captured = Vec::new();
+    for (instance, app) in [("plain", router(runtime.clone())), ("projecting", router(runtime.clone().with_avro_json_activity_poll(true)))] {
+        let current = digest_of(&advertised(&app).await);
+        let stale = format!("sha256:{}", "0".repeat(64));
+        for (mode, held) in [("none", None), ("unheld", Some("none")), ("stale", Some(stale.as_str())), ("current", Some(current.as_str()))] {
+            let queue = format!("wire-{instance}-{mode}");
+            let registered = call(&app, "POST", "/api/worker/register", json!({"worker_id":format!("{queue}-registration"),
+                "task_queue":queue,"runtime":"php","supported_workflow_types":["echo"],"supported_activity_types":["echo-activity"]}), held).await;
+            captured.push((format!("{instance}-{mode}-0-register"), registered.bytes));
+            for (index, answer) in one_workflow(&app, &queue, held).await.into_iter().enumerate() {
+                let route: String = answer.route.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+                captured.push((format!("{instance}-{mode}-{}-{route}", index + 1), answer.bytes));
+            }
+        }
+    }
+    runtime.close().await;
+    database.remove().await;
+    captured
+}
+
+/// An answer's bytes with what differs between two runs of one workflow
+/// masked: IDs, clock readings, the ready age, the registration token, and a
+/// heartbeat's retention pass (throttled by the process clock). Each is
+/// replaced where it stands; every other byte is kept.
+fn masked(bytes: &[u8]) -> String {
+    let mut text = std::str::from_utf8(bytes).unwrap().to_owned();
+    for (pattern, mask) in [
+        ("[0-9A-HJKMNP-TV-Z]{26}", "<id>"),
+        (r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z", "<time>"),
+        (r#""ready_age_ms":\d+"#, r#""ready_age_ms":<age>"#),
+        (r#""registration_token":"[0-9a-f]{32}""#, r#""registration_token":"<token>""#),
+        (r#""retention":\{[^}]*\}"#, r#""retention":<retention>"#),
+    ] {
+        text = regex_lite::Regex::new(pattern).unwrap().replace_all(&text, mask).into_owned();
+    }
+    text
+}
+
+/// Server #1916: handlers put a slot where `server_capabilities` goes, and
+/// the digest layer writes it. Every worker answer of one workflow is the
+/// same bytes as when the handlers built the object, with no header, an
+/// unheld or stale digest, and the current digest, from a plain instance and
+/// from a projecting one. Byte for byte, once the IDs and clock readings
+/// that differ between any two runs are masked.
+#[tokio::test]
+async fn slotted_answers_are_the_bytes_the_built_answers_were() {
+    durable_workflow_server::runtime::inline_server_capabilities(true);
+    let built = wire_answers().await;
+    durable_workflow_server::runtime::inline_server_capabilities(false);
+    let slotted = wire_answers().await;
+    assert_eq!(built.len(), slotted.len());
+    assert_eq!(built.len(), 56);
+    for ((name, built), (_, slotted)) in built.iter().zip(&slotted) {
+        let (built, slotted) = (masked(built), masked(slotted));
+        assert!(built == slotted, "{name}:\nbuilt   {built}\nslotted {slotted}");
+        // No slot reaches a worker.
+        assert!(!slotted.contains("\\u0000server_capabilities"), "{name}: {slotted}");
+    }
+    // Both kinds of carried poll, with each kind of copy.
+    let carried = |mode: &str, member: &str| {
+        let (_, bytes) = slotted.iter().find(|(name, bytes)| name.starts_with(mode)
+            && serde_json::from_slice::<Value>(bytes).unwrap()[member]["answer"]["task"].is_object()).unwrap();
+        serde_json::from_slice::<Value>(bytes).unwrap()[member]["answer"]["server_capabilities"].clone()
+    };
+    assert!(carried("plain-none-", "activity_poll")["supported_workflow_task_commands"].is_array());
+    assert!(carried("plain-none-", "workflow_poll")["supported_workflow_task_commands"].is_array());
+    assert!(carried("plain-stale-", "workflow_poll")["digest"].is_string());
+    assert!(carried("projecting-current-", "activity_poll").as_str().is_some_and(|digest| digest.starts_with("sha256:")));
+}

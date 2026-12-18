@@ -999,7 +999,7 @@ fn capability_rejection(task_id: &str, attempt: &Value, reason: &str, capability
             "reason": reason, "capability": capability, "requested_version": requested,
             "minimum_protocol_version": MINIMUM_PROTOCOL_VERSION,
             "remediation": "Use cold durable replay unless the registered worker manifest explicitly supports the required capability and exact cache identity.",
-            "protocol_version": super::WORKER_PROTOCOL_VERSION, "server_capabilities": super::store::capabilities()}),
+            "protocol_version": super::WORKER_PROTOCOL_VERSION, "server_capabilities": super::store::capabilities_slot()}),
     }
 }
 
