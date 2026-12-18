@@ -66,6 +66,25 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.11.0 / Server 3.64.0 (native)
+
+Chart 6.11.0 selects [native Server 3.64.0](../../../../docs/releases/3.64.0.md).
+It uses the same database schema as 3.63.2, so an upgrade from chart 6.10.x
+needs no schema step, and the chart's values are unchanged.
+
+- Failed authentication is now rate-limited per client IP. After
+  `DW_AUTH_FAILURE_LIMIT` failures (default 30) in
+  `DW_AUTH_FAILURE_WINDOW_SECONDS` (default 60), a client gets
+  `429 auth_rate_limited` until the window passes. Valid credentials always
+  pass. Behind an ingress controller or load balancer, set
+  `DW_TRUSTED_PROXIES` to its addresses or CIDR ranges through
+  `config.extraEnv`. Otherwise every client counts as the proxy's IP.
+  `DW_AUTH_FAILURE_LIMIT=0` turns the limit off (#1888, #1890, #1892).
+- A Server whose only credential is `DW_AUTH_TOKEN` now warns at startup.
+  Prefer the role tokens or runtime credentials. Behaviour is unchanged.
+- Workflow code can call services in other namespaces (Nexus). Cluster info
+  reports `capabilities.nexus: true` (#1746).
+
 ### Chart 6.10.1 / Server 3.63.2 (native)
 
 Chart 6.10.1 selects [native Server 3.63.2](../../../../docs/releases/3.63.2.md).
