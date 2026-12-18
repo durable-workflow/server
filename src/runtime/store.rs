@@ -3221,7 +3221,7 @@ where
             && let Some(fence) = fence.as_ref()
             && let Some(task) = self.replay_activity_poll_read_only_on(admission.get(), &body, fence, true).await?
         {
-            return Ok(activity_server_time(kind, json!({"task":task,"poll_status":"leased","server_capabilities":capabilities()})));
+            return Ok(activity_server_time(kind, json!({"task":task,"poll_status":"leased","server_capabilities":capabilities_slot()})));
         }
         // A workflow poll's request ID replays its last deliverable answer,
         // after the registration checks that come first in PHP.
@@ -3376,7 +3376,7 @@ where
                 // the plain events and takes this request's encoding.
                 super::history_pages::compress(&mut task, encoding)?;
                 let mut answer = leased_answer(task);
-                answer["server_capabilities"] = capabilities();
+                answer["server_capabilities"] = capabilities_slot();
                 return Ok(activity_server_time(kind, answer));
             }
             if tokio::time::Instant::now() >= deadline {
@@ -3427,7 +3427,7 @@ where
         {
             return replayed_poll(lease, encoding);
         }
-        Ok(json!({"task": null, "poll_status": poll_status, "server_capabilities": capabilities()}))
+        Ok(json!({"task": null, "poll_status": poll_status, "server_capabilities": capabilities_slot()}))
     }
 
     /// A duplicate may lease between separate receipt and task reads. Check
@@ -6902,7 +6902,7 @@ where
             }
             // Every worker answer carries PHP's protocol fields.
             receipt["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
-            receipt["server_capabilities"] = capabilities();
+            receipt["server_capabilities"] = capabilities_slot();
             return Err(super::RuntimeError::Protocol {
                 status: StatusCode::CONFLICT,
                 response: receipt,
@@ -8830,13 +8830,21 @@ pub(super) fn replayed_poll(mut replay: Value, encoding: Option<&'static str>) -
     if replay["task"].is_object() {
         super::history_pages::compress(&mut replay["task"], encoding)?;
     }
-    replay["server_capabilities"] = capabilities();
+    replay["server_capabilities"] = capabilities_slot();
     Ok(replay)
 }
 
 /// The worker capability and server capability for resuming an activity
 /// attempt from the execution's last heartbeat details (Server #1139).
 pub(super) const HEARTBEAT_RESUME: &str = "activity_heartbeat_resume";
+
+/// What a worker answer's `server_capabilities` holds as its handler builds
+/// it: a slot the digest layer writes as these capabilities' cached text, so
+/// no answer builds or copies the object (#1916). Read or change
+/// [`capabilities`] instead where the object itself is needed.
+pub(crate) fn capabilities_slot() -> Value {
+    super::capabilities_digest::Advertise::default().slot()
+}
 
 pub(crate) fn capabilities() -> Value {
     // Keep the transport's existing configuration lookup and fallback on

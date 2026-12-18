@@ -1628,7 +1628,7 @@ where
         {
             return Self::replayed(lease, encoding);
         }
-        Ok(Leased::Workflow(json!({"task":null,"poll_status":"empty","server_capabilities":super::store::capabilities()})))
+        Ok(Leased::Workflow(json!({"task":null,"poll_status":"empty","server_capabilities":super::store::capabilities_slot()})))
     }
 
     /// `WorkflowTaskPoller` with validation tasks requested. A request ID
@@ -1822,7 +1822,7 @@ where
         for kind in order {
             let leased = if kind == "workflow" {
                 self.claim_with_registration(tx, body, "workflow", protocol_version, page, request, registration.take()).await?.map(|task| {
-                    Leased::Workflow(json!({"task":task,"poll_status":"leased","server_capabilities":super::store::capabilities()}))
+                    Leased::Workflow(json!({"task":task,"poll_status":"leased","server_capabilities":super::store::capabilities_slot()}))
                 })
             } else if let Some(claim) = self.claim_update_validation_in(tx, worker_id, task_queue, protocol_version).await? {
                 if let Some(request) = request {

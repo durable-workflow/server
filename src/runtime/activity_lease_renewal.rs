@@ -7,7 +7,7 @@ use super::laravel_rules::{self, Rule};
 use super::transaction::Transaction;
 use super::{
     Result, RuntimeError,
-    store::{capabilities, now},
+    store::{capabilities_slot, now},
 };
 use axum::http::StatusCode;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -22,7 +22,7 @@ const RULES: &laravel_rules::Rules = &[
 /// A worker-protocol response with PHP's protocol fields.
 pub(super) fn worker(status: StatusCode, mut response: Value) -> RuntimeError {
     response["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
-    response["server_capabilities"] = capabilities();
+    response["server_capabilities"] = capabilities_slot();
     RuntimeError::Protocol { status, response }
 }
 
@@ -150,7 +150,7 @@ store_methods! {
             return Err(worker(code, status));
         }
         status["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
-        status["server_capabilities"] = capabilities();
+        status["server_capabilities"] = capabilities_slot();
         Ok(status)
     }
 

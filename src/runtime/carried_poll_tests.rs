@@ -28,7 +28,8 @@ fn assert_granted(result: &Value) -> &Value {
     let answer = &result["answer"];
     assert_eq!(answer["poll_status"], "leased");
     assert_eq!(answer["protocol_version"], "1.20");
-    assert!(answer["server_capabilities"].is_object());
+    // The digest layer writes the capabilities in this slot (#1916).
+    assert_eq!(answer["server_capabilities"], super::store::capabilities_slot());
     assert!(chrono::DateTime::parse_from_rfc3339(answer["server_time"].as_str().unwrap()).is_ok());
     answer
 }

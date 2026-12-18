@@ -19,6 +19,13 @@
 //! digest is `sha256:` and the lowercase hex SHA-256 of the capabilities'
 //! compact JSON. A copy that differs from the current capabilities is never
 //! replaced.
+//!
+//! Handlers do not build the object (#1916). A handler puts a slot where the
+//! object goes: a short string, unguessable outside this process, that names
+//! the document it stands for. This layer writes that document's compact
+//! text, rendered once per configuration, in the slot's place, or the digest
+//! or the tagged copy where a worker opted in. Every answer's bytes are the
+//! bytes it had when the handler built the object.
 use axum::{
     body::{Body, HttpBody as _},
     extract::Request,
@@ -26,8 +33,10 @@ use axum::{
     middleware::Next,
     response::Response,
 };
+use serde::{Serialize, Serializer, ser::{SerializeMap as _, SerializeSeq as _}};
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 pub(super) const HEADER: &str = "x-durable-workflow-server-capabilities-digest";
 const DIGEST_PREFIX: &str = "sha256:";
@@ -50,6 +59,14 @@ impl Advertise {
         self.activity_arguments || self.workflow_task_responses
     }
 
+    fn index(self) -> usize {
+        usize::from(self.activity_arguments) | (usize::from(self.workflow_task_responses) << 1)
+    }
+
+    fn of_index(index: usize) -> Self {
+        Self { activity_arguments: index & 1 != 0, workflow_task_responses: index & 2 != 0 }
+    }
+
     /// Adds each advertised descriptor, always in the same order, so the
     /// advertised document has one text and one digest.
     pub(super) fn apply(self, capabilities: &mut Value) {
@@ -67,6 +84,140 @@ impl Advertise {
         self.apply(&mut capabilities);
         capabilities
     }
+
+    /// What a worker answer's `server_capabilities` holds until this layer
+    /// writes it: the slot for [`Self::capabilities`] (#1916).
+    pub(super) fn slot(self) -> Value {
+        #[cfg(debug_assertions)]
+        if INLINE.load(std::sync::atomic::Ordering::SeqCst) {
+            return self.capabilities();
+        }
+        Value::String(slots().text[self.index()].clone())
+    }
+}
+
+/// Debug builds only: handlers build the object again, as before #1916, so
+/// a test can compare those answers with the slotted ones.
+#[cfg(debug_assertions)]
+static INLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(debug_assertions)]
+pub(super) fn set_inline(inline: bool) {
+    INLINE.store(inline, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The JSON text every slot starts with, whichever process made it.
+const SLOT_JSON_START: &str = "\"\\u0000server_capabilities:";
+const SLOT_TEXT_START: &str = "\u{0}server_capabilities:";
+/// A nonce is 16 random bytes in lowercase hex.
+const NONCE_LEN: usize = 32;
+/// `"\u0000server_capabilities:`, the nonce, `:`, the index and `"`.
+const SLOT_JSON_LEN: usize = SLOT_JSON_START.len() + NONCE_LEN + 3;
+/// The member every slot a handler makes is the value of.
+const MEMBER: &str = "\"server_capabilities\":";
+
+/// This process's four slots, one per set of advertised projections. A slot
+/// is `\0server_capabilities:`, a random per-process nonce, `:` and the
+/// index, so no payload can spell one.
+struct Slots {
+    nonce: String,
+    text: [String; 4],
+}
+
+impl Slots {
+    fn new() -> Self {
+        let mut nonce = [0_u8; 16];
+        getrandom::fill(&mut nonce).expect("the operating system's random source");
+        let nonce: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
+        let text = std::array::from_fn(|index| format!("{SLOT_TEXT_START}{nonce}:{index}"));
+        Self { nonce, text }
+    }
+}
+
+static SLOTS: RwLock<Option<Arc<Slots>>> = RwLock::new(None);
+
+fn slots() -> Arc<Slots> {
+    if let Some(slots) = SLOTS.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
+        return slots.clone();
+    }
+    SLOTS.write().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(|| Arc::new(Slots::new())).clone()
+}
+
+/// Debug builds only: a new nonce, as a restarted process has. Every slot
+/// made before is then an earlier process's.
+#[cfg(debug_assertions)]
+pub(super) fn restart_nonce() {
+    *SLOTS.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(Slots::new()));
+}
+
+/// The nonce and index after a slot's start, as `nonce:index` and the rest.
+fn nonce_and_index(rest: &str) -> Option<(&str, Advertise, &str)> {
+    let (nonce, rest) = rest.split_at_checked(NONCE_LEN)?;
+    if !nonce.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    match rest.as_bytes() {
+        [b':', index @ b'0'..=b'3', ..] => Some((nonce, Advertise::of_index(usize::from(index - b'0')), &rest[2..])),
+        _ => None,
+    }
+}
+
+/// The nonce and projections of a slot's JSON text, made by any process.
+fn parse_slot_json(raw: &str) -> Option<(&str, Advertise)> {
+    match nonce_and_index(raw.strip_prefix(SLOT_JSON_START)?)? {
+        (nonce, advertise, "\"") => Some((nonce, advertise)),
+        _ => None,
+    }
+}
+
+/// The projections a slot stands for, when `text` is one: this process's
+/// anywhere, an earlier process's only as a `server_capabilities` member.
+fn slot_text(text: &str, member: bool) -> Option<Advertise> {
+    match nonce_and_index(text.strip_prefix(SLOT_TEXT_START)?)? {
+        (nonce, advertise, "") if member || nonce == slots().nonce => Some(advertise),
+        _ => None,
+    }
+}
+
+/// The projections a slot stands for, when `raw`, the raw value of a
+/// `server_capabilities` member, is a slot from any process.
+fn slot_json(raw: &str) -> Option<Advertise> {
+    parse_slot_json(raw).map(|(_, advertise)| advertise)
+}
+
+/// Every slot in `text`: where it starts and ends, and what it stands for.
+/// One byte search for the start every slot shares finds them. This
+/// process's slots are written wherever they are. A slot with another nonce
+/// was made by an earlier process and stored somewhere this answer replays:
+/// it is written from its index, as the current text of the document it
+/// names, wherever it is the value of a `server_capabilities` member (the
+/// only place a handler puts one). Elsewhere it is not a slot: such a string
+/// can only be a payload's.
+fn slots_in(text: &str) -> Vec<(usize, usize, Advertise)> {
+    let own = slots();
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(at) = text[from..].find(SLOT_JSON_START) {
+        let start = from + at;
+        let end = start + SLOT_JSON_LEN;
+        let slot = text.get(start..end).and_then(parse_slot_json)
+            .filter(|(nonce, _)| *nonce == own.nonce || text[..start].ends_with(MEMBER));
+        match slot {
+            Some((_, advertise)) => {
+                found.push((start, end, advertise));
+                from = end;
+            }
+            None => from = start + SLOT_JSON_START.len(),
+        }
+    }
+    found
+}
+
+/// Debug builds: a document about to be stored holds no slot. A slot is
+/// only ever written into an answer.
+#[cfg(debug_assertions)]
+pub(super) fn debug_assert_unslotted(text: &str) {
+    debug_assert!(!text.contains(SLOT_JSON_START), "a capabilities slot left its answer: {text}");
 }
 
 /// How much one capabilities copy can grow after a handler measured its
@@ -103,11 +254,7 @@ pub(super) async fn elide(request: Request, next: Next) -> Response {
         .flatten();
     let response = next.run(request).await;
     let advertise = if worker { response.extensions().get::<Advertise>().copied().unwrap_or_default() } else { Advertise::default() };
-    if held.is_some() || advertise.any() {
-        rewrite(response, held.as_deref(), advertise).await
-    } else {
-        response
-    }
+    rewrite(response, held.as_deref(), advertise).await
 }
 
 /// The compact JSON text of the worker capabilities, as a handler's answer
@@ -115,23 +262,32 @@ pub(super) async fn elide(request: Request, next: Next) -> Response {
 #[derive(Debug)]
 struct Rendered {
     /// `store::capabilities()`.
-    base: String,
+    base: Box<RawValue>,
     /// With every advertised descriptor, when any is advertised.
-    advertised: Option<String>,
+    advertised: Option<Box<RawValue>>,
     digest: String,
+    /// The digest as a JSON string: a copy a worker already holds.
+    digest_json: String,
+    /// The current text with the `digest` member before its closing brace:
+    /// a copy for a worker that does not hold the digest.
+    tagged: String,
 }
 
 impl Rendered {
-    fn current(&self) -> &str {
+    fn current_raw(&self) -> &RawValue {
         self.advertised.as_deref().unwrap_or(&self.base)
+    }
+
+    fn current(&self) -> &str {
+        self.current_raw().get()
     }
 }
 
-/// The rendered capabilities for this request. Rendering them (a deep clone,
-/// about 19 KB of JSON and a SHA-256) once per answer cost more than the
-/// rest of this layer, so they are cached (#1877).
-fn rendered(advertise: Advertise) -> std::sync::Arc<Rendered> {
-    rendered_for(super::payload_discovery::transport_manifest(), advertise)
+/// The rendered capabilities for these projections. Rendering them (a deep
+/// clone, about 19 KB of JSON and a SHA-256) once per answer cost more than
+/// the rest of this layer, so they are cached (#1877).
+fn rendered(advertise: Advertise) -> Arc<Rendered> {
+    rendered_for(&super::payload_discovery::transport_manifest(), advertise)
 }
 
 /// The cache is keyed by the external payload transport manifest, the only
@@ -139,34 +295,66 @@ fn rendered(advertise: Advertise) -> std::sync::Arc<Rendered> {
 /// holds one entry per set of advertised projections. A different manifest
 /// replaces every entry, so a cached text and digest never outlive the
 /// capabilities they describe.
-fn rendered_for(transport: Value, advertise: Advertise) -> std::sync::Arc<Rendered> {
-    type Entries = [Option<std::sync::Arc<Rendered>>; 4];
-    static CACHE: std::sync::Mutex<Option<(Value, Entries)>> = std::sync::Mutex::new(None);
-    let slot = usize::from(advertise.activity_arguments) | (usize::from(advertise.workflow_task_responses) << 1);
-    let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if cache.as_ref().is_none_or(|(cached, _)| *cached != transport) {
-        *cache = Some((transport, Entries::default()));
+fn rendered_for(transport: &Value, advertise: Advertise) -> Arc<Rendered> {
+    type Entries = [Option<Arc<Rendered>>; 4];
+    static CACHE: Mutex<Option<(Value, Entries)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if cache.as_ref().is_none_or(|(cached, _)| cached != transport) {
+        *cache = Some((transport.clone(), Entries::default()));
     }
     let (cached, entries) = cache.as_mut().expect("the cache was just filled");
-    entries[slot]
+    entries[advertise.index()]
         .get_or_insert_with(|| {
             let mut capabilities = super::store::capabilities_with(cached.clone());
-            let base = capabilities.to_string();
+            let raw = |value: &Value| RawValue::from_string(value.to_string()).expect("compact JSON is JSON");
+            let base = raw(&capabilities);
             let advertised = advertise.any().then(|| {
                 advertise.apply(&mut capabilities);
-                capabilities.to_string()
+                raw(&capabilities)
             });
-            let digest = digest(advertised.as_deref().unwrap_or(&base));
-            std::sync::Arc::new(Rendered { base, advertised, digest })
+            let current = advertised.as_deref().unwrap_or(&base).get();
+            let digest = digest(current);
+            let digest_json = json!(digest).to_string();
+            // `{...}` plus the digest member before the closing brace.
+            let mut tagged = current[..current.len() - 1].to_owned();
+            if tagged.len() > 1 {
+                tagged.push(',');
+            }
+            tagged.push_str(&format!("\"digest\":{digest_json}}}"));
+            Arc::new(Rendered { base, advertised, digest, digest_json, tagged })
         })
         .clone()
 }
 
+/// The documents one answer's slots stand for, each rendered once.
+#[derive(Default)]
+struct Documents {
+    transport: Option<Value>,
+    rendered: [Option<Arc<Rendered>>; 4],
+}
+
+impl Documents {
+    fn load(&mut self, advertise: Advertise) -> Arc<Rendered> {
+        let transport = self.transport.get_or_insert_with(super::payload_discovery::transport_manifest);
+        self.rendered[advertise.index()].get_or_insert_with(|| rendered_for(transport, advertise)).clone()
+    }
+
+    /// The text a loaded slot stands for.
+    fn text(&self, advertise: Advertise) -> &str {
+        self.rendered[advertise.index()].as_deref().expect("each slot's document is loaded first").current()
+    }
+
+    /// `raw`, or the text it stands for when it is a slot.
+    fn effective<'a>(&'a self, raw: &'a str) -> &'a str {
+        slot_json(raw).map_or(raw, |advertise| self.text(advertise))
+    }
+}
+
 async fn rewrite(response: Response, held: Option<&str>, advertise: Advertise) -> Response {
-    let rendered = rendered(advertise);
-    let base = rendered.base.as_str();
-    let current = rendered.current();
-    let current_digest = held.map(|_| rendered.digest.as_str());
+    let opted = held.is_some() || advertise.any();
+    let mut documents = Documents::default();
+    let current = opted.then(|| documents.load(advertise));
+    let current_digest = held.and(current.as_ref()).map(|rendered| rendered.digest.as_str());
     let json = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -177,52 +365,90 @@ async fn rewrite(response: Response, held: Option<&str>, advertise: Advertise) -
     if let Some(value) = current_digest.and_then(|digest| HeaderValue::from_str(digest).ok()) {
         parts.headers.insert(HEADER, value);
     }
-    if !json || parts.headers.contains_key(header::CONTENT_ENCODING) || !size.is_some_and(|size| size <= MAX_BYTES) {
+    // An in-memory JSON answer of any size has its slots written. One within
+    // the bound is also rewritten for a worker that opted in.
+    let Some(size) = size.filter(|_| json && !parts.headers.contains_key(header::CONTENT_ENCODING)) else {
         return Response::from_parts(parts, body);
-    }
-    let Ok(bytes) = axum::body::to_bytes(body, MAX_BYTES as usize).await else {
+    };
+    let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
         // An exact-sized in-memory body cannot fail to collect.
         return Response::from_parts(parts, Body::empty());
     };
-    let replacement = match current_digest {
-        Some(digest) if held == Some(digest) => json!(digest).to_string(),
-        Some(digest) => {
-            // `{...}` plus the digest member before the closing brace.
-            let mut tagged = current[..current.len() - 1].to_owned();
-            if tagged.len() > 1 {
-                tagged.push(',');
-            }
-            tagged.push_str(&format!("\"digest\":{}}}", json!(digest)));
-            tagged
-        }
-        None => current.to_owned(),
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Response::from_parts(parts, Body::from(bytes));
     };
-    let rewritten = std::str::from_utf8(&bytes).ok().and_then(|text| {
+    let slotted = slots_in(text);
+    let rewrite = opted && size <= MAX_BYTES;
+    if slotted.is_empty() && !rewrite {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    for &(_, _, advertise) in &slotted {
+        documents.load(advertise);
+    }
+    let rewritten = current.as_deref().filter(|_| rewrite).and_then(|rendered| {
+        let replacement = match current_digest {
+            Some(digest) if held == Some(digest) => rendered.digest_json.as_str(),
+            Some(_) => rendered.tagged.as_str(),
+            None => rendered.current(),
+        };
         if advertise.any() {
-            replace_advertised(text, base, current, &replacement, advertise)
+            replace_advertised(text, rendered.base.get(), rendered.current(), replacement, advertise, &documents)
         } else {
-            replace(text, current, &replacement, 1)
+            replace(text, rendered.current(), replacement, 1, &documents)
         }
     });
-    match rewritten {
-        Some(rewritten) => {
+    let written = match rewritten {
+        Some(rewritten) => Some(write_slots(&rewritten, &slots_in(&rewritten), &documents).unwrap_or(rewritten)),
+        None => write_slots(text, &slotted, &documents),
+    };
+    match written {
+        Some(written) => {
             parts.headers.remove(header::CONTENT_LENGTH);
-            Response::from_parts(parts, Body::from(rewritten))
+            Response::from_parts(parts, Body::from(written))
         }
         None => Response::from_parts(parts, Body::from(bytes)),
     }
 }
 
+/// `text` with each slot written as the text it stands for, or `None`
+/// without slots.
+fn write_slots(text: &str, slotted: &[(usize, usize, Advertise)], documents: &Documents) -> Option<String> {
+    if slotted.is_empty() {
+        return None;
+    }
+    let mut written = String::with_capacity(text.len() + slotted.iter().map(|&(_, _, advertise)| documents.text(advertise).len()).sum::<usize>());
+    let mut last = 0;
+    for &(start, end, advertise) in slotted {
+        written.push_str(&text[last..start]);
+        written.push_str(documents.text(advertise));
+        last = end;
+    }
+    written.push_str(&text[last..]);
+    Some(written)
+}
+
+/// `text` with every slot written, as this layer sends an answer to a
+/// worker that did not opt in.
+#[cfg(test)]
+pub(super) fn write_all_slots(text: &str) -> String {
+    let slotted = slots_in(text);
+    let mut documents = Documents::default();
+    for &(_, _, advertise) in &slotted {
+        documents.load(advertise);
+    }
+    write_slots(text, &slotted, &documents).unwrap_or_else(|| text.to_owned())
+}
+
 /// The object with each `server_capabilities` member whose raw value is
 /// `current` replaced, or `None` when nothing changed or it is not an object.
 /// Members are rewritten from their raw text, so only whitespace between
-/// them changes.
-fn replace(text: &str, current: &str, replacement: &str, depth: usize) -> Option<String> {
+/// them changes. A slot counts as the text it stands for.
+fn replace(text: &str, current: &str, replacement: &str, depth: usize, documents: &Documents) -> Option<String> {
     edit_members(text, |key, raw| {
-        if key == "server_capabilities" && raw == current {
+        if key == "server_capabilities" && documents.effective(raw) == current {
             Some(replacement.to_owned())
         } else if depth < MAX_DEPTH {
-            replace(raw, current, replacement, depth + 1)
+            replace(raw, current, replacement, depth + 1, documents)
         } else {
             None
         }
@@ -231,11 +457,14 @@ fn replace(text: &str, current: &str, replacement: &str, depth: usize) -> Option
 
 /// Advertise only in the worker envelope and the two carry-answer envelopes.
 /// Preserve distinct negotiated objects in full even if the common digest matches.
-fn replace_advertised(text: &str, base: &str, current: &str, replacement: &str, advertise: Advertise) -> Option<String> {
+fn replace_advertised(
+    text: &str, base: &str, current: &str, replacement: &str, advertise: Advertise, documents: &Documents,
+) -> Option<String> {
     let capabilities = |name: &str, raw: &str| {
         if name != "server_capabilities" {
             return None;
         }
+        let raw = documents.effective(raw);
         if raw == base || raw == current {
             return (raw != replacement).then(|| replacement.to_owned());
         }
@@ -278,6 +507,50 @@ fn edit_members(text: &str, edit: impl Fn(&str, &str) -> Option<String>) -> Opti
     changed.then(|| format!("{{{}}}", rendered.join(",")))
 }
 
+/// An answer serialized with each slot written as the text it stands for:
+/// the bytes the answer is sent as, for a caller that measures them before
+/// this layer runs (the response projections). Serializing the answer with
+/// the documents in place gives the same bytes.
+pub(super) struct Spliced<'a>(pub(super) &'a Value);
+
+impl Serialize for Spliced<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        SplicedValue { value: self.0, member: false }.serialize(serializer)
+    }
+}
+
+/// A value of `Spliced`, and whether it is a `server_capabilities` member.
+struct SplicedValue<'a> {
+    value: &'a Value,
+    member: bool,
+}
+
+impl Serialize for SplicedValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self.value {
+            Value::String(text) => match slot_text(text, self.member) {
+                Some(advertise) => rendered(advertise).current_raw().serialize(serializer),
+                None => serializer.serialize_str(text),
+            },
+            Value::Array(items) => {
+                let mut sequence = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    sequence.serialize_element(&SplicedValue { value: item, member: false })?;
+                }
+                sequence.end()
+            }
+            Value::Object(members) => {
+                let mut map = serializer.serialize_map(Some(members.len()))?;
+                for (key, value) in members {
+                    map.serialize_entry(key, &SplicedValue { value, member: key == "server_capabilities" })?;
+                }
+                map.end()
+            }
+            other => other.serialize(serializer),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,24 +566,28 @@ mod tests {
     fn the_cached_digest_changes_exactly_when_the_capabilities_change() {
         let transport = super::super::payload_discovery::transport_manifest();
         let plain = Advertise::default();
-        let first = rendered_for(transport.clone(), plain);
-        assert_eq!(first.base, caps().to_string(), "the text a handler's answer carries");
-        assert_eq!(first.advertised, None);
-        assert_eq!(first.digest, digest(&first.base));
+        let first = rendered_for(&transport, plain);
+        assert_eq!(first.base.get(), caps().to_string(), "the text a handler's answer carries");
+        assert!(first.advertised.is_none());
+        assert_eq!(first.digest, digest(first.base.get()));
+        assert_eq!(first.digest_json, json!(first.digest).to_string());
+        let mut tagged = caps();
+        tagged["digest"] = json!(first.digest);
+        assert_eq!(first.tagged, tagged.to_string());
         // Unchanged capabilities: rendered once, the same digest every time.
-        assert!(std::sync::Arc::ptr_eq(&first, &rendered_for(transport.clone(), plain)));
+        assert!(std::sync::Arc::ptr_eq(&first, &rendered_for(&transport, plain)));
 
         // Another transport manifest is other capabilities: another digest.
         let mut changed = transport.clone();
         changed["upload"]["completion_context"]["max_bytes_per_lease"] = json!(1);
-        let moved = rendered_for(changed.clone(), plain);
-        assert_eq!(moved.base, super::super::store::capabilities_with(changed).to_string());
-        assert_ne!(moved.base, first.base);
-        assert_eq!(moved.digest, digest(&moved.base));
+        let moved = rendered_for(&changed, plain);
+        assert_eq!(moved.base.get(), super::super::store::capabilities_with(changed).to_string());
+        assert_ne!(moved.base.get(), first.base.get());
+        assert_eq!(moved.digest, digest(moved.base.get()));
         assert_ne!(moved.digest, first.digest);
         // And back: the digest depends on the capabilities alone.
-        let back = rendered_for(transport.clone(), plain);
-        assert_eq!((&back.base, &back.digest), (&first.base, &first.digest));
+        let back = rendered_for(&transport, plain);
+        assert_eq!((back.base.get(), &back.digest), (first.base.get(), &first.digest));
 
         // Each advertised set has its own document and digest over one base.
         for advertise in [
@@ -318,10 +595,11 @@ mod tests {
             Advertise { activity_arguments: false, workflow_task_responses: true },
             Advertise { activity_arguments: true, workflow_task_responses: true },
         ] {
-            let projected = rendered_for(transport.clone(), advertise);
-            assert_eq!(projected.base, first.base);
+            let projected = rendered_for(&transport, advertise);
+            assert_eq!(projected.base.get(), first.base.get());
             let document = advertise.capabilities().to_string();
-            assert_eq!(projected.advertised.as_deref(), Some(document.as_str()));
+            assert_eq!(projected.advertised.as_deref().map(RawValue::get), Some(document.as_str()));
+            assert_eq!(projected.current(), document);
             assert_eq!(projected.digest, digest(&document));
             assert_ne!(projected.digest, first.digest);
         }
@@ -340,7 +618,7 @@ mod tests {
             "other":{"answer":{"server_capabilities":base}}});
         let projected = replace_advertised(
             &reply.to_string(), &base.to_string(), &current.to_string(), &json!(current_digest).to_string(),
-            Advertise { activity_arguments: true, workflow_task_responses: false },
+            Advertise { activity_arguments: true, workflow_task_responses: false }, &Documents::default(),
         ).unwrap();
         let projected: Value = serde_json::from_str(&projected).unwrap();
         assert_eq!(projected["server_capabilities"], current_digest);
@@ -348,6 +626,135 @@ mod tests {
         assert_eq!(projected["workflow_poll"]["answer"]["server_capabilities"], current_digest);
         assert_eq!(projected["activity_poll"]["answer"]["task"]["arguments"], embedded);
         assert_eq!(projected["other"], reply["other"]);
+    }
+
+    /// Answers of each shape a handler builds, with `capabilities` in each
+    /// place the object goes: a poll, a leased poll, a completion carrying
+    /// an activity poll, one carrying a workflow poll with the advertised
+    /// document, copies past the rewritten depth and outside the protocol
+    /// slots, distinct documents, and a non-object answer.
+    fn shapes(capabilities: &dyn Fn(Advertise) -> Value, advertise: Advertise) -> Vec<Value> {
+        let plain = Advertise::default();
+        let both = Advertise { activity_arguments: true, workflow_task_responses: true };
+        let task = json!({"task_id": "t", "history_events": [{"sequence": 1,
+            "payload": {"server_capabilities": "\u{0}server_capabilities:0", "big": 123456789012345678_u64, "x": 1.5}}]});
+        vec![
+            json!({"task": null, "poll_status": "empty", "server_capabilities": capabilities(plain)}),
+            json!({"task": task, "poll_status": "leased", "server_capabilities": capabilities(plain), "protocol_version": "1.20"}),
+            json!({"outcome": "completed", "activity_poll": {"leased": true, "answer": {"task": task, "poll_status": "leased",
+                "server_capabilities": capabilities(plain), "protocol_version": "1.20"}}, "protocol_version": "1.20",
+                "server_capabilities": capabilities(plain)}),
+            json!({"recorded": true, "workflow_poll": {"leased": true, "answer": {"task": task,
+                "server_capabilities": capabilities(advertise)}}, "server_capabilities": capabilities(advertise)}),
+            json!({"server_capabilities": capabilities(plain), "error": {"answer": {"server_capabilities": capabilities(plain)}},
+                "deep": {"a": {"b": {"server_capabilities": capabilities(plain)}}}}),
+            json!({"server_capabilities": capabilities(both),
+                "workflow_poll": {"answer": {"server_capabilities": capabilities(Advertise { activity_arguments: false, workflow_task_responses: true })}}}),
+            json!([capabilities(plain)]),
+        ]
+    }
+
+    async fn sent(answer: &Value, held: Option<&str>, advertise: Advertise) -> (Option<String>, Vec<u8>) {
+        use axum::response::IntoResponse as _;
+        let response = rewrite(axum::Json(answer).into_response(), held, advertise).await;
+        let header = response.headers().get(HEADER).map(|value| value.to_str().unwrap().to_owned());
+        (header, axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec())
+    }
+
+    /// Server #1916: an answer with slots is sent as exactly the bytes of the
+    /// answer with the objects built in, for every way a worker can hold the
+    /// digest and every set of advertised projections; and a projection
+    /// measures exactly those bytes.
+    #[tokio::test]
+    async fn slotted_answers_are_sent_as_the_built_answers_were() {
+        let plain_digest = rendered(Advertise::default()).digest.clone();
+        for index in 0..4 {
+            let advertise = Advertise::of_index(index);
+            let current = rendered(advertise).digest.clone();
+            for held in [None, Some("none"), Some("sha256:0000"), Some(current.as_str()), Some(plain_digest.as_str())] {
+                let built = shapes(&Advertise::capabilities, advertise);
+                let slotted = shapes(&Advertise::slot, advertise);
+                for (built, slotted) in built.iter().zip(&slotted) {
+                    assert_ne!(built, slotted);
+                    let expected = sent(built, held, advertise).await;
+                    let actual = sent(slotted, held, advertise).await;
+                    assert!(actual == expected, "{advertise:?} {held:?}\n{}\n{}",
+                        String::from_utf8_lossy(&expected.1), String::from_utf8_lossy(&actual.1));
+                    assert_eq!(serde_json::to_vec(&Spliced(slotted)).unwrap(), serde_json::to_vec(built).unwrap());
+                }
+            }
+        }
+    }
+
+    /// A slot an earlier process made: another nonce, as an answer stored
+    /// before a restart and replayed after it would carry.
+    fn earlier(advertise: Advertise) -> Value {
+        let nonce = if slots().nonce == "f".repeat(NONCE_LEN) { "e" } else { "f" }.repeat(NONCE_LEN);
+        Value::String(format!("{SLOT_TEXT_START}{nonce}:{}", advertise.index()))
+    }
+
+    #[test]
+    fn only_this_process_can_spell_a_slot() {
+        let slot = Advertise::default().slot();
+        let text = slot.as_str().unwrap();
+        assert!(text.starts_with("\u{0}server_capabilities:") && text.len() == SLOT_TEXT_START.len() + NONCE_LEN + 2, "{text}");
+        assert_eq!(slot.to_string().len(), SLOT_JSON_LEN);
+        assert_eq!(slot_json(&slot.to_string()), Some(Advertise::default()));
+        let both = Advertise { activity_arguments: true, workflow_task_responses: true };
+        assert_eq!(slot_json(&both.slot().to_string()), Some(both));
+        // A look-alike is ordinary text, even as a `server_capabilities` member.
+        let hex = "0".repeat(NONCE_LEN);
+        for text in ["\u{0}server_capabilities:0".to_owned(), format!("\u{0}server_capabilities:{}:0", "A".repeat(NONCE_LEN)),
+            format!("\u{0}server_capabilities:{hex}:4"), format!("\u{0}server_capabilities:{hex}:0 "), format!("\u{0}server_capabilities:{hex}0:0")]
+        {
+            let answer = json!({"server_capabilities": text, "other": text}).to_string();
+            assert!(slots_in(&answer).is_empty(), "{answer}");
+            assert_eq!(write_all_slots(&answer), answer);
+        }
+        // An earlier process's slot counts only as a `server_capabilities` member.
+        let answer = json!({"a": earlier(both), "b": [earlier(both)], "c": {"text": earlier(both)}}).to_string();
+        assert!(slots_in(&answer).is_empty());
+        assert_eq!(write_all_slots(&answer), answer);
+        let answer = json!({"server_capabilities": earlier(both), "c": {"answer": {"server_capabilities": earlier(Advertise::default())}}}).to_string();
+        assert_eq!(write_all_slots(&answer), json!({"server_capabilities": both.capabilities(), "c": {"answer": {"server_capabilities": caps()}}}).to_string());
+        // This process's slot is written wherever it is.
+        let answer = json!({"a": slot, "b": [slot]}).to_string();
+        assert_eq!(slots_in(&answer).len(), 2);
+        assert_eq!(write_all_slots(&answer), json!({"a": caps(), "b": [caps()]}).to_string());
+    }
+
+    /// Server #1916 review: a slot an earlier process stored and this one
+    /// replays is sent as this process's own slot is: the current document,
+    /// its tagged copy or the digest, never the slot. Its index names the
+    /// document; the text is this configuration's.
+    #[tokio::test]
+    async fn an_earlier_process_slot_is_sent_as_the_current_document() {
+        let plain_digest = rendered(Advertise::default()).digest.clone();
+        for index in 0..4 {
+            let advertise = Advertise::of_index(index);
+            let current = rendered(advertise).digest.clone();
+            for held in [None, Some("none"), Some("sha256:0000"), Some(current.as_str()), Some(plain_digest.as_str())] {
+                // Every shape but the bare array, whose copy is no member.
+                let built = shapes(&Advertise::capabilities, advertise);
+                let replayed = shapes(&earlier, advertise);
+                for (built, replayed) in built.iter().zip(&replayed).take(built.len() - 1) {
+                    let expected = sent(built, held, advertise).await;
+                    let actual = sent(replayed, held, advertise).await;
+                    assert!(actual == expected, "{advertise:?} {held:?}\n{}\n{}",
+                        String::from_utf8_lossy(&expected.1), String::from_utf8_lossy(&actual.1));
+                    // No earlier slot is left (the task's look-alike payload text stays).
+                    let earlier = earlier(Advertise::default()).to_string();
+                    assert!(!String::from_utf8_lossy(&actual.1).contains(&earlier[..earlier.len() - 3]));
+                    assert_eq!(serde_json::to_vec(&Spliced(replayed)).unwrap(), serde_json::to_vec(built).unwrap());
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a capabilities slot left its answer")]
+    fn a_stored_document_never_holds_a_slot() {
+        debug_assert_unslotted(&json!({"answer": {"server_capabilities": Advertise::default().slot()}}).to_string());
     }
 
     fn app() -> Router {

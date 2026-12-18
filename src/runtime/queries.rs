@@ -107,7 +107,7 @@ fn resume_kind(payload: &Value) -> Option<&'static str> {
 }
 
 fn poll_result(task: Option<Value>, status: &str) -> Value {
-    json!({"task":task,"poll_status":status,"server_capabilities":super::store::capabilities()})
+    json!({"task":task,"poll_status":status,"server_capabilities":super::store::capabilities_slot()})
 }
 
 fn now() -> i64 {
@@ -1143,7 +1143,7 @@ where
             if changed && tokio::time::Instant::now() < deadline
             {
                 return Ok(
-                    json!({"task":null,"poll_status":"task_queue_changed","server_capabilities":super::store::capabilities()}),
+                    json!({"task":null,"poll_status":"task_queue_changed","server_capabilities":super::store::capabilities_slot()}),
                 );
             }
             // Idle query-task polls wait in their own pool (Server #982).

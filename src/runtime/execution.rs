@@ -2355,7 +2355,7 @@ impl Runtime {
                 }
                 // The multiplexed poll's history paging field.
                 task["next_history_page_token"] = Value::Null;
-                Ok(json!({"task":task,"poll_status":"leased","server_capabilities":super::store::capabilities()}))
+                Ok(json!({"task":task,"poll_status":"leased","server_capabilities":super::store::capabilities_slot()}))
             }
         }
     }

@@ -226,7 +226,7 @@ pub(super) fn owner_fresh<DB: Backend>(row: Option<&DB::Row>, stale_after_second
 
 /// The poll answer for a fenced-off registration.
 pub(super) fn stale_answer() -> Value {
-    json!({"task": null, "poll_status": STALE, "server_capabilities": super::store::capabilities()})
+    json!({"task": null, "poll_status": STALE, "server_capabilities": super::store::capabilities_slot()})
 }
 
 /// The refusal a claim raises when its poll's registration was replaced;

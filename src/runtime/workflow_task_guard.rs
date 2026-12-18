@@ -27,7 +27,7 @@ pub(super) fn refusal(
     fields: Value,
 ) -> RuntimeError {
     let mut response = json!({"task_id":task_id,"workflow_task_attempt":attempt,"error":error,"reason":reason,
-        "protocol_version":super::WORKER_PROTOCOL_VERSION,"server_capabilities":super::store::capabilities()});
+        "protocol_version":super::WORKER_PROTOCOL_VERSION,"server_capabilities":super::store::capabilities_slot()});
     if let (Some(response), Value::Object(fields)) = (response.as_object_mut(), fields) {
         response.extend(fields);
     }
@@ -67,7 +67,7 @@ pub(super) fn not_recorded(
         }
         RuntimeError::Refused { status, reason } if status == StatusCode::CONFLICT && NOT_RECORDED.contains(&reason) => {
             json!({"reason":reason,"message":reason,"protocol_version":super::WORKER_PROTOCOL_VERSION,
-                "server_capabilities":super::store::capabilities()})
+                "server_capabilities":super::store::capabilities_slot()})
         }
         other => return other,
     };
@@ -170,7 +170,7 @@ mod tests {
             panic!("a protocol refusal");
         };
         assert_eq!(status, StatusCode::CONFLICT);
-        assert!(response.as_object_mut().unwrap().remove("server_capabilities").is_some_and(|c| c.is_object()));
+        assert!(response.as_object_mut().unwrap().remove("server_capabilities") == Some(super::super::store::capabilities_slot()));
         assert_eq!(
             response,
             json!({"reason":"run_closed","message":"run_closed","protocol_version":super::super::WORKER_PROTOCOL_VERSION,

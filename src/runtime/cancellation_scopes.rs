@@ -15,7 +15,7 @@
 //! wait and condition wait members (`ScopedWaitCancellation`, Server #1808).
 //! A parallel boundary below the next sequence, and a selection handle over a
 //! range below it, are checked as PHP's `validateCallBoundary` does.
-use super::store::{capabilities, id, now};
+use super::store::{capabilities_slot, id, now};
 use super::transaction::Transaction;
 use super::{RuntimeError, refuse};
 use axum::http::StatusCode;
@@ -1638,7 +1638,7 @@ fn delivery_refusal(task_id: &str, reason: &str) -> Value {
 /// `WorkerProtocol::json`'s envelope.
 pub(super) fn enveloped(mut response: Value) -> Value {
     response["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
-    response["server_capabilities"] = capabilities();
+    response["server_capabilities"] = capabilities_slot();
     response
 }
 
