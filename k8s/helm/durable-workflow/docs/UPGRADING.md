@@ -66,6 +66,22 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.13.0 / Server 3.66.0 (native)
+
+Chart 6.13.0 selects [native Server 3.66.0](../../../../docs/releases/3.66.0.md).
+It uses the same database schema as 3.65.0, so an upgrade from chart 6.12.x
+needs no schema step, and the chart's values are unchanged.
+
+- Native builds the worker capabilities block once per configuration instead
+  of on every answer, so a worker answer costs about 5 to 10 times less to
+  build. Every answer's bytes are unchanged (#1877, #1915, #1916, #1918).
+- `GET /api/workflows` lists runs pinned to a build instead of refusing the
+  whole page with `409 unqualified_build_visibility` (#1791, #1919).
+- Query, update-validation and activity continuation history give every
+  event its `namespace`, and add a `SignalReceived` event's late
+  `workflow_sequence` once the delivered history applies it (#1920, #1921,
+  #1922, #1923).
+
 ### Chart 6.12.0 / Server 3.65.0 (native)
 
 Chart 6.12.0 selects [native Server 3.65.0](../../../../docs/releases/3.65.0.md).
