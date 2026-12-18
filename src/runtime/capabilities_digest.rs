@@ -36,7 +36,7 @@ use axum::{
 use serde::{Serialize, Serializer, ser::{SerializeMap as _, SerializeSeq as _}};
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 pub(super) const HEADER: &str = "x-durable-workflow-server-capabilities-digest";
 const DIGEST_PREFIX: &str = "sha256:";
@@ -106,55 +106,108 @@ pub(super) fn set_inline(inline: bool) {
     INLINE.store(inline, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// The four slots, one per set of advertised projections, and the JSON text
-/// they share up to their index. A slot is `\0server_capabilities:`, a
-/// random per-process nonce, `:` and the index, so no payload can spell one.
+/// The JSON text every slot starts with, whichever process made it.
+const SLOT_JSON_START: &str = "\"\\u0000server_capabilities:";
+const SLOT_TEXT_START: &str = "\u{0}server_capabilities:";
+/// A nonce is 16 random bytes in lowercase hex.
+const NONCE_LEN: usize = 32;
+/// `"\u0000server_capabilities:`, the nonce, `:`, the index and `"`.
+const SLOT_JSON_LEN: usize = SLOT_JSON_START.len() + NONCE_LEN + 3;
+/// The member every slot a handler makes is the value of.
+const MEMBER: &str = "\"server_capabilities\":";
+
+/// This process's four slots, one per set of advertised projections. A slot
+/// is `\0server_capabilities:`, a random per-process nonce, `:` and the
+/// index, so no payload can spell one.
 struct Slots {
+    nonce: String,
     text: [String; 4],
-    json_prefix: String,
 }
 
-fn slots() -> &'static Slots {
-    static SLOTS: OnceLock<Slots> = OnceLock::new();
-    SLOTS.get_or_init(|| {
+impl Slots {
+    fn new() -> Self {
         let mut nonce = [0_u8; 16];
         getrandom::fill(&mut nonce).expect("the operating system's random source");
         let nonce: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
-        let text: [String; 4] = std::array::from_fn(|index| format!("\u{0}server_capabilities:{nonce}:{index}"));
-        let json = serde_json::to_string(&text[0]).expect("a string serializes");
-        // Less the index and the closing quote.
-        let json_prefix = json[..json.len() - 2].to_owned();
-        Slots { text, json_prefix }
-    })
+        let text = std::array::from_fn(|index| format!("{SLOT_TEXT_START}{nonce}:{index}"));
+        Self { nonce, text }
+    }
 }
 
-/// The projections a slot stands for, when `text` is a slot.
-fn slot_text(text: &str) -> Option<Advertise> {
-    slots().text.iter().position(|slot| slot == text).map(Advertise::of_index)
+static SLOTS: RwLock<Option<Arc<Slots>>> = RwLock::new(None);
+
+fn slots() -> Arc<Slots> {
+    if let Some(slots) = SLOTS.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
+        return slots.clone();
+    }
+    SLOTS.write().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(|| Arc::new(Slots::new())).clone()
 }
 
-/// The projections a slot stands for, when `raw` is a slot's JSON text.
-fn slot_json(raw: &str) -> Option<Advertise> {
-    match raw.strip_prefix(slots().json_prefix.as_str())?.as_bytes() {
-        [index @ b'0'..=b'3', b'"'] => Some(Advertise::of_index(usize::from(index - b'0'))),
+/// Debug builds only: a new nonce, as a restarted process has. Every slot
+/// made before is then an earlier process's.
+#[cfg(debug_assertions)]
+pub(super) fn restart_nonce() {
+    *SLOTS.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(Slots::new()));
+}
+
+/// The nonce and index after a slot's start, as `nonce:index` and the rest.
+fn nonce_and_index(rest: &str) -> Option<(&str, Advertise, &str)> {
+    let (nonce, rest) = rest.split_at_checked(NONCE_LEN)?;
+    if !nonce.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    match rest.as_bytes() {
+        [b':', index @ b'0'..=b'3', ..] => Some((nonce, Advertise::of_index(usize::from(index - b'0')), &rest[2..])),
         _ => None,
     }
 }
 
+/// The nonce and projections of a slot's JSON text, made by any process.
+fn parse_slot_json(raw: &str) -> Option<(&str, Advertise)> {
+    match nonce_and_index(raw.strip_prefix(SLOT_JSON_START)?)? {
+        (nonce, advertise, "\"") => Some((nonce, advertise)),
+        _ => None,
+    }
+}
+
+/// The projections a slot stands for, when `text` is one: this process's
+/// anywhere, an earlier process's only as a `server_capabilities` member.
+fn slot_text(text: &str, member: bool) -> Option<Advertise> {
+    match nonce_and_index(text.strip_prefix(SLOT_TEXT_START)?)? {
+        (nonce, advertise, "") if member || nonce == slots().nonce => Some(advertise),
+        _ => None,
+    }
+}
+
+/// The projections a slot stands for, when `raw`, the raw value of a
+/// `server_capabilities` member, is a slot from any process.
+fn slot_json(raw: &str) -> Option<Advertise> {
+    parse_slot_json(raw).map(|(_, advertise)| advertise)
+}
+
 /// Every slot in `text`: where it starts and ends, and what it stands for.
+/// One byte search for the start every slot shares finds them. This
+/// process's slots are written wherever they are. A slot with another nonce
+/// was made by an earlier process and stored somewhere this answer replays:
+/// it is written from its index, as the current text of the document it
+/// names, wherever it is the value of a `server_capabilities` member (the
+/// only place a handler puts one). Elsewhere it is not a slot: such a string
+/// can only be a payload's.
 fn slots_in(text: &str) -> Vec<(usize, usize, Advertise)> {
-    let prefix = slots().json_prefix.as_str();
+    let own = slots();
     let mut found = Vec::new();
     let mut from = 0;
-    while let Some(at) = text[from..].find(prefix) {
+    while let Some(at) = text[from..].find(SLOT_JSON_START) {
         let start = from + at;
-        let end = start + prefix.len() + 2;
-        match text.get(start..end).and_then(slot_json) {
-            Some(advertise) => {
+        let end = start + SLOT_JSON_LEN;
+        let slot = text.get(start..end).and_then(parse_slot_json)
+            .filter(|(nonce, _)| *nonce == own.nonce || text[..start].ends_with(MEMBER));
+        match slot {
+            Some((_, advertise)) => {
                 found.push((start, end, advertise));
                 from = end;
             }
-            None => from = start + prefix.len(),
+            None => from = start + SLOT_JSON_START.len(),
         }
     }
     found
@@ -164,7 +217,7 @@ fn slots_in(text: &str) -> Vec<(usize, usize, Advertise)> {
 /// only ever written into an answer.
 #[cfg(debug_assertions)]
 pub(super) fn debug_assert_unslotted(text: &str) {
-    debug_assert!(!text.contains(slots().json_prefix.as_str()), "a capabilities slot left its answer: {text}");
+    debug_assert!(!text.contains(SLOT_JSON_START), "a capabilities slot left its answer: {text}");
 }
 
 /// How much one capabilities copy can grow after a handler measured its
@@ -462,22 +515,34 @@ pub(super) struct Spliced<'a>(pub(super) &'a Value);
 
 impl Serialize for Spliced<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        match self.0 {
-            Value::String(text) => match slot_text(text) {
+        SplicedValue { value: self.0, member: false }.serialize(serializer)
+    }
+}
+
+/// A value of `Spliced`, and whether it is a `server_capabilities` member.
+struct SplicedValue<'a> {
+    value: &'a Value,
+    member: bool,
+}
+
+impl Serialize for SplicedValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self.value {
+            Value::String(text) => match slot_text(text, self.member) {
                 Some(advertise) => rendered(advertise).current_raw().serialize(serializer),
                 None => serializer.serialize_str(text),
             },
             Value::Array(items) => {
                 let mut sequence = serializer.serialize_seq(Some(items.len()))?;
                 for item in items {
-                    sequence.serialize_element(&Spliced(item))?;
+                    sequence.serialize_element(&SplicedValue { value: item, member: false })?;
                 }
                 sequence.end()
             }
             Value::Object(members) => {
                 let mut map = serializer.serialize_map(Some(members.len()))?;
                 for (key, value) in members {
-                    map.serialize_entry(key, &Spliced(value))?;
+                    map.serialize_entry(key, &SplicedValue { value, member: key == "server_capabilities" })?;
                 }
                 map.end()
             }
@@ -621,23 +686,69 @@ mod tests {
         }
     }
 
+    /// A slot an earlier process made: another nonce, as an answer stored
+    /// before a restart and replayed after it would carry.
+    fn earlier(advertise: Advertise) -> Value {
+        let nonce = if slots().nonce == "f".repeat(NONCE_LEN) { "e" } else { "f" }.repeat(NONCE_LEN);
+        Value::String(format!("{SLOT_TEXT_START}{nonce}:{}", advertise.index()))
+    }
+
     #[test]
     fn only_this_process_can_spell_a_slot() {
         let slot = Advertise::default().slot();
         let text = slot.as_str().unwrap();
-        assert!(text.starts_with("\u{0}server_capabilities:") && text.len() > 50, "{text}");
+        assert!(text.starts_with("\u{0}server_capabilities:") && text.len() == SLOT_TEXT_START.len() + NONCE_LEN + 2, "{text}");
+        assert_eq!(slot.to_string().len(), SLOT_JSON_LEN);
         assert_eq!(slot_json(&slot.to_string()), Some(Advertise::default()));
         let both = Advertise { activity_arguments: true, workflow_task_responses: true };
         assert_eq!(slot_json(&both.slot().to_string()), Some(both));
-        // A look-alike without this process's nonce is ordinary text.
-        for text in ["\u{0}server_capabilities:0", "\u{0}server_capabilities:00000000000000000000000000000000:0"] {
-            let answer = json!({"server_capabilities": text}).to_string();
-            assert!(slots_in(&answer).is_empty());
+        // A look-alike is ordinary text, even as a `server_capabilities` member.
+        let hex = "0".repeat(NONCE_LEN);
+        for text in ["\u{0}server_capabilities:0".to_owned(), format!("\u{0}server_capabilities:{}:0", "A".repeat(NONCE_LEN)),
+            format!("\u{0}server_capabilities:{hex}:4"), format!("\u{0}server_capabilities:{hex}:0 "), format!("\u{0}server_capabilities:{hex}0:0")]
+        {
+            let answer = json!({"server_capabilities": text, "other": text}).to_string();
+            assert!(slots_in(&answer).is_empty(), "{answer}");
             assert_eq!(write_all_slots(&answer), answer);
         }
+        // An earlier process's slot counts only as a `server_capabilities` member.
+        let answer = json!({"a": earlier(both), "b": [earlier(both)], "c": {"text": earlier(both)}}).to_string();
+        assert!(slots_in(&answer).is_empty());
+        assert_eq!(write_all_slots(&answer), answer);
+        let answer = json!({"server_capabilities": earlier(both), "c": {"answer": {"server_capabilities": earlier(Advertise::default())}}}).to_string();
+        assert_eq!(write_all_slots(&answer), json!({"server_capabilities": both.capabilities(), "c": {"answer": {"server_capabilities": caps()}}}).to_string());
+        // This process's slot is written wherever it is.
         let answer = json!({"a": slot, "b": [slot]}).to_string();
         assert_eq!(slots_in(&answer).len(), 2);
         assert_eq!(write_all_slots(&answer), json!({"a": caps(), "b": [caps()]}).to_string());
+    }
+
+    /// Server #1916 review: a slot an earlier process stored and this one
+    /// replays is sent as this process's own slot is: the current document,
+    /// its tagged copy or the digest, never the slot. Its index names the
+    /// document; the text is this configuration's.
+    #[tokio::test]
+    async fn an_earlier_process_slot_is_sent_as_the_current_document() {
+        let plain_digest = rendered(Advertise::default()).digest.clone();
+        for index in 0..4 {
+            let advertise = Advertise::of_index(index);
+            let current = rendered(advertise).digest.clone();
+            for held in [None, Some("none"), Some("sha256:0000"), Some(current.as_str()), Some(plain_digest.as_str())] {
+                // Every shape but the bare array, whose copy is no member.
+                let built = shapes(&Advertise::capabilities, advertise);
+                let replayed = shapes(&earlier, advertise);
+                for (built, replayed) in built.iter().zip(&replayed).take(built.len() - 1) {
+                    let expected = sent(built, held, advertise).await;
+                    let actual = sent(replayed, held, advertise).await;
+                    assert!(actual == expected, "{advertise:?} {held:?}\n{}\n{}",
+                        String::from_utf8_lossy(&expected.1), String::from_utf8_lossy(&actual.1));
+                    // No earlier slot is left (the task's look-alike payload text stays).
+                    let earlier = earlier(Advertise::default()).to_string();
+                    assert!(!String::from_utf8_lossy(&actual.1).contains(&earlier[..earlier.len() - 3]));
+                    assert_eq!(serde_json::to_vec(&Spliced(replayed)).unwrap(), serde_json::to_vec(built).unwrap());
+                }
+            }
+        }
     }
 
     #[test]

@@ -251,8 +251,9 @@ async fn wire_answers() -> Vec<(String, Vec<u8>)> {
 }
 
 /// An answer's bytes with what differs between two runs of one workflow
-/// masked: IDs, clock readings, the ready age, the registration token, and a
-/// heartbeat's retention pass (throttled by the process clock). Each is
+/// masked: IDs, clock readings, the ready age, the registration token, a
+/// heartbeat's retention pass (throttled by the process clock) and the
+/// stored history's size. Each is
 /// replaced where it stands; every other byte is kept.
 fn masked(bytes: &[u8]) -> String {
     let mut text = std::str::from_utf8(bytes).unwrap().to_owned();
@@ -262,6 +263,9 @@ fn masked(bytes: &[u8]) -> String {
         (r#""ready_age_ms":\d+"#, r#""ready_age_ms":<age>"#),
         (r#""registration_token":"[0-9a-f]{32}""#, r#""registration_token":"<token>""#),
         (r#""retention":\{[^}]*\}"#, r#""retention":<retention>"#),
+        // The stored history's size counts stored clock readings, which can
+        // take more or fewer digits from run to run.
+        (r#""history_size_bytes":\d+"#, r#""history_size_bytes":<size>"#),
     ] {
         text = regex_lite::Regex::new(pattern).unwrap().replace_all(&text, mask).into_owned();
     }
@@ -298,4 +302,100 @@ async fn slotted_answers_are_the_bytes_the_built_answers_were() {
     assert!(carried("plain-none-", "workflow_poll")["supported_workflow_task_commands"].is_array());
     assert!(carried("plain-stale-", "workflow_poll")["digest"].is_string());
     assert!(carried("projecting-current-", "activity_poll").as_str().is_some_and(|digest| digest.starts_with("sha256:")));
+}
+
+/// Every column of every base table whose text holds a capabilities slot,
+/// as `table.column`, on any backend.
+async fn stored_slots(database: &TestDatabase) -> Vec<String> {
+    let columns = text_rows(database,
+        "SELECT m.name, p.name FROM sqlite_master m JOIN pragma_table_info(m.name) p WHERE m.type='table' ORDER BY 1, 2",
+        "SELECT c.table_name::text, c.column_name::text FROM information_schema.columns c JOIN information_schema.tables t ON t.table_schema=c.table_schema AND t.table_name=c.table_name WHERE c.table_schema='public' AND t.table_type='BASE TABLE' ORDER BY 1, 2",
+        "SELECT CAST(c.table_name AS CHAR), CAST(c.column_name AS CHAR) FROM information_schema.columns c JOIN information_schema.tables t ON t.table_schema=c.table_schema AND t.table_name=c.table_name WHERE c.table_schema=DATABASE() AND t.table_type='BASE TABLE' ORDER BY 1, 2").await;
+    assert!(columns.len() > 100, "{} columns", columns.len());
+    // A slot's text, whatever escapes a backend stores it with.
+    let mut counts = Vec::new();
+    // SQLite allows 500 terms in one compound SELECT.
+    for columns in columns.chunks(200) {
+        let union = |found: &dyn Fn(&str) -> String| columns.iter()
+            .map(|(table, column)| format!("SELECT '{table}.{column}', CAST(COUNT(*) AS {}) FROM {table} WHERE {}",
+                if matches!(database, TestDatabase::MySql { .. }) { "CHAR" } else { "TEXT" }, found(column)))
+            .collect::<Vec<_>>().join(" UNION ALL ");
+        counts.extend(text_rows(database,
+            &union(&|column| format!("instr(CAST(\"{column}\" AS TEXT), 'server_capabilities:') > 0")),
+            &union(&|column| format!("position('server_capabilities:' in \"{column}\"::text) > 0")),
+            &union(&|column| format!("LOCATE('server_capabilities:', CAST(`{column}` AS CHAR)) > 0"))).await);
+    }
+    assert_eq!(counts.len(), columns.len());
+    counts.into_iter().filter(|(_, count)| count != "0").map(|(column, _)| column).collect()
+}
+
+/// Server #1916 review: nothing an answer is replayed from holds a slot, and
+/// a replay after a restart (a new slot nonce) sends the current block or the
+/// digest, never a slot: a duplicate leased poll, a workflow completion
+/// carrying an activity poll and an activity completion carrying a workflow
+/// poll, each replayed by the same request after the restart, with and
+/// without the held digest. (A replayed completion is its stored receipt,
+/// without the carried poll.)
+#[tokio::test]
+async fn replays_after_a_restart_send_the_current_capabilities() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let capabilities = advertised(&app).await;
+    let current = digest_of(&capabilities);
+    let (queue, worker) = ("restart-replay", "restart-replay-worker");
+    let registered = call(&app, "POST", "/api/worker/register", json!({"worker_id":worker,"task_queue":queue,
+        "runtime":"php","supported_workflow_types":["echo"],"supported_activity_types":["echo-activity"]}), None).await;
+    assert_eq!(registered.status, StatusCode::CREATED, "{}", registered.json);
+    let started = call(&app, "POST", "/api/workflows", json!({"workflow_id":queue,"workflow_type":"echo",
+        "task_queue":queue,"input":envelope(Payload::Array(vec![]))}), None).await;
+    assert_eq!(started.status, StatusCode::CREATED, "{}", started.json);
+
+    // Each request is answered, the process "restarts", and the same request
+    // is replayed from what the earlier process stored.
+    let replayed = |path: String, body: Value| {
+        let (app, capabilities, current) = (app.clone(), capabilities.clone(), current.clone());
+        async move {
+            let first = call(&app, "POST", &path, body.clone(), None).await;
+            assert_eq!(first.status, StatusCode::OK, "{path}: {}", first.json);
+            durable_workflow_server::runtime::restart_capabilities_nonce();
+            for held in [None, Some(current.as_str())] {
+                let replay = call(&app, "POST", &path, body.clone(), held).await;
+                // A duplicate activity completion answers its stored receipt with 409.
+                assert!(matches!(replay.status, StatusCode::OK | StatusCode::CONFLICT), "{path}: {}", replay.json);
+                assert!(replay.json["task_id"].is_string() || replay.json["task"].is_object(), "{path}: {}", replay.json);
+                assert!(!String::from_utf8_lossy(&replay.bytes).contains("server_capabilities:"), "{path}: {}", replay.json);
+                // A replayed completion never revives its carried poll.
+                assert!(replay.json.get("server_capabilities").is_some(), "{path}: {}", replay.json);
+                for (slot, copy) in copies(&replay.json) {
+                    let expected = if held.is_some() { json!(current) } else { capabilities.clone() };
+                    assert_eq!(*copy, expected, "{path} {slot} {held:?}");
+                }
+            }
+            first.json
+        }
+    };
+    let poll = json!({"worker_id":worker,"task_queue":queue,"timeout_seconds":0,"poll_request_id":"restart-1"});
+    let leased = replayed("/api/worker/workflow-tasks/poll".into(), poll).await;
+    let task = leased["task"].clone();
+    assert_eq!(task["workflow_id"], json!(queue), "{leased}");
+
+    let mut body = completion(&task, json!([{"type":"schedule_activity","activity_type":"echo-activity",
+        "arguments":envelope(Payload::Array(vec![]))}]));
+    body["activity_poll"] = json!({"worker_id":worker,"task_queue":queue,"poll_request_id":"restart-2","timeout_seconds":0});
+    let completed = replayed(format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()), body).await;
+    let activity = completed["activity_poll"]["answer"]["task"].clone();
+    assert_eq!(activity["activity_type"], "echo-activity", "{completed}");
+
+    let body = json!({"lease_owner":worker,"activity_attempt_id":activity["activity_attempt_id"],
+        "result":envelope(Payload::Long(7)),
+        "workflow_poll":{"worker_id":worker,"task_queue":queue,"poll_request_id":"restart-3","timeout_seconds":0}});
+    let recorded = replayed(format!("/api/worker/activity-tasks/{}/complete", activity["task_id"].as_str().unwrap()), body).await;
+    assert_eq!(recorded["workflow_poll"]["answer"]["task"]["workflow_id"], json!(queue), "{recorded}");
+
+    // No table holds a slot: receipts, poll answers and task payloads are
+    // stored before an answer gets its capabilities.
+    assert_eq!(stored_slots(&database).await, Vec::<String>::new());
+    runtime.close().await;
+    database.remove().await;
 }

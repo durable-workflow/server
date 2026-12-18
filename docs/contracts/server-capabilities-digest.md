@@ -110,7 +110,14 @@ projections). The digest layer writes the cached compact text of that document
 in the slot's place, or the digest or the tagged copy for a worker that opted
 in. An answer is the same bytes it was when handlers built the object. A
 response projection measures an answer with each slot as its text, so its
-bounds are unchanged. A slot is never stored.
+bounds are unchanged.
+
+A slot is never stored. Receipts, remembered poll answers and task payloads are
+written before an answer gets its capabilities, and a replay adds them afresh.
+Should an answer ever replay a slot an earlier process stored (another nonce),
+the layer still writes it from its index, as the current text of the document
+it names, wherever it is the value of a `server_capabilities` member, the only
+place a handler puts one. A worker never receives a slot.
 
 The OpenAPI document (`worker-protocol-api.openapi.yaml`, version 99 and later)
 describes the header as `ServerCapabilitiesDigestHeader`, a digest string as

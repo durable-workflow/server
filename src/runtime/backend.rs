@@ -801,6 +801,8 @@ impl Backend for Postgres {
         time.map(Self::bind_time)
     }
     fn document(value: &Value) -> PostgresDocument {
+        #[cfg(debug_assertions)]
+        super::capabilities_digest::debug_assert_unslotted(&value.to_string());
         PostgresDocument(Json(value.clone()))
     }
     fn string(row: &Self::Row, field: &str) -> Result<String> {
@@ -1129,6 +1131,8 @@ impl Backend for MySql {
         time.map(Self::bind_time)
     }
     fn document(value: &Value) -> Json<Value> {
+        #[cfg(debug_assertions)]
+        super::capabilities_digest::debug_assert_unslotted(&value.to_string());
         Json(value.clone())
     }
     fn string(row: &Self::Row, field: &str) -> Result<String> {

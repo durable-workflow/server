@@ -324,6 +324,14 @@ pub fn inline_server_capabilities(inline: bool) {
     capabilities_digest::set_inline(inline);
 }
 
+/// Debug builds only: a new `server_capabilities` slot nonce, as a restarted
+/// process has, so a test can replay what an earlier process stored.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn restart_capabilities_nonce() {
+    capabilities_digest::restart_nonce();
+}
+
 /// The worker protocol version native implements and advertises.
 pub const WORKER_PROTOCOL_VERSION: &str = "1.20";
 const DEFAULT_WORKER_PROTOCOL_MAXIMUM_MINOR: u8 = 20;
