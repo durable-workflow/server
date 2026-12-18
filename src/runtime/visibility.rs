@@ -593,10 +593,9 @@ where
         let run_ids = page.iter().map(|row| DB::string(row, "id")).collect::<Result<Vec<_>>>()?;
         let mut open_run_ids = Vec::new();
         let mut cleanup_candidates = Vec::new();
+        let mut pinned = false;
         for (row, run_id) in page.iter().zip(&run_ids) {
-            if DB::optional_string(row, "compatibility")?.is_some() {
-                return Err(refuse(StatusCode::CONFLICT, "unqualified_build_visibility"));
-            }
+            pinned |= DB::optional_string(row, "compatibility")?.is_some_and(|build| !build.trim().is_empty());
             let status = DB::string(row, "status")?;
             let open = status_bucket(&status)? == "running";
             if open {
@@ -616,6 +615,13 @@ where
         let mut connection = self.pool.acquire().await?;
         let mut timeout_cleanup = Self::timeout_cleanup_for_runs(&mut connection, &cleanup_candidates).await?;
         let mut search_attributes = Self::typed_rows_for_runs(&mut connection, &run_ids).await?;
+        // Server #1791: one fleet read decides every build-pinned run of the
+        // page, as describe decides one; a page without a pin skips it.
+        let fleet = if pinned {
+            self.fleet_snapshots_in(&mut connection, super::store::now()).await?
+        } else {
+            Vec::new()
+        };
         for (row, run_id) in page.iter().zip(run_ids) {
             let status = DB::string(row, "status")?;
             let bucket = status_bucket(&status)?;
@@ -624,11 +630,15 @@ where
             let typed = search_attributes.remove(&run_id)
                 .map(|rows| Value::Object(rows.into_iter().map(|(key, value)| (key, value.json())).collect()))
                 .unwrap_or_else(|| json!([]));
+            let queue = DB::optional_string(row, "queue")?;
+            let compatibility = DB::optional_string(row, "compatibility")?;
+            let (supported, fleet_reason) = list_compatibility(&fleet, compatibility.as_deref(), queue.as_deref());
             let mut workflow = json!({"workflow_id":DB::string(row,"workflow_instance_id")?, "run_id":run_id,
                 "workflow_type":DB::string(row,"workflow_type")?, "business_key":DB::optional_string(row,"business_key")?,
-                "status":status, "status_bucket":bucket, "task_queue":DB::optional_string(row,"queue")?,
-                "is_terminal":bucket!="running", "compatibility":null, "compatibility_status":"compatible",
-                "compatibility_supported_in_fleet":true, "compatibility_fleet_reason":null,
+                "status":status, "status_bucket":bucket, "task_queue":queue,
+                "is_terminal":bucket!="running", "compatibility":compatibility,
+                "compatibility_status":if supported { "compatible" } else { "no_compatible_worker" },
+                "compatibility_supported_in_fleet":supported, "compatibility_fleet_reason":fleet_reason,
                 "started_at":super::task_queues::json_time(DB::optional_instant(row,"started_at")?), "closed_at":super::task_queues::json_time(DB::optional_instant(row,"closed_at")?),
                 "search_attributes":typed,"task_attention":task_attention});
             if let Some(task) = unsupported_ready.remove(&run_id) {
@@ -651,6 +661,24 @@ where
         }
         Ok(response(body))
     }
+}
+
+/// PHP's list `summaryCompatibilitySupportedInFleet` and
+/// `summaryCompatibilityFleetReason` (Server #1791): whether the live fleet
+/// supports a run's build pin, decided as describe decides it, and why not.
+/// Unlike describe's, PHP's list reason names no advertised builds.
+fn list_compatibility(
+    fleet: &[(String, Option<String>, Vec<String>, chrono::DateTime<chrono::Utc>)],
+    compatibility: Option<&str>,
+    queue: Option<&str>,
+) -> (bool, Option<String>) {
+    let required = compatibility.map(str::trim).filter(|build| !build.is_empty());
+    let (supported, _) = super::run_diagnostics::fleet_supports(fleet, required, queue);
+    let reason = required.filter(|_| !supported).map(|required| format!(
+        "No active worker heartbeat for task queue [{}] advertises compatibility [{required}].",
+        queue.map(str::trim).filter(|queue| !queue.is_empty()).unwrap_or("default"),
+    ));
+    (supported, reason)
 }
 
 /// Server #1683: the list's status filters select exactly the runs the
@@ -887,5 +915,33 @@ mod tests {
         let (_, scanned) = store.query_matches(&filter(query), &parse(query)).await.unwrap();
         assert_eq!(scanned as usize, QUERY_SCAN_PAGE as usize, "{query}: one scan page holds the 51 wanted runs");
         store.close().await;
+    }
+
+    /// Server #1791: PHP's list decides a pin's support as describe does,
+    /// with its own reason text.
+    #[test]
+    fn listed_pins_are_decided_like_php_s_list() {
+        let heard = chrono::Utc::now();
+        let fleet = vec![
+            ("v1".to_owned(), Some("orders".to_owned()), vec!["v1".to_owned()], heard),
+            ("any".to_owned(), Some("wildcard".to_owned()), vec!["*".to_owned()], heard),
+        ];
+        // No pin, or a blank one, is always compatible.
+        assert_eq!(list_compatibility(&fleet, None, Some("orders")), (true, None));
+        assert_eq!(list_compatibility(&fleet, Some("  "), Some("elsewhere")), (true, None));
+        // A pin a live worker on the run's queue advertises, or `*`, is supported.
+        assert_eq!(list_compatibility(&fleet, Some(" v1 "), Some("orders")), (true, None));
+        assert_eq!(list_compatibility(&fleet, Some("v9"), Some("wildcard")), (true, None));
+        // Without one: PHP's reason, naming no advertised builds, and the
+        // default queue when the run has none.
+        assert_eq!(list_compatibility(&fleet, Some("v2"), Some("orders")), (false,
+            Some("No active worker heartbeat for task queue [orders] advertises compatibility [v2].".to_owned())));
+        assert_eq!(list_compatibility(&[], Some(" v2 "), None), (false,
+            Some("No active worker heartbeat for task queue [default] advertises compatibility [v2].".to_owned())));
+        // Describe decides each case the same way.
+        for (pin, queue) in [(Some("v1"), Some("orders")), (Some("v2"), Some("orders")), (Some("v9"), Some("wildcard"))] {
+            assert_eq!(list_compatibility(&fleet, pin, queue).0,
+                super::super::run_diagnostics::fleet_supports(&fleet, pin, queue).0, "{pin:?} on {queue:?}");
+        }
     }
 }
