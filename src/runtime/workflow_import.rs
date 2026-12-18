@@ -29,6 +29,15 @@
 //! native run can hold (`HISTORY_EVENT_TYPES`), and refuses a live run whose
 //! external signal request has no outcome yet, which native would never
 //! deliver (`reject_unresolved_external_signals`, Server #1908).
+//!
+//! PHP skips an event whose type it does not know; native refuses the
+//! bundle instead (`reject_unsupported_event_types`, Server #1910), because
+//! a run that lost events on import no longer replays as recorded. Native
+//! writes, unchanged, the two Workflow types it never records itself
+//! (`CARRIED_EVENT_TYPES`): `ActivityOutcomeRejected` in any run, and
+//! `ServiceOperationScheduled` only in a closed run. A live run holding a
+//! scheduled service operation is refused
+//! (`reject_scheduled_service_operations`).
 use super::bundle_verifier::{self, Decoded};
 use super::execution::Runtime;
 use super::history_export::Revision;
@@ -63,13 +72,9 @@ const TERMINAL_STATUSES: &[&str] = &["cancelled", "terminated", "completed", "fa
 /// `ChildWorkflowAwaited` and the `signal_external_workflow` events) and by
 /// native alone (`SdkBehaviorFlagsActivated`, `ScopeCancellationRequested`,
 /// `SelectionCandidateReady`), so a run native recorded moves between Servers
-/// (Server #1908). A portable import refuses a history with any other type;
-/// an embedded v2 import, as PHP's, skips the event. Later Workflow releases
-/// also record two types native neither records nor resumes:
-/// `ServiceOperationScheduled`, whose call Workflow delivers after the
-/// completion that schedules it while native runs the handler inside that
-/// completion, and `ActivityOutcomeRejected`, an audit Workflow rolls out to
-/// its own readers with no native adoption.
+/// (Server #1908). A portable import refuses a history with any other type.
+/// Later Workflow releases also record two types native neither records nor
+/// resumes, which only an embedded v2 import writes (`CARRIED_EVENT_TYPES`).
 pub(super) const HISTORY_EVENT_TYPES: &[&str] = &[
     "StartAccepted", "StartRejected", "WorkflowStarted", "WorkflowContinuedAsNew", "ChildWorkflowScheduled",
     "ChildWorkflowAwaited", "ExternalSignalRequested", "ExternalSignalDelivered", "ExternalSignalFailed",
@@ -91,6 +96,30 @@ pub(super) const HISTORY_EVENT_TYPES: &[&str] = &[
     "MessageCursorAdvanced", "ScheduleCreated", "SchedulePaused", "ScheduleResumed", "ScheduleUpdated",
     "ScheduleTriggered", "ScheduleDeleted", "ScheduleTriggerSkipped",
 ];
+/// The Workflow event types native never records that an embedded v2 import
+/// writes unchanged (Server #1910); a portable import refuses them.
+/// - `ActivityOutcomeRejected`: an audit of an activity outcome Workflow
+///   refused. It claims no workflow sequence and resolves no step, so SDK
+///   replay, the timeline and version usage read past it, as Workflow's do.
+/// - `ServiceOperationScheduled`: Workflow (protocol 1.21) runs the call's
+///   handler after the completion that schedules it, while native runs it
+///   inside the completion that admits the call and records
+///   `ServiceCallStarted` instead. Native would never run a call a live run
+///   scheduled, so only a closed run imports one
+///   (`reject_scheduled_service_operations`). Its readers already treat the
+///   event as Workflow's do: replay reserves its sequence for the call and
+///   the timeline shows it as a service call.
+///
+/// As in Workflow's `FailedRunRedrivePlan`, a failed run holding either type
+/// cannot be redriven (`unsupported_history`).
+pub(super) const CARRIED_EVENT_TYPES: &[&str] = &["ActivityOutcomeRejected", "ServiceOperationScheduled"];
+
+/// Whether an embedded v2 import writes an event of `kind` and native's
+/// history readers accept it.
+pub(super) fn carried_event_type(kind: &str) -> bool {
+    HISTORY_EVENT_TYPES.contains(&kind) || CARRIED_EVENT_TYPES.contains(&kind)
+}
+
 const COMMAND_TYPES: &[&str] = &["start", "redrive", "signal", "update", "repair", "cancel", "request_cancellation", "terminate", "archive"];
 const COMMAND_STATUSES: &[&str] = &["accepted", "rejected"];
 const COMMAND_OUTCOMES: &[&str] = &[
@@ -110,14 +139,16 @@ const TIMER_STATUSES: &[&str] = &["pending", "cancelled", "fired"];
 const FAILURE_CATEGORIES: &[&str] = &[
     "application", "cancelled", "terminated", "timeout", "activity", "child_workflow", "task_failure", "internal", "structural_limit",
 ];
-/// `EmbeddedV2HistoryImport::HISTORY_EVENT_PAYLOAD_FIELDS`, and the
-/// arguments an `ExternalSignalRequested` carries, which Workflow does not
+/// `EmbeddedV2HistoryImport::HISTORY_EVENT_PAYLOAD_FIELDS` (with current
+/// Workflow's `ServiceOperationScheduled`), and the arguments an
+/// `ExternalSignalRequested` carries, which Workflow does not
 /// inspect: the codec of each must be one native replays.
 const HISTORY_EVENT_PAYLOAD_FIELDS: &[(&str, &[&str])] = &[
     ("ActivityCompleted", &["result"]),
     ("ChildRunCompleted", &["output", "result"]),
     ("ExternalSignalRequested", &["arguments"]),
     ("MemoUpserted", &["entries", "merged"]),
+    ("ServiceOperationScheduled", &["request_payload", "response_payload"]),
     ("ServiceCallStarted", &["request_payload", "response_payload"]),
     ("ServiceCallCompleted", &["request_payload", "response_payload"]),
     ("ServiceCallFailed", &["request_payload", "response_payload"]),
@@ -139,7 +170,9 @@ const FAILURE_PAYLOAD_EVENT_TYPES: &[&str] = &[
     "ActivityRetryScheduled", "ActivityFailed", "ChildRunFailed", "ServiceCallFailed", "ServiceCallCancelled",
     "UpdateCompleted", "WorkflowFailed",
 ];
-const SERVICE_CALL_EVENT_TYPES: &[&str] = &["ServiceCallStarted", "ServiceCallCompleted", "ServiceCallFailed", "ServiceCallCancelled"];
+/// Current Workflow's list, with the `ServiceOperationScheduled` an embedded
+/// v2 import carries.
+const SERVICE_CALL_EVENT_TYPES: &[&str] = &["ServiceOperationScheduled", "ServiceCallStarted", "ServiceCallCompleted", "ServiceCallFailed", "ServiceCallCancelled"];
 /// `PAYLOAD_ROW_FIELDS`, in the importer's order.
 const PAYLOAD_ROW_FIELDS: &[(&str, &[&str])] = &[
     ("commands", &["payload"]),
@@ -403,6 +436,10 @@ fn eligibility(bundle: &PhpArray, integrity: &str, signature_verified: bool, sum
     reject_unsupported_payload_codecs(&root, causes, &mut errors);
     reject_open_leases(&root, &mut errors);
     reject_unresolved_external_signals(&root, summary, &mut errors);
+    if revision == Revision::Legacy {
+        reject_unsupported_event_types(&root, &mut errors);
+        reject_scheduled_service_operations(&root, summary, &mut errors);
+    }
     if revision == Revision::Legacy && list(bundle.get("history_events")).iter().any(|event| {
         matches!(event.at(&["payload", "staged_workflow_patch"]), Some(Php::Bool(true)))
     }) {
@@ -581,6 +618,46 @@ fn reject_unresolved_external_signals(bundle: &Php, summary: &Summary, errors: &
     }
 }
 
+/// PHP skips an event whose type it does not know. A run that lost events
+/// no longer replays as it was recorded, so native refuses the bundle and
+/// names each type it does not write, in first-seen order (Server #1910).
+/// An event with no string type already fails the bundle's verification
+/// (`history_events.type_missing`).
+fn reject_unsupported_event_types(bundle: &Php, errors: &mut Vec<Value>) {
+    let mut found: Vec<String> = Vec::new();
+    for event in list(bundle.get("history_events")) {
+        let Some(kind) = text(event.get("type")).filter(|kind| !carried_event_type(kind)) else {
+            continue;
+        };
+        let kind = format!("\"{kind}\"");
+        if !found.contains(&kind) {
+            found.push(kind);
+        }
+    }
+    if !found.is_empty() {
+        errors.push(finding("history_events.event_type_unsupported", &format!(
+            "Bundle history_events hold event types this Server does not import: {}. This Server refuses the bundle rather than drop the events.",
+            found.join(", "))));
+    }
+}
+
+/// Workflow runs a scheduled service operation's handler after the
+/// completion that schedules it; native runs a call's handler inside the
+/// completion that admits it and never runs one scheduled earlier. A live
+/// run holding `ServiceOperationScheduled` is refused (Server #1910); a
+/// closed run never resumes, so its history imports as it is.
+fn reject_scheduled_service_operations(bundle: &Php, summary: &Summary, errors: &mut Vec<Value>) {
+    if summary.terminal() {
+        return;
+    }
+    for (index, event) in list(bundle.get("history_events")).into_iter().enumerate() {
+        if text(event.get("type")) == Some("ServiceOperationScheduled") {
+            errors.push(finding("history_events.service_operation_scheduled", &format!(
+                "Bundle history_events.{index} schedules a service operation in an open run. This Server runs a call's handler in the completion that admits it and never runs one scheduled before the import.")));
+        }
+    }
+}
+
 /// The ids of the rows the writer imports, selected as it selects them.
 #[derive(Default)]
 struct BundleIds<'a> {
@@ -721,7 +798,7 @@ impl References<'_, '_> {
 
     fn history(&mut self, bundle: &Php) {
         for (index, event) in list(bundle.get("history_events")).into_iter().enumerate() {
-            if enumerated(HISTORY_EVENT_TYPES, event.get("type")).is_none() {
+            if !text(event.get("type")).is_some_and(carried_event_type) {
                 continue;
             }
             if text(event.get("workflow_task_id")).is_some_and(|id| !self.ids.tasks.contains(id)) {
@@ -1966,7 +2043,7 @@ store_methods! {
             .execute(&mut **tx).await.map_err(db)?;
 
         for event in &events {
-            let Some(kind) = enumerated(HISTORY_EVENT_TYPES, event.get("type")) else {
+            let Some(kind) = text(event.get("type")).filter(|kind| carried_event_type(kind)) else {
                 continue;
             };
             let recorded = time(event.get("recorded_at"))?;
