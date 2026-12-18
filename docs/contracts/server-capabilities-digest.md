@@ -3,9 +3,9 @@
 Every worker-plane JSON answer carries `server_capabilities`, as PHP's
 `WorkerProtocol::json` requires. A completion that carries a poll
 (`activity_poll` or `workflow_poll`) carries a second copy inside its `answer`.
-The object is about 17 KB, so it is most of a worker's response bytes. In a lab
-run of the standard one-activity workflow it was about 306 KB of the 385 KB of
-responses per workflow.
+The object is about 19 KB (17 KB when the digest was added), so it is most of a
+worker's response bytes. In a lab run of the standard one-activity workflow it
+was about 306 KB of the 385 KB of responses per workflow.
 
 ## Request
 
@@ -96,3 +96,53 @@ a worker that sends it works against both.
 On the server, the digest layer runs after the worker envelope is complete and
 inside response compression. Compression then encodes the smaller body. The
 digest layer never rewrites an already-encoded body.
+
+The layer renders the capabilities' compact JSON and digest once, not per
+answer (#1877). They are cached per external payload transport manifest, the
+only member read from configuration, and per set of advertised response
+projections. A change to either renders them again, so the digest changes
+exactly when the capabilities do.
+
+The OpenAPI document (`worker-protocol-api.openapi.yaml`, version 99 and later)
+describes the header as `ServerCapabilitiesDigestHeader`, a digest string as
+`ServerCapabilitiesDigest`, and the opt-in as
+`x-durable-workflow-server-capabilities-digest`.
+
+## Why the opt-in stays
+
+The full object cannot be dropped from answers for workers that do not send the
+header (#1877). PHP Server's `WorkerProtocol::json` put it on every worker
+answer, and released SDKs still read it from task answers, not only from
+registration or `GET /api/cluster/info`:
+
+| SDK | Reads `server_capabilities` from | Sends the header since |
+| --- | --- | --- |
+| Go | `GET /api/cluster/info` and the registration answer only | not yet |
+| PHP | every answer; it requires the object in a carried poll's `answer` and in the `workflow_poll_normalization_pending` refusal, and reads `activity_heartbeat_resume` from each activity poll | 3.23.0 |
+| Python | every answer; it reads `activity_heartbeat_resume` from each activity poll | 2.21.0 |
+| Rust | every answer; it reads `claimed_task_ready_age`, activity lease and workflow memo capabilities from each poll | 4.22.0 |
+
+An answer without the object would make a PHP worker reject a carried poll and
+make the others silently lose those capabilities. Each of these SDKs restores
+digest strings before its code reads an answer, so it sees full capabilities
+either way.
+
+## Measured size
+
+One workflow with one activity, over HTTP against SQLite (#1877): register, an
+empty workflow poll, a leased workflow poll, a workflow completion carrying an
+activity poll, an activity completion carrying a workflow poll, the final
+completion and a worker heartbeat.
+
+| Answer | Without the header | With the held digest |
+| --- | ---: | ---: |
+| Empty workflow poll | 19,057 B | 157 B |
+| Leased workflow poll | 22,704 B | 3,776 B |
+| Completion carrying an activity poll | 39,177 B | 1,357 B |
+| Activity completion carrying a workflow poll | 45,809 B | 7,945 B |
+| Final completion | 19,225 B | 325 B |
+| Worker heartbeat | 19,222 B | 317 B |
+| Total | 165,194 B | 13,877 B |
+
+With gzip (level 6) the totals are about 38 KB and 3.8 KB. The capabilities
+object alone is about 18.9 KB, or about 5.8 KB compressed.

@@ -8837,12 +8837,19 @@ pub(super) fn replayed_poll(mut replay: Value, encoding: Option<&'static str>) -
 pub(super) const HEARTBEAT_RESUME: &str = "activity_heartbeat_resume";
 
 pub(crate) fn capabilities() -> Value {
+    // Keep the transport's existing configuration lookup and fallback on
+    // every call. Only its position, not its configured value, is cached.
+    capabilities_with(super::payload_discovery::transport_manifest())
+}
+
+/// The worker capabilities with this external payload transport manifest,
+/// the only member read from configuration. The rest is fixed for the
+/// process, so the digest layer caches their text per manifest (#1877).
+pub(super) fn capabilities_with(transport: Value) -> Value {
     static TEMPLATE: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
     let mut value = TEMPLATE.get_or_init(capabilities_template).clone();
     value["selection_child_await"] = json!(true);
-    // Keep the transport's existing configuration lookup and fallback on
-    // every call. Only its position, not its configured value, is cached.
-    value["runtime_external_payload_transport"] = super::payload_discovery::transport_manifest();
+    value["runtime_external_payload_transport"] = transport;
     value
 }
 
