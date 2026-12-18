@@ -361,7 +361,12 @@ store_methods! {
             tx.commit().await?;
             return Ok(ineligible(reason));
         }
-        let (mut events, next) = Self::history_page_connection(&mut tx, &run_id, 0, MAX_HISTORY_EVENTS).await?;
+        // Each event names the run's namespace, as on a workflow task: SDK
+        // scope replay checks it (Server #1922). The page reads through the
+        // run's sequence read above.
+        let (mut events, next) = Self::task_history_page_through(
+            &mut tx, &run_id, 0, MAX_HISTORY_EVENTS, last, Some(self.namespace.as_ref()),
+        ).await?;
         Self::with_signal_sequences(&mut tx, &run_id, &mut events).await?;
         tx.commit().await?;
         // The prefix proof relies on an append-only, gap-free, timed history.

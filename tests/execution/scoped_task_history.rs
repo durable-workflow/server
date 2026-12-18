@@ -138,3 +138,34 @@ async fn an_update_validation_on_a_run_with_an_open_scope_carries_each_events_na
     runtime.close().await;
     database.remove().await;
 }
+
+// Server #1922: an activity continuation's history names each event's
+// namespace too, so an SDK can replay the run's scopes from it.
+#[tokio::test]
+async fn an_activity_continuation_on_a_run_with_an_open_scope_carries_each_events_namespace() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    scoped_run(&app).await;
+    let (status, body) = request_protocol(&app, "POST", "/api/worker/activity-tasks/poll",
+        json!({"worker_id":"reader","task_queue":"test","timeout_seconds":5}), PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let activity = body["task"].clone();
+    assert!(activity.is_object(), "{body}");
+    let (status, history) = request_protocol(&app, "POST",
+        &format!("/api/worker/activity-tasks/{}/continuation/history", activity["task_id"].as_str().unwrap()),
+        json!({"lease_owner":"reader","activity_attempt_id":activity["activity_attempt_id"]}), PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(history["continuation"]["eligible"], true, "{history}");
+    assert_eq!(history["namespace"], "default", "{history}");
+    assert_scoped_events_carry_namespace(&history);
+
+    let (status, body) = request_protocol(&app, "POST",
+        &format!("/api/worker/activity-tasks/{}/complete", activity["task_id"].as_str().unwrap()),
+        json!({"activity_attempt_id":activity["activity_attempt_id"],"lease_owner":"reader",
+            "result":envelope(Payload::Long(1))}), PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_matches_workflow_task_history(&app, &history).await;
+    runtime.close().await;
+    database.remove().await;
+}
