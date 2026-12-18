@@ -1740,7 +1740,11 @@ where
         let cutoff = task["history_cutoff_sequence"]
             .as_i64()
             .map(|cutoff| cutoff.min(last).max(0));
-        let (mut history, next) = Self::history_page_connection(conn, &run_id, 0, 1000).await?;
+        // Each event names the task's namespace, as on a workflow task
+        // (Server #1920). The page reads through the run's sequence above.
+        let namespace = task["namespace"].as_str().map(str::to_owned);
+        let (mut history, next) =
+            Self::task_history_page_through(conn, &run_id, 0, 1000, last, namespace.as_deref()).await?;
         let covered = history
             .last()
             .and_then(|event| event["sequence"].as_i64())

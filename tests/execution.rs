@@ -180,6 +180,8 @@ mod prepared_local_activities;
 mod prepared_local_groups;
 #[path = "execution/scope_execution.rs"]
 mod scope_execution;
+#[path = "execution/scoped_task_history.rs"]
+mod scoped_task_history;
 #[path = "execution/scope_cleanup.rs"]
 mod scope_cleanup;
 #[path = "execution/scope_local_members.rs"]
