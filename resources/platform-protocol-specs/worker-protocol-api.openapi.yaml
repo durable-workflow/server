@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "98"
+  version: "99"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -162,6 +162,22 @@ x-durable-workflow-carried-poll-answer:
   transport_age: charge_original_completion_request_before_reuse_never_restamp_on_receipt_or_cache_read
   recovery: same_original_poll_request_id_if_completion_answer_or_embedded_answer_is_unavailable
   retained_legacy_key: recover_known_original_keys_or_decline_new_normalized_claim_until_predecessor_drain
+x-durable-workflow-server-capabilities-digest:
+  contract: docs/contracts/server-capabilities-digest.md
+  since_server: "3.17.0"
+  request_header: X-Durable-Workflow-Server-Capabilities-Digest
+  request_parameter: "#/components/parameters/ServerCapabilitiesDigestHeader"
+  applies_to: every_worker_plane_request
+  request_values: [none, held_digest]
+  digest: sha256_prefix_and_lowercase_hex_sha256_of_compact_capabilities_json
+  replaced_slots: [server_capabilities, activity_poll.answer.server_capabilities, workflow_poll.answer.server_capabilities]
+  on_match: each_copy_of_current_capabilities_replaced_by_digest_string
+  on_miss: each_copy_sent_in_full_with_digest_member
+  response_header: current_digest_on_every_opted_in_answer
+  other_values: never_replaced
+  without_header: full_capabilities_objects_unchanged
+  resolve_digest_against: pair_captured_when_the_request_was_sent
+  unresolvable_digest: keep_answer_read_cluster_info_forget_held_digest_only_task_polls_may_be_resent
 x-durable-workflow-cross-kind-poll-wake:
   opt_in_worker_capability: cross_kind_poll_wake
   scope: [namespace, task_queue]
@@ -692,6 +708,7 @@ paths:
       tags: [workflow-tasks]
       parameters:
         - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
+        - $ref: "#/components/parameters/ServerCapabilitiesDigestHeader"
         - name: X-Durable-Workflow-Observability-Context
           in: header
           description: Native trace origin opt-in. Send once with value 1 and the current registration token in the poll body when discovery advertises this profile.
@@ -1157,6 +1174,7 @@ paths:
       tags: [workflow-tasks]
       parameters:
         - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
+        - $ref: "#/components/parameters/ServerCapabilitiesDigestHeader"
         - $ref: "#/components/parameters/TaskIdPath"
       requestBody:
         required: true
@@ -1199,7 +1217,7 @@ paths:
     post:
       operationId: pollUpdateValidationTask
       tags: [update-validation-tasks]
-      parameters: [{ $ref: "#/components/parameters/WorkerProtocolVersionHeader" }]
+      parameters: [{ $ref: "#/components/parameters/WorkerProtocolVersionHeader" }, { $ref: "#/components/parameters/ServerCapabilitiesDigestHeader" }]
       requestBody:
         required: true
         content:
@@ -1258,7 +1276,7 @@ paths:
     post:
       operationId: pollQueryTask
       tags: [query-tasks]
-      parameters: [{ $ref: "#/components/parameters/WorkerProtocolVersionHeader" }]
+      parameters: [{ $ref: "#/components/parameters/WorkerProtocolVersionHeader" }, { $ref: "#/components/parameters/ServerCapabilitiesDigestHeader" }]
       requestBody:
         required: true
         content:
@@ -1348,6 +1366,7 @@ paths:
         still identifies binary Avro storage.
       parameters:
         - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
+        - $ref: "#/components/parameters/ServerCapabilitiesDigestHeader"
         - name: X-Durable-Workflow-Observability-Context
           in: header
           required: false
@@ -1556,6 +1575,7 @@ paths:
         stale_attempt with completed activity, attempt and task statuses.
       parameters:
         - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
+        - $ref: "#/components/parameters/ServerCapabilitiesDigestHeader"
         - $ref: "#/components/parameters/TaskIdPath"
       requestBody:
         required: true
@@ -1673,6 +1693,18 @@ components:
         and accepts same-major versions whose minor is no newer than 20.
         Missing, malformed, different-major, and ahead-of-server values fail closed.
       schema: { $ref: "#/components/schemas/AcceptedWorkerProtocolRequestVersion" }
+    ServerCapabilitiesDigestHeader:
+      name: X-Durable-Workflow-Server-Capabilities-Digest
+      in: header
+      required: false
+      description: >
+        Opt-in, on any worker-plane request. The digest of the capabilities the
+        worker holds, or none. Without it every answer carries the full
+        server_capabilities objects. See x-durable-workflow-server-capabilities-digest.
+      schema:
+        oneOf:
+          - { type: string, const: none }
+          - $ref: "#/components/schemas/ServerCapabilitiesDigest"
     TaskIdPath:
       name: taskId
       in: path
@@ -1897,7 +1929,7 @@ components:
       required: [protocol_version, server_capabilities]
       properties:
         protocol_version: { $ref: "#/components/schemas/AdvertisedWorkerProtocolVersion" }
-        server_capabilities: { $ref: "#/components/schemas/WorkerServerCapabilities" }
+        server_capabilities: { $ref: "#/components/schemas/WorkerServerCapabilitiesOrDigest" }
     WorkerError:
       type: object
       additionalProperties: true
@@ -1907,7 +1939,7 @@ components:
         error: { type: string }
         reason: { type: [string, "null"] }
         remediation: { type: [string, "null"] }
-        server_capabilities: { $ref: "#/components/schemas/WorkerServerCapabilities" }
+        server_capabilities: { $ref: "#/components/schemas/WorkerServerCapabilitiesOrDigest" }
     WorkerStorageAdmissionRefusal:
       allOf:
         - $ref: "#/components/schemas/WorkerError"
@@ -2083,6 +2115,23 @@ components:
                 workflow_task_attempt: { type: integer, minimum: 1 }
                 outcome: { type: string, const: rejected }
                 recorded: { type: boolean, const: false }
+    ServerCapabilitiesDigest:
+      type: string
+      pattern: "^sha256:[0-9a-f]{64}$"
+      description: >-
+        sha256: and the lowercase hex SHA-256 of the capabilities' compact JSON.
+        Sent in place of a server_capabilities object only to a worker that
+        sent this digest in X-Durable-Workflow-Server-Capabilities-Digest.
+    WorkerServerCapabilitiesOrDigest:
+      description: >-
+        The full capabilities object. A worker that opts in with
+        X-Durable-Workflow-Server-Capabilities-Digest receives, in place of
+        each copy of the current capabilities, the digest string when it
+        holds that digest, or the object with a digest member when it does not.
+        See x-durable-workflow-server-capabilities-digest.
+      oneOf:
+        - $ref: "#/components/schemas/WorkerServerCapabilities"
+        - $ref: "#/components/schemas/ServerCapabilitiesDigest"
     WorkerServerCapabilities:
       type: object
       additionalProperties: true
@@ -2849,12 +2898,14 @@ components:
         protocol_version: { $ref: "#/components/schemas/AdvertisedWorkerProtocolVersion" }
         server_time: { $ref: "#/components/schemas/WorkerServerTime" }
         server_capabilities:
-          type: object
-          additionalProperties: true
-          properties:
-            workflow_task_completion_activity_poll: { type: boolean }
-            activity_completion_workflow_poll: { type: boolean }
-            workflow_task_completion_workflow_poll: { type: boolean }
+          oneOf:
+            - type: object
+              additionalProperties: true
+              properties:
+                workflow_task_completion_activity_poll: { type: boolean }
+                activity_completion_workflow_poll: { type: boolean }
+                workflow_task_completion_workflow_poll: { type: boolean }
+            - $ref: "#/components/schemas/ServerCapabilitiesDigest"
     WorkflowTaskPollRequest:
       type: object
       additionalProperties: true

@@ -1,0 +1,224 @@
+//! Server #1877: the opt-in capabilities digest on every worker answer of a
+//! whole workflow, carried polls included. Contract:
+//! docs/contracts/server-capabilities-digest.md.
+use super::*;
+
+const HEADER: &str = "x-durable-workflow-server-capabilities-digest";
+/// A member only the full capabilities object carries.
+const BLOCK: &str = "supported_workflow_task_commands";
+
+struct Answer {
+    route: String,
+    status: StatusCode,
+    digest: Option<String>,
+    bytes: Vec<u8>,
+    json: Value,
+}
+
+async fn call(app: &Router, method: &str, path: &str, body: Value, held: Option<&str>) -> Answer {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", "Bearer test-token")
+        .header("content-type", "application/json")
+        .header("x-namespace", "default");
+    request = if path.starts_with("/api/worker/") {
+        request.header("x-durable-workflow-protocol-version", "1.20")
+    } else {
+        request.header("x-durable-workflow-control-plane-version", "2")
+    };
+    if let Some(held) = held {
+        request = request.header(HEADER, held);
+    }
+    let body = if body.is_null() { Body::empty() } else { Body::from(body.to_string()) };
+    let response = app.clone().oneshot(request.body(body).unwrap()).await.unwrap();
+    let status = response.status();
+    let digest = response.headers().get(HEADER).map(|value| value.to_str().unwrap().to_owned());
+    let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024).await.unwrap().to_vec();
+    let json = serde_json::from_slice(&bytes).unwrap();
+    Answer { route: format!("{method} {path}"), status, digest, bytes, json }
+}
+
+/// The worker capabilities `GET /api/cluster/info` advertises to this router.
+async fn advertised(app: &Router) -> Value {
+    let info = call(app, "GET", "/api/cluster/info", Value::Null, None).await;
+    assert_eq!(info.status, StatusCode::OK);
+    info.json["worker_protocol"]["server_capabilities"].clone()
+}
+
+fn digest_of(capabilities: &Value) -> String {
+    use sha2::Digest;
+    let hash = sha2::Sha256::digest(capabilities.to_string().as_bytes());
+    format!("sha256:{}", hash.iter().map(|byte| format!("{byte:02x}")).collect::<String>())
+}
+
+/// One workflow with one activity, answered to a worker that holds `held`:
+/// both polls, a workflow completion carrying an activity poll, an activity
+/// completion carrying a workflow poll, and the final completion. Returns
+/// every worker answer, and each carried answer as its own entry.
+async fn one_workflow(app: &Router, queue: &str, held: Option<&str>) -> Vec<Answer> {
+    let worker = format!("{queue}-worker");
+    let mut answers = Vec::new();
+    let registered = call(app, "POST", "/api/worker/register", json!({"worker_id":worker,"task_queue":queue,
+        "runtime":"php","supported_workflow_types":["echo"],"supported_activity_types":["echo-activity"]}), held).await;
+    assert_eq!(registered.status, StatusCode::CREATED, "{}", registered.json);
+    let empty = call(app, "POST", "/api/worker/workflow-tasks/poll",
+        json!({"worker_id":worker,"task_queue":queue,"timeout_seconds":0}), held).await;
+    assert!(empty.json["task"].is_null(), "{}", empty.json);
+    answers.push(empty);
+    let started = call(app, "POST", "/api/workflows", json!({"workflow_id":queue,"workflow_type":"echo",
+        "task_queue":queue,"input":envelope(Payload::Array(vec![]))}), None).await;
+    assert_eq!(started.status, StatusCode::CREATED, "{}", started.json);
+
+    let leased = call(app, "POST", "/api/worker/workflow-tasks/poll",
+        json!({"worker_id":worker,"task_queue":queue,"timeout_seconds":0,"poll_request_id":format!("{queue}-1")}), held).await;
+    let task = leased.json["task"].clone();
+    assert_eq!(task["workflow_id"], json!(queue), "{}", leased.json);
+    answers.push(leased);
+    let mut body = completion(&task, json!([{"type":"schedule_activity","activity_type":"echo-activity",
+        "arguments":envelope(Payload::Array(vec![]))}]));
+    body["activity_poll"] = json!({"worker_id":worker,"task_queue":queue,"poll_request_id":format!("{queue}-2"),"timeout_seconds":0});
+    let completed = call(app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()), body, held).await;
+    assert_eq!(completed.status, StatusCode::OK, "{}", completed.json);
+    let activity = completed.json["activity_poll"]["answer"]["task"].clone();
+    assert_eq!(activity["activity_type"], "echo-activity", "{}", completed.json);
+    answers.push(completed);
+
+    let body = json!({"lease_owner":worker,"activity_attempt_id":activity["activity_attempt_id"],
+        "result":envelope(Payload::Long(7)),
+        "workflow_poll":{"worker_id":worker,"task_queue":queue,"poll_request_id":format!("{queue}-3"),"timeout_seconds":0}});
+    let recorded = call(app, "POST", &format!("/api/worker/activity-tasks/{}/complete", activity["task_id"].as_str().unwrap()), body, held).await;
+    assert_eq!(recorded.json["recorded"], true, "{}", recorded.json);
+    let resumed = recorded.json["workflow_poll"]["answer"]["task"].clone();
+    assert_eq!(resumed["workflow_id"], json!(queue), "{}", recorded.json);
+    answers.push(recorded);
+
+    let body = completion(&resumed, json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}]));
+    let finished = call(app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", resumed["task_id"].as_str().unwrap()), body, held).await;
+    assert_eq!(finished.status, StatusCode::OK, "{}", finished.json);
+    answers.push(finished);
+    let heartbeat = call(app, "POST", "/api/worker/heartbeat", json!({"worker_id":worker}), held).await;
+    assert_eq!(heartbeat.status, StatusCode::OK, "{}", heartbeat.json);
+    answers.push(heartbeat);
+    answers
+}
+
+/// Every `server_capabilities` member of an answer: the envelope's, and the
+/// one in each carried poll's `answer`.
+fn copies(answer: &Value) -> Vec<(&'static str, &Value)> {
+    let mut copies = vec![("envelope", &answer["server_capabilities"])];
+    for carried in ["activity_poll", "workflow_poll"] {
+        if let Some(copy) = answer.get(carried).and_then(|poll| poll["answer"].get("server_capabilities")) {
+            copies.push((carried, copy));
+        }
+    }
+    copies
+}
+
+#[tokio::test]
+async fn an_opted_in_worker_gets_the_digest_and_not_the_block_on_every_answer() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let capabilities = advertised(&app).await;
+    let current = digest_of(&capabilities);
+    let block = capabilities.to_string().len();
+
+    // A worker without a digest learns it from one tagged copy.
+    register(&app, "worker", json!(["echo"]), json!(["echo"])).await;
+    let first = call(&app, "POST", "/api/worker/heartbeat", json!({"worker_id":"worker"}), Some("none")).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.json);
+    assert_eq!(first.digest.as_deref(), Some(current.as_str()));
+    let mut tagged = capabilities.clone();
+    tagged["digest"] = json!(current);
+    assert_eq!(first.json["server_capabilities"], tagged);
+
+    let answers = one_workflow(&app, "digest-opted-in", Some(&current)).await;
+    assert_eq!(answers.iter().map(|answer| copies(&answer.json).len()).sum::<usize>(), answers.len() + 2,
+        "both carried polls were answered");
+    for answer in &answers {
+        assert_eq!(answer.digest.as_deref(), Some(current.as_str()), "{}", answer.route);
+        for (slot, copy) in copies(&answer.json) {
+            assert_eq!(*copy, json!(current), "{} {slot}: {}", answer.route, answer.json);
+        }
+        assert!(!String::from_utf8_lossy(&answer.bytes).contains(BLOCK), "{}: {}", answer.route, answer.json);
+    }
+    // The leased workflow poll is smaller than the block it no longer carries.
+    let leased = &answers[1];
+    assert!(leased.json["task"].is_object());
+    assert!(leased.bytes.len() < block, "{} bytes, block {block}", leased.bytes.len());
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn a_worker_that_does_not_opt_in_gets_the_unchanged_envelope() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let capabilities = advertised(&app).await;
+
+    let answers = one_workflow(&app, "digest-not-opted-in", None).await;
+    for answer in &answers {
+        assert_eq!(answer.digest, None, "{}: no digest header", answer.route);
+        assert_eq!(answer.json["protocol_version"], "1.20", "{}", answer.route);
+        for (slot, copy) in copies(&answer.json) {
+            // The whole object, exactly as discovery advertises it, and no `digest` member.
+            assert_eq!(*copy, capabilities, "{} {slot}", answer.route);
+        }
+        let text = String::from_utf8_lossy(&answer.bytes);
+        assert_eq!(text.matches(BLOCK).count(), copies(&answer.json).len(), "{}", answer.route);
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn the_digest_changes_exactly_when_the_capabilities_change() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let plain = router(runtime.clone());
+    // The same database behind an instance that advertises one more
+    // response projection: its worker capabilities differ.
+    let projecting = router(runtime.clone().with_avro_json_activity_poll(true));
+    let plain_capabilities = advertised(&plain).await;
+    let projecting_capabilities = advertised(&projecting).await;
+    assert_ne!(plain_capabilities, projecting_capabilities);
+    let plain_digest = digest_of(&plain_capabilities);
+    let projecting_digest = digest_of(&projecting_capabilities);
+    assert_ne!(plain_digest, projecting_digest);
+
+    register(&plain, "worker", json!(["echo"]), json!(["echo"])).await;
+    // A successful answer: it carries the capabilities of the instance that answered.
+    let heartbeat = |app: &Router, held: String| {
+        let app = app.clone();
+        async move {
+            let answer = call(&app, "POST", "/api/worker/heartbeat", json!({"worker_id":"worker"}), Some(&held)).await;
+            assert_eq!(answer.status, StatusCode::OK, "{}", answer.json);
+            answer
+        }
+    };
+    // Unchanged capabilities: the same digest on every answer, every time.
+    for _ in 0..3 {
+        let answer = heartbeat(&plain, plain_digest.clone()).await;
+        assert_eq!(answer.digest.as_deref(), Some(plain_digest.as_str()));
+        assert_eq!(answer.json["server_capabilities"], json!(plain_digest));
+    }
+    // Changed capabilities: a worker holding the old digest gets the new
+    // object in full, tagged with its new digest, and then the digest alone.
+    let moved = heartbeat(&projecting, plain_digest.clone()).await;
+    assert_eq!(moved.digest.as_deref(), Some(projecting_digest.as_str()));
+    let mut tagged = projecting_capabilities.clone();
+    tagged["digest"] = json!(projecting_digest);
+    assert_eq!(moved.json["server_capabilities"], tagged);
+    let settled = heartbeat(&projecting, projecting_digest.clone()).await;
+    assert_eq!(settled.json["server_capabilities"], json!(projecting_digest));
+    // And back: the digest is a function of the capabilities alone.
+    let back = heartbeat(&plain, projecting_digest.clone()).await;
+    assert_eq!(back.digest.as_deref(), Some(plain_digest.as_str()));
+    let mut tagged = plain_capabilities.clone();
+    tagged["digest"] = json!(plain_digest);
+    assert_eq!(back.json["server_capabilities"], tagged);
+    runtime.close().await;
+    database.remove().await;
+}

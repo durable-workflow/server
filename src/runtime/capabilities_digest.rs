@@ -2,7 +2,7 @@
 //!
 //! Every worker-plane JSON answer carries `server_capabilities` (PHP's
 //! `WorkerProtocol::json`), and a completion that carries a poll carries a
-//! second copy in its `answer`. The object is about 17 KB, so on a small
+//! second copy in its `answer`. The object is about 19 KB, so on a small
 //! deployment it is most of a worker's response bytes. A worker that sends
 //! `X-Durable-Workflow-Server-Capabilities-Digest` opts in:
 //!
@@ -110,11 +110,63 @@ pub(super) async fn elide(request: Request, next: Next) -> Response {
     }
 }
 
+/// The compact JSON text of the worker capabilities, as a handler's answer
+/// serializes them, and the digest of the advertised document.
+#[derive(Debug)]
+struct Rendered {
+    /// `store::capabilities()`.
+    base: String,
+    /// With every advertised descriptor, when any is advertised.
+    advertised: Option<String>,
+    digest: String,
+}
+
+impl Rendered {
+    fn current(&self) -> &str {
+        self.advertised.as_deref().unwrap_or(&self.base)
+    }
+}
+
+/// The rendered capabilities for this request. Rendering them (a deep clone,
+/// about 19 KB of JSON and a SHA-256) once per answer cost more than the
+/// rest of this layer, so they are cached (#1877).
+fn rendered(advertise: Advertise) -> std::sync::Arc<Rendered> {
+    rendered_for(super::payload_discovery::transport_manifest(), advertise)
+}
+
+/// The cache is keyed by the external payload transport manifest, the only
+/// member `store::capabilities()` reads from configuration on each call, and
+/// holds one entry per set of advertised projections. A different manifest
+/// replaces every entry, so a cached text and digest never outlive the
+/// capabilities they describe.
+fn rendered_for(transport: Value, advertise: Advertise) -> std::sync::Arc<Rendered> {
+    type Entries = [Option<std::sync::Arc<Rendered>>; 4];
+    static CACHE: std::sync::Mutex<Option<(Value, Entries)>> = std::sync::Mutex::new(None);
+    let slot = usize::from(advertise.activity_arguments) | (usize::from(advertise.workflow_task_responses) << 1);
+    let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.as_ref().is_none_or(|(cached, _)| *cached != transport) {
+        *cache = Some((transport, Entries::default()));
+    }
+    let (cached, entries) = cache.as_mut().expect("the cache was just filled");
+    entries[slot]
+        .get_or_insert_with(|| {
+            let mut capabilities = super::store::capabilities_with(cached.clone());
+            let base = capabilities.to_string();
+            let advertised = advertise.any().then(|| {
+                advertise.apply(&mut capabilities);
+                capabilities.to_string()
+            });
+            let digest = digest(advertised.as_deref().unwrap_or(&base));
+            std::sync::Arc::new(Rendered { base, advertised, digest })
+        })
+        .clone()
+}
+
 async fn rewrite(response: Response, held: Option<&str>, advertise: Advertise) -> Response {
-    let base = super::store::capabilities().to_string();
-    let advertised = advertise.any().then(|| advertise.capabilities().to_string());
-    let current = advertised.as_deref().unwrap_or(&base);
-    let current_digest = held.map(|_| digest(current));
+    let rendered = rendered(advertise);
+    let base = rendered.base.as_str();
+    let current = rendered.current();
+    let current_digest = held.map(|_| rendered.digest.as_str());
     let json = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -122,7 +174,7 @@ async fn rewrite(response: Response, held: Option<&str>, advertise: Advertise) -
         .is_some_and(|value| value.starts_with("application/json"));
     let size = response.body().size_hint().exact();
     let (mut parts, body) = response.into_parts();
-    if let Some(value) = current_digest.as_deref().and_then(|digest| HeaderValue::from_str(digest).ok()) {
+    if let Some(value) = current_digest.and_then(|digest| HeaderValue::from_str(digest).ok()) {
         parts.headers.insert(HEADER, value);
     }
     if !json || parts.headers.contains_key(header::CONTENT_ENCODING) || !size.is_some_and(|size| size <= MAX_BYTES) {
@@ -132,7 +184,7 @@ async fn rewrite(response: Response, held: Option<&str>, advertise: Advertise) -
         // An exact-sized in-memory body cannot fail to collect.
         return Response::from_parts(parts, Body::empty());
     };
-    let replacement = match current_digest.as_deref() {
+    let replacement = match current_digest {
         Some(digest) if held == Some(digest) => json!(digest).to_string(),
         Some(digest) => {
             // `{...}` plus the digest member before the closing brace.
@@ -147,7 +199,7 @@ async fn rewrite(response: Response, held: Option<&str>, advertise: Advertise) -
     };
     let rewritten = std::str::from_utf8(&bytes).ok().and_then(|text| {
         if advertise.any() {
-            replace_advertised(text, &base, current, &replacement, advertise)
+            replace_advertised(text, base, current, &replacement, advertise)
         } else {
             replace(text, current, &replacement, 1)
         }
@@ -235,6 +287,44 @@ mod tests {
 
     fn caps() -> Value {
         super::super::store::capabilities()
+    }
+
+    #[test]
+    fn the_cached_digest_changes_exactly_when_the_capabilities_change() {
+        let transport = super::super::payload_discovery::transport_manifest();
+        let plain = Advertise::default();
+        let first = rendered_for(transport.clone(), plain);
+        assert_eq!(first.base, caps().to_string(), "the text a handler's answer carries");
+        assert_eq!(first.advertised, None);
+        assert_eq!(first.digest, digest(&first.base));
+        // Unchanged capabilities: rendered once, the same digest every time.
+        assert!(std::sync::Arc::ptr_eq(&first, &rendered_for(transport.clone(), plain)));
+
+        // Another transport manifest is other capabilities: another digest.
+        let mut changed = transport.clone();
+        changed["upload"]["completion_context"]["max_bytes_per_lease"] = json!(1);
+        let moved = rendered_for(changed.clone(), plain);
+        assert_eq!(moved.base, super::super::store::capabilities_with(changed).to_string());
+        assert_ne!(moved.base, first.base);
+        assert_eq!(moved.digest, digest(&moved.base));
+        assert_ne!(moved.digest, first.digest);
+        // And back: the digest depends on the capabilities alone.
+        let back = rendered_for(transport.clone(), plain);
+        assert_eq!((&back.base, &back.digest), (&first.base, &first.digest));
+
+        // Each advertised set has its own document and digest over one base.
+        for advertise in [
+            Advertise { activity_arguments: true, workflow_task_responses: false },
+            Advertise { activity_arguments: false, workflow_task_responses: true },
+            Advertise { activity_arguments: true, workflow_task_responses: true },
+        ] {
+            let projected = rendered_for(transport.clone(), advertise);
+            assert_eq!(projected.base, first.base);
+            let document = advertise.capabilities().to_string();
+            assert_eq!(projected.advertised.as_deref(), Some(document.as_str()));
+            assert_eq!(projected.digest, digest(&document));
+            assert_ne!(projected.digest, first.digest);
+        }
     }
 
     #[test]

@@ -540,6 +540,8 @@ mod outcome_turn_inputs;
 mod workflow_import_event_types;
 #[path = "execution/carried_polls.rs"]
 mod carried_polls;
+#[path = "execution/capabilities_digest.rs"]
+mod capabilities_digest;
 #[path = "execution/continuations_v1.rs"]
 mod continuations_v1;
 #[path = "execution/continuation_tail.rs"]
