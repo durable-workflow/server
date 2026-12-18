@@ -1751,6 +1751,9 @@ where
             .unwrap_or(0);
         let replay_cut = cutoff.unwrap_or(last);
         history.retain(|event| event["sequence"].as_i64().is_some_and(|sequence| sequence <= replay_cut));
+        // A consumed signal's late `workflow_sequence`, once the history
+        // through the cut holds its application (Server #1922).
+        Self::with_applied_signal_sequences(conn, &run_id, &mut history).await?;
         let activated = super::sdk_behavior_flags::events_contain_activation(&history);
         if activated && !eligibility.flags {
             return Ok(QueryHistory::Incompatible);

@@ -184,3 +184,90 @@ async fn a_runs_first_task_and_an_observed_signal_do_not_hold_the_query() {
     runtime.close().await;
     database.remove().await;
 }
+
+fn received(task: &Value) -> Vec<Value> {
+    task["history_events"].as_array().unwrap().iter()
+        .filter(|event| event["event_type"] == "SignalReceived")
+        .map(|event| event["payload"].clone())
+        .collect()
+}
+
+/// A query admitted while a workflow task is leased: it is held, with a cutoff.
+async fn held_query(app: &Router, workflow: &str, run: &Value) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+    let query = query_request(app, workflow, run);
+    let held = admitted_poll(app, "query-worker", 1).await;
+    assert_eq!(held["poll_status"], "workflow_task_leased", "{held}");
+    query
+}
+
+async fn leased_claim(app: &Router) -> Value {
+    let claim = query_poll(app, "query-worker", 5).await;
+    assert_eq!(claim["poll_status"], "leased", "{claim}");
+    claim["task"].clone()
+}
+
+// Server #1922: query history carries a consumed signal's late
+// `workflow_sequence`, as published PHP's did, but only once the history
+// through the query's cutoff holds the signal's application.
+#[tokio::test]
+async fn a_query_shows_a_signals_late_sequence_only_when_its_cutoff_holds_the_application() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    register_query_worker(&app, "query-worker").await;
+    let started = start(&app, "late-signal-query").await;
+    let (workflow, run) = (&started["workflow_id"], &started["run_id"]);
+    let reopen = json!([{"type":"open_signal_wait","signal_name":"go"}]);
+    let task = poll(&app, "query-worker", "workflow").await;
+    assert_eq!(finish_task(&app, &task, reopen.clone()).await.0, StatusCode::OK);
+    let history = run_history(&app, workflow, run).await;
+    let opened = history.as_array().unwrap().iter().find(|event| event["event_type"] == "SignalWaitOpened").unwrap();
+    let wait = opened["payload"]["sequence"].clone();
+    assert!(wait.is_i64(), "{opened}");
+    let signal = || request(&app, "POST", "/api/workflows/late-signal-query/signal/go",
+        json!({"input":envelope(Payload::Array(vec![]))}));
+
+    // Admitted while the signal's task is leased, the query's cutoff comes
+    // before the application that task's completion records.
+    assert_eq!(signal().await.0, StatusCode::ACCEPTED);
+    let task = poll(&app, "query-worker", "workflow").await;
+    let query = held_query(&app, "late-signal-query", run).await;
+    assert_eq!(finish_task(&app, &task, reopen.clone()).await.0, StatusCode::OK);
+    let applied = run_history(&app, workflow, run).await;
+    assert!(applied.as_array().unwrap().iter().any(|event| event["event_type"] == "SignalApplied"), "{applied}");
+    let claim = leased_claim(&app).await;
+    assert!(claim["history_cutoff_sequence"].is_i64(), "{claim}");
+    assert!(claim["history_events"].as_array().unwrap().iter().all(|event| event["event_type"] != "SignalApplied"), "{claim}");
+    let signals = received(&claim);
+    assert_eq!(signals.len(), 1, "{claim}");
+    assert!(signals[0].get("workflow_sequence").is_none(), "applied after the cutoff: {claim}");
+    answer(&app, &claim, 1).await;
+    assert_eq!(query.await.unwrap().0, StatusCode::OK);
+
+    // A workflow task reads the member from the signal's record now.
+    assert_eq!(signal().await.0, StatusCode::ACCEPTED);
+    let task = poll(&app, "query-worker", "workflow").await;
+    assert_eq!(received(&task)[0]["workflow_sequence"], wait, "{task}");
+    // So does a query whose cutoff is past the application. The second
+    // signal, applied after that cutoff, still shows none.
+    let query = held_query(&app, "late-signal-query", run).await;
+    assert_eq!(finish_task(&app, &task, reopen).await.0, StatusCode::OK);
+    let applied = run_history(&app, workflow, run).await;
+    assert_eq!(applied.as_array().unwrap().iter().filter(|event| event["event_type"] == "SignalApplied").count(), 2, "{applied}");
+    let claim = leased_claim(&app).await;
+    let cutoff = claim["history_cutoff_sequence"].as_i64().expect("a cutoff");
+    assert!(claim["history_events"].as_array().unwrap().iter()
+        .any(|event| event["event_type"] == "SignalApplied" && event["sequence"].as_i64() < Some(cutoff)), "{claim}");
+    let signals = received(&claim);
+    assert_eq!(signals.len(), 2, "{claim}");
+    assert_eq!(signals[0]["workflow_sequence"], wait, "{claim}");
+    assert!(signals[1].get("workflow_sequence").is_none(), "{claim}");
+    answer(&app, &claim, 2).await;
+    assert_eq!(query.await.unwrap().0, StatusCode::OK);
+    // The run's own history still shows the event as recorded.
+    let history = run_history(&app, workflow, run).await;
+    let recorded = history.as_array().unwrap().iter().find(|event| event["event_type"] == "SignalReceived").unwrap();
+    assert!(recorded["payload"].get("workflow_sequence").is_none(), "{history}");
+    runtime.close().await;
+    database.remove().await;
+}

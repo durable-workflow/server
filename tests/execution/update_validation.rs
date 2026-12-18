@@ -77,6 +77,40 @@ fn events<'a>(history: &'a Value, kind: &str) -> Vec<&'a Value> {
     history.as_array().unwrap().iter().filter(|event| event["event_type"] == kind).collect()
 }
 
+// Server #1922: validation history shows a consumed signal's late
+// `workflow_sequence` once it holds the signal's application, as query and
+// workflow task history do. Published PHP's `workflowReplayPayload` did too.
+#[tokio::test]
+async fn a_validator_reads_the_sequence_that_consumed_a_signal() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    validating_worker(&app, "late-validator", "lq", Some(json!(["approve_me"])), true).await;
+    let started = waiting_run(&app, "late-validated", "lq", "late-validator").await;
+    let (status, body) = request(&app, "POST", "/api/workflows/late-validated/signal/finish",
+        json!({"input":envelope(Payload::Array(vec![Payload::Long(7)]))})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let (status, polled) = request(&app, "POST", "/api/worker/workflow-tasks/poll",
+        json!({"worker_id":"late-validator","task_queue":"lq","timeout_seconds":0})).await;
+    assert_eq!(status, StatusCode::OK, "{polled}");
+    let reopen = json!([{"type":"open_signal_wait","signal_name":"finish"}]);
+    assert_eq!(finish_task(&app, &polled["task"], reopen).await.0, StatusCode::OK);
+    let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+    let applied = events(&history, "SignalApplied")[0]["payload"]["sequence"].clone();
+    assert!(applied.is_i64(), "{history}");
+
+    let pending = send_update(&app, "late-validated", "approve_me", update_body(1, Some("late-1")));
+    let task = poll_validation(&app, "late-validator", "lq").await;
+    let received = events(&task["history_events"], "SignalReceived");
+    assert_eq!(received.len(), 1, "{task}");
+    assert_eq!(received[0]["payload"]["workflow_sequence"], applied, "{task}");
+    // The run's own history shows the event as recorded.
+    assert!(events(&history, "SignalReceived")[0]["payload"].get("workflow_sequence").is_none(), "{history}");
+    let id = task["update_validation_task_id"].as_str().unwrap();
+    let (status, body) = complete(&app, id, "approve", json!({"lease_owner":"late-validator","update_validation_attempt":1})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    pending.abort();
+}
+
 #[cfg(debug_assertions)]
 #[tokio::test]
 async fn staged_validators_replay_their_claim_cut_and_release_for_a_compatible_worker() {
