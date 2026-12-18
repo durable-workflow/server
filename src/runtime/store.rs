@@ -2417,6 +2417,10 @@ where
     /// fence keeps that signal as the wait's outcome, so it must still get
     /// its own task, while an unscoped held signal Core cannot apply is not
     /// delivered again and again. A close checks none.
+    ///
+    /// A signal a scoped condition wait could take when it arrived keeps
+    /// that turn after the scope's fence cancels the wait (Server #1895), in
+    /// every mode, so a close waits for it too.
     fn signal_can_advance(
         waits: &super::wait_history::Waits,
         declared: Option<&[String]>,
@@ -2427,6 +2431,7 @@ where
     ) -> bool {
         waits.advanceable_condition()
             || waits.ordered_condition_can_consume(signal_id)
+            || waits.fenced_condition_input(signal_id)
             || signal_wait_id.is_some_and(|signal_wait_id| waits.signal_advanceable(name, signal_wait_id, held))
             || declared.is_some_and(|names| names.iter().any(|declared| declared == name))
     }
@@ -2729,11 +2734,12 @@ where
             // Core leaves the signal received and completes the task. Native
             // refuses such a completion, unless Core's own history explains
             // it: the signal names a wait the run has had, or a condition wait
-            // that could take it timed out after it arrived.
+            // that could take it timed out after it arrived, or a scope's
+            // fence cancelled it after it arrived (Server #1895).
             let known = wait_id.as_deref().is_some_and(|id| waits.knows(id));
             let raced = waits.received_at(signal_id).is_some_and(|received| {
                 waits.conditions.iter().any(|wait| wait.is_open() && wait.fired_at.is_some_and(|fired| fired > received))
-            });
+            }) || waits.fenced_condition_input(signal_id);
             if checkpoint || known || raced {
                 return Ok(None);
             }
