@@ -1580,6 +1580,7 @@ async fn cluster(
     if runtime.workflow_turn_negotiation() {
         worker_capabilities[super::workflow_turns::CAPABILITY] = super::workflow_turns::descriptor();
         worker_capabilities[super::workflow_turns::CHILD_INPUT_CAPABILITY] = super::workflow_turns::descriptor();
+        worker_capabilities[super::workflow_turns::OUTCOME_INPUT_CAPABILITY] = super::workflow_turns::descriptor();
         worker_capabilities[super::workflow_turns::GROUP_INPUT_CAPABILITY] = super::workflow_turns::descriptor();
         worker_capabilities[super::workflow_turns::PATCH_CAPABILITY] = super::workflow_turns::descriptor();
     }
@@ -2449,6 +2450,7 @@ async fn register(
         && super::workflow_turns::supported(&raw["capability_manifest"]);
     let child_inputs = turns && super::workflow_turns::child_inputs_supported(&raw["capability_manifest"]);
     let group_inputs = turns && super::workflow_turns::group_inputs_supported(&raw["capability_manifest"]);
+    let outcome_inputs = turns && super::workflow_turns::outcome_inputs_supported(&raw["capability_manifest"]);
     let flag_reader = turns && runtime.workflow_turn_mode().reads_sdk_behavior_flags()
         && super::sdk_behavior_flags::reader_supported(&raw["capability_manifest"]);
     let mut patches = false;
@@ -2459,6 +2461,9 @@ async fn register(
         }
         if group_inputs {
             body["capability_manifest"][super::workflow_turns::GROUP_INPUT_CAPABILITY] = super::workflow_turns::descriptor();
+        }
+        if outcome_inputs {
+            body["capability_manifest"][super::workflow_turns::OUTCOME_INPUT_CAPABILITY] = super::workflow_turns::descriptor();
         }
         if flag_reader {
             body["capability_manifest"][super::sdk_behavior_flags::READER_CAPABILITY] = super::workflow_turns::descriptor();
@@ -2529,6 +2534,9 @@ async fn register(
         }
         if group_inputs {
             response["server_capabilities"][super::workflow_turns::GROUP_INPUT_CAPABILITY] = super::workflow_turns::descriptor();
+        }
+        if outcome_inputs {
+            response["server_capabilities"][super::workflow_turns::OUTCOME_INPUT_CAPABILITY] = super::workflow_turns::descriptor();
         }
         if flag_reader {
             response["server_capabilities"][super::sdk_behavior_flags::READER_CAPABILITY] = super::workflow_turns::descriptor();

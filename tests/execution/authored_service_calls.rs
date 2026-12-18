@@ -8,10 +8,10 @@ use super::*;
 // `ServiceCallCancelled` at the same sequence when the target run closes,
 // with a workflow task that resumes the caller.
 
-const BILLING: &str = "billing";
-const OPERATIONS: &str = "/api/service-endpoints/pay/services/invoices/operations";
+pub(super) const BILLING: &str = "billing";
+pub(super) const OPERATIONS: &str = "/api/service-endpoints/pay/services/invoices/operations";
 
-async fn billing_catalog(app: &Router, operations: &[(&str, Value)]) {
+pub(super) async fn billing_catalog(app: &Router, operations: &[(&str, Value)]) {
     namespaces::create(app, BILLING).await;
     for (path, body) in [
         ("/api/service-endpoints", json!({"endpoint_name": "pay"})),
@@ -31,7 +31,7 @@ async fn billing_catalog(app: &Router, operations: &[(&str, Value)]) {
     }
 }
 
-fn start_invoice() -> Value {
+pub(super) fn start_invoice() -> Value {
     json!({"handler_binding_kind": "start_workflow", "handler_target_reference": "invoice",
         "handler_binding": {"workflow_type": "invoice", "queue": "invoices"}})
 }
@@ -40,7 +40,7 @@ fn request_payload() -> Value {
     envelope(Payload::String("order-7".into()))
 }
 
-fn call_command(operation: &str, options: Value) -> Value {
+pub(super) fn call_command(operation: &str, options: Value) -> Value {
     let mut command = json!({"type": "start_service_operation", "namespace": BILLING, "endpoint_name": "pay",
         "service_name": "invoices", "operation_name": operation, "request_payload": request_payload(),
         "idempotency_key": format!("caller-key-{operation}"), "mode_override": "sync", "wait_for": "completed",
@@ -76,7 +76,7 @@ async fn finish_target(app: &Router, task: &Value, commands: Value) {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
-fn service_events(history: &Value) -> Vec<Value> {
+pub(super) fn service_events(history: &Value) -> Vec<Value> {
     history.as_array().unwrap().iter()
         .filter(|event| event["event_type"].as_str().is_some_and(|kind| kind.starts_with("ServiceCall") || kind.starts_with("ServiceOperation")))
         .cloned()
