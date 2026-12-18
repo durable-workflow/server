@@ -1694,6 +1694,8 @@ where
         let cutoff = task["history_cutoff_sequence"].as_i64().unwrap_or(DB::HISTORY_SEQUENCE_MAX);
         let child_input = Self::has_child_turn_input_through(&mut *conn, run_id, cutoff).await?;
         let group_input = Self::requires_group_inputs_through(&mut *conn, run_id, cutoff).await?;
+        let outcome_input = self.workflow_turn_mode.records()
+            && Self::has_outcome_turn_input_through(&mut *conn, run_id, cutoff).await?;
         // Server #1477: a query replays history, so a retained cause chain
         // needs a registered reader.
         if !super::failure_causes::declares_reader(&DB::optional_document_row(worker, "capabilities")?)
@@ -1702,7 +1704,7 @@ where
             return Ok(None);
         }
         if !self.workflow_turn_mode.negotiates() {
-            return Ok((!child_input && !group_input).then_some(QueryProjection { turns: false, flags: false }));
+            return Ok((!child_input && !group_input && !outcome_input).then_some(QueryProjection { turns: false, flags: false }));
         }
         let owner = DB::string(worker, "worker_id")?;
         if task[STAGED_PATCH_REFUSALS][&owner]["incarnation"] == reader.proof {
@@ -1716,10 +1718,11 @@ where
         }
         if child_input && !super::workflow_turns::child_inputs_supported(&manifest)
             || group_input && !super::workflow_turns::group_inputs_supported(&manifest)
+            || outcome_input && !super::workflow_turns::outcome_inputs_supported(&manifest)
         {
             return Ok(None);
         }
-        let project_turns = flags || child_input || group_input || super::workflow_turns::staged_patches_supported(&manifest);
+        let project_turns = flags || child_input || group_input || outcome_input || super::workflow_turns::staged_patches_supported(&manifest);
         let replay_manifest = if project_turns { &manifest } else { &Value::Null };
         if !Self::staged_patches_replayable_through(conn, run_id, replay_manifest, cutoff).await? {
             return Ok(None);

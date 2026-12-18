@@ -677,6 +677,8 @@ where
     ) -> Result<Option<bool>> {
         let child_input = Self::has_child_turn_input_through(&mut *connection, run_id, DB::HISTORY_SEQUENCE_MAX).await?;
         let group_input = Self::requires_group_inputs_through(&mut *connection, run_id, DB::HISTORY_SEQUENCE_MAX).await?;
+        let outcome_input = self.workflow_turn_mode.records()
+            && Self::has_outcome_turn_input_through(&mut *connection, run_id, DB::HISTORY_SEQUENCE_MAX).await?;
         // Server #1477: validation replays history, so a retained cause
         // chain needs a registered reader.
         if !super::failure_causes::declares_reader(&DB::optional_document_row(registration, "capabilities")?)
@@ -685,7 +687,7 @@ where
             return Ok(None);
         }
         if !self.workflow_turn_mode.negotiates() {
-            return Ok((!child_input && !group_input).then_some(false));
+            return Ok((!child_input && !group_input && !outcome_input).then_some(false));
         }
         if Self::query(DB::WORKFLOW_TURN_TRACKING_SQL)
             .bind(run_id).bind(run_id).fetch_optional(&mut *connection).await?.is_none()
@@ -704,6 +706,7 @@ where
         Ok((workflow_turns::supported(&manifest)
             && (!child_input || workflow_turns::child_inputs_supported(&manifest))
             && (!group_input || workflow_turns::group_inputs_supported(&manifest))
+            && (!outcome_input || workflow_turns::outcome_inputs_supported(&manifest))
             && Self::staged_patches_replayable(connection, run_id, &manifest).await?).then_some(true))
     }
 

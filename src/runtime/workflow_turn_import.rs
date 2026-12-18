@@ -8,7 +8,7 @@ use serde_json::Value;
 use super::{Result, json_body, sdk_behavior_flags, transaction::Transaction, workflow_turns::{
     CHILD_RESUME_EVENT, GROUP_INPUT_AUTHORING, GroupWakeEvent, GroupWakeInput, Mode,
     PortableGroupWakes, PortableOpenTurn, child_result_in_turn_gap, child_terminal_kind,
-    plain_child_resume_matches,
+    is_command_outcome, plain_child_resume_matches,
 }};
 
 #[derive(Deserialize)]
@@ -254,6 +254,20 @@ impl Projection {
                 let previous_end = input.turn_sequence.checked_sub(2).and_then(|index| usize::try_from(index).ok())
                     .and_then(|index| turns.get(index)).and_then(|turn| turn.history_end_sequence);
                 if !child_result_in_turn_gap(input.history_sequence, previous_end, turn.history_start_sequence) {
+                    return Err(bad_input());
+                }
+                previous_input = input.history_sequence;
+                continue;
+            }
+            // Server #1906: a command outcome is read by the first turn
+            // starting at or after it, after the previous turn's start.
+            // Readers negotiate it on the target before they can replay it.
+            if event["type"].as_str().is_some_and(is_command_outcome) {
+                let previous_start = input.turn_sequence.checked_sub(2).and_then(|index| usize::try_from(index).ok())
+                    .and_then(|index| turns.get(index)).map(|turn| turn.history_start_sequence);
+                if !previous_start.is_some_and(|start| start < input.history_sequence)
+                    || input.history_sequence > turn.history_start_sequence
+                {
                     return Err(bad_input());
                 }
                 previous_input = input.history_sequence;

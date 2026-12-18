@@ -132,6 +132,13 @@ and resolves it from the following `ExternalSignalDelivered` or
 different target, name or arguments at that sequence is a nondeterminism
 error.
 
+With logical workflow turns, the outcome is read by the turn after the one
+that recorded it. A worker that negotiates `command_outcome_turn_inputs`
+(Server #1906) also gets the outcome as that turn's recorded input,
+`{"history_sequence": <outcome>, "turn_sequence": <next turn>}`, when it
+claims the sender's turn; see the server reference. Histories without the
+input, such as those from Native 3.64.0, keep the inferred turn.
+
 ## Advertisement
 
 Native advertises `signal_external_workflow: true` in cluster info

@@ -1976,6 +1976,33 @@ history requires a worker that acknowledged this capability. Read-only replay
 uses the capability for the selected history cutoff. The replay-only server
 mode can apply pending inputs already recorded by the qualification fixture.
 
+Each committed input in `workflow_task_turn_inputs`, and the claim's
+`workflow_task_pending_input`, has the same shape:
+`{"history_sequence": <event>, "turn_sequence": <turn>}`. The event at
+`history_sequence` is the outcome or application the turn applies:
+`ActivityCompleted`, `ActivityFailed`, `ActivityTimedOut`, `TimerFired`,
+`SignalApplied` (or `SignalReceived` as a pending input),
+`ConditionWaitSatisfied`, `ConditionWaitTimedOut`, `UpdateApplied` or
+`UpdateCompleted`. Plain child results, grouped outcomes and command outcomes
+are inputs only for workers that negotiate the capabilities below.
+
+Workers can also negotiate `command_outcome_turn_inputs` at protocol 1.24.
+When such a worker claims the turn that a service call or an external signal
+resumes (`resume_source_kind` `service_call` or `external_signal`), the
+command's outcome is the turn's input: `ServiceCallStarted` (a call that
+resumes its caller at admission), `ServiceCallCompleted`, `ServiceCallFailed`,
+`ServiceCallCancelled`, `ExternalSignalDelivered` or `ExternalSignalFailed`.
+It is recorded only when the outcome lies after the previous turn's start and
+no later than this turn's start, so it names the turn an SDK infers without it:
+the first turn that starts at or after the outcome. Histories without the
+input, such as those recorded by Native 3.64.0 or by workers that don't
+negotiate the capability, stay valid. A reader that negotiates the capability
+still infers the turn when the input is absent. Once a run has such an input,
+its workflow tasks, queries and update validations go only to workers that
+negotiated the capability. Released SDK readers before this capability refuse
+an input whose event they don't recognize, so a worker should advertise it
+only once its reader accepts these events.
+
 Workers negotiate `grouped_workflow_turn_inputs` at protocol 1.24 to
 receive workflow tasks with pending group outcomes or replay committed group
 applications. This check also applies to carried workflow polls, queries, and

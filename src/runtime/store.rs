@@ -2627,6 +2627,11 @@ where
         {
             Self::record_workflow_turn_child(tx, run_id, ordinal, task_id, &payload).await?;
         }
+        if let Some(ordinal) = turn
+            && payload[super::workflow_turns::CLAIM_OUTCOME_AUTHORING] == true
+        {
+            Self::record_workflow_turn_command_outcome(tx, run_id, ordinal, task_id, &payload).await?;
+        }
         if confirmation.is_some() && !clock::authorized(&payload) {
             return Err(clock::authoring_required());
         }
@@ -3943,6 +3948,14 @@ where
             {
                 return Ok(None);
             }
+            // Server #1906: only a mode that serves turn projections can
+            // expose a command outcome input.
+            if self.workflow_turn_mode.records()
+                && !workflow_turns::outcome_inputs_supported(&manifest)
+                && Self::has_outcome_turn_input_through(connection, &run_id, DB::HISTORY_SEQUENCE_MAX).await?
+            {
+                return Ok(None);
+            }
             if !workflow_turns::group_inputs_supported(&manifest)
                 && (workflow_turns::has_group_wake_inputs(task_payload)
                     || Self::requires_group_inputs_through(connection, &run_id, DB::HISTORY_SEQUENCE_MAX).await?)
@@ -4409,8 +4422,9 @@ where
                 task_payload = json!({});
             }
             if kind == "workflow" {
-                task_payload.as_object_mut().expect("normalized workflow task payload")
-                    .remove(super::workflow_turns::CLAIM_GROUP_AUTHORING);
+                let fields = task_payload.as_object_mut().expect("normalized workflow task payload");
+                fields.remove(super::workflow_turns::CLAIM_GROUP_AUTHORING);
+                fields.remove(super::workflow_turns::CLAIM_OUTCOME_AUTHORING);
             }
             let tracked = if kind == "workflow" && self.workflow_turn_mode.records() {
                 use super::workflow_turns::{self, CLAIM_CURSOR_KEY, CLAIM_GROUP_AUTHORING, CLAIM_ORDINAL, CLAIM_SNAPSHOT, Claim, ENROLLMENT};
@@ -4430,6 +4444,15 @@ where
                             && workflow_turns::group_inputs_supported(&manifest)
                         {
                             task_payload[CLAIM_GROUP_AUTHORING] = json!(true);
+                        }
+                        // Server #1906: only a reader that negotiated
+                        // command outcome inputs authors one.
+                        if workflow_turns::resumes_on_command_outcome(&task_payload)
+                            && self.workflow_turn_mode.negotiates()
+                            && protocol_version.trim() == workflow_turns::PROTOCOL_VERSION
+                            && workflow_turns::outcome_inputs_supported(&manifest)
+                        {
+                            task_payload[workflow_turns::CLAIM_OUTCOME_AUTHORING] = json!(true);
                         }
                         self.bind_staged_patch_claim(tx, &mut task_payload, &manifest, worker_id).await?;
                         if self.workflow_turn_mode.reads_sdk_behavior_flags() {

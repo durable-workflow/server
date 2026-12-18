@@ -491,6 +491,13 @@ parent: it reuses a ready workflow task, or creates one with
 `resume_source_kind: service_call`, `service_call_id`, `workflow_event_type`
 and `workflow_sequence`.
 
+With logical workflow turns, a worker that negotiates
+`command_outcome_turn_inputs` (Server #1906) gets the outcome event named by
+such a task as the recorded input of the turn it claims. The input names the
+turn an SDK would infer: the first turn that starts at or after the outcome.
+Without the capability, or when another ready task carries the outcome,
+nothing is recorded, as in 3.64.0, and the SDK infers the turn.
+
 Delivery runs from every path that closes a call:
 - the linked run's close;
 - deadline expiry (the repair pass, `expire_service_call`, and the lazy

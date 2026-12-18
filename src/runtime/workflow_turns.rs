@@ -21,6 +21,27 @@ pub(super) const CAPABILITY: &str = "workflow_task_turns";
 pub(super) const CHILD_INPUT_CAPABILITY: &str = "plain_child_turn_inputs";
 pub(super) const GROUP_INPUT_CAPABILITY: &str = "grouped_workflow_turn_inputs";
 pub(super) const GROUP_INPUT_AUTHORING: &str = "grouped_workflow_turn_inputs_required";
+/// Server #1906: a service call's or external signal's outcome is the
+/// recorded input of the turn it resumes, for readers that negotiate it.
+pub(super) const OUTCOME_INPUT_CAPABILITY: &str = "command_outcome_turn_inputs";
+/// Set on a claim whose worker negotiated `OUTCOME_INPUT_CAPABILITY`, for a
+/// task resumed by one of those outcomes.
+pub(super) const CLAIM_OUTCOME_AUTHORING: &str = "_server_command_outcome_turn_input_authoring";
+/// The outcome event that resolves the resuming command, and the turn after
+/// the one that recorded it or the first turn after it was delivered.
+const OUTCOME_EVENT_SQL: &str = "SELECT e.id,e.sequence,e.payload,i.turn_sequence FROM dw_workflow_turns t
+    JOIN dw_workflow_turns p ON p.workflow_run_id=t.workflow_run_id AND p.turn_sequence=t.turn_sequence-1
+    JOIN workflow_history_events e ON e.workflow_run_id=t.workflow_run_id AND e.sequence>p.history_start_sequence AND e.sequence<=t.history_start_sequence
+    LEFT JOIN dw_workflow_turn_inputs i ON i.workflow_run_id=e.workflow_run_id AND i.history_sequence=e.sequence
+    WHERE t.workflow_run_id=$1 AND t.turn_sequence=$2 AND e.event_type=$3 ORDER BY e.sequence";
+/// Whether a reader of the run's history through the cutoff must read
+/// command outcome inputs.
+const OUTCOME_TURN_INPUT_SQL: &str = "SELECT i.history_sequence FROM dw_workflow_turn_inputs i
+    JOIN workflow_history_events e ON e.workflow_run_id=i.workflow_run_id AND e.sequence=i.history_sequence
+    JOIN dw_workflow_turns t ON t.workflow_run_id=i.workflow_run_id AND t.turn_sequence=i.turn_sequence
+    WHERE i.workflow_run_id=$1 AND i.history_sequence<=$2 AND t.history_start_sequence<=$3
+    AND e.event_type IN ('ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','ExternalSignalDelivered','ExternalSignalFailed')
+    LIMIT 1";
 pub(super) const PATCH_CAPABILITY: &str = "staged_workflow_patches";
 pub(super) const UNSUPPORTED_PATCH: &str = "unsupported_workflow_patch";
 const PATCH_CLAIM_INCARNATION: &str = "_server_staged_patch_claim_incarnation";
@@ -184,8 +205,49 @@ pub(super) fn plain_child_resume_matches(task: &Value, kind: &str, event: &Value
         && task["workflow_sequence"].as_i64().is_some_and(|sequence| sequence > 0 && event["sequence"] == sequence)
 }
 
+/// The outcome event a `service_call` or `external_signal` resume names,
+/// when it is one that resolves the command.
+pub(super) fn command_outcome_kind(resume: &str, kind: &str) -> Option<&'static str> {
+    match (resume, kind) {
+        ("service_call", "ServiceCallStarted") => Some("ServiceCallStarted"),
+        ("service_call", "ServiceCallCompleted") => Some("ServiceCallCompleted"),
+        ("service_call", "ServiceCallFailed") => Some("ServiceCallFailed"),
+        ("service_call", "ServiceCallCancelled") => Some("ServiceCallCancelled"),
+        ("external_signal", "ExternalSignalDelivered") => Some("ExternalSignalDelivered"),
+        ("external_signal", "ExternalSignalFailed") => Some("ExternalSignalFailed"),
+        _ => None,
+    }
+}
+
+/// Whether a history event is a command outcome that can be a turn input.
+pub(super) fn is_command_outcome(kind: &str) -> bool {
+    ["service_call", "external_signal"].iter().any(|resume| command_outcome_kind(resume, kind).is_some())
+}
+
+/// Whether a workflow task is resumed by a command outcome. Only these
+/// tasks author an outcome input.
+pub(super) fn resumes_on_command_outcome(task: &Value) -> bool {
+    matches!(task["resume_source_kind"].as_str(), Some("service_call" | "external_signal"))
+}
+
+/// The task's own outcome event names its command's sequence and, for a
+/// service call, the call, or for an external signal, the delivery key.
+fn command_outcome_matches(task: &Value, event: &Value) -> bool {
+    let (field, id) = match task["resume_source_kind"].as_str() {
+        Some("service_call") => ("service_call_id", &task["service_call_id"]),
+        Some("external_signal") => ("request_id", &task["resume_source_id"]),
+        _ => return false,
+    };
+    task["workflow_sequence"].as_i64().is_some_and(|sequence| sequence > 0 && event["sequence"] == sequence)
+        && id.as_str().is_some_and(|id| !id.is_empty() && event[field] == id)
+}
+
 pub(super) fn supported(manifest: &Value) -> bool {
     supports(manifest, CAPABILITY)
+}
+
+pub(super) fn outcome_inputs_supported(manifest: &Value) -> bool {
+    supported(manifest) && supports(manifest, OUTCOME_INPUT_CAPABILITY)
 }
 
 pub(super) fn child_inputs_supported(manifest: &Value) -> bool {
@@ -1035,6 +1097,8 @@ where
                 return Ok(Some(InputApplication { history_sequence, turn_sequence: turn.turn_sequence }));
             }
             None
+        } else if task[CLAIM_OUTCOME_AUTHORING] == true {
+            Self::workflow_turn_command_outcome(tx, run_id, turn.turn_sequence, task).await?
         } else {
             None
         };
@@ -1104,6 +1168,53 @@ where
             history_sequence,
             applied_turn: DB::optional_number(&row, "turn_sequence")?,
         })
+    }
+
+    /// Server #1906: the outcome a `service_call` or `external_signal` task
+    /// resumes on, when an authorized claim applies it.
+    pub(super) async fn record_workflow_turn_command_outcome(
+        tx: &mut Transaction<'_, DB>, run_id: &str, ordinal: i64, task_id: &str, task: &Value,
+    ) -> Result<()> {
+        let outcome = Self::workflow_turn_command_outcome(tx, run_id, ordinal, task).await?;
+        Self::record_resume_outcome(tx, run_id, ordinal, task_id, outcome, "workflow_turn_command_outcome_mismatch").await
+    }
+
+    /// The resuming command's outcome event, when it lies after the previous
+    /// turn's start and no later than this turn's: recorded by the previous
+    /// turn, or delivered before this one started. That is the first turn
+    /// starting at or after the outcome, the turn an SDK infers without the
+    /// input. An outcome a turn in between already read stays unrecorded.
+    async fn workflow_turn_command_outcome(
+        tx: &mut Transaction<'_, DB>, run_id: &str, ordinal: i64, task: &Value,
+    ) -> Result<Option<ResumeOutcome>> {
+        let resume = task["resume_source_kind"].as_str().unwrap_or_default();
+        let Some(event_type) = task["workflow_event_type"].as_str().and_then(|kind| command_outcome_kind(resume, kind)) else {
+            return Ok(None);
+        };
+        let rows = Self::query(OUTCOME_EVENT_SQL).bind(run_id).bind(ordinal).bind(event_type).fetch_all(&mut **tx).await?;
+        let mut matched = None;
+        for row in &rows {
+            if command_outcome_matches(task, &DB::document_row(row, "payload")?) {
+                if matched.is_some() {
+                    return Err(refuse(StatusCode::CONFLICT, "workflow_turn_command_outcome_mismatch"));
+                }
+                matched = Some(row);
+            }
+        }
+        let Some(event) = matched else { return Ok(None); };
+        Ok(Some(ResumeOutcome {
+            event_id: DB::string(event, "id")?,
+            event_type,
+            history_sequence: DB::number(event, "sequence")?,
+            applied_turn: DB::optional_number(event, "turn_sequence")?,
+        }))
+    }
+
+    pub(super) async fn has_outcome_turn_input_through(
+        connection: &mut DB::Connection, run_id: &str, cutoff: i64,
+    ) -> Result<bool> {
+        Ok(Self::query(OUTCOME_TURN_INPUT_SQL)
+            .bind(run_id).bind(cutoff).bind(cutoff).fetch_optional(connection).await?.is_some())
     }
 
     pub(super) async fn record_workflow_turn_timer(
@@ -1254,5 +1365,41 @@ where
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mysql_converts_the_command_outcome_statements() {
+        for (sql, positions) in [(OUTCOME_EVENT_SQL, 3), (OUTCOME_TURN_INPUT_SQL, 3)] {
+            let statement = sqlx::MySql::statement(sql);
+            assert_eq!(statement.matches('?').count(), positions, "{sql}");
+            assert!(!statement.contains('$'), "{statement}");
+        }
+    }
+
+    #[test]
+    fn a_command_outcome_names_its_own_resume() {
+        assert_eq!(command_outcome_kind("service_call", "ServiceCallCancelled"), Some("ServiceCallCancelled"));
+        assert_eq!(command_outcome_kind("external_signal", "ExternalSignalFailed"), Some("ExternalSignalFailed"));
+        assert_eq!(command_outcome_kind("service_call", "ExternalSignalDelivered"), None);
+        assert_eq!(command_outcome_kind("external_signal", "ServiceCallStarted"), None);
+        assert_eq!(command_outcome_kind("timer", "TimerFired"), None);
+        assert!(is_command_outcome("ServiceCallStarted") && !is_command_outcome("ExternalSignalRequested"));
+
+        let call = json!({"resume_source_kind":"service_call","service_call_id":"call",
+            "workflow_event_type":"ServiceCallCompleted","workflow_sequence":3});
+        assert!(resumes_on_command_outcome(&call));
+        assert!(command_outcome_matches(&call, &json!({"sequence":3,"service_call_id":"call"})));
+        assert!(!command_outcome_matches(&call, &json!({"sequence":4,"service_call_id":"call"})));
+        assert!(!command_outcome_matches(&call, &json!({"sequence":3,"service_call_id":"other"})));
+        let signal = json!({"resume_source_kind":"external_signal","resume_source_id":"workflow-signal:run:2",
+            "workflow_event_type":"ExternalSignalDelivered","workflow_sequence":2});
+        assert!(command_outcome_matches(&signal, &json!({"sequence":2,"request_id":"workflow-signal:run:2"})));
+        assert!(!command_outcome_matches(&signal, &json!({"sequence":2,"request_id":"workflow-signal:run:3"})));
+        assert!(!resumes_on_command_outcome(&json!({"resume_source_kind":"timer"})));
     }
 }
