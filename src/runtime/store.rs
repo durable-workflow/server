@@ -8233,7 +8233,9 @@ where
     /// `WorkflowTaskPoller::historyEventsWithSignalArgumentEnvelopes`: the
     /// history a worker reads shows a consumed signal's workflow sequence on
     /// its `SignalReceived`, from the signal's record. The run's own history
-    /// route shows the events as recorded.
+    /// route shows the events as recorded. This late member is the only
+    /// difference from the recorded event, and it never changes once present
+    /// (docs/contracts/signal-received-late-sequence.md, Server #1878).
     pub(super) async fn with_signal_sequences(connection: &mut DB::Connection, run_id: &str, events: &mut [Value]) -> Result<()> {
         Self::with_signal_sequences_at(connection, run_id, events, None).await
     }
