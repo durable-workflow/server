@@ -235,7 +235,7 @@ for (const failure of [false, 'build', 'check']) {
     assert.ok(builds[1].some(arg => arg.includes('cargo build --locked --offline --bin durable-workflow-server')));
     assert.ok(builds[1].some(arg => arg.includes('cargo check --locked --offline --all-targets')));
     if (failure === 'check') assert.equal(existsSync(join(root, 'bundle', 'build.json')), false);
-    assert.ok(builds[1].includes('--memory=6g') && builds[1].includes('--memory-swap=6g'));
+    assert.ok(builds[1].includes('--memory=8g') && builds[1].includes('--memory-swap=8g'));
     assert.deepEqual(builds.map(args => args[args.indexOf('--name') + 1]),
       [`${env.RESOURCE_SCOPE}-clean`, `${env.RESOURCE_SCOPE}-build`]);
     assert.equal(calls.some(args => args[0] === 'rm'), false, 'cleanup belongs to the workflow always-step');
