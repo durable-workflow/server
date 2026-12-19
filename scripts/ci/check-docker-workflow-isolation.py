@@ -17,7 +17,7 @@ from pathlib import Path
 # explicit model update and countercontrol review before gaining coverage.
 QUALIFICATION_CLEANUP_SOURCES = {
     "scripts/ci/native_qualification.py": "d611b62656b81a876dd0b5fb4ce3db7c06951804d3a823e1c74db81bad994a6c",
-    "scripts/ci/native_alias_evidence.py": "2c135f76ef145a7efd38a12c36561e1c4068db68060a9e7f97a72ada49f38098",
+    "scripts/ci/native_alias_evidence.py": "ee6378975940223fa4ec4384e1854543a31223d7b7d30817c06645c41842196c",
     "scripts/ci/native_alias_transport.py": "95198492b661cda0b8cd8032c86b74ffbda7988b1d3b8dfadd253cb3a09c111a",
 }
 
