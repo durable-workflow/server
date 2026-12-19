@@ -213,3 +213,67 @@ info: 'DurableWorkflow.Lease.cancelled_run_never_settles_unabandoned' depends on
 /-- info: 'DurableWorkflow.Lease.provisional_actions_require_open_run' depends on axioms: [propext] -/
 #guard_msgs in
 #print axioms provisional_actions_require_open_run
+
+/-- info: 'DurableWorkflow.History.inv_initial' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms DurableWorkflow.History.inv_initial
+
+/-- info: 'DurableWorkflow.History.inv_step' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.History.inv_step
+
+/-- info: 'DurableWorkflow.History.history_strictly_monotone' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.History.history_strictly_monotone
+
+/-- info: 'DurableWorkflow.History.at_most_one_terminal_event' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.History.at_most_one_terminal_event
+
+/-- info: 'DurableWorkflow.History.non_abandoned_closed_terminal_last' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms DurableWorkflow.History.non_abandoned_closed_terminal_last
+
+/-- info: 'DurableWorkflow.History.selection_single_winner' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.History.selection_single_winner
+
+/-- info: 'DurableWorkflow.History.signal_behind_selection_fenced' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms DurableWorkflow.History.signal_behind_selection_fenced
+
+/-- info: 'DurableWorkflow.History.update_behind_wake_fenced' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms DurableWorkflow.History.update_behind_wake_fenced
+
+/-- info: 'DurableWorkflow.LeaseExtended.abandon_requires_delivered_cancel' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.LeaseExtended.abandon_requires_delivered_cancel
+
+/-- info: 'DurableWorkflow.LeaseExtended.closed_stage_stays_closed' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.LeaseExtended.closed_stage_stays_closed
+
+/-- info: 'DurableWorkflow.LeaseExtended.closed_session_never_reopens' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DurableWorkflow.LeaseExtended.closed_session_never_reopens
+
+/--
+info: 'DurableWorkflow.LeaseExtended.session_heartbeat_requires_owner' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms DurableWorkflow.LeaseExtended.session_heartbeat_requires_owner
+
+/--
+info: 'DurableWorkflow.LeaseExtended.extended_task_completion_fenced' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms DurableWorkflow.LeaseExtended.extended_task_completion_fenced
+
+/-- info: 'DurableWorkflow.LeaseExtended.sweep_never_settles' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms DurableWorkflow.LeaseExtended.sweep_never_settles

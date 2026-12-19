@@ -185,6 +185,43 @@ class MultiReplicaAndUpdateAuditTests(unittest.TestCase):
             ["http://127.0.0.1:18081/api/health", "http://127.0.0.1:18082/api/health"],
         )
 
+    def test_record_run_trace_formats_history_and_attempts(self) -> None:
+        metrics = SOAK.SoakMetrics()
+        client = SOAK.ServerClient("http://127.0.0.1:18081", "tok", "default", metrics)
+        runner = SOAK.SoakRunner(
+            client=client,
+            queue="q",
+            shapes=("fanout",),
+            duration_seconds=1.0,
+            drain_seconds=1.0,
+            concurrency=1,
+            worker_churn_seconds=0.0,
+            duplicate_rate=0.0,
+            restart_container=None,
+            restart_interval=10.0,
+            seed=1,
+        )
+        runner.record_trace = True
+        runner._record_run_trace(
+            "wf-1",
+            "run-1",
+            [
+                {"sequence": 1, "event_type": "WorkflowStarted", "payload": {}},
+                {"sequence": 2, "event_type": "ActivityCompleted", "payload": {"activity_attempt_id": "att-1"}},
+                {"sequence": 3, "event_type": "WorkflowCompleted", "payload": {}},
+            ],
+            allow_abandoned_post_cancel=False,
+        )
+        self.assertEqual(
+            runner._trace_lines,
+            [
+                "run\twf-1/run-1\t0",
+                "event\t1\tWorkflowStarted",
+                "event\t2\tActivityCompleted\tatt-1",
+                "event\t3\tWorkflowCompleted",
+            ],
+        )
+
 
 class VultrSoakControllerTests(unittest.TestCase):
     def _run_controller(self, extra_env: dict[str, str], mode: str = "soak") -> subprocess.CompletedProcess[str]:

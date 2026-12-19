@@ -1,6 +1,8 @@
 import DurableWorkflow.Codec.RoundTrip
 import DurableWorkflow.Codec.AvroJson
 import DurableWorkflow.Lease.Scenarios
+import DurableWorkflow.Lease.ExtendedScenarios
+import DurableWorkflow.History.Scenarios
 import DurableWorkflow.Receipts.Scenarios
 import DurableWorkflow.Versioning.Scenarios
 import DurableWorkflow.Compensation.Scenarios
@@ -429,6 +431,130 @@ def compensationVectors : String :=
 
 end CompensationVectors
 
+namespace HistoryVectors
+open DurableWorkflow.History
+
+def winnerName : Winner → String
+  | .child => "child"
+  | .timer => "timer"
+  | .signal => "signal"
+
+def reasonName : TerminalReason → String
+  | .completed => "completed"
+  | .failed => "failed"
+  | .cancelled => "cancelled"
+  | .cooperativelyCancelled => "cooperatively_cancelled"
+  | .terminated => "terminated"
+  | .continuedAsNew => "continued_as_new"
+
+def opFields : Op → List String
+  | .openSelection => [field "op" (jsonString "open_selection")]
+  | .receiveSignal => [field "op" (jsonString "receive_signal")]
+  | .claimOrdinary => [field "op" (jsonString "claim_ordinary")]
+  | .claimSignal => [field "op" (jsonString "claim_signal")]
+  | .claimUpdate => [field "op" (jsonString "claim_update")]
+  | .resolveSelection w => [field "op" (jsonString "resolve_selection"), field "winner" (jsonString (winnerName w))]
+  | .resolveWait => [field "op" (jsonString "resolve_wait")]
+  | .completeSignalClaim => [field "op" (jsonString "complete_signal_claim")]
+  | .completeUpdateClaim => [field "op" (jsonString "complete_update_claim")]
+  | .closeRun r => [field "op" (jsonString "close_run"), field "reason" (jsonString (reasonName r))]
+  | .settleAbandonedActivity => [field "op" (jsonString "settle_abandoned_activity")]
+
+def outcomeFields : Outcome → List String
+  | .appended seq => [field "expect" (jsonString "appended"), field "seq" (toString seq)]
+  | .claimed cut => [field "expect" (jsonString "claimed"), field "cut" (toString cut)]
+  | .fencedSelectionBehindCut seq =>
+    [field "expect" (jsonString "fenced_selection_behind_cut"), field "resolved_seq" (toString seq)]
+  | .fencedUpdateBehindWake seq =>
+    [field "expect" (jsonString "fenced_update_behind_wake"), field "resolved_seq" (toString seq)]
+  | .refused => [field "expect" (jsonString "refused")]
+
+def scenarioEntry (sc : Scenario) : String :=
+  "    {" ++ field "id" (jsonString sc.id) ++ ", \"steps\": [\n" ++
+  ",\n".intercalate (sc.outcomes.map fun (op, outcome) =>
+    "      {" ++ ", ".intercalate (opFields op ++ outcomeFields outcome) ++ "}") ++
+  "\n    ]}"
+
+def historyVectors : String :=
+  "{\n" ++
+  "  " ++ field "fixture_schema" (jsonString "durable-workflow.formal-history/v1") ++ ",\n" ++
+  "  " ++ field "generator" (jsonString "formal/Vectors.lean (lake exe vectors history)") ++ ",\n" ++
+  "  \"scenarios\": [\n" ++ ",\n".intercalate (scenarios.map scenarioEntry) ++ "\n  ]\n" ++
+  "}\n"
+
+end HistoryVectors
+
+namespace LeaseExtendedVectors
+open DurableWorkflow.LeaseExtended
+
+def taskKindName : TaskKind → String
+  | .workflow => "workflow"
+  | .activity => "activity"
+  | .localActivity => "local_activity"
+  | .query => "query"
+  | .updateValidation => "update_validation"
+
+def opFields : Op → List String
+  | .registerWorker w maxS =>
+    [field "op" (jsonString "register_worker"), field "worker" (toString w), field "max_sessions" (toString maxS)]
+  | .deregisterWorker w =>
+    [field "op" (jsonString "deregister_worker"), field "worker" (toString w)]
+  | .offerTask w k prov =>
+    [field "op" (jsonString "offer_task"), field "worker" (toString w), field "task" (toString k),
+     field "provisional" (if prov then "true" else "false")]
+  | .admitOffer c =>
+    [field "op" (jsonString "admit_offer"), field "owner" (toString c.owner),
+     field "token" (toString c.token), field "attempt" (toString c.attempt)]
+  | .releaseOffer c =>
+    [field "op" (jsonString "release_offer"), field "owner" (toString c.owner),
+     field "token" (toString c.token), field "attempt" (toString c.attempt)]
+  | .completeTask c =>
+    [field "op" (jsonString "complete_task"), field "owner" (toString c.owner),
+     field "token" (toString c.token), field "attempt" (toString c.attempt)]
+  | .requestCancel t => [field "op" (jsonString "request_cancel"), field "cleanup_timeout" (toString t)]
+  | .deliverCancel => [field "op" (jsonString "deliver_cancel")]
+  | .closeCooperatively => [field "op" (jsonString "close_cooperatively")]
+  | .closeDirect => [field "op" (jsonString "close_direct")]
+  | .createSession w sid lease ttl =>
+    [field "op" (jsonString "create_session"), field "worker" (toString w), field "session" (toString sid),
+     field "lease_seconds" (toString lease), field "ttl_seconds" (toString ttl)]
+  | .heartbeatSession w sid lease =>
+    [field "op" (jsonString "heartbeat_session"), field "worker" (toString w), field "session" (toString sid),
+     field "lease_seconds" (toString lease)]
+  | .closeSession w sid =>
+    [field "op" (jsonString "close_session"), field "worker" (toString w), field "session" (toString sid)]
+  | .advance n => [field "op" (jsonString "advance"), field "seconds" (toString n)]
+  | .sweep => [field "op" (jsonString "sweep")]
+
+def outcomeFields : Outcome → List String
+  | .registered tok => [field "expect" (jsonString "registered"), field "token" (toString tok)]
+  | .delivered att prov =>
+    [field "expect" (jsonString "delivered"), field "attempt" (toString att),
+     field "expect_provisional" (if prov then "true" else "false")]
+  | .accepted => [field "expect" (jsonString "accepted")]
+  | .sessionCreated => [field "expect" (jsonString "session_created")]
+  | .sessionReused => [field "expect" (jsonString "session_reused")]
+  | .sessionReacquired => [field "expect" (jsonString "session_reacquired")]
+  | .sessionClosed => [field "expect" (jsonString "session_closed")]
+  | .sessionAlreadyClosed => [field "expect" (jsonString "session_already_closed")]
+  | .refused r => [field "expect" (jsonString "refused"), field "model_reason" (jsonString r)]
+
+def scenarioEntry (sc : Scenario) : String :=
+  "    {" ++ field "id" (jsonString sc.id) ++ ", " ++ field "kind" (jsonString (taskKindName sc.kind)) ++
+  ", " ++ field "abandon" (if sc.abandon then "true" else "false") ++ ", \"steps\": [\n" ++
+  ",\n".intercalate (sc.outcomes.map fun (op, outcome) =>
+    "      {" ++ ", ".intercalate (opFields op ++ outcomeFields outcome) ++ "}") ++
+  "\n    ]}"
+
+def leaseExtendedVectors : String :=
+  "{\n" ++
+  "  " ++ field "fixture_schema" (jsonString "durable-workflow.formal-lease-extended/v1") ++ ",\n" ++
+  "  " ++ field "generator" (jsonString "formal/Vectors.lean (lake exe vectors lease-extended)") ++ ",\n" ++
+  "  \"scenarios\": [\n" ++ ",\n".intercalate (scenarios.map scenarioEntry) ++ "\n  ]\n" ++
+  "}\n"
+
+end LeaseExtendedVectors
+
 /-- The generator refuses to print a vector the model disagrees with. -/
 def selfCheck : Except String Unit := do
   for (id, v) in valid do
@@ -468,4 +594,6 @@ def main (args : List String) : IO UInt32 := do
     | ["receipts"] => IO.print ReceiptVectors.receiptVectors; return 0
     | ["versioning"] => IO.print VersioningVectors.versioningVectors; return 0
     | ["compensation"] => IO.print CompensationVectors.compensationVectors; return 0
-    | _ => IO.eprintln "usage: vectors codec|lease|receipts|versioning|compensation"; return 2
+    | ["history"] => IO.print HistoryVectors.historyVectors; return 0
+    | ["lease-extended"] => IO.print LeaseExtendedVectors.leaseExtendedVectors; return 0
+    | _ => IO.eprintln "usage: vectors codec|lease|lease-extended|history|receipts|versioning|compensation"; return 2

@@ -1,0 +1,47 @@
+{
+  "fixture_schema": "durable-workflow.formal-history/v1",
+  "generator": "formal/Vectors.lean (lake exe vectors history)",
+  "scenarios": [
+    {"id": "signal-behind-selection-fenced-then-redelivered", "steps": [
+      {"op": "open_selection", "expect": "appended", "seq": 2},
+      {"op": "receive_signal", "expect": "appended", "seq": 3},
+      {"op": "claim_signal", "expect": "claimed", "cut": 3},
+      {"op": "resolve_selection", "winner": "child", "expect": "appended", "seq": 4},
+      {"op": "complete_signal_claim", "expect": "fenced_selection_behind_cut", "resolved_seq": 4},
+      {"op": "claim_signal", "expect": "claimed", "cut": 4},
+      {"op": "complete_signal_claim", "expect": "appended", "seq": 5},
+      {"op": "close_run", "reason": "completed", "expect": "appended", "seq": 6},
+      {"op": "receive_signal", "expect": "refused"}
+    ]},
+    {"id": "signal-wins-open-selection-before-child", "steps": [
+      {"op": "open_selection", "expect": "appended", "seq": 2},
+      {"op": "receive_signal", "expect": "appended", "seq": 3},
+      {"op": "claim_signal", "expect": "claimed", "cut": 3},
+      {"op": "complete_signal_claim", "expect": "appended", "seq": 4},
+      {"op": "resolve_selection", "winner": "child", "expect": "refused"},
+      {"op": "close_run", "reason": "completed", "expect": "appended", "seq": 5}
+    ]},
+    {"id": "update-behind-wake-fenced-then-redelivered", "steps": [
+      {"op": "claim_update", "expect": "claimed", "cut": 1},
+      {"op": "resolve_wait", "expect": "appended", "seq": 2},
+      {"op": "complete_update_claim", "expect": "fenced_update_behind_wake", "resolved_seq": 2},
+      {"op": "claim_update", "expect": "claimed", "cut": 2},
+      {"op": "complete_update_claim", "expect": "appended", "seq": 3},
+      {"op": "close_run", "reason": "completed", "expect": "appended", "seq": 4},
+      {"op": "claim_update", "expect": "refused"}
+    ]},
+    {"id": "direct-close-refuses-later-events", "steps": [
+      {"op": "close_run", "reason": "completed", "expect": "appended", "seq": 2},
+      {"op": "open_selection", "expect": "refused"},
+      {"op": "receive_signal", "expect": "refused"},
+      {"op": "resolve_wait", "expect": "refused"},
+      {"op": "settle_abandoned_activity", "expect": "refused"}
+    ]},
+    {"id": "cooperatively-cancelled-allows-abandoned-activity", "steps": [
+      {"op": "close_run", "reason": "cooperatively_cancelled", "expect": "appended", "seq": 2},
+      {"op": "settle_abandoned_activity", "expect": "appended", "seq": 3},
+      {"op": "receive_signal", "expect": "refused"},
+      {"op": "close_run", "reason": "terminated", "expect": "refused"}
+    ]}
+  ]
+}

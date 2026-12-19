@@ -157,6 +157,42 @@ MUTANTS: tuple[Mutant, ...] = (
         vector_file="vectors/lease-v1.json",
         description="drop attempt number check (stale_attempt_refused)",
     ),
+    Mutant(
+        name="history-signal-behind-selection",
+        rel_path="DurableWorkflow/History/Model.lean",
+        old="        if resolvedSeq > cut then\n          -- Server #1875: release stale signal claim back to ready, keeping signal received.",
+        new="        if false then\n          -- Server #1875: release stale signal claim back to ready, keeping signal received.",
+        vector_suite="history",
+        vector_file="vectors/history-v1.json",
+        description="drop Server #1875 signal-behind-selection claim-cut fence",
+    ),
+    Mutant(
+        name="history-update-behind-wake",
+        rel_path="DurableWorkflow/History/Model.lean",
+        old="        if resolvedSeq > cut then\n          -- Server #1811: release stale update claim back to ready.",
+        new="        if false then\n          -- Server #1811: release stale update claim back to ready.",
+        vector_suite="history",
+        vector_file="vectors/history-v1.json",
+        description="drop Server #1811 update-behind-wake claim-cut fence",
+    ),
+    Mutant(
+        name="lease-ext-cleanup-sweep-denies-abandon",
+        rel_path="DurableWorkflow/Lease/Extended.lean",
+        old="  | .cooperativelyCancelled => true",
+        new="  | .cooperativelyCancelled | .cleanupTimedOut => true",
+        vector_suite="lease-extended",
+        vector_file="vectors/lease-extended-v1.json",
+        description="erroneously grant abandon authority after cleanup deadline sweep",
+    ),
+    Mutant(
+        name="lease-ext-closed-session-stays-closed",
+        rel_path="DurableWorkflow/Lease/Extended.lean",
+        old="      match cur with\n      | some .closed => (s, .refused \"session_closed\")",
+        new="      match cur with\n      | some .closed => ({ s with sessions := setSession s.sessions sid (.active w (s.clock + leaseSeconds) (s.clock + ttlSeconds)) }, .sessionReacquired)",
+        vector_suite="lease-extended",
+        vector_file="vectors/lease-extended-v1.json",
+        description="allow reacquiring a permanently closed worker session",
+    ),
 )
 
 

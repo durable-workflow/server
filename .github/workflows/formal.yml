@@ -61,7 +61,7 @@ jobs:
             exit 1
           fi
           # The `admit` tactic is reported as `sorry` above.
-          if grep -rnE "\bsorry\b|^\s*(private\s+|protected\s+)?axiom\s" --include='*.lean' DurableWorkflow Vectors.lean DurableWorkflow.lean; then
+          if grep -rnE "\bsorry\b|^\s*(private\s+|protected\s+)?axiom\s" --include='*.lean' DurableWorkflow Vectors.lean TraceCheck.lean DurableWorkflow.lean; then
             echo "::error::sorry and new axioms are not allowed in the formal model"
             exit 1
           fi
@@ -72,11 +72,26 @@ jobs:
           diff -u vectors/codec-value-v1.json .lake/codec-value-v1.json
           lake exe vectors lease > .lake/lease-v1.json
           diff -u vectors/lease-v1.json .lake/lease-v1.json
+          lake exe vectors lease-extended > .lake/lease-extended-v1.json
+          diff -u vectors/lease-extended-v1.json .lake/lease-extended-v1.json
+          lake exe vectors history > .lake/history-v1.json
+          diff -u vectors/history-v1.json .lake/history-v1.json
           lake exe vectors receipts > .lake/receipts-v1.json
           diff -u vectors/receipts-v1.json .lake/receipts-v1.json
           lake exe vectors versioning > .lake/versioning-v1.json
           diff -u vectors/versioning-v1.json .lake/versioning-v1.json
           lake exe vectors compensation > .lake/compensation-v1.json
           diff -u vectors/compensation-v1.json .lake/compensation-v1.json
+      - name: Verify Lean trace_check accepts valid traces and rejects tampered traces
+        run: |
+          lake exe trace_check traces/soak-sample.trace
+          if printf 'run\tbad/run-1\t0\nevent\t1\tWorkflowStarted\nevent\t3\tWorkflowCompleted\n' | lake exe trace_check -; then
+            echo "::error::trace_check accepted a non-contiguous history trace"
+            exit 1
+          fi
+          if printf 'run\tbad/run-2\t0\nevent\t1\tWorkflowStarted\nevent\t2\tWorkflowCompleted\nevent\t3\tSignalReceived\n' | lake exe trace_check -; then
+            echo "::error::trace_check accepted an event after a terminal event"
+            exit 1
+          fi
       - name: Run spec and vector mutation checks
         run: python3 scripts/check_mutations.py
