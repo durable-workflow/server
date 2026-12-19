@@ -292,6 +292,10 @@ async fn completion_wire_budget_matches_the_shared_discovery_vectors() {
             } else {
                 assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{} {route}: {response}", case["id"]);
                 assert_eq!(response["reason"], vectors["oversized_response"]["reason"]);
+                // A worker route's streamed refusal carries the written capabilities, not their slot.
+                if route.starts_with("/api/worker/") {
+                    assert!(response["server_capabilities"].is_object(), "{route}: {}", response["server_capabilities"]);
+                }
                 if case["route_kind"] == "completion" {
                     for field in ["limit_kind", "limit"] {
                         assert_eq!(response[field], vectors["oversized_response"][field], "{field}");

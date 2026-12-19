@@ -726,6 +726,13 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
             StatusCode::FORBIDDEN,
             client_ip.as_deref(),
         );
+        // PHP's `RequireRole` answers the payload transport in its typed
+        // error, as the transport spec and discovery publish (401 and 403).
+        if payload {
+            let mut body = super::external_transport::error_body(StatusCode::FORBIDDEN, "external_payload_unauthorized");
+            body["message"] = json!("Authenticated role is not allowed to access this endpoint.");
+            return admission_error(request, false, StatusCode::FORBIDDEN, body).await;
+        }
         return admission_error(request, worker, StatusCode::FORBIDDEN, json!({
             "reason":"forbidden", "message":"Authenticated role is not allowed to access this endpoint.",
             "role":principal.primary_role(), "allowed_roles":allowed_roles,

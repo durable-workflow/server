@@ -140,7 +140,7 @@ async fn strict_activity_workers_never_receive_binary_and_roll_back_on_the_same_
         (StatusCode::UNPROCESSABLE_ENTITY, Some("avro_json_strict_registration_token_required")), "{refused}");
     // The offer route can deliver binary, so it is refused too.
     let (status, refused) = worker(&app, "/api/worker/activity-tasks/offers",
-        json!({"worker_id":"strict","task_queue":"test","registration_token":token})).await;
+        json!({"worker_id":"strict","task_queue":"test","poll_request_id":"strict-offer","registration_token":token})).await;
     assert_ne!(status, StatusCode::OK, "{refused}");
     assert!(refused.get("offer").is_none() && refused.get("task").is_none_or(Value::is_null), "{refused}");
 
