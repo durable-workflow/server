@@ -375,3 +375,53 @@ mod tests {
         assert_eq!(codec.decode_ordered(&blob).unwrap(), OrderedValue::Map(vec![("a".into(), long(3)), ("b".into(), long(2))]));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn decode_long(bytes: &[u8]) -> Option<(i64, usize)> {
+        let mut raw: u64 = 0;
+        let mut shift: u32 = 0;
+        for (idx, &byte) in bytes.iter().enumerate() {
+            if idx >= 10 {
+                return None;
+            }
+            if idx == 9 && byte > 1 {
+                return None;
+            }
+            raw |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                let signed = ((raw >> 1) as i64) ^ (-((raw & 1) as i64));
+                return Some((signed, idx + 1));
+            }
+            shift += 7;
+        }
+        None
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn write_long_roundtrips_every_i64() {
+        let n: i64 = kani::any();
+        let mut out = Vec::with_capacity(10);
+        write_long(n, &mut out);
+        assert!(!out.is_empty() && out.len() <= 10);
+        let decoded = decode_long(&out);
+        assert_eq!(decoded, Some((n, out.len())));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn write_bytes_prefixes_length_and_payload() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let payload = &buf[..len];
+        let mut out = Vec::with_capacity(18);
+        write_bytes(payload, &mut out);
+        let (decoded_len, prefix_bytes) = decode_long(&out).expect("length varint");
+        assert_eq!(decoded_len, len as i64);
+        assert_eq!(&out[prefix_bytes..], payload);
+    }
+}

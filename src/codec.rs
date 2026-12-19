@@ -14,6 +14,13 @@ pub use avro_json::AvroJsonError;
 mod ordered;
 mod protected;
 pub(crate) use protected::{PROTECTED_PREFIX_LEN, protected_frame, protected_prefix, validate_protected};
+
+/// Entry point for coverage-guided fuzzing of `ProtectedValue` framing (Server #1959).
+#[doc(hidden)]
+pub fn fuzz_protected_envelope(bytes: &[u8]) {
+    let _ = protected::protected_prefix(bytes);
+    let _ = protected::validate_protected(bytes);
+}
 mod validation;
 mod wire_order;
 pub use wire_order::OrderedValue;

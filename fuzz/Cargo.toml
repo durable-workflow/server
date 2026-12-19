@@ -1,0 +1,55 @@
+[package]
+name = "durable-workflow-server-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+base64 = "0.22"
+libfuzzer-sys = "0.4"
+
+[dependencies.durable-workflow-server]
+path = ".."
+
+[[bin]]
+name = "fuzz_avro_binary"
+path = "fuzz_targets/fuzz_avro_binary.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_avro_json"
+path = "fuzz_targets/fuzz_avro_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_protected_envelope"
+path = "fuzz_targets/fuzz_protected_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_visibility_query"
+path = "fuzz_targets/fuzz_visibility_query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_schedule_cron"
+path = "fuzz_targets/fuzz_schedule_cron.rs"
+test = false
+doc = false
+bench = false
+
+[patch.crates-io]
+apache-avro = { path = "../vendor/apache-avro" }
+sqlx-mysql = { path = "../vendor/sqlx-mysql" }
+sqlx-postgres = { path = "../vendor/sqlx-postgres" }

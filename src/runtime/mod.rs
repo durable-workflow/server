@@ -765,3 +765,16 @@ fn wire(blob: &str) -> Value {
     }
     json!({"codec": "avro", "blob": blob})
 }
+
+/// Entry points for coverage-guided fuzzing of pure ingress parsers (Server #1959).
+#[doc(hidden)]
+pub fn fuzz_visibility_query(input: &str) {
+    let first = visibility_query::parse(input);
+    let second = visibility_query::parse(input);
+    assert_eq!(first, second, "non-deterministic visibility_query::parse");
+}
+
+#[doc(hidden)]
+pub fn fuzz_schedule_cron(input: &str) {
+    let _ = schedule_cron::Cron::parse(input);
+}

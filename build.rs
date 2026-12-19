@@ -21,6 +21,7 @@ const MAX_FILES: usize = 512;
 const BASE_META: &str = r#"<meta name="dw-waterline-base" content="./""#;
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(kani)");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=DW_WATERLINE_UI_DIST");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));

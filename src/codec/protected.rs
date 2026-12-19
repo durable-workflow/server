@@ -213,3 +213,36 @@ mod tests {
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn protected_unsigned_varint_and_length_never_panic() {
+        let buf: [u8; 12] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let mut slice = &buf[..len];
+        let _ = unsigned_varint(&mut slice);
+        let mut slice2 = &buf[..len];
+        if let Some(decoded) = length(&mut slice2) {
+            assert!(decoded <= (u64::MAX >> 1));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn protected_validate_never_panics_on_bounded_frames() {
+        let buf: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let mut slice = &buf[..len];
+        let res = validate(&mut slice);
+        // Any valid ProtectedValue frame requires at least header (10) + version (1)
+        // + alg (23) + key_id (>=2) + nonce (25) + ciphertext (>=17) = 78 bytes,
+        // so any frame <= 16 bytes must be refused without panicking.
+        assert!(res.is_none());
+    }
+}
