@@ -23,31 +23,39 @@ The server claims three targets from the suite's matrix:
 ## Fixture sources served by this repo
 
 The server publishes or serves source material for these conformance
-categories and runtime contracts:
+categories and runtime contracts. PHP Server 2.x also published a
+`*_contract` manifest in `GET /api/cluster/info` for most of them. Of those,
+the native Server publishes only `principal_attribution_contract` and
+`nexus_contract`; `resources/platform-protocol-specs/cluster-info-envelope.schema.json`
+lists every member it serves. For the other categories, the public scenario
+manifests under `static/platform-conformance/` hold the scenario definitions.
+A row that names a script no longer in `scripts/conformance/` describes a
+runner retired with the PHP stack; see
+[Retired PHP-stack host runners](#retired-php-stack-host-runners).
 
 | Category | Source path | Status |
 | --- | --- | --- |
 | `worker_task_lifecycle` (server side) | `tests/Fixtures/` plus the per-route examples in `docs/contracts/external-task-input.md` and `docs/contracts/external-task-result.md` | stable |
-| `activity_runtime_contract` (server side handoff) | `GET /api/cluster/info`'s `activity_runtime_contract` manifest, the public scenario manifest at `static/platform-conformance/activity-runtime-scenarios.json`, `scripts/conformance/activities-published-artifacts.sh`, the standalone activity routes, worker activity-task poll/complete/fail/heartbeat routes, timeout enforcement routes, and Waterline operator attempt-state evidence | stable |
-| `signal_query_runtime_contract` (server side) | `GET /api/cluster/info`'s `signal_query_runtime_contract` manifest, the public scenario manifest at `static/platform-conformance/signal-query-runtime-scenarios.json`, `scripts/conformance/native-sdk-published-artifacts.sh --scope signals-queries` (see [Native published SDK runner](#native-published-sdk-runner)), plus the signal/query control-plane routes documented in the protocol catalog | stable |
-| `search_attribute_runtime_contract` (server side) | `GET /api/cluster/info`'s `search_attribute_runtime_contract` manifest, the search-attribute control-plane routes, workflow start metadata, workflow-task upsert command, workflow list query parser, and operator visibility surfaces | stable |
-| `schedules_runtime_contract` (server side) | `GET /api/cluster/info`'s `schedules_runtime_contract` manifest, the schedule control-plane routes, scheduler tick entrypoint, schedule history, CLI/SDK/PHP client surfaces, and cross-language dispatch behavior | stable |
-| `timer_runtime_contract` (server side handoff) | `GET /api/cluster/info`'s `timer_runtime_contract` manifest, the public scenario manifest at `static/platform-conformance/timer-runtime-scenarios.json`, and `scripts/conformance/timers-published-artifacts.sh`, which proves normal sleep completion, worker restart while sleeping, server restart while sleeping, replay after timer fire, concurrent timers with distinct deadlines, cancellation while waiting, and operator-visible waiting state from the published server image | stable |
-| `child_workflow_runtime_contract` (server side) | `GET /api/cluster/info`'s `child_workflow_runtime_contract` manifest, the public scenario manifest at `static/platform-conformance/child-workflow-runtime-scenarios.json`, plus the child scheduling, completion, failure, cancellation, replay, fan-out, and namespace behavior recorded by the worker protocol and history surfaces | stable |
-| `saga_runtime_contract` (server side) | `GET /api/cluster/info`'s `saga_runtime_contract` manifest, the public scenario manifest at `static/platform-conformance/saga-runtime-scenarios.json`, and `scripts/conformance/sagas-published-artifacts.sh`, which is the host-runner handoff for published-artifact saga compensation evidence | stable |
-| `heartbeat_runtime_contract` (server side handoff) | `GET /api/cluster/info`'s `heartbeat_runtime_contract` manifest and the public scenario manifest at `static/platform-conformance/heartbeat-runtime-scenarios.json`, which define the host-runner handoff for SDK heartbeat loops, stale-worker transitions, stale routing exclusion, API/CLI/Waterline operator visibility, adversarial heartbeat refusal, and cross-namespace isolation | stable |
+| `activity_runtime_contract` (server side handoff) | the public scenario manifest at `static/platform-conformance/activity-runtime-scenarios.json`, `scripts/conformance/activities-published-artifacts.sh`, the standalone activity routes, worker activity-task poll/complete/fail/heartbeat routes, timeout enforcement routes, and Waterline operator attempt-state evidence | stable |
+| `signal_query_runtime_contract` (server side) | the public scenario manifest at `static/platform-conformance/signal-query-runtime-scenarios.json`, `scripts/conformance/native-sdk-published-artifacts.sh --scope signals-queries` (see [Native published SDK runner](#native-published-sdk-runner)), plus the signal/query control-plane routes documented in the protocol catalog | stable |
+| `search_attribute_runtime_contract` (server side) | the search-attribute control-plane routes, workflow start metadata, workflow-task upsert command, workflow list query parser, and operator visibility surfaces | stable |
+| `schedules_runtime_contract` (server side) | the schedule control-plane routes, scheduler tick entrypoint, schedule history, CLI/SDK/PHP client surfaces, and cross-language dispatch behavior | stable |
+| `timer_runtime_contract` (server side handoff) | the public scenario manifest at `static/platform-conformance/timer-runtime-scenarios.json`, and `scripts/conformance/timers-published-artifacts.sh`, which proves normal sleep completion, worker restart while sleeping, server restart while sleeping, replay after timer fire, concurrent timers with distinct deadlines, cancellation while waiting, and operator-visible waiting state from the published server image | stable |
+| `child_workflow_runtime_contract` (server side) | the public scenario manifest at `static/platform-conformance/child-workflow-runtime-scenarios.json`, plus the child scheduling, completion, failure, cancellation, replay, fan-out, and namespace behavior recorded by the worker protocol and history surfaces | stable |
+| `saga_runtime_contract` (server side) | the public scenario manifest at `static/platform-conformance/saga-runtime-scenarios.json`, and `scripts/conformance/sagas-published-artifacts.sh`, which is the host-runner handoff for published-artifact saga compensation evidence | stable |
+| `heartbeat_runtime_contract` (server side handoff) | the public scenario manifest at `static/platform-conformance/heartbeat-runtime-scenarios.json`, which define the host-runner handoff for SDK heartbeat loops, stale-worker transitions, stale routing exclusion, API/CLI/Waterline operator visibility, adversarial heartbeat refusal, and cross-namespace isolation | stable |
 | `principal_attribution_contract` (server side) | `GET /api/cluster/info`'s `principal_attribution_contract` manifest, the public scenario manifest at `static/platform-conformance/principal-attribution-scenarios.json`, and `scripts/conformance/principal-attribution-published-artifacts.sh`, which is the host-runner handoff for source-free principal attribution evidence | stable |
-| `python_sdk_published_artifact_parity` (host-runner handoff) | `GET /api/cluster/info`'s `python_sdk_parity_contract` manifest and `scripts/conformance/python-published-artifacts.sh`, which is the source-free host-runner handoff for the official CLI install/start/result path, cold first-user setup, Python worker restart evidence, protocol traces, no-PHP audit, and the complete Python capability table accepted by `durable_workflow.python_conformance` | stable |
-| `skew_refusal_matrix_contract` (server side) | `GET /api/cluster/info`'s `skew_refusal_matrix_contract` manifest, the public scenario manifest at `static/platform-conformance/skew-refusal-matrix-scenarios.json`, and `scripts/conformance/skew-published-artifacts.sh`, which is the host-runner handoff for the CLI/Python/PHP worker/Waterline skew matrix, worker registration skew classifications, Waterline render classifications, and request/response evidence requirements | stable |
-| `worker_versioning_runtime_contract` (server side) | `GET /api/cluster/info`'s `worker_versioning_runtime_contract` manifest, the public scenario manifest at `static/platform-conformance/worker-versioning-runtime-scenarios.json`, `scripts/conformance/worker-versioning-published-artifacts.sh`, worker registration/build-id rollout APIs, workflow start pinning, compatible polling, history/visibility pin surfaces, and CLI/Waterline operator visibility | stable |
-| `workflow_lifecycle_contract` (server side handoff) | `GET /api/cluster/info`'s `workflow_lifecycle_contract` manifest and the public scenario manifest at `static/platform-conformance/workflow-lifecycle-scenarios.json`, which require published-artifact provenance, lifecycle cell outcomes, findings, explicit source policy, and explicit refusal of local product source checkout pass evidence | stable |
-| `workflow_update_runtime_contract` (server side handoff) | `GET /api/cluster/info`'s `workflow_update_runtime_contract` manifest, the public scenario manifest at `static/platform-conformance/workflow-update-runtime-scenarios.json`, and `scripts/conformance/workflow-updates-published-artifacts.sh`, which executes focused published-server workflow update cells, PHP and Python SDK shards, and the official CLI plus Waterline operator diagnostics shard | stable |
-| `migration_runtime_contract` (server side) | `GET /api/cluster/info`'s `migration_runtime_contract` manifest, the public scenario manifest at `static/platform-conformance/migration-runtime-scenarios.json`, the host-runner handoff requirements for full published-artifact v1-to-v2 upgrade evidence, and `scripts/conformance/native-sdk-published-artifacts.sh --scope migration` for the two paths onto native (PHP 2.x takeover and native schema-upgrade) | stable |
-| `prerelease_readiness_contract` (server side handoff) | `GET /api/cluster/info`'s `prerelease_readiness_contract` manifest and the public scenario manifest at `static/platform-conformance/prerelease-readiness-scenarios.json`, which define the full published-artifact 2.0 readiness matrix for installability, Workflow and Waterline feature completeness, migration, API stability, configuration, documentation, quickstart completion, and cross-component coupling | stable |
-| `namespace_runtime_contract` (server side) | the public scenario manifest at `static/platform-conformance/namespace-runtime-scenarios.json`, `GET /api/cluster/info`'s `namespace_runtime_contract` manifest, `scripts/conformance/namespaces-published-artifacts.sh`, plus namespace, workflow, worker, schedule, search-attribute, Nexus, and operator routes documented in the protocol catalog | stable |
+| `python_sdk_published_artifact_parity` (host-runner handoff) | `scripts/conformance/python-published-artifacts.sh`, which was the source-free host-runner handoff for the official CLI install/start/result path, cold first-user setup, Python worker restart evidence, protocol traces, no-PHP audit, and the complete Python capability table accepted by `durable_workflow.python_conformance` | stable |
+| `skew_refusal_matrix_contract` (server side) | the public scenario manifest at `static/platform-conformance/skew-refusal-matrix-scenarios.json`, and `scripts/conformance/skew-published-artifacts.sh`, which is the host-runner handoff for the CLI/Python/PHP worker/Waterline skew matrix, worker registration skew classifications, Waterline render classifications, and request/response evidence requirements | stable |
+| `worker_versioning_runtime_contract` (server side) | the public scenario manifest at `static/platform-conformance/worker-versioning-runtime-scenarios.json`, `scripts/conformance/worker-versioning-published-artifacts.sh`, worker registration/build-id rollout APIs, workflow start pinning, compatible polling, history/visibility pin surfaces, and CLI/Waterline operator visibility | stable |
+| `workflow_lifecycle_contract` (server side handoff) | the public scenario manifest at `static/platform-conformance/workflow-lifecycle-scenarios.json`, which require published-artifact provenance, lifecycle cell outcomes, findings, explicit source policy, and explicit refusal of local product source checkout pass evidence | stable |
+| `workflow_update_runtime_contract` (server side handoff) | the public scenario manifest at `static/platform-conformance/workflow-update-runtime-scenarios.json`, and `scripts/conformance/workflow-updates-published-artifacts.sh`, which executes focused published-server workflow update cells, PHP and Python SDK shards, and the official CLI plus Waterline operator diagnostics shard | stable |
+| `migration_runtime_contract` (server side) | the public scenario manifest at `static/platform-conformance/migration-runtime-scenarios.json`, the host-runner handoff requirements for full published-artifact v1-to-v2 upgrade evidence, and `scripts/conformance/native-sdk-published-artifacts.sh --scope migration` for the two paths onto native (PHP 2.x takeover and native schema-upgrade) | stable |
+| `prerelease_readiness_contract` (server side handoff) | the public scenario manifest at `static/platform-conformance/prerelease-readiness-scenarios.json`, which define the full published-artifact 2.0 readiness matrix for installability, Workflow and Waterline feature completeness, migration, API stability, configuration, documentation, quickstart completion, and cross-component coupling | stable |
+| `namespace_runtime_contract` (server side) | the public scenario manifest at `static/platform-conformance/namespace-runtime-scenarios.json`, `scripts/conformance/namespaces-published-artifacts.sh`, plus namespace, workflow, worker, schedule, search-attribute, Nexus, and operator routes documented in the protocol catalog | stable |
 | `nexus_runtime_contract` (server side handoff) | `GET /api/cluster/info`'s `nexus_contract.host_runner_contract`, `docs/contracts/nexus.md`, and `scripts/conformance/native-sdk-published-artifacts.sh --scope nexus`, which drives the native service-call surface through the published PHP and Python SDK clients. The PHP-stack `nexus-published-artifacts.sh` handoff was retired in Server #1727 | stable |
 | `single_region_failover_contract` (server side handoff) | `docker-compose.failover-rehearsal.yml` and `scripts/conformance/single-region-failover-published-artifacts.sh`, which produce exact-image Native single-region recovery evidence without local product runtime. Native publishes no `single_region_failover_contract` in cluster info; the runner owns the run-status table and verifies the configured lease from a claim | stable |
-| `failure_repair_actionability` | `docs/contracts/external-task-result.md`, `docs/contracts/replay-verification.md`, plus the artifact objects published from `GET /api/cluster/info`'s `worker_protocol.external_task_result_contract.fixtures` | stable |
+| `failure_repair_actionability` | `docs/contracts/external-task-result.md` and `docs/contracts/replay-verification.md`. PHP Server 2.x also published the result fixtures under `worker_protocol.external_task_result_contract.fixtures` in `GET /api/cluster/info`; the native Server doesn't | stable |
 
 Several categories the server is graded against also span client,
 runtime, observer, and documentation behavior in the `cli`, `sdk-python`,
@@ -187,7 +195,7 @@ signal is refused `403 forbidden` without changing history.
 
 Until Server #1727, the server repo shipped a source-free activity runner at
 `scripts/conformance/activities-published-artifacts.sh`. Host conformance
-runners can discover that handoff from `GET /api/cluster/info` under
+runners could discover that handoff from PHP Server 2.x's `GET /api/cluster/info` under
 `activity_runtime_contract.host_runner_contract` and invoke it against the
 current published server image, CLI release, Python SDK, PHP workflow runtime,
 and Waterline package versions. A passing result must report every activity
@@ -204,7 +212,7 @@ classifications instead of being collapsed into a generic non-pass row.
 
 Until Server #1727, the server repo also shipped a source-free signals/queries runner at
 `scripts/conformance/signals-queries-published-artifacts.sh`. Host
-conformance runners can discover that handoff from `GET /api/cluster/info`
+conformance runners could discover that handoff from PHP Server 2.x's `GET /api/cluster/info`
 under `signal_query_runtime_contract.host_runner_contract` and invoke it
 against the current published server image, CLI release, Python SDK, PHP
 workflow runtime, and Waterline package versions. The runner records the
@@ -230,7 +238,7 @@ product passes.
 
 Until Server #1727, the server repo shipped a source-free timer handoff at
 `scripts/conformance/timers-published-artifacts.sh`. Host conformance runners
-can discover that handoff from `GET /api/cluster/info` under
+could discover that handoff from PHP Server 2.x's `GET /api/cluster/info` under
 `timer_runtime_contract.host_runner_contract` and invoke it from the pinned
 published server image with the current CLI, Python SDK, PHP workflow runtime,
 and Waterline artifact versions. When the handoff runs from the published
@@ -261,7 +269,7 @@ sources and states that a local product source checkout is not pass evidence.
 
 Until Server #1727, the server image also shipped a source-free host workflow lifecycle runner at
 `scripts/conformance/workflow-lifecycle-host-published-artifacts.sh`. Host
-conformance runners can discover that runner from `GET /api/cluster/info`
+conformance runners could discover that runner from PHP Server 2.x's `GET /api/cluster/info`
 under `workflow_lifecycle_contract.host_runner_contract`, extract it from the
 exact image under test, and invoke it on a Docker-capable host
 against the current published server image, CLI release, PHP SDK, Python SDK,
@@ -316,7 +324,7 @@ pass evidence.
 
 Until Server #1727, the server repo also shipped the workflow updates handoff at
 `scripts/conformance/workflow-updates-published-artifacts.sh`. Host conformance
-runners can discover the contract from `GET /api/cluster/info` under
+runners could discover the contract from PHP Server 2.x's `GET /api/cluster/info` under
 `workflow_update_runtime_contract`. The current handoff includes a focused
 published-server probe that registers an external worker command contract,
 starts update-capable workflows through the public control-plane API, drives
@@ -337,7 +345,7 @@ workflow-update evidence.
 
 Until Server #1727, the server repo also shipped a source-free saga runner at
 `scripts/conformance/sagas-published-artifacts.sh`. Host conformance
-runners can discover that handoff from `GET /api/cluster/info` under
+runners could discover that handoff from PHP Server 2.x's `GET /api/cluster/info` under
 `saga_runtime_contract.host_runner_contract` and invoke it to exercise
 `saga_runtime_contract` against the current published server image, CLI
 release artifact, Python SDK, PHP workflow runtime, and Waterline package
@@ -352,10 +360,10 @@ required saga scenario reported as `pass`, `fail`, `unsupported`,
 `not_covered`, or `runner_blocked`; a partial or runner-blocked run is
 therefore non-passing instead of being recorded as green.
 
-Host conformance runners discover the heartbeat runtime handoff from
-`GET /api/cluster/info` under
+Host conformance runners discovered the heartbeat runtime handoff from PHP
+Server 2.x's `GET /api/cluster/info` under
 `heartbeat_runtime_contract.host_runner_contract.runner_id=heartbeats` and
-exercise it against the current published server image, CLI release, PHP
+exercised it against the current published server image, CLI release, PHP
 SDK, Python SDK, Rust worker artifact, and Waterline package
 versions. A passing result must record PHP, Python, and Rust SDK heartbeat
 loops; heartbeat-shape uniformity; cadence drift; stale transition timing;
@@ -368,7 +376,7 @@ required cell, the result is `not_covered` with a conformance-runner finding and
 
 Until Server #1727, the server repo also shipped a source-free principal-attribution runner at
 `scripts/conformance/principal-attribution-published-artifacts.sh`. Host
-conformance runners can discover that handoff from `GET /api/cluster/info`
+conformance runners could discover that handoff from PHP Server 2.x's `GET /api/cluster/info`
 under `principal_attribution_contract.host_runner_contract` and invoke it
 against the current published server image plus public CLI, Python SDK, PHP
 SDK, Workflow engine, and Waterline packages. Principal-attribution evidence
@@ -383,7 +391,7 @@ surface is non-passing unless it links a focused root-cause finding.
 
 Until Server #1727, the server repo also shipped a source-free namespace runner at
 `scripts/conformance/namespaces-published-artifacts.sh`. Host conformance
-runners can discover that handoff from `GET /api/cluster/info` under
+runners could discover that handoff from PHP Server 2.x's `GET /api/cluster/info` under
 `namespace_runtime_contract.host_runner_contract` and invoke it against the
 current published server image, CLI release, Python SDK, PHP SDK, embedded
 Workflow engine, and Waterline package versions. The runner exercises namespace creation,
@@ -406,7 +414,7 @@ the cell as covered.
 
 Until Server #1727, the server repo also shipped a source-free Nexus runner at
 `scripts/conformance/nexus-published-artifacts.sh`. Host conformance
-runners can discover that handoff from `GET /api/cluster/info` under
+runners could discover that handoff from PHP Server 2.x's `GET /api/cluster/info` under
 `nexus_contract.host_runner_contract` and invoke it against the current
 published server image, GitHub CLI release asset, Packagist PHP SDK, PyPI
 Python SDK, Packagist Workflow service runtime, and Packagist Waterline package
@@ -434,7 +442,7 @@ count as passing published-artifact evidence.
 
 Until Server #1727, the server repo also shipped a source-free Python SDK parity runner at
 `scripts/conformance/python-published-artifacts.sh`. Host conformance
-runners can discover that handoff from `GET /api/cluster/info` under
+runners could discover that handoff from PHP Server 2.x's `GET /api/cluster/info` under
 `python_sdk_parity_contract.host_runner_contract` and invoke it against the
 current published server image, official CLI installer, PyPI
 `durable-workflow` package, and matching workflow/Waterline artifacts. The
@@ -446,10 +454,10 @@ official CLI start/result path, cold first-user setup, control and worker
 protocol traces, a no-PHP-assumption audit, and the complete capability
 table before rollup can count the Python parity result as passing.
 
-The server repo also exposes a prerelease readiness handoff under
-`GET /api/cluster/info` as `prerelease_readiness_contract`. That contract
-mirrors the public prerelease readiness scenario manifest and requires the
-host runner to report every required cell as `pass`, `fail`, `unsupported`,
+PHP Server 2.x also exposed a prerelease readiness handoff under
+`GET /api/cluster/info` as `prerelease_readiness_contract`; the native Server
+doesn't. That contract mirrored the public prerelease readiness scenario
+manifest and required the host runner to report every required cell as `pass`, `fail`, `unsupported`,
 `not_covered`, or `runner_blocked` with focused findings for every non-pass
 cell. Installability smoke, docs route discovery, or quickstart discovery
 alone remain non-passing. A passing result requires separate Workflow and
@@ -468,7 +476,7 @@ result document before tag, with the conformance level at `full` or
 | Field | Value |
 | --- | --- |
 | Required claimed targets | `standalone_server`, `worker_protocol_implementation`, `repair_actionability_surface` |
-| Required suite version | The build's `PlatformConformanceSuite::VERSION` — the harness must run against the suite version exposed by the build under test |
+| Required suite version | The `version` of the published [`platform-conformance-contract.json`](https://durable-workflow.com/platform-conformance-contract.json) the release qualifies against, recorded as the result document's `suite_version`. The native Server does not expose a suite version from `GET /api/cluster/info` |
 | CI job | `platform-conformance` (lands when the harness reference implementation publishes; until then the server release reviewer manually verifies parity against the existing fixture-driven tests under `tests/Feature` and `tests/Unit/EnvContractTest.php`) |
 | Block on `nonconforming` | yes |
 | Artifact attached to release | harness result document, schema `durable-workflow.v2.platform-conformance.result` |
@@ -481,16 +489,16 @@ category emits a warning and does not block.
 - Authority spec: <https://durable-workflow.github.io/docs/2.0/platform-conformance>
 - Authority manifest class: `Workflow\V2\Support\PlatformConformanceSuite`
 - Surface stability authority: `Workflow\V2\Support\SurfaceStabilityContract`,
-  published at <https://durable-workflow.github.io/docs/2.0/compatibility>
+  published at <https://durable-workflow.com/docs/compatibility/>
   with its JSON mirror at
-  <https://durable-workflow.github.io/compatibility-contract.json>. The
+  <https://durable-workflow.com/compatibility-contract.json>. The
   conformance suite manifest, with the target matrix, fixture catalog,
   pass / fail rules, harness contract, and release gate set of
   `Workflow\V2\Support\PlatformConformanceSuite`, is published at
   <https://durable-workflow.github.io/platform-conformance-contract.json>.
   The native Server re-exports neither from `GET /api/cluster/info`, so
-  harnesses that target it read the published manifest or a vendored
-  copy.
+  harnesses load both published documents or vendored copies, as the
+  suite's `harness_contract.load_manifest` (suite 49) says.
 - Native publishes worker negotiation under `worker_protocol.negotiation`.
   The default list describes worker request headers for registration, polling
   and ordinary worker operations. `workflow_task_report_maximum_version`
@@ -498,9 +506,10 @@ category emits a warning and does not block.
   and failure reports. Workers negotiate the continuation capability separately
   at registration. A future-version refusal probe must exceed both advertised
   limits.
-- Activity runtime contract: `GET /api/cluster/info` re-exports
+- Activity runtime contract: PHP Server 2.x published
   `activity_runtime_contract`, schema
-  `durable-workflow.v2.activity-runtime.contract`. It names the required
+  `durable-workflow.v2.activity-runtime.contract`, from `GET /api/cluster/info`;
+  the native Server doesn't. It names the required
   published-artifact install policy, workflow-embedded and standalone
   activity modes, PHP/Python runtime matrix, durable result recording across
   worker restart, retry/backoff behavior, timeout behavior, typed failure
@@ -510,9 +519,10 @@ category emits a warning and does not block.
   `scripts/conformance/activities-published-artifacts.sh` as the executable
   handoff and requires every non-pass cell to carry one of the product-gap,
   coverage-gap, runner-gap, stale-artifact, or pipeline-churn classifications.
-- Signals/queries runtime contract: `GET /api/cluster/info` re-exports
+- Signals/queries runtime contract: PHP Server 2.x published
   `signal_query_runtime_contract`, schema
-  `durable-workflow.v2.signal-query-runtime.contract`. It names the
+  `durable-workflow.v2.signal-query-runtime.contract`, from `GET /api/cluster/info`;
+  the native Server doesn't. It names the
   required published-artifact install policy with concrete pinned
   artifact versions, PHP/Python runtime matrix, CLI and SDK client
   paths, replay timing scenarios, terminal-run behavior,
@@ -527,9 +537,10 @@ category emits a warning and does not block.
   `${VERSION}`, or `{{ version }}` is non-passing even when those tokens
   are embedded in image, Composer, or PyPI install strings and every
   scenario result is green.
-- Search-attributes runtime contract: `GET /api/cluster/info` re-exports
+- Search-attributes runtime contract: PHP Server 2.x published
   `search_attribute_runtime_contract`, schema
-  `durable-workflow.v2.search-attribute-runtime.contract`. It names the
+  `durable-workflow.v2.search-attribute-runtime.contract`, from `GET /api/cluster/info`;
+  the native Server doesn't. It names the
   required published-artifact install policy, PHP/Python worker matrix,
   CLI query and error surface, Waterline operator visibility, cross-language
   codec round trips with encoded-payload or wire-value context,
@@ -549,9 +560,10 @@ category emits a warning and does not block.
   remains non-passing until both codec directions and the CLI readers are
   verified. The result-gate evaluator rejects incomplete, placeholder, or
   finding-free non-pass scenario records.
-- Schedules runtime contract: `GET /api/cluster/info` re-exports
+- Schedules runtime contract: PHP Server 2.x published
   `schedules_runtime_contract`, schema
-  `durable-workflow.v2.schedules-runtime.contract`. It names the required
+  `durable-workflow.v2.schedules-runtime.contract`, from `GET /api/cluster/info`;
+  the native Server doesn't. It names the required
   published-artifact install policy, cron and fixed-rate cadence evidence,
   list/describe/pause/resume/delete controls, the documented missed-fire
   policy, restart survival, CLI/Python/PHP client surfaces, cross-language
@@ -568,9 +580,10 @@ category emits a warning and does not block.
   result per required scenario, so Python-smoke evidence can pass only the
   Python SDK and invalid-cron cells while cadence, restart, CLI, PHP, and
   cross-language gaps remain linked to focused findings.
-- Child-workflow runtime contract: `GET /api/cluster/info` re-exports
+- Child-workflow runtime contract: PHP Server 2.x published
   `child_workflow_runtime_contract`, schema
-  `durable-workflow.v2.child-workflow-runtime.contract`. It names the
+  `durable-workflow.v2.child-workflow-runtime.contract`, from `GET /api/cluster/info`;
+  the native Server doesn't. It names the
   required published-artifact install policy, PHP/Python parent-child
   matrix, typed child failure propagation, parent and direct child
   cancellation evidence, replay across parent-worker restart, N=5
@@ -589,9 +602,10 @@ category emits a warning and does not block.
   remains non-passing; every declared outcome alias (`outcome`, `status`,
   `verdict`) and the evaluated gate status must agree before rollup can
   count the evidence as passing.
-- Saga runtime contract: `GET /api/cluster/info` re-exports
+- Saga runtime contract: PHP Server 2.x published
   `saga_runtime_contract`, schema
-  `durable-workflow.v2.saga-runtime.contract`. It names the required
+  `durable-workflow.v2.saga-runtime.contract`, from `GET /api/cluster/info`;
+  the native Server doesn't. It names the required
   published-artifact install policy, the source-free host runner script,
   PHP/Python workflow and activity matrices, reverse compensation order,
   early-failure, retry idempotence, compensation failure visibility,
@@ -601,9 +615,10 @@ category emits a warning and does not block.
   subset, missing Waterline selected-run/list visibility evidence, or any non-pass scenario
   without a root-cause finding is non-passing and cannot be counted as
   saga product evidence.
-- Skew-refusal matrix contract: `GET /api/cluster/info` re-exports
+- Skew-refusal matrix contract: PHP Server 2.x published
   `skew_refusal_matrix_contract`, schema
-  `durable-workflow.v2.skew-refusal-matrix.contract`. It names the
+  `durable-workflow.v2.skew-refusal-matrix.contract`, from `GET /api/cluster/info`;
+  the native Server doesn't. It names the
   published-artifact install policy, required CLI, Python SDK, PHP worker,
   and Waterline surfaces, compatible/backward-skew/forward-skew/outside-window
   pairing classes, workflow, worker, schedule, cluster-info, and Waterline
@@ -622,9 +637,10 @@ category emits a warning and does not block.
   published artifacts; uncovered cells must be recorded as `not_covered` with
   `conformance_runner_coverage_gap` findings owned by the conformance harness,
   while `register_and_drop` and `stale_render` route as blocking product gaps.
-- Worker-versioning runtime contract: `GET /api/cluster/info` re-exports
+- Worker-versioning runtime contract: PHP Server 2.x published
   `worker_versioning_runtime_contract`, schema
-  `durable-workflow.v2.worker-versioning-runtime.contract`. It names the
+  `durable-workflow.v2.worker-versioning-runtime.contract`, from `GET /api/cluster/info`;
+  the native Server doesn't. It names the
   required published-artifact install policy, PHP/Python worker matrix,
   CLI/Python/PHP/Waterline operator surfaces, pin-on-start evidence,
   compatible replay after cache eviction or restart, new-start promotion,
@@ -643,9 +659,10 @@ category emits a warning and does not block.
   published-worker evidence shard is supplied, the handoff attempts to install
   the published PyPI Python SDK and Packagist PHP SDK and generate
   Python replay/cache/adversarial plus PHP/Python cross-language shards itself.
-- Migration runtime contract: `GET /api/cluster/info` re-exports
+- Migration runtime contract: PHP Server 2.x published
   `migration_runtime_contract`, schema
-  `durable-workflow.v2.migration-runtime.contract`, contract version 2. It
+  `durable-workflow.v2.migration-runtime.contract`, contract version 2, from `GET /api/cluster/info`;
+  the native Server doesn't. It
   requires each run to inventory the selected v1 artifact's
   `source_capabilities` before continuity is evaluated. Completed histories,
   in-flight workflows, retrying activities, and durable queue state are
@@ -714,12 +731,12 @@ category emits a warning and does not block.
   visibility, explicit Nexus crossing, reserved-name refusal, and
   search-attribute schema and value query isolation. A namespace smoke
   that omits those cells is nonconforming.
-- Nexus contract: `GET /api/cluster/info` re-exports `nexus_contract`,
-  schema `durable-workflow.v2.nexus.contract`. It names the durable
+- Nexus contract: `GET /api/cluster/info` serves `nexus_contract`,
+  schema `durable-workflow.v2.nexus.contract`, version 2. It names the durable
   endpoint/service/operation addressing model, namespace ACL enforcement,
   retry and crash-recovery semantics, caller-history route, required Nexus
   scenarios, and the `host_runner_contract` that points at
-  `scripts/conformance/nexus-published-artifacts.sh`. The handoff requires
+  `scripts/conformance/native-sdk-published-artifacts.sh --scope nexus`. The handoff requires
   published artifacts only and records uncovered cells as focused coverage
   findings with `runnerBlocked=false` once the host reaches the handoff; a
   pass also requires concrete pinned artifact versions, complete published
@@ -731,8 +748,7 @@ category emits a warning and does not block.
 - Normative protocol spec catalog:
   <https://durable-workflow.github.io/docs/2.0/platform-protocol-specs>.
   The catalog links the server-owned OpenAPI documents for the control-plane
-  API and worker protocol, the JSON Schema for `cluster_info`, and the MCP
-  discovery/result schemas. It also names the object families each server
+  API and worker protocol and the JSON Schema for `cluster_info`. It also names the object families each server
   surface governs and the schema/version authority for those families.
   Server route docs are explanatory; the catalog is the machine-readable
   authority for SDKs and validation tooling.

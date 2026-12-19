@@ -462,8 +462,10 @@ SDKs implementing Nexus calls and Nexus services MUST:
 ## Cross-references
 
 - Underlying execution contract:
-  `durable-workflow.v2.service-execution.contract`, exported from
-  `GET /api/cluster/info` at `service_execution_contract`.
+  `durable-workflow.v2.service-execution.contract`, named by
+  `nexus_contract.underlying_execution_contract`. PHP Server 2.x also
+  exported it from `GET /api/cluster/info` at `service_execution_contract`;
+  the native Server doesn't.
 - Cross-namespace service-call lifecycle and outcome contract:
   `docs/architecture/workflow-service-calls-architecture.md` in the
   workflow runtime.

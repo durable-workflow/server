@@ -4,9 +4,12 @@ The external task input envelope is the carrier-neutral JSON shape for one
 leased external task. It is not tied to CLI stdin, HTTP request bodies, or one
 runtime language.
 
-The authoritative machine-readable contract is published from
+PHP Server 2.x published the machine-readable contract from
 `GET /api/cluster/info` at
-`worker_protocol.external_task_input_contract`:
+`worker_protocol.external_task_input_contract`. The native Server doesn't: its
+`worker_protocol` holds only `version`, `server_capabilities` and
+`negotiation` (see the external-execution note in `docs/server-reference.md`).
+The contract has:
 
 - `schema: durable-workflow.v2.external-task-input.contract`
 - `version: 1`

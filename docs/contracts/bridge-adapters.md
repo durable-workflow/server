@@ -5,8 +5,9 @@ authenticated integration event into a workflow start, signal, update, or
 bounded external-task handoff. They do not replay workflows, interpret event
 history, or own workflow state transitions.
 
-The authoritative machine-readable contract is published from
-`GET /api/cluster/info` at `bridge_adapter_outcome_contract`:
+PHP Server 2.x published the machine-readable contract from
+`GET /api/cluster/info` at `bridge_adapter_outcome_contract`. The native Server doesn't publish it, and
+reports `capabilities.bridge_adapter_outcome_contract` as `false`. The contract has:
 
 - `schema: durable-workflow.v2.bridge-adapter-outcome.contract`
 - `version: 1`

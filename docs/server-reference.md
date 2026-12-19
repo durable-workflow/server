@@ -718,8 +718,8 @@ gets the 422.
 ## API Overview
 
 ### System
-- `GET /api/health` — Health check plus a machine-readable topology summary for the current node
-- `GET /api/ready` — Bounded readiness check for migrations, configured queue storage, default namespace, cache, auth config, fail-closed backend/fleet admission, and the current node topology summary
+- `GET /api/health` — Health check: `status` and the database check
+- `GET /api/ready` — Bounded readiness check: database schema (with its TLS guarantees), storage admission when enabled, and build qualification
 - `GET /api/cluster/info` — Bounded server compatibility and capability discovery used by SDK and CLI preflight
 - `GET /api/system/health` — Full rollout-safety health snapshot for the requested namespace, including check status, categories, routing-drain state, operator metrics, and structural limits
 - `GET /api/system/metrics` — Server metrics including bounded stuck workflow-task diagnostics
@@ -1843,42 +1843,14 @@ Server-owned cache keys and metric label sets are governed by the bounded-growth
 policy in `config/dw-bounded-growth.php`; the human-readable inventory lives in
 `docs/bounded-growth.md`.
 
-Default cluster discovery publishes the full bounded `topology` manifest. It
-freezes the server's role vocabulary (`api_ingress`, `control_plane`, `matching`,
-`history_projection`, `scheduler`, `execution_plane`), the roles currently
-hosted by this node's configured process class, and the current execution
-mode, `remote_worker_protocol`. Set
-`DW_SERVER_TOPOLOGY_SHAPE` and `DW_SERVER_PROCESS_CLASS` when a deployment
-splits control-plane, scheduler, matching, or execution work away from the
-default `server_http_node` so discovery reports the live node identity instead
-of a generic HTTP shape. The published Compose artifacts set these per service
-for the supported `server`, `worker`, and `scheduler` nodes, so `GET /api/cluster/info`
-and local diagnostics report the same node class the operator actually
-deployed. `topology.matching_role` adds the live matching-role
-deployment knobs for that node: `queue_wake_enabled`, the matching-role
-`shape` (`in_worker` or `dedicated`), who owns the broad-poll wake
-(`worker_loop` or `dedicated_repair_pass`), the active `task_dispatch_mode`
-(`poll` or `queue`), the frozen `partition_primitives`
-(`connection`, `queue`, `compatibility`, `namespace`), and the durable
-`backpressure_model` (`lease_ownership`). The same manifest now also publishes
-`role_catalog` for the current node, the supported process-class assignments
-for each topology, the durable-write authority boundary for every role, the
-surface-by-surface authority map for durable tables, the expected degraded
-behavior for each role failure domain, the scaling axis for each role, and the
-incremental migration steps from today's standalone shape to the split
-control/execution topology.
-
-Authenticated API routes now also fail closed against that advertised process
-class. Nodes that do not host the server's current HTTP control surface return
-`503` with `reason: "topology_role_unavailable"` on role-gated routes instead
-of pretending to be interchangeable HTTP peers. `GET /api/cluster/info`,
-`/api/health`, and `/api/ready` stay available for discovery and liveness even
-on scheduler-only, execution-only, or matching-only nodes. The unauthenticated
-health and readiness probes publish the current node's topology summary
-(`schema`, `version`, `current_shape`, `current_process_class`,
-`current_roles`, `execution_mode`, and `matching_role`) so operators can
-identify split-role nodes without authenticating into the broader
-`/api/cluster/info` manifest.
+Native runs only as a standalone HTTP server process, so cluster discovery
+publishes no `topology` manifest; `native_unqualified.topology` says so.
+`DW_SERVER_TOPOLOGY_SHAPE=embedded` or `split_control_execution`, and
+`DW_SERVER_PROCESS_CLASS=scheduler_node` or `worker_node`, refuse startup (see
+the configuration audit table below). PHP Server 2.x published a `topology`
+manifest with a role vocabulary, process-class assignments and a matching-role
+block, gated routes with `topology_role_unavailable`, and added a topology
+summary to `/api/health` and `/api/ready`. The native Server has none of these.
 
 Those runtime-serving write and poll routes also fail closed on bootstrap
 blockers. If database connectivity or workflow-table migrations are not ready,
@@ -1898,8 +1870,7 @@ Default cluster discovery, liveness, readiness, and runtime bootstrap admission
 never build this full snapshot. Their database and CPU work stays fixed as
 workflow history and ready-task cardinality grow. Default discovery retains the
 compatibility, capability, control-plane, worker-protocol, auth-composition,
-limits, static contract manifests, and full topology fields required by public
-SDK and CLI preflight. Use
+limits, and static contract manifests required by public SDK and CLI preflight. Use
 `GET /api/system/health` or `GET /api/system/operator-metrics` when detailed
 backlog, projection, history, command-contract, and fleet diagnostics are
 required.

@@ -14,10 +14,11 @@ the next offset it expects.
 
 This document is the authoritative description of the wire surface,
 lifecycle, ordering / durability guarantees, and backpressure
-semantics. The machine-readable mirror is published from
-`GET /api/cluster/info` at `workflow_streams_contract`. Removing
-routes, lifecycle states, or response fields is a breaking change
-and requires a `version` bump in `App\Support\WorkflowStreamsContract`.
+semantics. PHP Server 2.x also published a machine-readable mirror
+from `GET /api/cluster/info` at `workflow_streams_contract`; the native
+Server advertises the `workflow_streams` capability flag and publishes no
+such manifest. Removing routes, lifecycle states, or response fields is a
+breaking change and requires a new contract `version`.
 
 - Schema: `durable-workflow.v2.workflow-streams.contract`
 - Version: `1`
