@@ -1117,7 +1117,7 @@ async fn timer_winner_and_pending_activity_survive_original_task_repair_and_rest
                 "POST",
                 "/api/worker/register",
                 activity_worker.clone(),
-                "invalid workflow command contracts vector, with PHP's empty-array fingerprints"
+                "invalid workflow command contracts vector"
             )
             .await
             .0,
@@ -1126,8 +1126,7 @@ async fn timer_winner_and_pending_activity_survive_original_task_repair_and_rest
     }
     activity_worker["workflow_command_contracts"] = json!([]);
     assert_eq!(
-        request_refused(&app, "POST", "/api/worker/register", activity_worker,
-            "PHP's empty-array encoding of workflow_definition_fingerprints, accepted for compatibility")
+        request(&app, "POST", "/api/worker/register", activity_worker)
             .await
             .0,
         StatusCode::CREATED
