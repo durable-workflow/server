@@ -66,6 +66,23 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.15.0 / Server 3.68.0 (native)
+
+Chart 6.15.0 selects [native Server 3.68.0](../../../../docs/releases/3.68.0.md).
+It uses the same database schema as 3.67.0, so an upgrade from chart 6.14.x
+needs no schema step, and the chart's values are unchanged.
+
+- Service calls bound to an invocable HTTP carrier are sent to the carriers
+  listed in the file named by `DW_INVOCABLE_CARRIERS_PATH` (#1746, #1932).
+  The chart sets no carrier file. To use carriers, mount the file and its
+  secrets with `server.extraVolumes` and `server.extraVolumeMounts`, and set
+  `DW_INVOCABLE_CARRIERS_PATH` in `config.extraEnv`. Without it, behaviour
+  is unchanged.
+- Service-call request payloads stored by reference now run (#1934), and a
+  selection handle over a service call takes cooperative cancellation
+  (#1935).
+- Workflow-task claims make fewer database round trips (#1683, #1933).
+
 ### Chart 6.14.0 / Server 3.67.0 (native)
 
 Chart 6.14.0 selects [native Server 3.67.0](../../../../docs/releases/3.67.0.md).
