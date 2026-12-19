@@ -1952,6 +1952,18 @@ mod tests {
         db.remove().await;
     }
 
+    // Server #1898: the periodic service-call recovery seeks the open status,
+    // not the retained query and update calls.
+    #[tokio::test]
+    #[ignore = "requires the existing disposable postgres source suite"]
+    async fn qualification_service_call_recovery_seeks_open_calls_only() {
+        let db = Database::new().await;
+        let store = super::super::store::Store::new(PostgresStorage::open(db.options.clone()).await.unwrap().into_pool());
+        store.qualify_service_call_recovery_plan().await;
+        store.close().await;
+        db.remove().await;
+    }
+
     #[tokio::test]
     #[ignore = "requires the existing disposable postgres source suite"]
     async fn qualification_poll_query_plan_bounds() {

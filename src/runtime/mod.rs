@@ -216,6 +216,8 @@ mod poll_sweeps_tests;
 #[cfg(test)]
 mod maintenance_scan_tests;
 #[cfg(test)]
+mod service_call_recovery_tests;
+#[cfg(test)]
 mod sqlite_namespace_plan_tests;
 #[cfg(test)]
 mod mysql_candidate_tests;
