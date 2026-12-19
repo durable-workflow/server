@@ -7,8 +7,9 @@ runners depend on to make that contract first-class — independent of any
 single SDK or runtime — so promotion and rollout decisions can be tied to a
 deterministic, machine-checkable verdict.
 
-The authoritative machine-readable contract is published from
-`GET /api/cluster/info` at `replay_verification_contract`:
+PHP Server 2.x published the machine-readable contract from
+`GET /api/cluster/info` at `replay_verification_contract`. The native Server doesn't publish it, and
+reports `capabilities.replay_verification_contract` as `false`. The contract has:
 
 - `schema: durable-workflow.v2.replay-verification.contract`
 - `version: 4`

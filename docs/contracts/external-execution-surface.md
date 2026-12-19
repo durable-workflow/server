@@ -5,9 +5,12 @@ durable, bounded work that can run outside a full workflow runtime. It exists
 for operator, platform, and integration automation first. Scripted or
 agent-driven handlers can use the same surface, but they do not define it.
 
-The authoritative machine-readable contract is published from
+PHP Server 2.x published the machine-readable contract from
 `GET /api/cluster/info` at
-`worker_protocol.external_execution_surface_contract`:
+`worker_protocol.external_execution_surface_contract`. The native Server doesn't: its
+`worker_protocol` holds only `version`, `server_capabilities` and
+`negotiation` (see the external-execution note in `docs/server-reference.md`).
+The contract has:
 
 - `schema: durable-workflow.v2.external-execution-surface.contract`
 - `version: 1`

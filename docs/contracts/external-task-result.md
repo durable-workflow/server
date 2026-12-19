@@ -4,9 +4,12 @@ The external task result envelope is the carrier-neutral JSON shape for handler
 success and failure. It is not an exit-code convention, a stderr parser, or one
 runtime language's exception shape.
 
-The authoritative machine-readable contract is published from
+PHP Server 2.x published the machine-readable contract from
 `GET /api/cluster/info` at
-`worker_protocol.external_task_result_contract`:
+`worker_protocol.external_task_result_contract`. The native Server doesn't: its
+`worker_protocol` holds only `version`, `server_capabilities` and
+`negotiation` (see the external-execution note in `docs/server-reference.md`).
+The contract has:
 
 - `schema: durable-workflow.v2.external-task-result.contract`
 - `version: 1`
