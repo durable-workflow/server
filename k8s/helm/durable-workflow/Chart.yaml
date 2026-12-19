@@ -5,11 +5,11 @@ type: application
 # The chart's own semver version. Bumped on every chart release; treated as
 # independent of the server image version (appVersion). Breaking-change rules
 # for this version live in docs/UPGRADING.md alongside the chart.
-version: 6.15.0
+version: 6.16.0
 # The immutable native Durable Workflow Server this chart release packages.
 # The onboarding default in values.yaml and appVersion are generated from the
 # checked-in source release record (helm_chart.app_version).
-appVersion: "3.68.0"
+appVersion: "3.69.0"
 kubeVersion: ">=1.27.0-0"
 home: https://durable-workflow.github.io/docs/2.0/deployment
 sources:
@@ -28,10 +28,10 @@ annotations:
   # exact commit that most recently changed the packaged chart.
   org.opencontainers.image.source: https://github.com/durable-workflow/server
   dev.durable-workflow.source-revision: "unreleased"
-  dev.durable-workflow.image-reference: "docker.io/durableworkflow/server:3.68.0"
+  dev.durable-workflow.image-reference: "docker.io/durableworkflow/server:3.69.0"
   artifacthub.io/license: MIT
   artifacthub.io/category: integration-delivery
   # Free-form changelog for the current chart release shown by Artifact Hub.
   artifacthub.io/changes: |
     - kind: added
-      description: "Selects Server 3.68.0 (native): service calls can reach invocable HTTP carriers configured with DW_INVOCABLE_CARRIERS_PATH (#1746, #1932), pass request payloads stored by reference (#1934), and take cooperative cancellation through a selection handle (#1935). Workflow-task claims make fewer database round trips (#1683, #1933). Same schema as 3.67.0; values are unchanged. See docs/UPGRADING.md."
+      description: "Selects Server 3.69.0 (native): a stop acknowledgement that arrives after its workflow task ended now wakes the held cancellation-scope delivery (#1946, #1950), and a run started before its worker registered uses the bound signal contract for delivery (#1947, #1951). Cluster info lists sdk-go and the sdk-rust range >=4.10.3,<7.0.0 (#1949), and the published cluster-info schema matches the served response (#1942, #1943). Same schema as 3.68.0; values are unchanged. See docs/UPGRADING.md."

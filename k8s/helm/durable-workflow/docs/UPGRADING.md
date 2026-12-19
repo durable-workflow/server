@@ -66,6 +66,22 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.16.0 / Server 3.69.0 (native)
+
+Chart 6.16.0 selects [native Server 3.69.0](../../../../docs/releases/3.69.0.md).
+It uses the same database schema as 3.68.0, so an upgrade from chart 6.15.x
+needs no schema step, and the chart's values are unchanged.
+
+- A stop acknowledgement that arrives after the workflow task that prepared a
+  held cancellation-scope delivery has ended now creates one workflow task,
+  so the run no longer waits for an unrelated event (#1946, #1950).
+- A run started before any worker registered its workflow type now uses the
+  contract bound at registration for signal delivery, so a declared signal
+  gets its own workflow task (#1947, #1951).
+- `GET /api/cluster/info` lists sdk-go (`>=1.0.0,<2.0.0`) and advertises
+  sdk-rust as `>=4.10.3,<7.0.0` (#1949). The published cluster-info schema
+  now describes the served response (#1942, #1943).
+
 ### Chart 6.15.0 / Server 3.68.0 (native)
 
 Chart 6.15.0 selects [native Server 3.68.0](../../../../docs/releases/3.68.0.md).
