@@ -477,7 +477,7 @@ result document before tag, with the conformance level at `full` or
 | --- | --- |
 | Required claimed targets | `standalone_server`, `worker_protocol_implementation`, `repair_actionability_surface` |
 | Required suite version | The `version` of the published [`platform-conformance-contract.json`](https://durable-workflow.com/platform-conformance-contract.json) the release qualifies against, recorded as the result document's `suite_version`. The native Server does not expose a suite version from `GET /api/cluster/info` |
-| CI job | `platform-conformance` (lands when the harness reference implementation publishes; until then the server release reviewer manually verifies parity against the existing fixture-driven tests under `tests/Feature` and `tests/Unit/EnvContractTest.php`) |
+| CI job | No `platform-conformance` job runs the harness. The server release reviewer checks the native execution tests under `tests/execution/` and the published-artifact workflows (`published-native-sdk.yml`, `published-workflow-lifecycle.yml`, `published-rust-worker-versioning.yml`, `published-go-replay.yml`, `published-compose.yml`, `published-release-recovery.yml`) |
 | Block on `nonconforming` | yes |
 | Artifact attached to release | harness result document, schema `durable-workflow.v2.platform-conformance.result` |
 
