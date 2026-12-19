@@ -1300,7 +1300,7 @@ async fn embedded_workflow_history_uses_normal_compression_and_survives_cold_rep
     let task = poll(&app, "compressed-carrier", "workflow").await;
     assert_eq!(finish_task(&app, &task, json!([{"type":"schedule_activity","activity_type":"activity","arguments":envelope(Payload::Array(vec![]))}])).await.0, StatusCode::OK);
     for index in 0..55 {
-        let signal = request(&app, "POST", "/api/workflows/compressed-carrier/signal/note", json!([index])).await;
+        let signal = request(&app, "POST", "/api/workflows/compressed-carrier/signal/note", json!({"input": [index]})).await;
         assert_eq!(signal.0, StatusCode::ACCEPTED, "{}", signal.1);
     }
     assert_eq!(request(&app, "POST", "/api/worker/heartbeat", json!({"worker_id":"compressed-carrier"})).await.0, StatusCode::OK);

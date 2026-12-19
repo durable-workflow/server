@@ -95,7 +95,9 @@ async fn the_viewer_reads_and_queries_but_every_write_is_refused() {
         ("POST", "/api/worker/workflow-tasks/poll".to_owned(), json!(["worker"])),
     ];
     for (method, path, allowed) in &writes {
-        let (status, body) = call(&app, VIEWER, method, path, json!({"reason":"refused"})).await;
+        // Reads and deletes declare no body.
+        let body = if matches!(*method, "GET" | "DELETE") { Value::Null } else { json!({"reason":"refused"}) };
+        let (status, body) = call(&app, VIEWER, method, path, body).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "viewer {method} {path}: {body}");
         assert_eq!((&body["reason"], &body["role"], &body["allowed_roles"]), (&json!("forbidden"), &json!("viewer"), allowed),
             "viewer {method} {path}");

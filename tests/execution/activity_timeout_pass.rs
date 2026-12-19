@@ -42,6 +42,7 @@ async fn activity_timeout_pass_reports_each_execution_like_php() {
     for (raw, expected) in [("", StatusCode::OK), ("{", StatusCode::BAD_REQUEST)] {
         let request = Request::builder().method("POST").uri(PASS).header("authorization", "Bearer test-token")
             .header("content-type", "application/json").header("x-durable-workflow-control-plane-version", "2")
+            .header(published_schemas::UNCHECKED_REQUEST_HEADER, "malformed JSON")
             .body(Body::from(raw)).unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), expected, "{raw:?}");

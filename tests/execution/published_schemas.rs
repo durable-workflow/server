@@ -109,27 +109,11 @@ pub(crate) const ALLOWANCES: &[Allowance] = &[
     Allowance { kind: Kind::Unpublished, method: "GET", route: "/private-path", status: 0, detail: "", reason: "deliberately unrouted path; the test checks the refusal" },
     Allowance { kind: Kind::Unpublished, method: "*", route: "/waterline*", status: 0, detail: "", reason: "Waterline UI pages, assets and cookie session under its configurable mount; not part of the published HTTP protocol" },
     Allowance { kind: Kind::Unpublished, method: "GET", route: "/workflows", status: 0, detail: "", reason: "deliberately unrouted path; the test checks the refusal" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 400, detail: "", reason: "malformed-request refusals undeclared on worker-protocol and external-payload operations" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 401, detail: "", reason: "authentication refusals undeclared on worker-protocol and external-payload operations" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 403, detail: "", reason: "role and namespace refusals undeclared on worker-protocol and external-payload operations" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 404, detail: "", reason: "not-found answers undeclared on worker-protocol and external-payload operations" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 409, detail: "", reason: "conflict refusals undeclared on worker-protocol and external-payload operations" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 413, detail: "", reason: "payload-limit refusals undeclared on worker-protocol and external-payload operations" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 422, detail: "", reason: "validation refusals undeclared on worker-protocol and external-payload operations" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 424, detail: "", reason: "external storage dependency failures undeclared on worker-protocol and external-payload operations" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 429, detail: "", reason: "rate and capacity refusals undeclared on worker-protocol and external-payload operations" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 500, detail: "", reason: "internal errors undeclared on worker-protocol and external-payload operations" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 503, detail: "", reason: "storage admission and backend unavailability undeclared on worker-protocol and external-payload operations" },
     Allowance { kind: Kind::Response, method: "GET", route: "/api/external-payloads/v1/{referenceId}", status: 200, detail: "header Cache-Control: … is not \"immutable, max-age=60, private\"", reason: "triage pending: header Cache-Control: \"private, max-age=60, immutable\" is not \"immutable, max-age=60, private\"" },
     Allowance { kind: Kind::Response, method: "POST", route: "/api/worker/register", status: 201, detail: "/capability_manifest/local_activities: required, but missing", reason: "a registration requested below protocol 1.18 needs no manifest, and Native echoes the manifest it was sent; the spec describes 1.18 registrations" },
     Allowance { kind: Kind::Response, method: "POST", route: "/api/worker/register", status: 201, detail: "/capability_manifest/sticky_execution: required, but missing", reason: "a registration requested below protocol 1.18 needs no manifest, and Native echoes the manifest it was sent; the spec describes 1.18 registrations" },
     Allowance { kind: Kind::Response, method: "POST", route: "/api/worker/register", status: 201, detail: "/capability_manifest/worker_sessions: required, but missing", reason: "a registration requested below protocol 1.18 needs no manifest, and Native echoes the manifest it was sent; the spec describes 1.18 registrations" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/external-payloads/v1", status: 0, detail: "", reason: "triage pending: the request media type \"…\" is not declared" },
-    Allowance { kind: Kind::Request, method: "GET", route: "/api/runtime-credentials", status: 0, detail: "", reason: "triage pending: the operation declares no request body, but one was sent" },
-    Allowance { kind: Kind::Request, method: "DELETE", route: "/api/schedules/{scheduleId}", status: 0, detail: "", reason: "triage pending: the operation declares no request body, but one was sent" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/system/activity-timeouts/pass", status: 0, detail: "", reason: "triage pending: request : [] is not object / the request body is not JSON: EOF while parsing an object at line 1 column 1" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/system/retention/pass", status: 0, detail: "", reason: "triage pending: request : [] is not object" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/task-queues/{taskQueue}/activity-dispatch/{action}", status: 0, detail: "", reason: "triage pending: request /reason: \"rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr / request /reason: [\"…\",\"…\"] is not string or null" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/activity-tasks/poll", status: 0, detail: "", reason: "triage pending: request /task_queue: required, but missing / request /timeout_seconds: \"…\" is not integer or null / request /timeout_seconds: -1 is below 0" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/activity-tasks/{taskId}/complete", status: 0, detail: "", reason: "triage pending: request /activity_attempt_id: required, but missing / request /workflow_poll/poll_request_id: \"…\" does not match [^\u{9}-  \u{85}\u{a0}\u{1680}\u{2000}-\u{200b}\u{200e}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}] / request /workflow_poll/poll_request_id: required, but missing" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/activity-tasks/{taskId}/continuation/complete", status: 0, detail: "", reason: "triage pending: request /continuation: matches no oneOf branch (closest 0 of 2): /continuation/commands/0/ / request /continuation: matches no oneOf branch (closest 0 of 2): /continuation/version: 2  / request /continuation: matches no oneOf branch (closest 0 of 2): /continuation/version: 3 " },
@@ -137,7 +121,6 @@ pub(crate) const ALLOWANCES: &[Allowance] = &[
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/activity-tasks/{taskId}/renew-lease", status: 0, detail: "", reason: "triage pending: request /activity_attempt_id: 5 is not string / request /activity_attempt_id: required, but missing / request /lease_owner: [\"x\"] is not string" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/heartbeat", status: 0, detail: "", reason: "triage pending: request /worker_id: required, but missing" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/query-tasks/poll", status: 0, detail: "", reason: "triage pending: request /poll_request_id: 7 is not string or null / request /timeout_seconds: \"…\" is not integer or null / request /timeout_seconds: -1 is below 0" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/query-tasks/{queryTaskId}/complete", status: 0, detail: "", reason: "triage pending: the request body is not JSON: recursion limit exceeded at line 1 column 1937" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/register", status: 0, detail: "", reason: "triage pending: request /capabilities/0: {\"parallel_group_policies\":{\"supported\":true,\"version\":1,\"policie / request /capability_manifest/local_activities/extra: not allowed / request /capability_manifest/local_activities/minimum_protocol_version: \"…\" does not match" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/sessions", status: 0, detail: "", reason: "triage pending: request /lease_seconds: \"…\" is not integer / request /lease_seconds: 86401 is above 86400 / request /lease_seconds: 9223372036854776000 is above 86400" },
     Allowance { kind: Kind::Request, method: "DELETE", route: "/api/worker/sessions/{sessionId}", status: 0, detail: "", reason: "triage pending: request /registration_token: \"…\" does not match ^[a-f0-9]{32}$ / the request body is required, but none was sent" },
@@ -154,16 +137,6 @@ pub(crate) const ALLOWANCES: &[Allowance] = &[
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/{taskId}/local-activities/checkpoint", status: 0, detail: "", reason: "triage pending: request /commands/0/activity_type: required, but missing / request /commands/0/attempts: required, but missing / request /commands/0/message: required, but missing" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/{taskId}/local-activities/checkpoint-group", status: 0, detail: "", reason: "triage pending: request /checkpoint_id: required, but missing / request /commands: required, but missing / request /lease_owner: 7 is not string" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/{taskId}/local-activities/prepare", status: 0, detail: "", reason: "triage pending: request /descriptor/retry_policy/backoff_seconds: required, but missing / request /descriptor/retry_policy/mode: required, but missing / request /descriptor/type: \"…\" is not \"record_local_activity\"" },
-    Allowance { kind: Kind::Request, method: "DELETE", route: "/api/workers/{workerId}", status: 0, detail: "", reason: "triage pending: the operation declares no request body, but one was sent" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/workflows", status: 0, detail: "", reason: "triage pending: request : \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx / the request body is not JSON: EOF while parsing an object at line 1 column 1 / the request body is not JSON: control character (\\u0000-\\u001F) found while pars" },
-    Allowance { kind: Kind::Request, method: "GET", route: "/api/workflows/{workflowId}", status: 0, detail: "", reason: "triage pending: the operation declares no request body, but one was sent" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/workflows/{workflowId}/message-streams/{streamName}/messages", status: 0, detail: "", reason: "triage pending: request /message_id: \"…\" does not match ^[A-Za-z0-9._:-]{1,191}$ / request /message_id: 7 is not string / request /message_id: required, but missing" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/workflows/{workflowId}/query/{queryName}", status: 0, detail: "", reason: "triage pending: request : [] is not object" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/workflows/{workflowId}/repair", status: 0, detail: "", reason: "triage pending: request : [] is not object" },
-    Allowance { kind: Kind::Request, method: "GET", route: "/api/workflows/{workflowId}/runs/{runId}", status: 0, detail: "", reason: "triage pending: the operation declares no request body, but one was sent" },
-    Allowance { kind: Kind::Request, method: "GET", route: "/api/workflows/{workflowId}/runs/{runId}/history", status: 0, detail: "", reason: "triage pending: the operation declares no request body, but one was sent" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/workflows/{workflowId}/runs/{runId}/request-cancellation", status: 0, detail: "", reason: "triage pending: request /cleanup_timeout_seconds: -1 is below 1 / request /cleanup_timeout_seconds: 0 is below 1 / request /cleanup_timeout_seconds: 1.5 is not integer or null" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/workflows/{workflowId}/signal/{signalName}", status: 0, detail: "", reason: "triage pending: request /arguments: {\"…\":\"…\",\"…\":\"…\"} is not array / request : [0] is not object / request : [1] is not object" },
 ];
 
 pub(crate) struct Specs {
@@ -546,7 +519,7 @@ impl Specs {
         if !is_json(&media) {
             return vec![];
         }
-        let value: Value = match serde_json::from_slice(body) {
+        let value: Value = match json(body) {
             Ok(value) => value,
             Err(error) => return vec![format!("the request body is not JSON: {error}")],
         };
@@ -588,7 +561,7 @@ impl Specs {
                     "the response media type {media:?} is not declared (declared: {:?})",
                     content.keys().collect::<Vec<_>>()
                 )),
-                Some(declared) if is_json(&media) => match serde_json::from_slice::<Value>(body) {
+                Some(declared) if is_json(&media) => match json(body) {
                     Err(error) => findings.push(format!("the response body is not JSON: {error}")),
                     Ok(value) => {
                         if let Some(schema) = declared.get("schema") {
@@ -860,6 +833,16 @@ fn allowed(allowance: &Allowance, exchange: &Exchange, route: &str, kind: Kind, 
         && (allowance.status == 0 || allowance.status == exchange.status)
         && (allowance.route == "*" || allowance.route == route || path_matches(allowance.route, exchange.path))
         && detail_matches(allowance.detail, detail)
+}
+
+/// `body` as JSON at any depth, as the server reads it.
+fn json(body: &[u8]) -> Result<Value, serde_json::Error> {
+    use serde::Deserialize;
+    let mut deserializer = serde_json::Deserializer::from_slice(body);
+    deserializer.disable_recursion_limit();
+    let value = Value::deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(value)
 }
 
 /// `segment` with its `%XX` escapes decoded, as the router decodes it.

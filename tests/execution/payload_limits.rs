@@ -13,7 +13,9 @@ async fn raw(
     body: Vec<u8>,
     authorized: bool,
 ) -> (StatusCode, axum::http::HeaderMap, Value) {
-    let mut request = Request::builder().method("POST").uri(uri).header("content-length", body.len());
+    // Every caller sends a limit or media-type vector the specs refuse.
+    let mut request = Request::builder().method("POST").uri(uri).header("content-length", body.len())
+        .header(published_schemas::UNCHECKED_REQUEST_HEADER, "payload limit vector");
     if let Some(content_type) = content_type {
         request = request.header("content-type", content_type);
     }

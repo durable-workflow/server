@@ -46,7 +46,8 @@ async fn appends_to_a_projection_are_refused_before_their_body_is_read() {
     assert_eq!(status, StatusCode::OK, "{described}");
 
     for body in [json!({"message_id": "m-1", "input": ["x"]}), json!({"message_id": 7, "input": "not a list"}), json!("not an object")] {
-        let (status, refusal) = request(&app, "POST", &path, body.clone()).await;
+        // The projection refuses before reading the body, valid or not.
+        let (status, refusal) = request_refused(&app, "POST", &path, body.clone(), "body never read").await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}: {refusal}");
         assert_eq!(refusal["reason"], "v1_projection_read_only", "{refusal}");
         assert_eq!((&refusal["operation"], &refusal["run_id"], &refusal["stream_name"]),

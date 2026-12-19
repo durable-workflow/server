@@ -383,7 +383,7 @@ async fn named_namespaces_preserve_original_runs_and_global_workflow_id_reservat
             "beta",
             method,
             &uri,
-            json!({"reason":"foreign must not mutate"}),
+            if method == "GET" { Value::Null } else { json!({"reason":"foreign must not mutate"}) },
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");

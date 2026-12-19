@@ -333,7 +333,7 @@ async fn proof_declines_keep_the_ordinary_completion_in_order() {
     // A signal committed first waits for the next workflow task; its event
     // moved the history past the worker's cache.
     let signalled = seed(&app, "v2-signalled", "v2-signalled", schedule()).await;
-    let (status, sent) = request(&app, "POST", "/api/workflows/v2-signalled/signal/note", json!([1])).await;
+    let (status, sent) = request(&app, "POST", "/api/workflows/v2-signalled/signal/note", json!({"input": [1]})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{sent}");
     assert_declined(&app, &signalled, v2_body(&signalled, timer(), "v2-signalled"), "history_changed").await;
 
