@@ -120,9 +120,18 @@ pub(super) fn packet_refusal(error: super::RuntimeError) -> super::RuntimeError 
     }
 }
 
-fn oversized_response(response: Response, mut incoming: BodyDataStream) -> Response {
+async fn oversized_response(response: Response, mut incoming: BodyDataStream) -> Response {
     let (mut parts, body) = response.into_parts();
     parts.headers.insert(header::CONNECTION, axum::http::HeaderValue::from_static("close"));
+    // The capabilities layer writes slots only in an exact-sized body, and
+    // this one streams, so write the worker refusal's slots here.
+    let body = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(bytes) => match std::str::from_utf8(&bytes) {
+            Ok(text) => Body::from(super::capabilities_digest::write_all_slots(text)),
+            Err(_) => Body::from(bytes),
+        },
+        Err(_) => Body::empty(),
+    };
     let response_stream = stream::once(async move {
         let drain = async {
             let mut consumed = 0_usize;
@@ -177,7 +186,7 @@ async fn enforce_within(request: Request, next: Next, read_timeout: Duration) ->
         body
     };
     if declared.is_some_and(|declared| declared > max as u64) {
-        return oversized_response(refuse(StatusCode::PAYLOAD_TOO_LARGE, too_large()).await, incoming);
+        return oversized_response(refuse(StatusCode::PAYLOAD_TOO_LARGE, too_large()).await, incoming).await;
     }
     let mut bytes = Vec::new();
     let deadline = tokio::time::Instant::now() + read_timeout;
@@ -192,11 +201,11 @@ async fn enforce_within(request: Request, next: Next, read_timeout: Duration) ->
         };
         let Some(chunk) = next_chunk else { break };
         let Ok(chunk) = chunk else {
-            return oversized_response(refuse(StatusCode::PAYLOAD_TOO_LARGE, too_large()).await, incoming);
+            return oversized_response(refuse(StatusCode::PAYLOAD_TOO_LARGE, too_large()).await, incoming).await;
         };
         if chunk.len() > max.saturating_sub(bytes.len()) {
             drop(bytes);
-            return oversized_response(refuse(StatusCode::PAYLOAD_TOO_LARGE, too_large()).await, incoming);
+            return oversized_response(refuse(StatusCode::PAYLOAD_TOO_LARGE, too_large()).await, incoming).await;
         }
         bytes.extend_from_slice(&chunk);
     }

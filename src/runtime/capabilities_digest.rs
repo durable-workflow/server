@@ -429,7 +429,6 @@ fn write_slots(text: &str, slotted: &[(usize, usize, Advertise)], documents: &Do
 
 /// `text` with every slot written, as this layer sends an answer to a
 /// worker that did not opt in.
-#[cfg(test)]
 pub(super) fn write_all_slots(text: &str) -> String {
     let slotted = slots_in(text);
     let mut documents = Documents::default();

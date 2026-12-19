@@ -9079,6 +9079,8 @@ fn capabilities_template() -> Value {
         "update_validation_tasks": true, "synchronous_update_validation": super::update_validation::capability(),
         "workflow_updates": true, "protected_update_tasks_v1": true, "protected_signal_validation_v1": true,
         "query_tasks": true, "query_task_authority":true, "query_task_poll_request_idempotency": true,
+        // `workflow_poll_requests`: a workflow poll's request ID replays its answer, as in PHP.
+        "workflow_task_poll_request_idempotency": true,
         "claimed_task_ready_age": true, "activity_lease_renewal": true, "activity_cancellation_acknowledgement": true,
         "query_task_slot_reporting": true,
         "child_workflow_start_turn": true, "condition_wait_idempotent_reopen": true,

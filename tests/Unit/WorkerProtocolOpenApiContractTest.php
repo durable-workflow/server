@@ -781,6 +781,7 @@ class WorkerProtocolOpenApiContractTest extends TestCase
             [
                 ['$ref' => '#/components/schemas/InlineMemoEntriesPayloadEnvelope'],
                 ['$ref' => './external-payload-transport.openapi.yaml#/components/schemas/RuntimeExternalPayloadEnvelope'],
+                ['$ref' => '#/components/schemas/AvroJsonPayloadEnvelope'],
             ],
             $this->spec['components']['schemas']['MemoEntriesPayloadEnvelope']['oneOf'],
         );
@@ -836,7 +837,12 @@ class WorkerProtocolOpenApiContractTest extends TestCase
         );
 
         $capabilities = $this->spec['components']['schemas']['WorkerServerCapabilities'];
-        $this->assertContains('condition_wait_occurrence_identity', $capabilities['required']);
+        // Optional: advertised by a server that enforces both gates.
+        $this->assertNotContains('condition_wait_occurrence_identity', $capabilities['required']);
+        $this->assertSame(
+            '#/components/schemas/ConditionWaitOccurrenceIdentityCapability',
+            $capabilities['properties']['condition_wait_occurrence_identity']['$ref'],
+        );
         $conditionCapability = $this->spec['components']['schemas']['ConditionWaitOccurrenceIdentityCapability'];
         $this->assertSame('1.17', $conditionCapability['properties']['minimum_worker_protocol_version']['const']);
 
@@ -909,6 +915,8 @@ class WorkerProtocolOpenApiContractTest extends TestCase
             ['$ref' => '#/components/schemas/PollRequestTaskKindsConflict'],
             ['$ref' => '#/components/schemas/CachedPollTaskKindConflict'],
             ['$ref' => '#/components/schemas/UpdateValidationCapabilityConflict'],
+            ['$ref' => '#/components/schemas/DrainingPoll'],
+            ['$ref' => '#/components/schemas/OtherWorkflowTaskPollConflict'],
         ], $response['content']['application/json']['schema']['oneOf']);
 
         $capabilityProperties = $this->spec['components']['schemas']['UpdateValidationCapabilityConflict']['allOf'][1]['properties'];

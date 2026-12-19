@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "102"
+  version: "103"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -577,6 +577,8 @@ paths:
         "409": { $ref: "#/components/responses/WorkerRegistrationFailure" }
         "422": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/registrations/{workerId}:
     delete:
       operationId: deregisterWorker
@@ -598,6 +600,8 @@ paths:
         "403": { $ref: "#/components/responses/WorkerError" }
         "404": { $ref: "#/components/responses/WorkerError" }
         "409": { $ref: "#/components/responses/WorkerError" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/heartbeat:
     post:
       operationId: heartbeatWorker
@@ -612,6 +616,8 @@ paths:
         "200": { $ref: "#/components/responses/WorkerEnvelope" }
         "404": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/registrations/{workerId}/deregister:
     post:
       operationId: deregisterWorkerIncarnation
@@ -663,6 +669,8 @@ paths:
                   - $ref: "#/components/schemas/FencedWorkerDeregistrationUnavailable"
                   - $ref: "#/components/schemas/WorkerStorageAdmissionRefusal"
                   - $ref: "#/components/schemas/WorkerError"
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/sessions:
     post:
       operationId: createWorkerSession
@@ -679,6 +687,8 @@ paths:
         "409": { $ref: "#/components/responses/WorkerError" }
         "412": { $ref: "#/components/responses/WorkerError" }
         "422": { $ref: "#/components/responses/WorkerError" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/sessions/{sessionId}/heartbeat:
     post:
       operationId: heartbeatWorkerSession
@@ -695,6 +705,8 @@ paths:
         "200": { $ref: "#/components/responses/WorkerSessionOperation" }
         "404": { $ref: "#/components/responses/WorkerError" }
         "409": { $ref: "#/components/responses/WorkerError" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/sessions/{sessionId}:
     delete:
       operationId: closeWorkerSession
@@ -711,6 +723,8 @@ paths:
         "200": { $ref: "#/components/responses/WorkerSessionOperation" }
         "404": { $ref: "#/components/responses/WorkerError" }
         "409": { $ref: "#/components/responses/WorkerError" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/workflow-tasks/poll:
     post:
       operationId: pollWorkflowTask
@@ -740,6 +754,8 @@ paths:
         "409": { $ref: "#/components/responses/WorkflowTaskPollConflict" }
         "422": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/workflow-tasks/{taskId}/history:
     post:
       operationId: getWorkflowTaskHistoryPage
@@ -765,6 +781,8 @@ paths:
                       effective_sdk_behavior_flags: { $ref: "#/components/schemas/SdkBehaviorFlagSet" }
         "404": { $ref: "#/components/responses/WorkerError" }
         "409": { $ref: "#/components/responses/WorkerError" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/workflow-tasks/{taskId}/heartbeat:
     post:
       operationId: heartbeatWorkflowTask
@@ -786,6 +804,8 @@ paths:
         "404": { $ref: "#/components/responses/WorkerError" }
         "409": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/workflow-tasks/{taskId}/deliver-cancellation:
     post:
       operationId: deliverWorkflowCancellation
@@ -809,6 +829,8 @@ paths:
         "404": { $ref: "#/components/responses/WorkerError" }
         "409": { $ref: "#/components/responses/WorkerError" }
         "422": { $ref: "#/components/responses/WorkerError" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/workflow-tasks/{taskId}/cancellation-scopes/open:
     post:
       operationId: openWorkflowCancellationScope
@@ -837,6 +859,8 @@ paths:
         "404": { $ref: "#/components/responses/WorkerError" }
         "409": { $ref: "#/components/responses/WorkerError" }
         "422": { $ref: "#/components/responses/WorkerError" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/workflow-tasks/{taskId}/cancellation-scopes/prepare:
     post:
       operationId: prepareWorkflowCancellationScopeDelivery
@@ -867,6 +891,8 @@ paths:
         "409": { $ref: "#/components/responses/WorkerError" }
         "422": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/workflow-tasks/{taskId}/cancellation-scopes/deliver:
     post:
       operationId: deliverWorkflowCancellationScope
@@ -901,6 +927,8 @@ paths:
         "409": { $ref: "#/components/responses/WorkerError" }
         "422": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/workflow-tasks/{taskId}/cancellation-scopes/checkpoint:
     post:
       operationId: checkpointCancellationScopePrefix
@@ -933,6 +961,8 @@ paths:
         "422": { $ref: "#/components/responses/WorkerError" }
         "429": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/workflow-tasks/{taskId}/local-activities/prepare:
     post:
       operationId: prepareLocalActivity
@@ -963,6 +993,8 @@ paths:
         "422": { $ref: "#/components/responses/WorkerError" }
         "429": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/workflow-tasks/{taskId}/local-activities/checkpoint:
     post:
       operationId: checkpointLocalActivityPrefix
@@ -993,6 +1025,8 @@ paths:
         "422": { $ref: "#/components/responses/WorkerError" }
         "429": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/workflow-tasks/{taskId}/local-activities/checkpoint-group:
     post:
       operationId: checkpointLocalActivityGroup
@@ -1023,6 +1057,8 @@ paths:
         "422": { $ref: "#/components/responses/WorkerError" }
         "429": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/workflow-tasks/{taskId}/local-activities/recover:
     post:
       operationId: recoverLocalActivity
@@ -1053,6 +1089,8 @@ paths:
         "422": { $ref: "#/components/responses/WorkerError" }
         "429": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/workflow-tasks/{taskId}/local-activities/{attemptId}/control:
     post:
       operationId: controlLocalActivity
@@ -1084,6 +1122,8 @@ paths:
         "422": { $ref: "#/components/responses/WorkerError" }
         "429": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/workflow-tasks/{taskId}/local-activities/{attemptId}/heartbeat:
     post:
       operationId: heartbeatLocalActivity
@@ -1115,6 +1155,8 @@ paths:
         "422": { $ref: "#/components/responses/WorkerError" }
         "429": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/workflow-tasks/{taskId}/local-activities/{attemptId}/outcome:
     post:
       operationId: recordLocalActivityOutcome
@@ -1146,6 +1188,8 @@ paths:
         "422": { $ref: "#/components/responses/WorkerError" }
         "429": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/workflow-tasks/{taskId}/local-activities/{attemptId}/acknowledge-cancellation:
     post:
       operationId: acknowledgeLocalActivityCancellation
@@ -1177,6 +1221,8 @@ paths:
         "422": { $ref: "#/components/responses/WorkerError" }
         "429": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/workflow-tasks/{taskId}/complete:
     post:
       operationId: completeWorkflowTask
@@ -1194,6 +1240,8 @@ paths:
         "200": { $ref: "#/components/responses/WorkflowTaskCompletion" }
         "409": { $ref: "#/components/responses/WorkflowTaskCompletionFailure" }
         "422": { $ref: "#/components/responses/WorkerError" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/workflow-tasks/{taskId}/fail:
     post:
       operationId: failWorkflowTask
@@ -1222,6 +1270,8 @@ paths:
                       $ref: "#/components/schemas/SdkBehaviorFlagIncompatibilityReceipt"
         "409": { $ref: "#/components/responses/WorkerError" }
         "422": { $ref: "#/components/responses/WorkerError" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/update-validation-tasks/poll:
     post:
       operationId: pollUpdateValidationTask
@@ -1247,6 +1297,8 @@ paths:
         "429": { $ref: "#/components/responses/WorkerPollBackpressure" }
         "422": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/update-validation-tasks/{taskId}/approve:
     post:
       operationId: approveUpdateValidationTask
@@ -1264,6 +1316,8 @@ paths:
         "404": { $ref: "#/components/responses/UpdateValidationTaskCompletionFailure" }
         "409": { $ref: "#/components/responses/UpdateValidationTaskCompletionFailure" }
         "422": { $ref: "#/components/responses/WorkerError" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/update-validation-tasks/{taskId}/reject:
     post:
       operationId: rejectUpdateValidationTask
@@ -1281,6 +1335,8 @@ paths:
         "404": { $ref: "#/components/responses/UpdateValidationTaskCompletionFailure" }
         "409": { $ref: "#/components/responses/UpdateValidationTaskCompletionFailure" }
         "422": { $ref: "#/components/responses/WorkerError" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/query-tasks/poll:
     post:
       operationId: pollQueryTask
@@ -1290,7 +1346,7 @@ paths:
         required: true
         content:
           application/json:
-            schema: { $ref: "#/components/schemas/PollRequest" }
+            schema: { $ref: "#/components/schemas/QueryTaskPollRequest" }
       responses:
         "200":
           description: A query claim with immutable original timing, or no task.
@@ -1299,6 +1355,8 @@ paths:
               schema: { $ref: "#/components/schemas/QueryTaskPollResult" }
         "429": { $ref: "#/components/responses/WorkerPollBackpressure" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/query-tasks/{queryTaskId}/status:
     get:
       operationId: queryTaskStatus
@@ -1321,6 +1379,8 @@ paths:
         "404": { $ref: "#/components/responses/WorkerError" }
         "409": { $ref: "#/components/responses/WorkerError" }
         "422": { $ref: "#/components/responses/WorkerError" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/query-tasks/{queryTaskId}/complete:
     post:
       operationId: completeQueryTask
@@ -1342,6 +1402,8 @@ paths:
         "409": { $ref: "#/components/responses/WorkerError" }
         "422": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/QueryTaskOutcomeUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/query-tasks/{queryTaskId}/fail:
     post:
       operationId: failQueryTask
@@ -1361,6 +1423,8 @@ paths:
         "200": { $ref: "#/components/responses/WorkerEnvelope" }
         "409": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/QueryTaskOutcomeUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/activity-tasks/poll:
     post:
       operationId: pollActivityTask
@@ -1396,9 +1460,11 @@ paths:
                 oneOf:
                   - $ref: "#/components/schemas/ActivityTaskClaim"
                   - $ref: "#/components/schemas/EmptyPoll"
-                  - $ref: "#/components/schemas/DrainingPoll"
+        "409": { $ref: "#/components/responses/ActivityTaskPollConflict" }
         "429": { $ref: "#/components/responses/WorkerPollBackpressure" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/activity-tasks/{taskId}/admit:
     post:
       operationId: admitActivityDelivery
@@ -1426,6 +1492,8 @@ paths:
         "409": { $ref: "#/components/responses/WorkerError" }
         "422": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/activity-tasks/{taskId}/release:
     post:
       operationId: releaseActivityDelivery
@@ -1454,6 +1522,8 @@ paths:
         "409": { $ref: "#/components/responses/WorkerError" }
         "422": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/activity-tasks/{taskId}/status:
     post:
       operationId: observeActivityTask
@@ -1489,6 +1559,8 @@ paths:
         "409": { $ref: "#/components/responses/WorkerError" }
         "422": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/activity-tasks/{taskId}/acknowledge-cancellation:
     post:
       operationId: acknowledgeActivityCancellation
@@ -1526,6 +1598,8 @@ paths:
         "409": { $ref: "#/components/responses/WorkerError" }
         "422": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/activity-tasks/{taskId}/heartbeat:
     post:
       operationId: heartbeatActivityTask
@@ -1541,6 +1615,8 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/WorkerEnvelope" }
         "409": { $ref: "#/components/responses/WorkerError" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/activity-tasks/{taskId}/renew-lease:
     post:
       operationId: renewActivityTaskLease
@@ -1573,6 +1649,8 @@ paths:
         "409": { $ref: "#/components/responses/WorkerError" }
         "422": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/activity-tasks/{taskId}/complete:
     post:
       operationId: completeActivityTask
@@ -1599,6 +1677,8 @@ paths:
               schema: { $ref: "#/components/schemas/ActivityTaskCompletionResult" }
         "409": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/activity-tasks/{taskId}/continuation/history:
     post:
       operationId: readActivityContinuationHistory
@@ -1632,6 +1712,8 @@ paths:
               schema: { $ref: "#/components/schemas/ActivityContinuationHistory" }
         "404": { $ref: "#/components/responses/WorkerError" }
         "409": { $ref: "#/components/responses/WorkerError" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/activity-tasks/{taskId}/continuation/complete:
     post:
       operationId: completeActivityTaskWithContinuation
@@ -1664,6 +1746,8 @@ paths:
         "409": { $ref: "#/components/responses/WorkerError" }
         "422": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/activity-tasks/{taskId}/fail:
     post:
       operationId: failActivityTask
@@ -1681,11 +1765,157 @@ paths:
         required: true
         content:
           application/json:
-            schema: { $ref: "#/components/schemas/TaskFailureRequest" }
+            schema: { $ref: "#/components/schemas/ActivityTaskFailureRequest" }
       responses:
         "200": { $ref: "#/components/responses/WorkerEnvelope" }
         "409": { $ref: "#/components/responses/WorkerError" }
         "422": { $ref: "#/components/responses/WorkerError" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
+  /worker/workflow-tasks/offers:
+    post:
+      operationId: offerWorkflowTask
+      tags: [workflow-tasks]
+      summary: Offer a workflow task without leasing it, or accept a selected offer.
+      description: >-
+        Requires the task_delivery server capability, protocol 1.20, the
+        X-Durable-Workflow-Task-Delivery header and the current
+        registration_token. An offer observes a task without leasing or
+        reserving it; only the accepted answer to a repeat with
+        task_offer_token and timeout_seconds 0 authorizes execution. See
+        docs/contracts/task-delivery-offers.md.
+      x-durable-workflow-server-capability: task_delivery
+      parameters:
+        - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
+        - $ref: "#/components/parameters/TaskDeliveryHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TaskOfferPollRequest" }
+      responses:
+        "200":
+          description: An ordinary poll answer, or an offered task.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - { $ref: "#/components/schemas/WorkflowTaskPollResponse" }
+                  - $ref: "#/components/schemas/TaskOfferAnswer"
+        "409": { $ref: "#/components/responses/TaskOfferConflict" }
+        "429": { $ref: "#/components/responses/WorkerPollBackpressure" }
+        "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
+  /worker/activity-tasks/offers:
+    post:
+      operationId: offerActivityTask
+      tags: [activity-tasks]
+      summary: Offer a activity task without leasing it, or accept a selected offer.
+      description: >-
+        Requires the task_delivery server capability, protocol 1.20, the
+        X-Durable-Workflow-Task-Delivery header and the current
+        registration_token. An offer observes a task without leasing or
+        reserving it; only the accepted answer to a repeat with
+        task_offer_token and timeout_seconds 0 authorizes execution. See
+        docs/contracts/task-delivery-offers.md.
+      x-durable-workflow-server-capability: task_delivery
+      parameters:
+        - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
+        - $ref: "#/components/parameters/TaskDeliveryHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TaskOfferPollRequest" }
+      responses:
+        "200":
+          description: An ordinary poll answer, or an offered task.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - oneOf:
+                      - $ref: "#/components/schemas/ActivityTaskClaim"
+                      - $ref: "#/components/schemas/EmptyPoll"
+                  - $ref: "#/components/schemas/TaskOfferAnswer"
+        "409": { $ref: "#/components/responses/TaskOfferConflict" }
+        "429": { $ref: "#/components/responses/WorkerPollBackpressure" }
+        "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
+  /worker/query-tasks/offers:
+    post:
+      operationId: offerQueryTask
+      tags: [query-tasks]
+      summary: Offer a query task without leasing it, or accept a selected offer.
+      description: >-
+        Requires the task_delivery server capability, protocol 1.20, the
+        X-Durable-Workflow-Task-Delivery header and the current
+        registration_token. An offer observes a task without leasing or
+        reserving it; only the accepted answer to a repeat with
+        task_offer_token and timeout_seconds 0 authorizes execution. See
+        docs/contracts/task-delivery-offers.md.
+      x-durable-workflow-server-capability: task_delivery
+      parameters:
+        - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
+        - $ref: "#/components/parameters/TaskDeliveryHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TaskOfferPollRequest" }
+      responses:
+        "200":
+          description: An ordinary poll answer, or an offered task.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - { $ref: "#/components/schemas/QueryTaskPollResult" }
+                  - $ref: "#/components/schemas/TaskOfferAnswer"
+        "409": { $ref: "#/components/responses/TaskOfferConflict" }
+        "429": { $ref: "#/components/responses/WorkerPollBackpressure" }
+        "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
+  /worker/update-validation-tasks/offers:
+    post:
+      operationId: offerUpdateValidationTask
+      tags: [update-validation-tasks]
+      summary: Offer a update validation task without leasing it, or accept a selected offer.
+      description: >-
+        Requires the task_delivery server capability, protocol 1.20, the
+        X-Durable-Workflow-Task-Delivery header and the current
+        registration_token. An offer observes a task without leasing or
+        reserving it; only the accepted answer to a repeat with
+        task_offer_token and timeout_seconds 0 authorizes execution. See
+        docs/contracts/task-delivery-offers.md.
+      x-durable-workflow-server-capability: task_delivery
+      parameters:
+        - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
+        - $ref: "#/components/parameters/TaskDeliveryHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TaskOfferPollRequest" }
+      responses:
+        "200":
+          description: An ordinary poll answer, or an offered task.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - oneOf:
+                      - $ref: "#/components/schemas/UpdateValidationTaskClaim"
+                      - $ref: "#/components/schemas/EmptyPoll"
+                  - $ref: "#/components/schemas/TaskOfferAnswer"
+        "409": { $ref: "#/components/responses/TaskOfferConflict" }
+        "429": { $ref: "#/components/responses/WorkerPollBackpressure" }
+        "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
 components:
   securitySchemes:
     durableWorkerAuth:
@@ -1693,6 +1923,11 @@ components:
       in: header
       name: Authorization
   parameters:
+    TaskDeliveryHeader:
+      name: X-Durable-Workflow-Task-Delivery
+      in: header
+      required: true
+      schema: { type: string, const: offer-accept.v1 }
     WorkerProtocolVersionHeader:
       name: X-Durable-Workflow-Protocol-Version
       in: header
@@ -1825,7 +2060,7 @@ components:
       description: Accepted worker registration and its authoritative capabilities.
       headers:
         X-Durable-Workflow-Protocol-Version:
-          schema: { $ref: "#/components/schemas/AdvertisedWorkerProtocolVersion" }
+          schema: { $ref: "#/components/schemas/NegotiatedWorkerRegistrationProtocolVersion" }
       content:
         application/json:
           schema: { $ref: "#/components/schemas/WorkerRegistrationEnvelope" }
@@ -1871,7 +2106,7 @@ components:
               - $ref: "#/components/schemas/PortableWorkerAffinityFailure"
               - $ref: "#/components/schemas/WorkerError"
     WorkflowTaskPollConflict:
-      description: The poll request is unsupported, its idempotency identity conflicts with a previously bound task-kind set, or a cached task cannot be replayed within the requested task-kind set.
+      description: The poll request is unsupported, its idempotency identity conflicts with a previously bound task-kind set, a cached task cannot be replayed within the requested task-kind set, the worker is draining, or the worker cannot poll for another reason.
       headers:
         X-Durable-Workflow-Protocol-Version:
           schema: { $ref: "#/components/schemas/AdvertisedWorkerProtocolVersion" }
@@ -1882,6 +2117,8 @@ components:
               - $ref: "#/components/schemas/PollRequestTaskKindsConflict"
               - $ref: "#/components/schemas/CachedPollTaskKindConflict"
               - $ref: "#/components/schemas/UpdateValidationCapabilityConflict"
+              - $ref: "#/components/schemas/DrainingPoll"
+              - $ref: "#/components/schemas/OtherWorkflowTaskPollConflict"
     UpdateValidationTaskCompletion:
       description: A fenced update-validation task approval or rejection result.
       headers:
@@ -1897,7 +2134,36 @@ components:
           schema: { $ref: "#/components/schemas/AdvertisedWorkerProtocolVersion" }
       content:
         application/json:
-          schema: { $ref: "#/components/schemas/UpdateValidationTaskCompletionFailure" }
+          schema:
+            anyOf:
+              - $ref: "#/components/schemas/UpdateValidationTaskCompletionFailure"
+              - $ref: "#/components/schemas/WorkerLeaseCredentialMismatch"
+    TaskOfferConflict:
+      description: >-
+        A definitive offer refusal carries exactly task, poll_status and
+        reason, without the worker envelope; the protocol version stays in the
+        header. Any other 409 is an ordinary poll refusal in the worker
+        envelope and does not establish that no claim committed.
+      headers:
+        X-Durable-Workflow-Protocol-Version:
+          schema: { $ref: "#/components/schemas/AdvertisedWorkerProtocolVersion" }
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - $ref: "#/components/schemas/TaskOfferRefusal"
+              - $ref: "#/components/schemas/WorkerError"
+    ActivityTaskPollConflict:
+      description: A draining worker's poll, or another poll refusal in the worker error envelope.
+      headers:
+        X-Durable-Workflow-Protocol-Version:
+          schema: { $ref: "#/components/schemas/AdvertisedWorkerProtocolVersion" }
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: "#/components/schemas/DrainingPoll"
+              - $ref: "#/components/schemas/OtherActivityTaskPollConflict"
     WorkerSessionOperation:
       description: Worker-session lifecycle admission or renewal result.
       headers:
@@ -1928,6 +2194,22 @@ components:
         Request versions accepted by a server using the default advertised
         version 1.20. If deployment configuration changes the advertised
         version to 1.N, the accepted set is 1.0 through 1.N.
+    NegotiatedWorkerRegistrationProtocolVersion:
+      type: string
+      enum: ["1.20", "1.21", "1.24"]
+      description: >-
+        The version a registration answer selects, in its body and header.
+        1.24 when the registration negotiates workflow_task_turns, 1.21 when
+        it negotiates continue_as_new_target_build, and otherwise the
+        advertised version. Every other worker answer carries the advertised
+        version.
+    WorkerRegistrationProtocolEnvelope:
+      type: object
+      additionalProperties: true
+      required: [protocol_version, server_capabilities]
+      properties:
+        protocol_version: { $ref: "#/components/schemas/NegotiatedWorkerRegistrationProtocolVersion" }
+        server_capabilities: { $ref: "#/components/schemas/WorkerServerCapabilitiesOrDigest" }
     AdvertisedWorkerProtocolVersion:
       type: string
       const: "1.20"
@@ -2031,7 +2313,7 @@ components:
             retryable: { type: boolean, const: true }
     WorkerRegistrationEnvelope:
       allOf:
-        - $ref: "#/components/schemas/WorkerEnvelope"
+        - $ref: "#/components/schemas/WorkerRegistrationProtocolEnvelope"
         - type: object
           required: [worker_id, registered, namespace, task_queue, runtime, capabilities, capability_manifest, status, heartbeat_interval_seconds]
           properties:
@@ -2144,7 +2426,7 @@ components:
     WorkerServerCapabilities:
       type: object
       additionalProperties: true
-      required: [supported_workflow_task_commands, workflow_task_poll_request_idempotency, workflow_memo_updates, message_streams, typed_search_attributes, condition_wait_occurrence_identity, update_validation_tasks, synchronous_update_validation, local_activities, sticky_execution]
+      required: [supported_workflow_task_commands, workflow_task_poll_request_idempotency, workflow_memo_updates, message_streams, typed_search_attributes, update_validation_tasks, synchronous_update_validation, local_activities, sticky_execution]
       properties:
         sdk_behavior_flags_reader:
           $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration"
@@ -2402,6 +2684,10 @@ components:
           $ref: "#/components/schemas/TypedSearchAttributesCapability"
         condition_wait_occurrence_identity:
           $ref: "#/components/schemas/ConditionWaitOccurrenceIdentityCapability"
+          description: >-
+            Advertised by a server that enforces the protocol 1.17 authoring
+            and replay gates for condition_wait_occurrence_id. Native Server
+            accepts the field without advertising the gates.
         update_validation_tasks: { type: boolean, const: true }
         synchronous_update_validation:
           $ref: "#/components/schemas/SynchronousUpdateValidationCapability"
@@ -2424,7 +2710,7 @@ components:
         worker_sessions: { $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration" }
         sticky_execution: { $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration" }
         workflow_task_turns: { $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration" }
-        staged_workflow_patches: { $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration" }
+        staged_workflow_patches: { $ref: "#/components/schemas/RegisteredStagedWorkflowPatches" }
         plain_child_turn_inputs:
           $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration"
           description: Reads pending and committed terminal inputs from plain child workflows in logical workflow turns.
@@ -2434,6 +2720,20 @@ components:
         sdk_behavior_flags_reader:
           $ref: "#/components/schemas/PortableWorkerCapabilityDeclaration"
           description: Reads recorded SDK behavior flags and can release a claim whose effective flag is unsupported.
+    RegisteredStagedWorkflowPatches:
+      type: object
+      additionalProperties: false
+      required: [supported, minimum_protocol_version]
+      description: The registered staged_workflow_patches declaration, with the request's supported_patch_ids when the registration negotiated it.
+      properties:
+        supported: { type: boolean }
+        minimum_protocol_version: { type: string, pattern: "^1\\.[0-9]+$" }
+        implementation: { type: string, minLength: 1, maxLength: 255 }
+        reason: { type: string, minLength: 1, maxLength: 255 }
+        supported_patch_ids:
+          type: array
+          uniqueItems: true
+          items: { type: string, minLength: 1 }
     PortableWorkerCapabilityDeclaration:
       type: object
       additionalProperties: false
@@ -2530,7 +2830,10 @@ components:
     WorkflowMemoUpdateCapability:
       type: object
       additionalProperties: true
-      required: [supported, type, minimum_protocol_version, worker_capability, required_fields, entries, merge, history, idempotency, continue_as_new, external_payloads]
+      required: [supported, type, minimum_protocol_version, worker_capability, required_fields, entries]
+      description: >-
+        merge, history, idempotency, continue_as_new and external_payloads
+        describe the PHP server's implementation and are optional.
       properties:
         supported: { type: boolean }
         type: { type: string, const: upsert_memo }
@@ -2551,6 +2854,18 @@ components:
       oneOf:
         - $ref: "#/components/schemas/InlineMemoEntriesPayloadEnvelope"
         - $ref: "./external-payload-transport.openapi.yaml#/components/schemas/RuntimeExternalPayloadEnvelope"
+        - $ref: "#/components/schemas/AvroJsonPayloadEnvelope"
+    AvroJsonPayloadEnvelope:
+      type: object
+      additionalProperties: false
+      required: [codec, value]
+      description: >-
+        An Avro JSON Value datum, which the server converts to the binary Avro
+        envelope before validation. Accepted from a worker that presents its
+        registration_token where avro_json_workflow_task_responses is negotiated.
+      properties:
+        codec: { type: string, const: avro-json }
+        value: true
     InlineMemoEntriesPayloadEnvelope:
       type: object
       additionalProperties: false
@@ -2752,15 +3067,27 @@ components:
             outcome: { type: string, const: unknown }
             retryable: { type: boolean }
             retry_after_seconds: { type: integer, minimum: 1 }
-    PollRequest:
+    QueryTaskPollRequest:
       type: object
       additionalProperties: true
-      required: [worker_id, task_queues]
+      required: [worker_id, task_queue]
       properties:
         worker_id: { type: string, minLength: 1 }
-        task_queues: { type: array, minItems: 1, items: { type: string, minLength: 1 } }
+        task_queue: { type: string, minLength: 1 }
         build_id: { type: [string, "null"] }
-        poll_timeout_seconds: { type: integer, minimum: 0 }
+        poll_request_id:
+          type: [string, "null"]
+          minLength: 1
+          maxLength: 255
+          description: Retrying the same ID replays its answer while that answer is still deliverable.
+        timeout_seconds:
+          type: [integer, "null"]
+          minimum: 0
+          maximum: 60
+          description: Absent or null waits for the configured worker poll wait, capped by the query poll timeout.
+        registration_token:
+          type: string
+          pattern: "^[a-f0-9]{32}$"
     ActivityTaskPollRequest:
       type: object
       additionalProperties: true
@@ -2941,8 +3268,16 @@ components:
           minLength: 1
           maxLength: 255
           description: Idempotency identity bound to the normalized task_kinds set for the binding TTL.
-        timeout_seconds: { type: integer, minimum: 0, maximum: 60 }
-        history_page_size: { type: integer, minimum: 1, maximum: 1000 }
+        timeout_seconds:
+          type: [integer, "null"]
+          minimum: 0
+          maximum: 60
+          description: Absent or null waits for the configured worker poll wait.
+        history_page_size:
+          type: [integer, "null"]
+          minimum: 1
+          maximum: 1000
+          description: Absent or null returns the whole history, or a default-size page when accept_history_encoding names an encoding.
         accept_history_encoding: { type: [string, "null"], maxLength: 64 }
         task_kinds:
           type: array
@@ -2964,7 +3299,6 @@ components:
       oneOf:
         - $ref: "#/components/schemas/MultiplexedWorkflowTaskClaim"
         - $ref: "#/components/schemas/EmptyPoll"
-        - $ref: "#/components/schemas/DrainingPoll"
       x-durable-workflow-discriminator: task.task_kind
     EmptyPoll:
       allOf:
@@ -2975,22 +3309,49 @@ components:
             task: { type: "null" }
             poll_status:
               type: string
-              enum: [timeout, empty, task_queue_changed]
+              enum: [timeout, empty, task_queue_changed, stale_worker_registration]
               description: >
+                stale_worker_registration means the worker's registration is no
+                longer current; register again before polling.
                 task_queue_changed is an optional hint for workers registered
                 with cross_kind_poll_wake. It interrupts an empty wait after
                 work is published in that namespace and task queue so the worker
                 can sweep its task kinds again. It grants no task, lease or
                 acceptance authority and does not renew an existing deadline.
     DrainingPoll:
+      description: A poll from a worker whose cohort is draining, refused with 409 and no task.
       allOf:
         - $ref: "#/components/schemas/WorkerEnvelope"
         - type: object
-          required: [task, poll_status]
+          required: [task, poll_status, reason, error, worker_id, task_queue]
           properties:
             task: { type: "null" }
             poll_status: { type: string, const: draining }
+            reason: { type: string, const: worker_draining }
+            error: { type: string, minLength: 1 }
+            worker_id: { type: string, minLength: 1 }
+            task_queue: { type: string, minLength: 1 }
+            registered_build_id: { type: [string, "null"] }
+            worker_status: { type: string, const: draining }
+            drain_intent: { type: string, const: draining }
             drain_reason: { type: [string, "null"] }
+    OtherWorkflowTaskPollConflict:
+      description: >-
+        Any other workflow poll conflict, such as worker_not_registered,
+        stale_worker_registration, avro_json_strict_unavailable,
+        history_budget_unavailable or workflow_task_turns_required, in the
+        worker error envelope. Reasons with a typed shape use that shape.
+      allOf:
+        - $ref: "#/components/schemas/WorkerError"
+        - type: object
+          required: [reason]
+          properties:
+            reason: { type: string, minLength: 1 }
+          not:
+            required: [reason]
+            properties:
+              reason:
+                enum: [poll_request_task_kinds_conflict, poll_cached_task_kind_conflict, update_validation_capability_not_advertised, worker_draining]
     WorkerServerTime:
       type: string
       format: date-time
@@ -3905,6 +4266,75 @@ components:
             Required on newly recorded events. Absence identifies legacy history
             whose type identity is unknown; it does not prove a typed match.
     UpdateValidationTask:
+      description: >-
+        An update's validation, or a protected signal's validation for a
+        worker that registered protected_signal_validation_v1.
+      oneOf:
+        - $ref: "#/components/schemas/UpdateValidationUpdateTask"
+        - $ref: "#/components/schemas/ProtectedSignalValidationTask"
+    ProtectedSignalValidationTask:
+      type: object
+      additionalProperties: true
+      description: >-
+        The worker checks the signal's arguments against its registered handler
+        and the server's contract before the signal is admitted, then approves
+        or rejects the task. It names no update.
+      required:
+        - task_kind
+        - update_validation_task_id
+        - update_validation_attempt
+        - workflow_id
+        - run_id
+        - workflow_type
+        - signal_name
+        - protected_signal
+        - signal_arguments
+        - payload_codec
+        - task_queue
+        - lease_owner
+        - lease_expires_at
+      not:
+        anyOf:
+          - required: [update_id]
+          - required: [update_name]
+      properties:
+        task_kind: { type: string, const: update_validation }
+        update_validation_task_id: { type: string, minLength: 1 }
+        update_validation_attempt: { type: integer, minimum: 1 }
+        workflow_id: { type: string, minLength: 1 }
+        run_id: { type: string, minLength: 1 }
+        namespace: { type: string, minLength: 1 }
+        workflow_type: { type: string, minLength: 1 }
+        signal_name: { type: string, minLength: 1 }
+        protected_signal:
+          type: object
+          required: [contract]
+          properties:
+            contract:
+              type: object
+              required: [name, parameters]
+              properties:
+                name: { type: string, minLength: 1 }
+                parameters:
+                  type: array
+                  items:
+                    type: object
+                    required: [name, position, required, variadic, default_available, type, allows_null]
+                    properties:
+                      name: { type: string }
+                      position: { type: integer, minimum: 0 }
+                      required: { type: boolean }
+                      variadic: { type: boolean }
+                      default_available: { type: boolean }
+                      default: {}
+                      type: { type: [string, "null"] }
+                      allows_null: { type: boolean }
+        signal_arguments: { type: object, additionalProperties: true }
+        payload_codec: { type: string, enum: [avro] }
+        task_queue: { type: string, minLength: 1 }
+        lease_owner: { type: string, minLength: 1 }
+        lease_expires_at: { type: string, format: date-time }
+    UpdateValidationUpdateTask:
       type: object
       additionalProperties: true
       required:
@@ -4014,6 +4444,86 @@ components:
             - properties:
                 cached_task_kind: { type: string, minLength: 1 }
                 cached_task_kind_state: { const: unrequested_discriminator }
+    OtherActivityTaskPollConflict:
+      allOf:
+        - $ref: "#/components/schemas/WorkerError"
+        - type: object
+          required: [reason]
+          properties:
+            reason: { type: string, minLength: 1 }
+          not:
+            required: [reason]
+            properties:
+              reason: { const: worker_draining }
+    TaskOfferPollRequest:
+      type: object
+      additionalProperties: true
+      required: [worker_id, task_queue, poll_request_id, registration_token]
+      description: The ordinary poll request for the route's task kind, plus the offer members.
+      properties:
+        worker_id: { type: string, minLength: 1 }
+        task_queue: { type: string, minLength: 1 }
+        poll_request_id:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: The logical poll's identity, kept for every offer and acceptance of that poll.
+        registration_token:
+          type: string
+          pattern: "^[a-f0-9]{32}$"
+        task_offer_token:
+          type: string
+          minLength: 1
+          maxLength: 8192
+          description: The selected offer's opaque token, sent to accept it with timeout_seconds 0.
+        timeout_seconds: { type: [integer, "null"], minimum: 0, maximum: 60 }
+        task_kinds:
+          type: [array, "null"]
+          minItems: 1
+          maxItems: 2
+          uniqueItems: true
+          items: { type: string, enum: [workflow, update_validation] }
+          description: Only the workflow route offers more than its own kind.
+    TaskOfferAnswer:
+      allOf:
+        - $ref: "#/components/schemas/WorkerEnvelope"
+        - type: object
+          required: [task, poll_status, task_offer]
+          properties:
+            task: { type: "null" }
+            poll_status: { type: string, const: offered }
+            task_offer:
+              type: object
+              additionalProperties: false
+              required: [schema, task_id, task_kind, token, expires_at_ms]
+              properties:
+                schema: { type: string, const: durable-workflow.task-delivery.v1 }
+                task_id: { type: string, minLength: 1 }
+                task_kind: { type: string, enum: [workflow, activity, query, update_validation] }
+                token: { type: string, minLength: 1, maxLength: 8192 }
+                expires_at_ms: { type: integer, minimum: 1 }
+    TaskOfferRefusal:
+      type: object
+      additionalProperties: false
+      required: [task, poll_status, reason]
+      properties:
+        task: { type: "null" }
+        poll_status: { type: string }
+        reason: { type: string }
+      oneOf:
+        - properties: { poll_status: { const: task_offer_expired }, reason: { const: task_offer_expired } }
+        - properties: { poll_status: { const: task_offer_unclaimable }, reason: { const: task_offer_unclaimable } }
+        - properties: { poll_status: { const: task_offer_lease_ended }, reason: { const: task_offer_lease_ended } }
+        - properties: { poll_status: { const: task_offer_conflict }, reason: { const: task_offer_conflict } }
+        - properties: { poll_status: { const: stale_worker_registration }, reason: { const: worker_registration_lost_authority } }
+    WorkerLeaseCredentialMismatch:
+      description: A lease request without the lease owner's current registration_token, refused before any change.
+      allOf:
+        - $ref: "#/components/schemas/WorkerError"
+        - type: object
+          required: [reason]
+          properties:
+            reason: { type: string, const: lease_credential_mismatch }
     UpdateValidationCapabilityConflict:
       allOf:
         - $ref: "#/components/schemas/WorkerError"
@@ -4115,7 +4625,11 @@ components:
             update_validation_task_id: { type: string, minLength: 1 }
             update_id: { type: string, minLength: 1 }
             update_validation_attempt: { type: integer, minimum: 1 }
-            outcome: { type: string, enum: [approved, rejected, failed] }
+            outcome:
+              type: string
+              enum: [approved, rejected, failed, released]
+              description: released returns a claim the worker cannot read, such as one with reason unsupported_workflow_patch, without recording an outcome.
+            recorded: { type: boolean }
             reason: { type: [string, "null"] }
             status: { type: integer, const: 200 }
     UpdateValidationTaskCompletionFailure:
@@ -4184,13 +4698,16 @@ components:
     HistoryPageRequest:
       type: object
       additionalProperties: true
-      required: [lease_owner, workflow_task_attempt, next_history_page_token]
+      required: [lease_owner, workflow_task_attempt]
       properties:
         registration_token:
           $ref: "#/components/schemas/LeaseRegistrationToken"
         lease_owner: { type: string, minLength: 1 }
         workflow_task_attempt: { type: integer, minimum: 1 }
-        next_history_page_token: { type: string, minLength: 1 }
+        next_history_page_token:
+          type: [string, "null"]
+          minLength: 1
+          description: The token from the previous page. Absent or null reads from the first page.
         history_page_size: { type: [integer, "null"], minimum: 1 }
         accept_history_encoding: { type: [string, "null"] }
     ActivityTaskStatusRequest:
@@ -4438,6 +4955,10 @@ components:
         run_id: { type: string, minLength: 1, maxLength: 255 }
         build_id: { type: string, minLength: 1, maxLength: 255 }
         ttl_seconds: { type: integer, minimum: 1, maximum: 3600 }
+        history_last_sequence:
+          type: [integer, "null"]
+          minimum: 1
+          description: The last history sequence the worker's cache holds. Requires sticky_history_suffix; continuation_tail needs it.
         metrics:
           $ref: "#/components/schemas/StickyCacheMetrics"
     StickyCacheMetrics:
@@ -5015,7 +5536,6 @@ components:
       then:
         $ref: "#/components/schemas/SdkBehaviorFlagIncompatibilityReport"
       anyOf:
-        - $ref: "#/components/schemas/TaskFailureRequest"
         - $ref: "#/components/schemas/SdkBehaviorFlagIncompatibilityReport"
         - type: object
           required: [lease_owner, workflow_task_attempt, failure]
@@ -5045,15 +5565,39 @@ components:
         max_encoded_bytes: { type: integer, const: 16384 }
         max_type_bytes: { type: integer, const: 128 }
         max_message_bytes: { type: integer, const: 2048 }
-    TaskFailureRequest:
+    ActivityTaskFailureRequest:
       type: object
       additionalProperties: true
-      required: [worker_id]
+      required: [activity_attempt_id, lease_owner, failure]
       properties:
         registration_token:
           $ref: "#/components/schemas/LeaseRegistrationToken"
-        worker_id: { type: string, minLength: 1 }
-        error: { type: [string, "null"] }
-        exception_type: { type: [string, "null"] }
-        message: { type: [string, "null"] }
-        non_retryable: { type: [boolean, "null"] }
+        activity_attempt_id: { type: string, minLength: 1 }
+        lease_owner: { type: string, minLength: 1 }
+        failure:
+          type: object
+          additionalProperties: true
+          required: [message]
+          properties:
+            message: { type: string, minLength: 1 }
+            type: { type: [string, "null"] }
+            class: { type: [string, "null"] }
+            code: { type: [integer, "null"] }
+            stack_trace: { type: [string, "null"] }
+            non_retryable: { type: [boolean, "null"] }
+            retryable: { type: [boolean, "null"] }
+            kind:
+              type: [string, "null"]
+              enum: [application, timeout, cancellation, malformed_output, handler_crash, decode_failure, unsupported_payload, null]
+            timeout_type:
+              type: [string, "null"]
+              enum: [schedule_to_start, start_to_close, schedule_to_close, heartbeat, deadline_exceeded, null]
+            cancelled: { type: [boolean, "null"] }
+            malformed_output: { type: [boolean, "null"] }
+            details:
+              description: A payload envelope or any JSON value.
+            diagnostics: { type: [object, array, "null"] }
+            runtime_diagnostics: { type: [object, array, "null"] }
+            causes:
+              type: array
+              description: Requires activity_failure_cause_chain. One to eight type and message records, immediate cause first.

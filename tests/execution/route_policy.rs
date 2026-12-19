@@ -422,6 +422,8 @@ async fn every_served_route_enforces_roles_across_default_and_named_namespaces()
         };
         let worker = path == "/api/worker" || path.starts_with("/api/worker/");
         let payload = path == "/api/external-payloads/v1" || path.starts_with("/api/external-payloads/v1/");
+        // PHP's `RequireRole` refuses the payload transport in its typed error.
+        let forbidden = if payload { "external_payload_unauthorized" } else { "forbidden" };
         let declared: Vec<&str> = row["roles"]
             .as_array()
             .unwrap()
@@ -466,7 +468,7 @@ async fn every_served_route_enforces_roles_across_default_and_named_namespaces()
                     assert_ne!(status, StatusCode::UNAUTHORIZED, "admitted {role} {method} {path} ({namespace}): {reply}");
                     assert_ne!(
                         (status, reply["reason"].as_str()),
-                        (StatusCode::FORBIDDEN, Some("forbidden")),
+                        (StatusCode::FORBIDDEN, Some(forbidden)),
                         "admitted {role} {method} {path} ({namespace}): {reply}"
                     );
                     assert_ne!(
@@ -482,7 +484,7 @@ async fn every_served_route_enforces_roles_across_default_and_named_namespaces()
                 } else {
                     assert_eq!(
                         (status, reply["reason"].as_str(), reply["role"].as_str()),
-                        (StatusCode::FORBIDDEN, Some("forbidden"), Some(role)),
+                        (StatusCode::FORBIDDEN, Some(forbidden), (!payload).then_some(role)),
                         "refused {role} {method} {path} ({namespace}): {reply}"
                     );
                 }
@@ -504,13 +506,13 @@ async fn every_served_route_enforces_roles_across_default_and_named_namespaces()
                 assert_ne!(own_status, StatusCode::UNAUTHORIZED, "tenant-a {role} {method} {path}: {own_reply}");
                 assert_ne!(
                     (own_status, own_reply["reason"].as_str()),
-                    (StatusCode::FORBIDDEN, Some("forbidden")),
+                    (StatusCode::FORBIDDEN, Some(forbidden)),
                     "tenant-a {role} {method} {path}: {own_reply}"
                 );
             } else {
                 assert_eq!(
                     (own_status, own_reply["reason"].as_str(), own_reply["role"].as_str()),
-                    (StatusCode::FORBIDDEN, Some("forbidden"), Some(role)),
+                    (StatusCode::FORBIDDEN, Some(forbidden), (!payload).then_some(role)),
                     "tenant-a {role} {method} {path} should be forbidden: {own_reply}"
                 );
             }
@@ -520,7 +522,7 @@ async fn every_served_route_enforces_roles_across_default_and_named_namespaces()
                 live_http(&app, method, &path, worker, Some(token), Some("default"), &[], body.clone()).await;
             assert_eq!(
                 (cross_status, cross_reply["reason"].as_str(), cross_reply["role"].as_str()),
-                (StatusCode::FORBIDDEN, Some("forbidden"), Some(role)),
+                (StatusCode::FORBIDDEN, Some(forbidden), (!payload).then_some(role)),
                 "cross-tenant tenant-a {role} -> default {method} {path}: {cross_reply}"
             );
         }
@@ -562,13 +564,13 @@ async fn every_served_route_enforces_roles_across_default_and_named_namespaces()
             if role == "worker" {
                 assert_ne!(
                     (status, reply["reason"].as_str()),
-                    (StatusCode::FORBIDDEN, Some("forbidden")),
+                    (StatusCode::FORBIDDEN, Some("external_payload_unauthorized")),
                     "payload completion worker ({namespace}): {reply}"
                 );
             } else {
                 assert_eq!(
                     (status, reply["reason"].as_str(), reply["role"].as_str()),
-                    (StatusCode::FORBIDDEN, Some("forbidden"), Some(role)),
+                    (StatusCode::FORBIDDEN, Some("external_payload_unauthorized"), None),
                     "payload completion {role} ({namespace}): {reply}"
                 );
             }
