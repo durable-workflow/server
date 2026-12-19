@@ -549,6 +549,8 @@ mod workflow_import_event_types;
 mod carried_polls;
 #[path = "execution/capabilities_digest.rs"]
 mod capabilities_digest;
+#[path = "execution/cluster_info_envelope.rs"]
+mod cluster_info_envelope;
 #[path = "execution/continuations_v1.rs"]
 mod continuations_v1;
 #[path = "execution/continuation_tail.rs"]
