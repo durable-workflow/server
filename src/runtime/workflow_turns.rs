@@ -36,12 +36,17 @@ const OUTCOME_EVENT_SQL: &str = "SELECT e.id,e.sequence,e.payload,i.turn_sequenc
     WHERE t.workflow_run_id=$1 AND t.turn_sequence=$2 AND e.event_type=$3 ORDER BY e.sequence";
 /// Whether a reader of the run's history through the cutoff must read
 /// command outcome inputs.
-const OUTCOME_TURN_INPUT_SQL: &str = "SELECT i.history_sequence FROM dw_workflow_turn_inputs i
+pub(super) const OUTCOME_TURN_INPUT_SQL: &str = "SELECT i.history_sequence FROM dw_workflow_turn_inputs i
     JOIN workflow_history_events e ON e.workflow_run_id=i.workflow_run_id AND e.sequence=i.history_sequence
     JOIN dw_workflow_turns t ON t.workflow_run_id=i.workflow_run_id AND t.turn_sequence=i.turn_sequence
     WHERE i.workflow_run_id=$1 AND i.history_sequence<=$2 AND t.history_start_sequence<=$3
     AND e.event_type IN ('ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','ExternalSignalDelivered','ExternalSignalFailed')
     LIMIT 1";
+/// The staged patch markers a reader through a cutoff must understand.
+pub(super) const STAGED_PATCH_MARKERS_SQL: &str = "SELECT change_id,version FROM dw_staged_workflow_patch_markers
+            WHERE workflow_run_id=$1 AND history_sequence<=$2";
+/// The open turn's frozen patch decisions.
+pub(super) const OPEN_TURN_PATCH_STATES_SQL: &str = "SELECT staged_patch_states FROM dw_workflow_turns WHERE workflow_run_id=$1 AND open_guard=1";
 pub(super) const PATCH_CAPABILITY: &str = "staged_workflow_patches";
 pub(super) const UNSUPPORTED_PATCH: &str = "unsupported_workflow_patch";
 const PATCH_CLAIM_INCARNATION: &str = "_server_staged_patch_claim_incarnation";
@@ -759,8 +764,7 @@ where
     async fn staged_patch_markers_through(
         connection: &mut DB::Connection, run_id: &str, cutoff: i64,
     ) -> Result<Vec<DB::Row>> {
-        Ok(Self::query("SELECT change_id,version FROM dw_staged_workflow_patch_markers
-            WHERE workflow_run_id=$1 AND history_sequence<=$2")
+        Ok(Self::query(STAGED_PATCH_MARKERS_SQL)
             .bind(run_id).bind(cutoff).fetch_all(connection).await?)
     }
 
@@ -793,7 +797,7 @@ where
     pub(super) async fn staged_open_turn_replayable(
         connection: &mut DB::Connection, run_id: &str, manifest: &Value,
     ) -> Result<bool> {
-        let Some(row) = Self::query("SELECT staged_patch_states FROM dw_workflow_turns WHERE workflow_run_id=$1 AND open_guard=1")
+        let Some(row) = Self::query(OPEN_TURN_PATCH_STATES_SQL)
             .bind(run_id).fetch_optional(connection).await?
         else {
             return Ok(true);

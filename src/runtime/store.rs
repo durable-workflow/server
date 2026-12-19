@@ -4017,6 +4017,8 @@ where
         if !open && kind != "activity" {
             return Ok(None);
         }
+        // Server #1683: the census already answered the local policy probe.
+        let mut local_policies_censused = false;
         if kind == "workflow" {
             use super::workflow_turns;
 
@@ -4029,16 +4031,45 @@ where
             } else {
                 Value::Null
             };
+            let capabilities = DB::optional_document_row(worker, "capabilities")?;
+            let last_sequence = DB::number(run, "last_history_sequence")?;
+            // Server #1683: the probes below that this worker and task need,
+            // decided without a read. Two or more are answered by one census
+            // statement in this transaction instead of one round trip each.
+            let needed = [
+                negotiates && !workflow_turns::supported(&manifest),
+                !workflow_turns::child_inputs_supported(&manifest)
+                    && task_payload.get(workflow_turns::CHILD_RESUME_EVENT).is_none(),
+                self.workflow_turn_mode.records() && !workflow_turns::outcome_inputs_supported(&manifest),
+                !workflow_turns::group_inputs_supported(&manifest) && !workflow_turns::has_group_wake_inputs(task_payload),
+                !super::failure_causes::declares_reader(&capabilities),
+                self.workflow_turn_mode.reads_sdk_behavior_flags() && !activation_free,
+                negotiates,
+                negotiates,
+                !super::prepared_local_attempts::serves_local_policies(
+                    capabilities.as_ref().unwrap_or(&Value::Null), protocol_version),
+            ].into_iter().filter(|needed| *needed).count();
+            let census = if needed >= 2 {
+                Some(Self::replay_census(connection, &run_id, last_sequence).await?)
+            } else {
+                None
+            };
+            let answer = |probe: fn(&super::replay_census::ReplayCensus) -> bool| census.as_ref().map(probe);
+            local_policies_censused = census.is_some();
+            use super::replay_census::censused;
             if negotiates
                 && !workflow_turns::supported(&manifest)
-                && Self::query(DB::WORKFLOW_TURN_TRACKING_SQL)
-                    .bind(&run_id).bind(&run_id).fetch_optional(&mut *connection).await?.is_some()
+                && censused(answer(|census| census.turn_tracking), async {
+                    Ok(Self::query(DB::WORKFLOW_TURN_TRACKING_SQL)
+                        .bind(&run_id).bind(&run_id).fetch_optional(&mut *connection).await?.is_some())
+                }).await?
             {
                 return Ok(None);
             }
             if !workflow_turns::child_inputs_supported(&manifest)
                 && (task_payload.get(workflow_turns::CHILD_RESUME_EVENT).is_some()
-                    || Self::has_child_turn_input_through(connection, &run_id, DB::HISTORY_SEQUENCE_MAX).await?)
+                    || censused(answer(|census| census.child_inputs),
+                        Self::has_child_turn_input_through(connection, &run_id, DB::HISTORY_SEQUENCE_MAX)).await?)
             {
                 return Ok(None);
             }
@@ -4046,20 +4077,23 @@ where
             // expose a command outcome input.
             if self.workflow_turn_mode.records()
                 && !workflow_turns::outcome_inputs_supported(&manifest)
-                && Self::has_outcome_turn_input_through(connection, &run_id, DB::HISTORY_SEQUENCE_MAX).await?
+                && censused(answer(|census| census.outcome_inputs),
+                    Self::has_outcome_turn_input_through(connection, &run_id, DB::HISTORY_SEQUENCE_MAX)).await?
             {
                 return Ok(None);
             }
             if !workflow_turns::group_inputs_supported(&manifest)
                 && (workflow_turns::has_group_wake_inputs(task_payload)
-                    || Self::requires_group_inputs_through(connection, &run_id, DB::HISTORY_SEQUENCE_MAX).await?)
+                    || censused(answer(|census| census.group_inputs),
+                        Self::requires_group_inputs_through(connection, &run_id, DB::HISTORY_SEQUENCE_MAX)).await?)
             {
                 return Ok(None);
             }
             // Server #1477: a retained cause chain goes only to a worker
             // registered as its reader.
-            if !super::failure_causes::declares_reader(&DB::optional_document_row(worker, "capabilities")?)
-                && Self::requires_cause_reader_through(connection, &run_id, DB::number(run, "last_history_sequence")?).await?
+            if !super::failure_causes::declares_reader(&capabilities)
+                && censused(answer(|census| census.cause_chain),
+                    Self::requires_cause_reader_through(connection, &run_id, last_sequence)).await?
             {
                 return Ok(None);
             }
@@ -4067,20 +4101,34 @@ where
             // run has no activation (Server #1683).
             if self.workflow_turn_mode.reads_sdk_behavior_flags()
                 && if activation_free {
-                    Self::assert_no_activation(connection, &run_id, DB::number(run, "last_history_sequence")?).await?;
+                    Self::assert_no_activation(connection, &run_id, last_sequence).await?;
                     false
                 } else {
-                    Self::has_sdk_behavior_activation_through(connection, &run_id, DB::number(run, "last_history_sequence")?).await?
+                    censused(answer(|census| census.activation),
+                        Self::has_sdk_behavior_activation_through(connection, &run_id, last_sequence)).await?
                 }
                 && (!super::sdk_behavior_flags::reader_supported(&manifest)
                     || !self.flag_reader_may_claim(connection, task_payload, &DB::string(worker, "worker_id")?).await?)
             {
                 return Ok(None);
             }
+            // With no marker or no open turn, the replay check has nothing
+            // to compare and passes, as its own read would.
             if negotiates
-                && (!Self::staged_patches_replayable(connection, &run_id, &manifest).await?
-                    || !Self::staged_open_turn_replayable(connection, &run_id, &manifest).await?
+                && (!(census.as_ref().is_some_and(|census| !census.patch_markers)
+                        || Self::staged_patches_replayable(connection, &run_id, &manifest).await?)
+                    || !(census.as_ref().is_some_and(|census| !census.open_turn)
+                        || Self::staged_open_turn_replayable(connection, &run_id, &manifest).await?)
                     || !self.staged_patch_claim_allowed(connection, task_payload, &DB::string(worker, "worker_id")?).await?)
+            {
+                return Ok(None);
+            }
+            // `WorkflowReplayEligibility::allows`: an authored local
+            // cancellation policy needs a worker that serves it. Read below
+            // when there is no census.
+            if census.as_ref().is_some_and(|census| census.local_policies)
+                && !super::prepared_local_attempts::serves_local_policies(
+                    capabilities.as_ref().unwrap_or(&Value::Null), protocol_version)
             {
                 return Ok(None);
             }
@@ -4118,6 +4166,7 @@ where
         // `WorkflowReplayEligibility::allows`: an authored local cancellation
         // policy needs a worker that serves it.
         if kind == "workflow"
+            && !local_policies_censused
             && !Self::replays_local_policies(connection, &run_id,
                 &DB::optional_document_row(worker, "capabilities")?.unwrap_or(Value::Null), protocol_version).await?
         {

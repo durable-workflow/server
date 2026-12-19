@@ -84,6 +84,13 @@ pub(crate) enum Operation {
     Acknowledge,
 }
 
+/// `PreparedLocalActivityPolicy::canReplayRun`'s capability half: a worker
+/// that serves local policies replays any run without a read.
+pub(super) fn serves_local_policies(capabilities: &Value, protocol: &str) -> bool {
+    let has = |capability: &str| capabilities.as_array().is_some_and(|items| items.iter().any(|item| item == capability));
+    super::cooperative::supports(capabilities, protocol) && has(super::prepared_local::CAPABILITY) && has(POLICIES_CAPABILITY)
+}
+
 /// PHP's `toISOString()`: UTC, microseconds and `Z`.
 fn iso(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Micros, true)
@@ -506,8 +513,7 @@ store_methods! {
     /// activity authored a cancellation policy replays only on a worker that
     /// serves local policies.
     pub(super) async fn replays_local_policies(connection: &mut DB::Connection, run_id: &str, capabilities: &Value, protocol: &str) -> Result<bool> {
-        let has = |capability: &str| capabilities.as_array().is_some_and(|items| items.iter().any(|item| item == capability));
-        if super::cooperative::supports(capabilities, protocol) && has(super::prepared_local::CAPABILITY) && has(POLICIES_CAPABILITY) {
+        if serves_local_policies(capabilities, protocol) {
             return Ok(true);
         }
         Ok(Self::scalar(DB::LOCAL_POLICY_EXECUTIONS).bind(run_id).fetch_one(&mut *connection).await? == 0)
