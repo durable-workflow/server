@@ -4,8 +4,10 @@ use super::*;
 // server cannot load an external worker's workflow class, so a run delivers
 // a received signal its durable command contract declares even when no wait
 // for it is open. The worker gets a signal task and the signal is applied
-// without a workflow sequence. An undeclared signal, or any signal of a run
-// without a complete durable contract, waits for a wait that takes it.
+// without a workflow sequence. A run started before its worker registered
+// uses the declaration it bound at its first accepted completion (Server
+// #1947). An undeclared signal, or any signal of a run without a complete
+// durable contract, waits for a wait that takes it.
 
 fn declaring_worker(worker: &str) -> Value {
     json!({"worker_id":worker,"task_queue":"test","runtime":"php","supported_workflow_types":["echo"],
@@ -58,12 +60,50 @@ async fn a_declared_signal_without_an_open_wait_gets_its_own_task() {
     assert!(poll(&app, "declaring", "workflow").await.is_null(), "one delivery");
 }
 
+/// Server #1947: a run started before its worker registered binds that
+/// worker's declaration at its first accepted completion. A signal the bound
+/// declaration handles is delivered without an open wait, as it is to a run
+/// that captured the declaration at start.
+#[tokio::test]
+async fn a_signal_the_bound_contract_declares_gets_its_own_task() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    let started = start(&app, "bound-delivery").await;
+    assert_eq!(request(&app, "POST", "/api/worker/register", declaring_worker("declaring")).await.0, StatusCode::CREATED);
+    let task = poll(&app, "declaring", "workflow").await;
+    let (status, body) = finish_task(&app, &task, json!([{"type":"start_timer","delay_seconds":3600}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+    assert!(events(&history, "WorkflowStarted")[0]["payload"]["declared_signals"].is_null(), "{history}");
+
+    let receipt = signal(&app, "bound-delivery", "note").await;
+    let task = poll(&app, "declaring", "workflow").await;
+    assert_eq!(task["run_id"], started["run_id"], "the bound declaration's signal gets a task: {task}");
+    assert_eq!((&task["resume_source_kind"], &task["workflow_command_id"]), (&json!("workflow_signal"), &receipt["command_id"]), "{task}");
+    let (status, body) = request(&app, "POST", &format!("/api/worker/workflow-tasks/{}/fail", task["task_id"].as_str().unwrap()),
+        json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
+            "failure":{"type":"WorkflowTaskWaitingForHistory","message":"Workflow task waiting for scheduled history."}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+    let applied = events(&history, "SignalApplied");
+    assert_eq!(applied.len(), 1, "{history}");
+    assert_eq!(applied[0]["payload"]["signal_name"], "note");
+    assert!(events(&history, "TimerCancelled").is_empty(), "the timer wait stays open");
+    assert!(poll(&app, "declaring", "workflow").await.is_null(), "one delivery");
+
+    // A signal the bound declaration does not handle is still admitted, as
+    // the start captured no contract, and waits for a wait that takes it.
+    signal(&app, "bound-delivery", "other").await;
+    assert!(poll(&app, "declaring", "workflow").await.is_null(), "no task for a signal nothing can take");
+}
+
 #[tokio::test]
 async fn an_undeclared_signal_waits_for_a_wait_that_takes_it() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
-    // A run started before any worker declared a contract has no durable
-    // contract, so nothing is delivered to it without a wait either.
+    // A run started before any worker declared a contract binds the first
+    // completing worker's declaration (Server #1947). It does not handle
+    // `other`, so nothing delivers `other` without a wait either.
     start(&app, "uncontracted-delivery").await;
     assert_eq!(request(&app, "POST", "/api/worker/register", declaring_worker("declaring")).await.0, StatusCode::CREATED);
     start(&app, "undeclared-delivery").await;
@@ -71,11 +111,11 @@ async fn an_undeclared_signal_waits_for_a_wait_that_takes_it() {
         let task = poll(&app, "declaring", "workflow").await;
         assert_eq!(finish_task(&app, &task, json!([{"type":"start_timer","delay_seconds":3600}])).await.0, StatusCode::OK);
     }
-    // The durable contract makes `other` unknown, so it is refused outright;
-    // a contract-less run admits it, and both runs keep their signals received.
+    // The captured contract makes `other` unknown, so it is refused outright;
+    // a run whose start captured no contract admits it and keeps it received.
     let (status, refused) = request(&app, "POST", "/api/workflows/undeclared-delivery/signal/other", json!([])).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
-    signal(&app, "uncontracted-delivery", "note").await;
+    signal(&app, "uncontracted-delivery", "other").await;
     assert!(poll(&app, "declaring", "workflow").await.is_null(), "no task for a signal nothing can take");
     assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_signal_records WHERE status='received'").await, 1);
 }
@@ -138,7 +178,9 @@ async fn pre_registration_false_wakes_record_only_the_declared_handler() {
         assert_eq!(status, StatusCode::OK, "{result}");
         let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
         assert_eq!(events(&history, "WorkflowFailed").len(), 1, "{history}");
-        assert_eq!(events(&history, "SignalApplied").len(), 1, "{history}");
+        // The bound declaration handles `note`, so the signal is applied
+        // before the failure, as on a run that captured its contract.
+        assert_eq!(events(&history, "SignalApplied").len(), 2, "{history}");
         runtime.close().await;
         database.remove().await;
     }
