@@ -179,11 +179,12 @@ pub(super) fn discovery() -> Value {
 /// fixture records the source of each. The upper bound is the next major.
 // sdk-rust 5.0.0 and 6.0.0 changed only Rust APIs, not the wire protocol, so
 // 4.10.3 (the first release declaring native 3.x) through 6.x is qualified.
-const CLIENT_RANGES: [(&str, &str, &str); 5] = [
+const CLIENT_RANGES: [(&str, &str, &str); 6] = [
     ("go", "sdk-go", ">=1.0.0,<2.0.0"),
     ("php", "sdk-php", ">=3.8.1,<4.0.0"),
     ("python", "sdk-python", ">=2.13.0,<3.0.0"),
     ("rust", "sdk-rust", ">=4.10.3,<7.0.0"),
+    ("typescript", "sdk-typescript", ">=0.1.1,<1.0.0"),
     ("cli", "cli", ">=2.0.0,<3.0.0"),
 ];
 
@@ -208,9 +209,9 @@ pub(super) fn client_compatibility(auth_composition: &Value, request_contract: &
     let identity = |contract: &Value| json!({"schema": contract["schema"], "version": contract["version"]});
     let served = ["auth_composition.version", "control_plane.version", "control_plane.request_contract"];
     let mut clients = serde_json::Map::new();
-    // PHP's order (sdk-php, cli, sdk-python, sdk-rust), then sdk-go, which
-    // published PHP never listed.
-    for name in ["sdk-php", "cli", "sdk-python", "sdk-rust", "sdk-go"] {
+    // PHP's order (sdk-php, cli, sdk-python, sdk-rust), then sdk-go and
+    // sdk-typescript, which published PHP never listed.
+    for name in ["sdk-php", "cli", "sdk-python", "sdk-rust", "sdk-go", "sdk-typescript"] {
         let (_, _, range) = CLIENT_RANGES.iter().find(|(_, client, _)| *client == name).expect("every client has a range");
         let mut requires: Vec<&str> = served.to_vec();
         if name != "cli" {
@@ -336,13 +337,13 @@ mod tests {
         // server#1005: one source, so every client's range is the same in both.
         let compatibility = served_compatibility();
         let ranges = supported_sdk_versions();
-        for (key, client) in [("go", "sdk-go"), ("php", "sdk-php"), ("python", "sdk-python"), ("rust", "sdk-rust"), ("cli", "cli")] {
+        for (key, client) in [("go", "sdk-go"), ("php", "sdk-php"), ("python", "sdk-python"), ("rust", "sdk-rust"), ("typescript", "sdk-typescript"), ("cli", "cli")] {
             assert_eq!(compatibility["clients"][client]["supported_versions"], ranges[key], "{client}");
         }
-        assert_eq!(ranges.as_object().unwrap().len(), 5);
-        assert_eq!(compatibility["clients"].as_object().unwrap().len(), 5);
+        assert_eq!(ranges.as_object().unwrap().len(), 6);
+        assert_eq!(compatibility["clients"].as_object().unwrap().len(), 6);
         assert_eq!(ranges, json!({"go": ">=1.0.0,<2.0.0", "php": ">=3.8.1,<4.0.0", "python": ">=2.13.0,<3.0.0",
-            "rust": ">=4.10.3,<7.0.0", "cli": ">=2.0.0,<3.0.0"}));
+            "rust": ">=4.10.3,<7.0.0", "typescript": ">=0.1.1,<1.0.0", "cli": ">=2.0.0,<3.0.0"}));
     }
 
     #[test]
