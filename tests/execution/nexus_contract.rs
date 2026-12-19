@@ -376,15 +376,25 @@ async fn a_service_call_id_reattaches_the_callers_own_call_and_types_an_unknown_
 }
 
 #[tokio::test]
-async fn an_external_request_payload_fails_the_call_with_a_typed_failure() {
+async fn an_external_request_payload_the_caller_cannot_read_fails_the_call_with_a_typed_failure() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     billing_catalog(&app, &[("invoice", start_invoice(json!({})))]).await;
     register_worker(&app, "default", "caller-worker", "test", "echo", json!([])).await;
     let (caller, task) = caller(&app, "external-caller").await;
-    let reference = json!({"schema": "durable-workflow.v2.external-payload-reference.v1", "reference_id": "01JEXTERNALREFERENCE000000",
+    // A reference that is not the runtime's shape is refused like any
+    // command payload's, and nothing is written.
+    let malformed = json!({"schema": "durable-workflow.v2.external-payload-reference.v1", "reference_id": "01JEXTERNALREFERENCE000000",
         "codec": "avro", "size_bytes": 10, "sha256": "0".repeat(64)});
+    let command = call_command("invoice", "external-0", json!({"request_payload": {"codec": "avro", "external_payload": malformed}}));
+    let (status, body) = complete(&app, "default", &task, json!([command])).await;
+    assert_eq!((status, body["reason"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!("external_payload_unsupported")), "{body}");
+    assert!(service_events(&scoped_history(&app, "default", &caller["workflow_id"], &caller["run_id"]).await).is_empty());
+    // A well-formed reference the caller's namespace does not hold (Server
+    // #1746): the call fails with a typed failure, and the caller resumes.
+    let reference = json!({"schema": "durable-workflow.v2.runtime-external-payload-reference.v1",
+        "reference_id": "ep_01JABCDEFGHJKMNPQRSTVWXYZ0", "codec": "avro", "size_bytes": 10, "sha256": "0".repeat(64)});
     let command = call_command("invoice", "external-1", json!({"request_payload": {"codec": "avro", "external_payload": reference}}));
     let (status, body) = complete(&app, "default", &task, json!([command])).await;
     assert_eq!((status, body["recorded"].clone()), (StatusCode::OK, json!(true)), "{body}");
@@ -394,7 +404,7 @@ async fn an_external_request_payload_fails_the_call_with_a_typed_failure() {
     let admitted = service_events(&history);
     assert_eq!(admitted.iter().map(|event| (event["event_type"].clone(), event["payload"]["exception_type"].clone(),
         event["payload"]["outcome"].clone())).collect::<Vec<_>>(),
-        [(json!("ServiceCallFailed"), json!("external_request_payload_unsupported"), json!("handler_failed"))], "{history}");
+        [(json!("ServiceCallFailed"), json!("external_request_payload_not_found"), json!("handler_failed"))], "{history}");
     assert!(admitted[0]["payload"]["message"].as_str().is_some_and(|message| !message.is_empty()), "{history}");
     assert_eq!(rows(&database, "SELECT id,namespace FROM workflow_runs WHERE namespace='billing'").await.len(), 0);
     runtime.close().await;

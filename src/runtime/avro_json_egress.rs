@@ -627,7 +627,7 @@ mod tests {
         let result = store.complete_or_checkpoint(
             task["task_id"].as_str().unwrap(),
             json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],"commands":[command]}),
-            Arc::new(Semaphore::new(1)), BTreeMap::new(), None,
+            Arc::new(Semaphore::new(1)), Default::default(), None,
             super::super::carried_polls::Config {protocol:None,pages:Default::default(),default_wait:30},
             Default::default(), None, None,
         ).await.unwrap();

@@ -52,7 +52,7 @@ store_methods! {
             "workflow_task_attempt":task["workflow_task_attempt"],"commands":commands,
             "sticky_cache":sticky(&task, &task["history_last_sequence"]),"continuation_tail":{"version":2},
             "activity_poll":{"worker_id":workflow,"task_queue":workflow,"poll_request_id":format!("{workflow}-seed"),"timeout_seconds":0}}),
-            Arc::new(tokio::sync::Semaphore::new(1)), BTreeMap::new(), None, fixture_polling(), Default::default(), None, None).await.unwrap();
+            Arc::new(tokio::sync::Semaphore::new(1)), Default::default(), None, fixture_polling(), Default::default(), None, None).await.unwrap();
         let activity = seeded["activity_poll"]["answer"]["task"].clone();
         assert!(activity["task_id"].is_string(), "{seeded}");
         let last = Self::query("SELECT id,sequence FROM workflow_history_events WHERE workflow_run_id=$1 ORDER BY sequence DESC LIMIT 1")
@@ -79,7 +79,7 @@ store_methods! {
         let request = continuation_v2::parse(seed.body.get("continuation")).unwrap();
         let result = super::envelope(&seed.body, "result").unwrap();
         let answer = self.complete_activity_continuation_v2(&seed.task_id, seed.body, request, None, result, seed.command,
-            BTreeMap::new(), Arc::new(tokio::sync::Semaphore::new(1)), None, fixture_polling(), Default::default())
+            Default::default(), Arc::new(tokio::sync::Semaphore::new(1)), None, fixture_polling(), Default::default())
             .await.unwrap();
         assert_eq!(answer["continuation"]["outcome"], "accepted", "{answer}");
         answer

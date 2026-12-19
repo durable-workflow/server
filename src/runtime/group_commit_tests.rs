@@ -75,14 +75,14 @@ store_methods! {
     async fn run_fixture(&self, fixture: Fixture) -> super::Result<Value> {
         let codec = Arc::new(tokio::sync::Semaphore::new(1));
         match fixture {
-            Fixture::WorkflowTask { task_id, body, .. } => self.complete_or_checkpoint(&task_id, body, codec, BTreeMap::new(),
+            Fixture::WorkflowTask { task_id, body, .. } => self.complete_or_checkpoint(&task_id, body, codec, Default::default(),
                 None, fixture_polling(), Default::default(), None, None).await,
             Fixture::Activity { task_id, body } => self.complete_activity(&task_id, body, None, fixture_polling()).await,
             Fixture::V2(seed) => {
                 let request = continuation_v2::parse(seed.body.get("continuation")).unwrap();
                 let result = super::envelope(&seed.body, "result").unwrap();
                 self.complete_activity_continuation_v2(&seed.task_id, seed.body, request, None, result, seed.command,
-                    BTreeMap::new(), codec, None, fixture_polling(), Default::default()).await
+                    Default::default(), codec, None, fixture_polling(), Default::default()).await
             }
         }
     }

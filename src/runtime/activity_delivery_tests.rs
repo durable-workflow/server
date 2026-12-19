@@ -58,7 +58,7 @@ store_methods! {
         let body = json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
             "commands":[command]});
         let result = self.complete_or_checkpoint(task["task_id"].as_str().unwrap(), body,
-            Arc::new(Semaphore::new(1)), BTreeMap::new(), None, no_carried_poll(), Default::default(), None, None)
+            Arc::new(Semaphore::new(1)), Default::default(), None, no_carried_poll(), Default::default(), None, None)
             .await.unwrap_or_else(|error| panic!("workflow {name}: {error:?}"));
         assert_eq!(result["recorded"], true);
     }

@@ -1181,7 +1181,10 @@ impl Runtime {
         }
     }
     pub(super) fn in_namespace(&self, namespace: &str) -> Self {
-        if namespace == "default" {
+        // A runtime already in `namespace`. A runtime in another namespace
+        // asking for `default` (a service call's target, Server #1746) gets
+        // `default`, not itself.
+        if namespace == self.namespace() {
             return self.clone();
         }
         let storage = match &*self.storage {
@@ -1339,6 +1342,8 @@ impl Runtime {
     delegate!(create_search_attribute(body: Value) -> Result<Value>);
     delegate!(delete_search_attribute(name: &str) -> Result<Value>);
     delegate!(set_external_policy(name: &str, body: Value) -> Result<Value>);
+    delegate!(service_request_plan(caller: &super::runtime_credentials::Principal, caller_namespace: &str, target_namespace: &str,
+        names: [&str; 3], key: Option<&str>, mode_override: Option<&str>) -> Result<super::service_calls::requests::Plan>);
     delegate!(update_namespace(name: &str, body: Value) -> Result<Value>);
     delegate!(retention_plan(name: &str, request: super::retention_plan::PlanRequest) -> Result<Value>);
     delegate!(apply_retention_plan(name: &str, request: super::retention_plan::ApplyRequest) -> Result<Value>);
@@ -3047,7 +3052,11 @@ impl Runtime {
         // Resolve the resumed signal before taking the transfer slot for
         // command references. Either operation can need that same slot.
         let signal = self.resolve_task_signal(task_id, &body).await?;
-        let external = self.prepare_command_payloads(&body).await?;
+        // Service-call requests stored by reference release their transfer
+        // slot before the command references take it (Server #1746).
+        let service_requests = self.prepare_service_requests(&body, worker.as_ref()).await?;
+        let mut external = self.prepare_command_payloads(&body).await?;
+        external.service_requests = service_requests;
         let body = super::completion_rules::canonical_payloads(body)?;
         if let Some(commands) = body["commands"].as_array() {
             for (index, command) in commands
@@ -3283,7 +3292,9 @@ impl Runtime {
         }
         let commands = json!({"lease_owner": body["lease_owner"], "workflow_task_attempt": 1, "commands": continuation.commands});
         self.check_command_payloads(&commands).await?;
-        let command_external = self.prepare_command_payloads(&commands).await?;
+        let service_requests = self.prepare_service_requests(&commands, worker.as_ref()).await?;
+        let mut command_external = self.prepare_command_payloads(&commands).await?;
+        command_external.service_requests = service_requests;
         let mut commands = super::completion_rules::canonical_payloads(commands)?;
         carry_lease_credential(&body, &mut commands);
         match &*self.storage {
@@ -3310,7 +3321,9 @@ impl Runtime {
         let commands = json!({"lease_owner": body["lease_owner"], "workflow_task_attempt": 1,
             "commands": continuation.commands, "sticky_cache": continuation.sticky_cache});
         self.check_command_payloads(&commands).await?;
-        let command_external = self.prepare_command_payloads(&commands).await?;
+        let service_requests = self.prepare_service_requests(&commands, worker.as_ref()).await?;
+        let mut command_external = self.prepare_command_payloads(&commands).await?;
+        command_external.service_requests = service_requests;
         let mut commands = super::completion_rules::canonical_payloads(commands)?;
         // The nested completion returns the tail and carries only an
         // activity it created.

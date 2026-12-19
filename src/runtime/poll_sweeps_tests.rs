@@ -208,7 +208,7 @@ store_methods! {
                 "arguments":{"codec":"avro","blob":"AA=="},
                 "retry_policy":{"max_attempts":2,"backoff_seconds":[]},
                 "start_to_close_timeout":120,"schedule_to_close_timeout":600}]
-        }), Arc::new(tokio::sync::Semaphore::new(1)), BTreeMap::new(), None,
+        }), Arc::new(tokio::sync::Semaphore::new(1)), Default::default(), None,
             super::carried_polls::Config{protocol:Some("1.20"),pages:Default::default(),default_wait:30},
             Default::default(), None, None).await.unwrap();
 

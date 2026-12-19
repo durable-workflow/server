@@ -1173,6 +1173,13 @@ operation now either runs or fails as a typed failure, and never loops on a
      this.
 
    Tested on every backend in `tests/execution/nexus_contract.rs`.
+7. **Request payloads stored by reference** (done, see "Slice 7: request
+   payloads stored by reference"). Read in the caller's namespace, copied into
+   the target namespace for a started run or scheduled activity, and inline
+   for a signal, update, query or carrier, on both paths.
+
+   Tested on every backend in
+   `tests/execution/external_payloads/service_calls.rs`.
 
 ## Slice 6: the contract and the flip
 
@@ -1217,7 +1224,10 @@ sequence with that reason as `exception_type`, and resumes at once:
 | --- | --- |
 | `invocable_carrier_unavailable` | An `invocable_http` operation whose binding names no carrier the operator configured (`DW_INVOCABLE_CARRIERS_PATH`) for the target namespace. A configured carrier is sent the request (slice 4). |
 | `issued_activity_unavailable` | An `activity_execution` binding that names an `activity_execution_id` or an owning workflow, which nothing runs for a workflow caller. |
-| `external_request_payload_unsupported` | A `request_payload` stored by reference (`{codec, external_payload}`). |
+
+A `request_payload` stored by reference (`{codec, external_payload}`) failed
+with `external_request_payload_unsupported` through slice 6. Slice 7 carries
+it, and its typed failures are listed there.
 
 A boundary refusal still wins: a forbidden or throttled call fails with its
 refusal reason instead. A provider `external_storage` reference is refused
@@ -1233,12 +1243,9 @@ with `422 external_payload_unsupported`, as on every other command payload.
 | `request_payload_reference` | The call's `input_payload_reference`. |
 | `target_workflow_run_id` | Accepted. As in the engine, no handler reads it; the SDKs compare it on replay. |
 
-Not lifted: a request payload stored by reference. The engine re-stores it in
-the target namespace (`ExternalPayloads::externalizeForNamespace`). Native's
-external payload registry is per namespace, so a reference registered by the
-caller cannot be read by the target's workers, and a signal, update or query
-handler needs the bytes inline. Carrying it is a slice of its own; until then
-the call fails with `external_request_payload_unsupported`.
+Slice 6 did not lift a request payload stored by reference, because
+Native's external payload registry is per namespace. Slice 7 carries it: see
+"Slice 7: request payloads stored by reference".
 
 ### Conformance
 
@@ -1255,6 +1262,130 @@ are: one `ServiceCallStarted` and one `ServiceCallCompleted` for one call, one
 caller-history row, and exactly one service invocation, counted from the
 service workers' logs. An image that does not list the command is still
 checked for its explicit refusal.
+
+## Slice 7: request payloads stored by reference
+
+Server #1746. A `start_service_operation` whose `request_payload` is stored
+by reference (`{codec, external_payload}`), and a client `execute` whose
+`arguments` are, now run. Through slice 6 both failed with
+`external_request_payload_unsupported`.
+
+### What the engine does
+
+`DefaultServiceControlPlane::workflowCommandOptions` resolves the request
+with `ExternalPayloads::resolveStoredPayload` and hands the target its bytes,
+and the target stores them as it stores any input:
+`ExternalPayloads::externalizeForNamespace`, under the target namespace's
+policy, threshold and quota. A signal, update or query handler reads the
+values. The engine has one payload store, so the caller's reference and the
+target's are the same object store under different policies.
+
+Native's external payload registry is per namespace. A reference is read
+only in the namespace that registered it (`external_payload_for_fetch` reads
+`WHERE id AND namespace`), so a caller's reference cannot be handed to the
+target's workers. Native therefore does what the engine does in two steps it
+can keep apart: read the bytes in the caller's namespace, then store them
+again under the target namespace's policy.
+
+### Each handler kind
+
+| Handler kind | Request | Why |
+| --- | --- | --- |
+| `workflow_run` (`start_workflow`) | **Stored**: copied into the target namespace's storage when its enabled policy keeps a value of this size by reference (above its threshold, or above the inline limit); otherwise inline. The started run's arguments hold the copy. | The request becomes the run's durable input, as in `externalizeForNamespace`. |
+| `activity_execution` (a running activity) | **Stored**, as for `workflow_run`. The scheduled activity's arguments hold the copy. | The request becomes the activity's durable input. |
+| `workflow_signal` | **Inline**, within `DW_MAX_PAYLOAD_BYTES`. | The handler writes a signal record. The target's apply path already stores a large signal by reference (Server #979) under the target's own policy. |
+| `workflow_update` | **Inline**, within `DW_MAX_PAYLOAD_BYTES`. | The update's arguments are read by the target's validator and worker in the same turn. |
+| `workflow_query` | **Inline**, within `DW_MAX_PAYLOAD_BYTES`. | A query answers after commit and keeps nothing. |
+| `invocable_http` (carrier) | **Inline**: the `external-task-input` envelope's `payloads.arguments` is `{codec, blob}`. | Reading a reference would need the Server's payload route and a credential, which the slice 4 security design keeps from the carrier. No reference, storage URI or storage credential is sent. |
+
+The copy keeps the request's codec, size and SHA-256. It is registered in
+the target namespace with a fresh `ep_` id, under the target's storage
+binding and quota (`external_payload_namespace_bytes` and `_objects`), and
+starts unclaimed, with the abandoned-upload expiry. The registry is
+content-addressed per namespace, so bytes the target already holds reuse its
+registration and object.
+
+### Order of work
+
+A storage read or write cannot run inside the caller's completion
+transaction (one SQLite writer, and a snapshot holds a storage worker), so
+the request is prepared first:
+
+1. Before the completion opens its transaction, for each
+   `start_service_operation` whose request is stored by reference, the
+   envelope's shape is checked as on every command payload (a malformed
+   envelope or reference answers `422 external_payload_unsupported` and
+   nothing is written). A command with `service_call_id`, or whose key
+   already names a call, reattaches and reads nothing.
+2. The operation's handler kind is read (`service_request_plan`), and the
+   reference is read and verified in the **caller's** namespace.
+3. For a stored kind whose target keeps the value by reference, the bytes
+   are copied into the target namespace (`copy_into`). Otherwise, within the
+   inline limit, the blob is kept for the handler.
+4. In the transaction, the caller's reference is claimed with the caller's
+   history, which records it in `ServiceCallStarted`. The handler is given
+   the copy or the blob. When the call's target holds the copy (a run it
+   started new, or the activity it scheduled), the copy is claimed in the
+   same transaction and the call records `request_payload_copy`
+   (`namespace`, `reference_id`, `size_bytes`) in its server-owned
+   metadata.
+5. If the operation changed between steps 2 and 4, the completion is
+   refused with a retryable `503 external_payload_unavailable`, and the
+   retry prepares again.
+
+On the client path the request's namespace is the operation's namespace,
+as in the engine ("caller_namespace is a policy identity, not a storage
+authority"). A stored kind holds the reference itself, claimed when the
+target holds it; an inline kind takes the bytes. A reference the request's
+namespace cannot read is refused as the transport refuses any (for example
+`404 external_payload_not_found`) before anything is written.
+
+### Failures
+
+What the caller's reference cannot be read for, and what the handler cannot
+take, fails the call at admission like the slice 6 typed failures
+(`handler_failed`, one attempt), and the caller resumes at once:
+
+| Reason | When |
+| --- | --- |
+| `external_request_payload_not_found` | No such reference in the caller's namespace, or it expired. Another namespace's reference reads the same, and is not named in the message. |
+| `external_request_payload_integrity_mismatch` | The reference's codec, size or SHA-256 does not match its registration, or the stored bytes do not match it. |
+| `external_request_payload_unreadable` | The caller namespace's storage refused the read, or the binding the reference was stored under is unavailable. |
+| `external_request_payload_too_large` | An inline kind's request is above `DW_MAX_PAYLOAD_BYTES`. |
+| `external_request_payload_target_storage_unavailable` | A stored kind's request is above `DW_MAX_PAYLOAD_BYTES` and the target namespace has no enabled storage, or the target's storage refused the copy. |
+| `external_request_payload_target_quota_exceeded` | The copy would exceed the target namespace's external payload quota. |
+
+A transient storage outage (`503`) is a retryable refusal of the
+completion instead: nothing is recorded, and the retry prepares again.
+Messages never carry a storage URI.
+
+### No leak across namespaces
+
+- The caller's reference is read only with the caller's namespace. A
+  reference registered by any other namespace, the target included, is not
+  found, is not claimed, and is not named in the failure.
+- The copy is registered and readable only in the target namespace; the
+  caller's namespace cannot fetch it.
+- A copy is written only for a call that passed the caller's authority
+  checks against the target, so a caller cannot spend another namespace's
+  quota without being allowed to call it.
+
+### Replay safety
+
+- A retried completion replays its receipt and prepares nothing new. A
+  completion retried before its receipt (for example after a crash)
+  prepares again: the copy finds the first copy's registration (content
+  addressed per namespace), and the call is reused by its idempotency key,
+  so it starts nothing and copies nothing more.
+- Cold replay reads the caller's history, which holds the caller's own
+  reference. It reads no storage, so it keeps one call, one target and one
+  copy.
+- A copy no call claimed (a call refused at its boundary, a start that
+  linked an existing run, a crash before commit) expires as an abandoned
+  upload.
+
+Tested on every backend in `tests/execution/external_payloads/service_calls.rs`
+and `tests/execution/nexus_contract.rs`.
 
 ## Differences from the engine
 
@@ -1305,9 +1436,16 @@ checked for its explicit refusal.
     claim's worker, not the registration incarnation's hash.
 - **Propagated cancel.** The linked workflow's cancel and the call's update
   share one transaction. The engine commits the workflow cancel first.
-- **Typed failures** (slice 6). An invocable carrier operation, an issued
-  activity binding and a request stored by reference fail the authored call
-  at admission. The engine leaves the first two `accepted` until their
-  deadline, and re-stores the third in the target namespace.
+- **Typed failures** (slice 6). An unconfigured invocable carrier operation
+  and an issued activity binding fail the authored call at admission. The
+  engine leaves both `accepted` until their deadline.
+- **Request stored by reference** (slice 7). The engine resolves it and the
+  target re-stores it under its own policy; Native copies it into the target
+  namespace's storage for a started run or scheduled activity, and passes it
+  inline to a signal, update, query or carrier. A reference the caller's
+  namespace cannot read, or a request the target cannot take, fails the call
+  at admission with a typed failure; the engine throws from the control
+  plane. The copy is made before the caller's transaction, and one no call
+  claims expires as an abandoned upload.
 - **An unknown `service_call_id`** records `ServiceCallFailed` with
   `status: failed` on its surface. The engine's surface has no status there.

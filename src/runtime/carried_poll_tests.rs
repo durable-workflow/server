@@ -78,7 +78,7 @@ store_methods! {
             "commands":[{"type":"schedule_activity","activity_type":"carried","arguments":input()}]});
         if let Some(poll) = poll { body["activity_poll"] = poll; }
         self.complete_or_checkpoint(task["task_id"].as_str().unwrap(), body, Arc::new(Semaphore::new(1)),
-            BTreeMap::new(), None, polling(), Default::default(), None, None).await
+            Default::default(), None, polling(), Default::default(), None, None).await
     }
 
     async fn carrier_activity_state(&self, task: &Value) -> (String, i64) {
@@ -115,7 +115,7 @@ store_methods! {
         if let Some(poll) = activity { body["activity_poll"] = poll; }
         if let Some(poll) = workflow { body["workflow_poll"] = poll; }
         self.complete_or_checkpoint(task["task_id"].as_str().unwrap(), body, Arc::new(Semaphore::new(1)),
-            BTreeMap::new(), None, polling(), Default::default(), None, None).await
+            Default::default(), None, polling(), Default::default(), None, None).await
     }
 
     async fn qualify_activity_offer_session(&self) {
