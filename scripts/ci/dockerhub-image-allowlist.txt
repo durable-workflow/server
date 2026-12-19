@@ -16,13 +16,10 @@ scripts/ci/resolve-release-image-rolling-tags.sh
 scripts/ci/validate-release-image-publish.sh
 scripts/ci/verify-published-release-recovery.sh
 scripts/ci/verify-release-exact-images.sh
-scripts/ci/verify-release-protocol-catalog.sh
-scripts/ci/write-release-image-publish-evidence.sh
 # Reader-facing files users copy, and the checks that read their Docker Hub
 # defaults; CI overrides the image (DW_SERVER_IMAGE, image.registry).
 docker-compose.published.yml
 Dockerfile.deploy
-scripts/ci/check-docs-release-audit.sh
 scripts/ci/select-published-compose-image.sh
 scripts/ci/verify-native-release-dispatch.sh
 scripts/smoke-small-cluster.sh
