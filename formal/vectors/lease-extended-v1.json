@@ -1,0 +1,60 @@
+{
+  "fixture_schema": "durable-workflow.formal-lease-extended/v1",
+  "generator": "formal/Vectors.lean (lake exe vectors lease-extended)",
+  "scenarios": [
+    {"id": "cooperative-cancel-handshake-grants-abandon", "kind": "activity", "abandon": true, "steps": [
+      {"op": "register_worker", "worker": 0, "max_sessions": 2, "expect": "registered", "token": 1},
+      {"op": "offer_task", "worker": 0, "task": 0, "provisional": false, "expect": "delivered", "attempt": 1, "expect_provisional": false},
+      {"op": "request_cancel", "cleanup_timeout": 60, "expect": "accepted"},
+      {"op": "deliver_cancel", "expect": "accepted"},
+      {"op": "close_cooperatively", "expect": "accepted"},
+      {"op": "complete_task", "owner": 0, "token": 1, "attempt": 1, "expect": "accepted"}
+    ]},
+    {"id": "cleanup-deadline-sweep-denies-abandon", "kind": "activity", "abandon": true, "steps": [
+      {"op": "register_worker", "worker": 0, "max_sessions": 2, "expect": "registered", "token": 1},
+      {"op": "offer_task", "worker": 0, "task": 0, "provisional": false, "expect": "delivered", "attempt": 1, "expect_provisional": false},
+      {"op": "request_cancel", "cleanup_timeout": 10, "expect": "accepted"},
+      {"op": "advance", "seconds": 15, "expect": "accepted"},
+      {"op": "sweep", "expect": "accepted"},
+      {"op": "close_cooperatively", "expect": "refused", "model_reason": "cancel_not_delivered"},
+      {"op": "complete_task", "owner": 0, "token": 1, "attempt": 1, "expect": "refused", "model_reason": "not_leased"}
+    ]},
+    {"id": "direct-close-denies-abandon", "kind": "activity", "abandon": true, "steps": [
+      {"op": "register_worker", "worker": 0, "max_sessions": 2, "expect": "registered", "token": 1},
+      {"op": "offer_task", "worker": 0, "task": 0, "provisional": false, "expect": "delivered", "attempt": 1, "expect_provisional": false},
+      {"op": "close_direct", "expect": "accepted"},
+      {"op": "complete_task", "owner": 0, "token": 1, "attempt": 1, "expect": "refused", "model_reason": "not_leased"}
+    ]},
+    {"id": "worker-session-lifecycle-and-fencing", "kind": "activity", "abandon": false, "steps": [
+      {"op": "register_worker", "worker": 0, "max_sessions": 2, "expect": "registered", "token": 1},
+      {"op": "register_worker", "worker": 1, "max_sessions": 2, "expect": "registered", "token": 2},
+      {"op": "create_session", "worker": 0, "session": 1, "lease_seconds": 60, "ttl_seconds": 300, "expect": "session_created"},
+      {"op": "create_session", "worker": 0, "session": 1, "lease_seconds": 60, "ttl_seconds": 300, "expect": "session_reused"},
+      {"op": "create_session", "worker": 1, "session": 1, "lease_seconds": 60, "ttl_seconds": 300, "expect": "refused", "model_reason": "session_owned_by_another_worker"},
+      {"op": "heartbeat_session", "worker": 1, "session": 1, "lease_seconds": 60, "expect": "refused", "model_reason": "session_owner_mismatch"},
+      {"op": "heartbeat_session", "worker": 0, "session": 1, "lease_seconds": 60, "expect": "accepted"},
+      {"op": "create_session", "worker": 0, "session": 2, "lease_seconds": 10, "ttl_seconds": 300, "expect": "session_created"},
+      {"op": "create_session", "worker": 0, "session": 3, "lease_seconds": 60, "ttl_seconds": 300, "expect": "refused", "model_reason": "max_concurrent_worker_sessions"},
+      {"op": "advance", "seconds": 15, "expect": "accepted"},
+      {"op": "sweep", "expect": "accepted"},
+      {"op": "create_session", "worker": 1, "session": 2, "lease_seconds": 60, "ttl_seconds": 300, "expect": "session_reacquired"},
+      {"op": "close_session", "worker": 0, "session": 1, "expect": "session_closed"},
+      {"op": "close_session", "worker": 0, "session": 1, "expect": "session_already_closed"},
+      {"op": "create_session", "worker": 0, "session": 1, "lease_seconds": 60, "ttl_seconds": 300, "expect": "refused", "model_reason": "session_closed"},
+      {"op": "deregister_worker", "worker": 1, "expect": "accepted"},
+      {"op": "heartbeat_session", "worker": 1, "session": 2, "lease_seconds": 60, "expect": "refused", "model_reason": "worker_not_registered"}
+    ]},
+    {"id": "delivery-offer-admit-and-sweep-expiry", "kind": "activity", "abandon": false, "steps": [
+      {"op": "register_worker", "worker": 0, "max_sessions": 1, "expect": "registered", "token": 1},
+      {"op": "offer_task", "worker": 0, "task": 0, "provisional": true, "expect": "delivered", "attempt": 1, "expect_provisional": true},
+      {"op": "complete_task", "owner": 0, "token": 1, "attempt": 1, "expect": "refused", "model_reason": "not_leased"},
+      {"op": "admit_offer", "owner": 0, "token": 1, "attempt": 1, "expect": "accepted"},
+      {"op": "advance", "seconds": 65, "expect": "accepted"},
+      {"op": "sweep", "expect": "accepted"},
+      {"op": "complete_task", "owner": 0, "token": 1, "attempt": 1, "expect": "refused", "model_reason": "not_leased"},
+      {"op": "offer_task", "worker": 0, "task": 0, "provisional": true, "expect": "delivered", "attempt": 2, "expect_provisional": true},
+      {"op": "admit_offer", "owner": 0, "token": 1, "attempt": 2, "expect": "accepted"},
+      {"op": "complete_task", "owner": 0, "token": 1, "attempt": 2, "expect": "accepted"}
+    ]}
+  ]
+}

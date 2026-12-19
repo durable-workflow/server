@@ -1,0 +1,28 @@
+# Sample soak trace verified by `lake exe trace_check` (Server #1958).
+run	soak-fanout-1/run-1	0
+event	1	WorkflowStarted
+event	2	ActivityScheduled
+event	3	ActivityCompleted	att-1
+event	4	WorkflowCompleted
+
+run	soak-cancel-abandon-1/run-1	1
+event	1	WorkflowStarted
+event	2	ActivityScheduled
+event	3	CancellationRequested
+event	4	WorkflowCancelled
+event	5	ActivityCompleted	att-abandoned-1
+
+receipt_run	soak-inst-1
+receipt_op	signal	k1	ping	-	accepted
+receipt_op	signal	k1	ping	-	retained
+receipt_op	signal	k1	other	-	conflict
+receipt_close
+receipt_op	signal	k1	ping	-	retained
+receipt_op	signal	k2	ping	-	rejected
+
+lease_run	activity	1
+lease_op	register	0	registered
+lease_op	poll	0	0	delivered
+lease_op	close	cooperatively_cancelled	accepted
+lease_op	complete	0	1	1	accepted
+lease_op	complete	0	1	1	refused

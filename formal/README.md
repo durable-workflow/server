@@ -7,5 +7,8 @@ conformance vectors it generates. What is and is not proven:
 ```bash
 lake build                                        # checks every proof
 lake exe vectors codec > vectors/codec-value-v1.json
+lake exe vectors history > vectors/history-v1.json
+lake exe vectors lease-extended > vectors/lease-extended-v1.json
+lake exe trace_check traces/soak-sample.trace     # replays soak trace against Lean models
 python3 scripts/check_mutations.py                # verifies spec & vector mutations fail
 ```

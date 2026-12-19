@@ -113,6 +113,28 @@ jobs:
           DW_SOAK_CLEANUP_RUN: ${{ github.run_id }}-${{ github.run_attempt }}
         run: scripts/perf/run-vultr-soak-chaos.sh cleanup
 
+      - name: Replay soak transition traces through Lean trace_check
+        if: ${{ !inputs.cleanup_only }}
+        env:
+          ELAN_VERSION: v4.5.0
+          ELAN_SHA256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          traces=(build/soak-chaos/*-soak.trace)
+          if [ "${#traces[@]}" -eq 0 ]; then
+            echo "No soak trace files found under build/soak-chaos/"
+            exit 0
+          fi
+          mkdir -p formal/.lake/elan
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 5 -o formal/.lake/elan/elan.tar.gz \
+            "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${ELAN_SHA256}  formal/.lake/elan/elan.tar.gz" | sha256sum -c -
+          tar -xzf formal/.lake/elan/elan.tar.gz -C formal/.lake/elan
+          formal/.lake/elan/elan-init -y --default-toolchain none --no-modify-path
+          export PATH="$HOME/.elan/bin:$PATH"
+          (cd formal && python3 scripts/check_soak_traces.py ../build/soak-chaos)
+
       - name: Summarize the chaos soak
         if: ${{ always() && !inputs.cleanup_only }}
         run: |

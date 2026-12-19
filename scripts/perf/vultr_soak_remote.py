@@ -282,6 +282,7 @@ def run_backend_soak(
             "--chaos-restart-containers", ",".join(replicas),
             "--chaos-restart-interval", str(restart_interval),
             "--max-server-memory-mb", str(max_memory_mb),
+            "--trace-output", str(OUTPUT_ROOT / f"{backend}-soak.trace"),
             "--seed", str(seed),
         ]
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=int(duration_seconds + drain_seconds + 240))

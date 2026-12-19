@@ -504,6 +504,7 @@ class SoakRunner:
         seed: int,
         restart_containers: tuple[str, ...] = (),
         max_server_memory_mb: float | None = None,
+        trace_output: Path | None = None,
     ) -> None:
         self.client = client
         self.queue = queue
@@ -520,6 +521,8 @@ class SoakRunner:
         self.restart_container = self.restart_containers[0] if self.restart_containers else None
         self.restart_interval = restart_interval
         self.max_server_memory_mb = max_server_memory_mb
+        self.trace_output = trace_output
+        self._trace_lines: list[str] = []
         self.seed = seed
         self._restart_idx = 0
 
@@ -1302,6 +1305,28 @@ class SoakRunner:
             run_ids.append(final_run_id)
         return run_ids
 
+    def _record_run_trace(
+        self,
+        workflow_id: str,
+        run_id: str,
+        events: list[dict[str, Any]],
+        *,
+        allow_abandoned_post_cancel: bool = False,
+    ) -> None:
+        if self.trace_output is None:
+            return
+        flag = "1" if allow_abandoned_post_cancel else "0"
+        self._trace_lines.append(f"run\t{workflow_id}/{run_id}\t{flag}")
+        for ev in events:
+            seq = ev.get("sequence")
+            et = str(ev.get("event_type") or "")
+            payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+            attempt_id = str(payload.get("activity_attempt_id") or "")
+            if attempt_id:
+                self._trace_lines.append(f"event\t{seq}\t{et}\t{attempt_id}")
+            else:
+                self._trace_lines.append(f"event\t{seq}\t{et}")
+
     def _audit_child_runs(self, events: list[dict[str, Any]]) -> tuple[int, list[str]]:
         audited = 0
         violations: list[str] = []
@@ -1314,6 +1339,7 @@ class SoakRunner:
             if cwf and crid:
                 cevs = self._fetch_history(str(cwf), str(crid))
                 audited += 1
+                self._record_run_trace(str(cwf), str(crid), cevs)
                 violations.extend(audit_run_history(str(cwf), str(crid), cevs, expected_terminal="WorkflowCompleted"))
         return audited, violations
 
@@ -1334,13 +1360,20 @@ class SoakRunner:
                 exp_term = "WorkflowCancelled"
             else:
                 exp_term = "WorkflowCompleted"
+            allow_abandoned = rec.shape == "cancel-abandon" and is_final
+            self._record_run_trace(
+                rec.workflow_id,
+                rid,
+                evs,
+                allow_abandoned_post_cancel=allow_abandoned,
+            )
             violations.extend(
                 audit_run_history(
                     rec.workflow_id,
                     rid,
                     evs,
                     expected_terminal=exp_term,
-                    expect_abandoned_post_cancel=(rec.shape == "cancel-abandon" and is_final),
+                    expect_abandoned_post_cancel=allow_abandoned,
                     min_updates_applied=(2 if rec.shape == "update-race" and is_final else 0),
                 )
             )
@@ -1506,6 +1539,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Write report JSON to build/perf/soak-chaos-summary.json",
     )
+    parser.add_argument(
+        "--trace-output",
+        type=Path,
+        default=None,
+        help="Optional path to write a Lean trace_check transition log for every audited run",
+    )
     return parser.parse_args(argv)
 
 
@@ -1533,9 +1572,13 @@ def main(argv: list[str] | None = None) -> int:
         restart_containers=args.chaos_restart_containers,
         restart_interval=args.chaos_restart_interval,
         max_server_memory_mb=args.max_server_memory_mb,
+        trace_output=args.trace_output,
         seed=args.seed,
     )
     report = runner.run()
+    if args.trace_output is not None:
+        args.trace_output.parent.mkdir(parents=True, exist_ok=True)
+        args.trace_output.write_text("\n".join(runner._trace_lines) + ("\n" if runner._trace_lines else ""), encoding="utf-8")
     rendered = json.dumps(report, indent=2, sort_keys=True)
     if args.write_summary:
         OUTPUT_DIRECTORY.mkdir(parents=True, exist_ok=True)

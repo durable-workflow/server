@@ -1,6 +1,6 @@
 name = "durable-workflow-formal"
 version = "0.1.0"
-defaultTargets = ["DurableWorkflow", "Axioms", "vectors"]
+defaultTargets = ["DurableWorkflow", "Axioms", "vectors", "trace_check"]
 
 [[lean_lib]]
 name = "DurableWorkflow"
@@ -11,3 +11,7 @@ name = "Axioms"
 [[lean_exe]]
 name = "vectors"
 root = "Vectors"
+
+[[lean_exe]]
+name = "trace_check"
+root = "TraceCheck"

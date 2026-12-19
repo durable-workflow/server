@@ -102,6 +102,10 @@ mod runtime_credentials;
 mod lease_credentials;
 #[path = "execution/formal_leases.rs"]
 mod formal_leases;
+#[path = "execution/formal_lease_extended.rs"]
+mod formal_lease_extended;
+#[path = "execution/formal_history.rs"]
+mod formal_history;
 #[path = "execution/formal_receipts.rs"]
 mod formal_receipts;
 #[path = "execution/formal_versioning.rs"]

@@ -15,8 +15,8 @@ so no proof trusts native code evaluation. The Rust suite in
 `shared-server-fixtures.yml` runs the conformance tests:
 - `src/codec/formal_vectors.rs`;
 - the egress test in `src/runtime/avro_json_egress.rs`;
-- `tests/execution/formal_leases.rs`, `formal_receipts.rs` and
-  `formal_versioning.rs`.
+- `tests/execution/formal_leases.rs`, `formal_lease_extended.rs`,
+  `formal_history.rs`, `formal_receipts.rs` and `formal_versioning.rs`.
 
 Each runs on every database the Server supports.
 
@@ -314,15 +314,31 @@ The generator refuses to print a vector the model disagrees with.
 - **The value-count limit in the vectors.** It is proven, but no vector
   exercises it, because a document of 16385 values is a quarter of a
   megabyte. The Server's own tests cover it.
-- **How faithful the lease model is.** It abstracts the Server's tables
-  into one task status per task and the scenario's tasks into one run. It
-  does not model:
-  - the intermediate states of cooperative cancellation's handshake (the
-    model closes cooperatively in one transition, while the replay test
-    performs request, delivery and close through the Server), local
-    activities and worker sessions;
-  - task delivery offers, query and update-validation tasks;
-  - the background sweeps.
+- **How faithful the lease models are.** `formal/DurableWorkflow/Lease/Model.lean`
+  abstracts the Server's tables into one task status per task and the
+  scenario's tasks into one run. `formal/DurableWorkflow/Lease/Extended.lean`
+  and `formal/DurableWorkflow/History/Model.lean` (Server #1958) extend
+  coverage to:
+  - the multi-step cooperative cancellation handshake (`running` →
+    `cancelRequested` → `cancelDelivered` → `cooperativelyCancelled` vs
+    `cleanupTimedOut` / `closedDirect`), proving abandon authority requires
+    delivery (`abandon_requires_delivered_cancel`);
+  - provisional delivery offers, worker sessions (single-owner fencing,
+    per-worker limits, permanent closure `closed_session_never_reopens`,
+    deregistration orphaning), extended task kinds (`localActivity`,
+    `query`, `updateValidation`), and background `sweep` passes;
+  - history-sequence monotonicity (`history_strictly_monotone`),
+    at-most-one terminal event (`at_most_one_terminal_event`), single
+    selection winner (`selection_single_winner`), and claim-cut fencing for
+    signals behind a resolved selection (`signal_behind_selection_fenced`,
+    Server #1875) and updates behind a resolved wait
+    (`update_behind_wake_fenced`, Server #1811).
+
+  An executable trace checker (`formal/TraceCheck.lean`, built as
+  `lake exe trace_check`) replays transition logs emitted by
+  `scripts/perf/soak_chaos.py --trace-output` directly against the compiled
+  Lean invariants and step functions in `.github/workflows/soak-chaos.yml`
+  and `.github/workflows/formal.yml`.
 
   The lease vectors compare outcome classes, not the Server's reason codes.
   The vectors have twice caught the model drifting from the Server:
@@ -365,9 +381,12 @@ cd formal
 lake build                                        # checks every proof
 lake exe vectors codec > vectors/codec-value-v1.json
 lake exe vectors lease > vectors/lease-v1.json
+lake exe vectors lease-extended > vectors/lease-extended-v1.json
+lake exe vectors history > vectors/history-v1.json
 lake exe vectors receipts > vectors/receipts-v1.json
 lake exe vectors versioning > vectors/versioning-v1.json
 lake exe vectors compensation > vectors/compensation-v1.json
+lake exe trace_check traces/soak-sample.trace     # verifies soak trace against Lean models
 python3 scripts/check_mutations.py                # verifies spec & vector mutations fail
 ```
 
