@@ -12,9 +12,14 @@
 //! - the caller's delivery at the call asks the target run the call started
 //!   to cancel under the caller's root request and budget, and waits with
 //!   its claim released until the call closes
-//!   (`ServiceOperationCancellation::prepare` and `validateBoundary`).
+//!   (`ServiceOperationCancellation::prepare` and `validateBoundary`);
+//! - a selection handle whose lone operation is a call (`callKindAt`) is
+//!   prepared the same way (slice 8).
 //!
 //! Differences from the engine:
+//! - A wait held by a selection handle records the handle, and the same
+//!   handle resumes it. The engine's wait accepts only a delivery at the
+//!   call, so its handle can never take the delivery.
 //! - An open sync call with no linked target run refuses the request with
 //!   `nexus_cancellation_owner_unavailable`. The engine accepts one still
 //!   `accepted`, because its scheduler (protocol 1.21) cancels an undispatched
@@ -192,6 +197,28 @@ pub(crate) fn requires_capability_for_replay(events: &[(i64, String, Value)], re
         None => true,
         Some(outcome) => delivery_sequence.is_none() && request_sequence.is_none_or(|request| *outcome > request),
     })
+}
+
+/// The selection handle a held service wait was held for (slice 8), as the
+/// wait's `boundary` records it.
+pub(crate) fn held_boundary(sequence: i64, call_kind: &str, operation_sequence: Option<i64>, operation_span: i64) -> Value {
+    json!({"sequence": sequence, "call_kind": call_kind, "operation_sequence": operation_sequence,
+        "operation_sequence_span": operation_span})
+}
+
+/// The call sequence a delivery may resume a held service wait at, or `None`
+/// when the delivery names another boundary. A wait held by a delivery at
+/// the call resumes only there (`ServiceOperationCancellation::
+/// validateBoundary`). A wait held by a selection handle over the call
+/// records that handle as its `boundary` and resumes only at the same
+/// handle (slice 8). The engine's wait records no handle, so its next
+/// delivery at the handle answers `cancellation_wait_boundary_mismatch`.
+fn held_member(wait: &Value, sequence: i64, call_kind: &str, operation_sequence: Option<i64>, operation_span: i64) -> Option<i64> {
+    match wait.get("boundary").filter(|boundary| !boundary.is_null()) {
+        Some(boundary) => (boundary == &held_boundary(sequence, call_kind, operation_sequence, operation_span))
+            .then(|| wait["sequence"].as_i64()).flatten(),
+        None => (call_kind == "service_operation" && wait["sequence"].as_i64() == Some(sequence)).then_some(sequence),
+    }
 }
 
 fn string_list(value: Option<Value>) -> Vec<String> {
@@ -491,14 +518,17 @@ store_methods! {
     }
 
     /// `ServiceOperationCancellation::validateBoundary`: a delivery held
-    /// for a call resumes only at that call, under the same request, and
-    /// while the call still links the same target.
+    /// for a call resumes only at that call, or at the selection handle that
+    /// held it (`held_member`), under the same request, and while the call
+    /// still links the same target.
     pub(crate) async fn service_wait_boundary(
         tx: &mut Transaction<'_, DB>,
         run: &DB::Row,
         request_id: &str,
         sequence: i64,
         call_kind: &str,
+        operation_sequence: Option<i64>,
+        operation_span: i64,
     ) -> Result<Option<&'static str>> {
         let run_id = DB::string(run, "id")?;
         let mut waits = Vec::new();
@@ -518,11 +548,11 @@ store_methods! {
             {
                 return Ok(Some("cancellation_wait_context_mismatch"));
             }
-            if call_kind != "service_operation" || wait["sequence"].as_i64() != Some(sequence) {
+            let Some(member) = held_member(&wait, sequence, call_kind, operation_sequence, operation_span) else {
                 return Ok(Some("cancellation_wait_boundary_mismatch"));
-            }
+            };
             let admissions = Self::caller_admissions(tx, &run_id).await?;
-            let call = match admissions.at(sequence) {
+            let call = match admissions.at(member) {
                 Some((_, admission)) => Self::caller_call(tx, run, admission).await?.ok(),
                 None => None,
             };
@@ -728,6 +758,28 @@ mod tests {
         assert!(supports(&json!(["cooperative_cancellation", NEXUS_CAPABILITY]), "1.20"));
         assert!(!supports(&json!(["cooperative_cancellation"]), "1.20"));
         assert!(!supports(&json!(["cooperative_cancellation", NEXUS_CAPABILITY]), "1.19"));
+    }
+
+    #[test]
+    fn a_held_service_wait_resumes_only_at_the_boundary_that_held_it() {
+        // Held by a delivery at the call: only that call resumes it.
+        let at_call = json!({"request_id": "req", "sequence": 1, "service_call_id": "call"});
+        assert_eq!(held_member(&at_call, 1, "service_operation", None, 1), Some(1));
+        assert_eq!(held_member(&at_call, 2, "service_operation", None, 1), None);
+        assert_eq!(held_member(&at_call, 2, "selection_handle", Some(1), 1), None);
+        // Held by a selection handle over the call (slice 8): only the same
+        // handle resumes it, and it resumes the call's sequence.
+        let mut at_handle = at_call.clone();
+        at_handle["boundary"] = held_boundary(2, "selection_handle", Some(1), 1);
+        assert_eq!(held_member(&at_handle, 2, "selection_handle", Some(1), 1), Some(1));
+        assert_eq!(held_member(&at_handle, 1, "service_operation", None, 1), None);
+        assert_eq!(held_member(&at_handle, 3, "selection_handle", Some(1), 1), None);
+        assert_eq!(held_member(&at_handle, 2, "selection_handle", Some(1), 2), None);
+        assert_eq!(held_member(&at_handle, 2, "parallel", None, 1), None);
+        // A wait from before slice 8 carries no boundary.
+        let mut unbound = at_call.clone();
+        unbound["boundary"] = Value::Null;
+        assert_eq!(held_member(&unbound, 1, "service_operation", None, 1), Some(1));
     }
 
     #[test]

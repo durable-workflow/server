@@ -177,6 +177,28 @@ const RESOLUTION_EVENTS: [&str; 18] = [
     "SelectionResolved", "SelectionOperationCancelled",
 ];
 
+/// The typed history a group or selection-handle member check reads: each
+/// member's opening event and its resolutions, a service call's admission
+/// (`callKindAt` names it), and selection outcomes.
+const MEMBER_EVENTS_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('TimerScheduled','TimerFired','TimerCancelled','ActivityScheduled','ActivityCompleted','ActivityFailed','ActivityCancelled','ActivityTimedOut','ChildWorkflowScheduled','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','SignalWaitOpened','SignalApplied','ServiceOperationScheduled','ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','SelectionResolved','SelectionOperationCancelled') ORDER BY sequence LIMIT 10001";
+
+/// `CooperativeCancellationDelivery::callKindAt` for one event at a
+/// selection handle's lone operation: the call kind a delivery there
+/// prepares, the refusal for a kind Native does not prepare at a handle, or
+/// `None` for an event that names no kind. A service call's admission is
+/// `service_operation` (Server #1746, slice 8).
+fn handle_member_kind(event_type: &str, payload: &Value) -> Option<std::result::Result<&'static str, &'static str>> {
+    match event_type {
+        "ActivityScheduled" => Some(Ok("activity")),
+        "TimerScheduled" if payload["timer_kind"].is_null() || payload["timer_kind"] == "timer" => Some(Ok("timer")),
+        "ServiceOperationScheduled" | "ServiceCallStarted" => Some(Ok("service_operation")),
+        "TimerScheduled" | "ChildWorkflowScheduled" | "ConditionWaitOpened" | "SignalWaitOpened" => {
+            Some(Err("cancellation_delivery_boundary_not_available"))
+        }
+        _ => None,
+    }
+}
+
 /// `resolvedBeforeRequest`: a resolution at the member's sequence, or a
 /// cancelled selection operation covering it, recorded before the request.
 fn resolved_in(events: &[(i64, String, Value)], sequence: i64, request_sequence: i64) -> bool {
@@ -479,8 +501,9 @@ where
             )));
         }
         // `ServiceOperationCancellation::validateBoundary`: a delivery held
-        // for a service call resumes only there (Server #1746).
-        if let Some(reason) = Self::service_wait_boundary(&mut tx, &run, request_id, sequence, call_kind).await? {
+        // for a service call resumes only there, or at the selection handle
+        // that held it (Server #1746).
+        if let Some(reason) = Self::service_wait_boundary(&mut tx, &run, request_id, sequence, call_kind, operation_sequence, operation_span).await? {
             return Err(delivery_refusal(task_id, &run_id, reason.to_owned()));
         }
         let next = Self::authored_sequence(&mut tx, &run_id)
@@ -525,7 +548,21 @@ where
                 }
                 vec![(start, kind)]
             };
-            waits.extend(Self::cancel_members(&mut tx, &run, request_id, task_id, &members).await.map_err(refusal)?);
+            if let [(member, "service_operation")] = members[..] {
+                // `cancelOpenWaitAtSequence` for a lone service call, which
+                // `callKindAt` names: prepared as a delivery at the call, and
+                // a held wait binds this handle so the handle resumes it
+                // (Server #1746, slice 8).
+                match Self::prepare_service_operation_cancellation(&mut tx, &run, request_id, &requested["cancellation"], member, codec).await? {
+                    Ok(wait) => waiting_for_service = wait.map(|mut wait| {
+                        wait["boundary"] = super::service_calls::cancellation::held_boundary(sequence, call_kind, operation_sequence, operation_span);
+                        wait
+                    }),
+                    Err(reason) => return Err(delivery_refusal(task_id, &run_id, reason)),
+                }
+            } else {
+                waits.extend(Self::cancel_members(&mut tx, &run, request_id, task_id, &members).await.map_err(refusal)?);
+            }
         } else if call_kind == "child" {
             if sequence < next {
                 let boundary = Self::validate_child_cancellation_boundary(
@@ -903,7 +940,8 @@ where
     /// before the request, when its selection resolved before the request,
     /// or when every member resolved before the request. Native authors
     /// timer and activity members only; any other member kind keeps the
-    /// earlier refusal.
+    /// earlier refusal. A service call carries no group path, as in the
+    /// engine, so a span that covers one is a shape mismatch.
     async fn parallel_members(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
@@ -971,7 +1009,7 @@ where
     /// The typed history a member check reads: each event's history
     /// sequence, type and payload.
     async fn member_events(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Vec<(i64, String, Value)>> {
-        let rows = Self::query("SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('TimerScheduled','TimerFired','TimerCancelled','ActivityScheduled','ActivityCompleted','ActivityFailed','ActivityCancelled','ActivityTimedOut','ChildWorkflowScheduled','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','SignalWaitOpened','SignalApplied','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','SelectionResolved','SelectionOperationCancelled') ORDER BY sequence LIMIT 10001")
+        let rows = Self::query(MEMBER_EVENTS_SQL)
             .bind(run_id)
             .fetch_all(&mut **tx)
             .await?;
@@ -983,19 +1021,17 @@ where
             .collect()
     }
 
-    /// `callKindAt` for the members native authors: a timer or an activity.
+    /// `callKindAt` for a selection handle's lone operation, the first typed
+    /// step at the sequence (`handle_member_kind`).
     async fn member_kind(tx: &mut Transaction<'_, DB>, run_id: &str, sequence: i64) -> Result<Option<&'static str>> {
         for (_, event_type, payload) in Self::member_events(tx, run_id).await? {
             if payload["sequence"].as_i64() != Some(sequence) {
                 continue;
             }
-            match event_type.as_str() {
-                "ActivityScheduled" => return Ok(Some("activity")),
-                "TimerScheduled" if payload["timer_kind"].is_null() || payload["timer_kind"] == "timer" => return Ok(Some("timer")),
-                "TimerScheduled" | "ChildWorkflowScheduled" | "ConditionWaitOpened" | "SignalWaitOpened" => {
-                    return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "cancellation_delivery_boundary_not_available"));
-                }
-                _ => {}
+            match handle_member_kind(&event_type, &payload) {
+                Some(Ok(kind)) => return Ok(Some(kind)),
+                Some(Err(reason)) => return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, reason)),
+                None => {}
             }
         }
         Ok(None)
@@ -1711,5 +1747,36 @@ where
         tx.commit().await?;
         self.wake.notify_waiters();
         Ok((StatusCode::ACCEPTED, receipt))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mysql_converts_the_member_events_statement() {
+        assert_eq!(sqlx::MySql::statement(MEMBER_EVENTS_SQL).matches('?').count(), 1);
+    }
+
+    #[test]
+    fn a_selection_handle_names_a_service_call_as_call_kind_at_does() {
+        // `callKindAt` maps a service call's admission to `service_operation`
+        // (Server #1746, slice 8).
+        assert_eq!(handle_member_kind("ServiceCallStarted", &json!({"sequence": 1})), Some(Ok("service_operation")));
+        assert_eq!(handle_member_kind("ServiceOperationScheduled", &json!({"sequence": 1})), Some(Ok("service_operation")));
+        assert_eq!(handle_member_kind("ActivityScheduled", &json!({})), Some(Ok("activity")));
+        assert_eq!(handle_member_kind("TimerScheduled", &json!({})), Some(Ok("timer")));
+        assert_eq!(handle_member_kind("TimerScheduled", &json!({"timer_kind": "timer"})), Some(Ok("timer")));
+        // A wait's timeout timer, and kinds Native does not prepare at a handle.
+        for (event, payload) in [("TimerScheduled", json!({"timer_kind": "signal_timeout"})), ("ChildWorkflowScheduled", json!({})),
+            ("ConditionWaitOpened", json!({})), ("SignalWaitOpened", json!({}))]
+        {
+            assert_eq!(handle_member_kind(event, &payload), Some(Err("cancellation_delivery_boundary_not_available")), "{event}");
+        }
+        // A terminal event names no kind.
+        assert_eq!(handle_member_kind("ServiceCallCompleted", &json!({})), None);
+        // The member check reads a service call's admission.
+        assert!(MEMBER_EVENTS_SQL.contains("'ServiceCallStarted'") && MEMBER_EVENTS_SQL.contains("'ServiceOperationScheduled'"));
     }
 }
