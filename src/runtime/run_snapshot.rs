@@ -46,7 +46,7 @@ pub(super) const RUN_WAITING_SQL: &str = "UPDATE workflow_runs SET status='waiti
 /// `lease_credentials`' current incarnation token, which the registration
 /// snapshot's `incarnation_token` column answers for an existing registration.
 pub(super) const CURRENT_TOKEN_SQL: &str = "SELECT token FROM dw_worker_registration_incarnations WHERE namespace=$1 AND worker_id=$2 AND status='active' ORDER BY created_at DESC LIMIT 1";
-const ACTIVATION_PROBE_SQL: &str = "SELECT 1 FROM dw_sdk_behavior_flag_activations
+pub(super) const ACTIVATION_PROBE_SQL: &str = "SELECT 1 FROM dw_sdk_behavior_flag_activations
             WHERE workflow_run_id=$1 AND history_sequence<=$2 LIMIT 1";
 
 /// Tables whose rows the snapshot holds or answers for.

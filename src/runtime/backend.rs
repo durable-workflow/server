@@ -250,6 +250,71 @@ macro_rules! turn_input_through_sql {
     };
 }
 
+/// Server #1683: every replay-feature probe of a workflow-task claim's
+/// eligibility as one statement, one 0/1 column per probe. Each `EXISTS`
+/// holds its probe's own predicate (`replay_census::tests` checks they stay
+/// the same text), so the census answers exactly what the probes would in
+/// the same transaction. Placeholders are in order and used once.
+macro_rules! replay_census_sql {
+    // Each backend's JSON predicates, kept here beside the shape.
+    (postgres) => {
+        replay_census_sql!(
+            "json_typeof(payload->'_server_workflow_turn_enrollment')='boolean' AND payload->>'_server_workflow_turn_enrollment'='true'",
+            "json_typeof(payload->'exception'->'causes')='array'",
+            "activity_options->>'execution_mode'='local' AND activity_options->>'cancellation_policy' IS NOT NULL",
+            "e.payload->'parallel_group_id' IS NOT NULL OR e.payload->'parallel_group_path'->0 IS NOT NULL")
+    };
+    (sqlite) => {
+        replay_census_sql!(
+            "json_type(payload,'$._server_workflow_turn_enrollment')='true'",
+            "json_type(payload,'$.exception.causes')='array'",
+            "json_extract(activity_options,'$.execution_mode')='local' AND json_extract(activity_options,'$.cancellation_policy') IS NOT NULL",
+            "json_type(e.payload,'$.parallel_group_id') IS NOT NULL OR json_type(e.payload,'$.parallel_group_path[0]') IS NOT NULL")
+    };
+    (mysql) => {
+        replay_census_sql!(
+            "JSON_TYPE(JSON_EXTRACT(payload,'$._server_workflow_turn_enrollment'))='BOOLEAN' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$._server_workflow_turn_enrollment'))='true'",
+            "JSON_TYPE(JSON_EXTRACT(payload,'$.exception.causes'))='ARRAY'",
+            "JSON_UNQUOTE(JSON_EXTRACT(activity_options,'$.execution_mode'))='local' AND JSON_EXTRACT(activity_options,'$.cancellation_policy') IS NOT NULL",
+            "JSON_EXTRACT(e.payload,'$.parallel_group_id') IS NOT NULL OR JSON_EXTRACT(e.payload,'$.parallel_group_path[0]') IS NOT NULL")
+    };
+    ($tracking:literal, $cause:literal, $local_policy:literal, $group_metadata:literal) => {
+        concat!(
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM dw_workflow_turns WHERE workflow_run_id=$1 ",
+            "UNION ALL SELECT 1 FROM workflow_tasks WHERE workflow_run_id=$2 AND task_type='workflow' AND ", $tracking,
+            ") THEN 1 ELSE 0 END AS turn_tracking, ",
+            "CASE WHEN EXISTS (", turn_input_through_sql!(
+                "('ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated')",
+                "NOT ", $group_metadata, "$3", "$4", "$5"
+            ), ") THEN 1 ELSE 0 END AS child_inputs, ",
+            "CASE WHEN EXISTS (",
+            "SELECT i.history_sequence FROM dw_workflow_turn_inputs i \
+            JOIN workflow_history_events e ON e.workflow_run_id=i.workflow_run_id AND e.sequence=i.history_sequence \
+            JOIN dw_workflow_turns t ON t.workflow_run_id=i.workflow_run_id AND t.turn_sequence=i.turn_sequence \
+            WHERE i.workflow_run_id=$6 AND i.history_sequence<=$7 AND t.history_start_sequence<=$8 \
+            AND e.event_type IN ('ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','ExternalSignalDelivered','ExternalSignalFailed')",
+            ") THEN 1 ELSE 0 END AS outcome_inputs, ",
+            "CASE WHEN EXISTS (SELECT first_history_sequence FROM dw_group_input_requirements WHERE workflow_run_id=$9 AND first_history_sequence<=$10",
+            " UNION ALL ", turn_input_through_sql!(
+                "('ActivityCompleted','ActivityFailed','ActivityTimedOut','ChildRunCancelled')",
+                "", $group_metadata, "$11", "$12", "$13"
+            ), ") THEN 1 ELSE 0 END AS group_inputs, ",
+            "CASE WHEN EXISTS (",
+            "SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$14 AND sequence<=$15 \
+            AND event_type IN ('ActivityRetryScheduled','ActivityFailed') AND ", $cause,
+            ") THEN 1 ELSE 0 END AS cause_chain, ",
+            "CASE WHEN EXISTS (SELECT 1 FROM dw_sdk_behavior_flag_activations WHERE workflow_run_id=$16 AND history_sequence<=$17",
+            ") THEN 1 ELSE 0 END AS activation, ",
+            "CASE WHEN EXISTS (SELECT 1 FROM dw_staged_workflow_patch_markers WHERE workflow_run_id=$18 AND history_sequence<=$19",
+            ") THEN 1 ELSE 0 END AS patch_markers, ",
+            "CASE WHEN EXISTS (SELECT 1 FROM dw_workflow_turns WHERE workflow_run_id=$20 AND open_guard=1",
+            ") THEN 1 ELSE 0 END AS open_turn, ",
+            "CASE WHEN EXISTS (SELECT 1 FROM activity_executions WHERE workflow_run_id=$21 AND ", $local_policy,
+            ") THEN 1 ELSE 0 END AS local_policies"
+        )
+    };
+}
+
 macro_rules! replay_turn_input_sql {
     ($group_metadata:literal) => {
         // Match portable import's distinction between plain child outcomes and
@@ -355,6 +420,8 @@ pub(super) trait Backend: Database {
     const FAILURE_CAUSE_READER_SQL: &str = "SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence<=$2 AND event_type IN ('ActivityRetryScheduled','ActivityFailed') AND json_typeof(payload->'exception'->'causes')='array' LIMIT 1";
     const WORKFLOW_TURN_TRACKING_SQL: &str = "SELECT 1 FROM dw_workflow_turns WHERE workflow_run_id=$1 UNION ALL SELECT 1 FROM workflow_tasks WHERE workflow_run_id=$2 AND task_type='workflow' AND json_typeof(payload->'_server_workflow_turn_enrollment')='boolean' AND payload->>'_server_workflow_turn_enrollment'='true' LIMIT 1";
     replay_turn_input_sql!("e.payload->'parallel_group_id' IS NOT NULL OR e.payload->'parallel_group_path'->0 IS NOT NULL");
+    /// Server #1683: the eligibility probes as one statement ([`replay_census_sql`]).
+    const REPLAY_CENSUS_SQL: &str = replay_census_sql!(postgres);
     const CANCEL_TIMER_TASK_SQL: &str = "UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL WHERE workflow_run_id=$1 AND task_type='timer' AND status IN ('ready','leased') AND payload->>'timer_id'=$2";
     /// The history sequence of a signal's `SignalReceived` event.
     const SIGNAL_RECEIVED_SEQUENCE_SQL: &str = "SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='SignalReceived' AND payload->>'signal_id'=$2 ORDER BY sequence LIMIT 1";
@@ -644,6 +711,7 @@ ORDER BY t.available_order,t.id LIMIT 100
     const WORKFLOW_TURN_TRACKING_SQL: &str = "SELECT 1 FROM dw_workflow_turns WHERE workflow_run_id=$1 UNION ALL SELECT 1 FROM workflow_tasks WHERE workflow_run_id=$2 AND task_type='workflow' AND json_type(payload,'$._server_workflow_turn_enrollment')='true' LIMIT 1";
     const FAILURE_CAUSE_READER_SQL: &str = "SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence<=$2 AND event_type IN ('ActivityRetryScheduled','ActivityFailed') AND json_type(payload,'$.exception.causes')='array' LIMIT 1";
     replay_turn_input_sql!("json_type(e.payload,'$.parallel_group_id') IS NOT NULL OR json_type(e.payload,'$.parallel_group_path[0]') IS NOT NULL");
+    const REPLAY_CENSUS_SQL: &str = replay_census_sql!(sqlite);
     const CANCEL_TIMER_TASK_SQL: &str = "UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL WHERE workflow_run_id=$1 AND task_type='timer' AND status IN ('ready','leased') AND json_extract(payload,'$.timer_id')=$2";
     const SIGNAL_RECEIVED_SEQUENCE_SQL: &str = "SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='SignalReceived' AND json_extract(payload,'$.signal_id')=$2 ORDER BY sequence LIMIT 1";
     const ORDERED_CONDITION_HISTORY: &str = "SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ConditionWaitOpened' AND json_extract(payload,'$.condition_wait_input_order')='durable_receipt_order' LIMIT 1";
@@ -1049,6 +1117,9 @@ impl Backend for MySql {
     const WORKFLOW_TURN_TRACKING_SQL: &str = "SELECT 1 FROM dw_workflow_turns WHERE workflow_run_id=? UNION ALL SELECT 1 FROM workflow_tasks WHERE workflow_run_id=? AND task_type='workflow' AND JSON_TYPE(JSON_EXTRACT(payload,'$._server_workflow_turn_enrollment'))='BOOLEAN' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$._server_workflow_turn_enrollment'))='true' LIMIT 1";
     const FAILURE_CAUSE_READER_SQL: &str = "SELECT 1 FROM workflow_history_events WHERE workflow_run_id=? AND sequence<=? AND event_type IN ('ActivityRetryScheduled','ActivityFailed') AND JSON_TYPE(JSON_EXTRACT(payload,'$.exception.causes'))='ARRAY' LIMIT 1";
     replay_turn_input_sql!("JSON_EXTRACT(e.payload,'$.parallel_group_id') IS NOT NULL OR JSON_EXTRACT(e.payload,'$.parallel_group_path[0]') IS NOT NULL");
+    // Ordered `$N` positions, converted by `statement`; its JSON paths
+    // (`'$.'`) carry no digits and stay literal.
+    const REPLAY_CENSUS_SQL: &str = replay_census_sql!(mysql);
     const CANCEL_TIMER_TASK_SQL: &str = "UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL WHERE workflow_run_id=? AND task_type='timer' AND status IN ('ready','leased') AND BINARY JSON_UNQUOTE(JSON_EXTRACT(payload,'$.timer_id'))=BINARY ?";
     const SIGNAL_RECEIVED_SEQUENCE_SQL: &str = "SELECT sequence FROM workflow_history_events WHERE workflow_run_id=? AND event_type='SignalReceived' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.signal_id'))=? ORDER BY sequence LIMIT 1";
     const ORDERED_CONDITION_HISTORY: &str = "SELECT 1 FROM workflow_history_events WHERE workflow_run_id=? AND event_type='ConditionWaitOpened' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.condition_wait_input_order'))='durable_receipt_order' LIMIT 1";
