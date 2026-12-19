@@ -568,7 +568,10 @@ fn identifiers_keep_creation_order_within_a_millisecond() {
     assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
 }
 pub(super) fn now() -> DateTime<Utc> {
-    DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).expect("current timestamp")
+    let millis = Utc::now().timestamp_millis();
+    #[cfg(debug_assertions)]
+    let millis = millis.saturating_add(super::simulation::clock_offset_ms());
+    DateTime::from_timestamp_millis(millis).expect("current timestamp")
 }
 fn after(seconds: i64) -> DateTime<Utc> {
     now() + chrono::Duration::seconds(seconds)
@@ -870,6 +873,13 @@ where
                 .await.map_err(|_| super::RuntimeError::TransitionQueueTimeout)?;
             TransitionPermit::Exclusive { _guard: guard }
         };
+        #[cfg(debug_assertions)]
+        {
+            if super::simulation::take_transition_fault() {
+                return Err(super::RuntimeError::TransitionQueueTimeout);
+            }
+            super::simulation::record_transition();
+        }
         #[cfg(test)]
         self.test_transitions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(queued)

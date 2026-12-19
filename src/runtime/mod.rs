@@ -103,6 +103,9 @@ mod signal_with_start;
 mod external_transport;
 /// Server #1746 (slice 4): the invocable carrier HTTP client.
 pub mod invocable_http;
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub mod simulation;
 mod external_wait_summary;
 mod failure_causes;
 mod failure_commands;

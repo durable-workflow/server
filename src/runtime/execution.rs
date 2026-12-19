@@ -979,6 +979,40 @@ impl Runtime {
         Self::open_database(DatabaseOptions::MySql(options), token, Some(policy), None).await
     }
 
+    /// Runs one synchronous maintenance pass (due timers, due schedules, and an
+    /// unthrottled repair pass) for deterministic simulation tests (Server #1960).
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub async fn simulation_maintenance_tick(&self) -> Result<()> {
+        let pass = super::repair_pass::PassRequest {
+            respect_throttle: false,
+            ..Default::default()
+        };
+        match &*self.storage {
+            Storage::Sqlite(store) => {
+                let store = store.for_maintenance();
+                store.fire_due_timers().await?;
+                store.fire_due_schedules().await?;
+                store.repair_pass(&pass).await?;
+                Ok(())
+            }
+            Storage::Postgres(store) => {
+                let store = store.for_maintenance();
+                store.fire_due_timers().await?;
+                store.fire_due_schedules().await?;
+                store.repair_pass(&pass).await?;
+                Ok(())
+            }
+            Storage::MySql(store) => {
+                let store = store.for_maintenance();
+                store.fire_due_timers().await?;
+                store.fire_due_schedules().await?;
+                store.repair_pass(&pass).await?;
+                Ok(())
+            }
+        }
+    }
+
     async fn open_database(
         database: DatabaseOptions<'_>,
         token: String,
