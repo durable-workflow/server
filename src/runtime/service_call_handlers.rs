@@ -48,12 +48,12 @@ pub(super) const DISPATCH: &str = "service_call_dispatch";
 
 /// The deferred calls a caller's completion admitted. A dispatch's lease is
 /// in its metadata.
-pub(super) const DEFERRED_SQL: &str = "SELECT id,metadata FROM workflow_service_calls WHERE caller_workflow_run_id=$1 AND status='accepted' AND resolved_binding_kind IN ('workflow_query','workflow_update')";
+pub(super) const DEFERRED_SQL: &str = "SELECT id,metadata FROM workflow_service_calls WHERE caller_workflow_run_id=$1 AND status='accepted' AND resolved_binding_kind IN ('workflow_query','workflow_update','invocable_carrier_request')";
 /// Every deferred call, for the periodic recovery: one seek of the open
 /// status on `wf_service_calls_status_idx` (PostgreSQL 18 may skip-scan a
 /// `(namespace, status)` index instead), so a pass reads open calls, never
 /// the retained ones (server#1898, `service_call_recovery_tests`).
-pub(crate) const RECOVERABLE_SQL: &str = "SELECT id,metadata,updated_at FROM workflow_service_calls WHERE status='accepted' AND resolved_binding_kind IN ('workflow_query','workflow_update')";
+pub(crate) const RECOVERABLE_SQL: &str = "SELECT id,metadata,updated_at FROM workflow_service_calls WHERE status='accepted' AND resolved_binding_kind IN ('workflow_query','workflow_update','invocable_carrier_request')";
 
 /// How often a node looks for deferred handlers to recover.
 pub(crate) const RECOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -141,6 +141,8 @@ pub(crate) struct Dispatch {
     pub(crate) name: String,
     pub(crate) blob: Option<String>,
     pub(crate) context: Value,
+    /// A carrier delivery's fields (slice 4).
+    pub(crate) carrier: Option<super::carriers::CarrierDispatch>,
 }
 
 /// A deferred handler's answer from its target.
@@ -150,6 +152,10 @@ pub(crate) enum Dispatched {
     Accepted(Value),
     /// The target's refusal, typed.
     Refused { reason: String, message: String, control_plane: Value },
+    /// A carrier's answer, or its typed transport failure (slice 4), from
+    /// the dispatch's claim with this count. A later claim (another node took
+    /// over a lapsed lease) supersedes it, and it records nothing.
+    Carrier(crate::runtime::invocable_http::Dispatched, i64),
 }
 
 /// A target's refusal as the handler's typed failure: a 4xx answer from the
@@ -266,6 +272,14 @@ fn without_dispatch(metadata: &Value) -> Value {
         fields.remove(DISPATCH);
     }
     if values(&metadata).is_empty() { Value::Null } else { php_document(metadata) }
+}
+
+/// The call's metadata with a deferred handler's `fields` merged in. The
+/// `service_call_dispatch` that `fields` holds replaces the call's outright:
+/// a recursive merge would keep any dispatch key it does not set, such as a
+/// `lease_expires_at` that would hold the dispatch forever.
+pub(super) fn deferred_metadata(metadata: &Value, fields: &Value) -> Value {
+    merge_metadata(&without_dispatch(metadata), fields)
 }
 
 /// `LinkedServiceCallCloser::closeForTerminalEvent` for an update's
@@ -575,7 +589,10 @@ store_methods! {
         Self::defer(tx, call, "workflow_query", &instance, &name, input.blob, run).await
     }
 
-    /// Records a deferred handler on the call, which stays accepted.
+    /// Records a deferred handler on the call, which stays accepted. The
+    /// dispatch replaces any `service_call_dispatch` already in the call's
+    /// metadata outright: a merge would keep a key such as
+    /// `lease_expires_at` from elsewhere.
     async fn defer(tx: &mut Transaction<'_, DB>, call: &mut Call, kind: &str, instance: &str, name: &str, blob: Option<&str>,
         run: Option<String>) -> Result<Value>
     {
@@ -584,7 +601,7 @@ store_methods! {
         call.target_reference = Some(run.clone().unwrap_or_else(|| instance.to_owned()));
         call.linked_instance = Some(instance.to_owned());
         call.linked_run = run;
-        call.metadata = merge_metadata(&call.metadata, &json!({label: name, DISPATCH: {"kind": kind,
+        call.metadata = deferred_metadata(&call.metadata, &json!({label: name, DISPATCH: {"kind": kind,
             "workflow_instance_id": instance, "name": name, "request_payload": blob, "attempts": 0}}));
         Self::save_service_call(&mut **tx, call).await?;
         Ok(json!({"accepted": true, "kind": kind, "workflow_instance_id": instance, label: name, "dispatch": "after_commit"}))
@@ -660,6 +677,14 @@ store_methods! {
             return Ok(None);
         }
         let attempts = at(&dispatch, "attempts").as_i64().unwrap_or(0) + 1;
+        let kind = string_from(at(&dispatch, "kind")).unwrap_or_default();
+        // A carrier delivery holds its call for the carrier's whole budget.
+        let lease_seconds = match kind.as_str() {
+            super::carriers::KIND => string_from(at(&dispatch, "carrier")).and_then(|name| self.carriers().named(&name))
+                .map_or(lease_seconds, |carrier| super::carriers::lease_seconds(&carrier)),
+            _ => lease_seconds,
+        };
+        let carrier = (kind == super::carriers::KIND).then(|| super::carriers::claimed(&call, &dispatch, attempts));
         let mut renewed = dispatch.clone();
         renewed["attempts"] = json!(attempts);
         renewed["lease_expires_at"] = micros(Some(now + chrono::Duration::seconds(lease_seconds)));
@@ -668,12 +693,13 @@ store_methods! {
         tx.commit().await?;
         Ok(Some(Dispatch {
             call_id: call.id.clone(),
-            kind: string_from(at(&dispatch, "kind")).unwrap_or_default(),
+            kind,
             namespace: call.target_namespace.clone().unwrap_or_default(),
             instance: string_from(at(&dispatch, "workflow_instance_id")).unwrap_or_default(),
             name: string_from(at(&dispatch, "name")).unwrap_or_default(),
             blob: string_from(at(&dispatch, "request_payload")),
             context: command_context(&call),
+            carrier,
         }))
     }
 
@@ -689,6 +715,11 @@ store_methods! {
         if !call.is_open() || !at(&call.metadata, DISPATCH).is_object() {
             return Ok(());
         }
+        if let Dispatched::Carrier(_, claims) = &dispatched
+            && at(at(&call.metadata, DISPATCH), "attempts").as_i64() != Some(*claims)
+        {
+            return Ok(());
+        }
         let kind = string_from(at(at(&call.metadata, DISPATCH), "kind")).unwrap_or_default();
         let name = string_from(at(at(&call.metadata, DISPATCH), "name")).unwrap_or_default();
         let instance = string_from(at(at(&call.metadata, DISPATCH), "workflow_instance_id"));
@@ -697,6 +728,32 @@ store_methods! {
             json!({"accepted": false, "kind": kind, "reason": call.outcome_reason, "retry_scheduled": false})
         } else {
             match dispatched {
+                Dispatched::Carrier(sent, _) => {
+                    use crate::runtime::invocable_http::Outcome;
+                    let carrier = string_from(at(at(&call.metadata, "carrier_delivery"), "carrier"))
+                        .or_else(|| string_from(at(&call.metadata, "carrier")));
+                    let mut delivery = json!({"carrier": carrier, "deliveries": sent.deliveries, "http_status": sent.http_status,
+                        "duration_ms": sent.duration_ms, "result": sent.result()});
+                    let reference = call.target_reference.clone().unwrap_or_else(|| call.id.clone());
+                    match sent.outcome {
+                        Outcome::Succeeded(envelope) => {
+                            let linked = call.linked_instance.clone();
+                            mark_completed(&mut call, "invocable_carrier_request", reference.clone(), linked, None, None,
+                                json!({"carrier_delivery": delivery}), envelope.as_ref());
+                            Self::save_service_call(&mut tx, &mut call).await?;
+                            json!({"accepted": true, "kind": "invocable_carrier_request", "carrier_request_id": reference})
+                        }
+                        Outcome::Failed { reason, message, details } => {
+                            if let Value::Object(details) = details {
+                                for (key, value) in details {
+                                    delivery[key] = value;
+                                }
+                            }
+                            call.metadata = merge_metadata(&call.metadata, &json!({"carrier_delivery": delivery}));
+                            Self::handler_failure(&mut tx, &mut call, &reason, &message, 1, 1).await?
+                        }
+                    }
+                }
                 Dispatched::Accepted(answer) if kind == "workflow_query" => {
                     let run = string_from(at(&answer, "run_id"));
                     let control_plane = public_result(&answer);
@@ -803,9 +860,32 @@ impl crate::runtime::Runtime {
     /// dispatch ran. A storage failure after the lease is taken leaves the
     /// call to the periodic recovery once the lease lapses.
     pub(crate) async fn dispatch_service_call(&self, call_id: &str) -> Result<bool> {
+        // Slice 4: a carrier dispatch is re-checked against the configuration
+        // and takes its delivery slots before it is claimed. One whose
+        // deadline has passed goes straight to the claim, which expires it.
+        let mut carrier = None;
+        if let Some(target) = self.carrier_dispatch_target(call_id).await?
+            && !target.expired
+        {
+            let Some(held) = self.carrier_before_claim(call_id, &target).await else {
+                return Ok(false);
+            };
+            carrier = Some(held);
+        }
         let Some(dispatch) = self.claim_service_call_dispatch(call_id, self.dispatch_lease_seconds()).await? else {
             return Ok(false);
         };
+        if let Some(carrier_dispatch) = &dispatch.carrier {
+            // A carrier dispatch is only created at admission, before this
+            // read, so a claim always finds the carrier checked above. If it
+            // did not, the claim's lease lapses and recovery sends it.
+            let Some((carrier, _slots)) = &carrier else {
+                return Ok(false);
+            };
+            let sent = self.send_carrier_dispatch(&dispatch, carrier_dispatch, carrier).await?;
+            self.finish_service_call_dispatch(&dispatch.call_id, sent).await?;
+            return Ok(true);
+        }
         let target = self.in_namespace(&dispatch.namespace);
         let input = match &dispatch.blob {
             Some(blob) => json!({"input": {"codec": "avro", "blob": blob}}),
@@ -872,7 +952,25 @@ impl crate::runtime::Runtime {
         }
     }
 
-    fn spawn_dispatches(&self, calls: Vec<String>) {
+    /// One recovery pass whose dispatches are awaited (tests).
+    #[cfg(debug_assertions)]
+    pub(crate) async fn recover_service_call_dispatches_and_wait(&self) {
+        let calls = match self.recoverable_service_calls().await {
+            Ok(calls) => calls,
+            Err(error) => return eprintln!("service_call_dispatch_recovery_failed: {error}"),
+        };
+        let dispatches = calls.into_iter().map(|call| {
+            let runtime = self.clone();
+            tokio::spawn(async move { runtime.dispatch_service_call(&call).await })
+        }).collect::<Vec<_>>();
+        for dispatch in dispatches {
+            if let Ok(Err(error)) = dispatch.await {
+                eprintln!("service_call_dispatch_failed: {error}");
+            }
+        }
+    }
+
+    pub(crate) fn spawn_dispatches(&self, calls: Vec<String>) {
         for call in calls {
             let runtime = self.clone();
             tokio::spawn(async move {
@@ -924,6 +1022,16 @@ mod tests {
             ("failed", Some("handler_failed"), Some("No.")));
         assert_eq!(failed.outcome_metadata["caller_observed_error_type"], "declined");
         assert_eq!(without_dispatch(&json!({DISPATCH: {"kind": "workflow_query"}})), Value::Null);
+    }
+
+    #[test]
+    fn a_deferred_handlers_dispatch_replaces_any_already_in_the_metadata() {
+        // No stale lease or kind survives, as it would a recursive merge.
+        let stale = json!({"trace": "t-1", DISPATCH: {"kind": "workflow_query", "lease_expires_at": "2999-01-01T00:00:00.000000Z",
+            "attempts": 4, "extra": true}});
+        let fresh = json!({"kind": "invocable_http", "carrier": "billing", "attempts": 0});
+        let deferred = deferred_metadata(&stale, &json!({"carrier": "billing", DISPATCH: fresh.clone()}));
+        assert_eq!(deferred, json!({"trace": "t-1", "carrier": "billing", DISPATCH: fresh}));
     }
 
     #[test]

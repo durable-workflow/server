@@ -3022,6 +3022,8 @@ async fn prometheus_exposition(
             if principal.tenant.is_none() && runtime.namespace() == "default" {
                 request_metrics.append_exposition(&mut text);
                 runtime.auth_guard.append_exposition(&mut text);
+                // Server #1746 (slice 4): carrier deliveries, by carrier.
+                runtime.invocable_carriers().append_exposition(&mut text);
                 if runtime.strict_metrics_enabled() {
                     runtime.strict_declines().append_exposition(&mut text);
                 }

@@ -13,7 +13,7 @@ const nativeCratePaths = root => readFileSync(resolve(root, 'scripts/ci/native-c
 const nativeTree = (root, crate) => digest(execFileSync('/usr/bin/git',
   ['ls-tree', '-r', '--full-tree', 'HEAD', '--', ...crate], {cwd: root}));
 const ARTIFACTS = {
-  server: {files: ['server'], profile: 'dev', jobs: 2, memory: 6442450944},
+  server: {files: ['server'], profile: 'dev', jobs: 2, memory: 8589934592},
   'postgres-tests': {files: ['execution', 'postgres-qualification', 'server'], profile: 'test', jobs: 1,
     memory: 8589934592},
 };

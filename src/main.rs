@@ -1002,6 +1002,18 @@ async fn run() -> Result<(), Box<dyn Error>> {
     ) {
         eprintln!("{warning}");
     }
+    // Server #1746 (slice 4): the operator's invocable carriers, refused
+    // before storage opens. Errors name the setting and the rule, never a
+    // secret value. `Runtime::open` loads the same file into its store before
+    // its service-call recovery loop starts, so a lapsed carrier dispatch is
+    // never recovered without its carrier.
+    let invocable_carriers = durable_workflow_server::runtime::InvocableCarriers::from_setting(
+        env::var(durable_workflow_server::runtime::invocable_http::SETTING).ok().as_deref(),
+        &|name| env::var(name).ok(),
+    )?;
+    for carrier in invocable_carriers.summary() {
+        eprintln!("Invocable carrier {carrier}");
+    }
     // DW_AUTH_FAILURE_* and DW_TRUSTED_PROXIES, refused before storage opens.
     let auth_guard = durable_workflow_server::runtime::AuthGuardSettings::from_lookup(|key| env::var(key).ok())?;
     // DW_WATERLINE_* (server#1691), refused before storage opens.

@@ -702,6 +702,39 @@ impl Runtime {
         self.storage = Arc::new(storage);
         self
     }
+    /// Server #1746 (slice 4): replaces the invocable carriers `open` loaded
+    /// from `DW_INVOCABLE_CARRIERS_PATH`. The recovery loop started at open
+    /// may already have run a pass: a dispatch whose carrier was not
+    /// configured then was left alone, untouched, so this starts a recovery
+    /// pass that sends it now.
+    pub fn with_invocable_carriers(mut self, carriers: super::invocable_http::Carriers) -> Self {
+        let storage = match &*self.storage {
+            Storage::Sqlite(store) => Storage::Sqlite(store.with_invocable_carriers(carriers)),
+            Storage::Postgres(store) => Storage::Postgres(store.with_invocable_carriers(carriers)),
+            Storage::MySql(store) => Storage::MySql(store.with_invocable_carriers(carriers)),
+        };
+        self.storage = Arc::new(storage);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let runtime = self.clone();
+            handle.spawn(async move { runtime.recover_service_call_dispatches().await });
+        }
+        self
+    }
+
+    /// One service-call recovery pass, awaited to its end: every deferred
+    /// handler whose lease lapsed runs, or is left alone (Server #1746).
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub async fn run_service_call_recovery_pass(&self) {
+        self.recover_service_call_dispatches_and_wait().await;
+    }
+    pub(super) fn invocable_carriers(&self) -> super::invocable_http::Carriers {
+        match &*self.storage {
+            Storage::Sqlite(store) => store.carriers(),
+            Storage::Postgres(store) => store.carriers(),
+            Storage::MySql(store) => store.carriers(),
+        }
+    }
     pub(super) fn activity_failure_causes_enabled(&self) -> bool {
         match &*self.storage {
             Storage::Sqlite(store) => store.activity_failure_causes,
@@ -864,15 +897,15 @@ impl Runtime {
     }
 
     pub async fn open(database: &str, token: String) -> Result<Self> {
-        Self::open_database(DatabaseOptions::Sqlite(database), token, None).await
+        Self::open_database(DatabaseOptions::Sqlite(database), token, None, None).await
     }
 
     pub async fn open_postgres(options: PgConnectOptions, token: String) -> Result<Self> {
-        Self::open_database(DatabaseOptions::Postgres(options), token, None).await
+        Self::open_database(DatabaseOptions::Postgres(options), token, None, None).await
     }
 
     pub async fn open_mysql(options: MySqlConnectOptions, token: String) -> Result<Self> {
-        Self::open_database(DatabaseOptions::MySql(options), token, None).await
+        Self::open_database(DatabaseOptions::MySql(options), token, None, None).await
     }
 
     /// Opens a SQLite runtime with an explicit lease-credential policy.
@@ -887,7 +920,43 @@ impl Runtime {
         token: String,
         policy: crate::config_audit::WorkerLeaseCredential,
     ) -> Result<Self> {
-        Self::open_database(DatabaseOptions::Sqlite(database), token, Some(policy)).await
+        Self::open_database(DatabaseOptions::Sqlite(database), token, Some(policy), None).await
+    }
+
+    /// Opens a SQLite runtime with an explicit lease-credential policy and
+    /// these invocable carriers in place of `DW_INVOCABLE_CARRIERS_PATH`'s,
+    /// set before the service-call recovery loop starts (Server #1746).
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub async fn open_with_invocable_carriers(
+        database: &str,
+        token: String,
+        policy: crate::config_audit::WorkerLeaseCredential,
+        carriers: super::invocable_http::Carriers,
+    ) -> Result<Self> {
+        Self::open_database(DatabaseOptions::Sqlite(database), token, Some(policy), Some(carriers)).await
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub async fn open_postgres_with_invocable_carriers(
+        options: PgConnectOptions,
+        token: String,
+        policy: crate::config_audit::WorkerLeaseCredential,
+        carriers: super::invocable_http::Carriers,
+    ) -> Result<Self> {
+        Self::open_database(DatabaseOptions::Postgres(options), token, Some(policy), Some(carriers)).await
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub async fn open_mysql_with_invocable_carriers(
+        options: MySqlConnectOptions,
+        token: String,
+        policy: crate::config_audit::WorkerLeaseCredential,
+        carriers: super::invocable_http::Carriers,
+    ) -> Result<Self> {
+        Self::open_database(DatabaseOptions::MySql(options), token, Some(policy), Some(carriers)).await
     }
 
     #[cfg(debug_assertions)]
@@ -897,7 +966,7 @@ impl Runtime {
         token: String,
         policy: crate::config_audit::WorkerLeaseCredential,
     ) -> Result<Self> {
-        Self::open_database(DatabaseOptions::Postgres(options), token, Some(policy)).await
+        Self::open_database(DatabaseOptions::Postgres(options), token, Some(policy), None).await
     }
 
     #[cfg(debug_assertions)]
@@ -907,13 +976,14 @@ impl Runtime {
         token: String,
         policy: crate::config_audit::WorkerLeaseCredential,
     ) -> Result<Self> {
-        Self::open_database(DatabaseOptions::MySql(options), token, Some(policy)).await
+        Self::open_database(DatabaseOptions::MySql(options), token, Some(policy), None).await
     }
 
     async fn open_database(
         database: DatabaseOptions<'_>,
         token: String,
         lease_credential_policy: Option<crate::config_audit::WorkerLeaseCredential>,
+        invocable_carriers: Option<super::invocable_http::Carriers>,
     ) -> Result<Self> {
         Self::validate_token(&token)?;
         let policy = match lease_credential_policy {
@@ -932,6 +1002,16 @@ impl Runtime {
         let search_attribute_limit = super::search_attributes::configured_limit()?;
         let default_history_retention_days = Self::configured_history_retention_days()?;
         let repair_loop_throttle_seconds = Self::configured_repair_loop_throttle_seconds()?;
+        // Server #1746 (slice 4): the operator's invocable carriers, in the
+        // store before the service-call recovery loop starts, so the loop's
+        // first pass already sees them. `main` validates the same file
+        // first, with an error that names the rule.
+        let invocable_carriers = match invocable_carriers {
+            Some(carriers) => carriers,
+            None => super::invocable_http::Carriers::from_env()
+                .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_invocable_carriers_configuration"))?,
+        };
+        let invocable_carriers = Arc::new(std::sync::RwLock::new(invocable_carriers));
 
         macro_rules! configure_store {
             ($pool:expr) => {{
@@ -940,6 +1020,7 @@ impl Runtime {
                 store.search_attribute_limit = search_attribute_limit;
                 store.default_history_retention_days = default_history_retention_days;
                 store.repair_loop_throttle_seconds = repair_loop_throttle_seconds;
+                store.invocable_carriers = invocable_carriers.clone();
                 store.history_budget = history_budget;
                 store.workflow_task_lease_seconds = queries.workflow_task_lease_seconds;
                 store.activity_task_lease_seconds = queries.activity_task_lease_seconds;
@@ -3284,6 +3365,7 @@ impl Runtime {
     delegate!(recoverable_service_calls() -> Result<Vec<String>>);
     delegate!(claim_service_call_dispatch(call_id: &str, lease_seconds: i64) -> Result<Option<super::service_calls::handlers::Dispatch>>);
     delegate!(finish_service_call_dispatch(call_id: &str, dispatched: super::service_calls::handlers::Dispatched) -> Result<()>);
+    delegate!(carrier_dispatch_target(call_id: &str) -> Result<Option<super::service_calls::carriers::CarrierTarget>>);
     delegate!(await_service_call(call_id: &str, seconds: i64) -> Result<()>);
     delegate!(show_service_call(names: [&str; 3], id: &str) -> Result<Value>);
     delegate!(cancel_service_call(names: [&str; 3], id: &str, reason: Option<String>) -> Result<(StatusCode, Value)>);

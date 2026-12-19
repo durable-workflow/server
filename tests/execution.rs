@@ -369,6 +369,8 @@ mod authored_service_calls;
 mod workflow_service_calls;
 #[path = "execution/activity_service_calls.rs"]
 mod activity_service_calls;
+#[path = "execution/carrier_service_calls.rs"]
+mod carrier_service_calls;
 #[path = "execution/service_call_cancellation.rs"]
 mod service_call_cancellation;
 #[path = "execution/nexus_contract.rs"]
@@ -974,6 +976,42 @@ impl TestDatabase {
                     options.as_ref().clone(),
                     token.into(),
                     WorkerLeaseCredential::Declared,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Opens the runtime with these invocable carriers in place of
+    /// `DW_INVOCABLE_CARRIERS_PATH`'s, set before its recovery loop starts.
+    async fn open_with_carriers(
+        &self,
+        carriers: durable_workflow_server::runtime::InvocableCarriers,
+    ) -> Result<Runtime, durable_workflow_server::runtime::RuntimeError> {
+        match self {
+            Self::Sqlite(dir) => {
+                Runtime::open_with_invocable_carriers(
+                    dir.path().join("runtime.sqlite").to_str().unwrap(),
+                    "test-token".into(),
+                    WorkerLeaseCredential::Declared,
+                    carriers,
+                )
+                .await
+            }
+            Self::Postgres { options, .. } => {
+                let mut options = options.as_ref().clone();
+                if let Ok(host) = std::env::var("DW_EXECUTION_POSTGRES_RUNTIME_HOST") {
+                    options = options.host(&host);
+                }
+                Runtime::open_postgres_with_invocable_carriers(options, "test-token".into(), WorkerLeaseCredential::Declared, carriers)
+                    .await
+            }
+            Self::MySql { options, .. } => {
+                Runtime::open_mysql_with_invocable_carriers(
+                    options.as_ref().clone(),
+                    "test-token".into(),
+                    WorkerLeaseCredential::Declared,
+                    carriers,
                 )
                 .await
             }

@@ -131,6 +131,10 @@ pub(super) mod handlers;
 #[path = "service_call_activities.rs"]
 pub(crate) mod activities;
 
+/// Server #1746 (slice 4): the `invocable_http` handler kind, on both paths.
+#[path = "service_call_carriers.rs"]
+pub(crate) mod carriers;
+
 /// Server #1746: cancellation and continuation of linked calls.
 #[path = "service_call_cancellation.rs"]
 pub(crate) mod cancellation;
@@ -1239,6 +1243,9 @@ pub(crate) struct FollowUp {
     pub(crate) handler: Value,
     pub(crate) deferred: bool,
     pub(crate) wait_seconds: Option<i64>,
+    /// A deferred handler the response does not wait for (slice 4): it runs
+    /// off the request, and the answer is the call as admitted.
+    pub(crate) background: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1356,6 +1363,10 @@ impl super::Runtime {
         let Some(follow_up) = executed.follow_up else {
             return Ok((executed.status, executed.body));
         };
+        if follow_up.background {
+            self.spawn_dispatches(vec![follow_up.call_id.clone()]);
+            return self.executed_service_call(names, follow_up.call_id, Some(follow_up.handler)).await;
+        }
         // A dispatch another node holds answers the call; wait for it.
         if follow_up.deferred && !self.dispatch_service_call(&follow_up.call_id).await? {
             self.await_service_call(&follow_up.call_id, self.dispatch_wait_seconds()).await?;
@@ -1654,17 +1665,20 @@ store_methods! {
             // An activity worker long-polling the target queue finds it now.
             self.wake.notify_waiters();
         }
-        if workflow_bound {
+        if workflow_bound || kind == Some("invocable_carrier_request") {
             // A deferred handler runs after commit. An update's call waits
             // for the update's outcome as `dispatchWorkflowUpdate` does: a
-            // sync call by default, any call that asks to.
+            // sync call by default, any call that asks to. A carrier's call
+            // that waits for completion waits for its delivery; any other
+            // is sent off the request (slice 4).
             let deferred = call.is_open() && at(&call.metadata, handlers::DISPATCH).is_object();
             let waits = execution.wait_for.as_deref().unwrap_or(if mode == "sync" { "completed" } else { "accepted" }) == "completed";
             let wait_seconds = (kind == Some("workflow_update") && waits && call.is_open())
                 .then(|| execution.wait_timeout_seconds.unwrap_or(self.update_wait_seconds));
+            let background = deferred && !workflow_bound && !waits;
             if deferred || wait_seconds.is_some() {
                 return Ok(Executed { status: StatusCode::OK, body: Value::Null,
-                    follow_up: Some(FollowUp { call_id: call.id.clone(), handler, deferred, wait_seconds }) });
+                    follow_up: Some(FollowUp { call_id: call.id.clone(), handler, deferred, wait_seconds, background }) });
             }
         }
         Ok(Self::executed_view(&call, &endpoint, &service, &operation, handler))
@@ -1887,6 +1901,11 @@ store_methods! {
                 self.run_workflow_handler(&mut tx, call, operation, &input).await?
             } else if activities::runs(kind, operation) {
                 self.schedule_activity(&mut tx, call, operation, &input).await?
+            } else if let Some(carrier) = (kind == Some("invocable_carrier_request"))
+                .then(|| self.configured_carrier(operation, call.target_namespace.as_deref().unwrap_or_default())).flatten()
+            {
+                // Slice 4: a configured carrier is sent after commit.
+                Self::defer_carrier(&mut tx, call, operation, &carrier, &input).await?
             } else {
                 Self::dispatch_attempt(&mut tx, call, operation, execution, attempt, max).await?
             };
