@@ -308,9 +308,46 @@ jobs:
           retention-days: 30
           if-no-files-found: ignore
 
+  raw-protocol:
+    # .github issue 823: the docs-only raw protocol client drives every
+    # documented scenario through several legal orderings against the pushed
+    # linux/amd64 candidate and fails on a run left waiting with nothing to
+    # wake it, a lost signal or update, broken history or an undocumented
+    # result. The job is unprivileged: it pulls the public digest, holds no
+    # secrets and writes nothing. Publishing waits for it.
+    name: Raw protocol gate on linux/amd64
+    needs: [plan, build-amd64]
+    if: github.ref == format('refs/tags/{0}', inputs.tag)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the reviewed raw protocol client
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          repository: durable-workflow/.github
+          ref: 580650df0b4d679e03ebf6f7be3f0da97ceea6a1  # durable-workflow/.github raw protocol client
+          path: raw-protocol-client
+          persist-credentials: false
+
+      - name: Run every raw protocol scenario against the pushed linux/amd64 digest
+        env:
+          RAW_PROTOCOL_IMAGE: ${{ env.GHCR_IMAGE }}@${{ needs.build-amd64.outputs.digest }}
+        run: python3 -I raw-protocol-client/conformance/raw-protocol/run.py --report raw-protocol/report.json
+
+      - name: Keep the raw protocol report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+        with:
+          name: native-raw-protocol-amd64
+          path: raw-protocol
+          retention-days: 30
+          if-no-files-found: ignore
+
   publish:
     name: Tag, verify and attest the native index
-    needs: [plan, build-amd64, build-arm64]
+    needs: [plan, build-amd64, build-arm64, raw-protocol]
     if: github.ref == format('refs/tags/{0}', inputs.tag)
     runs-on: ubuntu-latest
     timeout-minutes: 20

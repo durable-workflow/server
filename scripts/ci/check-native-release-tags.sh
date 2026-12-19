@@ -734,7 +734,8 @@ rm -rf "$dispatch_scratch"
 # Each job's own condition, exactly: plan has none, so a wrong ref fails in
 # its verifier rather than skipping every job; every publishing job is gated
 # on the release tag's ref, and so is ui, the Waterline UI checks both image
-# builds wait for (server#1691).
+# builds wait for (server#1691), and raw-protocol, the docs-only protocol
+# gate publish waits for (.github issue 823).
 job_conditions=$(awk '
   /^jobs:/ { jobs = 1; next }
   jobs && /^  [a-z0-9-]+:$/ { if (job != "") print job "=" cond; job = substr($1, 1, length($1) - 1); cond = "none"; next }
@@ -746,6 +747,7 @@ expected_conditions="plan=none
 ui=$tag_gate
 build-amd64=$tag_gate
 build-arm64=$tag_gate
+raw-protocol=$tag_gate
 publish=$tag_gate
 scan-amd64=$tag_gate
 scan-arm64=$tag_gate"
@@ -756,6 +758,12 @@ got:
 $job_conditions"
 grep -q 'run: scripts/ci/verify-native-release-dispatch.sh' .github/workflows/native-release.yml \
   || fail "the plan job must run the dispatch verifier."
+# .github issue 823: publishing waits for the raw protocol gate, which runs the
+# docs-only client against the pushed linux/amd64 digest without secrets.
+grep -q '^    needs: \[plan, build-amd64, build-arm64, raw-protocol\]$' .github/workflows/native-release.yml \
+  || fail "publish must wait for the raw protocol gate."
+grep -q '^        run: python3 -I raw-protocol-client/conformance/raw-protocol/run.py --report raw-protocol/report.json$' \
+  .github/workflows/native-release.yml || fail "the raw protocol gate must run every scenario ordering."
 # Server #1012: the publish job generates both platform SBOMs from the
 # smoked digests before it tags anything, and attests both to the index in
 # both registries as SPDX predicates, so the step cannot silently disappear.
