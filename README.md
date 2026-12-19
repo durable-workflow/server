@@ -17,9 +17,9 @@ durable workflows. It records workflow state and history, matches tasks to
 workers, fires timers and schedules, manages namespaces, and resumes execution
 after process or infrastructure restarts.
 
-Applications connect through first-party Go, PHP, Python, and Rust
-SDKs. Workers
-run in your application environment and can scale independently from Server.
+Applications connect through first-party Go, PHP, Python, Rust, and
+TypeScript SDKs. Workers run in your application environment and can scale
+independently from Server.
 
 [Documentation](https://durable-workflow.com/docs/2.0/) | [Sample App](https://github.com/durable-workflow/sample-app) | [CLI](https://github.com/durable-workflow/cli) | [Waterline](https://github.com/durable-workflow/waterline)
 
@@ -146,6 +146,7 @@ URL in your provider manifest to your fork, and deploy from that fork.
 | PHP | [php.durable-workflow.com](https://php.durable-workflow.com/) | [`durable-workflow/sdk`](https://packagist.org/packages/durable-workflow/sdk) |
 | Python | [python.durable-workflow.com](https://python.durable-workflow.com/) | [`durable-workflow`](https://pypi.org/project/durable-workflow/) |
 | Rust | [rust.durable-workflow.com](https://rust.durable-workflow.com/) | [`durable-workflow`](https://crates.io/crates/durable-workflow) |
+| TypeScript | [typescript.durable-workflow.com](https://typescript.durable-workflow.com/) | [`@durable-workflow/sdk`](https://www.npmjs.com/package/@durable-workflow/sdk) |
 
 SDK clients start and inspect workflows. SDK workers register workflow and
 activity types, poll named task queues, execute user code, and report results
