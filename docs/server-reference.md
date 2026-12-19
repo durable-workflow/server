@@ -1904,69 +1904,22 @@ SDK and CLI preflight. Use
 backlog, projection, history, command-contract, and fleet diagnostics are
 required.
 
-The activity-grade external execution surface is published from
-`GET /api/cluster/info` at
-`worker_protocol.external_execution_surface_contract`. That manifest is the
-carrier-neutral umbrella for durable, bounded, external work: operator,
-platform, and integration automation first, with script or agent handlers as
-secondary consumers. It keeps workflow replay, ContinueAsNew, signal/update/query
-ordering, and event-history interpretation inside real runtimes. A
-human-readable summary lives in `docs/contracts/external-execution-surface.md`.
-Handler mappings are config-first: set `DW_EXTERNAL_EXECUTOR_CONFIG_PATH` to a
-`durable-workflow.external-executor.config` JSON file and, when needed, set
-`DW_EXTERNAL_EXECUTOR_CONFIG_OVERLAY` to apply an environment overlay before
-server validation. Cluster discovery publishes the config contract and redacted
-runtime diagnostics at `worker_protocol.external_executor_config_contract`.
-When a leased activity task matches a valid configured activity mapping by task
-queue and activity type, the activity poll response includes a redacted
-`task.external_executor` mapping block with the handler, carrier target, auth
-reference, rollout metadata, and config schema version.
-
-The first concrete invocable carrier contract is published at
-`worker_protocol.invocable_carrier_contract` with carrier type
-`invocable_http`. It is activity-task only: the target endpoint receives the
-external task input envelope over `POST` and must return the external task
-result envelope. The server validates `invocable_http` carrier config
-fail-closed, including absolute HTTPS `url` targets, HTTP only for loopback
-development targets, no embedded URL credentials, `POST` method, bounded
-`timeout_seconds`, optional bounded `retry_policy`, and activity-only
-capabilities, before mapping it onto pollable activity tasks. The carrier
-must also resolve an `auth_ref` for non-loopback targets; only loopback HTTP
-development targets may omit auth. Effective auth remains redacted in cluster
-diagnostics and activity poll responses.
-The Server never sends the HTTP request itself. A process you run must poll
-the activity queue, read `task.external_executor`, call the endpoint and
-report the result through the normal complete/fail paths. If nothing polls
-the queue, the activity task waits. A Server-side dispatcher will be built
-when users need it (#527).
-The carrier retry policy is transport-only: it may repeat transient HTTP delivery before a
-result is reported, while durable activity retry remains owned by the
-server/runtime after complete/fail reporting.
-For leased invocable mappings, `task.external_executor.dispatch` also exposes
-the attempt-level diagnostics needed to reason about one handler call: content
-types, configured transport timeout, task deadline fields, idempotency key
-source, normalized transport retry policy, durable retry authority, failure
-mapping, and the complete/fail result reporting paths.
-
-The carrier-neutral external task input envelope is published from
-`GET /api/cluster/info` at `worker_protocol.external_task_input_contract`.
-That manifest explicitly splits its scope: activity tasks are the
-activity-grade external-execution handler input, while workflow tasks are
-published for worker-protocol runtime compatibility and drift testing rather
-than as generic external handler work. Both shapes freeze task identity,
-attempt, queue, handler, workflow/run context, lease metadata, deadlines where
-relevant, payload metadata, idempotency keys, and versioning rules.
-Shared JSON fixtures are embedded in the manifest as artifact objects with
-stable artifact names, media types, SHA-256 digests, and examples. A
-human-readable summary lives in `docs/contracts/external-task-input.md`.
-
-The carrier-neutral external task result envelope is published from
-`GET /api/cluster/info` at `worker_protocol.external_task_result_contract`.
-That manifest freezes success, structured failure, malformed output,
-cancellation, handler crash, decode failure, and unsupported payload outcomes.
-Shared result fixtures use the same embedded artifact shape so CLI, SDK, and
-future carriers can validate parser behavior without repository-local fixture
-paths. A human-readable summary lives in
+Native publishes none of the PHP Server's external-execution manifests.
+Its `worker_protocol` holds only `version`, `server_capabilities` and
+`negotiation`: there is no `external_execution_surface_contract`,
+`external_executor_config_contract`, `invocable_carrier_contract`,
+`external_task_input_contract` or `external_task_result_contract`, and
+`capabilities.external_executor_config_contract` and
+`capabilities.invocable_carrier_contract` are `false`. Activity handler
+mappings are not supported: setting `DW_EXTERNAL_EXECUTOR_CONFIG_PATH` or
+`DW_EXTERNAL_EXECUTOR_CONFIG_OVERLAY` refuses startup (see the configuration
+audit table below), and activity polls carry no `task.external_executor`
+block. To run work behind an HTTPS endpoint, use a service-call carrier (see
+[invocable carriers](#invocable-carriers)), which Native sends itself, or run
+an ordinary activity worker that calls the endpoint. The envelope shapes a
+service-call carrier exchanges (`external-task-input` and
+`external-task-result`) are summarized in
+`docs/contracts/external-task-input.md` and
 `docs/contracts/external-task-result.md`.
 
 Within worker protocol version `1.17`, `worker_protocol.version`,
