@@ -3465,7 +3465,9 @@ name or exact URL, and the carrier must list the call's target namespace.
 
 - **Targets.** The `url` is absolute `https` without user info or a
   fragment. Plain `http` is accepted only for a loopback host (`127.0.0.1`,
-  `[::1]` or `localhost`) with `allow_private_targets: true`. Every resolved address is checked after DNS
+  `[::1]` or `localhost`) with `allow_private_targets: true`, and a carrier
+  may omit `auth_ref` only for such a host. A carrier that uses either
+  exemption must resolve to loopback addresses only. Every resolved address is checked after DNS
   resolution and again on each redirect hop. Private, loopback, shared
   (`100.64.0.0/10`) and unique-local addresses are refused unless the
   carrier sets `allow_private_targets: true`. Link-local, cloud metadata,
@@ -3477,15 +3479,22 @@ name or exact URL, and the carrier must list the call's target namespace.
   and `connect_timeout_seconds` (default 5) each connection.
   `max_request_bytes` and `max_response_bytes` (default 4 MiB, up to
   64 MiB) bound the bodies; a larger response is not read past the limit.
-  `max_concurrent_deliveries` (top level, default 32) bounds a node's open
-  deliveries.
+  `max_concurrent_deliveries` bounds a node's open deliveries: at the top
+  level (default 32) across all carriers, and on a carrier (default 8, at
+  most the top-level value) for that carrier alone, so one slow carrier
+  cannot hold every slot. A call waiting for a slot holds no lease. A
+  succeeded result larger than `DW_MAX_PAYLOAD_BYTES` once decoded fails
+  the call as `invocable_carrier_result_too_large`.
 - **TLS.** Certificates are verified against the bundled Mozilla roots, or
   only against `ca_bundle_path` when it is set. Verification cannot be
   turned off.
 - **Secrets.** `auth_refs` entries are `env` or `token_file` (a bearer
   token, the file re-read for each delivery), or `hmac_sha256` (`env` or
   `path`, optional `key_id`), which signs `timestamp.body` into
-  `X-Durable-Workflow-Signature: v1=<hex>`. Secret values are never logged,
+  `X-Durable-Workflow-Signature: v1=<hex>`. The signature covers only the
+  timestamp and the body, so a receiver must refuse a timestamp outside a
+  short window and take the idempotency key from the body's
+  `task.idempotency_key`, not from a header. Secret values are never logged,
   recorded on the call or exposed in metrics.
 - **Delivery.** At least once: the request is sent after the admitting
   transaction commits, and every delivery of a call, including a re-send
@@ -3493,7 +3502,10 @@ name or exact URL, and the carrier must list the call's target namespace.
   `task.idempotency_key`. Transport retries follow `retry_policy` and stop
   before the call's deadline. The carrier's result envelope completes or
   fails the call; a transport failure fails it with a typed
-  `invocable_carrier_*` reason.
+  `invocable_carrier_*` reason. A dispatch whose carrier is no longer in the
+  file, or no longer lists the call's namespace, is left alone and logged
+  once per node (`invocable_carrier_dispatch_left_alone`) until the call's
+  deadline.
 - **Observability.** `dw_invocable_carrier_deliveries_total{carrier,result}`
   on `GET /metrics`, and one `invocable_carrier_dispatch` JSON line on
   stderr per dispatch, without URLs, headers, bodies or secrets.

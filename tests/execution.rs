@@ -982,6 +982,42 @@ impl TestDatabase {
         }
     }
 
+    /// Opens the runtime with these invocable carriers in place of
+    /// `DW_INVOCABLE_CARRIERS_PATH`'s, set before its recovery loop starts.
+    async fn open_with_carriers(
+        &self,
+        carriers: durable_workflow_server::runtime::InvocableCarriers,
+    ) -> Result<Runtime, durable_workflow_server::runtime::RuntimeError> {
+        match self {
+            Self::Sqlite(dir) => {
+                Runtime::open_with_invocable_carriers(
+                    dir.path().join("runtime.sqlite").to_str().unwrap(),
+                    "test-token".into(),
+                    WorkerLeaseCredential::Declared,
+                    carriers,
+                )
+                .await
+            }
+            Self::Postgres { options, .. } => {
+                let mut options = options.as_ref().clone();
+                if let Ok(host) = std::env::var("DW_EXECUTION_POSTGRES_RUNTIME_HOST") {
+                    options = options.host(&host);
+                }
+                Runtime::open_postgres_with_invocable_carriers(options, "test-token".into(), WorkerLeaseCredential::Declared, carriers)
+                    .await
+            }
+            Self::MySql { options, .. } => {
+                Runtime::open_mysql_with_invocable_carriers(
+                    options.as_ref().clone(),
+                    "test-token".into(),
+                    WorkerLeaseCredential::Declared,
+                    carriers,
+                )
+                .await
+            }
+        }
+    }
+
     async fn failure_count(&self, activity_id: &str, failure_id: &str, non_retryable: bool) -> i64 {
         let query = "SELECT COUNT(*) FROM workflow_failures WHERE source_id=$1 AND id=$2 AND non_retryable=$3 AND source_kind='activity_execution' AND propagation_kind='activity' AND failure_category='activity' AND handled=false";
         match self {

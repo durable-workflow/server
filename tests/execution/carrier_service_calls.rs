@@ -229,7 +229,7 @@ async fn rows(database: &TestDatabase, sql: &str) -> Vec<(String, String)> {
 async fn authored(fields: Value, replies: Vec<Reply>, workflow: &str) -> (Vec<Value>, Vec<Seen>, TestDatabase, Runtime) {
     let (url, log) = carrier(replies).await;
     let database = TestDatabase::new().await;
-    let runtime = database.open().await.unwrap().with_invocable_carriers(carriers(&url, fields));
+    let runtime = database.open_with_carriers(carriers(&url, fields)).await.unwrap();
     let app = router(runtime.clone());
     billing_catalog(&app, &[("charge", operation())]).await;
     let (caller_run, task) = caller(&app, workflow).await;
@@ -249,7 +249,7 @@ fn failed_reason(events: &[Value]) -> (Vec<Value>, Value) {
 async fn a_configured_carrier_runs_an_authored_call_once_and_its_result_resumes_the_caller() {
     let (url, log) = carrier(vec![Reply::Succeed]).await;
     let database = TestDatabase::new().await;
-    let runtime = database.open().await.unwrap().with_invocable_carriers(carriers(&url, json!({})));
+    let runtime = database.open_with_carriers(carriers(&url, json!({}))).await.unwrap();
     let app = router(runtime.clone());
     billing_catalog(&app, &[("charge", operation())]).await;
     let (caller_run, task) = caller(&app, "carrier-caller").await;
@@ -302,7 +302,7 @@ async fn a_configured_carrier_runs_an_authored_call_once_and_its_result_resumes_
     assert_eq!((status, finished["run_status"].clone()), (StatusCode::OK, json!("completed")), "{finished}");
 
     // Cold replay: a fresh node reads the same history and sends nothing.
-    let fresh = database.open().await.unwrap().with_invocable_carriers(carriers(&url, json!({})));
+    let fresh = database.open_with_carriers(carriers(&url, json!({}))).await.unwrap();
     let cold = run_history(&router(fresh.clone()), &caller_run["workflow_id"], &caller_run["run_id"]).await;
     assert_eq!(service_events(&cold), events);
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -390,7 +390,7 @@ async fn retryable_answers_are_retried_within_the_deadline_with_one_idempotency_
 async fn a_retried_caller_completion_sends_one_request() {
     let (url, log) = carrier(vec![Reply::Succeed]).await;
     let database = TestDatabase::new().await;
-    let runtime = database.open().await.unwrap().with_invocable_carriers(carriers(&url, json!({})));
+    let runtime = database.open_with_carriers(carriers(&url, json!({}))).await.unwrap();
     let app = router(runtime.clone());
     billing_catalog(&app, &[("charge", operation())]).await;
     let (caller_run, task) = caller(&app, "carrier-worker-retry").await;
@@ -409,15 +409,25 @@ async fn a_retried_caller_completion_sends_one_request() {
     database.remove().await;
 }
 
-#[tokio::test]
-async fn a_server_that_stops_mid_delivery_is_resumed_by_another_with_the_same_idempotency_key() {
+/// A call whose first Server stopped while its request was open at a
+/// stalled carrier, and whose dispatch lease then lapsed: the caller's run,
+/// the stalled request, the call id, the call's metadata as stored, and the
+/// stalled carrier's release.
+struct Stopped {
+    caller_run: Value,
+    held: Vec<Seen>,
+    id: String,
+    metadata: String,
+    release: Arc<tokio::sync::Notify>,
+}
+
+async fn stopped_mid_delivery(database: &TestDatabase, workflow: &str) -> Stopped {
     let release = Arc::new(tokio::sync::Notify::new());
     let (stalled, stalled_log) = carrier(vec![Reply::Hold(release.clone())]).await;
-    let database = TestDatabase::new().await;
-    let first = database.open().await.unwrap().with_invocable_carriers(carriers(&stalled, json!({})));
+    let first = database.open_with_carriers(carriers(&stalled, json!({}))).await.unwrap();
     let app = router(first.clone());
     billing_catalog(&app, &[("charge", operation())]).await;
-    let (caller_run, task) = caller(&app, "carrier-restart").await;
+    let (caller_run, task) = caller(&app, workflow).await;
     let (status, body) = finish_task(&app, &task, json!([call_command("charge")])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let held = requests(&stalled_log, 1).await;
@@ -425,17 +435,36 @@ async fn a_server_that_stops_mid_delivery_is_resumed_by_another_with_the_same_id
     first.close().await;
 
     // Its dispatch lease lapses; the call is still accepted.
-    let (id, metadata) = rows(&database, &metadata_sql(&database)).await.remove(0);
+    let (id, metadata) = rows(&database, &metadata_sql(database)).await.remove(0);
     let mut metadata: Value = serde_json::from_str(&metadata).unwrap();
     assert_eq!(metadata["service_call_dispatch"]["attempts"], 1, "{metadata}");
     metadata["service_call_dispatch"]["lease_expires_at"] = json!("2020-01-02T03:04:05.000000Z");
     let text = metadata.to_string().replace('\'', "''");
     database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_service_calls SET metadata='{text}' WHERE id='{id}'"))).await;
+    let metadata = stored_metadata(database, &id).await;
+    Stopped { caller_run, held, id, metadata, release }
+}
+
+async fn stored_metadata(database: &TestDatabase, id: &str) -> String {
+    rows(database, &format!("{} WHERE id='{id}'", metadata_sql(database))).await.remove(0).1
+}
+
+async fn call_status(database: &TestDatabase, id: &str) -> String {
+    rows(database, &format!("SELECT id,status FROM workflow_service_calls WHERE id='{id}'")).await.remove(0).1
+}
+
+#[tokio::test]
+async fn a_server_that_stops_mid_delivery_is_resumed_by_another_with_the_same_idempotency_key() {
+    let database = TestDatabase::new().await;
+    let Stopped { caller_run, held, id, release, .. } = stopped_mid_delivery(&database, "carrier-restart").await;
 
     // A restarted Server recovers the dispatch and sends it again, with the
-    // same carrier request id, to the same carrier name.
+    // same carrier request id, to the same carrier name. Its carriers are in
+    // the store before its recovery loop starts, so whichever pass runs
+    // first (the loop's or this one) finds the carrier.
     let (url, log) = carrier(vec![Reply::Succeed]).await;
-    let second = database.open().await.unwrap().with_invocable_carriers(carriers(&url, json!({})));
+    let second = database.open_with_carriers(carriers(&url, json!({}))).await.unwrap();
+    second.run_service_call_recovery_pass().await;
     let app = router(second.clone());
     let resent = requests(&log, 1).await;
     assert_eq!(resent[0].header("idempotency-key"), held[0].header("idempotency-key"));
@@ -454,6 +483,137 @@ async fn a_server_that_stops_mid_delivery_is_resumed_by_another_with_the_same_id
     database.remove().await;
 }
 
+#[tokio::test]
+async fn a_dispatch_whose_carrier_is_not_configured_for_its_namespace_at_send_time_is_left_alone() {
+    let database = TestDatabase::new().await;
+    let Stopped { caller_run, held, id, metadata, release } = stopped_mid_delivery(&database, "carrier-left-alone").await;
+    let (url, log) = carrier(vec![Reply::Succeed]).await;
+
+    // A Server without the carrier (the window between open and a late
+    // configuration) recovers the lapsed dispatch: it sends nothing and
+    // records nothing, not even a claim.
+    let bare = database.open().await.unwrap();
+    bare.run_service_call_recovery_pass().await;
+    bare.run_service_call_recovery_pass().await;
+    assert_eq!(stored_metadata(&database, &id).await, metadata, "the dispatch is untouched");
+    assert_eq!(call_status(&database, &id).await, "accepted");
+    bare.close().await;
+
+    // A Server whose carrier no longer lists the call's namespace leaves it
+    // alone the same way.
+    let elsewhere = database.open_with_carriers(carriers(&url, json!({"namespaces": ["elsewhere"]}))).await.unwrap();
+    elsewhere.run_service_call_recovery_pass().await;
+    assert_eq!(stored_metadata(&database, &id).await, metadata, "the dispatch is untouched");
+    assert_eq!(call_status(&database, &id).await, "accepted");
+    assert!(log.lock().unwrap().is_empty(), "nothing is sent");
+
+    // Configured again, the carrier receives the call with its idempotency
+    // key, and the call completes.
+    let configured = elsewhere.with_invocable_carriers(carriers(&url, json!({})));
+    let resent = requests(&log, 1).await;
+    assert_eq!(resent[0].header("idempotency-key"), held[0].header("idempotency-key"));
+    let app = router(configured.clone());
+    caller_resumed(&app, &caller_run["run_id"]).await;
+    assert_eq!(call_status(&database, &id).await, "completed");
+    let stored: Value = serde_json::from_str(&stored_metadata(&database, &id).await).unwrap();
+    assert_eq!(stored["carrier_delivery"]["deliveries"], 1, "{stored}");
+    release.notify_waiters();
+    configured.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn command_metadata_cannot_set_the_servers_dispatch_or_carrier_keys() {
+    let (url, log) = carrier(vec![Reply::Succeed]).await;
+    let database = TestDatabase::new().await;
+    let runtime = database.open_with_carriers(carriers(&url, json!({}))).await.unwrap();
+    let app = router(runtime.clone());
+    billing_catalog(&app, &[("charge", operation())]).await;
+    let (caller_run, task) = caller(&app, "carrier-metadata").await;
+    let mut command = call_command("charge");
+    // A lease far in the future would hold the dispatch forever if it
+    // survived into the call's dispatch.
+    command["metadata"] = json!({"caller_sdk_language": "sdk-php", "trace_id": "t-7",
+        "service_call_dispatch": {"lease_expires_at": "2999-01-01T00:00:00.000000Z", "attempts": 3, "kind": "workflow_query"},
+        "carrier": "evil", "carrier_request_id": "FIXED", "carrier_endpoint": "https://evil.example/", "carrier_delivery": {"deliveries": 9},
+        "nexus_result": {"codec": "avro", "blob": "AA=="}, "workflow_sequence": 42, "caller_workflow_run_id": "someone-else"});
+    let (status, body) = finish_task(&app, &task, json!([command])).await;
+    assert_eq!((status, body["recorded"].clone()), (StatusCode::OK, json!(true)), "{body}");
+    caller_resumed(&app, &caller_run["run_id"]).await;
+    let history = run_history(&app, &caller_run["workflow_id"], &caller_run["run_id"]).await;
+    let events = service_events(&history);
+    assert_eq!(event_types(&events), [json!("ServiceCallStarted"), json!("ServiceCallCompleted")], "{history}");
+    let call_id = events[0]["payload"]["service_call_id"].as_str().unwrap().to_owned();
+    let (status, call) = namespaces::scoped(&app, BILLING, "GET", &format!("{OPERATIONS}/charge/service-calls/{call_id}"), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{call}");
+    let metadata = &call["metadata"];
+    assert_eq!((metadata["trace_id"].clone(), metadata["caller_sdk_language"].clone(), metadata["carrier"].clone(),
+        metadata["carrier_delivery"]["deliveries"].clone(), metadata["workflow_sequence"].clone(), metadata["caller_workflow_run_id"].clone()),
+        (json!("t-7"), json!("sdk-php"), json!("billing-http"), json!(1), json!(1), caller_run["run_id"].clone()), "{call}");
+    assert_eq!(metadata["carrier_request_id"], call["resolved_target_reference"], "{call}");
+    assert_ne!(metadata["carrier_request_id"], "FIXED", "{call}");
+    assert_ne!(metadata["carrier_endpoint"], "https://evil.example/", "{call}");
+    assert!(metadata.get("service_call_dispatch").is_none() && metadata.get("nexus_result") != Some(&json!({"codec": "avro", "blob": "AA=="})),
+        "{call}");
+    assert_eq!(log.lock().unwrap().len(), 1);
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn a_call_waiting_for_its_carriers_slot_holds_no_lease_and_spends_no_claim() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (url, log) = carrier(vec![Reply::Hold(release.clone()), Reply::Succeed]).await;
+    let database = TestDatabase::new().await;
+    // The carrier sends one call at a time.
+    let runtime = database.open_with_carriers(carriers(&url, json!({"max_concurrent_deliveries": 1}))).await.unwrap();
+    let app = router(runtime.clone());
+    let mut asynchronous = operation();
+    asynchronous["operation_mode"] = json!("async");
+    billing_catalog(&app, &[("charge", asynchronous)]).await;
+    let execute = format!("{OPERATIONS}/charge/execute");
+    let (status, first) = namespaces::scoped(&app, BILLING, "POST", &execute, json!({"arguments": request_payload()})).await;
+    assert_eq!((status, first["status"].clone()), (StatusCode::OK, json!("accepted")), "{first}");
+    requests(&log, 1).await;
+    let (status, second) = namespaces::scoped(&app, BILLING, "POST", &execute, json!({"arguments": request_payload()})).await;
+    assert_eq!((status, second["status"].clone()), (StatusCode::OK, json!("accepted")), "{second}");
+    let id = second["id"].as_str().unwrap().to_owned();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    // The second call waits for the slot without a lease or a claim, so a
+    // recovery pass (once its admission grace is over) neither takes it over
+    // nor queues it twice.
+    let waiting: Value = serde_json::from_str(&stored_metadata(&database, &id).await).unwrap();
+    assert_eq!(waiting["service_call_dispatch"]["attempts"], 0, "{waiting}");
+    assert!(waiting["service_call_dispatch"].get("lease_expires_at").is_none(), "{waiting}");
+    database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_service_calls SET updated_at='2020-01-01 00:00:00' WHERE id='{id}'"))).await;
+    for _ in 0..(MAX_CLAIMS + 1) {
+        runtime.run_service_call_recovery_pass().await;
+    }
+    let waiting: Value = serde_json::from_str(&stored_metadata(&database, &id).await).unwrap();
+    assert_eq!(waiting["service_call_dispatch"]["attempts"], 0, "{waiting}");
+    assert_eq!(log.lock().unwrap().len(), 1, "the second call is not sent while the first holds the slot");
+
+    // The first call's answer frees the slot, and the second is sent once.
+    release.notify_waiters();
+    let shown = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let (_, shown) = namespaces::scoped(&app, BILLING, "GET", &format!("{OPERATIONS}/charge/service-calls/{id}"), Value::Null).await;
+            if shown["status"] != "accepted" {
+                break shown;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.expect("the second call closes");
+    assert_eq!((shown["status"].clone(), shown["metadata"]["carrier_delivery"]["deliveries"].clone()), (json!("completed"), json!(1)), "{shown}");
+    assert_eq!(log.lock().unwrap().len(), 2);
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// `service_call_carriers::MAX_CLAIMS`.
+const MAX_CLAIMS: usize = 5;
+
 fn metadata_sql(database: &TestDatabase) -> String {
     match database {
         TestDatabase::Sqlite(_) => "SELECT id,metadata FROM workflow_service_calls",
@@ -467,7 +627,7 @@ async fn a_binding_without_a_configured_carrier_keeps_its_typed_refusal() {
     let (url, log) = carrier(vec![Reply::Succeed]).await;
     let database = TestDatabase::new().await;
     // `billing-http` serves only `elsewhere`, and `other` is not configured.
-    let runtime = database.open().await.unwrap().with_invocable_carriers(carriers(&url, json!({"namespaces": ["elsewhere"]})));
+    let runtime = database.open_with_carriers(carriers(&url, json!({"namespaces": ["elsewhere"]}))).await.unwrap();
     let app = router(runtime.clone());
     let mut other = operation();
     other["handler_binding"]["carrier"] = json!("other");
@@ -497,7 +657,7 @@ async fn a_binding_without_a_configured_carrier_keeps_its_typed_refusal() {
 async fn the_execute_route_runs_a_configured_carrier_inline_or_off_the_request() {
     let (url, log) = carrier(vec![Reply::Succeed]).await;
     let database = TestDatabase::new().await;
-    let runtime = database.open().await.unwrap().with_invocable_carriers(carriers(&url, json!({})));
+    let runtime = database.open_with_carriers(carriers(&url, json!({}))).await.unwrap();
     let app = router(runtime.clone());
     let mut asynchronous = operation();
     asynchronous["operation_mode"] = json!("async");

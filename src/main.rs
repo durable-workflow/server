@@ -1004,7 +1004,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
     }
     // Server #1746 (slice 4): the operator's invocable carriers, refused
     // before storage opens. Errors name the setting and the rule, never a
-    // secret value.
+    // secret value. `Runtime::open` loads the same file into its store before
+    // its service-call recovery loop starts, so a lapsed carrier dispatch is
+    // never recovered without its carrier.
     let invocable_carriers = durable_workflow_server::runtime::InvocableCarriers::from_setting(
         env::var(durable_workflow_server::runtime::invocable_http::SETTING).ok().as_deref(),
         &|name| env::var(name).ok(),
@@ -1084,7 +1086,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .with_avro_json_strict_workflow_workers(avro_json_strict_workflow_workers)
         .with_avro_json_strict_activity_workers(avro_json_strict_activity_workers)
         .with_activity_failure_causes(activity_failure_causes)
-        .with_invocable_carriers(invocable_carriers)
         .with_observability_context(matches!(env::var("DW_OBSERVABILITY_CONTEXT_ENABLED").as_deref(), Ok("1" | "true")));
     let runtime = if grouped_authoring {
         runtime.with_group_input_rollout()

@@ -254,9 +254,10 @@ pub(super) struct Store<DB: Backend> {
     /// reports. Reader restrictions on retained chains apply regardless.
     pub(super) activity_failure_causes: bool,
     /// Server #1746 (slice 4): the operator's invocable carriers
-    /// (`DW_INVOCABLE_CARRIERS_PATH`). One cell shared by every namespace's
-    /// store and by the recovery loop's runtime, which is cloned at open,
-    /// before the carriers are set.
+    /// (`DW_INVOCABLE_CARRIERS_PATH`), set when the store is configured at
+    /// open, before the recovery loop starts. One cell shared by every
+    /// namespace's store and by the recovery loop's runtime, so a later
+    /// `Runtime::with_invocable_carriers` reaches the loop too.
     pub(super) invocable_carriers: Arc<std::sync::RwLock<super::invocable_http::Carriers>>,
     /// Server #1598 (W3): strict Avro JSON workflow workers, while
     /// `DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED` is on.

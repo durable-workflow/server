@@ -488,10 +488,30 @@ guard and transport) and `service_call_carriers.rs` (the handler).
   carrier by name. A URL resolves only when it equals that carrier's
   configured `url` exactly, so the binding is an allow-list lookup and never
   a target. The request is always sent to the configured URL.
-- Workflow input never reaches the target. The command's
-  `request_payload`, options and metadata, and the execute request's
-  fields, become the envelope's payload and nothing else. They cannot name a
-  carrier, a URL, a header or a credential.
+- Workflow input never chooses the target. The carrier, its URL, its
+  headers and its credential come only from the operation's catalog binding
+  resolved against the operator's file. What a workflow or a client sends
+  goes to these places only:
+  - The command's `request_payload`, or the execute request's `arguments`,
+    becomes the envelope's `payloads.arguments`, and its `connection`
+    becomes `task.connection`. Nothing else from the command or the request
+    reaches the envelope.
+  - The command's `metadata` is copied onto the call's metadata, for the
+    caller's own records, without the keys the Server owns:
+    `service_call_dispatch`, every `carrier*` key (`carrier`,
+    `carrier_request_id`, `carrier_endpoint`, `carrier_handler`,
+    `carrier_delivery`), `nexus_result`, `control_plane`,
+    `service_call_attempts`, `retry_attempt_count`, `last_retry_failure`,
+    `linked_cancel`, `linked_initial_workflow_run_id`,
+    `activity_workflow_run_id` and `service_call_idempotency_key`. The
+    caller fields the Server stamps (`caller_workflow_instance_id`,
+    `caller_workflow_run_id`, `workflow_sequence`) are written after the
+    copy, so the command cannot set them either. The execute route copies
+    no request metadata onto the call.
+  - A deferred handler's `service_call_dispatch` replaces any dispatch
+    already on the call outright, so no key of it, such as a
+    `lease_expires_at` that would hold the dispatch forever, can survive
+    from elsewhere.
 - Each carrier lists the target namespaces whose operations may bind it, in
   `namespaces`. The list is required, and `"*"` allows every namespace. A
   catalog admin in another namespace therefore cannot spend a carrier's
@@ -501,8 +521,15 @@ guard and transport) and `service_call_carriers.rs` (the handler).
   - an absolute `https` URL;
   - `http` only for a loopback literal host (`127.0.0.1`, `[::1]` or
     `localhost`), and only with `allow_private_targets`, for local
-    development;
+    development. A carrier may omit `auth_ref` only for such a host too.
+    A carrier that uses either exemption must reach loopback and nothing
+    else: if any address its host resolves to is not loopback (for example a
+    `localhost` that DNS or `/etc/hosts` points elsewhere), the delivery is
+    refused with `invocable_carrier_target_refused`;
   - no user info, fragment, whitespace or control characters;
+  - a path and query that hyper accepts as an HTTP request target, so a
+    character it would refuse (such as `` ` ``, `<` or `>`) fails at
+    startup instead of at every delivery;
   - an ASCII host (a punycode name, or an IP literal);
   - `method` `POST` only.
 
@@ -519,9 +546,10 @@ address is the one dialed.**
   to one of the checked socket addresses. It never resolves the name a
   second time, so a short TTL cannot swap the address between check and
   connect.
-- An IPv4-mapped (`::ffff:a.b.c.d`), IPv4-compatible (`::a.b.c.d`), NAT64
-  well-known prefix (`64:ff9b::/96`) or 6to4 (`2002::/16`) IPv6 address is
-  classified by its embedded IPv4 address.
+- An IPv4-mapped (`::ffff:a.b.c.d`), IPv4-translated (`::ffff:0:a.b.c.d`,
+  `::ffff:0:0/96`), IPv4-compatible (`::a.b.c.d`), NAT64 well-known prefix
+  (`64:ff9b::/96`) or 6to4 (`2002::/16`) IPv6 address is classified by its
+  embedded IPv4 address.
 - Always refused, whatever the configuration:
   - unspecified (`0.0.0.0/8`, `::`);
   - link-local (`169.254.0.0/16`, `fe80::/10`), which holds the cloud
@@ -566,9 +594,30 @@ address is the one dialed.**
   past the limit is dropped mid-stream. Either way the call fails with
   `invocable_carrier_response_too_large`. The HTTP/1 parser bounds response
   headers.
-- `max_concurrent_deliveries`: a file-level setting, default 32, from 1 to
-  1024. It bounds the deliveries one node sends at once, across all
-  carriers. A dispatch waits for a slot, while its lease runs.
+- `max_concurrent_deliveries`, at two levels:
+  - on a carrier: default 8 (or the file-level value, if that is lower),
+    from 1 to the file-level value. It bounds that carrier's deliveries on
+    one node, so a slow or stalled carrier cannot hold every slot;
+  - at the file level: default 32, from 1 to 1024. It bounds the
+    deliveries one node sends at once, across all carriers, and is the outer
+    bound over the per-carrier limits.
+
+  A dispatch waits for its carrier's slot and then a node slot before it
+  takes the dispatch's lease, so a waiting call holds no lease, spends none
+  of its five claims, and is not taken over by a recovery pass. A node
+  queues one waiter per call.
+- **Memory.** A delivery holds its request body (at most
+  `max_request_bytes`) and its response body (at most `max_response_bytes`),
+  and parsing the response holds a small multiple of it while the envelope is
+  read. The worst case on one node is therefore about
+  `max_response_bytes` × the file-level `max_concurrent_deliveries`, plus the
+  request bodies: 128 MiB of responses at the defaults (4 MiB × 32), and up
+  to 64 GiB at the largest settings (64 MiB × 1024). Size the two settings
+  together for the node's memory.
+- **Result size.** A `succeeded` envelope whose result blob is larger than
+  the Server's payload limit (`DW_MAX_PAYLOAD_BYTES`, default 2 MiB) once
+  base64-decoded fails the call with `invocable_carrier_result_too_large`,
+  as no other path stores a result that large.
 
 **Transport.**
 - HTTP/1.1 over rustls (TLS 1.2 and 1.3, the `ring` provider, SNI). The
@@ -593,6 +642,19 @@ address is the one dialed.**
     `X-Durable-Workflow-Signature: v1=<hex HMAC-SHA256 of "<timestamp>.<body>">`,
     plus `X-Durable-Workflow-Key-Id` when the ref sets `key_id`.
 
+    The signature covers only `<timestamp>.<body>`: not the method, the
+    path, the `Host`, or any other header, `Idempotency-Key` included. A
+    receiver must therefore:
+    - recompute the HMAC over the timestamp header, a `.`, and the raw body
+      bytes as received, and compare it in constant time;
+    - refuse a timestamp outside a short window of its own clock (for
+      example five minutes either way), so a captured request cannot be
+      replayed later;
+    - take the idempotency key from the signed body
+      (`task.idempotency_key`, which equals `task.id`), never from the
+      unsigned `Idempotency-Key` header, and deduplicate on it, so a replay
+      inside the window runs nothing twice.
+
   The CLI schema's `profile`, `mtls` and `signed_headers` types refuse
   startup by name.
 - Secret values are held in zeroizing buffers, and their `Debug` output is
@@ -615,12 +677,32 @@ address is the one dialed.**
   transaction, and no request is sent while that transaction is open. After
   commit, a node takes the dispatch lease under the transition lock, sends
   the request, and records the outcome in a new transaction.
-- **Lease and recovery.** The lease is the carrier's whole budget plus a
-  margin: every delivery's timeout, plus the backoffs, plus 30 seconds. If a
-  node stops mid-dispatch, the recovery loop takes the lapsed lease and sends
-  again with the same idempotency key. After five claims the call fails with
-  `invocable_carrier_delivery_abandoned`, so a request that keeps killing its
-  node cannot loop.
+- **Lease and recovery.** A node takes the lease only once it holds its
+  delivery slots (see "Limits"). The lease is the carrier's whole budget
+  plus a margin: every delivery's timeout, plus the backoffs, plus 30
+  seconds. If a node stops mid-dispatch, the recovery loop takes the lapsed
+  lease and sends again with the same idempotency key. After five claims the
+  call fails with `invocable_carrier_delivery_abandoned`, so a request that
+  keeps killing its node cannot loop. Only a claim that held its slots and
+  started sending counts.
+- **Carriers at startup.** `Runtime::open` loads `DW_INVOCABLE_CARRIERS_PATH`
+  into the store before it starts the recovery loop, so the loop's first
+  pass after a restart already sees the configured carriers. (`main`
+  validates the same file earlier, for an error that names the rule.)
+- **Re-checked at send time.** Before a dispatch is claimed, its carrier is
+  looked up again in the current configuration, with the call's target
+  namespace. A carrier that is no longer configured, or no longer lists the
+  namespace, leaves the dispatch alone: nothing is sent, nothing is
+  recorded (not even a claim), and the node logs one
+  `invocable_carrier_dispatch_left_alone` line for the call, with the
+  carrier name and the reason, never a URL or secret. The call stays
+  `accepted`, and its own deadline still bounds it (`ServiceCallTimedOut`).
+  A Server started again with the carrier configured sends it. This is
+  chosen over a typed failure because the configuration is the operator's,
+  and a node restarted with a missing or edited file, or a rolling deploy
+  whose nodes briefly disagree, should not fail calls it could still send
+  once the file is right. A call with no deadline then waits until the
+  operator restores the carrier or cancels the call.
 - **Transport retries.** These follow the carrier's `retry_policy`, with
   the carrier contract's shape and bounds: `max_attempts` from 1 to 5
   (default 1), `backoff_seconds` (at most 5 entries, each from 0 to 300), and
@@ -658,10 +740,11 @@ the caller's `exception_type`:
 | `invocable_carrier_redirect_refused` | A redirect the policy does not follow. | No |
 | `invocable_carrier_tls_failed` | The TLS handshake or certificate check failed. | No |
 | `invocable_carrier_response_too_large` | The response exceeded `max_response_bytes`. | No |
+| `invocable_carrier_result_too_large` | A `succeeded` envelope's decoded result is over `DW_MAX_PAYLOAD_BYTES`. | No |
 | `invocable_carrier_request_too_large` | The envelope exceeded `max_request_bytes`. | No |
 | `invocable_carrier_auth_unavailable` | A `token_file` could not be read. | No |
 | `invocable_carrier_delivery_abandoned` | The dispatch was claimed five times without finishing. | No |
-| `invocable_carrier_unavailable` | No configured carrier matches the binding, or the carrier does not list the target namespace (authored path, at admission). | No |
+| `invocable_carrier_unavailable` | No configured carrier matches the binding, or the carrier does not list the target namespace (authored path, at admission only; after admission such a dispatch is left alone, see "Re-checked at send time"). | No |
 
 The call's metadata keeps `carrier_delivery`: the carrier name, the number
 of deliveries, the last HTTP status, the duration and, for a result
@@ -737,8 +820,8 @@ refuses. `capabilities.nexus` and the Nexus contract are unchanged.
 - **The response** is read as an `external-task-result` envelope for this
   task (`InvocableCarrierResultMapper::map`).
   - **`succeeded`** completes the call. Its `result.payload` (`avro` codec,
-    base64 blob) becomes the call's result envelope, and an absent payload
-    becomes the codec's null.
+    base64 blob, at most `DW_MAX_PAYLOAD_BYTES` once decoded) becomes the
+    call's result envelope, and an absent payload becomes the codec's null.
   - **`failed`** fails the call as above.
 - **The client path** waits for the dispatch when the call waits for
   completion: a sync operation, or `wait_for: completed`. It then answers

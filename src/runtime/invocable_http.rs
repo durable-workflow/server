@@ -18,7 +18,7 @@
 //! - **Secrets.** Bearer tokens and HMAC keys live in zeroizing buffers with
 //!   redacted `Debug`, and are only ever written into request headers.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fmt,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -64,7 +64,11 @@ const MAX_REDIRECTS: u64 = 5;
 const MAX_ATTEMPTS: u64 = 5;
 const MAX_BACKOFF_SECONDS: u64 = 300;
 const DEFAULT_CONCURRENT: u64 = 32;
+/// A carrier's own default in-flight limit, within the node-wide one.
+const DEFAULT_CARRIER_CONCURRENT: u64 = 8;
 const MAX_CONCURRENT: u64 = 1024;
+/// How many call ids a node remembers having logged as left alone.
+const MAX_LEFT_ALONE_LOGGED: usize = 4096;
 /// HTTP/1 read buffer, which bounds a response's status line and headers.
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 /// The longest typed failure a result envelope may name, and its message.
@@ -76,7 +80,6 @@ const MAX_FAILURE_MESSAGE_CHARS: usize = 2000;
 
 /// The typed failures a delivery can end in: the caller's `exception_type`.
 pub(crate) mod reasons {
-    pub(crate) const UNAVAILABLE: &str = "invocable_carrier_unavailable";
     pub(crate) const TIMEOUT: &str = "invocable_carrier_timeout";
     pub(crate) const UNREACHABLE: &str = "invocable_carrier_unreachable";
     pub(crate) const MALFORMED: &str = "invocable_carrier_malformed_output";
@@ -87,6 +90,7 @@ pub(crate) mod reasons {
     pub(crate) const REQUEST_TOO_LARGE: &str = "invocable_carrier_request_too_large";
     pub(crate) const AUTH_UNAVAILABLE: &str = "invocable_carrier_auth_unavailable";
     pub(crate) const ABANDONED: &str = "invocable_carrier_delivery_abandoned";
+    pub(crate) const RESULT_TOO_LARGE: &str = "invocable_carrier_result_too_large";
     pub(crate) const HANDLER_FAILED: &str = "invocable_carrier_handler_failed";
 }
 
@@ -152,6 +156,11 @@ impl Target {
         } else {
             path.to_owned()
         };
+        // The request target hyper sends: a path it would refuse fails here,
+        // at startup, and not at every delivery.
+        if path.parse::<hyper::Uri>().is_err() {
+            return Err("the url's path or query has characters an HTTP request target cannot carry".into());
+        }
         Ok(Self { scheme, host: parse_host(host)?, port, path })
     }
 
@@ -160,8 +169,9 @@ impl Target {
         self.scheme == other.scheme && self.host == other.host && self.port == other.port
     }
 
-    /// A loopback literal (or `localhost`): the only host plain HTTP may
-    /// name, for local development.
+    /// A loopback literal (or `localhost`): the only host plain HTTP, or a
+    /// carrier without auth, may name, for local development. Every address
+    /// such a host resolves to must also be loopback (`Carrier::loopback_only`).
     fn loopback_literal(&self) -> bool {
         match &self.host {
             Host::Name(name) => name == "localhost",
@@ -358,6 +368,10 @@ fn classify_v6(ip: Ipv6Addr) -> AddressClass {
     if ip == Ipv6Addr::LOCALHOST {
         return Private("loopback");
     }
+    // `::ffff:0:a.b.c.d`, the IPv4-translated form (`::ffff:0:0/96`).
+    if segments[..4].iter().all(|segment| *segment == 0) && segments[4] == 0xffff && segments[5] == 0 {
+        return classify_v4(Ipv4Addr::new((segments[6] >> 8) as u8, segments[6] as u8, (segments[7] >> 8) as u8, segments[7] as u8));
+    }
     // `::a.b.c.d`, the deprecated IPv4-compatible form.
     if segments[..6].iter().all(|segment| *segment == 0) {
         return classify_v4(Ipv4Addr::new((segments[6] >> 8) as u8, segments[6] as u8, (segments[7] >> 8) as u8, segments[7] as u8));
@@ -434,13 +448,20 @@ struct Auth {
     source: AuthSource,
 }
 
-/// A bearer token as a header value, refused when it cannot be one.
+/// A bearer token as a header value, refused when it cannot be one. The
+/// `Bearer <token>` text is built once, at its final size, in a zeroizing
+/// buffer, so no unzeroized copy of the token is left behind; the header
+/// value itself is marked sensitive and dropped with the request.
 fn bearer_header(token: &str) -> Option<HeaderValue> {
+    const PREFIX: &[u8] = b"Bearer ";
     let token = token.trim();
     if token.is_empty() {
         return None;
     }
-    let mut value = HeaderValue::from_str(&format!("Bearer {token}")).ok()?;
+    let mut text = Zeroizing::new(Vec::with_capacity(PREFIX.len() + token.len()));
+    text.extend_from_slice(PREFIX);
+    text.extend_from_slice(token.as_bytes());
+    let mut value = HeaderValue::from_bytes(&text).ok()?;
     value.set_sensitive(true);
     Some(value)
 }
@@ -503,9 +524,15 @@ pub(crate) struct Carrier {
     max_response_bytes: u64,
     retry: RetryPolicy,
     allow_private: bool,
+    /// The carrier uses the loopback development exemption (plain `http`,
+    /// or no auth_ref): every address its host resolves to must be loopback.
+    loopback_only: bool,
     max_redirects: u32,
     auth: Option<Auth>,
     tls: Option<Arc<rustls::ClientConfig>>,
+    /// This carrier's in-flight deliveries on this node
+    /// (`max_concurrent_deliveries`), within the node-wide slots.
+    slots: Arc<Semaphore>,
 }
 
 impl fmt::Debug for Carrier {
@@ -516,7 +543,8 @@ impl fmt::Debug for Carrier {
 }
 
 impl Carrier {
-    fn allows(&self, namespace: &str) -> bool {
+    /// Whether an operation in `namespace` may bind this carrier.
+    pub(crate) fn allows(&self, namespace: &str) -> bool {
         self.namespaces.as_ref().is_none_or(|names| names.iter().any(|name| name.eq_ignore_ascii_case(namespace)))
     }
 
@@ -553,7 +581,13 @@ impl Network for SystemNetwork {
 #[derive(Clone)]
 pub struct Carriers {
     carriers: Arc<BTreeMap<String, Arc<Carrier>>>,
+    /// The node-wide delivery slots, the outer bound over every carrier's own.
     slots: Arc<Semaphore>,
+    /// The calls this node is waiting to send or sending, so a recovery pass
+    /// does not queue a second waiter for the same call.
+    pending: Arc<Mutex<HashSet<String>>>,
+    /// The calls this node has logged as left alone, so each is logged once.
+    left_alone: Arc<Mutex<HashSet<String>>>,
     metrics: Arc<Mutex<BTreeMap<(String, String), u64>>>,
     network: Arc<dyn Network>,
 }
@@ -563,6 +597,8 @@ impl Default for Carriers {
         Self {
             carriers: Arc::default(),
             slots: Arc::new(Semaphore::new(1)),
+            pending: Arc::default(),
+            left_alone: Arc::default(),
             metrics: Arc::default(),
             network: Arc::new(SystemNetwork),
         }
@@ -597,6 +633,12 @@ impl Carriers {
     /// answers.
     pub fn none() -> Self {
         Self::default()
+    }
+
+    /// The carriers the process environment configures
+    /// (`DW_INVOCABLE_CARRIERS_PATH`), as `Runtime::open` loads them.
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_setting(std::env::var(SETTING).ok().as_deref(), &|name| std::env::var(name).ok())
     }
 
     /// The carriers named by `DW_INVOCABLE_CARRIERS_PATH`, or none when it
@@ -640,24 +682,28 @@ impl Carriers {
             if !valid_name {
                 return Err(format!("carrier name {name:?} must match [A-Za-z0-9._-]{{1,191}}"));
             }
-            let carrier = Self::carrier(name, carrier, &refs, lookup).map_err(|error| format!("carrier {name}: {error}"))?;
+            let carrier = Self::carrier(name, carrier, &refs, concurrent, lookup).map_err(|error| format!("carrier {name}: {error}"))?;
             parsed.insert(name.clone(), Arc::new(carrier));
         }
         Ok(Self {
             carriers: Arc::new(parsed),
             slots: Arc::new(Semaphore::new(usize::try_from(concurrent).unwrap_or(1))),
+            pending: Arc::default(),
+            left_alone: Arc::default(),
             metrics: Arc::default(),
             network: Arc::new(SystemNetwork),
         })
     }
 
-    fn carrier(name: &str, carrier: &Value, refs: &serde_json::Map<String, Value>, lookup: &dyn Fn(&str) -> Option<String>) -> Result<Carrier, String> {
+    fn carrier(name: &str, carrier: &Value, refs: &serde_json::Map<String, Value>, node_concurrent: u64, lookup: &dyn Fn(&str) -> Option<String>)
+        -> Result<Carrier, String>
+    {
         let Some(fields) = carrier.as_object() else {
             return Err("must be an object".into());
         };
         const KNOWN: &[&str] = &["type", "url", "method", "namespaces", "auth_ref", "timeout_seconds", "connect_timeout_seconds",
             "max_request_bytes", "max_response_bytes", "retry_policy", "allow_private_targets", "max_redirects", "ca_bundle_path",
-            "capabilities", "description"];
+            "max_concurrent_deliveries", "capabilities", "description"];
         if let Some(key) = fields.keys().find(|key| !KNOWN.contains(&key.as_str())) {
             return Err(format!("unknown field {key}"));
         }
@@ -706,6 +752,8 @@ impl Carriers {
         let request = whole(&carrier["max_request_bytes"], "max_request_bytes", DEFAULT_BODY_BYTES, MIN_RESPONSE_BYTES, MAX_BODY_BYTES)?;
         let response = whole(&carrier["max_response_bytes"], "max_response_bytes", DEFAULT_BODY_BYTES, MIN_RESPONSE_BYTES, MAX_BODY_BYTES)?;
         let redirects = whole(&carrier["max_redirects"], "max_redirects", 0, 0, MAX_REDIRECTS)?;
+        let concurrent = whole(&carrier["max_concurrent_deliveries"], "max_concurrent_deliveries", DEFAULT_CARRIER_CONCURRENT.min(node_concurrent), 1,
+            node_concurrent).map_err(|error| format!("{error} (at most the file-level max_concurrent_deliveries)"))?;
         let retry = Self::retry_policy(&carrier["retry_policy"])?;
         let auth = match text(&carrier["auth_ref"], "auth_ref")? {
             Some(reference) => Some(Self::auth(reference, refs.get(reference), lookup)?),
@@ -716,6 +764,7 @@ impl Carriers {
             Scheme::Http => None,
             Scheme::Https => Some(Self::tls(text(&carrier["ca_bundle_path"], "ca_bundle_path")?)?),
         };
+        let loopback_only = target.scheme == Scheme::Http || auth.is_none();
         Ok(Carrier {
             name: name.to_owned(),
             url: url.to_owned(),
@@ -727,9 +776,11 @@ impl Carriers {
             max_response_bytes: response,
             retry,
             allow_private,
+            loopback_only,
             max_redirects: u32::try_from(redirects).unwrap_or(0),
             auth,
             tls,
+            slots: Arc::new(Semaphore::new(usize::try_from(concurrent).unwrap_or(1))),
         })
     }
 
@@ -892,6 +943,28 @@ impl Carriers {
         carrier.filter(|carrier| carrier.allows(namespace))
     }
 
+    /// The carrier a dispatch sends to, re-checked at send time against the
+    /// current configuration: the carrier must still be configured and still
+    /// list the call's target namespace. None leaves the dispatch alone
+    /// (nothing is sent and nothing is recorded), and the call's own deadline
+    /// bounds it. The first time this node leaves a call alone it logs one
+    /// redacted line.
+    pub(crate) fn sendable(&self, name: &str, namespace: &str, call_id: &str) -> Option<Arc<Carrier>> {
+        let carrier = self.carriers.get(name).filter(|carrier| carrier.allows(namespace)).cloned();
+        if carrier.is_none() {
+            let mut logged = self.left_alone.lock().unwrap_or_else(|error| error.into_inner());
+            if logged.len() >= MAX_LEFT_ALONE_LOGGED {
+                logged.clear();
+            }
+            if logged.insert(call_id.to_owned()) {
+                let reason = if self.carriers.contains_key(name) { "namespace_not_listed" } else { "carrier_not_configured" };
+                eprintln!("{}", json!({"event": "invocable_carrier_dispatch_left_alone", "carrier": name, "service_call_id": call_id,
+                    "namespace": namespace, "reason": reason}));
+            }
+        }
+        carrier
+    }
+
     fn count(&self, carrier: &str, result: &str) {
         let mut metrics = self.metrics.lock().unwrap_or_else(|error| error.into_inner());
         *metrics.entry((carrier.to_owned(), result.to_owned())).or_default() += 1;
@@ -964,6 +1037,9 @@ impl Dispatched {
 enum Mapped {
     Envelope(Outcome),
     Malformed(String),
+    /// A `succeeded` envelope whose decoded result is over the Server's
+    /// payload limit.
+    TooLarge(String),
 }
 
 fn clipped(text: &str, chars: usize) -> String {
@@ -972,7 +1048,7 @@ fn clipped(text: &str, chars: usize) -> String {
 
 /// `InvocableCarrierResultMapper::map`: a result envelope for this task, or
 /// malformed output.
-fn map_response(status: u16, body: &[u8], task_id: &str, key: &str) -> Mapped {
+fn map_response(status: u16, body: &[u8], task_id: &str, key: &str, max_result_bytes: usize) -> Mapped {
     let Ok(envelope) = serde_json::from_slice::<Value>(body) else {
         return Mapped::Malformed(format!("The carrier answered HTTP {status} without a JSON result envelope."));
     };
@@ -991,8 +1067,10 @@ fn map_response(status: u16, body: &[u8], task_id: &str, key: &str) -> Mapped {
             payload => {
                 let codec = payload["codec"].as_str().map(str::trim);
                 let blob = payload["blob"].as_str();
-                match (codec, blob) {
-                    (Some(codec), Some(blob)) if codec.eq_ignore_ascii_case("avro") && base64_valid(blob) => {
+                match (codec, blob.and_then(decoded_len)) {
+                    (Some(codec), Some(length)) if codec.eq_ignore_ascii_case("avro") && length > max_result_bytes => Mapped::TooLarge(format!(
+                        "The carrier's result payload is {length} bytes, over the Server's payload limit of {max_result_bytes} bytes.")),
+                    (Some(codec), Some(_)) if codec.eq_ignore_ascii_case("avro") => {
                         Mapped::Envelope(Outcome::Succeeded(Some(json!({"codec": "avro", "blob": blob}))))
                     }
                     _ => Mapped::Malformed("The carrier's result payload is not an avro envelope with a base64 blob.".into()),
@@ -1021,9 +1099,10 @@ fn map_response(status: u16, body: &[u8], task_id: &str, key: &str) -> Mapped {
     }
 }
 
-fn base64_valid(blob: &str) -> bool {
+/// The decoded size of a base64 blob, or none when it is not base64.
+fn decoded_len(blob: &str) -> Option<usize> {
     use base64::Engine as _;
-    base64::engine::general_purpose::STANDARD.decode(blob).is_ok()
+    base64::engine::general_purpose::STANDARD.decode(blob).ok().map(|bytes| bytes.len())
 }
 
 /// A request to send: the envelope for each delivery, by delivery number and
@@ -1053,11 +1132,41 @@ fn io_failure(error: &io::Error, stage: &str) -> Failure {
     }
 }
 
+/// The delivery slots one dispatch holds for its whole run: its carrier's
+/// own, then one of the node's. Dropping it frees both and lets a later pass
+/// queue the call again.
+pub(crate) struct Slots {
+    _node: tokio::sync::OwnedSemaphorePermit,
+    _carrier: tokio::sync::OwnedSemaphorePermit,
+    _pending: Pending,
+}
+
+/// A call this node is waiting to send or sending.
+struct Pending {
+    calls: Arc<Mutex<HashSet<String>>>,
+    call_id: String,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.calls.lock().unwrap_or_else(|error| error.into_inner()).remove(&self.call_id);
+    }
+}
+
 impl Carriers {
-    /// One of the node's delivery slots (`max_concurrent_deliveries`), held
-    /// for a whole dispatch.
-    pub(crate) async fn slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.slots.clone().acquire_owned().await.ok()
+    /// Waits for `carrier`'s own slot (its `max_concurrent_deliveries`), then
+    /// for one of the node's (the file-level `max_concurrent_deliveries`).
+    /// The caller takes the dispatch's lease only once it holds both, so a
+    /// call that waits holds no lease and spends no claim. None when this
+    /// node is already waiting for or sending `call_id`.
+    pub(crate) async fn slots(&self, carrier: &Carrier, call_id: &str) -> Option<Slots> {
+        if !self.pending.lock().unwrap_or_else(|error| error.into_inner()).insert(call_id.to_owned()) {
+            return None;
+        }
+        let pending = Pending { calls: self.pending.clone(), call_id: call_id.to_owned() };
+        let carrier = carrier.slots.clone().acquire_owned().await.ok()?;
+        let node = self.slots.clone().acquire_owned().await.ok()?;
+        Some(Slots { _node: node, _carrier: carrier, _pending: pending })
     }
 
     /// Sends `request` to `carrier` under its retry policy, bounded by the
@@ -1102,12 +1211,13 @@ impl Carriers {
             let failure = match answer {
                 Ok((status, body)) => {
                     http_status = Some(status);
-                    match map_response(status, &body, request.task_id, request.task_id) {
+                    match map_response(status, &body, request.task_id, request.task_id, super::payload_limits::max_payload_bytes()) {
                         Mapped::Envelope(outcome) => {
                             self.count(&carrier.name, if matches!(outcome, Outcome::Succeeded(_)) { "succeeded" } else { "failed" });
                             return finished(outcome, deliveries, http_status);
                         }
                         Mapped::Malformed(message) => Failure::new(reasons::MALFORMED, message, carrier.retry.retryable_status(status)),
+                        Mapped::TooLarge(message) => Failure::new(reasons::RESULT_TOO_LARGE, message, false),
                     }
                 }
                 Err(failure) => failure,
@@ -1158,6 +1268,12 @@ impl Carriers {
             if let Err(class) = admit(address.ip(), carrier.allow_private) {
                 return Err(Failure::new(reasons::TARGET_REFUSED,
                     format!("The carrier's host resolved to a refused address ({class}); set allow_private_targets only for a loopback or private carrier."), false));
+            }
+            // The loopback development exemption holds only while the host
+            // reaches loopback and nothing else.
+            if carrier.loopback_only && classify(address.ip()) != AddressClass::Private("loopback") {
+                return Err(Failure::new(reasons::TARGET_REFUSED,
+                    "The carrier uses the loopback development exemption (plain http or no auth_ref), and its host resolved to an address that is not loopback.", false));
             }
         }
         Ok(addresses)
@@ -1302,6 +1418,9 @@ mod tests {
     use std::collections::VecDeque;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    /// The result limit the mapping tests use.
+    const LIMIT: usize = 2 * 1024 * 1024;
+
     fn ip(text: &str) -> IpAddr {
         text.parse().unwrap()
     }
@@ -1318,6 +1437,8 @@ mod tests {
             "https://exa mple.com/", "https://exämple.com/", "https://example.com:0/", "https://example.com:65536/", "https://example.com:08/",
             "https://[fe80::1%25eth0]/", "https://[::1/", "https://-bad.example/", "https://ex_ample.com/", "https://a..b/", "https:///path",
             "https://example.com\\@evil/",
+            // Request targets hyper refuses are refused at startup.
+            "https://example.com/a`b", "https://example.com/a<b", "https://example.com/a>b", "https://example.com/?q=<x>",
             // Decimal, octal, hexadecimal and short IPv4 forms.
             "https://2130706433/", "https://0177.0.0.1/", "https://0x7f.0.0.1/", "https://0x7f000001/", "https://127.1/", "https://127.0.1/",
             "https://017700000001/", "https://1.2.3.04/", "https://256.1.1.1/", "https://1.2.3.4.5/", "https://example.0x10/",
@@ -1373,6 +1494,9 @@ mod tests {
             ("::169.254.169.254", Forbidden("metadata")), ("64:ff9b::7f00:1", Private("loopback")), ("64:ff9b::a9fe:a9fe", Forbidden("metadata")),
             ("64:ff9b::808:808", Public), ("2002:7f00:1::1", Forbidden("loopback")), ("2002:a9fe:a9fe::1", Forbidden("metadata")),
             ("2002:0808:0808::1", Public),
+            // The IPv4-translated form `::ffff:0:a.b.c.d`.
+            ("::ffff:0:a9fe:a9fe", Forbidden("metadata")), ("::ffff:0:169.254.1.1", Forbidden("link_local")),
+            ("::ffff:0:7f00:1", Private("loopback")), ("::ffff:0:a00:1", Private("private")), ("::ffff:0:808:808", Public),
         ] {
             assert_eq!(classify(ip(address)), class, "{address}");
         }
@@ -1431,6 +1555,9 @@ mod tests {
             (json!({"capabilities": ["workflow_task"]}), "invalid_invocable_carrier_scope"),
             (json!({"surprise": true}), "unknown field surprise"),
             (json!({"type": "process"}), "type must be"),
+            (json!({"url": "https://billing.example/a`b"}), "request target"),
+            (json!({"max_concurrent_deliveries": 0}), "max_concurrent_deliveries"),
+            (json!({"max_concurrent_deliveries": 33}), "at most the file-level max_concurrent_deliveries"),
         ];
         for (change, expected) in cases {
             let mut carrier = valid.clone();
@@ -1481,30 +1608,90 @@ mod tests {
             "task": {"id": "T1", "kind": "activity_task", "attempt": 1, "idempotency_key": "T1"},
             "result": {"payload": {"codec": "avro", "blob": "AA=="}}});
         let body = serde_json::to_vec(&success).unwrap();
-        assert_eq!(map_response(200, &body, "T1", "T1"), Mapped::Envelope(Outcome::Succeeded(Some(json!({"codec": "avro", "blob": "AA=="})))));
-        assert!(matches!(map_response(200, &body, "T2", "T2"), Mapped::Malformed(_)), "another task's envelope");
-        assert!(matches!(map_response(500, &body, "T1", "T1"), Mapped::Malformed(_)), "success needs a 2xx");
-        assert!(matches!(map_response(200, b"{not json", "T1", "T1"), Mapped::Malformed(_)));
+        assert_eq!(map_response(200, &body, "T1", "T1", LIMIT), Mapped::Envelope(Outcome::Succeeded(Some(json!({"codec": "avro", "blob": "AA=="})))));
+        assert!(matches!(map_response(200, &body, "T2", "T2", LIMIT), Mapped::Malformed(_)), "another task's envelope");
+        assert!(matches!(map_response(500, &body, "T1", "T1", LIMIT), Mapped::Malformed(_)), "success needs a 2xx");
+        assert!(matches!(map_response(200, b"{not json", "T1", "T1", LIMIT), Mapped::Malformed(_)));
         let mut bad_blob = success.clone();
         bad_blob["result"]["payload"]["blob"] = json!("%%%");
-        assert!(matches!(map_response(200, &serde_json::to_vec(&bad_blob).unwrap(), "T1", "T1"), Mapped::Malformed(_)));
+        assert!(matches!(map_response(200, &serde_json::to_vec(&bad_blob).unwrap(), "T1", "T1", LIMIT), Mapped::Malformed(_)));
         let mut empty = success.clone();
         empty["result"] = json!({});
-        assert_eq!(map_response(200, &serde_json::to_vec(&empty).unwrap(), "T1", "T1"), Mapped::Envelope(Outcome::Succeeded(None)));
+        assert_eq!(map_response(200, &serde_json::to_vec(&empty).unwrap(), "T1", "T1", LIMIT), Mapped::Envelope(Outcome::Succeeded(None)));
         let failure = json!({"schema": RESULT_SCHEMA, "version": 1, "outcome": {"status": "failed", "retryable": true, "recorded": true},
             "task": {"id": "T1", "kind": "activity_task", "attempt": 1, "idempotency_key": "T1"},
             "failure": {"kind": "application", "classification": "application_error", "message": "Card declined.\u{0}", "type": "CardDeclined"}});
-        let Mapped::Envelope(Outcome::Failed { reason, message, details }) = map_response(422, &serde_json::to_vec(&failure).unwrap(), "T1", "T1") else {
+        let Mapped::Envelope(Outcome::Failed { reason, message, details }) = map_response(422, &serde_json::to_vec(&failure).unwrap(), "T1", "T1", LIMIT) else {
             panic!("a failure envelope");
         };
         assert_eq!((reason.as_str(), message.as_str()), ("CardDeclined", "Card declined."));
         assert_eq!(details, json!({"kind": "application", "classification": "application_error", "retryable": true, "cancelled": false}));
         let mut untyped = failure;
         untyped["failure"] = json!({});
-        let Mapped::Envelope(Outcome::Failed { reason, .. }) = map_response(200, &serde_json::to_vec(&untyped).unwrap(), "T1", "T1") else {
+        let Mapped::Envelope(Outcome::Failed { reason, .. }) = map_response(200, &serde_json::to_vec(&untyped).unwrap(), "T1", "T1", LIMIT) else {
             panic!("a failure envelope");
         };
         assert_eq!(reason, reasons::HANDLER_FAILED);
+    }
+
+    #[test]
+    fn a_result_over_the_payload_limit_is_typed_as_too_large() {
+        use base64::Engine as _;
+        let result = |bytes: usize| {
+            let blob = base64::engine::general_purpose::STANDARD.encode(vec![7_u8; bytes]);
+            serde_json::to_vec(&json!({"schema": RESULT_SCHEMA, "version": 1, "outcome": {"status": "succeeded"},
+                "task": {"id": "T1", "kind": "activity_task", "idempotency_key": "T1"}, "result": {"payload": {"codec": "avro", "blob": blob}}})).unwrap()
+        };
+        assert!(matches!(map_response(200, &result(1024), "T1", "T1", 1024), Mapped::Envelope(Outcome::Succeeded(Some(_)))));
+        let Mapped::TooLarge(message) = map_response(200, &result(1025), "T1", "T1", 1024) else { panic!("too large") };
+        assert!(message.contains("1025 bytes") && message.contains("1024"), "{message}");
+    }
+
+    #[test]
+    fn bearer_headers_are_sensitive_and_exact() {
+        let header = bearer_header("  abc.def  ").unwrap();
+        assert_eq!(header.as_bytes(), b"Bearer abc.def");
+        assert!(header.is_sensitive());
+        assert!(bearer_header("bad\ntoken").is_none() && bearer_header("bad\u{7f}").is_none() && bearer_header("   ").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_carriers_own_limit_bounds_its_deliveries_within_the_node_and_one_call_waits_once() {
+        let carrier = |limit: u64| json!({"type": "invocable_http", "url": "https://billing.example/invoke", "namespaces": ["*"],
+            "auth_ref": "token", "max_concurrent_deliveries": limit});
+        let file = json!({"schema": CONFIG_SCHEMA, "version": 1, "max_concurrent_deliveries": 3,
+            "carriers": {"slow": carrier(1), "fast": carrier(3)}, "auth_refs": {"token": {"type": "env", "env": "CARRIER_TOKEN"}}});
+        let carriers = Carriers::from_document(&file, &lookup).unwrap();
+        let (slow, fast) = (carriers.named("slow").unwrap(), carriers.named("fast").unwrap());
+        let held = carriers.slots(&slow, "call-1").await.expect("the first slow call");
+        assert!(carriers.slots(&slow, "call-1").await.is_none(), "a call already pending on this node is not queued twice");
+        let waiting = tokio::time::timeout(Duration::from_millis(100), carriers.slots(&slow, "call-2")).await;
+        assert!(waiting.is_err(), "the slow carrier's own limit holds its second call");
+        // The other carrier still has node slots.
+        let a = carriers.slots(&fast, "call-3").await.unwrap();
+        let b = carriers.slots(&fast, "call-4").await.unwrap();
+        // The node-wide limit (3) is the outer bound.
+        assert!(tokio::time::timeout(Duration::from_millis(100), carriers.slots(&fast, "call-5")).await.is_err());
+        drop((held, a, b));
+        assert!(carriers.slots(&slow, "call-1").await.is_some(), "a finished call frees its slots and its pending mark");
+        // The default is 8, within the node's limit.
+        let default = json!({"schema": CONFIG_SCHEMA, "version": 1, "max_concurrent_deliveries": 2,
+            "carriers": {"billing": {"type": "invocable_http", "url": "https://billing.example/invoke", "namespaces": ["*"], "auth_ref": "token"}},
+            "auth_refs": {"token": {"type": "env", "env": "CARRIER_TOKEN"}}});
+        let carriers = Carriers::from_document(&default, &lookup).unwrap();
+        assert_eq!(carriers.named("billing").unwrap().slots.available_permits(), 2);
+        let carriers = Carriers::from_document(&document(json!({"type": "invocable_http", "url": "https://billing.example/invoke",
+            "namespaces": ["*"], "auth_ref": "token"})), &lookup).unwrap();
+        assert_eq!(carriers.named("billing").unwrap().slots.available_permits(), 8);
+    }
+
+    #[test]
+    fn a_send_time_check_leaves_an_unconfigured_or_unlisted_carrier_alone() {
+        let carrier = json!({"type": "invocable_http", "url": "https://billing.example/invoke", "namespaces": ["billing"], "auth_ref": "token"});
+        let carriers = Carriers::from_document(&document(carrier), &lookup).unwrap();
+        assert!(carriers.sendable("billing", "billing", "c1").is_some());
+        assert!(carriers.sendable("billing", "other", "c2").is_none(), "the carrier no longer lists the namespace");
+        assert!(carriers.sendable("gone", "billing", "c3").is_none(), "the carrier left the configuration");
     }
 
     /// A network whose names resolve from a script, one answer per lookup,
@@ -1640,6 +1827,42 @@ mod tests {
             assert!(matches!(&dispatched.outcome, Outcome::Failed { reason, .. } if reason == reasons::TARGET_REFUSED), "{rebound}");
             assert!(network.dialed.lock().unwrap().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn the_loopback_exemption_needs_every_address_to_be_loopback() {
+        let request = Request { task_id: "T1", call_id: "c1", deadline: None, envelope: &envelope };
+        // Plain http without auth, and https without auth, both on the
+        // exemption.
+        for url in ["http://localhost/run", "https://localhost/run"] {
+            let config = json!({"type": "invocable_http", "url": url, "namespaces": ["*"], "allow_private_targets": true, "timeout_seconds": 5});
+            for (answer, sent) in [(vec!["10.0.0.5"], false), (vec!["127.0.0.1", "192.168.1.9"], false), (vec!["::ffff:10.0.0.5"], false),
+                (vec!["127.0.0.1", "::1"], true)] {
+                let (listener, requests) = serve(vec![http("200 OK", "", &success_body())]).await;
+                let network = scripted(listener, &[("localhost", vec![answer.clone()])]);
+                let mut carriers = Carriers::from_document(&document(config.clone()), &lookup).unwrap().with_network(network.clone());
+                let mut parsed = (*carriers.carriers["billing"]).clone();
+                assert!(parsed.loopback_only, "{url}");
+                parsed.target.scheme = Scheme::Http;
+                parsed.target.port = 80;
+                parsed.tls = None;
+                carriers.carriers = Arc::new(BTreeMap::from([("billing".to_owned(), Arc::new(parsed))]));
+                let dispatched = carriers.dispatch(&carriers.named("billing").unwrap(), &request).await;
+                if sent {
+                    assert_eq!(dispatched.outcome, Outcome::Succeeded(Some(json!({"codec": "avro", "blob": "AA=="}))), "{url} {answer:?}");
+                } else {
+                    let Outcome::Failed { reason, message, .. } = &dispatched.outcome else { panic!("{dispatched:?}") };
+                    assert_eq!(reason, reasons::TARGET_REFUSED, "{url} {answer:?}: {message}");
+                    assert!(message.contains("loopback development exemption"), "{message}");
+                    assert!(network.dialed.lock().unwrap().is_empty() && requests.lock().unwrap().is_empty());
+                }
+            }
+        }
+        // An authenticated https carrier with the opt-in is not on the
+        // exemption, and may reach a private address.
+        let config = json!({"type": "invocable_http", "url": "https://carrier.test/run", "namespaces": ["*"], "auth_ref": "token",
+            "allow_private_targets": true});
+        assert!(!Carriers::from_document(&document(config), &lookup).unwrap().named("billing").unwrap().loopback_only);
     }
 
     #[tokio::test]

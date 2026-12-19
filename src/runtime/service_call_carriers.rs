@@ -9,11 +9,19 @@
 //!   it, records its deferred handler (`service_call_dispatch`, kind
 //!   `invocable_http`), and stays `accepted`. Nothing is sent while that
 //!   transaction is open.
-//! - After commit, a node takes the dispatch's lease (`handlers`), waits for a
-//!   delivery slot, renews the lease for the carrier's whole budget, and sends
-//!   the `external-task-input` envelope (`invocable_http::Carriers::dispatch`).
-//!   The carrier request id is the envelope's task id and idempotency key on
-//!   every delivery, including a re-send after a node stopped mid-dispatch.
+//! - After commit, a node re-checks the dispatch's carrier against the current
+//!   configuration (`Carriers::sendable`), waits for the carrier's own
+//!   delivery slot and then one of the node's (`Carriers::slots`), and only
+//!   then takes the dispatch's lease (`handlers`) for the carrier's whole
+//!   budget and sends the `external-task-input` envelope
+//!   (`invocable_http::Carriers::dispatch`). A call that waits for a slot
+//!   holds no lease and spends none of its claims. The carrier request id is
+//!   the envelope's task id and idempotency key on every delivery, including
+//!   a re-send after a node stopped mid-dispatch.
+//! - A dispatch whose carrier is no longer configured, or no longer lists the
+//!   call's target namespace, is left alone: nothing is sent and nothing is
+//!   recorded, and the call's own deadline bounds it. A restart with the
+//!   carrier configured again sends it.
 //! - The carrier's `external-task-result` envelope closes the call: a
 //!   `succeeded` result completes it with its payload, and a `failed` result
 //!   or a typed transport failure fails it. The caller receives the terminal
@@ -37,10 +45,19 @@ pub(crate) const MAX_CLAIMS: i64 = 5;
 /// The margin a dispatch's lease keeps over the carrier's budget.
 const LEASE_MARGIN_SECONDS: i64 = 30;
 
+/// An open call's carrier dispatch, read without a lock before it is
+/// claimed: the carrier it names, the call's target namespace, and whether
+/// the call's deadline has passed (the claim then expires it).
+#[derive(Clone, Debug)]
+pub(crate) struct CarrierTarget {
+    pub(crate) carrier: String,
+    pub(crate) namespace: String,
+    pub(crate) expired: bool,
+}
+
 /// What a claimed carrier dispatch sends, read from its call.
 #[derive(Clone, Debug)]
 pub(crate) struct CarrierDispatch {
-    pub(crate) carrier: String,
     pub(crate) request_id: String,
     pub(crate) handler: String,
     pub(crate) task_queue: String,
@@ -78,7 +95,6 @@ pub(crate) fn claimed(call: &Call, dispatch: &Value, claims: i64) -> CarrierDisp
         _ => json!({"id": format!("service-call:{}", call.id), "run_id": call.id}),
     };
     CarrierDispatch {
-        carrier: string_from(at(dispatch, "carrier")).unwrap_or_default(),
         request_id,
         handler: string_from(at(dispatch, "handler")).unwrap_or_else(|| call.operation_name.clone()),
         task_queue: string_from(at(dispatch, "task_queue")).unwrap_or_else(|| "default".into()),
@@ -123,9 +139,28 @@ store_methods! {
         self.carriers().resolve(named.as_deref(), endpoint.as_deref(), namespace)
     }
 
+    /// The carrier dispatch `call_id` holds, if it is open and holds one.
+    pub(crate) async fn carrier_dispatch_target(&self, call_id: &str) -> Result<Option<CarrierTarget>> {
+        let Some(row) = Self::query(handlers::CALL_SQL).bind(call_id).fetch_optional(&self.pool).await? else {
+            return Ok(None);
+        };
+        let call = Self::service_call_row(&row)?;
+        let dispatch = at(&call.metadata, handlers::DISPATCH);
+        if !call.is_open() || string_from(at(dispatch, "kind")).as_deref() != Some(KIND) {
+            return Ok(None);
+        }
+        Ok(Some(CarrierTarget {
+            carrier: string_from(at(dispatch, "carrier")).unwrap_or_default(),
+            namespace: call.target_namespace.clone().unwrap_or_default(),
+            expired: call.call_deadline_at.is_some_and(|deadline| deadline <= crate::runtime::store::now()),
+        }))
+    }
+
     /// `dispatchInvocableCarrierRequest`'s stamp for a configured carrier,
     /// with its delivery deferred until after commit. The call stays
-    /// `accepted`.
+    /// `accepted`. The dispatch replaces any `service_call_dispatch` the
+    /// call's metadata already holds outright, so no key of it survives from
+    /// elsewhere.
     pub(crate) async fn defer_carrier(
         connection: &mut DB::Connection,
         call: &mut Call,
@@ -149,7 +184,7 @@ store_methods! {
         call.linked_instance = binding_string(&binding, &["workflow_instance_id", "bound_workflow_instance_id"]);
         call.linked_run = None;
         call.linked_update = None;
-        call.metadata = merge_metadata(&call.metadata, &json!({"carrier_request_id": id, "carrier_endpoint": endpoint,
+        call.metadata = handlers::deferred_metadata(&call.metadata, &json!({"carrier_request_id": id, "carrier_endpoint": endpoint,
             "carrier_handler": handler, "carrier": carrier.name, "service_call_idempotency_key": null,
             handlers::DISPATCH: {"kind": KIND, "carrier": carrier.name, "handler": handler, "task_queue": queue,
                 "connection": input.connection, "request_payload": input.blob, "attempts": 0}}));
@@ -160,39 +195,42 @@ store_methods! {
 }
 
 impl crate::runtime::Runtime {
-    /// Sends a claimed carrier dispatch and returns what to record. Waits for
-    /// a delivery slot, then renews the lease for the carrier's budget; a
-    /// lease lost meanwhile (another node took it) sends nothing.
-    pub(crate) async fn send_carrier_dispatch(&self, dispatch: &handlers::Dispatch, carrier_dispatch: &CarrierDispatch)
-        -> Result<Option<handlers::Dispatched>>
+    /// Before a carrier dispatch is claimed: the carrier it may send to,
+    /// re-checked against the current configuration, and the delivery slots
+    /// it holds while it runs. None leaves the call alone: its carrier is not
+    /// configured for its namespace on this node (nothing is sent or
+    /// recorded), or this node is already waiting for or sending it. The
+    /// wait for a slot holds no lease, so a recovery pass meanwhile neither
+    /// takes the call over nor spends one of its claims.
+    pub(crate) async fn carrier_before_claim(&self, call_id: &str, target: &CarrierTarget) -> Option<(Arc<Carrier>, invocable_http::Slots)> {
+        let carriers = self.invocable_carriers();
+        let carrier = carriers.sendable(&target.carrier, &target.namespace, call_id)?;
+        let slots = carriers.slots(&carrier, call_id).await?;
+        Some((carrier, slots))
+    }
+
+    /// Sends a claimed carrier dispatch, with the slots it holds, and returns
+    /// what to record.
+    pub(crate) async fn send_carrier_dispatch(&self, dispatch: &handlers::Dispatch, carrier_dispatch: &CarrierDispatch, carrier: &Carrier)
+        -> Result<handlers::Dispatched>
     {
         let carriers = self.invocable_carriers();
-        let abandoned = |reason: &str, message: String| handlers::Dispatched::Carrier(invocable_http::Dispatched {
-            outcome: Outcome::Failed { reason: reason.to_owned(), message, details: Value::Null },
-            deliveries: 0,
-            http_status: None,
-            duration_ms: 0,
-        }, carrier_dispatch.claims);
-        // The carrier may have left the configuration since admission, or
-        // stopped listing the call's namespace.
-        let Some(carrier) = carriers.named(&carrier_dispatch.carrier).filter(|_| !carrier_dispatch.carrier.is_empty()) else {
-            return Ok(Some(abandoned(invocable_http::reasons::UNAVAILABLE,
-                format!("The invocable carrier [{}] is no longer configured on this Server.", carrier_dispatch.carrier))));
-        };
         if carrier_dispatch.claims > MAX_CLAIMS {
-            return Ok(Some(abandoned(invocable_http::reasons::ABANDONED,
-                format!("The carrier dispatch was claimed {MAX_CLAIMS} times without finishing; it is not sent again."))));
-        }
-        let _slot = carriers.slot().await;
-        if !self.renew_service_call_dispatch(&dispatch.call_id, carrier_dispatch.claims, lease_seconds(&carrier)).await? {
-            return Ok(None);
+            return Ok(handlers::Dispatched::Carrier(invocable_http::Dispatched {
+                outcome: Outcome::Failed { reason: invocable_http::reasons::ABANDONED.to_owned(),
+                    message: format!("The carrier dispatch was claimed {MAX_CLAIMS} times without finishing; it is not sent again."),
+                    details: Value::Null },
+                deliveries: 0,
+                http_status: None,
+                duration_ms: 0,
+            }, carrier_dispatch.claims));
         }
         let owner = super::super::payload_discovery::server_id();
         let blob = dispatch.blob.clone();
         let build = |attempt: u32, expiry: DateTime<Utc>| envelope(carrier_dispatch, blob.as_deref(), attempt, expiry, &owner);
         let request = Request { task_id: &carrier_dispatch.request_id, call_id: &dispatch.call_id, deadline: carrier_dispatch.deadline,
             envelope: &build };
-        let mut sent = carriers.dispatch(&carrier, &request).await;
+        let mut sent = carriers.dispatch(carrier, &request).await;
         // A success without a payload completes with the codec's null.
         if sent.outcome == Outcome::Succeeded(None) {
             let blob = crate::runtime::queries::encode_arguments(self.transition_codec.clone(), crate::codec::Value::Null).await?;
@@ -201,7 +239,7 @@ impl crate::runtime::Runtime {
         eprintln!("{}", json!({"event": "invocable_carrier_dispatch", "carrier": carrier.name, "service_call_id": dispatch.call_id,
             "namespace": dispatch.namespace, "result": sent.result(), "http_status": sent.http_status, "deliveries": sent.deliveries,
             "duration_ms": sent.duration_ms, "claims": carrier_dispatch.claims}));
-        Ok(Some(handlers::Dispatched::Carrier(sent, carrier_dispatch.claims)))
+        Ok(handlers::Dispatched::Carrier(sent, carrier_dispatch.claims))
     }
 }
 

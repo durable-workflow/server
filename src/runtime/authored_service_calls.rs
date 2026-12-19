@@ -88,6 +88,24 @@ const OBJECTS: &[&str] = &["labels", "memo", "search_attributes", "metadata"];
 /// (`WorkflowServiceOperationAuthority::options`).
 const PRINCIPAL_FIELDS: &[&str] = &["principal_subject", "principal_method", "principal_roles", "principal_tenant", "principal_claims"];
 
+/// Call metadata keys the Server writes and reads back to run, deliver or
+/// close a call. A command's `metadata` never sets them: a copied
+/// `service_call_dispatch.lease_expires_at` would hold the call's dispatch
+/// forever, and a copied `nexus_result` or `carrier_delivery` would read as
+/// the Server's own record. The caller fields the bridge stamps
+/// (`caller_workflow_*`, `workflow_sequence`) are written after the copy.
+const SERVER_OWNED_METADATA: &[&str] = &[super::handlers::DISPATCH, "nexus_result", "control_plane", "service_call_attempts",
+    "retry_attempt_count", "last_retry_failure", "linked_cancel", "linked_initial_workflow_run_id", super::activities::HOST_RUN,
+    "service_call_idempotency_key", "caller_workflow_instance_id", "caller_workflow_run_id", "workflow_sequence"];
+
+/// Whether a command metadata key is one the Server owns: the list above,
+/// and every `carrier*` key (`carrier`, `carrier_request_id`,
+/// `carrier_endpoint`, `carrier_handler`, `carrier_delivery`), which name
+/// where and how a call's carrier request is sent.
+fn server_owned_metadata(key: &str) -> bool {
+    SERVER_OWNED_METADATA.contains(&key) || key.starts_with("carrier")
+}
+
 /// The typed failures of a call native admits but cannot run: the reason and
 /// the message the caller's `ServiceCallFailed` carries.
 const CARRIER_UNAVAILABLE: (&str, &str) = ("invocable_carrier_unavailable",
@@ -620,17 +638,24 @@ store_methods! {
         Self::record_admission(tx, &authored, &call, false, handler, task, start_turn).await
     }
 
-    /// The call metadata the bridge stamps (`applyStartServiceOperation`).
+    /// The call metadata the bridge stamps (`applyStartServiceOperation`):
+    /// the command's own metadata, without any key the Server owns, under
+    /// the caller fields the Server stamps.
     fn caller_metadata(authored: &Authored<'_>) -> Value {
-        let mut metadata = json!({"caller_sdk_language": string_from(at(&authored.command["metadata"], "caller_sdk_language"))
-            .unwrap_or_else(|| "workflow-php".into()), "caller_workflow_instance_id": authored.instance,
-            "caller_workflow_run_id": authored.run, "workflow_sequence": authored.sequence});
-        if let (Value::Object(fields), Value::Object(extra)) = (&mut metadata, &authored.command["metadata"]) {
+        let mut fields = Map::new();
+        fields.insert("caller_sdk_language".into(), json!(string_from(at(&authored.command["metadata"], "caller_sdk_language"))
+            .unwrap_or_else(|| "workflow-php".into())));
+        if let Value::Object(extra) = &authored.command["metadata"] {
             for (key, value) in extra {
-                fields.insert(key.clone(), value.clone());
+                if !server_owned_metadata(key) {
+                    fields.insert(key.clone(), value.clone());
+                }
             }
         }
-        metadata
+        fields.insert("caller_workflow_instance_id".into(), json!(authored.instance));
+        fields.insert("caller_workflow_run_id".into(), json!(authored.run));
+        fields.insert("workflow_sequence".into(), json!(authored.sequence));
+        Value::Object(fields)
     }
 
     /// `stampPending` then `markResolutionFailure`: a call whose catalog
