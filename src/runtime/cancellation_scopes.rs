@@ -2276,7 +2276,7 @@ store_methods! {
                 return Err(no("cancellation_scope_preparation_after_effect"));
             }
         } else if let Some(preparation) = &preparation {
-            self.assert_scope_ready(tx, &events, &scopes, &facts, &context, preparation).await?;
+            Self::assert_scope_ready(tx, &events, &scopes, &facts, &context, preparation).await?;
             payload["preparation_history_event_id"] = json!(preparation.id);
         }
         let claim = Self::scope_claim(tx, task_id, run_id, owner, attempt).await?;
@@ -2316,7 +2316,7 @@ store_methods! {
 
     /// The delivery barrier (`writeBoundary` while recording): every frozen
     /// member and descendant has its fence.
-    async fn assert_scope_ready(&self, tx: &mut Transaction<'_, DB>, events: &[Event], scopes: &[Scope], facts: &RunFacts, context: &Value,
+    async fn assert_scope_ready(tx: &mut Transaction<'_, DB>, events: &[Event], scopes: &[Scope], facts: &RunFacts, context: &Value,
         preparation: &Event) -> Result<()>
     {
         for member in preparation.payload["activity_members"].as_array().into_iter().flatten() {
@@ -2991,6 +2991,64 @@ store_methods! {
             "scope_id": requested["scope_id"]})).await?;
         tx.summary_changed(run_id);
         Ok(Some(task))
+    }
+
+    /// Server #1946: a scoped stop receipt wakes the delivery it held, as a
+    /// run request's held delivery wakes (`resume_activity_cancellation_wait`,
+    /// Server #958). A `wait_cancellation_completed` member holds its scope's
+    /// delivery (`cancellation_scope_activity_stop_not_acknowledged`). When
+    /// the delivering claim has ended, the receipt leaves one workflow task,
+    /// so the worker delivers again. Only while the run waits with no
+    /// workflow task open, for the undelivered preparation that froze this
+    /// execution under this request, before its authority expires, and once
+    /// the delivery barrier passes. Returns whether it woke.
+    pub(super) async fn resume_scope_activity_wait(tx: &mut Transaction<'_, DB>, run: &DB::Row, facts: &RunFacts, request_id: &str,
+        execution: &str, receipt_event: &str) -> Result<bool>
+    {
+        if facts.status != "waiting"
+            || Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
+                .bind(&facts.id).fetch_one(&mut **tx).await? > 0
+        {
+            return Ok(false);
+        }
+        let events = Self::scope_events(tx, &facts.id).await?;
+        let froze = |members: &Value| members.as_array().into_iter().flatten().any(|member| member["activity_execution_id"] == execution);
+        let Some(preparation) = events.iter().find(|event| {
+            let payload: &Value = &event.payload;
+            event.kind == "CancellationScopeDeliveryPrepared"
+                && (payload["request_id"] == request_id && froze(&payload["activity_members"])
+                    || payload["descendant_members"].as_array().into_iter().flatten()
+                        .any(|member| member["request_id"] == request_id && froze(&member["activity_members"])))
+        }) else {
+            return Ok(false);
+        };
+        if instant(&preparation.payload["authority_deadline_at"]).is_none_or(|at| now() >= at) {
+            return Ok(false);
+        }
+        let scope_id = preparation.payload["scope_id"].as_str().unwrap_or_default().to_owned();
+        let held = (|| -> Result<Option<Value>> {
+            let scopes = scopes(&events, &facts.id)?;
+            if recorded(&events, &scopes, &scope_id)?.is_some() {
+                return Ok(None);
+            }
+            Ok(context(&events, &scopes, &facts.id, &scope_id)?
+                .filter(|context| context_request(context) == preparation.payload["request_id"].as_str()))
+        })();
+        let context = match held {
+            Ok(Some(context)) => context,
+            Ok(None) | Err(RuntimeError::Refused { .. }) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let scopes = scopes(&events, &facts.id)?;
+        match Self::assert_scope_ready(tx, &events, &scopes, facts, &context, preparation).await {
+            Ok(()) => {}
+            Err(RuntimeError::Refused { .. }) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        Self::create_task_dispatched(tx, &facts.id, &DB::string(run, "queue")?, "workflow", json!({
+            "resume_source_kind": "activity_cancellation_acknowledged", "resume_source_id": receipt_event,
+            "workflow_command_id": preparation.payload["request_id"], "scope_id": scope_id}), false).await?;
+        Ok(true)
     }
 
     /// `CancellationScopeRequests::request`: with a parent, the scope

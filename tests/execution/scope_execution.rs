@@ -597,3 +597,89 @@ async fn activity_poll(app: &Router) -> Value {
     assert_eq!(status, StatusCode::OK, "{body}");
     body["task"].clone()
 }
+
+/// Server #1946: a scoped `wait_cancellation_completed` activity holds its
+/// scope's delivery until its worker acknowledges the stop. When the
+/// delivering task has ended before that acknowledgement, the
+/// acknowledgement wakes the run with one workflow task, as a run request's
+/// held delivery wakes (Server #958), and the worker delivers again.
+#[tokio::test]
+async fn a_late_stop_acknowledgement_wakes_the_held_scope_delivery() {
+    held_scope_delivery(true).await;
+}
+
+/// An acknowledgement while the delivering claim is still leased wakes
+/// nothing: that claim delivers again itself.
+#[tokio::test]
+async fn a_stop_acknowledgement_within_the_delivering_claim_adds_no_task() {
+    held_scope_delivery(false).await;
+}
+
+async fn held_scope_delivery(late: bool) {
+    let database = TestDatabase::new().await;
+    let app = scoped_app(&database).await;
+    register_scope_workers(&app).await;
+    let workflow = if late { "scope-late-stop" } else { "scope-claimed-stop" };
+    let run = start(&app, workflow).await;
+    let first = claim(&app, "scope-worker", "test").await;
+    let scope = open_scope(&app, &first, 1, "root").await;
+    let mut waited = activity(&scope);
+    waited["cancellation_policy"] = json!("wait_cancellation_completed");
+    waited["start_to_close_timeout"] = json!(300);
+    let (status, body) = complete(&app, &first, json!([waited, {"type": "open_signal_wait", "signal_name": "stop"}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let leased = activity_poll(&app).await;
+    assert!(leased.is_object(), "the activity starts before its scope is cancelled");
+
+    // A signal handler requests the scope's cancellation.
+    let (status, body) = request(&app, "POST", &format!("/api/workflows/{workflow}/signal/stop"), json!([])).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let signalled = claim(&app, "scope-worker", "test").await;
+    let (status, body) = complete(&app, &signalled, json!([cancel(&scope)])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let request_id = requested(&history)["request_id"].clone();
+
+    // The delivery is held for the stop.
+    let delivering = claim(&app, "scope-worker", "test").await;
+    let at = boundary(&scope, &request_id, 2, "activity");
+    assert_eq!(task_call(&app, &delivering, "cancellation-scopes/prepare", at.clone()).await.0, StatusCode::OK);
+    let (status, held) = task_call(&app, &delivering, "cancellation-scopes/deliver", at.clone()).await;
+    assert_eq!((status, &held["delivered"], &held["reason"]),
+        (StatusCode::OK, &json!(false), &json!("cancellation_scope_activity_stop_not_acknowledged")), "{held}");
+    let path = format!("/api/worker/activity-tasks/{}/acknowledge-cancellation", leased["task_id"].as_str().unwrap());
+    let acknowledge = || request_protocol(&app, "POST", &path,
+        json!({"activity_attempt_id": leased["activity_attempt_id"], "lease_owner": leased["lease_owner"], "request_id": request_id}), PROTOCOL);
+    let delivering = if late {
+        // The worker ends its claim before the stop arrives.
+        let (status, body) = task_call(&app, &delivering, "fail",
+            json!({"failure": {"type": "WorkflowTaskWaitingForHistory", "message": "waiting for the activity to stop"}})).await;
+        assert_eq!((status, &body["outcome"]), (StatusCode::OK, &json!("waiting_for_history")), "{body}");
+        assert!(claim(&app, "scope-worker", "test").await.is_null(), "nothing wakes the run before the stop");
+        let (status, acknowledged) = acknowledge().await;
+        assert_eq!((status, &acknowledged["acknowledged"], &acknowledged["duplicate"]), (StatusCode::OK, &json!(true), &json!(false)), "{acknowledged}");
+        let (status, repeated) = acknowledge().await;
+        assert_eq!((status, &repeated["duplicate"]), (StatusCode::OK, &json!(true)), "{repeated}");
+        let woken = claim(&app, "scope-worker", "test").await;
+        assert!(woken.is_object(), "the stop acknowledgement wakes the run");
+        assert_eq!((&woken["resume_source_kind"], &woken["workflow_command_id"]),
+            (&json!("activity_cancellation_acknowledged"), &request_id), "{woken}");
+        woken
+    } else {
+        let (status, acknowledged) = acknowledge().await;
+        assert_eq!((status, &acknowledged["acknowledged"]), (StatusCode::OK, &json!(true)), "{acknowledged}");
+        delivering
+    };
+    assert!(claim(&app, "scope-worker", "test").await.is_null(), "no other workflow task");
+    let (status, delivered) = task_call(&app, &delivering, "cancellation-scopes/deliver", at).await;
+    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+    let (status, body) = complete(&app, &delivering, json!([{"type": "complete_workflow", "result": envelope(Payload::Long(1))}])).await;
+    assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("completed")), "{body}");
+    let run_id = run["run_id"].as_str().unwrap();
+    let resumes = text_rows(&database,
+        &format!("SELECT id, payload FROM workflow_tasks WHERE workflow_run_id='{run_id}'"),
+        &format!("SELECT id::text, payload::text FROM workflow_tasks WHERE workflow_run_id='{run_id}'"),
+        &format!("SELECT CAST(id AS CHAR), CAST(payload AS CHAR) FROM workflow_tasks WHERE workflow_run_id='{run_id}'")).await
+        .into_iter().filter(|(_, payload)| payload.contains("activity_cancellation_acknowledged")).count();
+    assert_eq!(resumes, usize::from(late));
+}
