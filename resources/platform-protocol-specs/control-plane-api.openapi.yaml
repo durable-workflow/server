@@ -624,7 +624,7 @@ paths:
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/WorkflowIdPath"
-      requestBody: { $ref: "#/components/requestBodies/JsonObject" }
+      requestBody: { $ref: "#/components/requestBodies/CommandOptions" }
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "409": { $ref: "#/components/responses/ControlPlaneError" }
@@ -1705,15 +1705,15 @@ paths:
   /system/repair:
     get: { tags: [system], operationId: getRepairStatus, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], responses: { "200": { content: { application/json: { schema: { $ref: "./repair-actionability-objects.schema.json" } } }, description: Repair status. }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
   /system/repair/pass:
-    post: { tags: [system], operationId: runRepairPass, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], requestBody: { $ref: "#/components/requestBodies/JsonObject" }, responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, "207": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
+    post: { tags: [system], operationId: runRepairPass, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], requestBody: { $ref: "#/components/requestBodies/CommandOptions" }, responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, "207": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
   /system/activity-timeouts:
     get: { tags: [system], operationId: getActivityTimeoutStatus, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
   /system/activity-timeouts/pass:
-    post: { tags: [system], operationId: enforceActivityTimeouts, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], requestBody: { $ref: "#/components/requestBodies/JsonObject" }, responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, "207": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
+    post: { tags: [system], operationId: enforceActivityTimeouts, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], requestBody: { $ref: "#/components/requestBodies/CommandOptions" }, responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, "207": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
   /system/retention:
     get: { tags: [system], operationId: getRetentionStatus, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
   /system/retention/pass:
-    post: { tags: [system], operationId: enforceRetention, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], requestBody: { $ref: "#/components/requestBodies/JsonObject" }, responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, "207": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
+    post: { tags: [system], operationId: enforceRetention, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], requestBody: { $ref: "#/components/requestBodies/CommandOptions" }, responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, "207": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
   /system/prometheus-metrics:
     get:
       tags: [system]
@@ -1949,16 +1949,20 @@ components:
       content:
         application/json:
           schema:
-            type: object
-            additionalProperties: true
-            properties:
-              arguments:
-                type: array
-                items: true
-              idempotency_key:
-                type: [string, "null"]
-              wait:
-                type: [boolean, "null"]
+            oneOf:
+              - $ref: "#/components/schemas/CommandArguments"
+              - $ref: "#/components/schemas/EmptyList"
+    CommandOptions:
+      required: false
+      description: >-
+        A JSON object of options. The empty list a PHP client encodes for an
+        empty map, such as the CLI's repair, reads as an empty object.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: "#/components/schemas/JsonObject"
+              - $ref: "#/components/schemas/EmptyList"
     ReasonObject:
       required: false
       content:
@@ -2080,6 +2084,31 @@ components:
         Route-specific successful envelope. Additive fields are allowed.
         Guaranteed route-specific fields are pinned by the matching
         operation-level compatibility checks maintained by the owning implementation.
+    CommandArguments:
+      type: object
+      additionalProperties: true
+      description: >-
+        The command's arguments are in input: a list of positional values, an
+        object whose member values are taken in order, or a payload envelope
+        such as {codec: avro, blob}. Absent, null or empty input means no
+        arguments. An update may also name wait_for and wait_timeout_seconds.
+      properties:
+        input:
+          type: [array, object, "null"]
+        request_id:
+          type: [string, "null"]
+          maxLength: 255
+        wait_for:
+          type: [string, "null"]
+          enum: [accepted, completed, null]
+        wait_timeout_seconds:
+          type: [integer, "null"]
+          minimum: 1
+          maximum: 60
+    EmptyList:
+      description: The empty list a PHP client encodes for an empty map, read as an empty object.
+      type: array
+      maxItems: 0
     ControlPlaneError:
       type: object
       additionalProperties: true
