@@ -32,6 +32,8 @@ async fn unserved_published_routes_match_the_recorded_list() {
                 .header("authorization", "Bearer test-token")
                 .header("accept", "application/json")
                 .header("content-type", "application/json")
+                // A placeholder body reaches every route; answers are checked.
+                .header(super::published_schemas::UNCHECKED_REQUEST_HEADER, "route coverage probe")
                 .header(
                     if worker { "x-durable-workflow-protocol-version" } else { "x-durable-workflow-control-plane-version" },
                     if worker { "1.20" } else { "2" },

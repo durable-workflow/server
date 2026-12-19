@@ -7,7 +7,7 @@ use super::*;
 
 async fn app() -> (TestDatabase, Router) {
     let database = TestDatabase::new().await;
-    let app = durable_workflow_server::runtime::router(database.open().await.unwrap());
+    let app = published_schemas::checked(durable_workflow_server::runtime::router(database.open().await.unwrap()));
     (database, app)
 }
 

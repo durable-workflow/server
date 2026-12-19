@@ -7,14 +7,9 @@ use super::*;
 // without being added to the schema, or a required member the response stops
 // sending, fails here.
 
-const SPEC_DIR: &str = "resources/platform-protocol-specs";
-const SCHEMA: &str = "cluster-info-envelope.schema.json";
+use published_schemas::{Specs, Strictness};
 
-/// Catalog artifacts the envelope refers to that another repository owns and
-/// this checkout does not carry. The docs site checks those references; here a
-/// value at such a reference is not checked, and no other reference may be
-/// left unresolved.
-const FOREIGN_ARTIFACTS: [&str; 1] = ["local-activity-runtime.schema.json"];
+const SCHEMA: &str = "cluster-info-envelope.schema.json";
 
 /// Objects whose every member the schema must declare. The other objects in the
 /// envelope are open maps (`capabilities`, `worker_protocol.server_capabilities`)
@@ -37,154 +32,23 @@ const CLOSED_OBJECTS: [&str; 10] = [
 /// Native sends none of them.
 const PHP_MEMBERS_KEPT_FOR_THE_CLI: [&str; 3] = ["worker_fleet", "topology", "coordination_health"];
 
-/// The keywords the validator below implements. A schema that uses any other
-/// keyword fails, so a constraint is never ignored silently.
-const KEYWORDS: [&str; 15] = [
-    "type", "required", "properties", "additionalProperties", "items", "const", "enum", "pattern",
-    "minLength", "minimum", "minItems", "uniqueItems", "$ref", "description", "title",
-];
-
-struct Schemas {
-    root: std::path::PathBuf,
-    documents: std::collections::HashMap<String, Value>,
-}
+/// The checks below use the shared validator in `published_schemas`, which
+/// every exchange in this suite also goes through. This file adds closed
+/// objects on top: `additionalProperties` is `true`, so it requires every
+/// served member to be declared.
+struct Schemas;
 
 impl Schemas {
     fn load() -> Self {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(SPEC_DIR);
-        let mut schemas = Self { root, documents: std::collections::HashMap::new() };
-        schemas.document(SCHEMA).expect("the envelope schema is checked in");
-        schemas
+        Self
     }
 
-    fn envelope(&self) -> &Value {
-        &self.documents[SCHEMA]
+    fn envelope(&self) -> &'static Value {
+        Specs::get().document(SCHEMA)
     }
 
-    /// A sibling catalog artifact, or `None` for a foreign one.
-    fn document(&mut self, file: &str) -> Option<Value> {
-        if let Some(document) = self.documents.get(file) {
-            return Some(document.clone());
-        }
-        let path = self.root.join(file);
-        if !path.exists() {
-            assert!(FOREIGN_ARTIFACTS.contains(&file), "{SCHEMA} refers to {file}, which is not in {SPEC_DIR}");
-            return None;
-        }
-        let document: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        self.documents.insert(file.to_owned(), document.clone());
-        Some(document)
-    }
-
-    /// Every way `value` breaks the schema at `pointer` in `file`.
     fn errors(&mut self, value: &Value) -> Vec<String> {
-        let mut errors = Vec::new();
-        let schema = self.envelope().clone();
-        self.check(SCHEMA, &schema, value, "", &mut errors);
-        errors
-    }
-
-    fn check(&mut self, file: &str, schema: &Value, value: &Value, at: &str, errors: &mut Vec<String>) {
-        let schema = schema.as_object().unwrap_or_else(|| panic!("{file}: the schema for {at} is not an object"));
-        for keyword in schema.keys() {
-            let known = KEYWORDS.contains(&keyword.as_str())
-                || keyword.starts_with("x-")
-                || (at.is_empty() && file == SCHEMA && ["$schema", "$id"].contains(&keyword.as_str()));
-            assert!(known, "{file}: the schema for {at} uses {keyword}, which this validator does not check");
-        }
-        if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
-            let (target, pointer) = reference.split_once('#').unwrap_or((reference, ""));
-            let target = if target.is_empty() { file.to_owned() } else { target.trim_start_matches("./").to_owned() };
-            let Some(document) = self.document(&target) else { return };
-            let resolved = document.pointer(pointer).unwrap_or_else(|| panic!("{file}: {reference} does not resolve")).clone();
-            self.check(&target, &resolved, value, at, errors);
-            return;
-        }
-        if let Some(types) = schema.get("type") {
-            let types: Vec<&str> = match types {
-                Value::String(name) => vec![name.as_str()],
-                Value::Array(names) => names.iter().map(|name| name.as_str().unwrap()).collect(),
-                _ => panic!("{file}: the type at {at} is not a name"),
-            };
-            if !types.iter().any(|name| has_type(name, value)) {
-                errors.push(format!("{at}: {value} is not {}", types.join(" or ")));
-                return;
-            }
-        }
-        if let Some(expected) = schema.get("const").filter(|expected| *expected != value) {
-            errors.push(format!("{at}: {value} is not {expected}"));
-        }
-        if let Some(allowed) = schema.get("enum").and_then(Value::as_array).filter(|allowed| !allowed.contains(value)) {
-            errors.push(format!("{at}: {value} is not one of {}", Value::from(allowed.clone())));
-        }
-        if let Value::String(text) = value {
-            if let Some(pattern) = schema.get("pattern").and_then(Value::as_str) {
-                if !regex_lite::Regex::new(pattern).unwrap().is_match(text) {
-                    errors.push(format!("{at}: {text:?} does not match {pattern}"));
-                }
-            }
-            if let Some(minimum) = schema.get("minLength").and_then(Value::as_u64) {
-                if (text.chars().count() as u64) < minimum {
-                    errors.push(format!("{at}: {text:?} is shorter than {minimum}"));
-                }
-            }
-        }
-        if let (Value::Number(number), Some(minimum)) = (value, schema.get("minimum").and_then(Value::as_f64)) {
-            if number.as_f64().unwrap() < minimum {
-                errors.push(format!("{at}: {number} is below {minimum}"));
-            }
-        }
-        if let Value::Array(items) = value {
-            if let Some(minimum) = schema.get("minItems").and_then(Value::as_u64) {
-                if (items.len() as u64) < minimum {
-                    errors.push(format!("{at}: has fewer than {minimum} items"));
-                }
-            }
-            if schema.get("uniqueItems") == Some(&Value::Bool(true))
-                && items.iter().enumerate().any(|(index, item)| items[..index].contains(item))
-            {
-                errors.push(format!("{at}: items are not unique"));
-            }
-            if let Some(item_schema) = schema.get("items") {
-                for (index, item) in items.iter().enumerate() {
-                    self.check(file, item_schema, item, &format!("{at}/{index}"), errors);
-                }
-            }
-        }
-        if let Value::Object(members) = value {
-            for name in schema.get("required").and_then(Value::as_array).into_iter().flatten() {
-                let name = name.as_str().unwrap();
-                if !members.contains_key(name) {
-                    errors.push(format!("{at}/{name}: required, but missing"));
-                }
-            }
-            let declared = schema.get("properties").and_then(Value::as_object);
-            for (name, member) in members {
-                let path = format!("{at}/{name}");
-                match (declared.and_then(|declared| declared.get(name)), schema.get("additionalProperties")) {
-                    (Some(member_schema), _) => self.check(file, member_schema, member, &path, errors),
-                    (None, Some(Value::Bool(false))) => errors.push(format!("{path}: not allowed")),
-                    (None, Some(extra @ Value::Object(_))) => self.check(file, extra, member, &path, errors),
-                    (None, _) if file == SCHEMA && CLOSED_OBJECTS.contains(&at) => {
-                        errors.push(format!("{path}: served, but not declared in {SCHEMA}"));
-                    }
-                    (None, _) => {}
-                }
-            }
-        }
-    }
-}
-
-fn has_type(name: &str, value: &Value) -> bool {
-    match name {
-        "object" => value.is_object(),
-        "array" => value.is_array(),
-        "string" => value.is_string(),
-        "boolean" => value.is_boolean(),
-        "null" => value.is_null(),
-        "integer" => value.is_i64() || value.is_u64(),
-        "number" => value.is_number(),
-        _ => panic!("unknown JSON Schema type {name}"),
+        Specs::get().errors_with(SCHEMA, self.envelope(), value, &Strictness { file: SCHEMA, closed: &CLOSED_OBJECTS })
     }
 }
 
@@ -204,7 +68,7 @@ async fn cluster_info_matches_the_published_envelope_schema() {
     let mut schemas = Schemas::load();
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
-    let app = durable_workflow_server::runtime::router(runtime.clone());
+    let app = published_schemas::checked(durable_workflow_server::runtime::router(runtime.clone()));
     let served = cluster_info(&app, "default").await;
     assert_valid(&mut schemas, &served, "default configuration");
     assert_eq!(served["namespace"]["exists"], true, "{}", served["namespace"]);
@@ -231,7 +95,7 @@ async fn cluster_info_matches_the_published_envelope_schema() {
         .with_avro_json_workflow_task_responses(true)
         .with_activity_failure_causes(true)
         .with_observability_context(true);
-    let app = durable_workflow_server::runtime::router(runtime.clone());
+    let app = published_schemas::checked(durable_workflow_server::runtime::router(runtime.clone()));
     let everything = cluster_info(&app, "default").await;
     assert_valid(&mut schemas, &everything, "every optional member enabled");
     for member in ["avro_json_signal_input_v1", "avro_json_workflow_worker_input_v1"] {
@@ -271,7 +135,7 @@ async fn the_envelope_check_refuses_a_drifted_response() {
     let mut schemas = Schemas::load();
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
-    let app = durable_workflow_server::runtime::router(runtime.clone());
+    let app = published_schemas::checked(durable_workflow_server::runtime::router(runtime.clone()));
     let served = cluster_info(&app, "default").await;
     runtime.close().await;
     database.remove().await;
