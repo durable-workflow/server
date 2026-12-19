@@ -2490,15 +2490,13 @@ where
         };
         let mut started = DB::document_row(&started, "payload")?;
         let mut durable = super::run_observation::command_contract(Some(&started))["source"] == "durable_history";
-        // A continuation starts without a captured contract. The successor's
-        // first accepted task completion binds its own worker declaration,
-        // including when it changes type or queue. Use it for signal delivery
-        // just as an ordered condition uses the bound declaration on a run
-        // started before its worker registered.
-        if !durable
-            && (started["continued_from_run_id"].is_string()
-                || Self::query(DB::ORDERED_CONDITION_HISTORY).bind(run_id).fetch_optional(&mut **tx).await?.is_some())
-        {
+        // A run started before its worker registered, and a continuation,
+        // start without a captured contract. The run's first accepted task
+        // completion binds the completing worker's declaration (Server #962),
+        // a successor's including when it changes type or queue. Signal
+        // delivery uses that bound declaration as the start's (Server #1947).
+        // A run that has not bound yet has none, as before.
+        if !durable {
             let bound = Self::bound_contract(&mut **tx, run_id).await?;
             started = super::update_contracts::effective(&started, bound.as_ref());
             durable = super::run_observation::command_contract(Some(&started))["source"] == "durable_history";

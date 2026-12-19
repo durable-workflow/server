@@ -139,8 +139,9 @@ async fn a_signal_received_during_the_closing_task_defers_the_completion() {
 
 // A received signal that cannot advance the run does not hold the close: the
 // open wait cannot take it, and a run started before any worker declared a
-// contract delivers nothing without a wait. The run completes and rejects
-// that signal, as PHP does. (On a run with a durable contract every admitted
+// contract delivers only what its bound declaration handles (Server #1947),
+// which leaves out `stray`. The run completes and rejects
+// that signal, as PHP does. (On a run that captured its contract every admitted
 // signal is declared, and a declared signal holds the close; see
 // declared_signals.rs.)
 #[tokio::test]
@@ -155,7 +156,7 @@ async fn a_signal_the_open_wait_cannot_take_does_not_defer_the_completion() {
     assert_eq!(status, StatusCode::OK, "{body}");
     fired(&app, &started).await;
     let closing = poll(&app, "closer", "workflow").await;
-    signal(&app, "undeferred-close", "other").await;
+    signal(&app, "undeferred-close", "stray").await;
 
     let (status, body) = finish_task(&app, &closing, json!([{"type":"complete_workflow","result":envelope(Payload::Long(1))}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
