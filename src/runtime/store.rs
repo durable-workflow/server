@@ -253,6 +253,11 @@ pub(super) struct Store<DB: Backend> {
     /// Server #1477: admit `failure.causes` on remote activity failure
     /// reports. Reader restrictions on retained chains apply regardless.
     pub(super) activity_failure_causes: bool,
+    /// Server #1746 (slice 4): the operator's invocable carriers
+    /// (`DW_INVOCABLE_CARRIERS_PATH`). One cell shared by every namespace's
+    /// store and by the recovery loop's runtime, which is cloned at open,
+    /// before the carriers are set.
+    pub(super) invocable_carriers: Arc<std::sync::RwLock<super::invocable_http::Carriers>>,
     /// Server #1598 (W3): strict Avro JSON workflow workers, while
     /// `DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED` is on.
     pub(super) strict_workflow: Option<super::avro_json_strict_workflow::Config>,
@@ -632,6 +637,7 @@ where
                 Ok("1" | "true")
             ),
             activity_failure_causes: false,
+            invocable_carriers: Arc::default(),
             strict_workflow: None,
             workflow_turn_mode: super::workflow_turns::Mode::Disabled,
             #[cfg(debug_assertions)]
@@ -693,6 +699,7 @@ where
             default_history_retention_days: self.default_history_retention_days,
             ordered_condition_wait_authoring: self.ordered_condition_wait_authoring,
             activity_failure_causes: self.activity_failure_causes,
+            invocable_carriers: self.invocable_carriers.clone(),
             strict_workflow: self.strict_workflow.clone(),
             workflow_turn_mode: self.workflow_turn_mode,
             #[cfg(debug_assertions)]
@@ -747,6 +754,16 @@ where
         let mut store = self.in_namespace(&self.namespace);
         store.activity_failure_causes = enabled;
         store
+    }
+
+    pub(super) fn with_invocable_carriers(&self, carriers: super::invocable_http::Carriers) -> Self {
+        *self.invocable_carriers.write().unwrap_or_else(|error| error.into_inner()) = carriers;
+        self.in_namespace(&self.namespace)
+    }
+
+    /// The configured invocable carriers.
+    pub(super) fn carriers(&self) -> super::invocable_http::Carriers {
+        self.invocable_carriers.read().unwrap_or_else(|error| error.into_inner()).clone()
     }
 
     pub(super) async fn database_live(&self) -> bool {

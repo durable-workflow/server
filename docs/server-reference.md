@@ -3434,6 +3434,76 @@ releases or completions over about 16 MiB fail with a retried
 `503 storage_unavailable`. On any MySQL-family database, keep
 `max_allowed_packet` at least four times `DW_MAX_PAYLOAD_BYTES`.
 
+### Invocable carriers
+
+The Native Server sends service calls whose operation is bound to an
+invocable carrier (`handler_binding_kind: invocable_http`) only to carriers
+the operator lists in the file named by `DW_INVOCABLE_CARRIERS_PATH`.
+Workflow input never supplies an endpoint: a binding selects a configured
+carrier by name (`carrier`), or by an endpoint string equal to a carrier's
+name or exact URL, and the carrier must list the call's target namespace.
+
+```json
+{
+  "schema": "durable-workflow.invocable-carriers.config",
+  "version": 1,
+  "auth_refs": {
+    "billing-token": {"type": "env", "env": "DW_BILLING_CARRIER_TOKEN"}
+  },
+  "carriers": {
+    "billing-http": {
+      "type": "invocable_http",
+      "url": "https://carrier.example.com/run",
+      "namespaces": ["billing"],
+      "auth_ref": "billing-token",
+      "timeout_seconds": 30,
+      "retry_policy": {"max_attempts": 3, "backoff_seconds": [1, 5]}
+    }
+  }
+}
+```
+
+- **Targets.** The `url` is absolute `https` without user info or a
+  fragment. Plain `http` is accepted only for a loopback host (`127.0.0.1`,
+  `[::1]` or `localhost`) with `allow_private_targets: true`. Every resolved address is checked after DNS
+  resolution and again on each redirect hop. Private, loopback, shared
+  (`100.64.0.0/10`) and unique-local addresses are refused unless the
+  carrier sets `allow_private_targets: true`. Link-local, cloud metadata,
+  unspecified, documentation, reserved, multicast and broadcast addresses
+  are always refused, also inside IPv6 forms that embed an IPv4 address.
+  A name with any refused address is refused whole. Redirects are refused unless
+  `max_redirects` (0 to 5) allows a `307` or `308` to the same origin.
+- **Limits.** `timeout_seconds` (1 to 900, default 30) bounds each delivery
+  and `connect_timeout_seconds` (default 5) each connection.
+  `max_request_bytes` and `max_response_bytes` (default 4 MiB, up to
+  64 MiB) bound the bodies; a larger response is not read past the limit.
+  `max_concurrent_deliveries` (top level, default 32) bounds a node's open
+  deliveries.
+- **TLS.** Certificates are verified against the bundled Mozilla roots, or
+  only against `ca_bundle_path` when it is set. Verification cannot be
+  turned off.
+- **Secrets.** `auth_refs` entries are `env` or `token_file` (a bearer
+  token, the file re-read for each delivery), or `hmac_sha256` (`env` or
+  `path`, optional `key_id`), which signs `timestamp.body` into
+  `X-Durable-Workflow-Signature: v1=<hex>`. Secret values are never logged,
+  recorded on the call or exposed in metrics.
+- **Delivery.** At least once: the request is sent after the admitting
+  transaction commits, and every delivery of a call, including a re-send
+  after a node restart, carries the same `Idempotency-Key` and
+  `task.idempotency_key`. Transport retries follow `retry_policy` and stop
+  before the call's deadline. The carrier's result envelope completes or
+  fails the call; a transport failure fails it with a typed
+  `invocable_carrier_*` reason.
+- **Observability.** `dw_invocable_carrier_deliveries_total{carrier,result}`
+  on `GET /metrics`, and one `invocable_carrier_dispatch` JSON line on
+  stderr per dispatch, without URLs, headers, bodies or secrets.
+
+An invalid file refuses startup with a message naming the carrier and the
+rule. This is separate from `worker_protocol.invocable_carrier_contract`,
+the PHP Server's external-executor mapping, which Native does not publish.
+The full design is in `docs/design/native-authored-service-calls.md`,
+"Slice 4".
+
 ### Configuration
 
 #### Database TLS
@@ -3572,6 +3642,7 @@ replace every Server process that uses it.
 | `DW_HTTP_ACCESS_LOG` | `false` | Set to `true` or `1` to write request timing JSON to stderr. |
 | `DW_HTTP_BODY_READ_TIMEOUT_SECONDS` | `60` | Seconds a request body may take to arrive in full. A slower body is refused with `408 request_body_timeout` and the connection is closed. External payload uploads keep their own transfer deadline. |
 | `DW_HTTP_HEADER_READ_TIMEOUT_SECONDS` | `30` | Seconds HTTP/1 request headers may take to arrive in full. A slower connection is closed before reaching middleware or authentication. |
+| `DW_INVOCABLE_CARRIERS_PATH` | (unset) | Path to a `durable-workflow.invocable-carriers.config` JSON file: the only endpoints `invocable_http` service-call bindings may reach. Read once at startup; an invalid file refuses startup, naming the carrier and the rule. Unset, no carrier is configured: a workflow's call to an `invocable_http` operation fails with `invocable_carrier_unavailable`, and a client call stays `accepted`. See [invocable carriers](#invocable-carriers). |
 | `DW_AUTH_FAILURE_LIMIT` | `30` | Maximum failed authentication attempts per client IP within `DW_AUTH_FAILURE_WINDOW_SECONDS` before further unauthenticated or unknown-token requests are refused with `429 auth_rate_limited` and `Retry-After`. Valid static role tokens still pass. Set `0` to disable throttling. |
 | `DW_AUTH_FAILURE_WINDOW_SECONDS` | `60` | Fixed window length (1 to 3600 seconds) for `DW_AUTH_FAILURE_LIMIT`. |
 | `DW_AUTH_NEGATIVE_CACHE_TTL_SECONDS` | `5` | Seconds (0 to 300) to negatively cache unknown runtime-credential token hashes in memory so repeated bad tokens do not query the database. Invalidated immediately on credential upsert or rotation; transient database errors are never cached. |

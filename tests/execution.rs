@@ -369,6 +369,8 @@ mod authored_service_calls;
 mod workflow_service_calls;
 #[path = "execution/activity_service_calls.rs"]
 mod activity_service_calls;
+#[path = "execution/carrier_service_calls.rs"]
+mod carrier_service_calls;
 #[path = "execution/service_call_cancellation.rs"]
 mod service_call_cancellation;
 #[path = "execution/nexus_contract.rs"]

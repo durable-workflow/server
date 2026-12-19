@@ -101,6 +101,8 @@ mod external_signals;
 mod signal_payloads;
 mod signal_with_start;
 mod external_transport;
+/// Server #1746 (slice 4): the invocable carrier HTTP client.
+pub mod invocable_http;
 mod external_wait_summary;
 mod failure_causes;
 mod failure_commands;
@@ -309,6 +311,7 @@ mod workflow_turns;
 pub use auth_guard::{AuthGuardSettings, TrustedProxies};
 pub use execution::Runtime;
 pub use external_config::ExternalPayloadConfig;
+pub use invocable_http::Carriers as InvocableCarriers;
 pub use memo_limits::StructuralLimits;
 pub use http::router;
 pub use waterline::{WaterlineEnvironment, WaterlineSettings};

@@ -27,7 +27,10 @@
 //! commits. A binding without an instance takes the command's
 //! `target_workflow_instance_id`. An `activity_execution` binding schedules
 //! its activity in the target namespace (`activities`), whose host run's
-//! close closes the call.
+//! close closes the call. An `invocable_http` binding that names a carrier the
+//! operator configured for the target namespace is sent after the caller's
+//! turn commits (`carriers`), and the carrier's result envelope closes the
+//! call.
 //!
 //! The command's options run as the engine runs them: `service_call_id`
 //! reattaches the caller's own call (`service_call_not_found` when there is
@@ -40,7 +43,8 @@
 //! admission (`handler_failed`), so workflow code catches it instead of its
 //! completion being refused:
 //! - `invocable_carrier_unavailable`: an invocable carrier operation
-//!   (`invocable_http`). Native has no outbound HTTP client yet.
+//!   (`invocable_http`) whose binding names no carrier the operator
+//!   configured (`DW_INVOCABLE_CARRIERS_PATH`) for the target namespace.
 //! - `issued_activity_unavailable`: an activity binding that names an
 //!   already issued activity, which no lane runs for a workflow caller.
 //! - `external_request_payload_unsupported`: a request payload stored by
@@ -87,7 +91,7 @@ const PRINCIPAL_FIELDS: &[&str] = &["principal_subject", "principal_method", "pr
 /// The typed failures of a call native admits but cannot run: the reason and
 /// the message the caller's `ServiceCallFailed` carries.
 const CARRIER_UNAVAILABLE: (&str, &str) = ("invocable_carrier_unavailable",
-    "Native does not send invocable carrier requests (invocable_http): it has no outbound HTTP client yet. Bind the operation to a workflow or an activity type instead.");
+    "Native sends invocable carrier requests (invocable_http) only to carriers the operator configures in DW_INVOCABLE_CARRIERS_PATH for the operation's namespace, and none matches this binding. Configure one, or bind the operation to a workflow or an activity type instead.");
 const ISSUED_ACTIVITY_UNAVAILABLE: (&str, &str) = ("issued_activity_unavailable",
     "Native does not run an activity_execution binding that names an already issued activity (activity_execution_id or an owning workflow): no lane runs it for a workflow caller. Bind the operation to an activity type instead.");
 const EXTERNAL_REQUEST_UNSUPPORTED: (&str, &str) = ("external_request_payload_unsupported",
@@ -561,14 +565,16 @@ store_methods! {
             return Err(invalid("deadline_policy", message));
         }
         let activity = super::activities::runs(kind, &operation);
+        // Slice 4: a carrier the operator configured for the target namespace.
+        let carrier = (kind == Some("invocable_carrier_request")).then(|| self.configured_carrier(&operation, &request.target_namespace)).flatten();
         // What native admits but cannot run fails as a typed failure.
         let unavailable = if external {
             Some(EXTERNAL_REQUEST_UNSUPPORTED)
-        } else if kind == Some("invocable_carrier_request") {
+        } else if kind == Some("invocable_carrier_request") && carrier.is_none() {
             Some(CARRIER_UNAVAILABLE)
         } else if kind == Some("activity_execution") && !activity {
             Some(ISSUED_ACTIVITY_UNAVAILABLE)
-        } else if !super::handlers::workflow_bound(kind) && !activity {
+        } else if !super::handlers::workflow_bound(kind) && !activity && carrier.is_none() {
             return Err(not_implemented());
         } else {
             None
@@ -601,6 +607,7 @@ store_methods! {
                 handler = match unavailable {
                     Some((reason, message)) => Self::handler_failure(&mut **tx, &mut call, reason, message, 1, 1).await?,
                     None if activity => self.schedule_activity(tx, &mut call, &operation, &input).await?,
+                    None if let Some(carrier) = &carrier => Self::defer_carrier(&mut **tx, &mut call, &operation, carrier, &input).await?,
                     None => self.run_workflow_handler(tx, &mut call, &operation, &input).await?,
                 };
                 // A deferred handler's attempt is recorded when it runs.

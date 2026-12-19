@@ -634,6 +634,8 @@ pub const NATIVE_HONORED: &[Setting] = &[
     Setting { name: "DW_HTTP_ACCESS_LOG", legacy: None, disposition: Honored },
     Setting { name: "DW_HTTP_BODY_READ_TIMEOUT_SECONDS", legacy: None, disposition: Honored },
     Setting { name: "DW_HTTP_HEADER_READ_TIMEOUT_SECONDS", legacy: None, disposition: Honored },
+    // Server #1746 (slice 4): the invocable carrier file (runtime/invocable_http.rs).
+    Setting { name: "DW_INVOCABLE_CARRIERS_PATH", legacy: None, disposition: Honored },
     Setting { name: "DW_AUTH_FAILURE_LIMIT", legacy: None, disposition: Honored },
     Setting { name: "DW_AUTH_FAILURE_WINDOW_SECONDS", legacy: None, disposition: Honored },
     Setting { name: "DW_AUTH_NEGATIVE_CACHE_TTL_SECONDS", legacy: None, disposition: Honored },

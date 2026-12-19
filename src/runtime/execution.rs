@@ -702,6 +702,25 @@ impl Runtime {
         self.storage = Arc::new(storage);
         self
     }
+    /// Server #1746 (slice 4): the operator's invocable carriers
+    /// (`DW_INVOCABLE_CARRIERS_PATH`). Without them, every `invocable_http`
+    /// call keeps its unconfigured answers.
+    pub fn with_invocable_carriers(mut self, carriers: super::invocable_http::Carriers) -> Self {
+        let storage = match &*self.storage {
+            Storage::Sqlite(store) => Storage::Sqlite(store.with_invocable_carriers(carriers)),
+            Storage::Postgres(store) => Storage::Postgres(store.with_invocable_carriers(carriers)),
+            Storage::MySql(store) => Storage::MySql(store.with_invocable_carriers(carriers)),
+        };
+        self.storage = Arc::new(storage);
+        self
+    }
+    pub(super) fn invocable_carriers(&self) -> super::invocable_http::Carriers {
+        match &*self.storage {
+            Storage::Sqlite(store) => store.carriers(),
+            Storage::Postgres(store) => store.carriers(),
+            Storage::MySql(store) => store.carriers(),
+        }
+    }
     pub(super) fn activity_failure_causes_enabled(&self) -> bool {
         match &*self.storage {
             Storage::Sqlite(store) => store.activity_failure_causes,
@@ -3284,6 +3303,7 @@ impl Runtime {
     delegate!(recoverable_service_calls() -> Result<Vec<String>>);
     delegate!(claim_service_call_dispatch(call_id: &str, lease_seconds: i64) -> Result<Option<super::service_calls::handlers::Dispatch>>);
     delegate!(finish_service_call_dispatch(call_id: &str, dispatched: super::service_calls::handlers::Dispatched) -> Result<()>);
+    delegate!(renew_service_call_dispatch(call_id: &str, claims: i64, lease_seconds: i64) -> Result<bool>);
     delegate!(await_service_call(call_id: &str, seconds: i64) -> Result<()>);
     delegate!(show_service_call(names: [&str; 3], id: &str) -> Result<Value>);
     delegate!(cancel_service_call(names: [&str; 3], id: &str, reason: Option<String>) -> Result<(StatusCode, Value)>);
