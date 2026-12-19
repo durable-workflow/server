@@ -500,3 +500,181 @@ async fn a_cascaded_request_to_a_child_waiting_on_a_call_it_cannot_carry_is_reje
     runtime.close().await;
     database.remove().await;
 }
+
+// Slice 8: a selection handle awaited at `sequence` over the operation range
+// that starts at `operation`.
+async fn deliver_handle(app: &Router, task: &Value, request_id: &Value, sequence: i64, operation: i64, span: i64) -> (StatusCode, Value) {
+    let path = format!("/api/worker/workflow-tasks/{}/deliver-cancellation", task["task_id"].as_str().unwrap());
+    namespaces::scoped(app, "default", "POST", &path, json!({"lease_owner": task["lease_owner"],
+        "workflow_task_attempt": task["workflow_task_attempt"], "request_id": request_id, "sequence": sequence,
+        "call_kind": "selection_handle", "operation_sequence": operation, "operation_sequence_span": span})).await
+}
+
+/// The caller events a delivery writes, in order.
+fn delivery_kinds(history: &Value) -> Vec<String> {
+    kinds(history).into_iter()
+        .filter(|kind| kind.starts_with("ServiceCall") || kind.starts_with("Cooperative") || kind.starts_with("Workflow"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_selection_handle_over_a_call_waits_for_the_target_and_takes_the_delivery_at_the_handle() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    billing_catalog(&app).await;
+    register_worker(&app, "default", "caller-worker", "test", "echo", nexus_capable()).await;
+    register_worker(&app, BILLING, "invoice-worker", "invoices", "invoice", nexus_capable()).await;
+    let call = authored(&app, "handle-caller", "invoice", "caller-worker").await;
+    let target = claim(&app, BILLING, "invoice-worker", "invoices").await;
+    let (status, body) = complete(&app, BILLING, &target, json!([{"type": "open_signal_wait", "signal_name": "approve"}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, requested) = request(&app, "POST", "/api/workflows/handle-caller/request-cancellation",
+        json!({"reason": "shutting down", "cleanup_timeout_seconds": 60})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
+    let root = requested["cancellation_request"]["request_id"].clone();
+
+    // `callKindAt` names the call at the handle's operation sequence, so the
+    // delivery asks the target to cancel and waits with its claim released,
+    // as a delivery at the call does.
+    let caller_task = claim(&app, "default", "caller-worker", "test").await;
+    let (status, waiting) = deliver_handle(&app, &caller_task, &root, 2, 1, 1).await;
+    assert_eq!((status, waiting["delivered"].clone(), waiting["reason"].clone(), waiting["claim_released"].clone()),
+        (StatusCode::OK, json!(false), json!("cancellation_waiting_for_service_operation"), json!(true)), "{waiting}");
+    let caller_history = scoped_history(&app, "default", &call.caller["workflow_id"], &call.caller["run_id"]).await;
+    assert!(events(&caller_history, "CooperativeCancellationDelivered").is_empty(), "{caller_history}");
+    let target_history = scoped_history(&app, BILLING, &call.target_instance, &call.target_run).await;
+    let target_request = events(&target_history, "CooperativeCancellationRequested");
+    assert_eq!(target_request.len(), 1, "{target_history}");
+    let context = target_request[0]["payload"]["cancellation"].clone();
+    assert_eq!(context["root_request_id"], root, "{context}");
+    assert!(poll_once(&app, "default", "caller-worker", "test").await.is_null(), "the caller waits for the call");
+
+    // The target takes the request and closes; the call closes cancelled.
+    let target_task = claim(&app, BILLING, "invoice-worker", "invoices").await;
+    let (status, delivered) = deliver(&app, BILLING, &target_task, &context["request_id"], 1, "signal").await;
+    assert_eq!((status, delivered["delivered"].clone()), (StatusCode::OK, json!(true)), "{delivered}");
+    let (status, body) = complete(&app, BILLING, &target_task, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(shown(&app, "invoice", &call.call).await["status"], "cancelled");
+
+    // The wait holds the handle: a delivery at the call itself, or at
+    // another handle, is refused, and the same handle takes the delivery.
+    let resumed = claim(&app, "default", "caller-worker", "test").await;
+    let (status, elsewhere) = deliver(&app, "default", &resumed, &root, 1, "service_operation").await;
+    assert_eq!((status, elsewhere["reason"].clone()), (StatusCode::CONFLICT, json!("cancellation_wait_boundary_mismatch")), "{elsewhere}");
+    let (status, wider) = deliver_handle(&app, &resumed, &root, 2, 1, 2).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{wider}");
+    let (status, delivered) = deliver_handle(&app, &resumed, &root, 2, 1, 1).await;
+    assert_eq!((status, delivered["delivered"].clone(), delivered["sequence"].clone(), delivered["call_kind"].clone(),
+        delivered["operation_sequence"].clone(), delivered["operation_sequence_span"].clone()),
+        (StatusCode::OK, json!(true), json!(2), json!("selection_handle"), json!(1), json!(1)), "{delivered}");
+    // A retried delivery replays the recorded one.
+    let (status, again) = deliver_handle(&app, &resumed, &root, 2, 1, 1).await;
+    assert_eq!((status, again), (StatusCode::OK, delivered.clone()));
+    let (status, body) = complete(&app, "default", &resumed, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
+    assert_eq!((status, body["run_status"].clone()), (StatusCode::OK, json!("cancelled")), "{body}");
+
+    let caller_history = scoped_history(&app, "default", &call.caller["workflow_id"], &call.caller["run_id"]).await;
+    let seen = delivery_kinds(&caller_history);
+    assert_eq!(seen, ["WorkflowStarted", "ServiceCallStarted", "CooperativeCancellationRequested", "ServiceCallCancelled",
+        "CooperativeCancellationDelivered", "WorkflowCancelled"]);
+    let delivery = &events(&caller_history, "CooperativeCancellationDelivered")[0]["payload"];
+    assert_eq!((delivery["sequence"].clone(), delivery["call_kind"].clone(), delivery["operation_sequence"].clone(),
+        delivery.get("operation_sequence_span").cloned()), (json!(2), json!("selection_handle"), json!(1), None), "{delivery}");
+    // One call, one target and one request reached it.
+    assert_eq!(events(&caller_history, "ServiceCallStarted").len(), 1);
+    let target_history = scoped_history(&app, BILLING, &call.target_instance, &call.target_run).await;
+    assert_eq!(events(&target_history, "CooperativeCancellationRequested").len(), 1, "one request reaches the target");
+    assert_eq!(events(&target_history, "WorkflowStarted").len(), 1, "{target_history}");
+
+    // Cold replay reads the same caller history.
+    let fresh = database.open().await.unwrap();
+    let cold = run_history(&router(fresh.clone()), &call.caller["workflow_id"], &call.caller["run_id"]).await;
+    assert_eq!(kinds(&cold), kinds(&caller_history));
+    fresh.close().await;
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn a_selection_handle_over_a_closed_call_is_delivered_at_once_and_a_call_is_never_a_group_member() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    billing_catalog(&app).await;
+    register_worker(&app, "default", "caller-worker", "test", "echo", nexus_capable()).await;
+    register_worker(&app, BILLING, "invoice-worker", "invoices", "invoice", nexus_capable()).await;
+
+    // The engine's normalizer takes group and selection metadata only on the
+    // five member kinds, so a call is never a group or selection member.
+    let (status, caller) = request(&app, "POST", "/api/workflows", json!({"workflow_id": "grouped-caller", "workflow_type": "echo",
+        "task_queue": "test", "input": envelope(Payload::Null)})).await;
+    assert_eq!(status, StatusCode::CREATED, "{caller}");
+    let task = claim(&app, "default", "caller-worker", "test").await;
+    let group = json!({"parallel_group_id": "select-calls:1:2", "parallel_group_kind": "mixed", "parallel_group_mode": "select",
+        "parallel_group_base_sequence": 1, "parallel_group_size": 2, "parallel_group_index": 0, "selection_member_key": "call",
+        "selection_member_index": 0, "selection_member_base_sequence": 1, "selection_member_size": 1, "selection_member_kind": "timer"});
+    let mut grouped = call_command("invoice", "grouped-key");
+    for (field, value) in group.as_object().unwrap() {
+        grouped[field] = value.clone();
+    }
+    grouped["parallel_group_path"] = json!([group]);
+    let (status, body) = complete(&app, "default", &task, json!([grouped])).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let history = scoped_history(&app, "default", &caller["workflow_id"], &caller["run_id"]).await;
+    assert!(service_events(&history).is_empty(), "{history}");
+
+    // A call that closed after the request takes a handle's delivery at once,
+    // and the target is never asked to cancel.
+    let (status, body) = complete(&app, "default", &task, json!([call_command("invoice", "grouped-key")])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let history = scoped_history(&app, "default", &caller["workflow_id"], &caller["run_id"]).await;
+    let started = service_events(&history)[0]["payload"].clone();
+    let target = claim(&app, BILLING, "invoice-worker", "invoices").await;
+    assert_eq!(target["run_id"], started["linked_workflow_run_id"], "{target}");
+    let (status, requested) = request(&app, "POST", "/api/workflows/grouped-caller/request-cancellation", json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
+    let root = requested["cancellation_request"]["request_id"].clone();
+    let (status, body) = complete(&app, BILLING, &target, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let resumed = claim(&app, "default", "caller-worker", "test").await;
+    // A span over the call is a group the call cannot belong to.
+    let (status, span) = deliver_handle(&app, &resumed, &root, 2, 1, 2).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{span}");
+    let (status, delivered) = deliver_handle(&app, &resumed, &root, 2, 1, 1).await;
+    assert_eq!((status, delivered["delivered"].clone(), delivered["call_kind"].clone(), delivered["operation_sequence"].clone()),
+        (StatusCode::OK, json!(true), json!("selection_handle"), json!(1)), "{delivered}");
+    let (status, body) = complete(&app, "default", &resumed, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
+    assert_eq!((status, body["run_status"].clone()), (StatusCode::OK, json!("cancelled")), "{body}");
+    let history = scoped_history(&app, "default", &caller["workflow_id"], &caller["run_id"]).await;
+    assert_eq!(delivery_kinds(&history), ["WorkflowStarted", "ServiceCallStarted", "CooperativeCancellationRequested",
+        "ServiceCallCompleted", "CooperativeCancellationDelivered", "WorkflowCancelled"]);
+    let target_history = scoped_history(&app, BILLING, &started["linked_workflow_instance_id"], &started["linked_workflow_run_id"]).await;
+    assert!(events(&target_history, "CooperativeCancellationRequested").is_empty(), "{target_history}");
+
+    // A call that resolved before the request is not eligible at a handle.
+    let call = authored(&app, "resolved-caller", "invoice", "caller-worker").await;
+    let target = claim(&app, BILLING, "invoice-worker", "invoices").await;
+    let (status, body) = complete(&app, BILLING, &target, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let resumed = claim(&app, "default", "caller-worker", "test").await;
+    let (status, body) = complete(&app, "default", &resumed, json!([{"type": "start_timer", "delay_seconds": 3600}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, requested) = request(&app, "POST", "/api/workflows/resolved-caller/request-cancellation", json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
+    let cleanup = claim(&app, "default", "caller-worker", "test").await;
+    let (status, refused) = deliver_handle(&app, &cleanup, &requested["cancellation_request"]["request_id"], 3, 1, 1).await;
+    assert_eq!((status, refused["reason"].clone()), (StatusCode::CONFLICT, json!("cancellation_delivery_not_eligible")), "{refused}");
+    let history = scoped_history(&app, "default", &call.caller["workflow_id"], &call.caller["run_id"]).await;
+    assert!(events(&history, "CooperativeCancellationDelivered").is_empty(), "{history}");
+
+    // Cold replay reads the same caller history.
+    let fresh = database.open().await.unwrap();
+    let cold = run_history(&router(fresh.clone()), &caller["workflow_id"], &caller["run_id"]).await;
+    assert_eq!(delivery_kinds(&cold), ["WorkflowStarted", "ServiceCallStarted", "CooperativeCancellationRequested",
+        "ServiceCallCompleted", "CooperativeCancellationDelivered", "WorkflowCancelled"]);
+    fresh.close().await;
+    runtime.close().await;
+    database.remove().await;
+}

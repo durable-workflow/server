@@ -1055,13 +1055,17 @@ invalid_cancellation_scope_command` before anything is written; slice 5
 keeps that. A call made inside a scope is a root member: the scope's
 cancellation does not reach it, and a root delivery does.
 
-**Not covered.** A service call as a member of a parallel group or a
-selection handle is not a delivery member: such a delivery answers
-`cancellation_delivery_sequence_mismatch`. The engine reaches it through
-`callKindAt`. The Server's replay gate for a run that needs the Nexus
+**Groups and selections.** A service call is never a parallel-group or
+selection member, as in the engine. A selection-handle delivery that names
+a lone call is a delivery at that call (see "Slice 8: a service call under
+a group or selection-handle delivery"). Through slice 7 it answered
+`cancellation_delivery_sequence_mismatch`.
+
+**Not covered.** The run debug view's cancellation cascade does not follow a
+service call, as the engine's `CancellationCascadeView` does not (see
+"Slice 8"). The Server's replay gate for a run that needs the Nexus
 capability (`WorkflowReplayEligibility`) is applied to polls in slice 6
-(see "Slice 6"). The run debug view's cancellation cascade does not follow a
-service call.
+(see "Slice 6").
 
 ## Idempotency and cold replay
 
@@ -1180,6 +1184,12 @@ operation now either runs or fails as a typed failure, and never loops on a
 
    Tested on every backend in
    `tests/execution/external_payloads/service_calls.rs`.
+8. **A service call under a group or selection-handle delivery** (done, see
+   "Slice 8: a service call under a group or selection-handle delivery").
+   A selection handle over a lone call is delivered at the call. A call
+   stays refused as a group, selection or scope member.
+
+   Tested on every backend in `tests/execution/service_call_cancellation.rs`.
 
 ## Slice 6: the contract and the flip
 
@@ -1387,6 +1397,129 @@ Messages never carry a storage URI.
 Tested on every backend in `tests/execution/external_payloads/service_calls.rs`
 and `tests/execution/nexus_contract.rs`.
 
+## Slice 8: a service call under a group or selection-handle delivery
+
+Server #1746. Cooperative cancellation reaches a timer, an activity or a
+child as a member of a parallel group (`call_kind: parallel`) or of a
+selection handle (`call_kind: selection_handle`, with `operation_sequence`
+and `operation_sequence_span`). This slice settles where a service call
+stands. Engine references are to `durable-workflow/workflow` `4f14586`.
+
+### What the engine allows
+
+- **No group or selection membership.** The normalizer accepts parallel
+  and selection metadata (`parallel_group_*`, `selection_member_*`) only on
+  `schedule_activity`, `start_timer`, `start_child_workflow`,
+  `open_condition_wait` and `open_signal_wait`
+  (`WorkflowCommandNormalizer::PARALLEL_COMMAND_LEAF_KINDS`,
+  `assertParallelMetadataScope`). `selection_member_kind` and
+  `cancel_selection_operation`'s `operation_kind` have no service kind.
+  Native's completion rules already refuse the metadata on
+  `start_service_operation` with the same 422, and keep doing so.
+- **Spans.** A `parallel` boundary, or a selection handle over more than one
+  sequence, needs every member's group path (`parallelEligibility`). A
+  service call has none, so a span that covers one is
+  `cancellation_delivery_shape_mismatch`. Native's `parallel_members`
+  already answers that, unchanged.
+- **A handle over one sequence.** `validateCallBoundary` reads the kind with
+  `callKindAt`, which maps `ServiceCallStarted` (and the 1.21
+  `ServiceOperationScheduled`) to `service_operation`. A handle whose
+  `operation_sequence` names a lone service call is therefore accepted,
+  unless the call resolved before the request
+  (`cancellation_delivery_not_eligible`). `deliverPortableCancellation` then
+  runs `cancelOpenWaitAtSequence` for a `service_operation`, which is
+  `ServiceOperationCancellation::prepare`: a closed call and target take the
+  delivery at once, and an open target is asked to cancel while the delivery
+  waits with `cancellation_service_wait`. The recorded
+  `CooperativeCancellationDelivered` keeps the handle's `call_kind`,
+  `sequence` and operation range.
+- **Scopes.** Unchanged from slice 5: a call is never a scope member.
+
+### What the SDKs author
+
+None of the four SDKs can make a service call a group member, a selection
+candidate, a scope member, or the target of a `selection_handle` or
+`parallel` delivery. Each sends `call_kind: service_operation` only, at a
+sequential sync call that waits for completion:
+
+| SDK | Guard | Replay of a handle or span over a call |
+| --- | --- | --- |
+| Go `f86af24` | `All` refuses a service future, a parallel branch's context has no service runtime, and `Select` has no service pair (`workflow/future.go`, `workflow/selection.go`, `workflow/service_operation.go`). A scope refuses a service call. | `selection_handle` is an unsupported boundary, and a `parallel` span does not match its group (`worker/workflow_cancellation_replay.go`). |
+| PHP `320a36e` | `serviceOperation` throws `service_operation_authoring_not_supported` inside a group, a selection or a non-root scope (`Worker/WorkflowContext.php`). | `cooperative_cancellation_boundary_mismatch` (`Worker/Replayer.php`). |
+| Python `c11a498` | A Nexus call in a group or selection raises `TypeError` (`workflow.py`, `_parallel_leaf_kind`). No scope id is sent on the command. | `NonDeterministicReplayError`. |
+| Rust `d03f592` | `ParallelOperation` has no service variant, and a non-root scope answers `CancellationScopeExecutionUnavailable` (`nexus.rs`). | `cooperative_cancellation_call_mismatch` or `command_mismatch`. |
+
+So no conformance shape exists for this slice: only a raw worker-protocol
+client can send a handle over a call. Native still follows the engine there,
+because a 409 for a boundary the engine accepts would be a parity gap.
+
+### What Native does
+
+A `selection_handle` delivery whose `operation_sequence_span` is 1 and whose
+operation is a service call:
+
+1. **Boundary.** The handle must be awaited at the next sequence, over an
+   earlier authored sequence, as for any handle. The member's kind is read
+   as `callKindAt` reads it: `ServiceCallStarted` or
+   `ServiceOperationScheduled` at the sequence is `service_operation`. A call
+   that resolved before the request is `cancellation_delivery_not_eligible`.
+2. **Prepare.** The member is prepared by the code that prepares a
+   `service_operation` delivery: a call that already closed takes the
+   delivery at once; an open target that the call started under a
+   propagating policy is asked to cancel under the caller's root request and
+   budget; a call that cannot carry it is refused with `409` and its
+   `nexus_cancellation_*` reason, with nothing written.
+3. **Wait.** While the target is open, the delivery answers `200` with
+   `delivered: false`, reason `cancellation_waiting_for_service_operation`
+   and `claim_released: true`, the engine's reason for a held service wait.
+   The released task's `cancellation_service_wait` holds the member's
+   sequence, call and target, as in slice 5, and also the handle it was held
+   for: `boundary: {sequence, call_kind: "selection_handle",
+   operation_sequence, operation_sequence_span}`.
+4. **Resume.** The target's close closes the call and gives the caller a
+   workflow task, as for any close. The next delivery at the same handle
+   passes the held boundary, finds the call closed and records
+   `CooperativeCancellationDelivered` with `call_kind: selection_handle`,
+   the handle's `sequence` and its operation range. A retried delivery
+   replays it.
+5. **Held boundary.** While a wait holds a handle, a delivery at any other
+   boundary, including `service_operation` at the member's sequence,
+   answers `cancellation_wait_boundary_mismatch`. One under a changed
+   context answers `cancellation_wait_context_mismatch`, and one whose call
+   no longer links the recorded target `cancellation_wait_target_mismatch`.
+   A wait held by a `service_operation` delivery keeps its slice 5 rule.
+
+**Difference from the engine.** The engine's `cancellation_service_wait`
+records only the member's sequence, and `ServiceOperationCancellation::
+validateBoundary` then accepts only `call_kind: service_operation` there. Its
+next delivery at the handle answers `cancellation_wait_boundary_mismatch`, so
+the run cannot take the delivery and waits for its cleanup deadline. Native
+binds the handle in the wait, as `ActivityCancellationWait::bindBoundary`
+binds an activity wait, so the handle that started the wait finishes it.
+
+**Capability.** The Server's claim guard and its replay gate name
+`call_kind: service_operation` only (`CooperativeCancellationController`,
+`NexusCooperativeCancellationPolicy::requiresCapabilityForReplay`), and
+Native keeps both as they are. While a sync call is open, a run with a
+request already goes only to a worker that declares
+`nexus_cooperative_cancellation` (slice 6), so a claim that delivers at such
+a handle has it.
+
+**Exactly one invocation.** Preparation is the slice 5 code. A repeated
+delivery while the target is open finds the target's request under the same
+root and keeps it. The delivery writes one `CooperativeCancellationDelivered`,
+and the caller's history holds only the call's terminal event and that
+delivery. A cold replay reads the same events and authors nothing again.
+
+### The debug view's cascade
+
+Deferred. The run debug view's `cancellation_cascade` follows child calls and
+links, as the engine's `CancellationCascadeView` does, and neither follows a
+service call. The view shows only runs in the selected run's namespace
+(`visibleRun`), and a call's target usually runs in another one. Following it
+needs a decision on what a caller's viewer may see of the target namespace.
+That is a read-authority design, not a delivery fix.
+
 ## Differences from the engine
 
 - **Queries.** The engine runs a query inline (protocol 1.20) or schedules
@@ -1447,5 +1580,9 @@ and `tests/execution/nexus_contract.rs`.
   at admission with a typed failure; the engine throws from the control
   plane. The copy is made before the caller's transaction, and one no call
   claims expires as an abandoned upload.
+- **A selection handle over a call** (slice 8). The held wait binds the
+  handle, so the handle's next delivery records the delivery. The engine's
+  wait accepts only `call_kind: service_operation` at the call, so its run
+  waits for its cleanup deadline.
 - **An unknown `service_call_id`** records `ServiceCallFailed` with
   `status: failed` on its surface. The engine's surface has no status there.
