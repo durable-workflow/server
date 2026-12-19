@@ -94,7 +94,7 @@ helm install durable-workflow ./k8s/helm/durable-workflow \
 
 ```yaml
 image:
-  tag: "3.68.0"
+  tag: "3.69.0"
   # Pin a digest in production:
   # digest: "sha256:abc123..."
 
