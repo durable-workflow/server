@@ -13,6 +13,7 @@ pub(crate) struct Vectors {
     fixture_schema: String,
     pub(crate) valid: Vec<Valid>,
     invalid: Vec<Invalid>,
+    base64_strict_invalid: Vec<Invalid>,
     noncanonical: Vec<Noncanonical>,
     avro_json_ingress: Vec<Valid>,
     avro_json_invalid: Vec<JsonRefusal>,
@@ -115,6 +116,21 @@ fn the_server_refuses_the_models_refusals() {
         assert!(
             codec.decode_ordered(&case.wire_base64).is_err(),
             "{}: ordered decode accepted a refused frame",
+            case.id
+        );
+    }
+}
+
+/// Every non-canonical or malformed base64 vector is refused by strict RFC 4648
+/// decoding (`STANDARD`), aligned with durable-workflow/.github#822 and #824.
+#[test]
+fn strict_base64_refuses_noncanonical_spellings() {
+    let vectors = vectors();
+    assert!(!vectors.base64_strict_invalid.is_empty());
+    for case in &vectors.base64_strict_invalid {
+        assert!(
+            STANDARD.decode(&case.wire_base64).is_err(),
+            "{}: strict RFC 4648 base64 accepted a refusal vector",
             case.id
         );
     }

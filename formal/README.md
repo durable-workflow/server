@@ -7,4 +7,5 @@ conformance vectors it generates. What is and is not proven:
 ```bash
 lake build                                        # checks every proof
 lake exe vectors codec > vectors/codec-value-v1.json
+python3 scripts/check_mutations.py                # verifies spec & vector mutations fail
 ```

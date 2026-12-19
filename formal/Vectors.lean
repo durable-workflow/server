@@ -165,16 +165,38 @@ def invalid : List (String × String × List UInt8) := [
   ("union-index-negative", "datum", header ++ writeLong (BitVec.ofInt 64 (-1))),
   ("boolean-byte-2", "datum", header ++ writeLong 1 ++ [2]),
   ("double-nan", "non_finite", header ++ writeLong 3 ++ writeFixed64 0x7FF8000000000000#64),
+  ("double-signaling-nan", "non_finite", header ++ writeLong 3 ++ writeFixed64 0x7FF0000000000001#64),
   ("double-infinity", "non_finite", header ++ writeLong 3 ++ writeFixed64 0x7FF0000000000000#64),
+  ("double-neg-infinity", "non_finite", header ++ writeLong 3 ++ writeFixed64 0xFFF0000000000000#64),
   ("double-truncated", "truncated", header ++ writeLong 3 ++ [0, 0, 0]),
   ("string-invalid-utf8", "datum", header ++ writeLong 5 ++ writeBytes [0xC3, 0x28]),
   ("string-overlong-utf8", "datum", header ++ writeLong 5 ++ writeBytes [0xC0, 0xAF]),
   ("string-surrogate-utf8", "datum", header ++ writeLong 5 ++ writeBytes [0xED, 0xA0, 0x80]),
+  ("string-truncated-utf8", "datum", header ++ writeLong 5 ++ writeBytes [0xC3]),
+  ("string-length-past-end", "truncated", header ++ writeLong 5 ++ writeCount 4 ++ [0x61, 0x62]),
   ("bytes-length-past-end", "truncated", header ++ writeLong 4 ++ writeCount 5 ++ [1, 2]),
   ("bytes-length-negative", "datum", header ++ writeLong 4 ++ writeLong (BitVec.ofInt 64 (-1))),
   ("array-unterminated", "truncated", header ++ writeLong 6 ++ writeCount 1 ++ write .null),
   ("map-key-invalid-utf8", "datum", header ++ writeLong 7 ++ writeCount 1 ++ writeBytes [0xFF] ++ write .null ++ writeLong 0),
-  ("varint-eleven-bytes", "datum", header ++ writeLong 2 ++ List.replicate 10 0x80 ++ [0x00])
+  ("varint-eleven-bytes", "datum", header ++ writeLong 2 ++ List.replicate 10 0x80 ++ [0x00]),
+  ("trailing-byte-after-string", "trailing", encode (.string "ok") ++ [0x00]),
+  ("trailing-byte-after-array", "trailing", encode (.array [long 1]) ++ [0x00]),
+  ("trailing-byte-after-map", "trailing", encode (.map [("a", long 1)]) ++ [0x00]),
+  ("second-datum-concatenated", "trailing", encode .null ++ write .null),
+  ("second-frame-concatenated", "trailing", encode .null ++ encode .null)
+]
+
+/-- Non-canonical or malformed base64 texts refused by strict RFC 4648 base64
+decoding (aligned with durable-workflow/.github#822 and #824). -/
+def base64Invalid : List (String × String × String) := [
+  ("nonzero-padding-bits", "base64_noncanonical", "wwHioz3/VYAiNwB="),
+  ("trailing-newline", "base64_whitespace", "wwHioz3/VYAiNwA=\n"),
+  ("leading-space", "base64_whitespace", " wwHioz3/VYAiNwA="),
+  ("missing-padding", "base64_padding", "wwHioz3/VYAiNwA"),
+  ("extra-padding", "base64_padding", "wwHioz3/VYAiNwA=="),
+  ("invalid-length-mod4-1", "base64_length", "A"),
+  ("url-safe-alphabet", "base64_alphabet", "wwHioz3_VYAiNwA="),
+  ("non-base64-char", "base64_alphabet", "wwHioz3/VYAiNw!=")
 ]
 
 /-- Frames both readers accept that the writer would not produce: each
@@ -212,6 +234,10 @@ def jsonRefusalEntry (entry : String × Json × Nat × JsonError) : String :=
   "    {" ++ ", ".intercalate [field "id" (jsonString entry.1), field "avro_json" (jsonString (render entry.2.1)),
     field "limit" (toString entry.2.2.1), field "error" (jsonString entry.2.2.2.code)] ++ "}"
 
+def base64InvalidEntry (entry : String × String × String) : String :=
+  "    {" ++ ", ".intercalate [field "id" (jsonString entry.1), field "reason" (jsonString entry.2.1),
+    field "wire_base64" (jsonString entry.2.2)] ++ "}"
+
 def codecVectors : String :=
   "{\n" ++
   "  " ++ field "fixture_schema" (jsonString "durable-workflow.formal-codec-value/v1") ++ ",\n" ++
@@ -219,6 +245,7 @@ def codecVectors : String :=
   "  " ++ field "protocol" "{\"codec\": \"avro\", \"fingerprint\": \"e2a33dff55802237\"}" ++ ",\n" ++
   "  \"valid\": [\n" ++ ",\n".intercalate (valid.map validEntry) ++ "\n  ],\n" ++
   "  \"invalid\": [\n" ++ ",\n".intercalate (invalid.map invalidEntry) ++ "\n  ],\n" ++
+  "  \"base64_strict_invalid\": [\n" ++ ",\n".intercalate (base64Invalid.map base64InvalidEntry) ++ "\n  ],\n" ++
   "  \"noncanonical\": [\n" ++ ",\n".intercalate (noncanonical.map noncanonicalEntry) ++ "\n  ],\n" ++
   "  \"avro_json_ingress\": [\n" ++ ",\n".intercalate (ingress.map ingressEntry) ++ "\n  ],\n" ++
   "  \"avro_json_invalid\": [\n" ++ ",\n".intercalate (jsonRefusals.map jsonRefusalEntry) ++ "\n  ]\n" ++
@@ -405,12 +432,17 @@ end CompensationVectors
 /-- The generator refuses to print a vector the model disagrees with. -/
 def selfCheck : Except String Unit := do
   for (id, v) in valid do
-    match decode (encode v) with
-    | some decoded => if encode decoded != encode v then throw s!"{id}: model round trip differs"
+    let wire := encode v
+    let encoded := base64 wire
+    if decodeBase64 encoded != some wire then throw s!"{id}: strict base64 round trip differs"
+    match decode wire with
+    | some decoded => if encode decoded != wire then throw s!"{id}: model round trip differs"
     | none => throw s!"{id}: model refuses its own frame"
     match transcode doubleSyntax (textSize (toJson doubleSyntax v)) (toJson doubleSyntax v) payloadLimit with
-    | .ok frame => if frame != encode v then throw s!"{id}: Avro JSON transcodes to another frame"
+    | .ok frame => if frame != wire then throw s!"{id}: Avro JSON transcodes to another frame"
     | .error e => throw s!"{id}: model refuses its own Avro JSON: {e.code}"
+  for (id, _, text) in base64Invalid do
+    if (decodeBase64 text).isSome then throw s!"{id}: strict base64 decoder accepts a refusal vector"
   for (id, json, v) in ingress do
     match transcode doubleSyntax (textSize json) json payloadLimit with
     | .ok frame => if frame != encode v then throw s!"{id}: ingress vector reads as another value"

@@ -276,9 +276,15 @@ The generator refuses to print a vector the model disagrees with.
   Avro JSON ingress must write exactly that frame, its ordered binary
   reader and writer must reproduce it, and its egress must write that Avro
   JSON for the frame.
-- **invalid**: frames the model refuses (bad header, trailing bytes,
-  truncation, unknown union branch, non-finite double, bad UTF-8, an
-  eleven-byte varint). The Server must refuse each one.
+- **invalid**: frames the model refuses (bad header, trailing bytes after
+  scalars/containers or concatenated frames, truncation, unknown union
+  branch, non-finite double including NaN and ±Infinity, bad/truncated
+  UTF-8, an eleven-byte varint). The Server must refuse each one.
+- **base64_strict_invalid**: non-canonical or malformed RFC 4648 base64
+  spellings (non-zero padding bits, whitespace, missing/extra padding,
+  URL-safe alphabet, invalid characters) refused by `decodeBase64` in the
+  model and by strict RFC 4648 decoding (`STANDARD`) in Rust tests, aligned
+  with `durable-workflow/.github#822` and `#824`.
 - **noncanonical**: frames a reader accepts but the writer never produces
   (a redundant varint byte, a second array block, a repeated map key). The
   Server must read them as the model does and write the canonical frame.
@@ -362,10 +368,14 @@ lake exe vectors lease > vectors/lease-v1.json
 lake exe vectors receipts > vectors/receipts-v1.json
 lake exe vectors versioning > vectors/versioning-v1.json
 lake exe vectors compensation > vectors/compensation-v1.json
+python3 scripts/check_mutations.py                # verifies spec & vector mutations fail
 ```
 
 `lake build` also builds `Axioms.lean`, which lists the main theorems and
-the axioms each may use.
+the axioms each may use. `scripts/check_mutations.py` runs targeted codec
+and lease mutations in an isolated copy of `formal/` and requires every
+mutant to be killed by `lake build` or by conformance vector generation;
+`.github/workflows/formal.yml` runs it on every formal-model PR.
 
 The toolchain is pinned in `formal/lean-toolchain` and installed by
 [elan](https://github.com/leanprover/elan). The model uses Lean's core
