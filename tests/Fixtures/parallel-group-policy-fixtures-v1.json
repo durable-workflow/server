@@ -1427,7 +1427,7 @@
             "child_workflow_type": "slow-child",
             "result": {
               "codec": "avro",
-              "blob": "wwHioz3/VYAiNwoQbGF0ZS1jaGlsZA=="
+              "blob": "wwHioz3/VYAiNwoUbGF0ZS1jaGlsZA=="
             },
             "parallel_group_id": "parallel-children:1:2",
             "parallel_group_kind": "child",
@@ -1585,7 +1585,7 @@
             "child_workflow_type": "slow-child",
             "result": {
               "codec": "avro",
-              "blob": "wwHioz3/VYAiNwoQbGF0ZS1jaGlsZA=="
+              "blob": "wwHioz3/VYAiNwoUbGF0ZS1jaGlsZA=="
             },
             "parallel_group_id": "parallel-children:1:2",
             "parallel_group_kind": "child",
