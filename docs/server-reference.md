@@ -3775,4 +3775,13 @@ The Rust SDK is developed and released independently in the
 repository. Installation and API guidance are available from the
 [Rust SDK documentation](https://rust.durable-workflow.com/).
 
+### TypeScript
+
+The TypeScript SDK is developed and released independently in the
+[durable-workflow/sdk-typescript](https://github.com/durable-workflow/sdk-typescript)
+repository and published to npm as
+[`@durable-workflow/sdk`](https://www.npmjs.com/package/@durable-workflow/sdk).
+Installation and API guidance are available from the
+[TypeScript SDK documentation](https://typescript.durable-workflow.com/).
+
 MIT
