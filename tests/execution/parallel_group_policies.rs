@@ -337,7 +337,7 @@ async fn a_worker_without_the_selected_policy_cannot_admit_it() {
 async fn contract_registration_vectors_accept_or_refuse_before_any_write() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
-    let app = durable_workflow_server::runtime::router(runtime.clone());
+    let app = published_schemas::checked(durable_workflow_server::runtime::router(runtime.clone()));
     for (offset, vector) in fixtures()["registration_claim_vectors"].as_array().unwrap().iter().enumerate() {
         let Some(declared) = vector.get("registration") else { continue };
         let id = vector["id"].as_str().unwrap();

@@ -22,6 +22,11 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[path = "execution/yaml_subset.rs"]
+mod yaml_subset;
+#[path = "execution/published_schemas.rs"]
+mod published_schemas;
+
 #[path = "execution/schedules.rs"]
 mod schedules;
 
@@ -5958,9 +5963,12 @@ async fn authentication_precedes_protocol_and_namespace_checks() {
 /// The server router, behind an SDK's registration habit: from protocol
 /// 1.18 an SDK sends a `capability_manifest` that agrees with its flat
 /// capabilities, so one is added where a test registration omits it.
-/// Tests of the manifest rules use `durable_workflow_server::runtime::router`.
+/// Tests of the manifest rules use `published_schemas::checked` around
+/// `durable_workflow_server::runtime::router`. Every exchange is checked
+/// against the published specs, after the manifest is added.
 fn router(runtime: Runtime) -> Router {
-    durable_workflow_server::runtime::router(runtime).layer(axum::middleware::from_fn(sdk_capability_manifest))
+    published_schemas::checked(durable_workflow_server::runtime::router(runtime))
+        .layer(axum::middleware::from_fn(sdk_capability_manifest))
 }
 
 async fn sdk_capability_manifest(request: Request<Body>, next: axum::middleware::Next) -> axum::response::Response {

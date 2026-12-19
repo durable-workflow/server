@@ -319,6 +319,9 @@ async fn live_http(
     for (name, value) in extra_headers {
         request = request.header(*name, *value);
     }
+    // Probes send placeholder bodies to reach each route's authorization;
+    // the answers are still checked against the published specs.
+    request = request.header(super::published_schemas::UNCHECKED_REQUEST_HEADER, "route authorization probe");
     let payload = body.map_or_else(Body::empty, |body| Body::from(body.to_string()));
     let response = app
         .clone()
