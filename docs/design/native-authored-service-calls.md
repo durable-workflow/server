@@ -706,7 +706,10 @@ refuses. `capabilities.nexus` and the Nexus contract are unchanged.
   resolve the binding's carrier against the configuration and the call's
   target namespace.
   - **Configured.** The call is stamped as the engine stamps it
-    (`carrier_request_id`, `carrier_endpoint`, `carrier_handler`, `carrier`).
+    (`carrier_request_id`, `carrier_endpoint`, `carrier_handler`, `carrier`),
+    except that the carrier request id is always a fresh ULID. It is the
+    idempotency key, so a binding's fixed `carrier_request_id` would let a
+    carrier answer every call with the first call's result.
     It records `service_call_dispatch` (kind `invocable_http`, the carrier,
     the handler and the request) and stays `accepted`.
   - **Not configured.** The authored path fails with

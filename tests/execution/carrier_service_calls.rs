@@ -501,7 +501,10 @@ async fn the_execute_route_runs_a_configured_carrier_inline_or_off_the_request()
     let app = router(runtime.clone());
     let mut asynchronous = operation();
     asynchronous["operation_mode"] = json!("async");
-    billing_catalog(&app, &[("charge", operation()), ("charge-async", asynchronous)]).await;
+    // A fixed id in the binding is not reused: the id is the idempotency key.
+    let mut fixed = operation();
+    fixed["handler_binding"]["carrier_request_id"] = json!("FIXED-REQUEST");
+    billing_catalog(&app, &[("charge", fixed), ("charge-async", asynchronous)]).await;
     let arguments = json!({"arguments": request_payload()});
 
     // A sync call waits for the carrier's result.
@@ -511,6 +514,7 @@ async fn the_execute_route_runs_a_configured_carrier_inline_or_off_the_request()
     let seen = requests(&log, 1).await;
     assert_eq!(seen[0].body["payloads"]["arguments"], request_payload());
     assert_eq!(seen[0].body["task"]["id"], call["resolved_target_reference"]);
+    assert_ne!(call["resolved_target_reference"], "FIXED-REQUEST", "{call}");
 
     // An async call answers at admission, and the request is sent after.
     let (status, call) = namespaces::scoped(&app, BILLING, "POST", &format!("{OPERATIONS}/charge-async/execute"), arguments).await;

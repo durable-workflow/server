@@ -139,7 +139,10 @@ store_methods! {
         let handler = binding_string(&binding, &["carrier_handler", "handler", "handler_name"])
             .or_else(|| operation.target().and_then(|target| string_from(&json!(target))))
             .unwrap_or_else(|| operation.row.name.clone());
-        let id = binding_string(&binding, &["carrier_request_id"]).unwrap_or_else(upper_ulid);
+        // Always a fresh id: it is the delivery's idempotency key, so a
+        // binding's fixed `carrier_request_id` would make a carrier answer
+        // every call with the first one's result.
+        let id = upper_ulid();
         let queue = binding_string(&binding, &["task_queue", "queue"]).unwrap_or_else(|| "default".into());
         call.binding_kind = Some("invocable_carrier_request".into());
         call.target_reference = Some(id.clone());
