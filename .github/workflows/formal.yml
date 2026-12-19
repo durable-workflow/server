@@ -78,3 +78,5 @@ jobs:
           diff -u vectors/versioning-v1.json .lake/versioning-v1.json
           lake exe vectors compensation > .lake/compensation-v1.json
           diff -u vectors/compensation-v1.json .lake/compensation-v1.json
+      - name: Run spec and vector mutation checks
+        run: python3 scripts/check_mutations.py

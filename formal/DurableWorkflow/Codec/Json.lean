@@ -63,4 +63,49 @@ partial def base64 (bytes : List UInt8) : String :=
     String.ofList [symbol (n / 262144), symbol (n / 4096 % 64), symbol (n / 64 % 64), symbol (n % 64)] ++
       base64 rest
 
+/-- Value of a standard RFC 4648 base64 character (no whitespace, no URL-safe alphabet). -/
+def base64Digit (c : Char) : Option Nat :=
+  let code := c.toNat
+  if 65 ≤ code ∧ code ≤ 90 then some (code - 65)
+  else if 97 ≤ code ∧ code ≤ 122 then some (code - 71)
+  else if 48 ≤ code ∧ code ≤ 57 then some (code + 4)
+  else if c = '+' then some 62
+  else if c = '/' then some 63
+  else none
+
+/-- Decodes RFC 4648 canonical padded base64: exact 4-character quanta, no
+whitespace, valid trailing `=` padding only in the final quantum, and zero
+unused trailing pad bits. -/
+def decodeBase64Quanta : List Char → Option (List UInt8)
+  | [] => some []
+  | [c0, c1, '=', '='] =>
+    match base64Digit c0, base64Digit c1 with
+    | some d0, some d1 =>
+      if d1 % 16 ≠ 0 then none
+      else some [((d0 * 4) + (d1 / 16)).toUInt8]
+    | _, _ => none
+  | [c0, c1, c2, '='] =>
+    match base64Digit c0, base64Digit c1, base64Digit c2 with
+    | some d0, some d1, some d2 =>
+      if d2 % 4 ≠ 0 then none
+      else
+        let n := d0 * 262144 + d1 * 4096 + d2 * 64
+        some [(n / 65536).toUInt8, (n / 256 % 256).toUInt8]
+    | _, _, _ => none
+  | c0 :: c1 :: c2 :: c3 :: rest =>
+    match base64Digit c0, base64Digit c1, base64Digit c2, base64Digit c3, decodeBase64Quanta rest with
+    | some d0, some d1, some d2, some d3, some tail =>
+      let n := d0 * 262144 + d1 * 4096 + d2 * 64 + d3
+      some ((n / 65536).toUInt8 :: (n / 256 % 256).toUInt8 :: (n % 256).toUInt8 :: tail)
+    | _, _, _, _, _ => none
+  | _ => none
+
+/-- Strict canonical RFC 4648 base64 decoder. -/
+def decodeBase64 (text : String) : Option (List UInt8) :=
+  decodeBase64Quanta text.toList
+
+/-- Decodes a canonical base64-encoded Avro single-object `Value` frame. -/
+def decodeBase64Frame (text : String) : Option Value :=
+  (decodeBase64 text).bind decode
+
 end DurableWorkflow.Codec
