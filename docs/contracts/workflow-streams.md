@@ -256,8 +256,11 @@ The differences are intentional:
 
 ## Cross-references
 
-- Surface stability authority: `surface_stability_contract` field
-  of `GET /api/cluster/info`.
+- Surface stability authority: the compatibility contract published at
+  <https://durable-workflow.github.io/docs/2.0/compatibility>, with its
+  JSON mirror at
+  <https://durable-workflow.github.io/compatibility-contract.json>. The
+  native Server doesn't re-export it from `GET /api/cluster/info`.
 - Underlying primitive: the workflow command pipeline's replay-safe
   side-effect boundary.
 - Bounded-growth policy (caches, retention, label cardinality):

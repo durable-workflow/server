@@ -480,15 +480,17 @@ category emits a warning and does not block.
 
 - Authority spec: <https://durable-workflow.github.io/docs/2.0/platform-conformance>
 - Authority manifest class: `Workflow\V2\Support\PlatformConformanceSuite`
-- Surface stability authority: `Workflow\V2\Support\SurfaceStabilityContract`
-  re-exported by this server from `GET /api/cluster/info` under
-  `surface_stability_contract`. The conformance suite manifest is
-  re-exported from the same endpoint under `platform_conformance_suite`,
-  carrying the target matrix, fixture catalog, pass / fail rules,
-  harness contract, and release gate set verbatim from
-  `Workflow\V2\Support\PlatformConformanceSuite`. Third-party harnesses
-  that target this server can read the suite manifest live without
-  vendoring the static mirror.
+- Surface stability authority: `Workflow\V2\Support\SurfaceStabilityContract`,
+  published at <https://durable-workflow.github.io/docs/2.0/compatibility>
+  with its JSON mirror at
+  <https://durable-workflow.github.io/compatibility-contract.json>. The
+  conformance suite manifest, with the target matrix, fixture catalog,
+  pass / fail rules, harness contract, and release gate set of
+  `Workflow\V2\Support\PlatformConformanceSuite`, is published at
+  <https://durable-workflow.github.io/platform-conformance-contract.json>.
+  The native Server re-exports neither from `GET /api/cluster/info`, so
+  harnesses that target it read the published manifest or a vendored
+  copy.
 - Native publishes worker negotiation under `worker_protocol.negotiation`.
   The default list describes worker request headers for registration, polling
   and ordinary worker operations. `workflow_task_report_maximum_version`
