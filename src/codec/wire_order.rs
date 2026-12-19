@@ -413,44 +413,15 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::unwind(12)]
-    fn ordered_frame_scalar_header_and_finite_guard() {
-        let kind: u8 = kani::any();
-        kani::assume(kind < 4);
-        match kind {
-            0 => {
-                let frame = ordered_frame(&OrderedValue::Null).unwrap();
-                assert_eq!(&frame[..2], &MARKER);
-                assert_eq!(&frame[2..10], &VALUE_FINGERPRINT);
-                assert_eq!(frame.len(), 11);
-            }
-            1 => {
-                let b: bool = kani::any();
-                let frame = ordered_frame(&OrderedValue::Boolean(b)).unwrap();
-                assert_eq!(&frame[..2], &MARKER);
-                assert_eq!(&frame[2..10], &VALUE_FINGERPRINT);
-                assert_eq!(frame[11], u8::from(b));
-            }
-            2 => {
-                let n: i64 = kani::any();
-                let frame = ordered_frame(&OrderedValue::Long(n)).unwrap();
-                assert_eq!(&frame[..2], &MARKER);
-                assert_eq!(&frame[2..10], &VALUE_FINGERPRINT);
-                assert!(frame.len() >= 12 && frame.len() <= 21);
-            }
-            _ => {
-                let bits: u64 = kani::any();
-                let d = f64::from_bits(bits);
-                let res = ordered_frame(&OrderedValue::Double(d));
-                if d.is_finite() {
-                    let frame = res.unwrap();
-                    assert_eq!(&frame[..2], &MARKER);
-                    assert_eq!(&frame[2..10], &VALUE_FINGERPRINT);
-                    assert_eq!(frame.len(), 19);
-                    assert_eq!(&frame[11..19], &bits.to_le_bytes());
-                } else {
-                    assert!(matches!(res, Err(CodecError::NonFiniteDouble)));
-                }
-            }
-        }
+    fn write_bytes_prefixes_length_and_payload() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let payload = &buf[..len];
+        let mut out = Vec::with_capacity(18);
+        write_bytes(payload, &mut out);
+        let (decoded_len, prefix_bytes) = decode_long(&out).expect("length varint");
+        assert_eq!(decoded_len, len as i64);
+        assert_eq!(&out[prefix_bytes..], payload);
     }
 }

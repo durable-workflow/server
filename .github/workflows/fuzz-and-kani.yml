@@ -48,10 +48,11 @@ jobs:
       - name: Run bounded libFuzzer smoke on all five targets
         run: |
           set -euo pipefail
-          for target in fuzz_avro_binary fuzz_avro_json fuzz_protected_envelope fuzz_visibility_query fuzz_schedule_cron; do
-            echo "=== Fuzzing $target (15s) ==="
-            cargo +nightly fuzz run "$target" -- -max_total_time=15 -print_final_stats=1
-          done
+          cargo +nightly fuzz run fuzz_avro_binary -- -max_total_time=15 -print_final_stats=1
+          cargo +nightly fuzz run fuzz_avro_json -- -max_total_time=15 -print_final_stats=1
+          cargo +nightly fuzz run fuzz_protected_envelope -- -max_total_time=15 -print_final_stats=1
+          cargo +nightly fuzz run fuzz_visibility_query -- -max_total_time=15 -print_final_stats=1
+          cargo +nightly fuzz run fuzz_schedule_cron -- -max_total_time=15 -print_final_stats=1
 
   kani-proofs:
     name: Kani bounded proofs

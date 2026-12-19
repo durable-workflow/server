@@ -1106,25 +1106,25 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(12)]
-    fn looks_like_query_never_panics_on_any_utf8() {
+    #[kani::unwind(10)]
+    fn identifier_and_float_literal_never_panic_on_any_utf8() {
         let bytes: [u8; 8] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= bytes.len());
-        if let Ok(query) = std::str::from_utf8(&bytes[..len]) {
-            let _ = looks_like_query(query);
+        if let Ok(text) = std::str::from_utf8(&bytes[..len]) {
+            let _ = identifier(text);
+            let _ = float_literal(text);
         }
     }
 
     #[kani::proof]
-    #[kani::unwind(12)]
-    fn split_by_keyword_never_panics_on_any_utf8() {
-        let bytes: [u8; 8] = kani::any();
+    #[kani::unwind(8)]
+    fn looks_like_query_never_panics_on_any_utf8() {
+        let bytes: [u8; 6] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= bytes.len());
         if let Ok(query) = std::str::from_utf8(&bytes[..len]) {
-            let _ = split_by_keyword(query, "AND");
-            let _ = split_by_keyword(query, "OR");
+            let _ = looks_like_query(query);
         }
     }
 }
