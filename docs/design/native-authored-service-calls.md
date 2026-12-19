@@ -323,8 +323,9 @@ the path a request to the target namespace takes, never a copy of it:
   attempt and delivers a closed call to its caller.
 - **Recovery.** Every node runs a background loop beside its ticker, under
   the same stop and storage-pressure gate, which every 5 seconds reads the
-  deferred calls (one read on `wf_service_calls_binding_kind_idx`, returning
-  nothing when no call is deferred). It runs again each whose lease has
+  deferred calls (one seek of `status='accepted'` on a status-leading index,
+  so it reads open calls and never retained ones, returning nothing when no
+  call is deferred). It runs again each whose lease has
   lapsed, and each never leased 30 seconds after it was recorded, leaving a
   live lease to its holder. This recovers a dispatch that failed on storage
   after taking its lease (a deadlock, a dropped connection, a lock timeout)

@@ -49,9 +49,11 @@ pub(super) const DISPATCH: &str = "service_call_dispatch";
 /// The deferred calls a caller's completion admitted. A dispatch's lease is
 /// in its metadata.
 pub(super) const DEFERRED_SQL: &str = "SELECT id,metadata FROM workflow_service_calls WHERE caller_workflow_run_id=$1 AND status='accepted' AND resolved_binding_kind IN ('workflow_query','workflow_update')";
-/// Every deferred call, for the periodic recovery: one read on
-/// `wf_service_calls_binding_kind_idx`.
-pub(super) const RECOVERABLE_SQL: &str = "SELECT id,metadata,updated_at FROM workflow_service_calls WHERE status='accepted' AND resolved_binding_kind IN ('workflow_query','workflow_update')";
+/// Every deferred call, for the periodic recovery: one seek of the open
+/// status on `wf_service_calls_status_idx` (PostgreSQL 18 may skip-scan a
+/// `(namespace, status)` index instead), so a pass reads open calls, never
+/// the retained ones (server#1898, `service_call_recovery_tests`).
+pub(crate) const RECOVERABLE_SQL: &str = "SELECT id,metadata,updated_at FROM workflow_service_calls WHERE status='accepted' AND resolved_binding_kind IN ('workflow_query','workflow_update')";
 
 /// How often a node looks for deferred handlers to recover.
 pub(crate) const RECOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);

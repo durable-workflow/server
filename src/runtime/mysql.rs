@@ -3674,6 +3674,18 @@ mod tests {
         db.remove().await;
     }
 
+    // Server #1898: the periodic service-call recovery seeks the open status,
+    // not the retained query and update calls.
+    #[tokio::test]
+    #[ignore = "requires the existing disposable mysql source suite"]
+    async fn qualification_service_call_recovery_seeks_open_calls_only() {
+        let db = Database::new().await;
+        let store = super::super::store::Store::new(MySqlStorage::open(db.options.clone()).await.unwrap().into_pool());
+        store.qualify_service_call_recovery_plan().await;
+        store.close().await;
+        db.remove().await;
+    }
+
     #[test]
     fn maintenance_scan_predecessors_keep_their_pinned_source_checksums() {
         for (flavor, version, pinned) in [
