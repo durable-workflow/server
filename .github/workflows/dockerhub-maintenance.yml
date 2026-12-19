@@ -40,8 +40,10 @@ jobs:
         run: python3 -m unittest tests/Unit/Support/dockerhub_maintenance_test.py
       - name: Run
         env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          # A separate read/write/delete token: the release token can push
+          # images but cannot edit the description or delete tags.
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_MAINTENANCE_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_MAINTENANCE_TOKEN }}
           ACTION: ${{ inputs.action }}
           CONFIRM: ${{ inputs.confirm }}
         run: python3 -I scripts/ci/dockerhub_maintenance.py "$ACTION" --confirm "$CONFIRM"
