@@ -15,8 +15,39 @@ pub(crate) struct PreparedExternal {
     // Keep verified bytes and bounded transfer capacity until state commits.
     snapshot: Option<Snapshot>,
 }
-/// A batch's verified command references, by command index and payload field.
-pub(super) type PreparedCommands = BTreeMap<(usize, &'static str), PreparedExternal>;
+/// A batch's verified command references, by command index and payload field,
+/// and its service-call requests stored by reference, by command index
+/// (Server #1746). It reads as the reference map.
+#[derive(Default)]
+pub(crate) struct PreparedCommands {
+    references: BTreeMap<(usize, &'static str), PreparedExternal>,
+    pub(super) service_requests: BTreeMap<usize, super::service_calls::requests::ServiceRequest>,
+}
+
+impl PreparedCommands {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether the batch carries no reference at all.
+    pub(super) fn is_empty(&self) -> bool {
+        self.references.is_empty() && self.service_requests.is_empty()
+    }
+
+    /// The prepared request of the `start_service_operation` command at
+    /// `index`.
+    pub(super) fn service_request(&self, index: usize) -> Option<&super::service_calls::requests::ServiceRequest> {
+        self.service_requests.get(&index)
+    }
+}
+
+impl std::ops::Deref for PreparedCommands {
+    type Target = BTreeMap<(usize, &'static str), PreparedExternal>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.references
+    }
+}
 
 impl PreparedExternal {
     /// The verified payload: the Avro blob the reference stands for, read
@@ -37,6 +68,12 @@ impl PreparedExternal {
     /// half of the request, or the worker validator, needs to fetch bytes.
     pub(super) fn release_snapshot(&mut self) {
         self.snapshot = None;
+    }
+
+    /// The verified bytes, to write elsewhere: a service call's request
+    /// copied into its target namespace (Server #1746).
+    pub(super) fn take_snapshot(&mut self) -> Option<Snapshot> {
+        self.snapshot.take()
     }
 
     pub(super) fn stored(&self) -> String {
@@ -109,7 +146,7 @@ impl Runtime {
             })
             .collect();
         if selected.is_empty() {
-            return Ok(BTreeMap::new());
+            return Ok(PreparedCommands::new());
         }
         let prepare = async {
             let permit = Arc::new(
@@ -133,7 +170,7 @@ impl Runtime {
                     .expect("selected external envelope");
                 prepared.insert(slot, payload);
             }
-            Ok(prepared)
+            Ok(PreparedCommands { references: prepared, service_requests: BTreeMap::new() })
         };
         // One original deadline covers capacity admission and every reference.
         tokio::time::timeout(self.external.timeout, prepare)

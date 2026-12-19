@@ -6472,7 +6472,7 @@ where
             // handler run and its admission event recorded with the turn.
             sequence += 1;
             Box::pin(self.apply_authored_service_call(tx, run, task, index, command, sequence, worker, start_turn,
-                codec.clone(), *limits)).await?;
+                codec.clone(), *limits, external.service_request(index))).await?;
         } else if command["type"] == super::external_signals::COMMAND {
             // Server #1134: one authored sequence, delivered and resolved in
             // this transaction; the sender's next turn reads the outcome.

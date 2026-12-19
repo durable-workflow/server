@@ -58,7 +58,7 @@ store_methods! {
             "workflow_task_attempt":task["workflow_task_attempt"],"commands":commands,
             "sticky_cache":sticky(&task, &task["history_last_sequence"]),"continuation_tail":{"version":2},
             "activity_poll":{"worker_id":workflow,"task_queue":workflow,"poll_request_id":format!("{workflow}-seed"),"timeout_seconds":0}}),
-            Arc::new(tokio::sync::Semaphore::new(1)), BTreeMap::new(), None, polling, Default::default(), None, None).await.unwrap();
+            Arc::new(tokio::sync::Semaphore::new(1)), Default::default(), None, polling, Default::default(), None, None).await.unwrap();
         let activity = seeded["activity_poll"]["answer"]["task"].clone();
         // A long seed's tail is over its budget; the worker's cache is the
         // run's whole history either way.
@@ -85,7 +85,7 @@ store_methods! {
         let request = continuation_v2::parse(seed.body.get("continuation")).unwrap();
         let result = super::envelope(&seed.body, "result").unwrap();
         let (answer, counts) = super::sql_counts::measure(self.complete_activity_continuation_v2(&seed.task_id,
-            seed.body, request, None, result, seed.command, BTreeMap::new(), Arc::new(tokio::sync::Semaphore::new(1)), None,
+            seed.body, request, None, result, seed.command, Default::default(), Arc::new(tokio::sync::Semaphore::new(1)), None,
             fixture_polling(), Default::default())).await;
         let answer = answer.unwrap();
         assert_eq!(answer["continuation"]["outcome"], "accepted", "{answer}");
@@ -114,7 +114,7 @@ store_methods! {
                 let result = super::envelope(&fixture.body, "result").unwrap();
                 let member = group.begin_group_member(Arc::default()).await.unwrap();
                 let outcome = self.stage_v2_turn(member, fixture.task_id.clone(), preflight, request, None, result,
-                    fixture.command.clone(), BTreeMap::new(), codec.clone(), None, polling, Default::default(), None).await;
+                    fixture.command.clone(), Default::default(), codec.clone(), None, polling, Default::default(), None).await;
                 if index == 1 {
                     assert!(matches!(outcome, Err(super::RuntimeError::Refused { reason: "lease_owner_mismatch", .. })));
                 } else {
@@ -139,7 +139,7 @@ store_methods! {
                 let request = continuation_v2::parse(fixture.body.get("continuation")).unwrap();
                 let result = super::envelope(&fixture.body, "result").unwrap();
                 let retried = self.complete_activity_continuation_v2(&fixture.task_id, fixture.body, request, None, result,
-                    fixture.command, BTreeMap::new(), codec.clone(), None, polling, Default::default()).await.unwrap();
+                    fixture.command, Default::default(), codec.clone(), None, polling, Default::default()).await.unwrap();
                 assert_eq!(retried["continuation"]["outcome"], "accepted", "{retried}");
                 assert_eq!(retried["recorded"], interrupt, "{retried}");
             }
@@ -175,7 +175,7 @@ store_methods! {
                         body["lease_owner"] = json!("different-fixture-owner");
                     }
                     scoped.complete_activity_continuation_v2(&fixture.task_id, body, request, None, result,
-                        fixture.command, BTreeMap::new(), Arc::new(tokio::sync::Semaphore::new(1)), None,
+                        fixture.command, Default::default(), Arc::new(tokio::sync::Semaphore::new(1)), None,
                         fixture_polling(), Default::default()).await
                 }));
                 // Admit the retries in a known FIFO order without any sleep

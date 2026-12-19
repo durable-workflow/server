@@ -1539,6 +1539,20 @@ write, the diagnostic still deletes the object it wrote, once, and reports
 that in `cleanup` (`{"operation":"delete","outcome":"deleted"}` or
 `"failed"`) without replacing the read failure. `cleanup` is null otherwise.
 
+A service call's request payload can be stored by reference
+(`{codec, external_payload}`) on the native server
+([#1746](https://github.com/durable-workflow/server/issues/1746)). The
+reference is read only in the caller's namespace. A started workflow or a
+scheduled activity holds a copy registered in the target namespace's storage,
+under its binding and quota and with the same codec, size and SHA-256, when
+the target's policy keeps a value of that size by reference. Otherwise, and
+for a signal, update, query or invocable carrier, the handler takes the bytes
+inline, within `DW_MAX_PAYLOAD_BYTES`. A carrier is never sent a reference or
+a storage location. A copy that no call claims expires as an abandoned
+upload. What cannot be read or carried fails the call with a typed
+`external_request_payload_*` failure, listed in
+[the Nexus contract](contracts/nexus.md).
+
 Every non-health, non-discovery control-plane endpoint must send
 `X-Durable-Workflow-Control-Plane-Version: 2` on the request. That
 covers namespace, schedule, search-attribute, task-queue, worker-management,

@@ -25,7 +25,7 @@ store_methods! {
                         "arguments":{"codec":"avro","blob":input},
                         "retry_policy":{"max_attempts":2,"backoff_seconds":[]},
                         "start_to_close_timeout":120,"schedule_to_close_timeout":600,"heartbeat_timeout":300}]}),
-                std::sync::Arc::new(tokio::sync::Semaphore::new(1)), BTreeMap::new(), None,
+                std::sync::Arc::new(tokio::sync::Semaphore::new(1)), Default::default(), None,
                 super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default(),default_wait:30},
                 Default::default(), None, None).await.unwrap();
             let activity = Self::query("SELECT id FROM activity_executions WHERE workflow_run_id=$1")
@@ -184,7 +184,7 @@ store_methods! {
             let (answer,count) = super::sql_counts::measure(self.complete_or_checkpoint(
                 task["task_id"].as_str().unwrap(),json!({"lease_owner":"waiting-status-worker",
                     "workflow_task_attempt":task["workflow_task_attempt"],"commands":commands}),
-                std::sync::Arc::new(tokio::sync::Semaphore::new(1)),BTreeMap::new(),None,
+                std::sync::Arc::new(tokio::sync::Semaphore::new(1)),Default::default(),None,
                 super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default(),default_wait:30},
                 Default::default(),None,None)).await;
             let answer = answer.unwrap();
@@ -250,7 +250,7 @@ store_methods! {
                 }
                 let (answer,count) = super::sql_counts::measure(self.complete_or_checkpoint(
                     task["task_id"].as_str().unwrap(),body,
-                    std::sync::Arc::new(tokio::sync::Semaphore::new(1)),BTreeMap::new(),None,
+                    std::sync::Arc::new(tokio::sync::Semaphore::new(1)),Default::default(),None,
                     super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default(),default_wait:30},
                     Default::default(),None,None)).await;
                 let answer = answer.unwrap();
@@ -576,7 +576,7 @@ store_methods! {
         self.complete_or_checkpoint(task["task_id"].as_str().unwrap(), json!({"lease_owner":"projection-worker",
             "workflow_task_attempt":task["workflow_task_attempt"],"commands":[{"type":"schedule_activity",
                 "activity_type":"projection-activity","arguments":{"codec":"avro","blob":input}}]}),
-            std::sync::Arc::new(tokio::sync::Semaphore::new(1)), BTreeMap::new(), None, super::carried_polls::Config { protocol: Some("1.20"), pages: Default::default(), default_wait: 30 }, Default::default(), None, None).await.unwrap();
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1)), Default::default(), None, super::carried_polls::Config { protocol: Some("1.20"), pages: Default::default(), default_wait: 30 }, Default::default(), None, None).await.unwrap();
         let mut tx = self.begin().await.unwrap();
         let run_id = activity_run["run_id"].as_str().unwrap();
         Self::query("UPDATE workflow_tasks SET available_at='2035-01-01 00:00:00' WHERE workflow_run_id=$1")

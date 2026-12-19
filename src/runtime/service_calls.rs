@@ -45,8 +45,11 @@
 //! cancels that workflow in the target namespace (`cancellation`, Server
 //! #1746), and records the result as `metadata.linked_cancel`.
 //!
-//! Not in this slice, refused 501 `rust_capability_not_implemented` before
-//! anything is written: an `external_payload` reference in `arguments`.
+//! An `external_payload` reference in `arguments` is resolved in the
+//! request's namespace before admission and refused there as the transport
+//! refuses any reference (`requests`, Server #1746). A start or a scheduled
+//! activity holds the reference itself; a signal, update, query or carrier
+//! takes its bytes inline, within `DW_MAX_PAYLOAD_BYTES`.
 //!
 //! Differences:
 //! - Native writes the audit row and the dispatch stamps in one serialized
@@ -138,6 +141,10 @@ pub(crate) mod carriers;
 /// Server #1746: cancellation and continuation of linked calls.
 #[path = "service_call_cancellation.rs"]
 pub(crate) mod cancellation;
+
+/// Server #1746: request payloads stored by reference, on both paths.
+#[path = "service_call_requests.rs"]
+pub(super) mod requests;
 
 // ---------------------------------------------------------------------------
 // PHP value helpers.
@@ -1221,6 +1228,8 @@ pub(crate) struct Execution {
     business_key: Option<String>,
     wait_for: Option<String>,
     wait_timeout_seconds: Option<i64>,
+    /// `arguments` stored by reference (Server #1746).
+    request: Option<requests::ClientRequest>,
     /// A `workflow_run` binding's start options (`workflowStartOptions`).
     labels: Option<Value>,
     memo: Option<Value>,
@@ -1252,16 +1261,17 @@ pub(crate) struct FollowUp {
 // The request checks before admission.
 
 /// `RuntimeExternalPayloadTransport::resolveIncoming` on `arguments`, before
-/// the route runs.
-fn transport(body: &Value) -> Result<()> {
+/// the route runs: the `arguments` envelope stored by reference, if any,
+/// which the route resolves.
+fn transport(body: &Value) -> Result<Option<&Value>> {
     let Some(arguments) = body.get("arguments").filter(|arguments| is_array(arguments)) else {
-        return Ok(());
+        return Ok(None);
     };
     if !at(arguments, "external_storage").is_null() || arguments.as_object().is_some_and(|fields| fields.contains_key("external_storage")) {
         return Err(super::external_transport::provider_reference());
     }
     let Some(fields) = arguments.as_object().filter(|fields| fields.contains_key("external_payload")) else {
-        return Ok(());
+        return Ok(None);
     };
     let mut keys: Vec<&str> = fields.keys().map(String::as_str).collect();
     keys.sort_unstable();
@@ -1269,8 +1279,7 @@ fn transport(body: &Value) -> Result<()> {
         return Err(super::external_transport::typed_error(StatusCode::UNPROCESSABLE_ENTITY, "external_payload_unsupported",
             "External payload envelopes must contain exactly codec and external_payload."));
     }
-    // Resolving and claiming a runtime reference here is a later slice.
-    Err(not_implemented())
+    Ok(Some(arguments))
 }
 
 /// The `arguments` checks of `executeOperation`: the field and blob that
@@ -1314,7 +1323,8 @@ impl super::Runtime {
             Value::Object(fields) => Value::Object(fields),
             _ => json!({}),
         };
-        transport(&laravel_rules::normalize(&body))?;
+        let normalized = laravel_rules::normalize(&body);
+        let external = transport(&normalized)?.is_some();
         self.service_operation_exists(names).await?;
         let input = super::service_endpoints::input(body, query, EXECUTE_RULES);
         laravel_rules::validate(&input, EXECUTE_RULES)?;
@@ -1322,7 +1332,14 @@ impl super::Runtime {
         if let Some(message) = super::input_envelope::codec_refusal(at(&validated, "payload_codec")) {
             return Err(invalid("payload_codec", &message));
         }
-        if let Some((field, blob)) = arguments_blob(at(&validated, "arguments"))?
+        // A reference is read and verified in the request's namespace,
+        // which is the operation's (Server #1746).
+        let request = match transport(&normalized)? {
+            Some(envelope) => Some(self.prepare_client_request(envelope).await?),
+            None => None,
+        };
+        if !external
+            && let Some((field, blob)) = arguments_blob(at(&validated, "arguments"))?
             && !self.avro_value_decodes(blob).await?
         {
             return Err(invalid(field, super::command_payloads::UNDECODABLE));
@@ -1349,7 +1366,8 @@ impl super::Runtime {
             caller_run: text("caller_workflow_run_id"),
             connection: text("connection"),
             queue: text("queue"),
-            arguments,
+            arguments: if external { None } else { arguments },
+            request,
             target_instance: text("target_workflow_instance_id"),
             business_key: text("business_key"),
             wait_for: text("wait_for"),
@@ -1891,15 +1909,27 @@ store_methods! {
             }
             let started = super::store::now();
             let kind = binding_kind(operation.kind());
-            let input = handlers::HandlerInput { blob: execution.arguments.as_deref(),
+            let runs_activity = activities::runs(kind, operation);
+            // A request stored by reference, as the handler takes it.
+            let carried = execution.request.as_ref().zip(requests::carry(kind, runs_activity))
+                .map(|(request, carry)| request.carried(carry));
+            let carried_blob = match &carried {
+                Some(requests::Carried::Request { blob, .. }) => Some(blob.as_str()),
+                _ => None,
+            };
+            let input = handlers::HandlerInput { blob: carried_blob.or(execution.arguments.as_deref()),
                 target_instance: execution.target_instance.as_deref(), business_key: execution.business_key.as_deref(),
                 queue: execution.queue.as_deref(), connection: execution.connection.as_deref(),
                 labels: execution.labels.as_ref(), memo: execution.memo.as_ref(),
                 search_attributes: execution.search_attributes.as_ref(),
                 duplicate_start_policy: execution.duplicate_start_policy.as_deref(), codec: codec.clone(), limits, attempt, max };
-            result = if handlers::workflow_bound(kind) {
+            result = if let Some(requests::Carried::Failed(reason, message)) = &carried {
+                // A request its handler cannot take fails as it would on
+                // every attempt.
+                Self::handler_failure(&mut tx, call, reason, message, max, max).await?
+            } else if handlers::workflow_bound(kind) {
                 self.run_workflow_handler(&mut tx, call, operation, &input).await?
-            } else if activities::runs(kind, operation) {
+            } else if runs_activity {
                 self.schedule_activity(&mut tx, call, operation, &input).await?
             } else if let Some(carrier) = (kind == Some("invocable_carrier_request"))
                 .then(|| self.configured_carrier(operation, call.target_namespace.as_deref().unwrap_or_default())).flatten()
@@ -1909,6 +1939,13 @@ store_methods! {
             } else {
                 Self::dispatch_attempt(&mut tx, call, operation, execution, attempt, max).await?
             };
+            // A target that holds the request's reference claims it with
+            // the state that records it.
+            if let (Some(request), Some(requests::Carried::Request { copy: true, .. })) = (&execution.request, &carried)
+                && requests::holds_request(call)
+            {
+                self.claim_external_in(&mut tx, &request.reference, &request.uri).await.map_err(requests::retry_on_refusal)?;
+            }
             Self::reconcile_service_call(&mut tx, call).await?;
             // A deferred handler's attempt is recorded when it runs.
             if call.is_open() && at(&call.metadata, handlers::DISPATCH).is_object() {

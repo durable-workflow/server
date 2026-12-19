@@ -38,7 +38,7 @@ store_methods! {
         self.complete_or_checkpoint(task["task"]["task_id"].as_str().unwrap(), json!({"lease_owner":WORKER,
             "workflow_task_attempt":task["task"]["workflow_task_attempt"],
             "commands":[{"type":"complete_workflow","result":input()}]}),
-            Arc::new(Semaphore::new(1)), BTreeMap::new(), None,
+            Arc::new(Semaphore::new(1)), Default::default(), None,
             crate::runtime::carried_polls::Config { protocol: Some("1.20"), pages: Default::default(), default_wait: 30 },
             Default::default(), None, None).await.unwrap();
         // One locked poll finishes the cutover, starts the receipt sweep's

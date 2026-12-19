@@ -43,7 +43,29 @@ refused:
 |---|---|
 | `invocable_carrier_unavailable` | The operation is an invocable carrier (`invocable_http`) whose binding names no carrier the operator configured in `DW_INVOCABLE_CARRIERS_PATH` for the target namespace. Configured carriers run (see `service_execution`). Native does not publish `invocable_carrier_contract`, which describes the PHP Server's external-executor mappings. |
 | `issued_activity_unavailable` | The `activity_execution` binding names an already issued activity (`activity_execution_id`, or an owning workflow), which no lane runs for a workflow caller. |
-| `external_request_payload_unsupported` | The request payload is stored by reference (`{codec, external_payload}`). Native does not yet carry it into the target namespace; send the request inline. |
+
+A request payload stored by reference (`{codec, external_payload}`) is read
+in the caller's namespace only. A started workflow or a scheduled activity
+holds a copy in the target namespace's external payload storage when the
+target's policy keeps a value of that size by reference, and the bytes inline
+otherwise. A signal, update, query or invocable carrier takes the bytes
+inline; a carrier is never sent a reference. On the client execute path the
+`arguments` reference is read in the operation's namespace, and one it cannot
+read is refused like any other (`404 external_payload_not_found`). What the
+caller's reference cannot be read for, or the handler cannot take, fails the
+authored call at admission:
+
+| `exception_type` | When |
+|---|---|
+| `external_request_payload_not_found` | The caller's namespace holds no such reference, or it expired. A reference registered by another namespace reads the same. |
+| `external_request_payload_integrity_mismatch` | The reference's codec, size or SHA-256 does not match its registration or the stored bytes. |
+| `external_request_payload_unreadable` | The caller namespace's storage refused the read, or the binding the reference was stored under is unavailable. |
+| `external_request_payload_too_large` | A signal, update, query or carrier request above `DW_MAX_PAYLOAD_BYTES`. |
+| `external_request_payload_target_storage_unavailable` | A started workflow's or activity's request above `DW_MAX_PAYLOAD_BYTES`, and the target namespace has no enabled external payload storage, or its storage refused the copy. |
+| `external_request_payload_target_quota_exceeded` | The copy would exceed the target namespace's external payload quota. |
+
+A transient storage outage refuses the caller's completion with a retryable
+`503 external_payload_unavailable` instead, and nothing is recorded.
 
 The slices that built this are in
 `docs/design/native-authored-service-calls.md`. The rest of this document

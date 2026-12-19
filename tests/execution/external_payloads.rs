@@ -27,6 +27,8 @@ mod carried_polls;
 mod policy_changes;
 #[path = "external_payloads/continuations_v2.rs"]
 mod continuations_v2;
+#[path = "external_payloads/service_calls.rs"]
+mod service_calls;
 use axum::{body::Bytes, http::HeaderMap};
 use durable_workflow_server::runtime::ExternalPayloadConfig;
 use sha2::{Digest, Sha256};

@@ -47,9 +47,12 @@
 //!   configured (`DW_INVOCABLE_CARRIERS_PATH`) for the target namespace.
 //! - `issued_activity_unavailable`: an activity binding that names an
 //!   already issued activity, which no lane runs for a workflow caller.
-//! - `external_request_payload_unsupported`: a request payload stored by
-//!   reference (`external_payload`), which native does not carry into the
-//!   target namespace yet.
+//!
+//! A request payload stored by reference (`external_payload`) is read in the
+//! caller's namespace before the transaction and carried into the target
+//! namespace as its handler kind takes it (`requests`): a copy in the target
+//! namespace's storage, or the bytes inline. What cannot be read or carried
+//! fails the call with a typed `external_request_payload_*` failure.
 //!
 //! A call made in a cancellation scope checkpoint is refused 409
 //! `service_operation_not_at_checkpoint` before anything is written.
@@ -96,7 +99,12 @@ const PRINCIPAL_FIELDS: &[&str] = &["principal_subject", "principal_method", "pr
 /// (`caller_workflow_*`, `workflow_sequence`) are written after the copy.
 const SERVER_OWNED_METADATA: &[&str] = &[super::handlers::DISPATCH, "nexus_result", "control_plane", "service_call_attempts",
     "retry_attempt_count", "last_retry_failure", "linked_cancel", "linked_initial_workflow_run_id", super::activities::HOST_RUN,
-    "service_call_idempotency_key", "caller_workflow_instance_id", "caller_workflow_run_id", "workflow_sequence"];
+    "service_call_idempotency_key", "caller_workflow_instance_id", "caller_workflow_run_id", "workflow_sequence",
+    REQUEST_COPY];
+
+/// The call metadata naming the copy of its request its target holds
+/// (Server #1746): the target namespace and the copy's reference id.
+pub(super) const REQUEST_COPY: &str = "request_payload_copy";
 
 /// Whether a command metadata key is one the Server owns: the list above,
 /// and every `carrier*` key (`carrier`, `carrier_request_id`,
@@ -112,8 +120,6 @@ const CARRIER_UNAVAILABLE: (&str, &str) = ("invocable_carrier_unavailable",
     "Native sends invocable carrier requests (invocable_http) only to carriers the operator configures in DW_INVOCABLE_CARRIERS_PATH for the operation's namespace, and none matches this binding. Configure one, or bind the operation to a workflow or an activity type instead.");
 const ISSUED_ACTIVITY_UNAVAILABLE: (&str, &str) = ("issued_activity_unavailable",
     "Native does not run an activity_execution binding that names an already issued activity (activity_execution_id or an owning workflow): no lane runs it for a workflow caller. Bind the operation to an activity type instead.");
-const EXTERNAL_REQUEST_UNSUPPORTED: (&str, &str) = ("external_request_payload_unsupported",
-    "Native does not carry a request payload stored by reference into the target namespace yet. Send the request inline, below the external payload threshold.");
 
 /// A call by its id in the target namespace (`existingCall`).
 pub(super) const EXPLICIT_CALL_SQL: &str = "SELECT c.*,d.call_deadline_at FROM workflow_service_calls c LEFT JOIN dw_service_call_deadlines d ON d.service_call_id=c.id WHERE c.id=$1 AND c.namespace=$2";
@@ -466,7 +472,9 @@ store_methods! {
         start_turn: &std::sync::Mutex<Option<Value>>,
         codec: std::sync::Arc<tokio::sync::Semaphore>,
         limits: crate::runtime::memo_limits::StructuralLimits,
+        prepared: Option<&super::requests::ServiceRequest>,
     ) -> Result<()> {
+        use super::requests::{Carried, ServiceRequest};
         // Caller authority comes from the authenticated worker; a completion
         // without one has none to admit a call under.
         let Some(principal) = worker else {
@@ -485,6 +493,19 @@ store_methods! {
             return Err(service_operation_forbidden());
         }
         let external = external_request(command);
+        // A request stored by reference was prepared before this
+        // transaction; one that was not is retried, and prepared then.
+        let prepared = match (external, prepared) {
+            (false, _) => None,
+            (true, Some(prepared)) => Some(prepared),
+            (true, None) => return Err(super::requests::retry()),
+        };
+        // The caller's history records the caller's reference, so it is
+        // claimed in the caller's namespace with that history.
+        if let Some(ServiceRequest::Resolved(resolved)) = prepared {
+            Self::claim_external_for(tx, &caller_namespace, &resolved.reference, &resolved.uri).await
+                .map_err(super::requests::retry_on_refusal)?;
+        }
         let blob = if external { None } else { Some(crate::runtime::envelope(command, "request_payload")?) };
         let request_payload = match &blob {
             Some(blob) => crate::runtime::external_resolution::stored_envelope(blob).unwrap_or_else(|| json!(blob)),
@@ -585,9 +606,41 @@ store_methods! {
         let activity = super::activities::runs(kind, &operation);
         // Slice 4: a carrier the operator configured for the target namespace.
         let carrier = (kind == Some("invocable_carrier_request")).then(|| self.configured_carrier(&operation, &request.target_namespace)).flatten();
-        // What native admits but cannot run fails as a typed failure.
-        let unavailable = if external {
-            Some(EXTERNAL_REQUEST_UNSUPPORTED)
+        // A request stored by reference, as the handler takes it: a copy in
+        // the target namespace, the bytes inline, or a typed failure.
+        let carried = match prepared {
+            None => None,
+            Some(ServiceRequest::Reused) => return Err(super::requests::retry()),
+            // The boundary refuses the call below; a policy that allows it
+            // now prepares the request again.
+            Some(ServiceRequest::Refused) if request.base_decision().allowed() => return Err(super::requests::retry()),
+            Some(ServiceRequest::Refused) => None,
+            Some(ServiceRequest::Failed { reason, message }) => Some(Carried::Failed(*reason, message.clone())),
+            Some(ServiceRequest::Resolved(resolved)) => match super::requests::carry(kind, activity) {
+                Some(carry) => match resolved.carried(carry, &request.target_namespace) {
+                    Carried::Stale => return Err(super::requests::retry()),
+                    carried => Some(carried),
+                },
+                None => None,
+            },
+        };
+        let copy = match (&carried, prepared) {
+            (Some(Carried::Request { copy: true, .. }), Some(ServiceRequest::Resolved(resolved))) => resolved.copy.as_ref(),
+            _ => None,
+        };
+        let carried_blob = match &carried {
+            Some(Carried::Request { blob, .. }) => Some(blob.as_str()),
+            _ => None,
+        };
+        let carry_failure = match &carried {
+            Some(Carried::Failed(reason, message)) => Some((*reason, message.as_str())),
+            _ => None,
+        };
+        // A request the caller's namespace could not read fails first; then
+        // what native admits but cannot run; then a request its handler
+        // cannot take.
+        let unavailable = if let Some(failure) = carry_failure.filter(|_| matches!(prepared, Some(ServiceRequest::Failed { .. }))) {
+            Some(failure)
         } else if kind == Some("invocable_carrier_request") && carrier.is_none() {
             Some(CARRIER_UNAVAILABLE)
         } else if kind == Some("activity_execution") && !activity {
@@ -595,7 +648,7 @@ store_methods! {
         } else if !super::handlers::workflow_bound(kind) && !activity && carrier.is_none() {
             return Err(not_implemented());
         } else {
-            None
+            carry_failure
         };
         // An authored call's concurrency lease lives until it expires, as an
         // async call's does.
@@ -616,7 +669,8 @@ store_methods! {
                 let business_key = trimmed(command, "business_key");
                 let duplicate_start_policy = trimmed(command, "duplicate_start_policy");
                 let document = |name: &str| Some(&command[name]).filter(|value| value.is_object() || value.is_array());
-                let input = super::handlers::HandlerInput { blob: authored.blob.as_deref(), target_instance: target_instance.as_deref(),
+                let input = super::handlers::HandlerInput { blob: carried_blob.or(authored.blob.as_deref()),
+                    target_instance: target_instance.as_deref(),
                     business_key: business_key.as_deref(), queue: execution.queue.as_deref(),
                     connection: execution.connection.as_deref(), labels: document("labels"), memo: document("memo"),
                     search_attributes: document("search_attributes"), duplicate_start_policy: duplicate_start_policy.as_deref(),
@@ -628,6 +682,16 @@ store_methods! {
                     None if let Some(carrier) = &carrier => Self::defer_carrier(&mut **tx, &mut call, &operation, carrier, &input).await?,
                     None => self.run_workflow_handler(tx, &mut call, &operation, &input).await?,
                 };
+                // The target holds the request's copy: it is claimed in the
+                // target namespace and named on the call. A copy the target
+                // does not hold is left to expire as an abandoned upload.
+                if let Some(copy) = copy.filter(|_| super::requests::holds_request(&call)) {
+                    Self::claim_external_for(tx, &copy.namespace, &copy.reference, &copy.uri).await
+                        .map_err(super::requests::retry_on_refusal)?;
+                    call.metadata = merge_metadata(&call.metadata, &json!({REQUEST_COPY: {"namespace": copy.namespace,
+                        "reference_id": copy.reference.reference_id, "size_bytes": copy.reference.size_bytes}}));
+                    Self::save_service_call(&mut **tx, &mut call).await?;
+                }
                 // A deferred handler's attempt is recorded when it runs.
                 if at(&call.metadata, super::handlers::DISPATCH).is_null() {
                     let entry = Self::attempt_entry(&call, &handler, 1, attempted, false, None);

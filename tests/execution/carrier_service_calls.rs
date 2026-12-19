@@ -18,7 +18,7 @@ const TOKEN: &str = "carrier-test-token-7f3a";
 
 /// What the stand-in carrier answers to one connection.
 #[derive(Clone)]
-enum Reply {
+pub(super) enum Reply {
     /// A `succeeded` result envelope for the request's task.
     Succeed,
     /// A `failed` result envelope with this failure type.
@@ -35,9 +35,9 @@ enum Reply {
 
 /// One request the carrier received: the head, lowercased, and the body.
 #[derive(Clone, Debug)]
-struct Seen {
+pub(super) struct Seen {
     head: String,
-    body: Value,
+    pub(super) body: Value,
 }
 
 impl Seen {
@@ -46,11 +46,11 @@ impl Seen {
     }
 }
 
-type Log = Arc<Mutex<Vec<Seen>>>;
+pub(super) type Log = Arc<Mutex<Vec<Seen>>>;
 
 /// A local HTTP/1.1 server on 127.0.0.1 that answers the i-th connection
 /// with `replies[i]` (the last reply repeats) and records every request.
-async fn carrier(replies: Vec<Reply>) -> (String, Log) {
+pub(super) async fn carrier(replies: Vec<Reply>) -> (String, Log) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/run", listener.local_addr().unwrap());
     let log: Log = Arc::default();
@@ -128,7 +128,7 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<Seen> {
 
 /// The operator's carrier file, with `billing-http` at `url` for `billing`,
 /// and `fields` merged into the carrier.
-fn carriers(url: &str, fields: Value) -> InvocableCarriers {
+pub(super) fn carriers(url: &str, fields: Value) -> InvocableCarriers {
     let mut carrier = json!({"type": "invocable_http", "url": url, "namespaces": [BILLING], "allow_private_targets": true,
         "auth_ref": "carrier-token", "timeout_seconds": 10});
     for (key, value) in fields.as_object().cloned().unwrap_or_default() {
@@ -196,7 +196,7 @@ async fn caller_resumed(app: &Router, run: &Value) -> Value {
     }).await.expect("the caller resumes")
 }
 
-async fn requests(log: &Log, count: usize) -> Vec<Seen> {
+pub(super) async fn requests(log: &Log, count: usize) -> Vec<Seen> {
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         loop {
             let seen = log.lock().unwrap().clone();
