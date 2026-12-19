@@ -375,3 +375,82 @@ mod tests {
         assert_eq!(codec.decode_ordered(&blob).unwrap(), OrderedValue::Map(vec![("a".into(), long(3)), ("b".into(), long(2))]));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn decode_long(bytes: &[u8]) -> Option<(i64, usize)> {
+        let mut raw: u64 = 0;
+        let mut shift: u32 = 0;
+        for (idx, &byte) in bytes.iter().enumerate() {
+            if idx >= 10 {
+                return None;
+            }
+            if idx == 9 && byte > 1 {
+                return None;
+            }
+            raw |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                let signed = ((raw >> 1) as i64) ^ (-((raw & 1) as i64));
+                return Some((signed, idx + 1));
+            }
+            shift += 7;
+        }
+        None
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn write_long_roundtrips_every_i64() {
+        let n: i64 = kani::any();
+        let mut out = Vec::with_capacity(10);
+        write_long(n, &mut out);
+        assert!(!out.is_empty() && out.len() <= 10);
+        let decoded = decode_long(&out);
+        assert_eq!(decoded, Some((n, out.len())));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn ordered_frame_scalar_header_and_finite_guard() {
+        let kind: u8 = kani::any();
+        kani::assume(kind < 4);
+        match kind {
+            0 => {
+                let frame = ordered_frame(&OrderedValue::Null).unwrap();
+                assert_eq!(&frame[..2], &MARKER);
+                assert_eq!(&frame[2..10], &VALUE_FINGERPRINT);
+                assert_eq!(frame.len(), 11);
+            }
+            1 => {
+                let b: bool = kani::any();
+                let frame = ordered_frame(&OrderedValue::Boolean(b)).unwrap();
+                assert_eq!(&frame[..2], &MARKER);
+                assert_eq!(&frame[2..10], &VALUE_FINGERPRINT);
+                assert_eq!(frame[11], u8::from(b));
+            }
+            2 => {
+                let n: i64 = kani::any();
+                let frame = ordered_frame(&OrderedValue::Long(n)).unwrap();
+                assert_eq!(&frame[..2], &MARKER);
+                assert_eq!(&frame[2..10], &VALUE_FINGERPRINT);
+                assert!(frame.len() >= 12 && frame.len() <= 21);
+            }
+            _ => {
+                let bits: u64 = kani::any();
+                let d = f64::from_bits(bits);
+                let res = ordered_frame(&OrderedValue::Double(d));
+                if d.is_finite() {
+                    let frame = res.unwrap();
+                    assert_eq!(&frame[..2], &MARKER);
+                    assert_eq!(&frame[2..10], &VALUE_FINGERPRINT);
+                    assert_eq!(frame.len(), 19);
+                    assert_eq!(&frame[11..19], &bits.to_le_bytes());
+                } else {
+                    assert!(matches!(res, Err(CodecError::NonFiniteDouble)));
+                }
+            }
+        }
+    }
+}
