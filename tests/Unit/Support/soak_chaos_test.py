@@ -200,8 +200,8 @@ class MultiReplicaAndUpdateAuditTests(unittest.TestCase):
             restart_container=None,
             restart_interval=10.0,
             seed=1,
-            trace_output=Path("/tmp/unused.trace"),
         )
+        runner.record_trace = True
         runner._record_run_trace(
             "wf-1",
             "run-1",

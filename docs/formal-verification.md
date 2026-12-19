@@ -336,7 +336,7 @@ The generator refuses to print a vector the model disagrees with.
 
   An executable trace checker (`formal/TraceCheck.lean`, built as
   `lake exe trace_check`) replays transition logs emitted by
-  `scripts/perf/soak_chaos.py --trace-output` directly against the compiled
+  `scripts/perf/soak_chaos.py --trace-name` directly against the compiled
   Lean invariants and step functions in `.github/workflows/soak-chaos.yml`
   and `.github/workflows/formal.yml`.
 

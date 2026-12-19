@@ -6,7 +6,7 @@ import DurableWorkflow.Receipts.Model
 /-!
 # Executable Lean trace-replay checker (`lake exe trace_check`)
 
-Replays recorded transition logs (from `scripts/perf/soak_chaos.py --trace-output`
+Replays recorded transition logs (from `scripts/perf/soak_chaos.py --trace-name`
 or execution tests) directly against the compiled Lean `History`, `Lease`, and
 `Receipts` models and invariants (Server #1958).
 

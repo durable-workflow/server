@@ -59,8 +59,10 @@ ALL_SHAPES = (
 )
 
 CONTAINER_REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+TRACE_FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.trace")
 MEMORY_VALUE = re.compile(r"(\d+(?:\.\d+)?)\s*([KMGTP]?i?B)", re.IGNORECASE)
 OUTPUT_DIRECTORY = Path(__file__).resolve().parents[2] / "build" / "perf"
+TRACE_DIRECTORY = Path(__file__).resolve().parents[2] / "build" / "soak-chaos"
 
 
 class _DeterministicRng:
@@ -504,7 +506,6 @@ class SoakRunner:
         seed: int,
         restart_containers: tuple[str, ...] = (),
         max_server_memory_mb: float | None = None,
-        trace_output: Path | None = None,
     ) -> None:
         self.client = client
         self.queue = queue
@@ -521,7 +522,7 @@ class SoakRunner:
         self.restart_container = self.restart_containers[0] if self.restart_containers else None
         self.restart_interval = restart_interval
         self.max_server_memory_mb = max_server_memory_mb
-        self.trace_output = trace_output
+        self.record_trace = False
         self._trace_lines: list[str] = []
         self.seed = seed
         self._restart_idx = 0
@@ -1313,7 +1314,7 @@ class SoakRunner:
         *,
         allow_abandoned_post_cancel: bool = False,
     ) -> None:
-        if self.trace_output is None:
+        if not self.record_trace:
             return
         flag = "1" if allow_abandoned_post_cancel else "0"
         self._trace_lines.append(f"run\t{workflow_id}/{run_id}\t{flag}")
@@ -1540,12 +1541,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Write report JSON to build/perf/soak-chaos-summary.json",
     )
     parser.add_argument(
-        "--trace-output",
-        type=Path,
-        default=None,
-        help="Optional path to write a Lean trace_check transition log for every audited run",
+        "--trace-name",
+        default="",
+        help="Optional filename (*.trace) under build/soak-chaos/ for a Lean trace_check log",
     )
     return parser.parse_args(argv)
+
+
+def _write_trace_file(trace_name: str, lines: list[str]) -> None:
+    if not TRACE_FILENAME.fullmatch(trace_name):
+        raise ValueError(f"invalid trace filename: {trace_name!r}")
+    root = TRACE_DIRECTORY.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    target = (root / trace_name).resolve()
+    if not target.is_relative_to(root):
+        raise ValueError(f"trace path escapes {root}: {trace_name!r}")
+    content = "\n".join(lines) + ("\n" if lines else "")
+    target.write_text(content, encoding="utf-8")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1554,6 +1566,11 @@ def main(argv: list[str] | None = None) -> int:
     unknown = [s for s in shapes if s not in ALL_SHAPES]
     if unknown:
         print(f"unknown shapes: {unknown} (valid: {ALL_SHAPES})", file=sys.stderr)
+        return 2
+
+    trace_name = args.trace_name.strip()
+    if trace_name and not TRACE_FILENAME.fullmatch(trace_name):
+        print(f"invalid --trace-name: {trace_name!r}", file=sys.stderr)
         return 2
 
     target_urls = args.base_urls.strip() or args.base_url
@@ -1572,13 +1589,12 @@ def main(argv: list[str] | None = None) -> int:
         restart_containers=args.chaos_restart_containers,
         restart_interval=args.chaos_restart_interval,
         max_server_memory_mb=args.max_server_memory_mb,
-        trace_output=args.trace_output,
         seed=args.seed,
     )
+    runner.record_trace = bool(trace_name)
     report = runner.run()
-    if args.trace_output is not None:
-        args.trace_output.parent.mkdir(parents=True, exist_ok=True)
-        args.trace_output.write_text("\n".join(runner._trace_lines) + ("\n" if runner._trace_lines else ""), encoding="utf-8")
+    if trace_name:
+        _write_trace_file(trace_name, runner._trace_lines)
     rendered = json.dumps(report, indent=2, sort_keys=True)
     if args.write_summary:
         OUTPUT_DIRECTORY.mkdir(parents=True, exist_ok=True)
