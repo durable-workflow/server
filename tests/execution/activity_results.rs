@@ -131,7 +131,7 @@ async fn activity_result_read_preserves_encoded_values_and_closed_parent_history
     assert!(info["native_unqualified"]["topology"].is_string(), "{info}");
     // Native's own qualified ranges, from the same source as
     // client_compatibility (server#1005).
-    assert_eq!(info["supported_sdk_versions"]["rust"], json!(">=4.10.3,<5.0.0"), "{info}");
+    assert_eq!(info["supported_sdk_versions"]["rust"], json!(">=4.10.3,<7.0.0"), "{info}");
     assert_eq!(info["client_compatibility"]["clients"]["sdk-rust"]["supported_versions"],
         info["supported_sdk_versions"]["rust"], "{info}");
     assert!(info["native_unqualified"].get("client_compatibility").is_none(), "{info}");
