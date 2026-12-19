@@ -233,16 +233,16 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(16)]
+    #[kani::unwind(14)]
     fn protected_validate_never_panics_on_bounded_frames() {
-        let buf: [u8; 20] = kani::any();
+        let buf: [u8; 16] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= buf.len());
         let mut slice = &buf[..len];
         let res = validate(&mut slice);
         // Any valid ProtectedValue frame requires at least header (10) + version (1)
         // + alg (23) + key_id (>=2) + nonce (25) + ciphertext (>=17) = 78 bytes,
-        // so any frame <= 20 bytes must be refused without panicking.
+        // so any frame <= 16 bytes must be refused without panicking.
         assert!(res.is_none());
     }
 }

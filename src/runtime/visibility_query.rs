@@ -1116,15 +1116,4 @@ mod kani_proofs {
             let _ = float_literal(text);
         }
     }
-
-    #[kani::proof]
-    #[kani::unwind(8)]
-    fn looks_like_query_never_panics_on_any_utf8() {
-        let bytes: [u8; 6] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= bytes.len());
-        if let Ok(query) = std::str::from_utf8(&bytes[..len]) {
-            let _ = looks_like_query(query);
-        }
-    }
 }

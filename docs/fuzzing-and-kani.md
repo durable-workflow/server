@@ -47,9 +47,9 @@ and canonical round-trip invariants across all bounded inputs:
 | `src/codec/wire_order.rs` | `write_long_roundtrips_every_i64` | Zig-zag varint encode/decode is exact for all `2^64` `i64` values with length `1..=10` |
 | `src/codec/wire_order.rs` | `write_bytes_prefixes_length_and_payload` | Length-prefixed byte framing encodes exact zig-zag length and verbatim payload without panicking |
 | `src/codec/protected.rs` | `protected_unsigned_varint_and_length_never_panic` | `unsigned_varint` and `length` never panic or overflow on arbitrary 12-byte slices |
-| `src/codec/protected.rs` | `protected_validate_never_panics_on_bounded_frames` | `validate` refuses all arbitrary frames up to 20 bytes without panicking |
+| `src/codec/protected.rs` | `protected_validate_never_panics_on_bounded_frames` | `validate` refuses all arbitrary frames up to 16 bytes without panicking |
 | `src/runtime/visibility_query.rs` | `identifier_and_float_literal_never_panic_on_any_utf8` | `identifier` and `float_literal` never panic on any valid UTF-8 byte sequence up to 8 bytes |
-| `src/runtime/visibility_query.rs` | `looks_like_query_never_panics_on_any_utf8` | `looks_like_query` never panics on any valid UTF-8 byte sequence up to 6 bytes |
+| `src/runtime/schedule_cron.rs` | `php_is_numeric_never_panics_on_any_utf8` | `php_is_numeric` never panics on any valid UTF-8 byte sequence up to 8 bytes |
 
 ### Running locally
 

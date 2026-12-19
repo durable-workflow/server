@@ -981,3 +981,19 @@ mod zone_tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn php_is_numeric_never_panics_on_any_utf8() {
+        let bytes: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        if let Ok(text) = std::str::from_utf8(&bytes[..len]) {
+            let _ = php_is_numeric(text);
+        }
+    }
+}
