@@ -1686,7 +1686,7 @@ async fn request_protocol(
                 "2"
             },
         )
-        .body(Body::from(body.to_string()))
+        .body(json_body(method, &body))
         .unwrap();
     let response = app.clone().oneshot(req).await.unwrap();
     let status = response.status();
@@ -1703,6 +1703,16 @@ async fn request_protocol(
         worker_envelope_sweep(method, path, status, header.as_deref(), &body);
     }
     (status, body)
+}
+
+/// `body` as a JSON request body. A read or delete without members sends
+/// none, as clients do, since those operations declare no request body.
+fn json_body(method: &str, body: &Value) -> Body {
+    let empty = body.is_null() || body.as_object().is_some_and(serde_json::Map::is_empty);
+    if empty && matches!(method, "GET" | "HEAD" | "DELETE") {
+        return Body::empty();
+    }
+    Body::from(body.to_string())
 }
 
 /// Every worker-plane JSON object answer this suite sees carries the

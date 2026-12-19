@@ -97,106 +97,41 @@ pub(crate) struct Allowance {
 /// uses in a whole run fails that run.
 pub(crate) const ALLOWANCES: &[Allowance] = &[
     Allowance { kind: Kind::Unpublished, method: "GET", route: "/", status: 0, detail: "", reason: "deliberately unrouted path; the test checks the refusal" },
-    Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/activities", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "POST", route: "/api/activities", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/activities/{}", status: 0, detail: "", reason: "served by Native but not published in any spec" },
     Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/deployments/*", status: 0, detail: "", reason: "tests send deployment names (queue/build) with an unencoded slash, which only Native's catch-all route accepts; the spec's {name} is one segment" },
     Allowance { kind: Kind::Unpublished, method: "POST", route: "/api/deployments/*", status: 0, detail: "", reason: "tests send deployment names (queue/build) with an unencoded slash, which only Native's catch-all route accepts; the spec's {name} is one segment" },
-    Allowance { kind: Kind::Unpublished, method: "DELETE", route: "/api/namespaces/{}", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "POST", route: "/api/namespaces/{}/retention-plan", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "POST", route: "/api/namespaces/{}/retention-plan/apply", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/service-catalog/{}", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/service-catalog/{}/{}", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/system/external-payload-backup-hold", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "POST", route: "/api/system/external-payload-backup-hold/acquire", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "POST", route: "/api/system/external-payload-backup-hold/release", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "POST", route: "/api/system/external-payload-backup-hold/renew", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/system/external-payload-cleanup", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "POST", route: "/api/system/external-payload-cleanup/pass", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/system/operator-dashboard", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/system/operator-dashboard/bounded", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/system/operator-dashboard/bounded/workflow-types", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/system/prometheus-metrics", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/task-queues/{}/priority-fairness", status: 0, detail: "", reason: "served by Native but not published in any spec" },
     Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/worker/nothing-here", status: 0, detail: "", reason: "deliberately unrouted path; the test checks the refusal" },
     Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/worker/workflow-tasks/poll", status: 405, detail: "", reason: "deliberate wrong-method request; the test checks the 405 answer" },
     Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/workflows/", status: 0, detail: "", reason: "deliberately unrouted path; the test checks the refusal" },
-    Allowance { kind: Kind::Unpublished, method: "POST", route: "/api/workflows/import/waterline-v1", status: 0, detail: "", reason: "served by Native but not published in any spec" },
     Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/workflows/{}/message-streams/{}/messages", status: 405, detail: "", reason: "deliberate wrong-method request; the test checks the 405 answer" },
-    Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/workflows/{}/nexus-operations", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/workflows/{}/runs/{}/activities", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/workflows/{}/runs/{}/nexus-operations", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/workflows/{}/runs/{}/streams", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/workflows/{}/runs/{}/streams/{}", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "POST", route: "/api/workflows/{}/runs/{}/streams/{}/close", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/workflows/{}/runs/{}/streams/{}/items", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "POST", route: "/api/workflows/{}/runs/{}/streams/{}/items", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/workflows/{}/runs/{}/updates/{}", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "POST", route: "/api/workflows/{}/signal-with-start/{}", status: 0, detail: "", reason: "served by Native but not published in any spec" },
-    Allowance { kind: Kind::Unpublished, method: "GET", route: "/api/workflows/{}/updates/{}", status: 0, detail: "", reason: "served by Native but not published in any spec" },
     Allowance { kind: Kind::Unpublished, method: "GET", route: "/assets/index-F1xture.js", status: 0, detail: "", reason: "deliberately unrouted path; the test checks the refusal" },
     Allowance { kind: Kind::Unpublished, method: "GET", route: "/metrics", status: 0, detail: "", reason: "Prometheus text exposition for scrapers, not a JSON protocol route" },
     Allowance { kind: Kind::Unpublished, method: "*", route: "/ops/*", status: 0, detail: "", reason: "Waterline UI pages, assets and cookie session under its configurable mount; not part of the published HTTP protocol" },
     Allowance { kind: Kind::Unpublished, method: "GET", route: "/private-path", status: 0, detail: "", reason: "deliberately unrouted path; the test checks the refusal" },
     Allowance { kind: Kind::Unpublished, method: "*", route: "/waterline*", status: 0, detail: "", reason: "Waterline UI pages, assets and cookie session under its configurable mount; not part of the published HTTP protocol" },
     Allowance { kind: Kind::Unpublished, method: "GET", route: "/workflows", status: 0, detail: "", reason: "deliberately unrouted path; the test checks the refusal" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 200, detail: "", reason: "Native answers 200 with a JSON body where the spec declares 202 or 204 in the specs" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 207, detail: "", reason: "partial-success pass answers undeclared in the specs" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 400, detail: "", reason: "malformed-request refusals undeclared in the specs" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 401, detail: "", reason: "authentication refusals, undeclared on most operations in the specs" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 403, detail: "", reason: "role and namespace refusals, undeclared on most operations in the specs" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 404, detail: "", reason: "not-found answers undeclared on many operations in the specs" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 409, detail: "", reason: "conflict refusals undeclared on many operations in the specs" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 410, detail: "", reason: "gone answers undeclared in the specs" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 413, detail: "", reason: "payload-limit refusals undeclared in the specs" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 422, detail: "", reason: "validation refusals undeclared on many operations in the specs" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 424, detail: "", reason: "external storage dependency failures undeclared in the specs" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 429, detail: "", reason: "rate and capacity refusals undeclared in the specs" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 500, detail: "", reason: "internal errors undeclared in the specs" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 501, detail: "", reason: "not-implemented answers undeclared in the specs" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 503, detail: "", reason: "storage admission and backend unavailability undeclared on many operations in the specs" },
-    Allowance { kind: Kind::Status, method: "*", route: "*", status: 504, detail: "", reason: "query and update wait timeouts undeclared in the specs" },
+    Allowance { kind: Kind::Status, method: "*", route: "*", status: 400, detail: "", reason: "malformed-request refusals undeclared on worker-protocol and external-payload operations" },
+    Allowance { kind: Kind::Status, method: "*", route: "*", status: 401, detail: "", reason: "authentication refusals undeclared on worker-protocol and external-payload operations" },
+    Allowance { kind: Kind::Status, method: "*", route: "*", status: 403, detail: "", reason: "role and namespace refusals undeclared on worker-protocol and external-payload operations" },
+    Allowance { kind: Kind::Status, method: "*", route: "*", status: 404, detail: "", reason: "not-found answers undeclared on worker-protocol and external-payload operations" },
+    Allowance { kind: Kind::Status, method: "*", route: "*", status: 409, detail: "", reason: "conflict refusals undeclared on worker-protocol and external-payload operations" },
+    Allowance { kind: Kind::Status, method: "*", route: "*", status: 413, detail: "", reason: "payload-limit refusals undeclared on worker-protocol and external-payload operations" },
+    Allowance { kind: Kind::Status, method: "*", route: "*", status: 422, detail: "", reason: "validation refusals undeclared on worker-protocol and external-payload operations" },
+    Allowance { kind: Kind::Status, method: "*", route: "*", status: 424, detail: "", reason: "external storage dependency failures undeclared on worker-protocol and external-payload operations" },
+    Allowance { kind: Kind::Status, method: "*", route: "*", status: 429, detail: "", reason: "rate and capacity refusals undeclared on worker-protocol and external-payload operations" },
+    Allowance { kind: Kind::Status, method: "*", route: "*", status: 500, detail: "", reason: "internal errors undeclared on worker-protocol and external-payload operations" },
+    Allowance { kind: Kind::Status, method: "*", route: "*", status: 503, detail: "", reason: "storage admission and backend unavailability undeclared on worker-protocol and external-payload operations" },
     Allowance { kind: Kind::Response, method: "GET", route: "/api/external-payloads/v1/{referenceId}", status: 200, detail: "header Cache-Control: … is not \"immutable, max-age=60, private\"", reason: "triage pending: header Cache-Control: \"private, max-age=60, immutable\" is not \"immutable, max-age=60, private\"" },
-    Allowance { kind: Kind::Response, method: "GET", route: "/api/schedules", status: 403, detail: "/errors: required, but missing", reason: "triage pending: /errors: required, but missing" },
-    Allowance { kind: Kind::Response, method: "GET", route: "/api/schedules", status: 403, detail: "/field: required, but missing", reason: "triage pending: /field: required, but missing" },
-    Allowance { kind: Kind::Response, method: "GET", route: "/api/schedules", status: 403, detail: "/last_safe_cursor: required, but missing", reason: "triage pending: /last_safe_cursor: required, but missing" },
-    Allowance { kind: Kind::Response, method: "GET", route: "/api/schedules", status: 403, detail: "/reason: … is not one of", reason: "triage pending: /reason: \"forbidden\" is not one of [\"validation_failed\",\"unsupported_schedule_list_filter\",\"invalid_schedule_visibility_query\",\"unsupported_schedule_v" },
-    Allowance { kind: Kind::Response, method: "GET", route: "/api/schedules", status: 403, detail: "/validation_errors: required, but missing", reason: "triage pending: /validation_errors: required, but missing" },
     Allowance { kind: Kind::Response, method: "POST", route: "/api/worker/register", status: 201, detail: "/capability_manifest/local_activities: required, but missing", reason: "a registration requested below protocol 1.18 needs no manifest, and Native echoes the manifest it was sent; the spec describes 1.18 registrations" },
     Allowance { kind: Kind::Response, method: "POST", route: "/api/worker/register", status: 201, detail: "/capability_manifest/sticky_execution: required, but missing", reason: "a registration requested below protocol 1.18 needs no manifest, and Native echoes the manifest it was sent; the spec describes 1.18 registrations" },
     Allowance { kind: Kind::Response, method: "POST", route: "/api/worker/register", status: 201, detail: "/capability_manifest/worker_sessions: required, but missing", reason: "a registration requested below protocol 1.18 needs no manifest, and Native echoes the manifest it was sent; the spec describes 1.18 registrations" },
-    Allowance { kind: Kind::Response, method: "POST", route: "/api/workflows", status: 409, detail: "/message: … is not string", reason: "triage pending: /message: null is not string" },
-    Allowance { kind: Kind::Response, method: "POST", route: "/api/workflows/import/embedded-v2", status: 422, detail: "/message: required, but missing", reason: "triage pending: /message: required, but missing" },
-    Allowance { kind: Kind::Response, method: "POST", route: "/api/workflows/import/history", status: 422, detail: "/message: required, but missing", reason: "triage pending: /message: required, but missing" },
-    Allowance { kind: Kind::Response, method: "GET", route: "/api/workflows/{workflowId}/message-streams/{streamName}", status: 404, detail: "/message: required, but missing", reason: "triage pending: /message: required, but missing" },
-    Allowance { kind: Kind::Response, method: "POST", route: "/api/workflows/{workflowId}/message-streams/{streamName}/messages", status: 404, detail: "/message: required, but missing", reason: "triage pending: /message: required, but missing" },
-    Allowance { kind: Kind::Response, method: "POST", route: "/api/workflows/{workflowId}/message-streams/{streamName}/messages", status: 409, detail: "/message: required, but missing", reason: "triage pending: /message: required, but missing" },
-    Allowance { kind: Kind::Response, method: "POST", route: "/api/workflows/{workflowId}/message-streams/{streamName}/messages", status: 409, detail: "/operation: … is not object or null", reason: "triage pending: /operation: \"message_stream_append\" is not object or null" },
-    Allowance { kind: Kind::Response, method: "POST", route: "/api/workflows/{workflowId}/repair", status: 409, detail: "/message: required, but missing", reason: "triage pending: /message: required, but missing" },
-    Allowance { kind: Kind::Response, method: "GET", route: "/api/workflows/{workflowId}/runs/{runId}/history/export", status: 200, detail: ": matches 2 oneOf branches, not exactly one", reason: "triage pending: : matches 2 oneOf branches, not exactly one" },
-    Allowance { kind: Kind::Response, method: "POST", route: "/api/workflows/{workflowId}/runs/{runId}/request-cancellation", status: 409, detail: "/message: required, but missing", reason: "triage pending: /message: required, but missing" },
-    Allowance { kind: Kind::Response, method: "POST", route: "/api/workflows/{workflowId}/runs/{runId}/{command}", status: 409, detail: "/message: required, but missing", reason: "triage pending: /message: required, but missing" },
-    Allowance { kind: Kind::Response, method: "POST", route: "/api/workflows/{workflowId}/runs/{runId}/{command}/{name}", status: 409, detail: "/message: required, but missing", reason: "triage pending: /message: required, but missing" },
-    Allowance { kind: Kind::Response, method: "POST", route: "/api/workflows/{workflowId}/signal/{signalName}", status: 422, detail: "/message: required, but missing", reason: "triage pending: /message: required, but missing" },
-    Allowance { kind: Kind::Response, method: "POST", route: "/api/workflows/{workflowId}/update/{updateName}", status: 404, detail: "/message: required, but missing", reason: "triage pending: /message: required, but missing" },
-    Allowance { kind: Kind::Response, method: "POST", route: "/api/workflows/{workflowId}/update/{updateName}", status: 422, detail: "/message: required, but missing", reason: "triage pending: /message: required, but missing" },
-    Allowance { kind: Kind::Request, method: "GET", route: "/api/cluster/info", status: 0, detail: "", reason: "triage pending: the operation declares no request body, but one was sent" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/external-payloads/v1", status: 0, detail: "", reason: "triage pending: the request media type \"…\" is not declared" },
-    Allowance { kind: Kind::Request, method: "GET", route: "/api/namespaces", status: 0, detail: "", reason: "triage pending: the operation declares no request body, but one was sent" },
     Allowance { kind: Kind::Request, method: "GET", route: "/api/runtime-credentials", status: 0, detail: "", reason: "triage pending: the operation declares no request body, but one was sent" },
     Allowance { kind: Kind::Request, method: "DELETE", route: "/api/schedules/{scheduleId}", status: 0, detail: "", reason: "triage pending: the operation declares no request body, but one was sent" },
-    Allowance { kind: Kind::Request, method: "GET", route: "/api/schedules/{scheduleId}", status: 0, detail: "", reason: "triage pending: the operation declares no request body, but one was sent" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/system/activity-timeouts/pass", status: 0, detail: "", reason: "triage pending: request : [] is not object / the request body is not JSON: EOF while parsing an object at line 1 column 1" },
-    Allowance { kind: Kind::Request, method: "GET", route: "/api/system/metrics", status: 0, detail: "", reason: "triage pending: the operation declares no request body, but one was sent" },
-    Allowance { kind: Kind::Request, method: "GET", route: "/api/system/operator-metrics", status: 0, detail: "", reason: "triage pending: the operation declares no request body, but one was sent" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/system/retention/pass", status: 0, detail: "", reason: "triage pending: request : [] is not object" },
-    Allowance { kind: Kind::Request, method: "GET", route: "/api/task-queues", status: 0, detail: "", reason: "triage pending: the operation declares no request body, but one was sent" },
-    Allowance { kind: Kind::Request, method: "GET", route: "/api/task-queues/{taskQueue}", status: 0, detail: "", reason: "triage pending: the operation declares no request body, but one was sent" },
-    Allowance { kind: Kind::Request, method: "GET", route: "/api/task-queues/{taskQueue}/activity-dispatch", status: 0, detail: "", reason: "triage pending: the operation declares no request body, but one was sent" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/task-queues/{taskQueue}/activity-dispatch/{action}", status: 0, detail: "", reason: "triage pending: request /reason: \"rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr / request /reason: [\"…\",\"…\"] is not string or null" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/activity-tasks/poll", status: 0, detail: "", reason: "triage pending: request /task_queue: required, but missing / request /timeout_seconds: \"…\" is not integer or null / request /timeout_seconds: -1 is below 0" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/activity-tasks/{taskId}/complete", status: 0, detail: "", reason: "triage pending: request /activity_attempt_id: required, but missing / request /workflow_poll/poll_request_id: \"…\" does not match [^	-
-    -​‎    　﻿] / request /workflow_poll/poll_request_id: required, but missing" },
+    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/activity-tasks/{taskId}/complete", status: 0, detail: "", reason: "triage pending: request /activity_attempt_id: required, but missing / request /workflow_poll/poll_request_id: \"…\" does not match [^\u{9}-  \u{85}\u{a0}\u{1680}\u{2000}-\u{200b}\u{200e}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}] / request /workflow_poll/poll_request_id: required, but missing" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/activity-tasks/{taskId}/continuation/complete", status: 0, detail: "", reason: "triage pending: request /continuation: matches no oneOf branch (closest 0 of 2): /continuation/commands/0/ / request /continuation: matches no oneOf branch (closest 0 of 2): /continuation/version: 2  / request /continuation: matches no oneOf branch (closest 0 of 2): /continuation/version: 3 " },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/activity-tasks/{taskId}/fail", status: 0, detail: "", reason: "triage pending: request /failure/cancelled: \"…\" is not boolean or null / request /failure/causes: null is not array / request /failure/causes: {\"0\":{\"type\":\"t\",\"message\":\"m\"}} is not array" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/activity-tasks/{taskId}/renew-lease", status: 0, detail: "", reason: "triage pending: request /activity_attempt_id: 5 is not string / request /activity_attempt_id: required, but missing / request /lease_owner: [\"x\"] is not string" },
@@ -204,7 +139,6 @@ pub(crate) const ALLOWANCES: &[Allowance] = &[
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/query-tasks/poll", status: 0, detail: "", reason: "triage pending: request /poll_request_id: 7 is not string or null / request /timeout_seconds: \"…\" is not integer or null / request /timeout_seconds: -1 is below 0" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/query-tasks/{queryTaskId}/complete", status: 0, detail: "", reason: "triage pending: the request body is not JSON: recursion limit exceeded at line 1 column 1937" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/register", status: 0, detail: "", reason: "triage pending: request /capabilities/0: {\"parallel_group_policies\":{\"supported\":true,\"version\":1,\"policie / request /capability_manifest/local_activities/extra: not allowed / request /capability_manifest/local_activities/minimum_protocol_version: \"…\" does not match" },
-    Allowance { kind: Kind::Request, method: "DELETE", route: "/api/worker/registrations/{workerId}", status: 0, detail: "", reason: "triage pending: the operation declares no request body, but one was sent" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/sessions", status: 0, detail: "", reason: "triage pending: request /lease_seconds: \"…\" is not integer / request /lease_seconds: 86401 is above 86400 / request /lease_seconds: 9223372036854776000 is above 86400" },
     Allowance { kind: Kind::Request, method: "DELETE", route: "/api/worker/sessions/{sessionId}", status: 0, detail: "", reason: "triage pending: request /registration_token: \"…\" does not match ^[a-f0-9]{32}$ / the request body is required, but none was sent" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/sessions/{sessionId}/heartbeat", status: 0, detail: "", reason: "triage pending: request /lease_seconds: 86401 is above 86400 / request /lease_seconds: 9223372036854776000 is above 86400" },
@@ -213,8 +147,7 @@ pub(crate) const ALLOWANCES: &[Allowance] = &[
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/{taskId}/cancellation-scopes/checkpoint", status: 0, detail: "", reason: "triage pending: request /checkpoint_id: required, but missing / request /start_sequence: 0 is below 1 / the request body is not JSON: recursion limit exceeded at line 1 column 2001" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/{taskId}/cancellation-scopes/deliver", status: 0, detail: "", reason: "triage pending: request /call_kind: required, but missing / request /lease_owner: required, but missing / request /request_id: required, but missing" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/{taskId}/cancellation-scopes/prepare", status: 0, detail: "", reason: "triage pending: request /call_kind: required, but missing / request /lease_owner: required, but missing / request /request_id: required, but missing" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/{taskId}/complete", status: 0, detail: "", reason: "triage pending: request /activity_poll/poll_request_id: \"…\" does not match [^	-
-    -​‎    　﻿] / request /activity_poll/poll_request_id: required, but missing / request /activity_poll/timeout_seconds: 61 is above 60" },
+    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/{taskId}/complete", status: 0, detail: "", reason: "triage pending: request /activity_poll/poll_request_id: \"…\" does not match [^\u{9}-  \u{85}\u{a0}\u{1680}\u{2000}-\u{200b}\u{200e}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}] / request /activity_poll/poll_request_id: required, but missing / request /activity_poll/timeout_seconds: 61 is above 60" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/{taskId}/fail", status: 0, detail: "", reason: "triage pending: request : matches no anyOf branch (closest 1 of 2): /failure/message: 3 is not string / request : matches no anyOf branch (closest 1 of 2): /failure/message: required, but missin / request : matches no anyOf branch (closest 1 of 2): /failure/type: 7 is not string or null" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/{taskId}/heartbeat", status: 0, detail: "", reason: "triage pending: request /workflow_task_attempt: 0 is below 1" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/{taskId}/history", status: 0, detail: "", reason: "triage pending: request /history_page_size: \"…\" is not integer or null / request /history_page_size: 0 is below 1" },
@@ -222,7 +155,6 @@ pub(crate) const ALLOWANCES: &[Allowance] = &[
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/{taskId}/local-activities/checkpoint-group", status: 0, detail: "", reason: "triage pending: request /checkpoint_id: required, but missing / request /commands: required, but missing / request /lease_owner: 7 is not string" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/{taskId}/local-activities/prepare", status: 0, detail: "", reason: "triage pending: request /descriptor/retry_policy/backoff_seconds: required, but missing / request /descriptor/retry_policy/mode: required, but missing / request /descriptor/type: \"…\" is not \"record_local_activity\"" },
     Allowance { kind: Kind::Request, method: "DELETE", route: "/api/workers/{workerId}", status: 0, detail: "", reason: "triage pending: the operation declares no request body, but one was sent" },
-    Allowance { kind: Kind::Request, method: "GET", route: "/api/workflows", status: 0, detail: "", reason: "triage pending: the operation declares no request body, but one was sent" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/workflows", status: 0, detail: "", reason: "triage pending: request : \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx / the request body is not JSON: EOF while parsing an object at line 1 column 1 / the request body is not JSON: control character (\\u0000-\\u001F) found while pars" },
     Allowance { kind: Kind::Request, method: "GET", route: "/api/workflows/{workflowId}", status: 0, detail: "", reason: "triage pending: the operation declares no request body, but one was sent" },
     Allowance { kind: Kind::Request, method: "POST", route: "/api/workflows/{workflowId}/message-streams/{streamName}/messages", status: 0, detail: "", reason: "triage pending: request /message_id: \"…\" does not match ^[A-Za-z0-9._:-]{1,191}$ / request /message_id: 7 is not string / request /message_id: required, but missing" },
@@ -373,7 +305,15 @@ impl Specs {
         for (keyword, combine) in [("allOf", 0), ("anyOf", 1), ("oneOf", 2)] {
             let Some(branches) = schema.get(keyword) else { continue };
             let branches = branches.as_array().unwrap_or_else(|| panic!("{file}: {keyword} at {at} is not a list"));
-            let outcomes: Vec<Vec<String>> = branches
+            // A branch that names a schema another repository publishes is
+            // unknown here: it neither counts as a match nor fails.
+            let (foreign, local): (Vec<&Value>, Vec<&Value>) = branches.iter().partition(|branch| {
+                branch.get("$ref").and_then(Value::as_str).is_some_and(|reference| self.resolve(file, reference).is_none())
+            });
+            if combine != 0 && local.is_empty() {
+                continue;
+            }
+            let outcomes: Vec<Vec<String>> = local
                 .iter()
                 .map(|branch| {
                     let mut branch_errors = Vec::new();
@@ -384,6 +324,7 @@ impl Specs {
             let passed = outcomes.iter().filter(|outcome| outcome.is_empty()).count();
             match combine {
                 0 => errors.extend(outcomes.into_iter().flatten()),
+                1 | 2 if passed == 0 && !foreign.is_empty() => {}
                 1 | 2 if passed == 0 => {
                     // Each error of the branch the value most likely meant,
                     // so that every finding names its exact member.
@@ -536,12 +477,15 @@ impl Specs {
         let template = format!("/api{}", route.template);
         let mut findings = Vec::new();
         if exchange.check_request {
+            findings.extend(self.path_findings(route, operation, exchange.path).into_iter().map(|detail| (Kind::Request, detail)));
             findings.extend(self.request_findings(document, operation, exchange).into_iter().map(|detail| (Kind::Request, detail)));
         }
         let status = exchange.status.to_string();
         let class = format!("{}XX", exchange.status / 100);
         let responses = &operation["responses"];
-        let Some(response) = responses.get(&status).or_else(|| responses.get(&class)).or_else(|| responses.get("default")) else {
+        // `default` describes refusals; a success must be declared itself.
+        let default = || responses.get("default").filter(|_| exchange.status >= 300);
+        let Some(response) = responses.get(&status).or_else(|| responses.get(&class)).or_else(default) else {
             let declared: Vec<&String> = responses.as_object().map(|map| map.keys().collect()).unwrap_or_default();
             findings.push((Kind::Status, format!("status {status} is not declared (declared: {declared:?})")));
             return (template, findings);
@@ -549,6 +493,35 @@ impl Specs {
         let Some((file, response)) = self.follow(document, response) else { return (template, findings) };
         findings.extend(self.response_findings(file, response, exchange).into_iter().map(|detail| (Kind::Response, detail)));
         (template, findings)
+    }
+
+    /// Each templated segment of `path`, percent-decoded, against its path
+    /// parameter's schema, such as an `enum` of commands.
+    fn path_findings(&self, route: &RouteTemplate, operation: &Value, path: &str) -> Vec<String> {
+        let document = route.document;
+        let item = &self.documents[document]["paths"][&route.template];
+        let parameters: Vec<(&str, &Value)> = [item.get("parameters"), operation.get("parameters")]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(|parameter| self.follow(document, parameter))
+            .collect();
+        let served = path.trim_start_matches("/api/").split('/');
+        let mut errors = Vec::new();
+        for (template, segment) in route.template.trim_start_matches('/').split('/').zip(served) {
+            let Some(name) = template.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) else { continue };
+            let declared = parameters.iter().find(|(_, parameter)| parameter["in"] == "path" && parameter["name"] == name);
+            let Some((file, parameter)) = declared else {
+                panic!("{document}: {} names {{{name}}} without declaring it", route.template);
+            };
+            let Some(schema) = parameter.get("schema") else { continue };
+            let value = Value::String(percent_decoded(segment));
+            for error in self.errors(file, schema, &value) {
+                errors.push(format!("path parameter {name}{error}"));
+            }
+        }
+        errors
     }
 
     fn request_findings(&self, document: &str, operation: &Value, exchange: &Exchange) -> Vec<String> {
@@ -889,6 +862,30 @@ fn allowed(allowance: &Allowance, exchange: &Exchange, route: &str, kind: Kind, 
         && detail_matches(allowance.detail, detail)
 }
 
+/// `segment` with its `%XX` escapes decoded, as the router decodes it.
+fn percent_decoded(segment: &str) -> String {
+    let bytes = segment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let escape = (bytes[at] == b'%')
+            .then(|| bytes.get(at + 1..at + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
+        match escape {
+            Some(byte) => {
+                decoded.push(byte);
+                at += 3;
+            }
+            None => {
+                decoded.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
 /// Whether `detail` contains the parts of `pattern` between its `…`
 /// wildcards, in order.
 fn detail_matches(pattern: &str, detail: &str) -> bool {
@@ -997,11 +994,15 @@ fn the_validator_refuses_drifted_values() {
             "map": {"type": "object", "additionalProperties": {"type": "integer"}, "propertyNames": {"pattern": "^[a-z]+$"}, "maxProperties": 1},
             "gate": {"if": {"properties": {"on": {"const": true}}}, "then": {"required": ["level"]}},
             "linked": {"$ref": "#/components/schemas/JsonObject"},
+            "foreign": {"oneOf": [{"$ref": "./history-export-bundle.schema.json"}, {"type": "string"}]},
         },
     });
     let file = "control-plane-api.openapi.yaml";
+    // A branch another repository publishes is unknown: it is not a second
+    // match for a string, and it may be what an object meant.
     assert!(specs.errors(file, &schema, &json!({"id": "ab", "note": null, "when": "2026-01-02T03:04:05.123456Z",
-        "choice": "x", "map": {"a": 1}, "pair": ["x", 1, 2], "linked": {}})).is_empty());
+        "choice": "x", "map": {"a": 1}, "pair": ["x", 1, 2], "linked": {}, "foreign": "x"})).is_empty());
+    assert!(specs.errors(file, &schema, &json!({"id": "ab", "foreign": {}})).is_empty());
     let cases: [(Value, &str); 21] = [
         (json!({}), "/id: required, but missing"),
         (json!({"id": 1}), "/id: 1 is not string"),
@@ -1053,6 +1054,8 @@ fn every_published_operation_resolves() {
             let path = format!("/api{}", route.template);
             let (found, _) = specs.operation(method, &path).unwrap_or_else(|| panic!("{method} {path} does not match itself"));
             assert_eq!(found.template, route.template, "{method} {path}");
+            // Panics on a templated segment without its path parameter.
+            specs.path_findings(found, operation, &path);
             for response in operation["responses"].as_object().unwrap().values() {
                 let Some((file, response)) = specs.follow(route.document, response) else { continue };
                 for content in response.get("content").and_then(Value::as_object).into_iter().flat_map(|map| map.values()) {
@@ -1065,6 +1068,34 @@ fn every_published_operation_resolves() {
         }
     }
     assert!(operations > 140, "{operations} operations");
+}
+
+/// A path parameter outside its schema is a request finding, a refusal may
+/// fall to `default`, and a success must be declared itself.
+#[test]
+fn exchanges_check_path_parameters_and_declared_statuses() {
+    let specs = Specs::get();
+    let headers = HeaderMap::new();
+    let exchange = |method, path, status, body: &'static [u8]| Exchange {
+        method,
+        path,
+        request_content_type: Some("application/json"),
+        request_body: if method == "GET" { b"" } else { b"{}" },
+        check_request: true,
+        status,
+        response_headers: &headers,
+        response_content_type: Some("application/json"),
+        response_body: body,
+    };
+    let kinds = |exchange: &Exchange| specs.findings(exchange).1;
+    let found = kinds(&exchange("POST", "/api/workflows/w/runs/r/rewind", 200, b"{}"));
+    assert!(found.iter().any(|(kind, detail)| *kind == Kind::Request && detail.starts_with("path parameter command: \"rewind\" is not one of")), "{found:?}");
+    assert!(kinds(&exchange("POST", "/api/workflows/w/runs/r/redrive", 202, b"{}")).is_empty());
+    assert!(kinds(&exchange("GET", "/api/workflows", 404, br#"{"reason":"instance_not_found"}"#)).is_empty());
+    let found = kinds(&exchange("GET", "/api/workflows", 404, br#"{"detail":"gone"}"#));
+    assert!(found.iter().any(|(kind, detail)| *kind == Kind::Response && detail.contains("matches no anyOf branch")), "{found:?}");
+    let found = kinds(&exchange("GET", "/api/workflows", 203, b"{}"));
+    assert_eq!(found, [(Kind::Status, "status 203 is not declared (declared: [\"200\", \"default\"])".to_owned())]);
 }
 
 /// Each allowance names a reason, and those for unpublished routes name
