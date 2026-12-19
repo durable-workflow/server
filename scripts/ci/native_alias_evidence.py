@@ -60,6 +60,11 @@ RELEASE_JOBS = {
             "Smoke-test the pushed " + platform + " digest on its own architecture",
         ) for platform in PLATFORMS
     },
+    # .github issue 823: the docs-only raw protocol client passed against the
+    # pushed linux/amd64 digest before the index was published.
+    "Raw protocol gate on linux/amd64": (
+        "Run every raw protocol scenario against the pushed linux/amd64 digest",
+    ),
     "Tag, verify and attest the native index": (
         "Tag and verify the index in each registry",
         "Attest the index's build provenance in GHCR",
