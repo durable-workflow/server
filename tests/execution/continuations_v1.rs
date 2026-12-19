@@ -221,7 +221,8 @@ async fn malformed_continuations_and_foreign_readers_write_nothing() {
         (malformed_v2, "invalid_continuation"),
         (wrong_version, "unsupported_continuation_version"),
     ] {
-        let (status, refused) = continue_activity(&app, &activity, body).await;
+        let (status, refused) = published_schemas::refusing("malformed continuation vector",
+            continue_activity(&app, &activity, body)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
         assert_eq!(refused["reason"], reason, "{refused}");
     }

@@ -107,7 +107,8 @@ async fn invalid_cause_reports_are_refused_before_any_write() {
         (json!([{"type": "t", "message": format!("{secret}{}", "m".repeat(2048))}]), "message_too_long", "failure.causes.0.message"),
         (json!(big), "encoded_too_large", "failure.causes"),
     ] {
-        let (status, body) = request(&app, "POST", &failure_path(&activity), report(&activity, "worker", outer(Some(causes)))).await;
+        let (status, body) = published_schemas::refusing("invalid failure causes vector",
+            request(&app, "POST", &failure_path(&activity), report(&activity, "worker", outer(Some(causes))))).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rule}: {body}");
         assert_eq!((body["reason"].as_str(), body["rule"].as_str(), body["path"].as_str(), &body["recorded"]),
             (Some("invalid_activity_failure_causes"), Some(rule), Some(path), &json!(false)), "{body}");
@@ -123,7 +124,8 @@ async fn invalid_cause_reports_are_refused_before_any_write() {
         r#"{"type":"ledger.limit_exceeded","message":"m","non_retryable":false,"non_retryable":true}"#,
     ] {
         let raw = format!(r#"{{"activity_attempt_id":{attempt},"lease_owner":"worker","failure":{failure}}}"#);
-        let (status, body) = post_raw(&app, &failure_path(&activity), raw).await;
+        let (status, body) = published_schemas::refusing("failure report with repeated members",
+            post_raw(&app, &failure_path(&activity), raw)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{failure}: {body}");
         assert_eq!(body["rule"], "duplicate_key", "{body}");
     }

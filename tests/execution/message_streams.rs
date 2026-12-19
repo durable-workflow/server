@@ -193,7 +193,8 @@ async fn refused_appends_and_acknowledgements_change_nothing_but_the_counts() {
         (json!({"message_stream_waits":[{"stream_name":"bad name","after_position":0}]}), "message_stream_waits.0.stream_name"),
         (json!({"message_stream_cursors":[{"stream_name":"orders","through_position":-1}]}), "message_stream_cursors.0.through_position"),
     ] {
-        let (status, body) = complete(&app, &task, receive(0), extra, "1.20").await;
+        let (status, body) = published_schemas::refusing("invalid message stream wait or cursor vector",
+            complete(&app, &task, receive(0), extra, "1.20")).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert!(body["errors"].get(field).is_some(), "{field}: {body}");
     }

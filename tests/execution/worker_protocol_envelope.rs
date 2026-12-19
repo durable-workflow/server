@@ -74,7 +74,9 @@ async fn scope_prepare_and_deliver_refusals_carry_the_envelope() {
         let path = format!("/api/worker/workflow-tasks/{}/cancellation-scopes/{route}", task["task_id"].as_str().unwrap());
         // request_protocol's sweep asserts the header and both members.
         for (body, protocol) in [(delivery.clone(), "1.19"), (json!({}), "1.20"), (delivery.clone(), "1.20")] {
-            let (status, answer) = request_protocol(&app, "POST", &path, body, protocol).await;
+            let empty = body == json!({});
+            let call = request_protocol(&app, "POST", &path, body, protocol);
+            let (status, answer) = if empty { published_schemas::refusing("an empty scope request", call).await } else { call.await };
             assert!(status.is_client_error(), "{route} {protocol}: {status} {answer}");
             assert!(answer["reason"].is_string() || answer["errors"].is_object(), "{route} {protocol}: {answer}");
         }
@@ -118,8 +120,16 @@ async fn worker_negotiation_discovery_matches_registration_and_task_reports() {
 
     for version in accepted {
         let version = version.as_str().unwrap();
-        let (status, body) = request_protocol(&app, "POST", "/api/worker/register",
-            json!({"worker_id":format!("negotiation-{version}"),"task_queue":"test","runtime":"rust"}), version).await;
+        let call = request_protocol(&app, "POST", "/api/worker/register",
+            json!({"worker_id":format!("negotiation-{version}"),"task_queue":"test","runtime":"rust"}), version);
+        // Below 1.18 a worker sends no capability manifest; from 1.18 the
+        // test router's SDK layer adds one.
+        let minor: u32 = version.strip_prefix("1.").and_then(|minor| minor.parse().ok()).unwrap_or(u32::MAX);
+        let (status, body) = if minor < 18 {
+            published_schemas::refusing("a registration below protocol 1.18, without a capability manifest", call).await
+        } else {
+            call.await
+        };
         assert_eq!(status, StatusCode::CREATED, "{version}: {body}");
     }
     let (status, body) = request_protocol(&app, "POST", "/api/worker/register",
@@ -129,10 +139,12 @@ async fn worker_negotiation_discovery_matches_registration_and_task_reports() {
 
     for operation in ["complete", "fail"] {
         let path = format!("/api/worker/workflow-tasks/unknown-task/{operation}");
-        let (status, body) = request_protocol(&app, "POST", &path, json!({}), report_maximum).await;
+        let (status, body) = published_schemas::refusing("an empty task report",
+            request_protocol(&app, "POST", &path, json!({}), report_maximum)).await;
         assert!(status.is_client_error(), "{operation}: {status} {body}");
         assert_ne!(body["reason"], "unsupported_protocol_version", "{operation}: {body}");
-        let (status, body) = request_protocol(&app, "POST", &path, json!({}), "1.22").await;
+        let (status, body) = published_schemas::refusing("an empty task report",
+            request_protocol(&app, "POST", &path, json!({}), "1.22")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["reason"], "unsupported_protocol_version");
     }

@@ -599,16 +599,22 @@ async fn random_lease_traces_match_the_model_and_invariants() {
                     let tok = tokens
                         .get(&(worker.clone(), count))
                         .map_or(Value::Null, |t| json!(t));
-                    let (status, body) = request_protocol(
+                    let unregistered = tok.is_null();
+                    let path = format!("/api/worker/{}-tasks/poll", kind.as_str());
+                    let poll = request_protocol(
                         &app,
                         "POST",
-                        &format!("/api/worker/{}-tasks/poll", kind.as_str()),
+                        &path,
                         json!({"worker_id":worker,"task_queue":"test","timeout_seconds":0,
                             "poll_request_id":format!("prop-{case}-{polls}"),
                             "registration_token":tok}),
                         PROTOCOL,
-                    )
-                    .await;
+                    );
+                    let (status, body) = if unregistered {
+                        published_schemas::refusing("poll from an unregistered worker with a null registration token", poll).await
+                    } else {
+                        poll.await
+                    };
                     if status == StatusCode::CONFLICT {
                         "refused"
                     } else {

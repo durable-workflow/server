@@ -96,7 +96,13 @@ async fn the_viewer_reads_and_queries_but_every_write_is_refused() {
     ];
     for (method, path, allowed) in &writes {
         // Reads and deletes declare no body.
-        let body = if matches!(*method, "GET" | "DELETE") { Value::Null } else { json!({"reason":"refused"}) };
+        let body = if matches!(*method, "GET" | "DELETE") {
+            Value::Null
+        } else if path.starts_with("/api/worker/") {
+            json!({"worker_id":"viewer-worker","task_queue":"test"})
+        } else {
+            json!({"reason":"refused"})
+        };
         let (status, body) = call(&app, VIEWER, method, path, body).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "viewer {method} {path}: {body}");
         assert_eq!((&body["reason"], &body["role"], &body["allowed_roles"]), (&json!("forbidden"), &json!("viewer"), allowed),

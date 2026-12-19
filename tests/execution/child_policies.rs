@@ -41,7 +41,8 @@ async fn child_policies_are_validated_and_recorded_like_php() {
         ("parent_close_policy", json!("orphan"),
             json!(["The parent_close_policy must be one of: abandon, request_cancel, request_cancellation, terminate."])),
     ] {
-        let (status, refused) = finish_cooperative(&app, &task, json!([with(json!({field: value}))])).await;
+        let (status, refused) = published_schemas::refusing("invalid child policy vector",
+            finish_cooperative(&app, &task, json!([with(json!({field: value}))]))).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
         assert_eq!(refused["reason"], "validation_failed", "{refused}");
         assert_eq!(refused["errors"][format!("commands.0.{field}")], messages, "{refused}");

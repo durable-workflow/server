@@ -45,7 +45,12 @@ async fn polls_without_a_wait_use_the_configured_worker_poll_wait() {
         (&zero, json!({"worker_id":"worker","task_queue":"test"})),
         (&one, json!({"worker_id":"worker","task_queue":"test","timeout_seconds":"0"})),
     ] {
-        let (status, response, waited) = timed_poll(app, WORKFLOW, body.clone()).await;
+        let poll = timed_poll(app, WORKFLOW, body.clone());
+        let (status, response, waited) = if body["timeout_seconds"].is_string() {
+            published_schemas::refusing("timeout_seconds as a string, which Laravel coerces", poll).await
+        } else {
+            poll.await
+        };
         assert_eq!(status, StatusCode::OK, "{body}: {response}");
         assert!(waited < Duration::from_millis(800), "{body} waited {waited:?}");
     }
@@ -53,8 +58,8 @@ async fn polls_without_a_wait_use_the_configured_worker_poll_wait() {
     // A requested wait outside 0 through 60 is refused.
     for timeout in [json!(61), json!(-1), json!("soon"), json!(1.5)] {
         for path in [WORKFLOW, ACTIVITY, QUERY] {
-            let (status, response) =
-                request(&one, "POST", path, json!({"worker_id":"worker","task_queue":"test","timeout_seconds":timeout})).await;
+            let (status, response) = published_schemas::refusing("timeout_seconds outside 0 through 60",
+                request(&one, "POST", path, json!({"worker_id":"worker","task_queue":"test","timeout_seconds":timeout}))).await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path} {timeout}: {response}");
         }
     }

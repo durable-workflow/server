@@ -191,7 +191,8 @@ async fn the_route_checks_protocol_fields_and_claim_before_core() {
         (StatusCode::CONFLICT, json!(false), json!("cancellation_scope_checkpoint_requires_protocol_1_20")), "{old}");
     assert!(old["server_capabilities"].is_object(), "{old}");
 
-    let (status, invalid) = checkpoint(&app, &task, json!({"start_sequence":0,"sticky_cache":{"ttl_seconds":1},"commands":prefix()}), "1.20").await;
+    let (status, invalid) = published_schemas::refusing("checkpoint without checkpoint_id and with start_sequence 0",
+        checkpoint(&app, &task, json!({"start_sequence":0,"sticky_cache":{"ttl_seconds":1},"commands":prefix()}), "1.20")).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{invalid}");
     assert_eq!(invalid["errors"], json!({"checkpoint_id":["The checkpoint id field is required."],
         "start_sequence":["The start sequence field must be at least 1."],

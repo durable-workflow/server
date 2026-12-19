@@ -103,7 +103,12 @@ async fn carried_activity_vectors_and_lost_completion_ack_preserve_the_original_
             body["activity_poll"] = carried.clone();
         }
         let path = format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap());
-        let done = request(&app, "POST", &path, body.clone()).await;
+        let complete = request(&app, "POST", &path, body.clone());
+        let done = if matches!(id, "missing-request-id" | "blank-request-id" | "unknown-field" | "invalid-timeout") {
+            published_schemas::refusing("invalid carried activity poll, which the server omits", complete).await
+        } else {
+            complete.await
+        };
         assert_eq!(done.0, StatusCode::OK, "{id}: {}", done.1);
         assert_eq!(done.1["recorded"], true, "{id}: {}", done.1);
         assert_eq!(done.1["server_capabilities"]["workflow_task_completion_activity_poll"], true);
@@ -201,7 +206,14 @@ async fn carried_workflow_vectors_preserve_activity_completion_and_normal_poll_i
             body["workflow_poll"] = carried.clone();
         }
         let path = format!("/api/worker/activity-tasks/{}/complete", task["task_id"].as_str().unwrap());
-        let done = request(&app, "POST", &path, body.clone()).await;
+        let complete = request(&app, "POST", &path, body.clone());
+        let invalid = matches!(id, "workflow-missing-id" | "workflow-blank-id" | "workflow-validation-kind"
+            | "workflow-unknown-field" | "workflow-laravel-blank-id");
+        let done = if invalid {
+            published_schemas::refusing("invalid carried workflow poll, which the server omits", complete).await
+        } else {
+            complete.await
+        };
         assert_eq!(done.0, StatusCode::OK, "{id}: {}", done.1);
         assert_eq!(done.1["recorded"], true);
         assert_eq!(done.1["server_capabilities"]["activity_completion_workflow_poll"], true);
@@ -400,7 +412,8 @@ async fn staged_patch_claims_freeze_readiness_and_recheck_it_before_writing() {
     });
     for ids in [Value::Null, json!(["rate", "rate"]), json!([" rate"])] {
         ready["supported_patch_ids"] = ids;
-        let (status, response) = request_protocol(&app, "POST", "/api/worker/register", ready.clone(), "1.20").await;
+        let (status, response) = published_schemas::refusing("invalid supported_patch_ids vector",
+            request_protocol(&app, "POST", "/api/worker/register", ready.clone(), "1.20")).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
         assert_eq!(response["reason"], "invalid_supported_patch_ids", "{response}");
     }

@@ -818,7 +818,8 @@ async fn opted_in_conflicts_refuse_with_nothing_written() {
         (json!({"type":"open_condition_wait","timeout_seconds":5,"deadline_policy":"occurrence",
             "condition_wait_timeout_budget_seconds":60}), StatusCode::UNPROCESSABLE_ENTITY, "invalid_condition_deadline_policy"),
     ] {
-        let done = finish(&app, "default", &task, json!([command])).await;
+        let done = published_schemas::refusing("conflicting condition wait deadline vector",
+            finish(&app, "default", &task, json!([command]))).await;
         assert_eq!((done.0, done.1["reason"].clone()), (status, json!(reason)), "{}", done.1);
         assert_eq!(history(&app, "default", &run).await, events, "{reason}: nothing written");
     }

@@ -320,9 +320,12 @@ async fn incarnation_rotation_survives_restart_and_preserves_other_namespace() {
     let mut invalid = definition();
     invalid["supported_workflow_types"] = json!("invalid");
     assert_eq!(
-        scoped(&app, "default", "POST", "/api/worker/register", invalid)
-            .await
-            .0,
+        published_schemas::refusing(
+            "supported_workflow_types as a string",
+            scoped(&app, "default", "POST", "/api/worker/register", invalid),
+        )
+        .await
+        .0,
         StatusCode::UNPROCESSABLE_ENTITY
     );
     assert_eq!(

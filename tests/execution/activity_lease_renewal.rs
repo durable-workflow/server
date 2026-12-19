@@ -111,12 +111,13 @@ async fn renewal_extends_only_the_live_lease() {
         refusal(&workflow["task_id"], &activity["activity_attempt_id"], "Activity attempt is not leased for this task.", "task_mismatch")));
 
     // Laravel's validation.
-    let (code, body) = renew(&app, &activity, json!({})).await;
+    let (code, body) = published_schemas::refusing("renewal without its required fields", renew(&app, &activity, json!({}))).await;
     assert_eq!((code, without_protocol(body)), (StatusCode::UNPROCESSABLE_ENTITY, json!({
         "message":"The activity attempt id field is required. (and 1 more error)","reason":"validation_failed",
         "errors":{"activity_attempt_id":["The activity attempt id field is required."],"lease_owner":["The lease owner field is required."]},
         "validation_errors":{"activity_attempt_id":["The activity attempt id field is required."],"lease_owner":["The lease owner field is required."]}})));
-    let (code, body) = renew(&app, &activity, json!({"activity_attempt_id":5,"lease_owner":["x"]})).await;
+    let (code, body) = published_schemas::refusing("renewal fields that are not strings",
+        renew(&app, &activity, json!({"activity_attempt_id":5,"lease_owner":["x"]}))).await;
     assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(body["errors"], json!({"activity_attempt_id":["The activity attempt id field must be a string."],
         "lease_owner":["The lease owner field must be a string."]}));

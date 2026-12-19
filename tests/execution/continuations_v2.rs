@@ -235,7 +235,8 @@ async fn malformed_v2_requests_are_refused_before_any_write() {
     cases.push((without_poll, "continuation_requires_workflow_poll"));
     let before = table_counts(&database).await;
     for (body, reason) in cases {
-        let (status, refused) = continue_v2(&app, &seeded, body).await;
+        let (status, refused) = published_schemas::refusing("malformed v2 continuation vector",
+            continue_v2(&app, &seeded, body)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reason}: {refused}");
         assert_eq!(refused["reason"], reason, "{refused}");
         assert_eq!(table_counts(&database).await, before, "{reason} wrote nothing");
@@ -628,7 +629,8 @@ async fn a_version_one_continuation_is_unchanged() {
     let mut unknown = claimless.clone();
     unknown["continuation"]["version"] = json!(3);
     for (body, reason) in [(claimless, "invalid_continuation"), (unknown, "unsupported_continuation_version")] {
-        let (status, refused) = continue_v2(&app, &seeded, body).await;
+        let (status, refused) = published_schemas::refusing("claimless v2 or unknown continuation version",
+            continue_v2(&app, &seeded, body)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
         assert_eq!(refused["reason"], reason, "{refused}");
     }

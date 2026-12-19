@@ -17,9 +17,15 @@ async fn fail_with(id: &str, max_attempts: i64, failure: Value) -> ((StatusCode,
         "retry_policy":{"max_attempts":max_attempts,"backoff_seconds":[0]}}])).await;
     assert_eq!(scheduled.0, StatusCode::OK, "{}", scheduled.1);
     let activity = poll(&app, "failure-worker", "activity").await;
-    let response = request(&app, "POST",
-        &format!("/api/worker/activity-tasks/{}/fail", activity["task_id"].as_str().unwrap()),
-        json!({"activity_attempt_id":activity["activity_attempt_id"],"lease_owner":"failure-worker","failure":failure})).await;
+    let string_code = failure["code"].is_string();
+    let path = format!("/api/worker/activity-tasks/{}/fail", activity["task_id"].as_str().unwrap());
+    let fail = request(&app, "POST", &path,
+        json!({"activity_attempt_id":activity["activity_attempt_id"],"lease_owner":"failure-worker","failure":failure}));
+    let response = if string_code {
+        published_schemas::refusing("string failure code, accepted for the Python SDK like PHP", fail).await
+    } else {
+        fail.await
+    };
     let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
     let event = history
         .as_array()
@@ -149,8 +155,9 @@ async fn invalid_failure_reports_get_phps_validation_messages() {
         (json!({"message":"m","details":{"codec":"avro","blob":"!!!"}}), json!({"failure.details.blob":[
             "The payload must contain one complete Avro Value encoded with the official codec. JSON is only the HTTP document transport."]})),
     ] {
-        let (status, body) = request(&app, "POST", "/api/worker/activity-tasks/no-such-task/fail",
-            json!({"activity_attempt_id":"a","lease_owner":"w","failure":failure})).await;
+        let (status, body) = published_schemas::refusing("invalid failure field vector",
+            request(&app, "POST", "/api/worker/activity-tasks/no-such-task/fail",
+                json!({"activity_attempt_id":"a","lease_owner":"w","failure":failure}))).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{failure}: {body}");
         assert_eq!(body["reason"], "validation_failed");
         assert_eq!(body["errors"], expected, "{failure}");

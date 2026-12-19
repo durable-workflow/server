@@ -14,8 +14,9 @@
 //! silently. It reads the YAML documents through `yaml_subset`.
 //!
 //! - A test that sends a request the spec forbids on purpose, to exercise a
-//!   refusal, marks that one request with [`UNCHECKED_REQUEST_HEADER`] (the
-//!   value says why). Its response is still checked.
+//!   refusal, marks that one request with [`UNCHECKED_REQUEST_HEADER`], or
+//!   wraps that one call in [`refusing`]; either says why. Its response is
+//!   still checked.
 //! - `DW_TEST_SCHEMA_REPORT=<file>` records every finding there as a JSON line
 //!   instead of failing, for triage.
 //! - When the whole `execution` binary runs (no test filter), the process
@@ -49,6 +50,19 @@ const OPENAPI_DOCUMENTS: [&str; 3] =
 /// its operation's schema refuses. The header is removed before the server
 /// sees the request.
 pub(crate) const UNCHECKED_REQUEST_HEADER: &str = "x-test-unchecked-request";
+
+tokio::task_local! {
+    static REFUSING: &'static str;
+}
+
+/// Awaits `call` with the bodies of the requests it sends unchecked, for a
+/// call through a helper that cannot take [`UNCHECKED_REQUEST_HEADER`]: the
+/// test sends a request its spec forbids on purpose, and `why` says what is
+/// invalid. The answers are still checked.
+pub(crate) async fn refusing<F: std::future::Future>(why: &'static str, call: F) -> F::Output {
+    assert!(!why.trim().is_empty(), "say why the request is invalid");
+    REFUSING.scope(why, call).await
+}
 
 /// The keywords the validator implements. A schema that uses any other
 /// keyword fails, so a constraint is never ignored silently.
@@ -113,30 +127,6 @@ pub(crate) const ALLOWANCES: &[Allowance] = &[
     Allowance { kind: Kind::Response, method: "POST", route: "/api/worker/register", status: 201, detail: "/capability_manifest/local_activities: required, but missing", reason: "a registration requested below protocol 1.18 needs no manifest, and Native echoes the manifest it was sent; the spec describes 1.18 registrations" },
     Allowance { kind: Kind::Response, method: "POST", route: "/api/worker/register", status: 201, detail: "/capability_manifest/sticky_execution: required, but missing", reason: "a registration requested below protocol 1.18 needs no manifest, and Native echoes the manifest it was sent; the spec describes 1.18 registrations" },
     Allowance { kind: Kind::Response, method: "POST", route: "/api/worker/register", status: 201, detail: "/capability_manifest/worker_sessions: required, but missing", reason: "a registration requested below protocol 1.18 needs no manifest, and Native echoes the manifest it was sent; the spec describes 1.18 registrations" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/external-payloads/v1", status: 0, detail: "", reason: "triage pending: the request media type \"…\" is not declared" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/activity-tasks/poll", status: 0, detail: "", reason: "triage pending: request /task_queue: required, but missing / request /timeout_seconds: \"…\" is not integer or null / request /timeout_seconds: -1 is below 0" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/activity-tasks/{taskId}/complete", status: 0, detail: "", reason: "triage pending: request /activity_attempt_id: required, but missing / request /workflow_poll/poll_request_id: \"…\" does not match [^\u{9}-  \u{85}\u{a0}\u{1680}\u{2000}-\u{200b}\u{200e}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}] / request /workflow_poll/poll_request_id: required, but missing" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/activity-tasks/{taskId}/continuation/complete", status: 0, detail: "", reason: "triage pending: request /continuation: matches no oneOf branch (closest 0 of 2): /continuation/commands/0/ / request /continuation: matches no oneOf branch (closest 0 of 2): /continuation/version: 2  / request /continuation: matches no oneOf branch (closest 0 of 2): /continuation/version: 3 " },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/activity-tasks/{taskId}/fail", status: 0, detail: "", reason: "triage pending: request /failure/cancelled: \"…\" is not boolean or null / request /failure/causes: null is not array / request /failure/causes: {\"0\":{\"type\":\"t\",\"message\":\"m\"}} is not array" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/activity-tasks/{taskId}/renew-lease", status: 0, detail: "", reason: "triage pending: request /activity_attempt_id: 5 is not string / request /activity_attempt_id: required, but missing / request /lease_owner: [\"x\"] is not string" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/heartbeat", status: 0, detail: "", reason: "triage pending: request /worker_id: required, but missing" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/query-tasks/poll", status: 0, detail: "", reason: "triage pending: request /poll_request_id: 7 is not string or null / request /timeout_seconds: \"…\" is not integer or null / request /timeout_seconds: -1 is below 0" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/register", status: 0, detail: "", reason: "triage pending: request /capabilities/0: {\"parallel_group_policies\":{\"supported\":true,\"version\":1,\"policie / request /capability_manifest/local_activities/extra: not allowed / request /capability_manifest/local_activities/minimum_protocol_version: \"…\" does not match" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/sessions", status: 0, detail: "", reason: "triage pending: request /lease_seconds: \"…\" is not integer / request /lease_seconds: 86401 is above 86400 / request /lease_seconds: 9223372036854776000 is above 86400" },
-    Allowance { kind: Kind::Request, method: "DELETE", route: "/api/worker/sessions/{sessionId}", status: 0, detail: "", reason: "triage pending: request /registration_token: \"…\" does not match ^[a-f0-9]{32}$ / the request body is required, but none was sent" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/sessions/{sessionId}/heartbeat", status: 0, detail: "", reason: "triage pending: request /lease_seconds: 86401 is above 86400 / request /lease_seconds: 9223372036854776000 is above 86400" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/update-validation-tasks/{taskId}/reject", status: 0, detail: "", reason: "triage pending: request /failure: required, but missing" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/poll", status: 0, detail: "", reason: "triage pending: request /accept_history_encoding: \"…\" is longer than 64 / request /accept_history_encoding: 5 is not string or null / request /history_page_size: 0 is below 1" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/{taskId}/cancellation-scopes/checkpoint", status: 0, detail: "", reason: "triage pending: request /checkpoint_id: required, but missing / request /start_sequence: 0 is below 1 / the request body is not JSON: recursion limit exceeded at line 1 column 2001" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/{taskId}/cancellation-scopes/deliver", status: 0, detail: "", reason: "triage pending: request /call_kind: required, but missing / request /lease_owner: required, but missing / request /request_id: required, but missing" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/{taskId}/cancellation-scopes/prepare", status: 0, detail: "", reason: "triage pending: request /call_kind: required, but missing / request /lease_owner: required, but missing / request /request_id: required, but missing" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/{taskId}/complete", status: 0, detail: "", reason: "triage pending: request /activity_poll/poll_request_id: \"…\" does not match [^\u{9}-  \u{85}\u{a0}\u{1680}\u{2000}-\u{200b}\u{200e}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}] / request /activity_poll/poll_request_id: required, but missing / request /activity_poll/timeout_seconds: 61 is above 60" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/{taskId}/fail", status: 0, detail: "", reason: "triage pending: request : matches no anyOf branch (closest 1 of 2): /failure/message: 3 is not string / request : matches no anyOf branch (closest 1 of 2): /failure/message: required, but missin / request : matches no anyOf branch (closest 1 of 2): /failure/type: 7 is not string or null" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/{taskId}/heartbeat", status: 0, detail: "", reason: "triage pending: request /workflow_task_attempt: 0 is below 1" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/{taskId}/history", status: 0, detail: "", reason: "triage pending: request /history_page_size: \"…\" is not integer or null / request /history_page_size: 0 is below 1" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/{taskId}/local-activities/checkpoint", status: 0, detail: "", reason: "triage pending: request /commands/0/activity_type: required, but missing / request /commands/0/attempts: required, but missing / request /commands/0/message: required, but missing" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/{taskId}/local-activities/checkpoint-group", status: 0, detail: "", reason: "triage pending: request /checkpoint_id: required, but missing / request /commands: required, but missing / request /lease_owner: 7 is not string" },
-    Allowance { kind: Kind::Request, method: "POST", route: "/api/worker/workflow-tasks/{taskId}/local-activities/prepare", status: 0, detail: "", reason: "triage pending: request /descriptor/retry_policy/backoff_seconds: required, but missing / request /descriptor/retry_policy/mode: required, but missing / request /descriptor/type: \"…\" is not \"record_local_activity\"" },
 ];
 
 pub(crate) struct Specs {
@@ -750,7 +740,7 @@ fn recorded(mut body: Body) -> (Body, std::sync::Arc<Mutex<RequestRecord>>) {
 
 async fn check_exchange(request: Request<Body>, next: Next) -> Response {
     let (mut parts, body) = request.into_parts();
-    let check_request = parts.headers.remove(UNCHECKED_REQUEST_HEADER).is_none();
+    let check_request = parts.headers.remove(UNCHECKED_REQUEST_HEADER).is_none() && REFUSING.try_with(|_| ()).is_err();
     let method = parts.method.as_str().to_owned();
     let path = parts.uri.path().to_owned();
     let request_content_type = parts.headers.get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).map(str::to_owned);

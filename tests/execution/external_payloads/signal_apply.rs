@@ -116,8 +116,8 @@ async fn requests_without_the_claim_write_nothing_and_a_retry_reuses_its_value()
     for failure in [json!({"type":"WorkflowTaskWaitingForHistory"}), json!({"type":"WorkflowTaskWaitingForHistory","message":" "}),
         waiting(json!({"stack_trace":7})), waiting(json!({"reason":"r".repeat(192)})), waiting(json!({"sequence":0})),
         waiting(json!({"sequence":"1"})), json!({"type":["WorkflowTaskWaitingForHistory"],"message":"Workflow task waiting for scheduled history."})] {
-        let (status, body) = json_request(&app, "POST", &path, "worker-token",
-            json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],"failure":failure})).await;
+        let (status, body) = crate::published_schemas::refusing("invalid waiting failure vector", json_request(&app, "POST", &path, "worker-token",
+            json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],"failure":failure}))).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     }
     let (status, body) = json_request(&app, "POST", &path, "worker-token", json!({"lease_owner":"someone-else",

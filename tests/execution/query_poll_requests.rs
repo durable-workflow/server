@@ -70,8 +70,8 @@ async fn query_lease_replays_only_to_the_poll_request_that_claimed_it() {
     // A newer request does not take the lease away from the original one.
     assert_replay(&claim, &poll_with(&app, "request-worker", Some("first")).await);
 
-    let invalid = request(&app, "POST", "/api/worker/query-tasks/poll",
-        json!({"worker_id":"request-worker","task_queue":"test","timeout_seconds":0,"poll_request_id":7})).await;
+    let invalid = request_refused(&app, "POST", "/api/worker/query-tasks/poll",
+        json!({"worker_id":"request-worker","task_queue":"test","timeout_seconds":0,"poll_request_id":7}), "integer poll_request_id").await;
     assert_eq!(invalid.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", invalid.1);
 
     let finish = request(

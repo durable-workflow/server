@@ -133,9 +133,10 @@ async fn a_changed_group_policy_descriptor_leaves_the_next_task_for_the_replacem
     let worker = "fence-group-policy";
     let mut body = registration(worker, Some("t0"));
     body["capabilities"] = json!(["parallel_group_policies"]);
+    let unadvertised = json!({"supported": false, "minimum_protocol_version": "1.18"});
     body["capability_manifest"] = json!({"parallel_group_policies": {
         "supported": true, "version": 1, "policies": ["propagate"]
-    }});
+    }, "local_activities": unadvertised, "worker_sessions": unadvertised, "sticky_execution": unadvertised});
     let (status, registered) = request_protocol(&app, "POST", "/api/worker/register", body.clone(), "1.17").await;
     assert_eq!(status, StatusCode::CREATED, "{}", registered["reason"]);
     let poll = held(&app, worker, "workflow").await;

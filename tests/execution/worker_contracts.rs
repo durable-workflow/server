@@ -172,7 +172,8 @@ async fn invalid_declarations_refuse_before_registration_rotation_or_lease_relea
         json!({"signals":["é".repeat(256)]}),
         json!({"signal_contracts":[{"name":"é".repeat(256)}]}),
     ] {
-        let refused = register_contract(&app, Some(json!({"echo":declaration}))).await;
+        let refused = published_schemas::refusing("invalid workflow command contract vector",
+            register_contract(&app, Some(json!({"echo":declaration})))).await;
         assert_eq!(refused.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", refused.1);
         assert_eq!(snapshot(&app, &started).await, before);
     }

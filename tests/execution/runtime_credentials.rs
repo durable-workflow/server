@@ -171,7 +171,8 @@ async fn an_unreachable_credential_store_answers_a_retryable_503() {
     // Closing the pool makes every lookup fail as a lost database connection does.
     runtime.close().await;
     for (worker, path, version) in [(false, "/api/cluster/info", "2"), (true, "/api/worker/heartbeat", "1.20")] {
-        let (status, headers, body) = admission_http(&app, if worker { "POST" } else { "GET" }, path, worker, Some(WORKER_TOKEN), Some(version), None, json!({})).await;
+        let request_body = if worker { json!({"worker_id":"worker-a"}) } else { json!({}) };
+        let (status, headers, body) = admission_http(&app, if worker { "POST" } else { "GET" }, path, worker, Some(WORKER_TOKEN), Some(version), None, request_body).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
         assert_eq!((body["reason"].clone(), body["retryable"].clone(), body["retry_after_seconds"].clone()),
             (json!("backend_unavailable"), json!(true), json!(1)), "{path}: {body}");

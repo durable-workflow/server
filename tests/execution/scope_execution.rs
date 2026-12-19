@@ -228,7 +228,8 @@ async fn a_scope_request_is_refused_before_anything_is_written() {
     // the finite schedule-to-close lifetime every abandoned activity needs.
     let mut abandoned = activity(&scope);
     abandoned["cancellation_policy"] = json!("abandon");
-    let (answered, body) = complete(&app, &task, json!([abandoned])).await;
+    let (answered, body) = published_schemas::refusing("abandon without schedule_to_close_timeout",
+        complete(&app, &task, json!([abandoned]))).await;
     assert_eq!(answered, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(body["errors"]["commands.0.schedule_to_close_timeout"].is_array(), "{body}");
     for (command, status, reason) in cases {

@@ -85,7 +85,8 @@ async fn draining_keeps_leased_work_alive_and_refuses_new_work() {
     assert_refused(&raw(&app, "POST", "/api/workflows", json!({"workflow_id":"refused","workflow_type":"echo","task_queue":"test"})).await,
         "storage_pressure", "draining");
     assert_refused(&raw(&app, "POST", "/api/workflows/pressured/signal/s", json!({})).await, "storage_pressure", "draining");
-    assert_refused(&raw(&app, "POST", "/api/external-payloads/v1", json!({})).await, "storage_pressure", "draining");
+    assert_refused(&published_schemas::refusing("a JSON body in place of the payload upload's octet stream",
+        raw(&app, "POST", "/api/external-payloads/v1", json!({}))).await, "storage_pressure", "draining");
     let polled = raw(&app, "POST", "/api/worker/workflow-tasks/poll",
         json!({"worker_id":"worker","task_queue":"test","timeout_seconds":0,"poll_request_id":"poll-1"})).await;
     assert_refused(&polled, "storage_pressure", "draining");

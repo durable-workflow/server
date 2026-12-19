@@ -273,7 +273,9 @@ async fn invalid_reports_leave_the_original_lease_usable() {
         let mut body = failure(&task);
         body["failure"] = value;
         assert_eq!(
-            report(&app, &task, body).await.0,
+            published_schemas::refusing("invalid failure report vector", report(&app, &task, body))
+                .await
+                .0,
             StatusCode::UNPROCESSABLE_ENTITY
         );
         assert_eq!(
@@ -400,7 +402,9 @@ async fn worker_reported_range_failure_requires_explicit_original_task_repair_ac
     let mut stale = body.clone();
     stale["workflow_task_attempt"] = json!(0);
     assert_eq!(
-        report(&app, &task, stale).await.0,
+        published_schemas::refusing("workflow task attempt 0, below the minimum", report(&app, &task, stale))
+            .await
+            .0,
         StatusCode::UNPROCESSABLE_ENTITY
     );
     let mut foreign = body.clone();
