@@ -94,7 +94,11 @@ needs worker protocol 1.20 and a claim from a worker that registered
   `cancellation_history_event_id`. A `wait_cancellation_completed` member
   holds the scope's delivery
   (`cancellation_scope_activity_stop_not_acknowledged`) until
-  `acknowledge-cancellation` names the scope's request.
+  `acknowledge-cancellation` names the scope's request. When the run is
+  waiting with no workflow task open, because the delivering task ended
+  before the acknowledgement, the acknowledgement leaves one workflow task
+  (`resume_source_kind: activity_cancellation_acknowledged`) once the
+  delivery is ready, so the worker delivers again (Server #1946).
 - Shielded cleanup inside a delivered scope (a timer, or a prepared local
   activity) proves that delivery with `cancellation_cleanup` `{scope_id,
   request_id, delivery_history_event_id}` and is not a member

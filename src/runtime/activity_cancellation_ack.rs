@@ -105,7 +105,7 @@ store_methods! {
             return Err(refused("activity_cancellation_acknowledgement_fence_mismatch"));
         }
         // The run's request, or a scope request the run recorded.
-        let (_, facts) = Self::scope_run(&mut tx, &run_id).await?;
+        let (run_row, facts) = Self::scope_run(&mut tx, &run_id).await?;
         let events = Self::scope_events(&mut tx, &run_id).await?;
         if facts.request_id.as_deref() != Some(request_id)
             && !events.iter().any(|event| event.kind == "CancellationScopeRequested" && event.payload["request_id"] == request_id)
@@ -156,8 +156,13 @@ store_methods! {
         let event = Self::query("SELECT h.id FROM workflow_history_events h JOIN workflow_runs r ON r.id=h.workflow_run_id AND r.last_history_sequence=h.sequence WHERE h.workflow_run_id=$1")
             .bind(&run_id).fetch_one(&mut *tx).await?;
         let event = DB::string(&event, "id")?;
-        // A whole-run delivery held for this stop resumes (Server #958).
-        let resumed = Self::resume_activity_cancellation_wait(&mut tx, &run_id, request_id, &execution_id, &event).await?;
+        // A whole-run delivery held for this stop resumes (Server #958), and
+        // so does a scope's (Server #1946).
+        let resumed = if facts.request_id.as_deref() == Some(request_id) {
+            Self::resume_activity_cancellation_wait(&mut tx, &run_id, request_id, &execution_id, &event).await?
+        } else {
+            Self::resume_scope_activity_wait(&mut tx, &run_row, &facts, request_id, &execution_id, &event).await?
+        };
         tx.summary_changed(&run_id);
         tx.commit().await?;
         if resumed {
