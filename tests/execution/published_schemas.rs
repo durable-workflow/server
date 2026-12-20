@@ -8,6 +8,10 @@
 //! response headers. An exchange the specs do not describe (an unpublished
 //! route or method, an undeclared status or media type) fails the same way as
 //! a body that breaks its schema, unless [`ALLOWANCES`] lists it with a reason.
+//! Every history event a response carries (worker task histories, history
+//! pages, exports) is also checked against the published history event
+//! schema, `history-event-payloads.schema.json`, whose source is the docs
+//! site (docs issue 890).
 //!
 //! The validator implements the JSON Schema and OpenAPI keywords the specs
 //! use and panics on any other keyword, so a constraint is never skipped
@@ -44,6 +48,10 @@ pub(crate) const SPEC_DIR: &str = "resources/platform-protocol-specs";
 /// left unresolved.
 const FOREIGN_ARTIFACTS: [&str; 3] =
     ["local-activity-runtime.schema.json", "repair-actionability-objects.schema.json", "history-export-bundle.schema.json"];
+
+/// The workflow history event schema. No operation refers to it; every
+/// history event an answer carries is checked against it (docs issue 890).
+const HISTORY_SCHEMA: &str = "history-event-payloads.schema.json";
 
 /// The OpenAPI documents whose paths the server serves, under `servers: /api`.
 const OPENAPI_DOCUMENTS: [&str; 3] =
@@ -559,12 +567,60 @@ impl Specs {
                         if let Some(schema) = declared.get("schema") {
                             findings.extend(self.errors(file, schema, &value));
                         }
+                        findings.extend(self.history_findings(&value));
                     }
                 },
                 Some(_) => {}
             },
         }
         findings
+    }
+}
+
+impl Specs {
+    /// Docs issue 890: every history event an answer carries, checked against
+    /// the published history event schema (`HISTORY_SCHEMA`), wherever the
+    /// operation's own schema leaves the event an open object.
+    fn history_findings(&self, value: &Value) -> Vec<String> {
+        let mut events = Vec::new();
+        history_events(value, String::new(), 0, &mut events);
+        let schema = self.document(HISTORY_SCHEMA);
+        events
+            .into_iter()
+            .flat_map(|(at, event)| {
+                let kind = event.get("event_type").or_else(|| event.get("type")).and_then(Value::as_str).unwrap_or("?").to_owned();
+                self.errors(HISTORY_SCHEMA, schema, event)
+                    .into_iter()
+                    .map(move |error| format!("history event {at} ({kind}): {error}"))
+            })
+            .collect()
+    }
+}
+
+/// The history events in `value`, with their JSON pointers: the items of an
+/// array named `history_events` or `events` that name their `event_type`, or
+/// that name it `type` beside a `sequence` and `payload`, as an export does.
+/// Worker answers, carried poll answers, history pages and exports hold them.
+fn history_events<'a>(value: &'a Value, at: String, depth: usize, found: &mut Vec<(String, &'a Value)>) {
+    if depth > 8 {
+        return;
+    }
+    let Value::Object(members) = value else { return };
+    for (key, member) in members {
+        let here = format!("{at}/{key}");
+        match member {
+            Value::Array(items) if key == "history_events" || key == "events" => {
+                for (index, item) in items.iter().enumerate() {
+                    let named = item.get("event_type").is_some_and(Value::is_string)
+                        || (item.get("type").is_some_and(Value::is_string) && item.get("sequence").is_some() && item.get("payload").is_some());
+                    if named {
+                        found.push((format!("{here}/{index}"), item));
+                    }
+                }
+            }
+            Value::Object(_) => history_events(member, here, depth + 1, found),
+            _ => {}
+        }
     }
 }
 
@@ -1071,6 +1127,38 @@ fn exchanges_check_path_parameters_and_declared_statuses() {
     assert!(found.iter().any(|(kind, detail)| *kind == Kind::Response && detail.contains("matches no anyOf branch")), "{found:?}");
     let found = kinds(&exchange("GET", "/api/workflows", 203, b"{}"));
     assert_eq!(found, [(Kind::Status, "status 203 is not declared (declared: [\"200\", \"default\"])".to_owned())]);
+}
+
+/// Docs issue 890: history events in an answer are checked against the
+/// published history event schema, which lists every Native event type and
+/// pins the payload keys Native writes.
+#[test]
+fn history_events_are_checked_against_the_published_history_schema() {
+    let specs = Specs::get();
+    let flags = json!({"id": "e1", "workflow_run_id": "r", "sequence": 4, "event_type": "SdkBehaviorFlagsActivated",
+        "payload": {"schema_version": 1, "turn_sequence": 2, "effective_history_sequence": 4, "added_sdk_behavior_flags": ["f"]},
+        "recorded_at": null});
+    assert_eq!(specs.history_findings(&json!({"events": [flags]})), Vec::<String>::new());
+    // A schedule history event belongs to no run.
+    let schedule = json!({"workflow_run_id": null, "workflow_schedule_id": "s", "sequence": 1, "event_type": "ScheduleTriggered", "payload": {}});
+    assert_eq!(specs.history_findings(&json!({"history": {"events": [schedule]}})), Vec::<String>::new());
+    let mut wrong = flags.clone();
+    wrong["payload"]["added_sdk_behavior_flags"] = json!("f");
+    let mut invented = flags.clone();
+    invented["event_type"] = json!("Invented");
+    let mut missing = flags.clone();
+    missing["payload"].as_object_mut().unwrap().remove("turn_sequence");
+    // An export names the type `type`, beside its sequence and payload.
+    let exported = json!({"type": "SelectionResolved", "sequence": 3, "payload": {"selection_group_id": "g"}});
+    let found = specs.history_findings(&json!({"task": {"history_events": [wrong, invented, missing]}, "events": [exported]}));
+    for expected in [
+        "history event /task/history_events/0 (SdkBehaviorFlagsActivated): /payload/added_sdk_behavior_flags:",
+        "history event /task/history_events/1 (Invented): /event_type:",
+        "history event /task/history_events/2 (SdkBehaviorFlagsActivated): /payload/turn_sequence: required, but missing",
+        "history event /events/0 (SelectionResolved): /payload/outcome: required, but missing",
+    ] {
+        assert!(found.iter().any(|finding| finding.starts_with(expected)), "{expected}\n{found:#?}");
+    }
 }
 
 /// Each allowance names a reason, and those for unpublished routes name
