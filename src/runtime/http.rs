@@ -1585,8 +1585,15 @@ async fn cluster(
     let client_compatibility = super::cluster_info::client_compatibility(&auth_composition, &request_contract);
     let mut control_capabilities = super::cluster_info::capabilities();
     super::avro_json_ingress::advertise(&runtime, &mut control_capabilities);
-    let mut worker_capabilities = capabilities();
-    runtime.advertised_projections().apply(&mut worker_capabilities);
+    // Server #2017: every worker answer but a registration's carries the same
+    // object, whatever the worker's protocol version: the base capabilities
+    // with the advertised projections. A digest string names it. The
+    // `server_capabilities` below is the full set a worker can negotiate at
+    // registration, a superset of it.
+    let advertise = runtime.advertised_projections();
+    let answer_capabilities = advertise.capabilities();
+    let answer_capabilities_digest = advertise.digest();
+    let mut worker_capabilities = answer_capabilities.clone();
     if runtime.workflow_turn_negotiation() {
         worker_capabilities[super::workflow_turns::CAPABILITY] = super::workflow_turns::descriptor();
         worker_capabilities[super::workflow_turns::CHILD_INPUT_CAPABILITY] = super::workflow_turns::descriptor();
@@ -1614,6 +1621,7 @@ async fn cluster(
         "client_compatibility": client_compatibility,
         "control_plane": {"version": "2", "request_contract": request_contract},
         "worker_protocol": {"version": super::WORKER_PROTOCOL_VERSION, "server_capabilities": worker_capabilities,
+            "answer_capabilities": answer_capabilities, "answer_capabilities_digest": answer_capabilities_digest,
             "negotiation": super::cluster_info::worker_protocol_negotiation()},
         "auth_composition_contract": auth_composition,
         "principal_attribution_contract": principal_attribution,

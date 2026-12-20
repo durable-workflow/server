@@ -2,7 +2,7 @@ asyncapi: 2.6.0
 id: durable-workflow.v2.worker-protocol-stream
 info:
   title: Durable Workflow worker-protocol long-poll stream semantics
-  version: "16"
+  version: "17"
   description: >
     Normative AsyncAPI description of the public worker-protocol stream
     semantics. Durable uses HTTP long-poll request/response rather than a
@@ -62,6 +62,9 @@ x-durable-workflow-server-capabilities-digest:
   on_match: each_copy_of_current_capabilities_replaced_by_digest_string
   on_miss: each_copy_sent_in_full_with_digest_member
   without_header: full_capabilities_objects_unchanged
+  named_object: the_answer_capabilities_every_worker_answer_carries_except_a_registration_answer
+  fallback_read: /cluster/info#/worker_protocol/answer_capabilities
+  fallback_digest: /cluster/info#/worker_protocol/answer_capabilities_digest
   normative_source: worker-protocol-api.openapi.yaml#/x-durable-workflow-server-capabilities-digest
 x-durable-workflow-message-streams-contract:
   discovery_path: /cluster/info#/message_streams_contract
@@ -253,6 +256,8 @@ components:
       pattern: "^sha256:[0-9a-f]{64}$"
       description: >-
         sha256: and the lowercase hex SHA-256 of the capabilities' compact JSON.
+        GET /api/cluster/info publishes the object it names as
+        worker_protocol.answer_capabilities.
     TaskLeased:
       allOf:
         - $ref: "#/components/schemas/ProtocolEnvelope"
