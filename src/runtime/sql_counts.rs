@@ -57,9 +57,17 @@ impl Drop for WriterLock {
     }
 }
 
-pub(super) async fn measure<F: Future>(future: F) -> (F::Output, Counts) {
-    COUNTS.scope(RefCell::new(Counts::default()), async move {
+/// Runs `future` with a fresh count and returns its output with the count.
+///
+/// Not an `async fn`: the measured future and the task-local scope are boxed
+/// here, so neither the caller's poll frame nor this scope's holds them
+/// inline (Server #1995). A debug poll frame reserves room for every future
+/// it awaits, so an inline measured transition cost its callers over 1 MiB of
+/// a test thread's 2 MiB stack.
+pub(super) fn measure<F: Future>(future: F) -> impl Future<Output = (F::Output, Counts)> {
+    let future = Box::pin(future);
+    Box::pin(COUNTS.scope(RefCell::new(Counts::default()), async move {
         let result = future.await;
         (result, COUNTS.with(|counts| counts.replace(Counts::default())))
-    }).await
+    }))
 }

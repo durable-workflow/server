@@ -417,6 +417,43 @@ async fn sqlite_v2_statements_do_not_depend_on_history_length() {
     store.close().await;
 }
 
+/// Server #1995: a debug build's v2 qualification, its measured steps
+/// included, runs in 1.25 MiB of stack, so the test above keeps at least
+/// 768 KiB of its test thread's 2 MiB. While `sql_counts::measure` held the
+/// measured step inline, that test needed all but a few KiB of the 2 MiB and
+/// sometimes overflowed in CI. The stack doesn't depend on the run's history
+/// length. A step that outgrows the budget fails here every time.
+///
+/// The thread runs in a child process, this binary filtered to this test, so
+/// an overflow, which aborts the process, fails this test instead of the
+/// whole binary.
+#[test]
+fn sqlite_v2_statement_counts_fit_a_bounded_stack() {
+    const CHILD: &str = "DW_V2_STACK_BUDGET_CHILD";
+    const STACK: usize = 1280 * 1024;
+    let test = "runtime::continuation_v2_tests::sqlite_v2_statement_counts_fit_a_bounded_stack";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads=1"]).env(CHILD, "1").output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "the v2 qualification needs more than {STACK} bytes of stack\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("v2-stack.sqlite");
+    std::thread::Builder::new().name("v2-stack-budget".into()).stack_size(STACK).spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // Boxed: the qualification's own future is on the heap, as a spawned
+        // task's is.
+        runtime.block_on(Box::pin(async {
+            let store = Store::<sqlx::Sqlite>::new(super::sqlite::open(file.to_str().unwrap()).await.unwrap());
+            store.qualify_v2_statement_counts().await;
+            store.close().await;
+        }));
+    }).unwrap().join().unwrap();
+}
+
 /// Server #1683: the activation probes of a store that reads SDK behavior
 /// flags, as every production store does, are answered once per step.
 #[tokio::test]
