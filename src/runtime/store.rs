@@ -33,6 +33,33 @@ pub(super) struct TaskEligibility<Row> {
 
 /// The events PHP's Workflow package records with the task model in hand,
 /// which therefore carry the task's snapshot.
+/// The resume context `WorkflowTaskPoller::workflowTaskResumeContext` gives
+/// every leased workflow task, each null when it does not apply. The worker
+/// protocol documents these fields; Native adds others when they apply.
+pub(super) const RESUME_CONTEXT_FIELDS: [&str; 21] = [
+    "workflow_wait_kind",
+    "open_wait_id",
+    "resume_source_kind",
+    "resume_source_id",
+    "workflow_update_id",
+    "workflow_signal_id",
+    "signal_name",
+    "signal_wait_id",
+    "signal_arguments",
+    "workflow_command_id",
+    "activity_execution_id",
+    "activity_attempt_id",
+    "activity_type",
+    "child_call_id",
+    "child_workflow_run_id",
+    "workflow_sequence",
+    "workflow_event_type",
+    "timer_id",
+    "condition_wait_id",
+    "condition_key",
+    "condition_definition_fingerprint",
+];
+
 const TASK_SNAPSHOT_EVENTS: &[&str] = &[
     "ActivityCompleted",
     "ActivityFailed",
@@ -2490,39 +2517,33 @@ where
 
     /// `UnprojectedSignalDelivery::allows`: the server cannot load an
     /// external worker's workflow class, so a run delivers a received signal
-    /// its durable command contract declares even without an open wait. A
-    /// run without a complete durable contract delivers none that way.
+    /// its worker declared even without an open wait. A run without a worker
+    /// declaration delivers none that way.
+    ///
+    /// Server #1969: the declaration need not be a durable contract. PHP
+    /// also required every declared query and update to carry a handler
+    /// contract, so a worker that named a query or update without one left
+    /// its declared signals undelivered and the run waiting until something
+    /// unrelated woke it. Handler contracts describe query and update
+    /// arguments; they say nothing about whether a signal has a handler.
     async fn declared_signals(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Option<Vec<String>>> {
         let Some(started) = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='WorkflowStarted' ORDER BY sequence LIMIT 1")
             .bind(run_id).fetch_optional(&mut **tx).await?
         else {
             return Ok(None);
         };
-        let mut started = DB::document_row(&started, "payload")?;
-        let mut durable = super::run_observation::command_contract(Some(&started))["source"] == "durable_history";
+        let started = DB::document_row(&started, "payload")?;
+        if let Some(names) = super::run_observation::declared_signal_names(&started) {
+            return Ok(Some(names));
+        }
         // A run started before its worker registered, and a continuation,
         // start without a captured contract. The run's first accepted task
         // completion binds the completing worker's declaration (Server #962),
         // a successor's including when it changes type or queue. Signal
         // delivery uses that bound declaration as the start's (Server #1947).
         // A run that has not bound yet has none, as before.
-        if !durable {
-            let bound = Self::bound_contract(&mut **tx, run_id).await?;
-            started = super::update_contracts::effective(&started, bound.as_ref());
-            durable = super::run_observation::command_contract(Some(&started))["source"] == "durable_history";
-        }
-        if !durable {
-            return Ok(None);
-        }
-        Ok(Some(
-            started["declared_signals"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect(),
-        ))
+        let bound = Self::bound_contract(&mut **tx, run_id).await?;
+        Ok(super::run_observation::declared_signal_names(&super::update_contracts::effective(&started, bound.as_ref())))
     }
 
     /// `PendingMessageTask::signalCanAdvanceRun`: an open condition wait
@@ -4856,8 +4877,19 @@ where
                 if let Some(clock) = Self::replay_clock(&mut **tx, &run).await? {
                     claim["replay_clock"] = clock;
                 }
+                // `WorkflowTaskPoller::workflowTaskResumeContext`: every
+                // documented resume field is present, null when it does not
+                // apply (Server #1968).
+                for field in RESUME_CONTEXT_FIELDS {
+                    if claim.get(field).is_none() {
+                        claim[field] = Value::Null;
+                    }
+                }
                 for field in [
                     "workflow_wait_kind",
+                    "activity_execution_id",
+                    "activity_attempt_id",
+                    "activity_type",
                     "child_call_id",
                     "child_workflow_run_id",
                     "resume_source_kind",
@@ -4900,7 +4932,7 @@ where
                         }
                         // PHP's signal task payload names its command; older
                         // native tasks take it from the signal record.
-                        if claim.get("workflow_command_id").is_none() {
+                        if claim["workflow_command_id"].is_null() {
                             claim["workflow_command_id"] = json!(DB::string(&signal, "workflow_command_id")?);
                         }
                     }
@@ -7129,6 +7161,7 @@ where
             "available_at":DB::optional_instant(task,"available_at")?,"leased_at":DB::optional_instant(task,"leased_at")?,
             "lease_owner":DB::optional_string(task,"lease_owner")?,"lease_expires_at":DB::optional_instant(task,"lease_expires_at")?,
             "attempt_count":DB::number(task,"attempt_count")?,"queue":DB::string(task,"queue")?,"connection":DB::PHP_CONNECTION});
+        let resume = super::activity_results::resolution(&payload, "ActivityCompleted");
         Self::append(
             tx,
             &run_id,
@@ -7173,7 +7206,7 @@ where
                 tx,
                 &run_id,
                 &DB::string(&run, "queue")?,
-                json!({"activity_execution_id": activity_id}),
+                resume,
                 &metadata,
                 true,
             )

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "104"
+  version: "105"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -1256,7 +1256,9 @@ paths:
             schema: { $ref: "#/components/schemas/WorkflowTaskFailureRequest" }
       responses:
         "200":
-          description: Failure response or receipt for releasing an unsupported flag claim.
+          description: >-
+            Failure response, the receipt for a waiting-for-history report, or
+            the receipt for releasing an unsupported flag claim.
           content:
             application/json:
               schema:
@@ -1268,6 +1270,12 @@ paths:
                         reason: { const: unsupported_sdk_behavior_flag }
                     then:
                       $ref: "#/components/schemas/SdkBehaviorFlagIncompatibilityReceipt"
+                  - if:
+                      required: [outcome]
+                      properties:
+                        outcome: { const: waiting_for_history }
+                    then:
+                      $ref: "#/components/schemas/WorkflowTaskWaitingForHistoryReceipt"
         "409": { $ref: "#/components/responses/WorkerError" }
         "422": { $ref: "#/components/responses/WorkerError" }
         "4XX": { $ref: "#/components/responses/WorkerError" }
@@ -1608,7 +1616,7 @@ paths:
         - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
         - $ref: "#/components/parameters/TaskIdPath"
       requestBody:
-        required: false
+        required: true
         content:
           application/json:
             schema: { $ref: "#/components/schemas/TaskHeartbeatRequest" }
@@ -2689,6 +2697,14 @@ components:
             and replay gates for condition_wait_occurrence_id. Native Server
             accepts the field without advertising the gates.
         update_validation_tasks: { type: boolean, const: true }
+        workflow_updates:
+          type: boolean
+          const: true
+          description: >-
+            The Server delivers accepted updates to workers in workflow tasks.
+            It leases an update's task only to a registration that lists the
+            workflow_updates worker capability and declares the update name
+            under workflow_command_contracts[workflow_type].updates.
         synchronous_update_validation:
           $ref: "#/components/schemas/SynchronousUpdateValidationCapability"
         worker_session_verbs:
@@ -2957,6 +2973,13 @@ components:
           type: array
           uniqueItems: true
           items: { type: string }
+          description: >-
+            Worker capability names. A workflow task that delivers an accepted
+            update (workflow_update_id set) is leased only to a registration
+            that lists workflow_updates and declares the update name under
+            workflow_command_contracts[workflow_type].updates, as PHP's
+            WorkflowUpdateDeliveryEligibility required. Without it the update
+            stays accepted and its task waits for an eligible worker.
           x-durable-workflow-version-gated-values:
             memo_upserts: "1.14"
             message_streams: "1.15"
@@ -3448,6 +3471,14 @@ components:
       type: object
       additionalProperties: true
       required: [task_kind, task_id, workflow_id, run_id, workflow_task_attempt, history_events, lease_owner, lease_expires_at]
+      description: >-
+        A leased workflow task. Its resume context fields, listed from
+        workflow_wait_kind to workflow_sequence, tell the worker what woke the
+        task.
+        A leased task carries every resume context field, null when it does
+        not apply, as PHP's workflowTaskResumeContext did; a worker should
+        still treat a missing field as null. Native adds timer_kind and
+        condition_wait_occurrence_id when they apply.
       properties:
         observability_context:
           description: Optional run start trace origin. Native projects it on an opted-in ordinary poll for the verified live claim.
@@ -3497,6 +3528,73 @@ components:
             History, pagination, affinity routing and lease identity are unchanged.
           x-durable-workflow-minimum-protocol-version: "1.18"
         history_events: { type: array, items: { $ref: "#/components/schemas/WorkerHistoryEvent" } }
+        workflow_wait_kind:
+          type: [string, "null"]
+          description: The wait this task applies, such as update, signal, activity, child, condition or timer. Null for a start or ordinary replay task.
+        open_wait_id:
+          type: [string, "null"]
+          description: Stable wait identity, such as update:{id}, signal-application:{id}, activity:{activity_execution_id} or timer:{timer_id}.
+        resume_source_kind:
+          type: [string, "null"]
+          description: The durable source that woke the task, such as workflow_update, workflow_signal, activity_execution, timer or child_workflow_run.
+        resume_source_id:
+          type: [string, "null"]
+          description: The identity of that source, such as the update, signal, activity execution, timer or child run id.
+        workflow_update_id:
+          type: [string, "null"]
+          description: The accepted update this task delivers. Requires the workflow_updates worker capability.
+        workflow_signal_id:
+          type: [string, "null"]
+          description: The accepted signal this task delivers.
+        signal_name:
+          type: [string, "null"]
+          description: The signal target when the task applies a signal or a timer-backed signal wait.
+        signal_wait_id:
+          type: [string, "null"]
+          description: The signal wait identity when the task applies a signal or a timer-backed signal wait.
+        workflow_command_id:
+          type: [string, "null"]
+          description: The control-plane command that produced the task, when there is one.
+        activity_execution_id:
+          type: [string, "null"]
+          description: The activity execution whose completion, failure or timeout resumed the task.
+        activity_attempt_id:
+          type: [string, "null"]
+          description: The attempt that resolved that activity, when it had one.
+        activity_type:
+          type: [string, "null"]
+          description: The type of that activity.
+        child_call_id:
+          type: [string, "null"]
+          description: The child call when the task resolves a child workflow.
+        child_workflow_run_id:
+          type: [string, "null"]
+          description: The child run when the task resolves a child workflow.
+        workflow_event_type:
+          type: [string, "null"]
+          description: The history event that resumed the task, such as ActivityCompleted, ActivityFailed, ActivityTimedOut, TimerFired or a child outcome.
+        timer_id:
+          type: [string, "null"]
+          description: The timer whose firing resumed the task.
+        condition_wait_id:
+          type: [string, "null"]
+          description: The condition wait when the task applies a condition timeout or outcome.
+        condition_key:
+          type: [string, "null"]
+          description: The condition label a keyed condition wait recorded.
+        condition_definition_fingerprint:
+          type: [string, "null"]
+          description: The predicate fingerprint a keyed condition wait recorded.
+        signal_arguments:
+          description: The delivered signal's argument envelope, or null.
+          oneOf:
+            - type: object
+              additionalProperties: true
+            - type: "null"
+        workflow_sequence:
+          type: [integer, "null"]
+          minimum: 1
+          description: The workflow sequence of the command whose outcome event resumed the task.
         workflow_task_turn: { $ref: "#/components/schemas/WorkflowTaskTurn" }
         effective_sdk_behavior_flags: { $ref: "#/components/schemas/SdkBehaviorFlagSet" }
         workflow_task_turns: { type: array, items: { $ref: "#/components/schemas/WorkflowTaskTurn" } }
@@ -4858,12 +4956,33 @@ components:
               description: Existing required-session observation, never a renewal.
     TaskHeartbeatRequest:
       type: object
-      additionalProperties: true
+      additionalProperties: false
+      required: [activity_attempt_id, lease_owner]
+      description: >-
+        The attempt fence from the activity poll response and an optional
+        progress snapshot, each at the top level of the body. Native refuses
+        any other member, including worker_id and a nested progress object,
+        with 422 unsupported_request_field, and a snapshot field of the wrong
+        type with 422 invalid_heartbeat_progress. PHP validated the same fields.
       properties:
         registration_token:
           $ref: "#/components/schemas/LeaseRegistrationToken"
-        worker_id: { type: string }
-        progress: true
+        activity_attempt_id: { type: string, minLength: 1 }
+        lease_owner: { type: string, minLength: 1 }
+        message: { type: [string, "null"] }
+        current:
+          type: [number, string, "null"]
+          description: A finite number or numeric string.
+        total:
+          type: [number, string, "null"]
+          description: A finite number or numeric string.
+        unit: { type: [string, "null"] }
+        details:
+          type: [object, array, "null"]
+          description: >-
+            A payload envelope or JSON value kept as the attempt's latest
+            heartbeat details. An avro-json envelope is admitted only through
+            the activity-worker avro-json input negotiation.
     WorkflowTaskHeartbeatRequest:
       type: object
       additionalProperties: true
@@ -5538,6 +5657,20 @@ components:
         outcome: { type: string, const: released }
         recorded: { type: boolean, const: true }
         reason: { type: string, const: unsupported_sdk_behavior_flag }
+    WorkflowTaskWaitingForHistoryReceipt:
+      type: object
+      required: [task_id, workflow_task_attempt, outcome, recorded, reason, next_task_id]
+      description: >-
+        The answer to a WorkflowTaskWaitingForHistory report. The task is
+        closed without a retry; next_task_id names a ready workflow task of
+        the run, when one exists.
+      properties:
+        task_id: { type: string, minLength: 1 }
+        workflow_task_attempt: { type: integer, minimum: 1 }
+        outcome: { type: string, const: waiting_for_history }
+        recorded: { type: boolean, const: true }
+        reason: { type: "null" }
+        next_task_id: { type: [string, "null"] }
     WorkflowTaskFailureRequest:
       if:
         required: [sdk_behavior_flag_incompatibility]
@@ -5557,7 +5690,20 @@ components:
               required: [message]
               properties:
                 message: { type: string, minLength: 1 }
-                type: { type: [string, "null"] }
+                type:
+                  type: [string, "null"]
+                  description: >-
+                    WorkflowTaskWaitingForHistory (case-insensitive), or a
+                    type or message containing "workflow task waiting for
+                    scheduled history", ends a turn that has no new command
+                    without retrying the task: complete refuses an empty
+                    commands list. The Server records the delivery the task
+                    carried (SignalApplied for a signal delivery turn) and
+                    answers with WorkflowTaskWaitingForHistoryReceipt. The run
+                    waits for its next durable wake. A task that delivers an
+                    accepted update cannot end this way (422
+                    development_workflow_task_waiting_messages_unqualified).
+                    Any other type fails the attempt and retries the task.
             condition_wait_resolution_clock_wait_id:
               $ref: "#/components/schemas/ConditionWaitResolutionClockConfirmation"
               description: Accepted on a waiting-for-history report.

@@ -729,6 +729,7 @@ where
                 }
             }
             local_event(&mut payload);
+            let resume = super::activity_results::resolution(&payload, event);
             Self::append(
                 tx,
                 &run_id,
@@ -770,7 +771,7 @@ where
                     if local {
                         local_task(json!({"workflow_event_type":event,"timeout_kind":kind}))
                     } else {
-                        json!({"activity_execution_id":activity_id})
+                        resume
                     },
                     &metadata,
                     false,

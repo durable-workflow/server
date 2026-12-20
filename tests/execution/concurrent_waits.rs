@@ -538,8 +538,10 @@ async fn a_wait_recorded_without_an_id_is_reserved_under_its_derived_identity() 
 }
 
 // Core 2.15.1 `WorkflowTaskPayload::forSignal`: a signal stored without a
-// wait id (an imported one) is delivered without that field, and its
-// application records none.
+// wait id (an imported one) is delivered without that field in its task
+// payload, and its application records none. The leased task presents the
+// field as null, as `WorkflowTaskPoller::workflowTaskResumeContext` did
+// (Server #1968).
 #[tokio::test]
 async fn a_signal_stored_without_a_wait_id_is_delivered_and_applied() {
     let database = TestDatabase::new().await;
@@ -553,7 +555,7 @@ async fn a_signal_stored_without_a_wait_id_is_delivered_and_applied() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let delivered = poll(&app, "null-wait-worker", "workflow").await;
     assert_eq!(delivered["resume_source_kind"], "workflow_signal", "{delivered}");
-    assert!(delivered.get("signal_wait_id").is_none(), "{delivered}");
+    assert!(delivered["signal_wait_id"].is_null(), "{delivered}");
     let (status, body) = finish_task(&app, &delivered, json!([timer()])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;

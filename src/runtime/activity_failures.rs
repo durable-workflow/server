@@ -585,7 +585,7 @@ where
                     &mut tx,
                     &run_id,
                     &DB::string(&run, "queue")?,
-                    json!({"activity_execution_id":activity_id}),
+                    super::activity_results::resolution(&failed_event, "ActivityFailed"),
                     &metadata,
                     false,
                 )

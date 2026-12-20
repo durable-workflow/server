@@ -207,8 +207,29 @@ fn php_array(value: &Value) -> Option<Vec<&Value>> {
 
 /// Project retained PHP declaration fields. This read cannot backfill PHP classes.
 pub(super) fn command_contract(started: Option<&Value>) -> Value {
+    project_command_contract(started).0
+}
+
+/// The declared signal names of a start payload whose worker declaration is
+/// complete apart from query and update handler contracts (Server #1969).
+/// Such a declaration is not a durable contract, so it neither validates
+/// updates nor makes a signal unknown, but its signal names come from the
+/// worker and a signal handler needs no handler contract to run.
+pub(super) fn declared_signal_names(started: &Value) -> Option<Vec<String>> {
+    let (contract, _, declared) = project_command_contract(Some(started));
+    declared.then(|| string_names(&contract["signals"]))
+}
+
+fn string_names(value: &Value) -> Vec<String> {
+    value.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
+/// The projection, whether it is a durable contract, and whether it is one
+/// apart from the query and update names that lack handler contracts.
+fn project_command_contract(started: Option<&Value>) -> (Value, bool, bool) {
     let mut result = json!({});
     let mut strict = started.is_some();
+    let mut covered = true;
     for (names, handlers, targets) in [
         ("queries", "query_contracts", "query_targets"),
         ("signals", "signal_contracts", "signal_targets"),
@@ -259,7 +280,7 @@ pub(super) fn command_contract(started: Option<&Value>) -> Value {
         };
         contracts.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
         if names != "signals" {
-            strict &= names_set
+            covered &= names_set
                 .iter()
                 .all(|name| contracts.iter().any(|c| c["name"] == *name));
         }
@@ -291,14 +312,15 @@ pub(super) fn command_contract(started: Option<&Value>) -> Value {
         strict &= value.is_some();
         result[field] = json!(value);
     }
-    result["source"] = json!(if strict {
+    let durable = strict && covered;
+    result["source"] = json!(if durable {
         "durable_history"
     } else {
         "unavailable"
     });
-    result["backfill_needed"] = json!(started.is_some() && !strict);
+    result["backfill_needed"] = json!(started.is_some() && !durable);
     result["backfill_available"] = json!(false);
-    result
+    (result, durable, strict)
 }
 
 #[cfg(test)]
@@ -339,5 +361,29 @@ mod tests {
             command_contract(Some(&Value::Null))["backfill_needed"],
             true
         );
+    }
+
+    /// Server #1969: a query or update named without its handler contract
+    /// leaves the contract unavailable, but the worker's signal names stand.
+    #[test]
+    fn declared_signal_names_do_not_need_query_or_update_handler_contracts() {
+        let mut started = json!({"declared_queries":["state"],"declared_query_contracts":[],
+            "declared_signals":["stop"],"declared_signal_contracts":[],
+            "declared_updates":[],"declared_update_contracts":[],
+            "declared_entry_method":"handle","declared_entry_mode":"canonical","declared_entry_declaring_class":"external:wf"});
+        assert_eq!(command_contract(Some(&started))["source"], "unavailable");
+        assert_eq!(declared_signal_names(&started), Some(vec!["stop".to_owned()]));
+        started["declared_queries"] = json!([]);
+        started["declared_updates"] = json!(["bump"]);
+        assert_eq!(command_contract(Some(&started))["source"], "unavailable");
+        assert_eq!(declared_signal_names(&started), Some(vec!["stop".to_owned()]));
+        started["declared_updates"] = json!([]);
+        assert_eq!(command_contract(Some(&started))["source"], "durable_history");
+        assert_eq!(declared_signal_names(&started), Some(vec!["stop".to_owned()]));
+        // No worker declaration, or a malformed one, declares nothing.
+        started.as_object_mut().unwrap().remove("declared_entry_declaring_class");
+        assert_eq!(declared_signal_names(&started), None);
+        assert_eq!(declared_signal_names(&json!({})), None);
+        assert_eq!(declared_signal_names(&json!({"declared_signals":"stop"})), None);
     }
 }

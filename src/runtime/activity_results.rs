@@ -1,8 +1,40 @@
 //! Targeted canonical activity outcomes without decoding unrelated history.
 use super::{Result, RuntimeError, backend::Backend, store::Store, wire};
 use axum::http::StatusCode;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
+
+/// `WorkflowTaskPayload::forActivityResolution`: the resume context of the
+/// workflow task an activity's outcome event creates (Server #1968). The
+/// worker protocol documents these fields for a task resumed by a completed
+/// or failed activity; a missing value is left out, as PHP filters nulls.
+pub(super) fn resolution(event: &Value, event_type: &str) -> Value {
+    let text = |key: &str| event[key].as_str().map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned);
+    let execution = text("activity_execution_id");
+    let sequence = event["sequence"].as_i64();
+    let open_wait_id = match (&execution, sequence) {
+        (Some(execution), _) => Some(format!("activity:{execution}")),
+        (None, Some(sequence)) => Some(format!("activity:{sequence}")),
+        (None, None) => None,
+    };
+    let mut payload = Map::new();
+    for (key, value) in [
+        ("workflow_wait_kind", Some(json!("activity"))),
+        ("open_wait_id", open_wait_id.map(Value::from)),
+        ("resume_source_kind", Some(json!("activity_execution"))),
+        ("resume_source_id", execution.clone().map(Value::from)),
+        ("activity_execution_id", execution.map(Value::from)),
+        ("activity_attempt_id", text("activity_attempt_id").map(Value::from)),
+        ("activity_type", text("activity_type").or_else(|| text("activity_class")).map(Value::from)),
+        ("workflow_sequence", sequence.map(Value::from)),
+        ("workflow_event_type", Some(json!(event_type))),
+    ] {
+        if let Some(value) = value {
+            payload.insert(key.into(), value);
+        }
+    }
+    Value::Object(payload)
+}
 
 impl<DB: Backend> Store<DB>
 where
