@@ -606,21 +606,41 @@ async fn activity_poll(app: &Router) -> Value {
 /// held delivery wakes (Server #958), and the worker delivers again.
 #[tokio::test]
 async fn a_late_stop_acknowledgement_wakes_the_held_scope_delivery() {
-    held_scope_delivery(true).await;
+    held_scope_delivery(Stop::AfterClaim).await;
 }
 
 /// An acknowledgement while the delivering claim is still leased wakes
 /// nothing: that claim delivers again itself.
 #[tokio::test]
 async fn a_stop_acknowledgement_within_the_delivering_claim_adds_no_task() {
-    held_scope_delivery(false).await;
+    held_scope_delivery(Stop::WithinClaim).await;
 }
 
-async fn held_scope_delivery(late: bool) {
+/// Server #1990: an acknowledgement that arrives after the delivering claim
+/// asked, while it is still leased, wakes the run when that claim then ends
+/// waiting for history: the claim never saw the acknowledgement.
+#[tokio::test]
+async fn a_stop_acknowledgement_before_the_claim_waits_for_history_wakes_the_held_scope_delivery() {
+    held_scope_delivery(Stop::WithinClaimThenWaiting).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stop {
+    AfterClaim,
+    WithinClaim,
+    WithinClaimThenWaiting,
+}
+
+async fn held_scope_delivery(stop: Stop) {
+    let late = stop != Stop::WithinClaim;
     let database = TestDatabase::new().await;
     let app = scoped_app(&database).await;
     register_scope_workers(&app).await;
-    let workflow = if late { "scope-late-stop" } else { "scope-claimed-stop" };
+    let workflow = match stop {
+        Stop::AfterClaim => "scope-late-stop",
+        Stop::WithinClaim => "scope-claimed-stop",
+        Stop::WithinClaimThenWaiting => "scope-stop-before-waiting",
+    };
     let run = start(&app, workflow).await;
     let first = claim(&app, "scope-worker", "test").await;
     let scope = open_scope(&app, &first, 1, "root").await;
@@ -651,7 +671,21 @@ async fn held_scope_delivery(late: bool) {
     let path = format!("/api/worker/activity-tasks/{}/acknowledge-cancellation", leased["task_id"].as_str().unwrap());
     let acknowledge = || request_protocol(&app, "POST", &path,
         json!({"activity_attempt_id": leased["activity_attempt_id"], "lease_owner": leased["lease_owner"], "request_id": request_id}), PROTOCOL);
-    let delivering = if late {
+    let delivering = if stop == Stop::WithinClaimThenWaiting {
+        // The stop arrives after the claim asked, and the claim then ends.
+        let (status, acknowledged) = acknowledge().await;
+        assert_eq!((status, &acknowledged["acknowledged"]), (StatusCode::OK, &json!(true)), "{acknowledged}");
+        assert!(claim(&app, "scope-worker", "test").await.is_null(), "the leased claim holds the run");
+        let (status, body) = task_call(&app, &delivering, "fail",
+            json!({"failure": {"type": "WorkflowTaskWaitingForHistory", "message": "waiting for the activity to stop"}})).await;
+        assert_eq!((status, &body["outcome"]), (StatusCode::OK, &json!("waiting_for_history")), "{body}");
+        let woken = claim(&app, "scope-worker", "test").await;
+        assert!(woken.is_object(), "the stop acknowledgement wakes the run once the claim ends");
+        assert_eq!((&woken["resume_source_kind"], &woken["workflow_command_id"]),
+            (&json!("activity_cancellation_acknowledged"), &request_id), "{woken}");
+        assert_eq!(body["next_task_id"], woken["task_id"], "{body}");
+        woken
+    } else if late {
         // The worker ends its claim before the stop arrives.
         let (status, body) = task_call(&app, &delivering, "fail",
             json!({"failure": {"type": "WorkflowTaskWaitingForHistory", "message": "waiting for the activity to stop"}})).await;

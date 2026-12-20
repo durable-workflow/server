@@ -5555,6 +5555,9 @@ where
             .await?;
         // PHP releases the run and schedules its next message together.
         Self::enqueue_next_message(&mut tx, &run_id, &DB::string(&run, "queue")?, HeldWaits::Scoped).await?;
+        // A stop receipt that arrived during this claim wakes the scope
+        // delivery the claim held.
+        Self::resume_scope_activity_wait_after_claim(&mut tx, &run_id, DB::optional_instant(&task, "leased_at")?).await?;
         if payload["resume_source_kind"] == "workflow_signal" {
             Self::enqueue_condition_evaluation(&mut tx, &run_id, &DB::string(&run, "queue")?, task_id, false).await?;
         }
@@ -6371,6 +6374,12 @@ where
             }
             if let Some(successor) = Box::pin(Self::scope_request_resume(&mut tx, &run_id, task_id, &queue)).await? {
                 created.push(successor);
+            }
+            if Self::resume_scope_activity_wait_after_claim(&mut tx, &run_id, DB::optional_instant(&task, "leased_at")?).await?
+                && let Some(next) = Self::query("SELECT id FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='ready' ORDER BY created_at DESC,id DESC LIMIT 1")
+                    .bind(&run_id).fetch_optional(&mut *tx).await?
+            {
+                created.push(DB::string(&next, "id")?);
             }
             // PHP reports the run's next message task with the tasks the
             // commands created. A signal a scope's fence kept on its wait
