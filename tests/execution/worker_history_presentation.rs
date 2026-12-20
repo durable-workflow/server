@@ -349,3 +349,16 @@ async fn a_signal_applied_to_its_wait_gains_the_applied_sequence_and_nothing_els
     assert_eq!(after[0]["payload"], with_late_sequence(&before[0]["payload"], &applied["payload"]["sequence"]), "{after:?}");
     assert!(after[1]["payload"].get("workflow_sequence").is_none(), "{after:?}");
 }
+
+/// Server #1878: the published worker spec states the rule the tests above
+/// check, and names the contract that defines it.
+#[test]
+fn the_worker_spec_publishes_the_late_signal_sequence_rule() {
+    let spec = published_schemas::Specs::get().document("worker-protocol-api.openapi.yaml");
+    let rule = &spec["x-durable-workflow-signal-received-late-sequence"];
+    assert_eq!((&rule["event_type"], &rule["member"]), (&json!("SignalReceived"), &json!("payload.workflow_sequence")), "{rule}");
+    assert_eq!((&rule["recorded_event"], &rule["once_present"]), (&json!("never_changes"), &json!("never_changes")), "{rule}");
+    assert_eq!(rule["only_difference_from_recorded"], true, "{rule}");
+    let contract = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rule["contract"].as_str().unwrap());
+    assert!(std::fs::read_to_string(&contract).unwrap().contains("The recorded event never changes"), "{}", contract.display());
+}
