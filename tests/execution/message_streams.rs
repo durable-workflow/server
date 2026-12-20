@@ -337,3 +337,45 @@ async fn retention_keeps_consumed_messages_no_retained_checkpoint_covers() {
     assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_inbound_stream_items WHERE payload_released_at IS NULL AND payload_blob<>''".into()).await, 1);
     assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_inbound_streams".into()).await, 1, "the open instance keeps its stream");
 }
+
+/// Server #1979: an append refused by a structural limit answers that limit,
+/// as a signal refused for the same cause does, and not a missing worker
+/// capability.
+#[tokio::test]
+async fn an_append_over_a_structural_limit_names_the_limit() {
+    use durable_workflow_server::runtime::StructuralLimits;
+    let database = TestDatabase::new().await;
+    let limits = StructuralLimits { pending_signals: Some(1), payload_bytes: Some(512), ..StructuralLimits::default() };
+    let app = router(database.open().await.unwrap().with_structural_limits(limits));
+    assert_eq!(request(&app, "POST", "/api/worker/register", stream_worker()).await.0, StatusCode::CREATED);
+    start(&app, "streams-limited").await;
+
+    // The first message is the one pending signal the run may hold.
+    let (status, first) = append(&app, "streams-limited", "orders", json!({"message_id":"m1","input":[{"n":1}]})).await;
+    assert_eq!((status, &first["position"]), (StatusCode::ACCEPTED, &json!(1)), "{first}");
+    let (status, refused) = append(&app, "streams-limited", "orders", json!({"message_id":"m2","input":[{"n":2}]})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!((&refused["outcome"], &refused["reason"]), (&json!("rejected"), &json!("structural_limit_exceeded")), "{refused}");
+    assert_eq!((&refused["limit_kind"], &refused["current_value"], &refused["configured_limit"]),
+        (&json!("pending_signal_count"), &json!(1), &json!(1)), "{refused}");
+    assert_eq!(refused["message"], "Structural limit exceeded: 1 pending signals (limit 1).", "{refused}");
+    assert_eq!((&refused["accepted"], &refused["position"], &refused["message_id"]), (&json!(false), &Value::Null, &json!("m2")));
+    assert!(refused.get("remediation").is_none() && refused.get("detail").is_none(), "{refused}");
+    let orders = &streams(&app, "streams-limited").await["streams"][0];
+    assert_eq!((&orders["last_position"], &orders["last_input_outcome"]), (&json!(1), &json!("structural_limit_exceeded")), "{orders}");
+
+    // An oversized message on a run with room for it is refused for its size.
+    let database = TestDatabase::new().await;
+    let limits = StructuralLimits { pending_signals: Some(10), payload_bytes: Some(512), ..StructuralLimits::default() };
+    let app = router(database.open().await.unwrap().with_structural_limits(limits));
+    assert_eq!(request(&app, "POST", "/api/worker/register", stream_worker()).await.0, StatusCode::CREATED);
+    start(&app, "streams-oversized").await;
+    let (status, refused) = append(&app, "streams-oversized", "orders",
+        json!({"message_id":"big","input":[{"text":"x".repeat(2048)}]})).await;
+    assert_eq!((status, &refused["reason"], &refused["limit_kind"]),
+        (StatusCode::CONFLICT, &json!("structural_limit_exceeded"), &json!("payload_size")), "{refused}");
+    assert_eq!(refused["configured_limit"], 512, "{refused}");
+    assert!(refused["current_value"].as_i64().unwrap() > 512, "{refused}");
+    let (status, next) = append(&app, "streams-oversized", "orders", json!({"message_id":"small","input":[{"n":1}]})).await;
+    assert_eq!((status, &next["position"]), (StatusCode::ACCEPTED, &json!(1)), "the refused message took no position: {next}");
+}

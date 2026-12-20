@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.control-plane-api
-  version: "18"
+  version: "19"
   summary: Durable Workflow control-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the standalone Durable Workflow
@@ -21,6 +21,14 @@ x-durable-workflow-message-streams-contract:
   duplicate_same_envelope: return_existing_position_without_redelivery
   duplicate_different_envelope: message_identity_conflict
   diagnostics_payload_visibility: omitted
+  append_refusals:
+    instance_not_found: { status: 404 }
+    run_not_active: { status: 409 }
+    structural_limit_exceeded:
+      status: 409
+      limits: [pending_signal_count, payload_size]
+      fields: [limit_kind, current_value, configured_limit, message]
+      recorded: rejected_signal_without_position
 x-durable-workflow-object-families:
   - name: control_plane_request_contract
     owner_repo: durable-workflow/server

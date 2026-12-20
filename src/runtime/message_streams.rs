@@ -227,6 +227,13 @@ fn rejection(status: StatusCode, reason: &str, workflow_id: &str, stream: &str, 
     RuntimeError::Protocol { status, response }
 }
 
+/// Why a stream delivery was refused, and the fields its answer adds.
+#[derive(Debug)]
+pub(super) struct DeliveryRefusal {
+    reason: &'static str,
+    fields: Value,
+}
+
 /// The value a stream delivery signal carries: one map in a list.
 fn map(entries: Vec<(&str, crate::codec::Value)>) -> crate::codec::Value {
     crate::codec::Value::Map(entries.into_iter().map(|(key, value)| (key.to_owned(), value)).collect::<BTreeMap<_, _>>())
@@ -372,15 +379,16 @@ where
             Ok(command_id) => {
                 Self::mark_delivered(&mut tx, stream_id, message_id, &run_id, &command_id).await?;
             }
-            Err(reason) => {
+            Err(refused) => {
+                // Server #1979: a refusal answers its own reason, as a signal
+                // refused for the same cause does, not a worker problem.
                 Self::query("DELETE FROM workflow_inbound_stream_items WHERE stream_id=$1 AND message_id=$2")
                     .bind(stream_id).bind(message_id).execute(&mut *tx).await?;
-                Self::query("UPDATE workflow_inbound_streams SET last_position=$1,last_input_outcome='message_stream_not_supported' WHERE id=$2")
-                    .bind(position - 1).bind(stream_id).execute(&mut *tx).await?;
+                Self::query("UPDATE workflow_inbound_streams SET last_position=$1,last_input_outcome=$2 WHERE id=$3")
+                    .bind(position - 1).bind(refused.reason).bind(stream_id).execute(&mut *tx).await?;
                 tx.commit().await?;
                 self.wake.notify_waiters();
-                return Err(rejection(StatusCode::CONFLICT, "message_stream_not_supported", workflow_id, stream, message_id,
-                    json!({"detail":reason,"remediation":"Use a PHP, Python, or Rust worker that advertises the message_streams capability."})));
+                return Err(rejection(StatusCode::CONFLICT, refused.reason, workflow_id, stream, message_id, refused.fields));
             }
         }
         tx.summary_changed(&run_id);
@@ -635,13 +643,13 @@ where
         context: &Value,
         codec: Arc<Semaphore>,
         limits: super::memo_limits::StructuralLimits,
-    ) -> Result<std::result::Result<String, &'static str>> {
+    ) -> Result<std::result::Result<String, DeliveryRefusal>> {
         let instance = Self::query("SELECT current_run_id,last_message_sequence FROM workflow_instances WHERE id=$1")
             .bind(workflow_id).fetch_one(&mut **tx).await?;
         let run_id = DB::string(&instance, "current_run_id")?;
         let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1").bind(&run_id).fetch_one(&mut **tx).await?;
         if !matches!(DB::string(&run, "status")?.as_str(), "pending" | "running" | "waiting") {
-            return Ok(Err("run_not_active"));
+            return Ok(Err(DeliveryRefusal { reason: "run_not_active", fields: json!({}) }));
         }
         let prepared = runtime_arguments(codec.clone(), delivery).await?;
         let command_id = id();
@@ -668,7 +676,7 @@ where
             let arguments = if oversized { super::queries::empty_arguments(codec).await? } else { prepared.arguments.clone() };
             let row_errors = if oversized { errors } else { json!([]) };
             Self::record_rejected_signal(tx, &write, "control_plane", None, "structural_limit_exceeded", &command, &arguments, &row_errors).await?;
-            return Ok(Err("structural_limit_exceeded"));
+            return Ok(Err(DeliveryRefusal { reason: "structural_limit_exceeded", fields: exceeded.answer_fields() }));
         }
         Self::record_accepted_signal(tx, &write, "control_plane", &prepared.command, &prepared.arguments, &DB::string(&run, "queue")?).await?;
         tx.summary_changed(&run_id);
