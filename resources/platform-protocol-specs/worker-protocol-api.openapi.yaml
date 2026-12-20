@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "106"
+  version: "107"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -162,6 +162,18 @@ x-durable-workflow-carried-poll-answer:
   transport_age: charge_original_completion_request_before_reuse_never_restamp_on_receipt_or_cache_read
   recovery: same_original_poll_request_id_if_completion_answer_or_embedded_answer_is_unavailable
   retained_legacy_key: recover_known_original_keys_or_decline_new_normalized_claim_until_predecessor_drain
+x-durable-workflow-signal-received-late-sequence:
+  contract: docs/contracts/signal-received-late-sequence.md
+  event_type: SignalReceived
+  member: payload.workflow_sequence
+  recorded_event: never_changes
+  run_history_and_export: as_recorded_without_the_member
+  worker_history: adds_the_member_once_the_view_holds_the_signal_application
+  surfaces: [workflow_task_poll, workflow_task_history_page, tracked_turn_history_page, continuation_tail, activity_workflow_continuation_history, query_task_history, update_validation_task_history]
+  value: workflow_sequence_of_the_applying_signal_applied_or_condition_wait_satisfied_event
+  once_present: never_changes
+  only_difference_from_recorded: true
+  cached_comparison: an_event_without_the_member_matches_the_same_event_with_it
 x-durable-workflow-server-capabilities-digest:
   contract: docs/contracts/server-capabilities-digest.md
   since_server: "3.17.0"
