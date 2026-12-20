@@ -2,7 +2,7 @@ asyncapi: 2.6.0
 id: durable-workflow.v2.worker-protocol-stream
 info:
   title: Durable Workflow worker-protocol long-poll stream semantics
-  version: "15"
+  version: "16"
   description: >
     Normative AsyncAPI description of the public worker-protocol stream
     semantics. Durable uses HTTP long-poll request/response rather than a
@@ -53,6 +53,16 @@ x-durable-workflow-cooperative-cancellation-contract:
     expiry_or_termination: revoke_remaining_authority
     external_effects: at_least_once_with_application_idempotency_or_reconciliation
   terminal_cancel_and_terminate: unchanged
+x-durable-workflow-server-capabilities-digest:
+  contract: docs/contracts/server-capabilities-digest.md
+  since_server: "3.17.0"
+  request_header: X-Durable-Workflow-Server-Capabilities-Digest
+  request_values: [none, held_digest]
+  replaced_slots: [server_capabilities, activity_poll.answer.server_capabilities, workflow_poll.answer.server_capabilities]
+  on_match: each_copy_of_current_capabilities_replaced_by_digest_string
+  on_miss: each_copy_sent_in_full_with_digest_member
+  without_header: full_capabilities_objects_unchanged
+  normative_source: worker-protocol-api.openapi.yaml#/x-durable-workflow-server-capabilities-digest
 x-durable-workflow-message-streams-contract:
   discovery_path: /cluster/info#/message_streams_contract
   minimum_protocol_version: "1.15"
@@ -228,8 +238,21 @@ components:
           type: string
           const: "1.20"
         server_capabilities:
-          type: object
-          additionalProperties: true
+          description: >-
+            The full capabilities object. A worker that opts in with
+            X-Durable-Workflow-Server-Capabilities-Digest receives the digest
+            string instead when it holds that digest, or the object with a
+            digest member when it does not. See
+            x-durable-workflow-server-capabilities-digest.
+          oneOf:
+            - type: object
+              additionalProperties: true
+            - { $ref: "#/components/schemas/ServerCapabilitiesDigest" }
+    ServerCapabilitiesDigest:
+      type: string
+      pattern: "^sha256:[0-9a-f]{64}$"
+      description: >-
+        sha256: and the lowercase hex SHA-256 of the capabilities' compact JSON.
     TaskLeased:
       allOf:
         - $ref: "#/components/schemas/ProtocolEnvelope"
