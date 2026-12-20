@@ -356,7 +356,7 @@
         "version": {"type": "string", "pattern": "^[1-9][0-9]*\\.(0|[1-9][0-9]*)$", "description": "The worker protocol version the server advertises, as MAJOR.MINOR."},
         "server_capabilities": {
           "type": "object",
-          "description": "Worker-plane capability map, the same object worker registration returns. Members are added as the worker protocol grows; the members below are pinned here.",
+          "description": "The full worker-plane capability map: every member a worker can use or negotiate on this server, including those a registration answer carries only for a worker that negotiates them, such as workflow task turns at protocol 1.24. It is a superset of answer_capabilities, and a registration answer can differ from both. Members are added as the worker protocol grows; the members below are pinned here.",
           "additionalProperties": true,
           "properties": {
             "worker_session_verbs": {
@@ -385,6 +385,16 @@
               }
             }
           }
+        },
+        "answer_capabilities": {
+          "type": "object",
+          "description": "The capabilities object every worker-plane answer except a registration answer carries as server_capabilities, a carried poll's answer included. It is the same for every worker, whatever its protocol version or registration, and changes only with the server's configuration. A digest string in an opted-in worker answer names this object (X-Durable-Workflow-Server-Capabilities-Digest). A worker that cannot resolve a digest string reads this member; on a server that does not send it, the worker reads server_capabilities.",
+          "additionalProperties": true
+        },
+        "answer_capabilities_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "The digest of answer_capabilities: sha256: and the lowercase hex SHA-256 of its compact JSON. An opted-in worker holding this digest receives it in place of each copy of answer_capabilities."
         },
         "negotiation": {
           "type": "object",

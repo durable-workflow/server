@@ -36,6 +36,27 @@ The digest is `sha256:` followed by the lowercase hex SHA-256 of the
 capabilities' compact JSON. A `server_capabilities` value that differs from the
 current capabilities is never replaced.
 
+## Which object a digest names
+
+A digest names the **answer capabilities**: the object every worker-plane
+answer carries as `server_capabilities`, a carried poll's `answer` included,
+except a registration answer (#2017). It is the same for every worker,
+whatever protocol version the worker sends or negotiated at registration, and
+it changes only with the server's configuration: the external payload
+transport and the advertised response projections.
+
+Three objects are in play, and they differ on purpose:
+
+| Object | Where | What it holds |
+| --- | --- | --- |
+| Answer capabilities | `server_capabilities` on polls, completions, heartbeats, sessions and the other worker answers; `worker_protocol.answer_capabilities` in `GET /api/cluster/info` | The base worker capabilities and the advertised response projections. A digest string names this object. |
+| Registration answer | `server_capabilities` on `POST /api/worker/register` | The base capabilities plus what that registration negotiated, for example workflow task turns at protocol 1.24, the task delivery descriptor, grouped condition waits or the failure cause chain bounds. It can differ from the answer capabilities and is never replaced by a digest. |
+| Full set | `worker_protocol.server_capabilities` in `GET /api/cluster/info` | Every member a worker can use or negotiate on this server: the answer capabilities plus every negotiable member that is switched on. A worker reads it to decide what to offer at registration. |
+
+`GET /api/cluster/info` also publishes `worker_protocol.answer_capabilities_digest`,
+the digest of the answer capabilities, so a worker can check that the object it
+read is the one a digest string names.
+
 ## Resolving a digest string: per request
 
 The server replaces copies only with the digest **that request sent**. A digest
@@ -76,11 +97,16 @@ resolve:
 1. **Keeps and processes that answer as received.** Everything in it except the
    capabilities object is valid: the outcome, receipts, and any carried task.
 2. **Reads the capabilities separately** with a read-only call,
-   `GET /api/cluster/info`, whose `worker_protocol.server_capabilities` is the
-   same object. It uses that object in place of the digest string in this
-   answer.
+   `GET /api/cluster/info`, and takes `worker_protocol.answer_capabilities`,
+   the object the digest names. It uses that object in place of the digest
+   string in this answer. `worker_protocol.server_capabilities` is the full
+   set, a superset, so a worker must not use it in place of a digest string
+   on a server that sends `answer_capabilities`. A server before Native 3.72.0
+   doesn't send `answer_capabilities`; against one, the worker uses
+   `server_capabilities`.
 3. **Forgets its held digest**, so its next request sends `none` and learns a
-   tagged copy again.
+   tagged copy again. Alternatively, when `answer_capabilities_digest` equals
+   the digest it could not resolve, it may hold that pair for later requests.
 
 Only a task poll, which is safe to repeat, may instead be sent again without
 the header to get the full object.
@@ -122,7 +148,11 @@ place a handler puts one. A worker never receives a slot.
 The OpenAPI document (`worker-protocol-api.openapi.yaml`, version 99 and later)
 describes the header as `ServerCapabilitiesDigestHeader`, a digest string as
 `ServerCapabilitiesDigest`, and the opt-in as
-`x-durable-workflow-server-capabilities-digest`.
+`x-durable-workflow-server-capabilities-digest`. From version 108 the extension
+names the object a digest names and the fallback read
+(`named_object`, `fallback_read`, `fallback_digest`). The cluster-info envelope
+schema describes `worker_protocol.answer_capabilities` and
+`answer_capabilities_digest`.
 
 ## Why the opt-in stays
 

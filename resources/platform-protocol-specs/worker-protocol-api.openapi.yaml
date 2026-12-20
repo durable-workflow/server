@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "107"
+  version: "108"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -189,7 +189,15 @@ x-durable-workflow-server-capabilities-digest:
   other_values: never_replaced
   without_header: full_capabilities_objects_unchanged
   resolve_digest_against: pair_captured_when_the_request_was_sent
-  unresolvable_digest: keep_answer_read_cluster_info_forget_held_digest_only_task_polls_may_be_resent
+  named_object: the_answer_capabilities_every_worker_answer_carries_except_a_registration_answer
+  named_object_varies_with: server_configuration_only_never_the_worker_protocol_version_or_registration
+  registration_answer: negotiated_per_registration_may_differ_and_is_never_replaced
+  unresolvable_digest: keep_answer_read_cluster_info_answer_capabilities_forget_held_digest_only_task_polls_may_be_resent
+  fallback_read: /cluster/info#/worker_protocol/answer_capabilities
+  fallback_digest: /cluster/info#/worker_protocol/answer_capabilities_digest
+  fallback_without_answer_capabilities: /cluster/info#/worker_protocol/server_capabilities
+  discovery_object: /cluster/info#/worker_protocol/server_capabilities
+  discovery_object_is: full_set_a_worker_can_negotiate_superset_of_answer_capabilities
 x-durable-workflow-cross-kind-poll-wake:
   opt_in_worker_capability: cross_kind_poll_wake
   scope: [namespace, task_queue]
@@ -2461,7 +2469,11 @@ components:
       description: >-
         sha256: and the lowercase hex SHA-256 of the capabilities' compact JSON.
         Sent in place of a server_capabilities object only to a worker that
-        sent this digest in X-Durable-Workflow-Server-Capabilities-Digest.
+        sent this digest in X-Durable-Workflow-Server-Capabilities-Digest. It
+        names the object every worker answer except a registration answer
+        carries, which GET /api/cluster/info publishes as
+        worker_protocol.answer_capabilities, with this digest as
+        worker_protocol.answer_capabilities_digest.
     WorkerServerCapabilitiesOrDigest:
       description: >-
         The full capabilities object. A worker that opts in with

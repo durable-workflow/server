@@ -46,7 +46,7 @@ async fn advertised(app: &Router) -> Value {
     info.json["worker_protocol"]["server_capabilities"].clone()
 }
 
-fn digest_of(capabilities: &Value) -> String {
+pub(crate) fn digest_of(capabilities: &Value) -> String {
     use sha2::Digest;
     let hash = sha2::Sha256::digest(capabilities.to_string().as_bytes());
     format!("sha256:{}", hash.iter().map(|byte| format!("{byte:02x}")).collect::<String>())
@@ -113,6 +113,75 @@ fn copies(answer: &Value) -> Vec<(&'static str, &Value)> {
         }
     }
     copies
+}
+
+/// Server #2017: every worker answer but a registration's carries one
+/// capabilities object, the same for every worker whatever it negotiated.
+/// `GET /api/cluster/info` publishes it and its digest as
+/// `worker_protocol.answer_capabilities` and `answer_capabilities_digest`,
+/// beside `server_capabilities`, the full set a worker can negotiate. A
+/// worker that cannot resolve a digest string reads the object there.
+#[tokio::test]
+async fn cluster_info_publishes_the_object_worker_answers_carry_and_its_digest() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_turn_negotiation();
+    let app = router(runtime.clone());
+    let info = call(&app, "GET", "/api/cluster/info", Value::Null, None).await;
+    assert_eq!(info.status, StatusCode::OK, "{}", info.json);
+    let protocol = &info.json["worker_protocol"];
+    let answer = protocol["answer_capabilities"].clone();
+    let digest = protocol["answer_capabilities_digest"].as_str().unwrap().to_owned();
+    assert_eq!(digest_of(&answer), digest);
+    assert!(answer.get(BLOCK).is_some(), "{answer}");
+    // The full set is a superset: it adds what a registration negotiates,
+    // such as workflow task turns at protocol 1.24.
+    let full = protocol["server_capabilities"].as_object().unwrap();
+    for (key, value) in answer.as_object().unwrap() {
+        assert_eq!(full.get(key), Some(value), "{key}");
+    }
+    assert!(full.contains_key("workflow_task_turns") && answer.get("workflow_task_turns").is_none(), "{answer}");
+
+    // A worker at 1.20 and one that negotiates turns get different
+    // registration answers...
+    let register = |worker: &str, turns: bool| {
+        let mut manifest = json!({
+            "local_activities": {"supported": false, "minimum_protocol_version": "1.18"},
+            "worker_sessions": {"supported": false, "minimum_protocol_version": "1.18"},
+            "sticky_execution": {"supported": false, "minimum_protocol_version": "1.18"},
+        });
+        if turns {
+            manifest["workflow_task_turns"] = json!({"supported": true, "minimum_protocol_version": "1.24"});
+        }
+        json!({"worker_id":worker,"task_queue":"digest-negotiated","runtime":"python",
+            "supported_workflow_types":["echo"],"supported_activity_types":[],"capability_manifest":manifest})
+    };
+    let plain = call(&app, "POST", "/api/worker/register", register("plain", false), Some("none")).await;
+    assert_eq!(plain.status, StatusCode::CREATED, "{}", plain.json);
+    assert!(plain.json["server_capabilities"].get("workflow_task_turns").is_none(), "{}", plain.json);
+    let turns = call(&app, "POST", "/api/worker/register", register("turns", true), Some("none")).await;
+    assert_eq!(turns.status, StatusCode::CREATED, "{}", turns.json);
+    assert_eq!(turns.json["protocol_version"], "1.24", "{}", turns.json);
+    assert!(turns.json["server_capabilities"]["workflow_task_turns"].is_object(), "{}", turns.json);
+
+    // ...but every other answer to either carries the published object: in
+    // full without the header, tagged with its digest for `none`, and as the
+    // digest string once the worker holds it.
+    for worker in ["plain", "turns"] {
+        let poll = json!({"worker_id":worker,"task_queue":"digest-negotiated","timeout_seconds":0});
+        let full = call(&app, "POST", "/api/worker/workflow-tasks/poll", poll.clone(), None).await;
+        assert_eq!(full.json["server_capabilities"], answer, "{worker}");
+        let tagged = call(&app, "POST", "/api/worker/workflow-tasks/poll", poll.clone(), Some("none")).await;
+        assert_eq!(tagged.digest.as_deref(), Some(digest.as_str()), "{worker}");
+        let mut copy = tagged.json["server_capabilities"].clone();
+        assert_eq!(copy.as_object_mut().unwrap().remove("digest"), Some(json!(digest)), "{worker}");
+        assert_eq!(copy, answer, "{worker}");
+        let held = call(&app, "POST", "/api/worker/workflow-tasks/poll", poll.clone(), Some(&digest)).await;
+        assert_eq!(held.json["server_capabilities"], json!(digest), "{worker}");
+        let heartbeat = call(&app, "POST", "/api/worker/heartbeat", json!({"worker_id":worker}), Some(&digest)).await;
+        assert_eq!(heartbeat.json["server_capabilities"], json!(digest), "{worker}: {}", heartbeat.json);
+    }
+    runtime.close().await;
+    database.remove().await;
 }
 
 #[tokio::test]

@@ -85,6 +85,13 @@ impl Advertise {
         capabilities
     }
 
+    /// The digest of [`Self::capabilities`]: the value an opted-in worker
+    /// holds, and the digest a digest string in its answers names. `GET
+    /// /api/cluster/info` publishes it beside the object (#2017).
+    pub(super) fn digest(self) -> String {
+        rendered(self).digest.clone()
+    }
+
     /// What a worker answer's `server_capabilities` holds until this layer
     /// writes it: the slot for [`Self::capabilities`] (#1916).
     pub(super) fn slot(self) -> Value {
