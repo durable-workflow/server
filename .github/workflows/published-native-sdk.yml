@@ -59,10 +59,10 @@ jobs:
         scope: [signals-queries, nexus, migration]
     env:
       # One default artifact tuple for pull-request checks: the native Server
-      # 3.69.0 release index, which runs authored service calls, so the nexus
+      # 3.70.0 release index, which runs authored service calls, so the nexus
       # scope takes its execution checks. Dispatch selects its own native release.
-      DW_SERVER_VERSION: ${{ inputs.server_version || '3.69.0' }}
-      DW_SERVER_IMAGE: ${{ inputs.server_image || 'ghcr.io/durable-workflow/server@sha256:58ebf3f30c8988551e693ea697dca1438426ec0766229c6af43a1a57d0926078' }}
+      DW_SERVER_VERSION: ${{ inputs.server_version || '3.70.0' }}
+      DW_SERVER_IMAGE: ${{ inputs.server_image || 'ghcr.io/durable-workflow/server@sha256:8d137f1c13c295c542f028010ec71ceb912d969828ca25dadda3ff9cd228e124' }}
       DW_PHP_SDK_VERSION: ${{ inputs.php_sdk_version || '3.54.0' }}
       DW_PYTHON_SDK_VERSION: ${{ inputs.python_sdk_version || '2.46.0' }}
       DW_CLI_VERSION: ${{ inputs.cli_version || '2.20.0' }}
