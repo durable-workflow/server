@@ -327,7 +327,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
         with:
           repository: durable-workflow/.github
-          ref: 580650df0b4d679e03ebf6f7be3f0da97ceea6a1  # durable-workflow/.github raw protocol client
+          ref: e5aec4311319117b6fbbc5ef725f9eaa225aa828  # durable-workflow/.github raw protocol client
           path: raw-protocol-client
           persist-credentials: false
 
