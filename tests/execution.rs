@@ -336,6 +336,8 @@ mod command_batches;
 mod child_open_parent_task;
 #[path = "execution/update_routing.rs"]
 mod update_routing;
+#[path = "execution/update_delivery_diagnostics.rs"]
+mod update_delivery_diagnostics;
 #[path = "execution/json_doubles.rs"]
 mod json_doubles;
 #[path = "execution/update_reads.rs"]

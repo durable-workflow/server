@@ -25,6 +25,10 @@ pub(super) enum PreparedUpdate {
 
 pub(super) type UpdateExternalClaim = (crate::external_payload::Reference, String);
 
+/// How long a registration's heartbeat keeps it eligible for an update's
+/// task.
+pub(super) const UPDATE_WORKER_TTL_SECONDS: i64 = 60;
+
 pub(super) fn protected_update_arguments(arguments: &str) -> bool {
     arguments.starts_with(super::external_resolution::STORED_PREFIX)
         || crate::codec::protected_prefix(arguments.as_bytes())
@@ -1408,7 +1412,7 @@ where
         let contracts =
             DB::optional_document_row(worker, "workflow_command_contracts")?.unwrap_or(Value::Null);
         Ok(DB::string(worker, "status")? == "active"
-            && DB::instant(worker, "last_heartbeat_at")? > now() - chrono::Duration::seconds(60)
+            && DB::instant(worker, "last_heartbeat_at")? > now() - chrono::Duration::seconds(UPDATE_WORKER_TTL_SECONDS)
             && DB::document_row(worker, "supported_workflow_types")?
                 .as_array()
                 .is_some_and(|types| types.iter().any(|value| value == workflow_type))

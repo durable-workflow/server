@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.control-plane-api
-  version: "20"
+  version: "21"
   summary: Durable Workflow control-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the standalone Durable Workflow
@@ -41,6 +41,18 @@ x-durable-workflow-schedule-search-attributes:
   fire_validation: against_the_registry_at_fire_time_a_refusal_is_a_failed_fire
   describe_field: search_attributes
   list_query: registered_search_attribute_predicates_match_the_stored_values
+x-durable-workflow-update-delivery-diagnostics:
+  since_server: "3.71.0"
+  operations: [debugWorkflow, debugWorkflowRun]
+  applies_to: ready_pending_workflow_task_that_delivers_an_accepted_update
+  fields: [update_supported_in_fleet, update_fleet_reason, update_fleet_message]
+  fleet: live_registrations_on_the_task_queue_that_serve_the_workflow_type
+  omitted_when: no_live_registration_serves_the_workflow_type
+  reasons:
+    update_capability_missing: no_such_registration_lists_workflow_updates
+    protected_update_capability_missing: protected_update_arguments_and_no_such_registration_accepts_them
+    update_not_declared: no_such_registration_with_the_capabilities_declares_the_update_name
+  finding: { code: no_update_capable_worker, severity: error }
 x-durable-workflow-object-families:
   - name: control_plane_request_contract
     owner_repo: durable-workflow/server
@@ -723,6 +735,12 @@ paths:
     get:
       tags: [workflows]
       operationId: debugWorkflow
+      description: >
+        A ready pending workflow task that delivers an accepted update carries
+        update_supported_in_fleet, and when no live worker on its queue can
+        take it, update_fleet_reason and update_fleet_message, with a
+        no_update_capable_worker finding. See
+        x-durable-workflow-update-delivery-diagnostics.
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/WorkflowIdPath"
@@ -749,6 +767,12 @@ paths:
     get:
       tags: [workflows]
       operationId: debugWorkflowRun
+      description: >
+        A ready pending workflow task that delivers an accepted update carries
+        update_supported_in_fleet, and when no live worker on its queue can
+        take it, update_fleet_reason and update_fleet_message, with a
+        no_update_capable_worker finding. See
+        x-durable-workflow-update-delivery-diagnostics.
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/WorkflowIdPath"
