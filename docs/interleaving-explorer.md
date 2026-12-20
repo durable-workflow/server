@@ -55,6 +55,7 @@ until the run closes or nothing changes.
 | `one-terminal-event` | there is exactly one terminal event, and it comes last (see below for the only events allowed after it) |
 | `status-matches-history`, `expected-outcome` | the run's status agrees with its terminal event and with what the script decided |
 | `resume-context` | a leased task carries every resume field, and the source it names is something that woke it |
+| `query-answers`, `query-clock` | a query returns what the worker answered, and the query task's `server_time` is the Server's simulated clock (Server #1989) |
 | `idempotent-retry` | repeating a request with the same identity returns the same outcome and adds no history |
 | `turn-accepted` | the Server accepts a turn the script built from the task's own history |
 | `published-spec` | every request and response validates against the published specs |
@@ -83,9 +84,7 @@ allow these, and nothing else:
 - **Queries.** A query waits behind a leased workflow task, and a ready
   workflow task holds it until a worker takes that turn
   (`src/runtime/queries.rs`). The explorer's worker finishes those turns
-  before it takes the query. Query-task authority reads the wall clock rather
-  than the simulated one (`src/runtime/query_authority.rs`, Server #1989).
-  For that reason the explorer sends no query once the clock has moved.
+  before it takes the query, including after the clock has moved.
 - **A task per wake.** An activity's outcome records a workflow task even
   when one is already ready. Only parallel groups coalesce
   (`src/runtime/selections.rs`). A task that stayed ready while another

@@ -111,7 +111,7 @@ fn poll_result(task: Option<Value>, status: &str) -> Value {
 }
 
 fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+    super::query_authority::now().timestamp()
 }
 /// An open set's ids: unique canonical ULIDs, at most `MAX_ENTRIES`, and
 /// none from a row that names another namespace.
