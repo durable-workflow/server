@@ -21,6 +21,9 @@
 //!   instead of failing, for triage.
 //! - When the whole `execution` binary runs (no test filter), the process
 //!   fails at exit if an allowance matched nothing, so the list only shrinks.
+//!   A binary that includes this module sets `AUDIT_SCHEMA_ALLOWANCES` at its
+//!   root: the `interleavings` explorer sets it to `false`, since it reaches
+//!   only some of the routes the allowances name.
 
 use super::*;
 use axum::{
@@ -922,7 +925,7 @@ fn whole_run() -> bool {
 }
 
 fn unused_allowances_fail_a_whole_run() {
-    if !whole_run() || std::env::var_os("DW_TEST_SCHEMA_REPORT").is_some() {
+    if !AUDIT_SCHEMA_ALLOWANCES || !whole_run() || std::env::var_os("DW_TEST_SCHEMA_REPORT").is_some() {
         return;
     }
     let used = used().lock().unwrap_or_else(|poisoned| poisoned.into_inner());

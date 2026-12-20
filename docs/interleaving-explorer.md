@@ -1,0 +1,164 @@
+# Interleaving explorer
+
+The interleaving explorer (`tests/interleavings.rs`) drives an in-process
+Native Server through many orderings of worker steps, external events and
+clock moves. After every step, and again once the run is quiet, it checks
+protocol invariants. It reproduces Server #1946, #1947, #1968 and #1969 from
+scratch, without a new SDK to stumble on them (durable-workflow/.github#823,
+item 3).
+
+## How an execution runs
+
+Each execution opens a fresh Server: a copied, already migrated SQLite file,
+or a new PostgreSQL or MySQL database when `DW_EXECUTION_POSTGRES_URL` or
+`DW_EXECUTION_MYSQL_URL` is set. Every exchange passes through the
+published-spec checker from `tests/execution/published_schemas.rs`. Time moves
+only through the debug simulation clock (`runtime::simulation`) followed by
+`Runtime::simulation_maintenance_tick()`. The explorer's worker heartbeats
+whenever the clock moves, as a live worker does every ten seconds.
+
+A scenario (`tests/interleavings/scenarios.rs`) names:
+
+- a workflow type and its activity types;
+- one or more command-contract declarations for the worker's registration;
+- external events: start, signal, update, query, cancel and terminate;
+- a script that decides each workflow turn from the task's history;
+- each activity's rules: failures, timeout and whether it heartbeats for
+  cancellation.
+
+The explorer interleaves these steps:
+
+| Step | What it does |
+| --- | --- |
+| `register[<shape>]` | registers the worker with one declaration |
+| `<event>` | sends one external event, such as `signal:stop=now` |
+| `poll-workflow`, `turn-step` | leases a workflow task; sends the script's next call or completion |
+| `expire-lease` | moves the clock past the held lease |
+| `poll-activity`, `complete-activity`, `fail-activity` | the activity worker's steps |
+| `heartbeat`, `acknowledge-cancellation`, `activity-timeout` | |
+| `advance-clock` | moves the clock to the next timer or scheduled retry |
+
+After its explicit steps, every execution drains. It sends the events not yet
+sent. The worker then takes every task it can without moving the clock. Then
+the clock moves to the next timer, deadline or retry, and the cycle repeats
+until the run closes or nothing changes.
+
+## Invariants
+
+| Invariant | Holds when |
+| --- | --- |
+| `liveness` | a waiting run always has a workflow task, activity, timer or scheduled retry that can wake it |
+| `signal-delivered` | an accepted signal that the bound contract declares has a task to deliver it, once the worker has drained |
+| `update-closes` | every accepted update completes or fails |
+| `admission` | an open, bound run accepts a signal or update that its contract declares |
+| `history-sequence`, `history-append-only` | history has no gaps and is never rewritten |
+| `one-terminal-event` | there is exactly one terminal event, and it comes last (see below for the only events allowed after it) |
+| `status-matches-history`, `expected-outcome` | the run's status agrees with its terminal event and with what the script decided |
+| `resume-context` | a leased task carries every resume field, and the source it names is something that woke it |
+| `idempotent-retry` | repeating a request with the same identity returns the same outcome and adds no history |
+| `turn-accepted` | the Server accepts a turn the script built from the task's own history |
+| `published-spec` | every request and response validates against the published specs |
+| `server-error` | there is no 5xx response and no failed maintenance tick |
+
+Some answers look like breaches but are documented behaviour. The invariants
+allow these, and nothing else:
+
+- **Events after the terminal event.** Closing a run resolves its accepted
+  updates in the same transaction. It records a failed `UpdateCompleted` that
+  names the terminal reason, then `MessageCursorAdvanced`
+  (`tests/execution/terminal_updates.rs`). An update sent to a closed run
+  records `UpdateRejected` (`tests/execution/rejected_updates.rs`).
+- **Repeating an activity result.** A repeated activity result gets the
+  stale-attempt receipt: 409 with `recorded: false` and
+  `reason: stale_attempt` (`tests/execution/activity_result_repeats.rs`).
+- **Repeating an update.** A repeated update returns the same `update_id` and
+  `command_id`. Its status moves with the update: 202 while it is accepted,
+  200 once it has completed, 422 once it has failed.
+- **Repeating cancel or terminate.** These requests carry no idempotency key.
+  A repeat finds the run closed and gets 409 `rejected_not_active`, with no
+  new history.
+- **Refusals marked `retryable: true`.** A refusal such as `contract_pending`
+  records nothing. The explorer sends the request again, as a caller would,
+  and expects no receipt for the refusal.
+- **Queries.** A query waits behind a leased workflow task, and a ready
+  workflow task holds it until a worker takes that turn
+  (`src/runtime/queries.rs`). The explorer's worker finishes those turns
+  before it takes the query. Query-task authority reads the wall clock rather
+  than the simulated one (`src/runtime/query_authority.rs`, Server #1989).
+  For that reason the explorer sends no query once the clock has moved.
+- **A task per wake.** An activity's outcome records a workflow task even
+  when one is already ready. Only parallel groups coalesce
+  (`src/runtime/selections.rs`). A task that stayed ready while another
+  turn ran may therefore name a wake that turn already consumed. The
+  resume-context check accepts that wake, provided the history records it.
+
+## Exploration
+
+- **Breadth-first search.** The search runs over step prefixes, with
+  stateless re-execution and state hashing. The fingerprint covers the event
+  types in history, the run status, the pending tasks, the worker's held
+  task and activity, and which events have been sent. Each new state is
+  drained once. A state already seen is pruned, together with everything
+  under it.
+- **Seeded random walks.** Walks use SplitMix64, so the same seed gives the
+  same walk. Each walk ends with a drain.
+- **Shrinking.** For each broken invariant, the explorer deletes chunks of
+  steps and then single steps. It replays each candidate, skipping steps that
+  are no longer enabled, and keeps the shortest one that breaks the same
+  invariant.
+
+Each finding prints the scenario, the invariant, the search depth or walk
+seed, the shrunk steps, the ordering it was first found as, a replay command,
+the run's liveness and pending tasks, the tail of its history and the last
+exchanges:
+
+```
+DW_EXPLORER_REPLAY='scope-cancel:register[s],start,poll-workflow,turn-step,turn-step,poll-activity' \
+  cargo test --test interleavings replay -- --nocapture
+```
+
+`replay` prints every exchange of that ordering.
+
+## Tiers and settings
+
+- **Fast tier.** `cargo test --test interleavings` runs every scenario at its
+  fast budget, on SQLite. It is part of `cargo test --all-targets` in the
+  `native-tests` job.
+- **Deep tier.** `DW_EXPLORER_TIER=deep` raises every budget. The
+  `Interleaving explorer (deep)` workflow runs it nightly, and on dispatch, on
+  SQLite, PostgreSQL and MySQL, with a seed that changes each run. Each
+  execution on a networked backend creates and migrates its own database.
+  That takes about 0.85 s on PostgreSQL and about 10 s on MySQL, against
+  0.19 s on SQLite. For that reason PostgreSQL explores 25% of the SQLite
+  budget and MySQL 5%.
+
+| Setting | Effect |
+| --- | --- |
+| `DW_EXPLORER_SCENARIO` | runs one scenario |
+| `DW_EXPLORER_SEED` | changes the walk seeds |
+| `DW_EXPLORER_STATES`, `DW_EXPLORER_WALKS` | set one budget for every scenario |
+| `DW_EXPLORER_SCALE` | scales every budget, as a percentage |
+| `DW_EXPLORER_SKIP` | turns invariants off by name, to look past a known finding |
+| `DW_EXPLORER_KEEP` | keeps each SQLite database and prints where it is |
+
+## Validation against the bugs it was built for
+
+Each bug was reintroduced on a scratch branch of `main` (798aaf0b0) by
+reverting its fix. Each run used the fast tier on SQLite with the default
+seed. The search found each bug at the fast budget, and so did random walks
+alone (`DW_EXPLORER_STATES=0`, 40 walks).
+
+| Bug | Fix reverted | Scenario | Breadth-first search | Random walk | Invariant | Shrunk reproduction (then drain) |
+| --- | --- | --- | --- | --- | --- | --- |
+| #1946 | #1950 | `scope-cancel` | depth 6 (state 23) | seed `0x9f82b982d064548e`, 12 steps | `liveness` | `register[s],start,poll-workflow,turn-step,turn-step,poll-activity` |
+| #1947 | #1951 (keeping the #1969 fix) | `signal-handler` | depth 1 (state 11) | seed `0x6c66b0986467bcf3`, 3 steps | `signal-delivered` | `start` |
+| #1968 | #1976 | `signal-handler`, `activity-signal` | depth 0 (state 1) | seed `0x6c66b0986467bcf3`, 3 steps | `resume-context` | the first leased task, with no explicit steps |
+| #1969 | #1976, with `DW_EXPLORER_SKIP=resume-context` | `signal-handler` | depth 1 (state 3) | seed `0x6c66b0986467bcf3`, 3 steps | `signal-delivered` | `register[s+u]` (search), `register[s+q]` (walk) |
+
+## Adding a scenario
+
+Add a `Scenario` to `SCENARIOS` with a script that reads only the task's
+history and the answers to its own calls in this turn. A finding that turns
+out to be documented behaviour belongs in the list above, with the test that
+documents it, and the invariant then allows it. Any other finding is a
+Server issue.

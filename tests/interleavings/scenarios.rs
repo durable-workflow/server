@@ -1,0 +1,330 @@
+//! The explored scenarios. Each workflow script decides from the task's
+//! history alone, as an SDK replays it, so any interleaving of the events
+//! leads somewhere it can handle.
+
+use super::*;
+use harness::envelope;
+use model::{ActivityRules, Event, Scenario, Step, Turn};
+use std::sync::LazyLock;
+
+pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
+    vec![
+        Scenario {
+            name: "signal-handler",
+            summary: "a handler-only signal while the run waits on a long timer, over every declaration shape",
+            workflow_type: "explore.handler",
+            activity_types: &[],
+            declarations: declaration_shapes(&["stop"]),
+            events: vec![Event::Start, Event::Signal { name: "stop", value: "now" }],
+            script: signal_handler,
+            activity: |_| ActivityRules::default(),
+            lease_expiry: true,
+            states: (48, 1200),
+            walks: (3, 200),
+        },
+        Scenario {
+            name: "activity-signal",
+            summary: "an activity with one retry, a signal, failures, a timeout and lease expiry",
+            workflow_type: "explore.activity",
+            activity_types: &["act"],
+            declarations: vec![("s".into(), json!({"signals": ["stop"]}))],
+            events: vec![Event::Start, Event::Signal { name: "stop", value: "now" }],
+            script: activity_signal,
+            activity: |_| ActivityRules { failures: 1, timeout: true, cancellable: false },
+            lease_expiry: true,
+            states: (48, 2000),
+            walks: (3, 200),
+        },
+        Scenario {
+            name: "update",
+            summary: "an update before the first turn, while a task is leased or during a pending activity",
+            workflow_type: "explore.update",
+            activity_types: &["act"],
+            declarations: vec![(
+                "u".into(),
+                json!({"updates": ["bump"], "update_validators": [],
+                    "update_contracts": [{"name": "bump", "parameters": [{"name": "n", "type": "int"}]}]}),
+            )],
+            events: vec![Event::Start, Event::Update { name: "bump", value: 2 }],
+            script: update,
+            activity: |_| ActivityRules { failures: 1, timeout: false, cancellable: false },
+            lease_expiry: true,
+            states: (40, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
+            name: "scope-cancel",
+            summary: "a signal cancels a scope whose activity waits for its stop acknowledgement",
+            workflow_type: "explore.scope",
+            activity_types: &["long", "cleanup"],
+            declarations: vec![("s".into(), json!({"signals": ["stop"]}))],
+            events: vec![Event::Start, Event::Signal { name: "stop", value: "now" }],
+            script: scope_cancel,
+            activity: |kind| match kind {
+                "long" => ActivityRules { failures: 0, timeout: true, cancellable: true },
+                _ => ActivityRules::default(),
+            },
+            lease_expiry: true,
+            states: (48, 2500),
+            walks: (3, 200),
+        },
+        Scenario {
+            name: "cancel-terminate",
+            summary: "cancel and terminate while an activity, a timer or a leased task is outstanding",
+            workflow_type: "explore.closing",
+            activity_types: &["act"],
+            declarations: vec![("s".into(), json!({"signals": ["stop"]}))],
+            events: vec![Event::Start, Event::Cancel, Event::Terminate],
+            script: closing,
+            activity: |_| ActivityRules { failures: 0, timeout: true, cancellable: false },
+            lease_expiry: true,
+            states: (40, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
+            name: "timer-signal",
+            summary: "a timer and a signal race to wake a signal wait",
+            workflow_type: "explore.race",
+            activity_types: &[],
+            declarations: vec![("s".into(), json!({"signals": ["stop"]}))],
+            events: vec![Event::Start, Event::Signal { name: "stop", value: "now" }],
+            script: timer_signal,
+            activity: |_| ActivityRules::default(),
+            lease_expiry: true,
+            states: (40, 1000),
+            walks: (3, 200),
+        },
+        Scenario {
+            name: "mixed",
+            summary: "two signals, an update, a query, an activity with retry and a timer at once",
+            workflow_type: "explore.mixed",
+            activity_types: &["act"],
+            declarations: vec![(
+                "s+q+u".into(),
+                json!({"signals": ["note", "stop"], "queries": ["state"], "query_contracts": [{"name": "state", "parameters": []}],
+                    "updates": ["bump"], "update_validators": [],
+                    "update_contracts": [{"name": "bump", "parameters": [{"name": "n", "type": "int"}]}]}),
+            )],
+            events: vec![
+                Event::Start,
+                Event::Signal { name: "note", value: "first" },
+                Event::Update { name: "bump", value: 3 },
+                Event::Query { name: "state" },
+                Event::Signal { name: "stop", value: "now" },
+            ],
+            script: mixed,
+            activity: |_| ActivityRules { failures: 1, timeout: true, cancellable: false },
+            lease_expiry: true,
+            states: (0, 3000),
+            walks: (8, 600),
+        },
+    ]
+});
+
+/// Every shape of a command contract that declares these signals: queries
+/// absent, as names, or as names with contracts; updates absent, as names
+/// (no validators), or as names with contracts.
+fn declaration_shapes(signals: &[&str]) -> Vec<(String, Value)> {
+    let queries = [
+        ("", json!({})),
+        ("+q", json!({"queries": ["state"]})),
+        ("+qc", json!({"queries": ["state"], "query_contracts": [{"name": "state", "parameters": []}]})),
+    ];
+    let updates = [
+        ("", json!({})),
+        ("+u", json!({"updates": ["bump"], "update_validators": []})),
+        (
+            "+uc",
+            json!({"updates": ["bump"], "update_validators": [],
+                "update_contracts": [{"name": "bump", "parameters": [{"name": "n", "type": "int"}]}]}),
+        ),
+    ];
+    let mut shapes = Vec::new();
+    for (query_label, query) in &queries {
+        for (update_label, update) in &updates {
+            let mut contract = json!({"signals": signals});
+            for part in [query, update] {
+                for (key, value) in part.as_object().unwrap() {
+                    contract[key] = value.clone();
+                }
+            }
+            shapes.push((format!("s{query_label}{update_label}"), contract));
+        }
+    }
+    shapes
+}
+
+fn complete_workflow(value: &str) -> Value {
+    json!({"type": "complete_workflow", "result": envelope(Payload::String(value.into()))})
+}
+
+fn schedule(activity_type: &str, extra: Value) -> Value {
+    let mut command = json!({"type": "schedule_activity", "activity_type": activity_type,
+        "arguments": envelope(Payload::Array(vec![]))});
+    for (key, value) in extra.as_object().unwrap() {
+        command[key] = value.clone();
+    }
+    command
+}
+
+/// The terminal outcome event of the activity at `sequence`, if any.
+fn outcome<'a>(turn: &'a Turn, activity_type: &str) -> Option<&'a Value> {
+    turn.history.iter().find(|event| {
+        matches!(event["event_type"].as_str(), Some("ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut" | "ActivityCancelled"))
+            && event["payload"]["activity_type"] == activity_type
+    })
+}
+
+/// A handler-only signal: the run waits on a long timer and completes when
+/// the signal reaches it.
+fn signal_handler(turn: &Turn) -> Step {
+    if let Some(value) = turn.delivered("stop").first() {
+        return Step::Complete(vec![complete_workflow(&format!("stopped:{value}"))]);
+    }
+    if !turn.has("TimerScheduled") {
+        return Step::Complete(vec![json!({"type": "start_timer", "delay_seconds": 3600})]);
+    }
+    Step::Complete(vec![])
+}
+
+/// An activity (two attempts, two-minute start-to-close) and a handler-only
+/// signal; completes once both have happened.
+fn activity_signal(turn: &Turn) -> Step {
+    if !turn.has("ActivityScheduled") {
+        return Step::Complete(vec![schedule(
+            "act",
+            json!({"start_to_close_timeout": 120, "retry_policy": {"max_attempts": 2, "backoff_seconds": [300]}}),
+        )]);
+    }
+    let signalled = turn.delivered("stop");
+    match (outcome(turn, "act"), signalled.first()) {
+        (Some(done), Some(value)) => {
+            Step::Complete(vec![complete_workflow(&format!("{}:{value}", done["event_type"].as_str().unwrap_or("?")))])
+        }
+        _ => Step::Complete(vec![]),
+    }
+}
+
+/// An update applied while an activity runs; completes when the activity
+/// has an outcome and no update is open.
+fn update(turn: &Turn) -> Step {
+    let mut commands = Vec::new();
+    if let Some((id, value)) = turn.update() {
+        commands.push(json!({"type": "complete_update", "update_id": id, "result": envelope(Payload::Long(value + 1))}));
+    }
+    if !turn.has("ActivityScheduled") {
+        commands
+            .push(schedule("act", json!({"start_to_close_timeout": 120, "retry_policy": {"max_attempts": 2, "backoff_seconds": [300]}})));
+    } else if outcome(turn, "act").is_some() && turn.open_updates() == 0 {
+        commands.push(complete_workflow("updated"));
+    }
+    Step::Complete(commands)
+}
+
+/// Opens a scope around a `wait_cancellation_completed` activity and waits
+/// for `stop`; the signal requests the scope's cancellation, the turn
+/// prepares and delivers it at the activity, and once it is delivered a
+/// cleanup activity runs and the run completes.
+fn scope_cancel(turn: &Turn) -> Step {
+    let opened = turn.of("CancellationScopeOpened").next().and_then(|event| event["payload"]["scope_id"].as_str().map(str::to_owned));
+    let scope = opened.or_else(|| turn.calls.iter().find_map(|call| call["scope_id"].as_str().map(str::to_owned)));
+    let Some(scope) = scope else {
+        return Step::Call(
+            "cancellation-scopes/open",
+            json!({"sequence": turn.next_sequence(), "parent_scope_id": "root", "shield_parent": false}),
+        );
+    };
+    let long = turn.of("ActivityScheduled").find(|event| event["payload"]["activity_type"] == "long");
+    let Some(long) = long else {
+        return Step::Complete(vec![
+            schedule(
+                "long",
+                json!({"cancellation_scope_id": scope, "cancellation_policy": "wait_cancellation_completed",
+                    "heartbeat_timeout": 300, "start_to_close_timeout": 900}),
+            ),
+            json!({"type": "open_signal_wait", "signal_name": "stop"}),
+        ]);
+    };
+    let long_sequence = long["payload"]["sequence"].clone();
+    if outcome(turn, "cleanup").is_some() {
+        return Step::Complete(vec![complete_workflow("scope cancelled")]);
+    }
+    let cleanup = turn.of("ActivityScheduled").any(|event| event["payload"]["activity_type"] == "cleanup");
+    if cleanup {
+        return Step::Complete(vec![]);
+    }
+    if turn.delivered("stop").is_empty() {
+        return Step::Complete(vec![]);
+    }
+    let request = turn
+        .history
+        .iter()
+        .find(|event| matches!(event["event_type"].as_str(), Some("ScopeCancellationRequested" | "CancellationScopeRequested")))
+        .and_then(|event| event["payload"]["request_id"].as_str().map(str::to_owned));
+    let Some(request) = request else {
+        return Step::Complete(vec![json!({"type": "request_scope_cancellation", "scope_id": scope, "reason": "stop signal"})]);
+    };
+    let delivered = turn.has("CancellationScopeDelivered") || turn.calls.iter().any(|call| call["delivered"] == true);
+    // The activity finished before the request reached it: there is
+    // nothing to deliver at, and the scope's work is done.
+    let finished = outcome(turn, "long").is_some() || turn.calls.iter().any(|call| call["reason"] == "cancellation_delivery_not_eligible");
+    if delivered || finished {
+        return Step::Complete(vec![schedule("cleanup", json!({"start_to_close_timeout": 300}))]);
+    }
+    let at = json!({"scope_id": scope, "request_id": request, "sequence": long_sequence, "call_kind": "activity"});
+    match turn.calls.len() {
+        0 => Step::Call("cancellation-scopes/prepare", at),
+        1 => Step::Call("cancellation-scopes/deliver", at),
+        // Not delivered yet: the stop acknowledgement wakes the run again.
+        _ => Step::Complete(vec![]),
+    }
+}
+
+/// An activity and a long timer; completes when both have resolved.
+fn closing(turn: &Turn) -> Step {
+    if !turn.has("ActivityScheduled") {
+        return Step::Complete(vec![
+            schedule("act", json!({"start_to_close_timeout": 120})),
+            json!({"type": "start_timer", "delay_seconds": 600}),
+        ]);
+    }
+    if outcome(turn, "act").is_some() && turn.has("TimerFired") {
+        return Step::Complete(vec![complete_workflow("both resolved")]);
+    }
+    Step::Complete(vec![])
+}
+
+/// A signal wait raced by a timer; whichever resolves first completes the run.
+fn timer_signal(turn: &Turn) -> Step {
+    if !turn.has("TimerScheduled") {
+        return Step::Complete(vec![
+            json!({"type": "start_timer", "delay_seconds": 600}),
+            json!({"type": "open_signal_wait", "signal_name": "stop"}),
+        ]);
+    }
+    if let Some(value) = turn.delivered("stop").first() {
+        return Step::Complete(vec![complete_workflow(&format!("signal:{value}"))]);
+    }
+    if turn.has("TimerFired") {
+        return Step::Complete(vec![complete_workflow("timer")]);
+    }
+    Step::Complete(vec![])
+}
+
+/// Everything at once: an activity with retry and a timer, a `note` handler,
+/// updates, and completion once `stop`, the activity and the timer are done
+/// and no update is open.
+fn mixed(turn: &Turn) -> Step {
+    let mut commands = Vec::new();
+    if let Some((id, value)) = turn.update() {
+        commands.push(json!({"type": "complete_update", "update_id": id, "result": envelope(Payload::Long(value * 2))}));
+    }
+    if !turn.has("ActivityScheduled") {
+        commands
+            .push(schedule("act", json!({"start_to_close_timeout": 120, "retry_policy": {"max_attempts": 2, "backoff_seconds": [300]}})));
+        commands.push(json!({"type": "start_timer", "delay_seconds": 900}));
+    } else if !turn.delivered("stop").is_empty() && outcome(turn, "act").is_some() && turn.has("TimerFired") && turn.open_updates() == 0 {
+        commands.push(complete_workflow(&format!("notes:{}", turn.delivered("note").len())));
+    }
+    Step::Complete(commands)
+}
