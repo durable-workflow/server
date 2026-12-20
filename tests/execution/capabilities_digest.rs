@@ -46,7 +46,7 @@ async fn advertised(app: &Router) -> Value {
     info.json["worker_protocol"]["server_capabilities"].clone()
 }
 
-fn digest_of(capabilities: &Value) -> String {
+pub(crate) fn digest_of(capabilities: &Value) -> String {
     use sha2::Digest;
     let hash = sha2::Sha256::digest(capabilities.to_string().as_bytes());
     format!("sha256:{}", hash.iter().map(|byte| format!("{byte:02x}")).collect::<String>())

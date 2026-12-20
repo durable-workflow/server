@@ -107,6 +107,14 @@ async fn avro_json_activity_poll_rolls_back_with_the_same_registration_and_deliv
     let mut advertised = discovery["worker_protocol"].clone();
     advertised["server_capabilities"][CAPABILITY] = json!({"supported":true,"version":1});
     advertised["server_capabilities"][CAPABILITY_V2] = json!({"supported":true,"version":2});
+    // The object worker answers carry gains the projection too, and so its
+    // digest changes (Server #2017).
+    advertised["answer_capabilities"][CAPABILITY] = json!({"supported":true,"version":1});
+    advertised["answer_capabilities"][CAPABILITY_V2] = json!({"supported":true,"version":2});
+    let enabled_digest = &enabled_discovery["worker_protocol"]["answer_capabilities_digest"];
+    assert_eq!(*enabled_digest, json!(super::capabilities_digest::digest_of(&enabled_discovery["worker_protocol"]["answer_capabilities"])));
+    assert_ne!(*enabled_digest, discovery["worker_protocol"]["answer_capabilities_digest"]);
+    advertised["answer_capabilities_digest"] = enabled_digest.clone();
     assert_eq!(enabled_discovery["worker_protocol"], advertised);
     let mut advertised_binary = binary.clone();
     advertised_binary["server_capabilities"][CAPABILITY] = json!({"supported":true,"version":1});
