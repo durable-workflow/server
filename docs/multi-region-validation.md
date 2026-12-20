@@ -104,9 +104,10 @@ single-region contract:
   failover swaps which endpoint is writable, not which environment
   variable each container reads;
 - keep the database private to the deployment in every region;
-- give external payloads a store both regions can read (for example a
-  replicated S3-compatible bucket), or accept that payloads written after the
-  last replicated copy are lost with the failed region.
+- give external payloads a `local`-driver directory both regions can read
+  (for example a replicated shared filesystem mounted at the same path), or
+  accept that payloads written after the last replicated copy are lost with
+  the failed region.
 
 ## Failover Sequence
 

@@ -168,9 +168,10 @@ shared durable state. Every API replica runs its maintenance in process and
 coordinates through the shared database, so multi-node deployments need no
 Redis, queue worker or scheduler process. The database remains authoritative
 for workflow history.
-Namespaces using external payloads in a multi-node deployment should use the
-built-in [S3-compatible shared storage](docs/contracts/external-payload-storage.md#self-hosted-backing-storage)
-instead of node-local files.
+External payloads use the `local` driver, a filesystem directory. In a
+multi-node deployment, mount the same
+[shared directory](docs/contracts/external-payload-storage.md#self-hosted-backing-storage)
+at the same path on every Server process.
 
 ## Capabilities
 

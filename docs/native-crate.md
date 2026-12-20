@@ -662,7 +662,7 @@ supports the local driver. Version-1 activity-result completion uploads require
 the original task/attempt/owner and preserve a bounded allowance without renewing
 the lease. Workflow/query/prepared completion contexts remain refused. Full transport discovery
 stays unadvertised pending real workflow resolution/retention, cleanup/backup,
-restart, all database families and S3 qualification.
+restart and all database families.
 Registered local objects retain their original storage bindings across disabled
 or moved write policies. Preserve all retained roots through backup and recovery;
 see [local policy changes](../docs/contracts/external-payload-storage.md#native-local-storage-policy-changes).

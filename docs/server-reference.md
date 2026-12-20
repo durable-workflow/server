@@ -174,9 +174,9 @@ Persistence and backups:
   Back it up with `mysql_data`; a recovery point needs both.
 - Keep a copy of the exact env file and image reference with each backup so a
   restore uses the same auth, database, and image contract.
-- External payload bytes stored outside the server (S3) are outside these
-  volumes. Copy and verify the referenced objects as part of the same recovery
-  point.
+- A namespace whose policy points `config.uri` at a directory outside
+  `server_storage`, such as a shared mount, keeps its objects outside these
+  volumes. Copy and verify that directory as part of the same recovery point.
 
 Back up with the Server stopped, as the native logical-backup procedure
 requires. Include stored routines (`--routines` carries the checkpoint catalog
@@ -1511,16 +1511,15 @@ workflow runs.
 - `POST /api/storage/test` — Round-trip diagnostic for the selected namespace storage policy
 
 The storage diagnostic writes, reads, verifies, and deletes small and large test
-payloads through the namespace's configured policy. It supports `local` and
-the built-in S3-compatible disk as well as configured-disk `gcs`, `azure`, and
-`custom` policies. It returns `storage_driver_unavailable` with a non-secret
-`configuration_error` when the selected disk is incomplete or unavailable.
-Configure every Server process with the same `DW_EXTERNAL_PAYLOAD_S3_*`
-environment and follow the
+payloads through the namespace's configured policy. The Server stores
+external payloads only with the `local` driver. The diagnostic answers
+`storage_driver_unavailable` when the request names a driver other than the
+namespace's, or when the namespace's policy names a driver other than `local`.
+See the
 [external-payload backing-storage setup](contracts/external-payload-storage.md#self-hosted-backing-storage)
-before enabling an S3 namespace policy.
+for the directory a multi-node deployment shares.
 
-On the native Rust server (local driver), storage failures are classified
+Storage failures on the `local` driver are classified
 ([#589](https://github.com/durable-workflow/server/issues/589)). Each reason
 below is returned on the payload transport upload and fetch, on workflow
 start, on worker task completion, and by the storage diagnostic. None of them
