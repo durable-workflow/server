@@ -11,11 +11,15 @@ on:
     paths:
       - .github/workflows/formal.yml
       - formal/**
+      - scripts/perf/soak_chaos.py
+      - tests/Unit/Support/soak_chaos_test.py
   push:
     branches: [main]
     paths:
       - .github/workflows/formal.yml
       - formal/**
+      - scripts/perf/soak_chaos.py
+      - tests/Unit/Support/soak_chaos_test.py
   merge_group:
   workflow_dispatch:
 
@@ -84,7 +88,7 @@ jobs:
           diff -u vectors/compensation-v1.json .lake/compensation-v1.json
       - name: Verify Lean trace_check accepts valid traces and rejects tampered traces
         run: |
-          lake exe trace_check traces/soak-sample.trace
+          lake exe trace_check --require-all-models traces/soak-sample.trace
           if printf 'run\tbad/run-1\t0\nevent\t1\tWorkflowStarted\nevent\t3\tWorkflowCompleted\n' | lake exe trace_check -; then
             echo "::error::trace_check accepted a non-contiguous history trace"
             exit 1
@@ -93,5 +97,14 @@ jobs:
             echo "::error::trace_check accepted an event after a terminal event"
             exit 1
           fi
+          if printf 'receipt_run\tbad-inst\nreceipt_op\tsignal\tk1\tgo\t-\taccepted\t1\nreceipt_op\tsignal\tk1\tgo\t-\taccepted\t2\n' | lake exe trace_check -; then
+            echo "::error::trace_check accepted a conflicting keyed receipt"
+            exit 1
+          fi
+          if printf 'lease_run\tactivity\t0\nlease_op\tregister\t0\tregistered\nlease_op\tpoll\t0\t0\tdelivered\nlease_op\tcomplete\t0\t1\t1\taccepted\nlease_op\tcomplete\t0\t1\t1\taccepted\n' | lake exe trace_check -; then
+            echo "::error::trace_check accepted a duplicate task completion"
+            exit 1
+          fi
+          (cd .. && python3 -m unittest tests/Unit/Support/soak_chaos_test.py)
       - name: Run spec and vector mutation checks
         run: python3 scripts/check_mutations.py

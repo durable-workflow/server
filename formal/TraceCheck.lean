@@ -15,7 +15,7 @@ Line format (tab-separated, `#` comments and empty lines ignored):
   run\t<run_id>\t<allow_abandoned_post_cancel:0|1>
   event\t<seq>\t<event_type>[\t<attempt_id>]
   receipt_run\t<instance_id>
-  receipt_op\t<signal|update>\t<key|->\t<name>\t<target_run|->\t<expect>
+  receipt_op\t<signal|update>\t<key|->\t<name>\t<target_run|->\t<expect>[\t<arg_int>]
   receipt_close
   receipt_continue
   lease_run\t<workflow|activity>\t<abandon:0|1>
@@ -40,6 +40,15 @@ def isActivitySettlementType (eventType : String) : Bool :=
   eventType == "ActivityTimedOut" ||
   eventType == "ActivityCancelled"
 
+/-- Server #971: an abandon-policy activity may still start, heartbeat, retry,
+or settle after cooperative `WorkflowCancelled`, while workflow/timer/signal/update
+events remain forbidden after terminal closure. -/
+def isAbandonedPostCancelEventType (eventType : String) : Bool :=
+  isActivitySettlementType eventType ||
+  eventType == "ActivityStarted" ||
+  eventType == "ActivityHeartbeatRecorded" ||
+  eventType == "ActivityRetryScheduled"
+
 structure HistoryRunState where
   runId : String
   allowAbandonedPostCancel : Bool
@@ -58,6 +67,11 @@ structure CheckerState where
 
 def parseNatField (lineNo : Nat) (label raw : String) : Except String Nat :=
   match raw.toNat? with
+  | some n => .ok n
+  | none => .error s!"line {lineNo}: invalid {label} '{raw}'"
+
+def parseIntField (lineNo : Nat) (label raw : String) : Except String Int :=
+  match raw.toInt? with
   | some n => .ok n
   | none => .error s!"line {lineNo}: invalid {label} '{raw}'"
 
@@ -89,7 +103,7 @@ def processHistoryEvent (st : CheckerState) (lineNo : Nat) (seq : Nat) (eventTyp
     | some prev =>
       if terminal then
         throw s!"line {lineNo} ({run.runId}): duplicate terminal event '{eventType}' after '{prev}'"
-      else if prev == "WorkflowCancelled" && run.allowAbandonedPostCancel && isActivitySettlementType eventType then
+      else if prev == "WorkflowCancelled" && run.allowAbandonedPostCancel && isAbandonedPostCancelEventType eventType then
         pure (some prev)
       else
         throw s!"line {lineNo} ({run.runId}): event '{eventType}' at seq {seq} after terminal '{prev}'"
@@ -108,6 +122,26 @@ def processHistoryEvent (st : CheckerState) (lineNo : Nat) (seq : Nat) (eventTyp
     settledAttempts := nextSettled
   }
   pure { st with historyRun := some run', eventsChecked := st.eventsChecked + 1 }
+
+def processReceiptOp (st : CheckerState) (lineNo : Nat) (kindStr keyStr name targetStr expected : String)
+    (argOpt : Option Int) : Except String CheckerState := do
+  let some (instId, rs) := st.receiptState
+    | throw s!"line {lineNo}: 'receipt_op' outside of any 'receipt_run'"
+  let kind ← match kindStr with
+    | "signal" => pure Receipts.Kind.signal
+    | "update" => pure Receipts.Kind.update
+    | other => throw s!"line {lineNo} ({instId}): unknown receipt kind '{other}'"
+  let key := if keyStr == "-" || keyStr.isEmpty then none else some keyStr
+  let target ← if targetStr == "-" || targetStr.isEmpty then pure none
+    else some <$> parseNatField lineNo "target_run" targetStr
+  let args : List Int := match argOpt with
+    | some v => [v]
+    | none => []
+  let (rs', out) := Receipts.step rs (.command kind key ⟨name, args, target⟩)
+  let actual := receiptOutcomeClass out
+  if actual != expected then
+    throw s!"line {lineNo} ({instId}): Receipts.step predicted '{actual}', trace observed '{expected}'"
+  pure { st with receiptState := some (instId, rs'), receiptOpsChecked := st.receiptOpsChecked + 1 }
 
 def processLine (st : CheckerState) (lineNo : Nat) (raw : String) : Except String CheckerState := do
   let line := raw.trimAscii.toString
@@ -131,20 +165,11 @@ def processLine (st : CheckerState) (lineNo : Nat) (raw : String) : Except Strin
   | ["receipt_run", instanceId] =>
     pure { st with receiptState := some (instanceId, Receipts.initial) }
   | ["receipt_op", kindStr, keyStr, name, targetStr, expected] =>
-    let some (instId, rs) := st.receiptState
-      | throw s!"line {lineNo}: 'receipt_op' outside of any 'receipt_run'"
-    let kind ← match kindStr with
-      | "signal" => pure Receipts.Kind.signal
-      | "update" => pure Receipts.Kind.update
-      | other => throw s!"line {lineNo} ({instId}): unknown receipt kind '{other}'"
-    let key := if keyStr == "-" || keyStr.isEmpty then none else some keyStr
-    let target ← if targetStr == "-" || targetStr.isEmpty then pure none
-      else some <$> parseNatField lineNo "target_run" targetStr
-    let (rs', out) := Receipts.step rs (.command kind key ⟨name, [], target⟩)
-    let actual := receiptOutcomeClass out
-    if actual != expected then
-      throw s!"line {lineNo} ({instId}): Receipts.step predicted '{actual}', trace observed '{expected}'"
-    pure { st with receiptState := some (instId, rs'), receiptOpsChecked := st.receiptOpsChecked + 1 }
+    processReceiptOp st lineNo kindStr keyStr name targetStr expected none
+  | ["receipt_op", kindStr, keyStr, name, targetStr, expected, argStr] =>
+    let argOpt ← if argStr == "-" || argStr.isEmpty then pure none
+      else some <$> parseIntField lineNo "arg_int" argStr
+    processReceiptOp st lineNo kindStr keyStr name targetStr expected argOpt
   | ["receipt_close"] =>
     let some (instId, rs) := st.receiptState
       | throw s!"line {lineNo}: 'receipt_close' outside of any 'receipt_run'"
@@ -243,16 +268,23 @@ def checkTrace (content : String) : Except String CheckerState := do
 end TraceCheck
 
 def main (args : List String) : IO UInt32 := do
-  match args with
-  | [path] =>
+  let (requireAll, pathOpt) := match args with
+    | ["--require-all-models", path] => (true, some path)
+    | [path] => (false, some path)
+    | _ => (false, none)
+  match pathOpt with
+  | some path =>
     let content ← if path == "-" then (← IO.getStdin).readToEnd else IO.FS.readFile path
     match TraceCheck.checkTrace content with
     | .ok st =>
+      if requireAll && (st.runsChecked == 0 || st.eventsChecked == 0 || st.receiptOpsChecked == 0 || st.leaseOpsChecked == 0) then
+        IO.eprintln s!"trace_check failed: expected non-zero coverage across all models (runs={st.runsChecked}, events={st.eventsChecked}, receipt_ops={st.receiptOpsChecked}, lease_ops={st.leaseOpsChecked})"
+        return 1
       IO.println s!"trace_check ok: {st.runsChecked} runs, {st.eventsChecked} events, {st.receiptOpsChecked} receipt ops, {st.leaseOpsChecked} lease ops"
       return 0
     | .error err =>
       IO.eprintln s!"trace_check failed: {err}"
       return 1
-  | _ =>
-    IO.eprintln "usage: trace_check <trace-file|->"
+  | none =>
+    IO.eprintln "usage: trace_check [--require-all-models] <trace-file|->"
     return 2

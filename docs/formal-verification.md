@@ -336,9 +336,11 @@ The generator refuses to print a vector the model disagrees with.
 
   An executable trace checker (`formal/TraceCheck.lean`, built as
   `lake exe trace_check`) replays transition logs emitted by
-  `scripts/perf/soak_chaos.py --trace-name` directly against the compiled
-  Lean invariants and step functions in `.github/workflows/soak-chaos.yml`
-  and `.github/workflows/formal.yml`.
+  `scripts/perf/soak_chaos.py --trace-name`—covering audited run histories
+  (`run`/`event`), keyed signal and update receipt probes (`Receipts.step`),
+  and workflow/activity lease lifecycles (`Lease.step`)—directly against the
+  compiled Lean invariants and step functions in `.github/workflows/soak-chaos.yml`
+  (with `--require-all-models`) and `.github/workflows/formal.yml`.
 
   The lease vectors compare outcome classes, not the Server's reason codes.
   The vectors have twice caught the model drifting from the Server:

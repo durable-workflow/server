@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -221,6 +222,116 @@ class MultiReplicaAndUpdateAuditTests(unittest.TestCase):
                 "event\t3\tWorkflowCompleted",
             ],
         )
+
+    def test_trace_recorder_emits_history_receipts_and_leases_and_passes_lean_checker(self) -> None:
+        rec = SOAK.SoakTraceRecorder()
+        rec.record_run_history(
+            "wf-soak-1",
+            "run-1",
+            [
+                {"sequence": 1, "event_type": "WorkflowStarted", "payload": {}},
+                {"sequence": 2, "event_type": "ActivityCompleted", "payload": {"activity_attempt_id": "att-1"}},
+                {"sequence": 3, "event_type": "WorkflowCompleted", "payload": {}},
+            ],
+        )
+        # Keyed signal & update: accept -> retained duplicate -> conflict -> close.
+        rec.record_receipt("wf-soak-1", "signal", "k-sig", "go", 1, 202, {"command_id": "cmd-1"})
+        rec.record_receipt("wf-soak-1", "signal", "k-sig", "go", 1, 202, {"command_id": "cmd-1"})
+        rec.record_receipt("wf-soak-1", "signal", "k-sig", "go", 2, 409, {"reason": "request_id_conflict"})
+        rec.record_receipt("wf-soak-1", "update", "k-upd", "bump", 1, 202, {"update_id": "upd-1"})
+        rec.record_receipt("wf-soak-1", "update", "k-upd", "bump", 1, 202, {"update_id": "upd-1"})
+        rec.record_receipt("wf-soak-1", "update", "k-upd", "bump", 101, 409, {"reason": "request_id_conflict"})
+        rec.record_receipt_close("wf-soak-1")
+
+        # Activity lease: poll -> heartbeat -> fail_retry -> retry poll -> complete -> duplicate refused.
+        rec.record_lease_poll("activity", "act:a1", "w-0", 1, abandon=False)
+        rec.record_lease_action("activity", "act:a1", "heartbeat", "w-0", 1, 200, {"heartbeat_recorded": True})
+        rec.record_lease_action("activity", "act:a1", "fail_retry", "w-0", 1, 200, {"recorded": True})
+        rec.record_lease_poll("activity", "act:a1", "w-1", 2, abandon=False)
+        rec.record_lease_action("activity", "act:a1", "heartbeat", "w-1", 2, 200, {"heartbeat_recorded": True})
+        rec.record_lease_action("activity", "act:a1", "complete", "w-1", 2, 200, {"recorded": True})
+        rec.record_lease_action(
+            "activity", "act:a1", "complete", "w-1", 2, 200, {"recorded": False, "reason": "already_completed"}
+        )
+
+        # Activity with abandon=True surviving cooperative cancel, plus stale-token rotation refusal.
+        rec.record_lease_poll("activity", "act:a2", "w-0", 1, abandon=True)
+        rec.record_lease_close("act:a2", "cooperatively_cancelled")
+        rec.record_lease_action("activity", "act:a2", "complete", "w-0", 1, 200, {"recorded": True})
+
+        rec.record_lease_poll("workflow", "wf:t1", "w-0", 1, abandon=False)
+        rec.record_lease_action(
+            "workflow",
+            "wf:t1",
+            "complete",
+            "w-0",
+            1,
+            409,
+            {"reason": "stale_attempt"},
+            token_rotated=True,
+        )
+        rec.record_lease_poll("workflow", "wf:t1", "w-1", 2, abandon=False)
+        rec.record_lease_action("workflow", "wf:t1", "complete", "w-1", 2, 200, {"recorded": True})
+
+        rendered = "\n".join(rec.render_lines()) + "\n"
+        self.assertIn("receipt_run\twf-soak-1", rendered)
+        self.assertIn("receipt_op\tsignal\tk-sig\tgo\t-\taccepted\t1", rendered)
+        self.assertIn("receipt_op\tsignal\tk-sig\tgo\t-\tretained\t1", rendered)
+        self.assertIn("receipt_op\tsignal\tk-sig\tgo\t-\tconflict\t2", rendered)
+        self.assertIn("receipt_close", rendered)
+        self.assertIn("lease_run\tactivity\t0", rendered)
+        self.assertIn("lease_run\tactivity\t1", rendered)
+        self.assertIn("lease_run\tworkflow\t0", rendered)
+
+        # Verify against the compiled Lean trace_check executable when `lake` is available.
+        lake_bin = shutil.which("lake")
+        if lake_bin:
+            formal_dir = ROOT / "formal"
+            proc = subprocess.run(
+                [lake_bin, "exe", "trace_check", "--require-all-models", "-"],
+                cwd=formal_dir,
+                input=rendered,
+                text=True,
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"trace_check failed: {proc.stdout}\n{proc.stderr}")
+            self.assertIn("trace_check ok:", proc.stdout)
+
+            # A Server bug that accepts a conflicting receipt must be caught by trace_check.
+            bad_rec = SOAK.SoakTraceRecorder()
+            bad_rec.record_receipt("wf-bad", "signal", "k-dup", "go", 1, 202, {"command_id": "cmd-1"})
+            bad_rec.record_receipt("wf-bad", "signal", "k-dup", "go", 2, 202, {"command_id": "cmd-2"})
+            bad_trace = "\n".join(bad_rec.render_lines()) + "\n"
+            bad_proc = subprocess.run(
+                [lake_bin, "exe", "trace_check", "-"],
+                cwd=formal_dir,
+                input=bad_trace,
+                text=True,
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertNotEqual(bad_proc.returncode, 0, "trace_check must reject illegally accepted receipt conflict")
+
+            # A Server bug that double-completes a leased task must be caught by trace_check.
+            bad_lease = SOAK.SoakTraceRecorder()
+            bad_lease.record_lease_poll("activity", "act:dup", "w-0", 1, abandon=False)
+            bad_lease.record_lease_action("activity", "act:dup", "complete", "w-0", 1, 200, {"recorded": True})
+            bad_lease.record_lease_action("activity", "act:dup", "complete", "w-0", 1, 200, {"recorded": True})
+            bad_lease_proc = subprocess.run(
+                [lake_bin, "exe", "trace_check", "-"],
+                cwd=formal_dir,
+                input="\n".join(bad_lease.render_lines()) + "\n",
+                text=True,
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertNotEqual(
+                bad_lease_proc.returncode, 0, "trace_check must reject double-accepted task completion"
+            )
 
 
 class VultrSoakControllerTests(unittest.TestCase):

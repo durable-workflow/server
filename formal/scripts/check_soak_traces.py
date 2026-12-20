@@ -21,7 +21,7 @@ def main() -> int:
     for trace in traces:
         print(f"Checking {trace} with Lean trace_check...")
         subprocess.run(
-            ["lake", "exe", "trace_check", str(trace)],
+            ["lake", "exe", "trace_check", "--require-all-models", str(trace)],
             cwd=formal_dir,
             check=True,
         )
