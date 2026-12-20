@@ -1,18 +1,25 @@
 //! Whether every live PHP schedule is one native can run and describe as PHP
 //! does. Native runs PHP's cron, intervals, zones, overlap policies,
-//! buffers, jitter, quotas, memo, notes and namespaces. It still refuses
-//! search attributes, visibility labels, Laravel queue routing, an unknown
-//! status, and a definition its own creation would refuse, including input
-//! that is not a payload envelope and a specification it cannot evaluate. A
+//! buffers, jitter, quotas, memo, notes, namespaces and search attributes
+//! (Server #2006). Search attributes are checked as native's schedule creation
+//! checks them, against the source namespace's registered definitions. It
+//! still refuses visibility labels, Laravel queue routing, an unknown status,
+//! search attributes its own creation would refuse, and a definition its own
+//! creation would refuse, including input that is not a payload envelope and a
+//! specification it cannot evaluate. A
 //! source schedule like that would stop firing, or lose fields, after
 //! takeover. The report counts them by reason and never contains schedule
 //! identities or values.
-use crate::runtime::{Result, RuntimeError, backend::Backend, schedules, store::now};
+use crate::runtime::{
+    Result, RuntimeError, backend::Backend, schedules, search_attribute_upserts::start_search_attributes,
+    store::now,
+};
 use serde_json::{Value, json};
 use sqlx::{Executor, IntoArguments};
 use std::collections::BTreeMap;
 
-const SCHEDULES: &str = "SELECT schedule_id,status,spec,action,overlap_policy,jitter_seconds,max_runs,note,memo,search_attributes,visibility_labels,connection,queue FROM workflow_schedules WHERE status<>'deleted' ORDER BY id";
+const SCHEDULES: &str = "SELECT schedule_id,namespace,status,spec,action,overlap_policy,jitter_seconds,max_runs,note,memo,search_attributes,visibility_labels,connection,queue FROM workflow_schedules WHERE status<>'deleted' ORDER BY id";
+const DEFINITIONS: &str = "SELECT namespace,name,type FROM search_attribute_definitions";
 
 pub(super) async fn inspect<DB: Backend>(connection: &mut DB::Connection) -> Result<Value>
 where
@@ -22,8 +29,22 @@ where
     let rows = sqlx::query(sqlx::AssertSqlSafe(DB::statement(SCHEDULES)))
         .fetch_all(&mut *connection)
         .await?;
+    // Each namespace's registered search attributes, which native's schedule
+    // creation validates a schedule's search attributes against.
+    let mut definitions = BTreeMap::<String, BTreeMap<String, String>>::new();
+    for row in sqlx::query(sqlx::AssertSqlSafe(DB::statement(DEFINITIONS)))
+        .fetch_all(&mut *connection)
+        .await?
+    {
+        definitions
+            .entry(DB::string(&row, "namespace")?)
+            .or_default()
+            .insert(DB::string(&row, "name")?, DB::string(&row, "type")?);
+    }
+    let none = BTreeMap::new();
     let mut reasons = BTreeMap::<&'static str, i64>::new();
     for row in &rows {
+        let namespace = DB::string(row, "namespace")?;
         let schedule = Schedule {
             schedule_id: DB::string(row, "schedule_id")?,
             status: DB::string(row, "status")?,
@@ -43,7 +64,7 @@ where
                 DB::optional_string(row, "queue")?,
             ],
         };
-        if let Some(reason) = schedule.unsupported() {
+        if let Some(reason) = schedule.unsupported(definitions.get(&namespace).unwrap_or(&none)) {
             *reasons.entry(reason).or_default() += 1;
         }
     }
@@ -80,12 +101,13 @@ fn present(value: &Option<Value>) -> bool {
 
 impl Schedule {
     /// The first reason native cannot take this schedule over, if any.
-    fn unsupported(&self) -> Option<&'static str> {
+    /// `definitions` are the schedule namespace's registered search attributes.
+    fn unsupported(&self, definitions: &BTreeMap<String, String>) -> Option<&'static str> {
         if !matches!(self.status.as_str(), "active" | "paused") {
             return Some("schedule_status_unsupported");
         }
-        // Memo is carried; search attributes and visibility labels are not.
-        if self.metadata[1..].iter().any(present) {
+        // Memo and search attributes are carried; visibility labels are not.
+        if present(&self.metadata[2]) {
             return Some("schedule_metadata_unsupported");
         }
         if self.routing.iter().any(Option::is_some) {
@@ -107,6 +129,17 @@ impl Schedule {
             || schedules::next_fire(&self.spec, 0, now()).is_err()
         {
             return Some("schedule_spec_unsupported");
+        }
+        // The check native's schedule creation and update apply (Server
+        // #2006): Laravel's `nullable|array`, then the namespace's registry.
+        // Native seeds every run the schedule starts with them.
+        if present(&self.metadata[1]) {
+            let attributes = self.metadata[1].as_ref().unwrap_or(&Value::Null);
+            if !matches!(attributes, Value::Object(_) | Value::Array(_))
+                || start_search_attributes(definitions, attributes).is_err()
+            {
+                return Some("schedule_search_attributes_invalid");
+            }
         }
         None
     }
@@ -133,10 +166,15 @@ mod tests {
         }
     }
 
+    /// The schedule namespace's registered search attributes.
+    fn definitions() -> BTreeMap<String, String> {
+        BTreeMap::from([("Team".to_owned(), "keyword".to_owned()), ("Priority".to_owned(), "int".to_owned())])
+    }
+
     #[test]
     fn schedules_native_runs_are_qualified_and_the_rest_refused() {
-        assert_eq!(runnable().unsupported(), None);
-        let runs: [fn(&mut Schedule); 9] = [
+        assert_eq!(runnable().unsupported(&definitions()), None);
+        let runs: [fn(&mut Schedule); 13] = [
             |s| s.spec = json!({"cron_expressions":["0 9 * * 1-5","@yearly"],"timezone":"Europe/Budapest"}),
             |s| s.spec = json!({"intervals":[{"every":"PT1H","offset":"PT5M"}]}),
             |s| s.overlap_policy = "buffer_one".into(),
@@ -146,16 +184,31 @@ mod tests {
             |s| s.metadata[0] = Some(json!({"team":"ops"})),
             |s| s.note = Some("paused for audit".into()),
             |s| s.status = "paused".into(),
+            // Server #2006: search attributes native's creation accepts,
+            // registered or inferred.
+            |s| s.metadata[1] = Some(json!({"Team":"ops","Priority":3})),
+            |s| s.metadata[1] = Some(json!({"Customer":"acme"})),
+            |s| s.metadata[1] = Some(json!({})),
+            |s| s.metadata[1] = Some(json!({"Team":null})),
         ];
         for change in runs {
             let mut schedule = runnable();
             change(&mut schedule);
-            assert_eq!(schedule.unsupported(), None, "{}", schedule.spec);
+            assert_eq!(schedule.unsupported(&definitions()), None, "{}", schedule.spec);
         }
-        let refused: [(fn(&mut Schedule), &str); 8] = [
+        let refused: [(fn(&mut Schedule), &str); 13] = [
             (|s| s.status = "archived".into(), "schedule_status_unsupported"),
-            (|s| s.metadata[1] = Some(json!({"Team":"ops"})), "schedule_metadata_unsupported"),
             (|s| s.metadata[2] = Some(json!({"tier":"gold"})), "schedule_metadata_unsupported"),
+            // Search attributes native's creation refuses: the wrong
+            // registered type, a bad key, a list, a nested unregistered value,
+            // and a value that is not an array.
+            (|s| s.metadata[1] = Some(json!({"Priority":"high"})), "schedule_search_attributes_invalid"),
+            (|s| s.metadata[1] = Some(json!({"9lives":"x"})), "schedule_search_attributes_invalid"),
+            (|s| s.metadata[1] = Some(json!(["ops"])), "schedule_search_attributes_invalid"),
+            (|s| s.metadata[1] = Some(json!({"Customer":{"id":1}})), "schedule_search_attributes_invalid"),
+            (|s| s.metadata[1] = Some(json!("ops")), "schedule_search_attributes_invalid"),
+            // Visibility labels are refused before search attributes are read.
+            (|s| { s.metadata[1] = Some(json!({"Team":"ops"})); s.metadata[2] = Some(json!({"tier":"gold"})) }, "schedule_metadata_unsupported"),
             (|s| s.routing[1] = Some("schedules".into()), "schedule_queue_routing_unsupported"),
             (|s| s.action["input"] = json!([1, 2]), "unsupported_payload_codec"),
             (|s| s.action = json!({"workflow_class":"App\\Workflows\\Daily"}), "schedule_definition_unsupported"),
@@ -165,7 +218,11 @@ mod tests {
         for (change, reason) in refused {
             let mut schedule = runnable();
             change(&mut schedule);
-            assert_eq!(schedule.unsupported(), Some(reason), "{}", schedule.spec);
+            assert_eq!(schedule.unsupported(&definitions()), Some(reason), "{}", schedule.spec);
         }
+        // A key registered in another namespace is inferred in this one.
+        let mut schedule = runnable();
+        schedule.metadata[1] = Some(json!({"Priority":"high"}));
+        assert_eq!(schedule.unsupported(&BTreeMap::new()), None);
     }
 }

@@ -1417,10 +1417,15 @@ async fn takeover_refusals_leave_the_php_database_unchanged() {
             "INSERT INTO workflow_namespaces(name,status,external_payload_storage) VALUES ('payments','active','{\"driver\":\"s3\",\"config\":{\"bucket\":\"b\"}}')",
             "upgrade_source_external_payload_storage_unsupported",
         ),
-        // Schedules native would describe without their search attributes,
-        // or start outside their Laravel queue routing.
+        // Schedules native would describe without their visibility labels,
+        // whose search attributes native's creation refuses (Server #2006),
+        // or that it would start outside their Laravel queue routing.
         (
-            "INSERT INTO workflow_schedules(id,schedule_id,namespace,spec,action,status,overlap_policy,jitter_seconds,search_attributes) VALUES ('s','nightly','default','{\"cron_expressions\":[\"0 2 * * *\"],\"timezone\":\"UTC\"}','{\"workflow_type\":\"echo\",\"task_queue\":\"default\"}','active','skip',0,'{\"Customer\":\"acme\"}')",
+            "INSERT INTO workflow_schedules(id,schedule_id,namespace,spec,action,status,overlap_policy,jitter_seconds,visibility_labels) VALUES ('s','nightly','default','{\"cron_expressions\":[\"0 2 * * *\"],\"timezone\":\"UTC\"}','{\"workflow_type\":\"echo\",\"task_queue\":\"default\",\"input\":{\"codec\":\"avro\",\"blob\":\"AA==\"},\"execution_timeout_seconds\":3600,\"run_timeout_seconds\":600}','active','skip',0,'{\"tier\":\"gold\"}')",
+            "upgrade_source_schedules_unsupported",
+        ),
+        (
+            "INSERT INTO workflow_schedules(id,schedule_id,namespace,spec,action,status,overlap_policy,jitter_seconds,search_attributes) VALUES ('s','nightly','default','{\"cron_expressions\":[\"0 2 * * *\"],\"timezone\":\"UTC\"}','{\"workflow_type\":\"echo\",\"task_queue\":\"default\",\"input\":{\"codec\":\"avro\",\"blob\":\"AA==\"},\"execution_timeout_seconds\":3600,\"run_timeout_seconds\":600}','active','skip',0,'{\"Customer\":{\"id\":1}}')",
             "upgrade_source_schedules_unsupported",
         ),
         (
@@ -1473,6 +1478,45 @@ async fn takeover_keeps_php_search_attribute_definitions_that_native_then_lists(
     let runtime = crate::runtime::Runtime::open(&path, "test-token".into()).await.unwrap();
     let listed = runtime.list_search_attributes().await.unwrap();
     assert_eq!(listed["custom_attributes"], json!({"CustomerId": "keyword", "OrderTotal": "float"}), "{listed}");
+    runtime.close().await;
+}
+
+/// Server #2006: a PHP schedule's search attributes carry over. Inspection
+/// qualifies them by the check native's schedule creation applies, against
+/// PHP's own registry rows, and a fire under native seeds the run with them.
+#[tokio::test]
+async fn takeover_carries_php_schedule_search_attributes_to_the_runs_native_starts() {
+    let (_directory, path) = php_release_layout(&[PHP_280_CHANGES, TRACE_CARRIERS, QUEUE_DELIVERY, RELEASE_2113, RELEASE_2118]).await;
+    assert_eq!(inspect_sqlite(&path).await.unwrap()["source_layout"], "php-2.11.8");
+    // A run native starts and describes needs real Avro input.
+    let input = json!({"codec":"avro","blob":crate::codec::ValueCodec::new().unwrap().encode(&crate::codec::Value::Array(vec![])).unwrap()});
+    let action = json!({"workflow_type":"echo","task_queue":"default","input":input,
+        "execution_timeout_seconds":3600,"run_timeout_seconds":600}).to_string();
+    for statement in [
+        // As PHP's SearchAttributeController and ScheduleManager store them.
+        "INSERT INTO search_attribute_definitions(namespace,name,type,created_at,updated_at) VALUES ('default','Team','keyword','2026-10-26 10:00:00','2026-10-26 10:00:00')".to_owned(),
+        "INSERT INTO search_attribute_definitions(namespace,name,type,created_at,updated_at) VALUES ('default','Priority','int','2026-10-26 10:00:01','2026-10-26 10:00:01')".to_owned(),
+        format!("INSERT INTO workflow_schedules(id,schedule_id,namespace,spec,action,status,overlap_policy,jitter_seconds,search_attributes,memo,created_at,updated_at) VALUES ('s1','tagged','default','{{\"cron_expressions\":[\"0 2 * * *\"],\"timezone\":\"UTC\"}}','{action}','active','allow_all',0,'{{\"Team\":\"ops\",\"Priority\":3,\"Region\":\"eu\"}}','{{\"owner\":\"ops\"}}','2026-10-26 10:00:02','2026-10-26 10:00:02')"),
+        format!("INSERT INTO workflow_schedules(id,schedule_id,namespace,spec,action,status,overlap_policy,jitter_seconds,search_attributes,created_at,updated_at) VALUES ('s2','empty-tags','default','{{\"intervals\":[{{\"every\":\"P1D\"}}],\"timezone\":\"UTC\"}}','{action}','active','skip',0,'[]','2026-10-26 10:00:03','2026-10-26 10:00:03')"),
+    ] {
+        mutate(&path, Box::leak(statement.into_boxed_str())).await;
+    }
+    let inspected = inspect_sqlite(&path).await.unwrap();
+    assert_eq!(inspected["schedule_inspection"], json!({"schedules":2,"unsupported":0,"reasons":{}}), "{inspected}");
+    let fingerprint = backup_fingerprint(&path).await;
+    let report = takeover::take_over_sqlite(&path, &fingerprint, &queue_config()).await.unwrap();
+    assert_eq!(report["status"], "taken_over", "{report}");
+    let runtime = crate::runtime::Runtime::open(&path, "test-token".into()).await.unwrap();
+    let described = runtime.describe_schedule("tagged").await.unwrap();
+    assert_eq!(described["search_attributes"], json!({"Team":"ops","Priority":3,"Region":"eu"}), "{described}");
+    let triggered = runtime.trigger_schedule("tagged", None, json!({})).await.unwrap();
+    assert_eq!(triggered["outcome"], "triggered", "{triggered}");
+    let run = runtime.describe(triggered["workflow_id"].as_str().unwrap(), None).await.unwrap();
+    assert_eq!(run["search_attributes"], json!({"Priority":3,"Region":"eu","Team":"ops"}), "{run}");
+    assert_eq!(run["memo"], json!({"owner":"ops"}), "{run}");
+    let triggered = runtime.trigger_schedule("empty-tags", None, json!({})).await.unwrap();
+    let run = runtime.describe(triggered["workflow_id"].as_str().unwrap(), None).await.unwrap();
+    assert_eq!(run["search_attributes"], json!([]), "{run}");
     runtime.close().await;
 }
 
@@ -1740,7 +1784,11 @@ async fn inspection_counts_unrunnable_schedules_by_reason_without_naming_them() 
         "INSERT INTO workflow_schedules(id,schedule_id,namespace,spec,action,status,overlap_policy,jitter_seconds) VALUES ('s1','nightly-billing','default','{\"cron_expressions\":[\"0 2 * * *\"],\"timezone\":\"UTC\"}','{\"workflow_type\":\"echo\",\"task_queue\":\"default\",\"input\":{\"codec\":\"avro\",\"blob\":\"AA==\"},\"execution_timeout_seconds\":3600,\"run_timeout_seconds\":600}','active','skip',0)",
         "INSERT INTO workflow_schedules(id,schedule_id,namespace,spec,action,status,overlap_policy,jitter_seconds,memo) VALUES ('s2','tenant-report','default','{}','{}','paused','skip',0,'{\"tenant\":\"private-tenant\"}')",
         "INSERT INTO workflow_schedules(id,schedule_id,namespace,spec,action,status,overlap_policy,jitter_seconds) VALUES ('s3','old','default','{}','{}','deleted','skip',0)",
-        "INSERT INTO workflow_schedules(id,schedule_id,namespace,spec,action,status,overlap_policy,jitter_seconds,search_attributes) VALUES ('s4','tagged','billing','{\"intervals\":[{\"every\":\"P1D\"}]}','{\"workflow_type\":\"echo\"}','active','skip',0,'{\"Customer\":\"private-customer\"}')",
+        "INSERT INTO workflow_schedules(id,schedule_id,namespace,spec,action,status,overlap_policy,jitter_seconds,search_attributes) VALUES ('s4','tagged','billing','{\"intervals\":[{\"every\":\"P1D\"}]}','{\"workflow_type\":\"echo\",\"task_queue\":\"default\",\"input\":{\"codec\":\"avro\",\"blob\":\"AA==\"},\"execution_timeout_seconds\":3600,\"run_timeout_seconds\":600}','active','skip',0,'{\"Customer\":\"private-customer\"}')",
+        // Server #2006: a value its namespace registers as an int is refused
+        // as native's schedule creation refuses it.
+        "INSERT INTO search_attribute_definitions(namespace,name,type,created_at,updated_at) VALUES ('billing','Priority','int','2026-10-26 10:00:00','2026-10-26 10:00:00')",
+        "INSERT INTO workflow_schedules(id,schedule_id,namespace,spec,action,status,overlap_policy,jitter_seconds,search_attributes) VALUES ('s5','ranked','billing','{\"intervals\":[{\"every\":\"P1D\"}]}','{\"workflow_type\":\"echo\",\"task_queue\":\"default\",\"input\":{\"codec\":\"avro\",\"blob\":\"AA==\"},\"execution_timeout_seconds\":3600,\"run_timeout_seconds\":600}','active','skip',0,'{\"Priority\":\"private-priority\"}')",
     ] {
         mutate(&path, statement).await;
     }
@@ -1749,12 +1797,13 @@ async fn inspection_counts_unrunnable_schedules_by_reason_without_naming_them() 
     assert_eq!(inspected["status"], "unqualified");
     assert_eq!(
         inspected["schedule_inspection"],
-        // The cron schedule runs natively; an empty definition and search
-        // attribute values do not.
-        serde_json::json!({"schedules":3,"unsupported":2,
-            "reasons":{"schedule_definition_unsupported":1,"schedule_metadata_unsupported":1}})
+        // The cron schedule and the tagged one run natively; an empty
+        // definition and a search attribute its registry refuses do not.
+        serde_json::json!({"schedules":4,"unsupported":2,
+            "reasons":{"schedule_definition_unsupported":1,"schedule_search_attributes_invalid":1}})
     );
     let text = inspected.to_string();
     assert!(!text.contains("nightly-billing") && !text.contains("private-tenant") && !text.contains("private-customer"));
+    assert!(!text.contains("ranked") && !text.contains("private-priority") && !text.contains("Priority"));
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
