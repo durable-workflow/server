@@ -151,3 +151,85 @@ fn every_step_label_parses_back() {
         }
     }
 }
+
+/// Server #1991 on the simulated clock: a scope delivery held for an
+/// activity whose worker never answers wakes once its authority deadline
+/// passes, with one workflow task however many maintenance ticks follow.
+#[test]
+fn a_held_scope_delivery_wakes_once_when_the_simulated_clock_passes_its_authority() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    explore::block_on(|| async {
+        let mut server = harness::Server::open(true).await;
+        let worker = json!({"worker_id": "sim-worker", "task_queue": "sim", "runtime": "external",
+            "supported_workflow_types": ["sim.scope"], "supported_activity_types": ["long"],
+            "sdk_version": "interleavings", "capabilities": ["cooperative_cancellation", "activity_cancellation_acknowledgement"],
+            "capability_manifest": {"local_activities": {"supported": false}, "worker_sessions": {"supported": false},
+                "sticky_execution": {"supported": false}},
+            "workflow_command_contracts": {"sim.scope": {}}});
+        let (status, registered) = server.call("POST", "/api/worker/register", worker).await;
+        assert_eq!(status, StatusCode::CREATED, "{registered}");
+        let token = registered["registration_token"].clone();
+        let poll = |kind: &str| (format!("/api/worker/{kind}-tasks/poll"), json!({"worker_id": "sim-worker", "task_queue": "sim",
+            "timeout_seconds": 0, "registration_token": token}));
+        let fence = |task: &Value, extra: Value| {
+            let mut body = json!({"lease_owner": task["lease_owner"], "workflow_task_attempt": task["workflow_task_attempt"],
+                "registration_token": token});
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            body
+        };
+        let route = |task: &Value, path: &str| format!("/api/worker/workflow-tasks/{}/{path}", task["task_id"].as_str().unwrap());
+        let (status, started) = server.call("POST", "/api/workflows", json!({"workflow_id": "sim-scope", "workflow_type": "sim.scope",
+            "task_queue": "sim", "input": harness::envelope(Payload::Array(vec![]))})).await;
+        assert_eq!(status, StatusCode::CREATED, "{started}");
+
+        let (path, body) = poll("workflow");
+        let first = server.call("POST", &path, body.clone()).await.1["task"].clone();
+        let (status, opened) = server.call("POST", &route(&first, "cancellation-scopes/open"),
+            fence(&first, json!({"sequence": 1, "parent_scope_id": "root"}))).await;
+        assert_eq!(status, StatusCode::OK, "{opened}");
+        let scope = opened["scope_id"].clone();
+        let (status, completed) = server.call("POST", &route(&first, "complete"), fence(&first, json!({"commands": [
+            {"type": "schedule_activity", "activity_type": "long", "queue": "sim", "cancellation_scope_id": scope,
+                "cancellation_policy": "wait_cancellation_completed", "start_to_close_timeout": 900,
+                "arguments": harness::envelope(Payload::Array(vec![]))},
+            {"type": "start_timer", "delay_seconds": 10}]}))).await;
+        assert_eq!(status, StatusCode::OK, "{completed}");
+        let (activity_path, activity_body) = poll("activity");
+        let leased = server.call("POST", &activity_path, activity_body).await.1["task"].clone();
+        assert!(leased.is_object(), "the activity starts, and its worker then never answers");
+        server.advance(11).await;
+        let fired = server.call("POST", &path, body.clone()).await.1["task"].clone();
+        let (status, requested) = server.call("POST", &route(&fired, "complete"), fence(&fired, json!({"commands": [
+            {"type": "request_scope_cancellation", "scope_id": scope, "cleanup_timeout_seconds": 30}]}))).await;
+        assert_eq!(status, StatusCode::OK, "{requested}");
+
+        let delivering = server.call("POST", &path, body.clone()).await.1["task"].clone();
+        let request = delivering["history_events"].as_array().unwrap().iter()
+            .find(|event| event["event_type"] == "ScopeCancellationRequested").unwrap()["payload"]["request_id"].clone();
+        let at = json!({"scope_id": scope, "request_id": request, "sequence": 2, "call_kind": "activity"});
+        let (status, prepared) = server.call("POST", &route(&delivering, "cancellation-scopes/prepare"), fence(&delivering, at.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{prepared}");
+        let (status, held) = server.call("POST", &route(&delivering, "cancellation-scopes/deliver"), fence(&delivering, at.clone())).await;
+        assert_eq!((status, &held["reason"]), (StatusCode::OK, &json!("cancellation_scope_activity_stop_not_acknowledged")), "{held}");
+        let waiting = json!({"failure": {"type": "WorkflowTaskWaitingForHistory", "message": "waiting for the stop"}});
+        let (status, ended) = server.call("POST", &route(&delivering, "fail"), fence(&delivering, waiting.clone())).await;
+        assert_eq!((status, &ended["next_task_id"]), (StatusCode::OK, &Value::Null), "{ended}");
+
+        server.advance(20).await;
+        assert!(server.call("POST", &path, body.clone()).await.1["task"].is_null(), "nothing wakes the run within its authority");
+        server.advance(20).await;
+        server.tick().await;
+        let woken = server.call("POST", &path, body.clone()).await.1["task"].clone();
+        assert_eq!((&woken["resume_source_kind"], &woken["resume_source_id"]),
+            (&json!("cancellation_scope_authority_expired"), &prepared["preparation_history_event_id"]), "{woken}");
+        let (status, refused) = server.call("POST", &route(&woken, "cancellation-scopes/deliver"), fence(&woken, at)).await;
+        assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("cancellation_scope_authority_expired")), "{refused}");
+        let (status, _) = server.call("POST", &route(&woken, "fail"), fence(&woken, waiting)).await;
+        assert_eq!(status, StatusCode::OK);
+        server.advance(600).await;
+        server.tick().await;
+        assert!(server.call("POST", &path, body).await.1["task"].is_null(), "one task for the expired authority");
+        assert_eq!(server.server_error, None);
+        server.close().await;
+    });
+}

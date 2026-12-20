@@ -157,11 +157,13 @@ store_methods! {
             .bind(&run_id).fetch_one(&mut *tx).await?;
         let event = DB::string(&event, "id")?;
         // A whole-run delivery held for this stop resumes (Server #958), and
-        // so does a scope's (Server #1946).
+        // so does a scope's (Server #1946), or once its authority has
+        // expired, the boundary that will refuse it (Server #1991).
         let resumed = if facts.request_id.as_deref() == Some(request_id) {
             Self::resume_activity_cancellation_wait(&mut tx, &run_id, request_id, &execution_id, &event).await?
         } else {
             Self::resume_scope_activity_wait(&mut tx, &run_row, &facts, request_id, &execution_id, &event).await?
+                || Self::resume_expired_scope_delivery(&mut tx, &run_id).await?.0
         };
         tx.summary_changed(&run_id);
         tx.commit().await?;
@@ -169,6 +171,116 @@ store_methods! {
             self.wake.notify_waiters();
         }
         Ok(with_protocol(outcome(true, false, None, Some(event))))
+    }
+
+    /// Server #1991: a `complete` or `fail` that the attempt's original
+    /// owner reports after a scope fence cancelled the attempt under
+    /// `wait_cancellation_completed` shows that the activity has stopped. The
+    /// result itself stays refused (409 `stale_attempt`), but the stop is
+    /// recorded once, as `ActivityCancellationAcknowledged` with
+    /// `evidence_source: activity_result`, and wakes the held delivery as a
+    /// late acknowledgement does. A worker that never observed the
+    /// cancellation, or cannot acknowledge one, still releases its scope. A
+    /// later acknowledgement or a repeated result finds this receipt and
+    /// records nothing. Returns whether a workflow task was left.
+    pub(crate) async fn acknowledge_cancellation_by_result(&self, task_id: &str, body: &Value) -> Result<bool> {
+        let (Some(attempt_id), Some(owner)) = (body["activity_attempt_id"].as_str(), body["lease_owner"].as_str()) else {
+            return Ok(false);
+        };
+        let mut tx = self.begin().await?;
+        let Some(resumed) = self.record_result_stop(&mut tx, task_id, attempt_id, owner, body).await? else {
+            return Ok(false);
+        };
+        tx.commit().await?;
+        if resumed {
+            self.wake.notify_waiters();
+        }
+        Ok(resumed)
+    }
+
+    /// The fenced checks and the receipt for `acknowledge_cancellation_by_result`;
+    /// `None` when the result is not a scope stop to record.
+    async fn record_result_stop(&self, tx: &mut Transaction<'_, DB>, task_id: &str, attempt_id: &str, owner: &str, body: &Value)
+        -> Result<Option<bool>>
+    {
+        let Some(rows) = Self::attempt_rows(tx, attempt_id).await? else {
+            return Ok(None);
+        };
+        let (Some(activity), Some(run), Some(task)) = (&rows.activity, &rows.run, &rows.task) else {
+            return Ok(None);
+        };
+        let run_id = DB::string(run, "id")?;
+        let execution_id = DB::string(activity, "id")?;
+        // The original owner's cancelled attempt, still current, on the task
+        // the result names.
+        if DB::string(task, "id")? != task_id
+            || DB::optional_string(task, "namespace")?.as_deref() != Some(self.namespace.as_ref())
+            || DB::string(task, "workflow_run_id")? != run_id
+            || DB::string(activity, "workflow_run_id")? != run_id
+            || DB::optional_string(&rows.attempt, "workflow_task_id")?.as_deref() != Some(task_id)
+            || DB::optional_string(&rows.attempt, "lease_owner")?.as_deref() != Some(owner)
+            || DB::optional_string(activity, "current_attempt_id")?.as_deref() != Some(attempt_id)
+            || DB::string(&rows.attempt, "status")? != "cancelled"
+            || DB::string(activity, "status")? != "cancelled"
+        {
+            return Ok(None);
+        }
+        match Self::verify_lease_credential(tx, self.namespace.as_ref(), owner, body).await {
+            Ok(()) => {}
+            Err(RuntimeError::Refused { .. } | RuntimeError::Protocol { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        let (run_row, facts) = Self::scope_run(tx, &run_id).await?;
+        if !matches!(facts.status.as_str(), "pending" | "running" | "waiting") {
+            return Ok(None);
+        }
+        let events = Self::scope_events(tx, &run_id).await?;
+        // A scope fence of a remote attempt, under `wait_cancellation_completed`.
+        let Some(cancelled) = events.iter().find(|event| event.kind == "ActivityCancelled"
+            && event.payload["activity_execution_id"] == execution_id.as_str() && event.payload["activity_attempt_id"] == attempt_id)
+        else {
+            return Ok(None);
+        };
+        let policy = events.iter()
+            .find(|event| event.kind == "ActivityScheduled" && event.payload["activity_execution_id"] == execution_id.as_str())
+            .and_then(|event| event.payload["activity"]["cancellation_policy"].as_str());
+        if cancelled.payload.get("cancellation_scope").is_none() || cancelled.payload["local_activity"] == true
+            || policy != Some("wait_cancellation_completed")
+        {
+            return Ok(None);
+        }
+        let Some((request_id, root_request_id, deadline)) = super::cancellation_scopes::cancellation_facts(&events, &facts, cancelled) else {
+            return Ok(None);
+        };
+        let Some(deadline) = chrono::DateTime::parse_from_rfc3339(&deadline).ok().map(|at| at.with_timezone(&chrono::Utc)) else {
+            return Ok(None);
+        };
+        let snapshot = &cancelled.payload["activity_attempt"];
+        if cancelled.command_id.as_deref() != Some(request_id.as_str()) || snapshot["id"] != attempt_id || snapshot["status"] != "cancelled"
+            || snapshot["lease_owner"] != owner || snapshot["task_id"] != task_id || snapshot["activity_execution_id"] != execution_id.as_str()
+        {
+            return Ok(None);
+        }
+        if Self::acknowledgement_event(tx, &run_id, &cancelled.id, attempt_id).await?.is_some() {
+            return Ok(None);
+        }
+        let at = now();
+        let mut payload = json!({"sequence":DB::number(activity,"sequence")?,"activity_execution_id":execution_id,
+            "activity_attempt_id":attempt_id,"lease_owner":owner,"cancellation_history_event_id":cancelled.id,
+            "request_id":request_id,"root_request_id":root_request_id,"cleanup_deadline_at":micros(deadline),
+            "callback_state":"stopped","evidence_source":super::cancellation_scopes::RESULT_EVIDENCE,"acknowledged_at":micros(at),
+            "received_after_deadline":at >= deadline});
+        payload["task"] = Self::task_snapshot(task)?;
+        Self::append_by_command_id(tx, &run_id, "ActivityCancellationAcknowledged", payload, Some(task_id), &request_id).await?;
+        Self::query("UPDATE workflow_runs SET last_progress_at=$1 WHERE id=$2")
+            .bind(DB::bind_time(at)).bind(&run_id).execute(&mut **tx).await?;
+        let event = Self::query("SELECT h.id FROM workflow_history_events h JOIN workflow_runs r ON r.id=h.workflow_run_id AND r.last_history_sequence=h.sequence WHERE h.workflow_run_id=$1")
+            .bind(&run_id).fetch_one(&mut **tx).await?;
+        let event = DB::string(&event, "id")?;
+        let resumed = Self::resume_scope_activity_wait(tx, &run_row, &facts, &request_id, &execution_id, &event).await?
+            || Self::resume_expired_scope_delivery(tx, &run_id).await?.0;
+        tx.summary_changed(&run_id);
+        Ok(Some(resumed))
     }
 
     /// `ActivityCancellationAcknowledgement::recordLocalStopped`: the hosting

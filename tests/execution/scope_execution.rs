@@ -718,3 +718,218 @@ async fn held_scope_delivery(stop: Stop) {
         .into_iter().filter(|(_, payload)| payload.contains("activity_cancellation_acknowledged")).count();
     assert_eq!(resumes, usize::from(late));
 }
+
+/// A scoped `wait_cancellation_completed` activity, started, and its scope's
+/// delivery prepared and held for the stop on the delivering claim.
+struct Held {
+    run: Value,
+    leased: Value,
+    request_id: Value,
+    delivering: Value,
+    at: Value,
+}
+
+async fn hold(app: &Router, workflow: &str, cleanup_timeout_seconds: i64) -> Held {
+    let run = start(app, workflow).await;
+    let first = claim(app, "scope-worker", "test").await;
+    let scope = open_scope(app, &first, 1, "root").await;
+    let mut waited = activity(&scope);
+    waited["cancellation_policy"] = json!("wait_cancellation_completed");
+    waited["start_to_close_timeout"] = json!(300);
+    let (status, body) = complete(app, &first, json!([waited, {"type": "open_signal_wait", "signal_name": "stop"}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let leased = activity_poll(app).await;
+    assert!(leased.is_object(), "the activity starts before its scope is cancelled");
+    let (status, body) = request(app, "POST", &format!("/api/workflows/{workflow}/signal/stop"), json!([])).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let signalled = claim(app, "scope-worker", "test").await;
+    let mut cancelled = cancel(&scope);
+    cancelled["cleanup_timeout_seconds"] = json!(cleanup_timeout_seconds);
+    let (status, body) = complete(app, &signalled, json!([cancelled])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let history = run_history(app, &run["workflow_id"], &run["run_id"]).await;
+    let request_id = requested(&history)["request_id"].clone();
+    let delivering = claim(app, "scope-worker", "test").await;
+    let at = boundary(&scope, &request_id, 2, "activity");
+    let (status, prepared) = task_call(app, &delivering, "cancellation-scopes/prepare", at.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    let (status, held) = task_call(app, &delivering, "cancellation-scopes/deliver", at.clone()).await;
+    assert_eq!((status, &held["delivered"], &held["reason"]),
+        (StatusCode::OK, &json!(false), &json!("cancellation_scope_activity_stop_not_acknowledged")), "{held}");
+    Held { run, leased, request_id, delivering, at }
+}
+
+/// The delivering claim ends waiting for history.
+async fn wait_for_history(app: &Router, task: &Value) -> Value {
+    let (status, body) = task_call(app, task, "fail",
+        json!({"failure": {"type": "WorkflowTaskWaitingForHistory", "message": "waiting for the activity to stop"}})).await;
+    assert_eq!((status, &body["outcome"]), (StatusCode::OK, &json!("waiting_for_history")), "{body}");
+    body
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Outcome {
+    Complete,
+    Fail,
+}
+
+/// The activity's own result, after its scope fence cancelled the attempt.
+async fn report(app: &Router, leased: &Value, outcome: Outcome) -> (StatusCode, Value) {
+    let (route, extra) = match outcome {
+        Outcome::Complete => ("complete", json!({"result": envelope(Payload::String("done".into()))})),
+        Outcome::Fail => ("fail", json!({"failure": {"message": "gave up", "type": "explore.stopped", "non_retryable": true}})),
+    };
+    let mut body = json!({"activity_attempt_id": leased["activity_attempt_id"], "lease_owner": leased["lease_owner"]});
+    body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    request_protocol(app, "POST", &format!("/api/worker/activity-tasks/{}/{route}", leased["task_id"].as_str().unwrap()), body, PROTOCOL).await
+}
+
+/// The run's workflow tasks whose payload names `kind` as the resume source.
+async fn resumes(database: &TestDatabase, run: &Value, kind: &str) -> usize {
+    let run_id = run["run_id"].as_str().unwrap();
+    text_rows(database,
+        &format!("SELECT id, payload FROM workflow_tasks WHERE workflow_run_id='{run_id}'"),
+        &format!("SELECT id::text, payload::text FROM workflow_tasks WHERE workflow_run_id='{run_id}'"),
+        &format!("SELECT CAST(id AS CHAR), CAST(payload AS CHAR) FROM workflow_tasks WHERE workflow_run_id='{run_id}'")).await
+        .into_iter().filter(|(_, payload)| payload.contains(&format!("\"{kind}\""))).count()
+}
+
+/// Server #1991: a `wait_cancellation_completed` activity that finishes before
+/// it observes its scope's cancellation reports a result, not an
+/// acknowledgement. The result is refused as stale, and it is also the stop:
+/// it records the acknowledgement (`evidence_source: activity_result`) once
+/// and wakes the held delivery.
+#[tokio::test]
+async fn a_stale_completion_is_the_stop_of_a_held_scope_activity() {
+    stale_result_stop(Outcome::Complete, false).await;
+}
+
+#[tokio::test]
+async fn a_stale_failure_is_the_stop_of_a_held_scope_activity() {
+    stale_result_stop(Outcome::Fail, false).await;
+}
+
+/// The interleaving explorer's ordering: the result arrives while the
+/// delivering claim is still leased, and the claim then waits for history.
+#[tokio::test]
+async fn a_stale_completion_during_the_delivering_claim_wakes_the_held_scope_delivery() {
+    stale_result_stop(Outcome::Complete, true).await;
+}
+
+async fn stale_result_stop(outcome: Outcome, within_claim: bool) {
+    let database = TestDatabase::new().await;
+    let app = scoped_app(&database).await;
+    register_scope_workers(&app).await;
+    let workflow = match (outcome, within_claim) {
+        (Outcome::Complete, false) => "scope-stale-complete",
+        (Outcome::Fail, false) => "scope-stale-fail",
+        (_, true) => "scope-stale-in-claim",
+    };
+    let held = hold(&app, workflow, 300).await;
+    if !within_claim {
+        wait_for_history(&app, &held.delivering).await;
+        assert!(claim(&app, "scope-worker", "test").await.is_null(), "nothing wakes the run before the stop");
+    }
+    let (status, refused) = report(&app, &held.leased, outcome).await;
+    assert_eq!((status, &refused["reason"], &refused["recorded"]), (StatusCode::CONFLICT, &json!("stale_attempt"), &json!(false)), "{refused}");
+    if outcome == Outcome::Complete {
+        assert_eq!(refused["activity_status"], "cancelled", "{refused}");
+    }
+    let history = run_history(&app, &held.run["workflow_id"], &held.run["run_id"]).await;
+    let receipts = events_of(&history, "ActivityCancellationAcknowledged");
+    assert_eq!(receipts.len(), 1, "{history}");
+    let receipt = receipts[0].clone();
+    assert_eq!((&receipt["payload"]["evidence_source"], &receipt["payload"]["callback_state"], &receipt["payload"]["request_id"],
+        &receipt["payload"]["activity_attempt_id"], &receipt["payload"]["lease_owner"], &receipt["payload"]["received_after_deadline"]),
+        (&json!("activity_result"), &json!("stopped"), &held.request_id, &held.leased["activity_attempt_id"],
+            &held.leased["lease_owner"], &json!(false)), "{receipt}");
+    for kind in ["ActivityCompleted", "ActivityFailed"] {
+        assert!(events_of(&history, kind).is_empty(), "the result itself is not recorded: {history}");
+    }
+
+    // A repeated result and a later acknowledgement find the receipt.
+    let (status, repeated) = report(&app, &held.leased, outcome).await;
+    assert_eq!((status, &repeated["reason"]), (StatusCode::CONFLICT, &json!("stale_attempt")), "{repeated}");
+    let (status, acknowledged) = request_protocol(&app, "POST",
+        &format!("/api/worker/activity-tasks/{}/acknowledge-cancellation", held.leased["task_id"].as_str().unwrap()),
+        json!({"activity_attempt_id": held.leased["activity_attempt_id"], "lease_owner": held.leased["lease_owner"],
+            "request_id": held.request_id}), PROTOCOL).await;
+    assert_eq!((status, &acknowledged["acknowledged"], &acknowledged["duplicate"]), (StatusCode::OK, &json!(true), &json!(true)), "{acknowledged}");
+    let receipt_id = ids(&app, &held.run["workflow_id"], &held.run["run_id"], "ActivityCancellationAcknowledged").await;
+    assert_eq!((receipt_id.len(), &acknowledged["history_event_id"]), (1, &receipt_id[0]), "{acknowledged}");
+    let (status, observed) = request_protocol(&app, "POST",
+        &format!("/api/worker/activity-tasks/{}/status", held.leased["task_id"].as_str().unwrap()),
+        json!({"activity_attempt_id": held.leased["activity_attempt_id"], "lease_owner": held.leased["lease_owner"]}), PROTOCOL).await;
+    assert_eq!((status, &observed["cancellation_acknowledgement"]["callback_state"]), (StatusCode::OK, &json!("stopped")), "{observed}");
+
+    let woken = if within_claim {
+        assert!(claim(&app, "scope-worker", "test").await.is_null(), "the leased claim holds the run");
+        let ended = wait_for_history(&app, &held.delivering).await;
+        let woken = claim(&app, "scope-worker", "test").await;
+        assert_eq!(ended["next_task_id"], woken["task_id"], "{ended}");
+        woken
+    } else {
+        claim(&app, "scope-worker", "test").await
+    };
+    assert!(woken.is_object(), "the result wakes the held delivery");
+    assert_eq!((&woken["resume_source_kind"], &woken["workflow_command_id"]),
+        (&json!("activity_cancellation_acknowledged"), &held.request_id), "{woken}");
+    assert!(claim(&app, "scope-worker", "test").await.is_null(), "one workflow task");
+    let (status, delivered) = task_call(&app, &woken, "cancellation-scopes/deliver", held.at.clone()).await;
+    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+    let (status, body) = complete(&app, &woken, json!([{"type": "complete_workflow", "result": envelope(Payload::Long(1))}])).await;
+    assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("completed")), "{body}");
+    assert_eq!(resumes(&database, &held.run, "activity_cancellation_acknowledged").await, 1);
+}
+
+/// Server #1991: a held delivery whose activity never answers, as when its
+/// worker has crashed, cannot be delivered once its authority deadline
+/// passes, and nothing else would wake the run. The maintenance pass leaves
+/// exactly one workflow task (`resume_source_kind:
+/// cancellation_scope_authority_expired`), however many passes run, and a
+/// result that arrives later records its stop without another task.
+#[tokio::test]
+async fn a_held_scope_delivery_wakes_once_when_its_authority_expires() {
+    const PASS: &str = "/api/system/repair/pass";
+    let database = TestDatabase::new().await;
+    let app = scoped_app(&database).await;
+    register_scope_workers(&app).await;
+    let held = hold(&app, "scope-authority-expires", 2).await;
+    wait_for_history(&app, &held.delivering).await;
+    let history = run_history(&app, &held.run["workflow_id"], &held.run["run_id"]).await;
+    let preparation = events_of(&history, "CancellationScopeDeliveryPrepared")[0].clone();
+    let deadline = chrono::DateTime::parse_from_rfc3339(preparation["payload"]["authority_deadline_at"].as_str().unwrap()).unwrap();
+    let preparation_id = ids(&app, &held.run["workflow_id"], &held.run["run_id"], "CancellationScopeDeliveryPrepared").await[0].clone();
+    let (status, early) = request(&app, "POST", PASS, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{early}");
+    if chrono::Utc::now() < deadline {
+        assert!(claim(&app, "scope-worker", "test").await.is_null(), "nothing wakes the run before its authority expires");
+    }
+    let wait = (deadline.with_timezone(&chrono::Utc) - chrono::Utc::now()).to_std().unwrap_or_default();
+    tokio::time::sleep(wait + std::time::Duration::from_millis(100)).await;
+
+    // Concurrent passes leave one task between them.
+    let ((first_status, first), (second_status, second)) = tokio::join!(request(&app, "POST", PASS, json!({})), request(&app, "POST", PASS, json!({})));
+    assert_eq!((first_status, second_status), (StatusCode::OK, StatusCode::OK), "{first} {second}");
+    assert_eq!(first["deadline_expired_tasks_created"].as_i64().unwrap() + second["deadline_expired_tasks_created"].as_i64().unwrap()
+        + early["deadline_expired_tasks_created"].as_i64().unwrap(), 1, "{early} {first} {second}");
+    let woken = claim(&app, "scope-worker", "test").await;
+    assert!(woken.is_object(), "the expired authority wakes the run");
+    assert_eq!((&woken["resume_source_kind"], &woken["resume_source_id"]),
+        (&json!("cancellation_scope_authority_expired"), &preparation_id), "{woken}");
+    assert!(claim(&app, "scope-worker", "test").await.is_null(), "one workflow task");
+    let (status, refused) = task_call(&app, &woken, "cancellation-scopes/deliver", held.at.clone()).await;
+    assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("cancellation_scope_authority_expired")), "{refused}");
+    wait_for_history(&app, &woken).await;
+
+    // Later passes and a late result add no task.
+    let (status, again) = request(&app, "POST", PASS, json!({})).await;
+    assert_eq!((status, &again["deadline_expired_tasks_created"]), (StatusCode::OK, &json!(0)), "{again}");
+    let (status, late) = report(&app, &held.leased, Outcome::Complete).await;
+    assert_eq!((status, &late["reason"]), (StatusCode::CONFLICT, &json!("stale_attempt")), "{late}");
+    let history = run_history(&app, &held.run["workflow_id"], &held.run["run_id"]).await;
+    let receipts = events_of(&history, "ActivityCancellationAcknowledged");
+    assert_eq!((receipts.len(), &receipts[0]["payload"]["received_after_deadline"]), (1, &json!(true)), "{history}");
+    assert!(claim(&app, "scope-worker", "test").await.is_null(), "the late stop adds no task");
+    assert_eq!(resumes(&database, &held.run, "cancellation_scope_authority_expired").await, 1);
+}

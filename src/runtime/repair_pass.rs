@@ -388,7 +388,8 @@ store_methods! {
 
     /// `deadlineExpiredRunIds`: open runs past their execution or run
     /// deadline without an open workflow task, and runs past their
-    /// cancellation cleanup deadline.
+    /// cancellation cleanup deadline. Native also selects a waiting run past
+    /// its scope recovery horizon with no open workflow task (Server #1991).
     async fn deadline_expired_run_ids(&self, request: &PassRequest, at: DateTime<Utc>) -> Result<Vec<String>> {
         self.ids(deadline_expired_runs_sql(request, at, DB::NAME == "MySQL")).await
     }
@@ -400,6 +401,7 @@ pub(super) fn deadline_expired_runs_sql(request: &PassRequest, at: DateTime<Utc>
     let mut sql = Sql::new("SELECT id FROM workflow_runs WHERE status IN ('pending','running','waiting') AND ((execution_deadline_at IS NOT NULL AND execution_deadline_at<=", mysql);
     sql.time(at).push(") OR (run_deadline_at IS NOT NULL AND run_deadline_at<=").time(at);
     sql.push(") OR (cancellation_request_command_id IS NOT NULL AND cancellation_deadline_at IS NOT NULL AND cancellation_deadline_at<=").time(at);
+    sql.push(") OR (status='waiting' AND cancellation_scope_recovery_until IS NOT NULL AND cancellation_scope_recovery_until<=").time(at);
     sql.push(")) AND (NOT EXISTS (SELECT 1 FROM workflow_tasks t WHERE t.workflow_run_id=workflow_runs.id AND t.task_type='workflow' AND t.status IN ('ready','leased'))");
     sql.push(" OR (cancellation_request_command_id IS NOT NULL AND cancellation_deadline_at IS NOT NULL AND cancellation_deadline_at<=").time(at).push("))");
     if !request.run_ids.is_empty() {
@@ -828,7 +830,9 @@ store_methods! {
         let at = now();
         let expired = |field: &str| -> Result<bool> { Ok(DB::optional_instant(&run, field)?.is_some_and(|deadline| at >= deadline)) };
         let cleanup = DB::optional_string(&run, "cancellation_request_command_id")?.is_some() && expired("cancellation_deadline_at")?;
-        if !(expired("execution_deadline_at")? || expired("run_deadline_at")? || cleanup) {
+        let timed_out = expired("execution_deadline_at")? || expired("run_deadline_at")?;
+        let horizon = expired("cancellation_scope_recovery_until")?;
+        if !(timed_out || cleanup || horizon) {
             tx.commit().await?;
             return Ok((false, false));
         }
@@ -853,6 +857,26 @@ store_methods! {
         if open.is_some() {
             tx.commit().await?;
             return Ok((false, false));
+        }
+        if horizon {
+            // Server #1991: every scope authority this run raised has passed.
+            // A delivery still held then cannot complete, and nothing else
+            // wakes it, so it gets one workflow task. The horizon moves to a
+            // held delivery whose authority is still running, or clears, so
+            // the run leaves this scan.
+            let (woke, later) = if timed_out { (false, None) } else { Self::resume_expired_scope_delivery(&mut tx, run_id).await? };
+            Self::query("UPDATE workflow_runs SET cancellation_scope_recovery_until=$1 WHERE id=$2")
+                .bind(DB::optional_time(later)).bind(run_id).execute(&mut *tx).await?;
+            if !timed_out {
+                if woke {
+                    let task = Self::query("SELECT id FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='ready' ORDER BY id LIMIT 1")
+                        .bind(run_id).fetch_one(&mut *tx).await?;
+                    Self::project_run_summary(&mut tx, run_id).await?;
+                    Self::mark_dispatched(&mut tx, &DB::string(&task, "id")?).await?;
+                }
+                tx.commit().await?;
+                return Ok((woke, false));
+            }
         }
         let task_id = Self::create_task_dispatched(&mut tx, run_id, &queue, "workflow", json!({"reason": "deadline_expired"}), false).await?;
         Self::query("UPDATE workflow_tasks SET repair_count=1 WHERE id=$1").bind(&task_id).execute(&mut *tx).await?;

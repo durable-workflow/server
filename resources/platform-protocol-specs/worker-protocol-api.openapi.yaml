@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "105"
+  version: "106"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -277,6 +277,26 @@ x-durable-workflow-cancellation-scope-execution:
     ready: on_receipt
     lifetime: original_finite_schedule_to_close_timeout
     invalid_member: { status: 409, reason: cancellation_scope_activity_abandon_not_supported }
+  scoped_activity_stop:
+    issue: https://github.com/durable-workflow/server/issues/1991
+    policy: wait_cancellation_completed
+    held_reason: cancellation_scope_activity_stop_not_acknowledged
+    stop_evidence: [acknowledge_cancellation, original_owner_activity_result]
+    activity_result:
+      routes: [complete, fail, continuation_complete]
+      answer: { status: 409, reason: stale_attempt, recorded: false }
+      history: ActivityCancellationAcknowledged
+      evidence_source: activity_result
+      requires: [scope_fence_of_this_attempt, original_lease_owner, original_lease_credential]
+      receipts: one_per_fence_later_acknowledgement_returns_it_as_duplicate
+    wake: { resume_source_kind: activity_cancellation_acknowledged, when: run_waiting_without_ready_or_leased_workflow_task_within_authority }
+    authority_expired_wake:
+      resume_source_kind: cancellation_scope_authority_expired
+      resume_source_id: preparation_history_event_id
+      when: held_delivery_past_authority_deadline_and_run_waiting_without_ready_or_leased_workflow_task
+      by: [maintenance_pass, stop_evidence_after_deadline]
+      tasks: at_most_one_per_preparation
+      boundary_answer: { status: 409, reason: cancellation_scope_authority_expired }
   child_members:
     fields: [sequence, child_call_id, child_workflow_instance_id, child_workflow_run_id, cancellation_policy, descriptor_hash]
     run: latest_child_run_started_before_preparation
@@ -1579,7 +1599,9 @@ paths:
         Requires the immutable cooperative worker claim, original task, attempt,
         owner and local cancellation request, plus matching canonical cancellation
         history. Cancelled rows, lease expiry and a disconnected worker are not
-        stop reports. Duplicates return the original receipt event. This report
+        stop reports. For a scope fence, the original owner's late activity
+        result is one (evidence_source activity_result). Duplicates return the
+        original receipt event, whichever evidence recorded it. This report
         never renews leases, records application heartbeats, restores publication
         authority or extends the cleanup deadline. Late receipt remains late.
         A worker report does not undo external effects. Local activities require
@@ -1668,6 +1690,11 @@ paths:
         activity_attempt_id and lease_owner. Retry the same result without
         rerunning the activity. A committed first attempt can return 409
         stale_attempt with completed activity, attempt and task statuses.
+        When a cancellation scope fenced the attempt under
+        wait_cancellation_completed, the original owner's result still answers
+        409 stale_attempt, and it records the stop once as
+        ActivityCancellationAcknowledged with evidence_source activity_result
+        (x-durable-workflow-cancellation-scope-execution.scoped_activity_stop).
       parameters:
         - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
         - $ref: "#/components/parameters/ServerCapabilitiesDigestHeader"
@@ -1765,7 +1792,9 @@ paths:
         one to eight {type, message} records, immediate cause first. An invalid list is refused
         with 422 invalid_activity_failure_causes, and a queue without a live registered reader
         with 409 activity_failure_causes_reader_unavailable; neither records the failure. The
-        top-level type, flag and retry policy alone decide retry.
+        top-level type, flag and retry policy alone decide retry. A failure for an attempt that a
+        cancellation scope fenced under wait_cancellation_completed answers 409 stale_attempt and
+        records the stop once, as for a completion.
       parameters:
         - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
         - $ref: "#/components/parameters/TaskIdPath"
