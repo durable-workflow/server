@@ -6,8 +6,10 @@ use super::*;
 // for it is open. The worker gets a signal task and the signal is applied
 // without a workflow sequence. A run started before its worker registered
 // uses the declaration it bound at its first accepted completion (Server
-// #1947). An undeclared signal, or any signal of a run without a complete
-// durable contract, waits for a wait that takes it.
+// #1947). The declaration need not be a complete durable contract: a query
+// or update named without its handler contract does not stop the declared
+// signals (Server #1969). An undeclared signal, or any signal of a run without
+// a worker declaration, waits for a wait that takes it.
 
 fn declaring_worker(worker: &str) -> Value {
     json!({"worker_id":worker,"task_queue":"test","runtime":"php","supported_workflow_types":["echo"],
@@ -95,6 +97,51 @@ async fn a_signal_the_bound_contract_declares_gets_its_own_task() {
     // the start captured no contract, and waits for a wait that takes it.
     signal(&app, "bound-delivery", "other").await;
     assert!(poll(&app, "declaring", "workflow").await.is_null(), "no task for a signal nothing can take");
+}
+
+/// Server #1969: a worker that names a query or update without its handler
+/// contract leaves the run without a durable contract, but its declared
+/// signals still wake the run. Before the fix the signal stayed received and
+/// the run waited for the hour-long timer.
+#[tokio::test]
+async fn a_declared_signal_wakes_the_run_when_a_query_or_update_lacks_its_contract() {
+    for (index, commands) in [
+        json!({"signals":["note"],"queries":["state"]}),
+        json!({"signals":["note"],"updates":["bump"],"update_validators":[]}),
+        json!({"signals":["note"],"queries":["state"],"updates":["bump"]}),
+    ].into_iter().enumerate() {
+        let database = TestDatabase::new().await;
+        let runtime = database.open().await.unwrap();
+        let app = router(runtime.clone());
+        let mut worker = declaring_worker("declaring");
+        worker["workflow_command_contracts"]["echo"] = commands.clone();
+        assert_eq!(request(&app, "POST", "/api/worker/register", worker).await.0, StatusCode::CREATED);
+        let workflow = format!("name-only-{index}");
+        let started = waiting_on_a_timer(&app, &workflow).await;
+        let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+        let declared = &events(&history, "WorkflowStarted")[0]["payload"];
+        assert_eq!(declared["declared_signals"], json!(["note"]), "{commands}: {history}");
+        let receipt = signal(&app, &workflow, "note").await;
+        let task = poll(&app, "declaring", "workflow").await;
+        assert_eq!(task["run_id"], started["run_id"], "{commands}: the declared signal gets a task: {task}");
+        assert_eq!(task["resume_source_kind"], "workflow_signal", "{commands}: {task}");
+        assert_eq!(task["workflow_command_id"], receipt["command_id"], "{commands}: {task}");
+        let (status, body) = request(&app, "POST", &format!("/api/worker/workflow-tasks/{}/fail", task["task_id"].as_str().unwrap()),
+            json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
+                "failure":{"type":"WorkflowTaskWaitingForHistory","message":"Workflow task waiting for scheduled history."}})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+        assert_eq!(events(&history, "SignalApplied").len(), 1, "{commands}: {history}");
+        assert!(events(&history, "TimerCancelled").is_empty(), "the timer wait stays open");
+        assert!(poll(&app, "declaring", "workflow").await.is_null(), "{commands}: one delivery");
+
+        // The contract is still not durable: an undeclared signal is admitted
+        // and waits for a wait that takes it, as on a run without a contract.
+        signal(&app, &workflow, "other").await;
+        assert!(poll(&app, "declaring", "workflow").await.is_null(), "{commands}: no task for an undeclared signal");
+        runtime.close().await;
+        database.remove().await;
+    }
 }
 
 #[tokio::test]

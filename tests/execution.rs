@@ -393,6 +393,8 @@ mod start_timeouts;
 mod activity_metadata;
 #[path = "execution/activity_results.rs"]
 mod activity_results;
+#[path = "execution/activity_resume_context.rs"]
+mod activity_resume_context;
 
 #[path = "execution/history_budget.rs"]
 mod history_budget;
