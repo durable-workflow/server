@@ -249,3 +249,21 @@ fn a_held_scope_delivery_wakes_once_when_the_simulated_clock_passes_its_authorit
         server.close().await;
     });
 }
+
+/// The first deep nightly's timer-signal finding (Server #1997): a keyed
+/// signal refused because the run has closed is refused the same way when it
+/// is repeated, with no new history. Only an accepted command reserves its
+/// key (Server #934), so the repeat's command is a new one.
+#[test]
+fn a_refused_keyed_signal_is_refused_the_same_way_again() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let scenario = scenarios::SCENARIOS.iter().find(|scenario| scenario.name == "timer-signal").expect("the timer-signal scenario");
+    let actions: Vec<model::Action> = "register[s],start,poll-workflow,turn-step,advance-clock,poll-workflow,turn-step,signal:stop=now"
+        .split(',')
+        .map(|step| scenario.parse(step).unwrap_or_else(|| panic!("unknown step {step:?}")))
+        .collect();
+    let (_, result) = explore::block_on(move || explore::replay(scenario, actions, false));
+    if let Err((failure, diagnosis)) = result {
+        panic!("[{}] {}\n{diagnosis}", failure.invariant, failure.message);
+    }
+}

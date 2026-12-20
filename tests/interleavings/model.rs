@@ -815,6 +815,15 @@ impl World {
             return Ok(());
         }
         let mut keys: Vec<(&'static str, Value)> = keys.iter().map(|key| (*key, answer[*key].clone())).collect();
+        if matches!(event, Event::Signal { .. }) && answer["command_status"] == "rejected" {
+            // Only an accepted command reserves its key (Server #934, the
+            // receipt model in formal/DurableWorkflow/Receipts/Model.lean,
+            // docs/server-reference.md): a refused signal's retry is evaluated
+            // again and records its own refusal. It must answer the same
+            // refusal and add no history, but its command is a new one.
+            keys.retain(|(key, _)| *key != "command_id");
+            keys.push(("reason", answer["reason"].clone()));
+        }
         let (status_again, or) = match &event {
             // Cancel and terminate carry no idempotency key: a repeat
             // finds the run closed and is refused without a new event
