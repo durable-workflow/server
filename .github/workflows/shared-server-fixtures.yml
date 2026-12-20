@@ -33,6 +33,8 @@ on:
       - resources/platform-protocol-specs/workflow-task-completion-limits-v1-vectors.json
       - resources/platform-protocol-specs/command-key-legacy-v1-vectors.json
       - resources/platform-protocol-specs/worker-command-declaration-vectors.json
+      # A lib test reads the history event schema (docs issue 890).
+      - resources/platform-protocol-specs/history-event-payloads.schema.json
       - regression-corpus-policy.json
       # The config audit's tests check the reference's environment tables.
       - docs/server-reference.md

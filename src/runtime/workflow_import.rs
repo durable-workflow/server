@@ -2376,6 +2376,36 @@ store_methods! {
 mod tests {
     use super::*;
 
+    /// Docs issue 890: the published history event schema lists every event
+    /// type a native history can hold, so a client that validates histories
+    /// against it accepts native ones. Each type native writes beyond the
+    /// first 56 has its payload pinned. The docs site publishes the same bytes.
+    #[test]
+    fn the_published_history_event_schema_lists_every_native_event_type() {
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../resources/platform-protocol-specs/history-event-payloads.schema.json"
+        ))
+        .unwrap();
+        let listed: Vec<&str> = schema["$defs"]["historyEventType"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect();
+        let missing: Vec<&&str> = HISTORY_EVENT_TYPES.iter().filter(|name| !listed.contains(name)).collect();
+        assert!(missing.is_empty(), "the history event schema does not list {missing:?}");
+        // Beyond those, only the Workflow package's types native carries on
+        // import: anything else is a typo or a retired type.
+        let unknown: Vec<&&str> = listed
+            .iter()
+            .filter(|name| !HISTORY_EVENT_TYPES.contains(name) && !CARRIED_EVENT_TYPES.contains(name))
+            .collect();
+        assert!(unknown.is_empty(), "native does not know {unknown:?}");
+        for name in schema["$defs"]["payloads"].as_object().unwrap().keys() {
+            assert!(HISTORY_EVENT_TYPES.contains(&name.as_str()), "{name}");
+        }
+    }
+
     fn bundle(text: &str) -> PhpArray {
         php_value::request_body(text.as_bytes())
     }

@@ -10,7 +10,7 @@ info:
     or reusable storage credential.
 x-durable-workflow-catalog-entry: runtime_external_payload_transport
 x-durable-workflow-catalog-schema: durable-workflow.v2.platform-protocol-specs.catalog
-x-durable-workflow-catalog-version: 19
+x-durable-workflow-catalog-version: 20
 x-durable-workflow-evolution-rule: additive_minor_breaking_major
 x-durable-workflow-object-families:
   - name: runtime_external_payload_reference

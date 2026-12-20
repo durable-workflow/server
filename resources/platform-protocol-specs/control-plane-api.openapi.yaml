@@ -12,7 +12,7 @@ info:
     protocol catalog.
 x-durable-workflow-catalog-entry: control_plane_api
 x-durable-workflow-catalog-schema: durable-workflow.v2.platform-protocol-specs.catalog
-x-durable-workflow-catalog-version: 19
+x-durable-workflow-catalog-version: 20
 x-durable-workflow-evolution-rule: additive_minor_breaking_major
 x-durable-workflow-message-streams-contract:
   discovery_path: /cluster/info#/message_streams_contract
