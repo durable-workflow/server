@@ -56,7 +56,7 @@ until the run closes or nothing changes.
 | `status-matches-history`, `expected-outcome` | the run's status agrees with its terminal event and with what the script decided |
 | `resume-context` | a leased task carries every resume field, and the source it names is something that woke it |
 | `query-answers`, `query-clock` | a query returns what the worker answered, and the query task's `server_time` is the Server's simulated clock (Server #1989) |
-| `idempotent-retry` | repeating a request with the same identity returns the same outcome and adds no history |
+| `idempotent-retry` | repeating a request with the same identity returns the same outcome and adds no history. An accepted signal or update returns the same command. A refused signal's repeat is refused the same way with a new command, because only an accepted command reserves its key (Server #934) |
 | `turn-accepted` | the Server accepts a turn the script built from the task's own history |
 | `published-spec` | every request and response validates against the published specs |
 | `server-error` | there is no 5xx response and no failed maintenance tick |
