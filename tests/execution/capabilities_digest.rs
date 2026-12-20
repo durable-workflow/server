@@ -223,6 +223,56 @@ async fn the_digest_changes_exactly_when_the_capabilities_change() {
     database.remove().await;
 }
 
+/// Server #1877: the bytes of each worker answer of one workflow, without the
+/// header and with the held digest, and the published stream envelope admits
+/// every opted-in copy. `cargo test --test execution bytes_per_poll -- --nocapture`
+/// prints the table.
+#[tokio::test]
+async fn bytes_per_poll_with_and_without_the_digest() {
+    use published_schemas::Specs;
+    const STREAM: &str = "worker-protocol-stream.asyncapi.yaml";
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let capabilities = advertised(&app).await;
+    let current = digest_of(&capabilities);
+    let full = one_workflow(&app, "bytes-a", None).await;
+    let compact = one_workflow(&app, "bytes-b", Some(&current)).await;
+    assert_eq!(full.len(), compact.len());
+
+    let envelope = &Specs::get().document(STREAM)["components"]["schemas"]["ProtocolEnvelope"];
+    let names = ["empty workflow poll", "leased workflow poll", "workflow completion + activity poll",
+        "activity completion + workflow poll", "final workflow completion", "heartbeat"];
+    let (mut full_total, mut compact_total) = (0, 0);
+    eprintln!("{:<40} {:>10} {:>10}", "worker answer", "full B", "digest B");
+    for ((name, full), compact) in names.iter().zip(&full).zip(&compact) {
+        eprintln!("{name:<40} {:>10} {:>10}", full.bytes.len(), compact.bytes.len());
+        full_total += full.bytes.len();
+        compact_total += compact.bytes.len();
+        // Each answer, and each carried poll's answer, is a stream envelope.
+        let mut envelopes = vec![&compact.json];
+        envelopes.extend(["activity_poll", "workflow_poll"].iter().filter_map(|carried| compact.json[carried].get("answer")));
+        for answer in envelopes.into_iter().chain(std::iter::once(&full.json)) {
+            let errors = Specs::get().errors(STREAM, envelope, answer);
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+        }
+        // What the digest saves is the block's copies, and nothing else.
+        let saved = full.bytes.len() - compact.bytes.len();
+        let copies = copies(&full.json).len();
+        assert!(saved >= copies * (capabilities.to_string().len() - 100), "{name}: saved {saved}");
+    }
+    eprintln!("{:<40} {full_total:>10} {compact_total:>10}", "one workflow, one activity");
+    // A poll that finds no task is a few hundred bytes, not the block.
+    assert!(compact[0].bytes.len() < 512, "{} bytes", compact[0].bytes.len());
+    assert!(full[0].bytes.len() > capabilities.to_string().len());
+    // A digest string that is not one is refused by the envelope.
+    let mut forged = compact[0].json.clone();
+    forged["server_capabilities"] = json!("sha256:not-a-digest");
+    assert!(!Specs::get().errors(STREAM, envelope, &forged).is_empty());
+    runtime.close().await;
+    database.remove().await;
+}
+
 /// Server #1916: every worker answer of one workflow (registration, both
 /// polls, both carried-poll completions, the final completion and a
 /// heartbeat), for each way a worker can hold the digest, from a plain
