@@ -1075,7 +1075,7 @@ async fn authenticated_versioned_transport_keeps_exact_bytes_retry_identity_and_
     assert_eq!(observed, bytes);
     assert_eq!(headers["x-durable-workflow-payload-sha256"], digest(&bytes));
     assert_eq!(headers["content-length"], bytes.len().to_string());
-    assert_eq!(headers["cache-control"], "private, max-age=60, immutable");
+    assert_eq!(headers["cache-control"], "immutable, max-age=60, private");
     let provider = root
         .join("avro")
         .join(&digest(&bytes)[..2])

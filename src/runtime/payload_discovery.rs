@@ -14,6 +14,10 @@ use serde_json::{Value, json};
 use super::{ExternalPayloadConfig, Result, Runtime, RuntimeError};
 use crate::external_payload::REFERENCE_SCHEMA;
 
+/// The `Cache-Control` of a payload read, in Symfony's sorted directive
+/// order, as the published transport pins it.
+pub(super) const CACHE_CONTROL: &str = "immutable, max-age=60, private";
+
 /// `RuntimeExternalPayloadReference::transportManifest()`, with native's limits.
 pub(crate) fn transport_manifest() -> Value {
     let config = ExternalPayloadConfig::from_env().unwrap_or_default();
@@ -44,7 +48,7 @@ pub(crate) fn transport_manifest() -> Value {
             "method": "GET",
             "path_template": "/api/external-payloads/v1/{referenceId}",
             "content_type": "application/octet-stream",
-            "cache_control": "immutable, max-age=60, private",
+            "cache_control": CACHE_CONTROL,
         },
         "authorization": {
             "authentication": "normal_runtime_role_credential",

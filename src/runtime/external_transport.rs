@@ -476,7 +476,9 @@ async fn fetch_inner(runtime: Runtime, identity: String, headers: HeaderMap) -> 
         (SIZE, expected.size_bytes.to_string()),
         (DIGEST, expected.sha256.clone()),
         ("etag", format!("\"sha256:{}\"", expected.sha256)),
-        ("cache-control", "private, max-age=60, immutable".to_owned()),
+        // Symfony sorts Cache-Control directives; the published transport
+        // and the discovery document both name this exact value.
+        ("cache-control", super::payload_discovery::CACHE_CONTROL.to_owned()),
     ] {
         response.headers_mut().insert(
             axum::http::header::HeaderName::from_bytes(name.as_bytes()).expect("static header"),
