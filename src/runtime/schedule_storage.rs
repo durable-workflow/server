@@ -13,6 +13,9 @@ use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 
 /// Carbon's `toIso8601String()` for a UTC instant.
+/// A new schedule row, with its search attributes (Server #1978).
+pub(super) const SCHEDULE_INSERT: &str = "INSERT INTO workflow_schedules(id,schedule_id,namespace,spec,action,status,overlap_policy,memo,search_attributes,jitter_seconds,max_runs,remaining_actions,fires_count,failures_count,skipped_trigger_count,note,created_at,updated_at,dispatch_summary) VALUES ($1,$2,$3,$4,$5,'active',$6,$7,$8,$9,$10,$11,0,0,0,$12,$13,$14,$15)";
+
 pub(crate) fn iso8601(time: DateTime<Utc>) -> String {
     time.format("%Y-%m-%dT%H:%M:%S+00:00").to_string()
 }
@@ -104,13 +107,15 @@ where
         if let Some(problem) = schedules::spec_problem(&definition.spec) {
             return Err(schedules::invalid_spec(problem, &schedule_id));
         }
+        let attributes = self.schedule_search_attributes(&mut tx, definition.search_attributes.as_ref()).await?;
         let created_at = now();
         let next = schedules::next_fire(&definition.spec, definition.jitter_seconds, created_at)?;
         let key = id();
-        Self::query("INSERT INTO workflow_schedules(id,schedule_id,namespace,spec,action,status,overlap_policy,memo,jitter_seconds,max_runs,remaining_actions,fires_count,failures_count,skipped_trigger_count,note,created_at,updated_at,dispatch_summary) VALUES ($1,$2,$3,$4,$5,'active',$6,$7,$8,$9,$10,0,0,0,$11,$12,$13,$14)")
+        Self::query(SCHEDULE_INSERT)
             .bind(&key).bind(&schedule_id).bind(self.namespace.as_ref())
             .bind(DB::document(&definition.spec)).bind(DB::document(&definition.action))
             .bind(&definition.overlap_policy).bind(definition.memo.as_ref().map(DB::document))
+            .bind(attributes.as_ref().map(DB::document))
             .bind(definition.jitter_seconds).bind(definition.max_runs).bind(definition.max_runs)
             .bind(definition.note.as_deref())
             .bind(DB::bind_time(created_at)).bind(DB::bind_time(created_at)).bind(super::schedule_dispatch_summary::Summary::never().encoded()).execute(&mut *tx).await?;
@@ -137,6 +142,18 @@ where
         }
         tx.commit().await?;
         Ok(json!({"schedule_id":schedule_id,"outcome":"created"}))
+    }
+
+    /// Server #1978: a schedule's search attributes, validated against the
+    /// namespace's registry as a start's are, and kept as authored. Each run
+    /// the schedule starts is seeded with them.
+    async fn schedule_search_attributes(&self, tx: &mut Transaction<'_, DB>, given: Option<&Value>) -> Result<Option<Value>> {
+        let Some(given) = given else {
+            return Ok(None);
+        };
+        Ok(Self::validate_start_search_attributes(tx, self.namespace.as_ref(), given)
+            .await?
+            .map(|attributes| Value::Object(attributes.authored)))
     }
 
     /// `ScheduleManager::update` on a live schedule. Only fields whose stored
@@ -182,8 +199,11 @@ where
         let stored_memo = DB::optional_document_row(&row, "memo")?;
         let memo = changes.memo.unwrap_or_else(|| stored_memo.clone());
         let stored_attributes = DB::optional_document_row(&row, "search_attributes")?;
-        // An empty `search_attributes` clears them; native refuses others.
-        let attributes = if changes.clears_search_attributes { None } else { stored_attributes.clone() };
+        // An empty `search_attributes` clears them; others replace them.
+        let attributes = match changes.search_attributes {
+            Some(given) => self.schedule_search_attributes(&mut tx, given.as_ref()).await?,
+            None => stored_attributes.clone(),
+        };
         let stored_jitter = DB::number(&row, "jitter_seconds")?;
         let jitter = changes.jitter_seconds.unwrap_or(stored_jitter);
         let stored_max_runs = DB::optional_number(&row, "max_runs")?;
@@ -446,6 +466,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mysql_accepts_the_schedule_insert() {
+        // Ordered unique positions, so MySQL can convert the template.
+        assert_eq!(<sqlx::MySql as Backend>::statement(SCHEDULE_INSERT).matches('?').count(), 15);
+    }
 
     #[tokio::test]
     async fn skip_projection_preserves_nullable_complete_values_and_microseconds() {

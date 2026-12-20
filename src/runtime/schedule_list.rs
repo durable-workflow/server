@@ -480,6 +480,35 @@ fn public_cursor(token: &Token) -> Value {
     json!({"created_at":created,"schedule_id":token.schedule_id})
 }
 
+/// How many rows one search attribute scan reads at a time.
+const ATTRIBUTE_SCAN_PAGE: i64 = 200;
+
+/// Whether a schedule's stored search attribute value equals a predicate's
+/// literal, by the attribute's registered type. A keyword list matches a
+/// literal it contains.
+fn attribute_matches(predicate: &Predicate, stored: Option<&Value>) -> bool {
+    let (Some(stored), literal) = (stored, &predicate.literal) else {
+        return false;
+    };
+    match predicate.kind.as_str() {
+        "int" => stored.as_i64().is_some() && stored.as_i64() == literal.as_i64(),
+        "double" => matches!((stored.as_f64(), literal.as_f64()), (Some(stored), Some(literal)) if stored == literal),
+        "bool" => stored.is_boolean() && stored == literal,
+        "keyword_list" => match stored {
+            Value::Array(items) => items.contains(literal),
+            other => other == literal,
+        },
+        "datetime" => {
+            let instant = |value: &Value| value.as_str().and_then(|text| DateTime::parse_from_rfc3339(text).ok());
+            match (instant(stored), instant(literal)) {
+                (Some(stored), Some(literal)) => stored == literal,
+                _ => stored == literal,
+            }
+        }
+        _ => stored.is_string() && stored == literal,
+    }
+}
+
 fn cursor_time(time: DateTime<Utc>) -> String {
     time.format("%Y-%m-%d %H:%M:%S%.6f").to_string()
 }
@@ -590,7 +619,8 @@ fn exact_identity(backend: &str, left: &str, right: &str) -> String {
 
 fn list_selection(backend: &str, cursor_probe: bool) -> String {
     if cursor_probe {
-        return "SELECT s.schedule_id,s.created_at FROM workflow_schedules s".into();
+        // The stored attributes let a search attribute predicate check it.
+        return "SELECT s.schedule_id,s.created_at,s.search_attributes FROM workflow_schedules s".into();
     }
     let mut columns = LIST_COLUMNS
         .iter()
@@ -686,6 +716,9 @@ where
     }
 
     /// The selected live schedules, newest first, after an optional cursor.
+    /// Server #1978: a registered search attribute predicate matches the
+    /// schedule's stored attributes. Those are checked here, over bounded
+    /// pages of the rows the system predicates select, until `limit` match.
     async fn select_schedules(
         &self,
         selection: &Selection,
@@ -693,14 +726,44 @@ where
         only: Option<&str>,
         limit: i64,
     ) -> Result<Vec<DB::Row>> {
-        // A native schedule never holds search attribute values.
-        if selection
-            .predicates
-            .iter()
-            .any(|predicate| predicate.column.is_none())
-        {
-            return Ok(Vec::new());
+        let attributes: Vec<&Predicate> = selection.predicates.iter().filter(|predicate| predicate.column.is_none()).collect();
+        if attributes.is_empty() {
+            return self.select_schedule_rows(selection, after, only, limit).await;
         }
+        let mut matched = Vec::new();
+        let mut cursor = after.map(|(created, schedule)| (created.to_owned(), schedule.to_owned()));
+        loop {
+            let after = cursor.as_ref().map(|(created, schedule)| (created.as_str(), schedule.as_str()));
+            let rows = self.select_schedule_rows(selection, after, only, ATTRIBUTE_SCAN_PAGE).await?;
+            let exhausted = (rows.len() as i64) < ATTRIBUTE_SCAN_PAGE;
+            cursor = match rows.last() {
+                Some(last) => Some((DB::optional_instant(last, "created_at")?.map(cursor_time).unwrap_or_default(),
+                    DB::string(last, "schedule_id")?)),
+                None => None,
+            };
+            for row in rows {
+                let stored = DB::optional_document_row(&row, "search_attributes")?.unwrap_or(Value::Null);
+                if attributes.iter().all(|predicate| attribute_matches(predicate, stored.get(&predicate.field))) {
+                    matched.push(row);
+                    if matched.len() as i64 >= limit {
+                        return Ok(matched);
+                    }
+                }
+            }
+            if exhausted {
+                return Ok(matched);
+            }
+        }
+    }
+
+    /// The live schedules the system predicates select, newest first.
+    async fn select_schedule_rows(
+        &self,
+        selection: &Selection,
+        after: Option<(&str, &str)>,
+        only: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<DB::Row>> {
         let mysql = DB::NAME == "MySQL";
         let mut binds = Vec::new();
         let mut sql = list_selection(DB::NAME, only.is_some());
@@ -732,7 +795,10 @@ where
             equal(&mut sql, Column::WorkflowType, workflow_type.clone());
         }
         for predicate in &selection.predicates {
-            let (column, _) = predicate.column.expect("system field");
+            // Search attribute predicates are matched by the caller.
+            let Some((column, _)) = predicate.column else {
+                continue;
+            };
             equal(
                 &mut sql,
                 column,
