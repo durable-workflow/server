@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.control-plane-api
-  version: "19"
+  version: "20"
   summary: Durable Workflow control-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the standalone Durable Workflow
@@ -29,6 +29,18 @@ x-durable-workflow-message-streams-contract:
       limits: [pending_signal_count, payload_size]
       fields: [limit_kind, current_value, configured_limit, message]
       recorded: rejected_signal_without_position
+x-durable-workflow-schedule-search-attributes:
+  since_server: "3.71.0"
+  operations: [createSchedule, updateSchedule]
+  field: search_attributes
+  validation: as_a_workflow_start_against_the_namespace_registry
+  invalid: { status: 422, errors_field: search_attributes }
+  stored: as_authored
+  update: present_value_replaces_empty_value_clears_absent_keeps
+  started_runs: every_run_the_schedule_starts_is_seeded_with_them
+  fire_validation: against_the_registry_at_fire_time_a_refusal_is_a_failed_fire
+  describe_field: search_attributes
+  list_query: registered_search_attribute_predicates_match_the_stored_values
 x-durable-workflow-object-families:
   - name: control_plane_request_contract
     owner_repo: durable-workflow/server
@@ -1561,6 +1573,10 @@ paths:
     post:
       tags: [schedules]
       operationId: createSchedule
+      description: >
+        search_attributes are validated as a workflow start's are and seeded
+        on every run the schedule starts. See
+        x-durable-workflow-schedule-search-attributes.
       parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }]
       requestBody: { $ref: "#/components/requestBodies/JsonObject" }
       responses:
@@ -1579,6 +1595,10 @@ paths:
     put:
       tags: [schedules]
       operationId: updateSchedule
+      description: >
+        A search_attributes value replaces the stored attributes for later
+        runs, and an empty one clears them. See
+        x-durable-workflow-schedule-search-attributes.
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/ScheduleIdPath"

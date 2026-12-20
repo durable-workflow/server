@@ -399,8 +399,15 @@ where
             Some(memo) => super::memos::initial(memo)?,
             None => Default::default(),
         };
+        // Server #1978: the run starts with the schedule's search attributes,
+        // checked against the registry as it is now. A refusal fails this
+        // fire as any other start refusal does.
+        let attributes = match DB::optional_document_row(row, "search_attributes")? {
+            Some(attributes) => Self::validate_start_search_attributes(tx, self.namespace.as_ref(), &attributes).await?,
+            None => None,
+        };
         let started = Self::start_in(tx, &start, &self.namespace, super::store::StartMetadata {
-            memo: Some(&memo), search_attributes: None, instance_id: instance_id.as_deref(), labels: None,
+            memo: Some(&memo), search_attributes: attributes.as_ref(), instance_id: instance_id.as_deref(), labels: None,
         }, None, None, self.worker_stale_after_seconds).await?;
         let workflow = started["workflow_id"].as_str().unwrap_or_default().to_owned();
         let run = started["run_id"].as_str().unwrap_or_default().to_owned();

@@ -84,8 +84,9 @@ pub(crate) struct Changes {
     pub(crate) note: Option<String>,
     /// `Some(None)` clears the memo.
     pub(crate) memo: Option<Option<Value>>,
-    /// The body named `search_attributes` (empty: native stores none).
-    pub(crate) clears_search_attributes: bool,
+    /// `Some(None)` clears the search attributes. A value is checked
+    /// against the namespace's registry inside the update.
+    pub(crate) search_attributes: Option<Option<Value>>,
     pub(crate) max_runs: Option<i64>,
 }
 
@@ -96,12 +97,6 @@ pub(crate) fn changes(body: &Value) -> Result<Changes> {
     validate(&body, UPDATE_RULES)?;
     let validated = validated(&body, UPDATE_RULES);
     memo_size(&validated["memo"])?;
-    if !empty(&validated["search_attributes"]) {
-        return Err(refuse(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "schedule_search_attributes_unavailable",
-        ));
-    }
     let action = Some(validated["action"].clone()).filter(|action| !action.is_null());
     if let Some(input) = action.as_ref().and_then(|action| action.get("input"))
         && !input.is_null()
@@ -118,7 +113,9 @@ pub(crate) fn changes(body: &Value) -> Result<Changes> {
         memo: fields
             .contains_key("memo")
             .then(|| Some(validated["memo"].clone()).filter(|memo| !empty(memo))),
-        clears_search_attributes: fields.contains_key("search_attributes"),
+        search_attributes: fields
+            .contains_key("search_attributes")
+            .then(|| Some(validated["search_attributes"].clone()).filter(|attributes| !empty(attributes))),
         max_runs: integer(&validated["max_runs"]),
     })
 }
@@ -130,6 +127,8 @@ pub(crate) struct Definition {
     pub(crate) action: Value,
     pub(crate) overlap_policy: String,
     pub(crate) memo: Option<Value>,
+    /// Checked against the namespace's registry inside the creation.
+    pub(crate) search_attributes: Option<Value>,
     pub(crate) jitter_seconds: i64,
     pub(crate) max_runs: Option<i64>,
     pub(crate) note: Option<String>,
@@ -277,13 +276,6 @@ pub(crate) fn definition(body: &Value) -> Result<Definition> {
     validate(&body, STORE_RULES)?;
     let validated = validated(&body, STORE_RULES);
     memo_size(&validated["memo"])?;
-    if !empty(&validated["search_attributes"]) {
-        // Native runs carry no search attribute values yet.
-        return Err(refuse(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "schedule_search_attributes_unavailable",
-        ));
-    }
     let action = normalize_action_timeouts(&validated["action"]);
     if action
         .get("input")
@@ -301,6 +293,7 @@ pub(crate) fn definition(body: &Value) -> Result<Definition> {
             .unwrap_or("skip")
             .to_owned(),
         memo: Some(validated["memo"].clone()).filter(|memo| !empty(memo)),
+        search_attributes: Some(validated["search_attributes"].clone()).filter(|attributes| !empty(attributes)),
         jitter_seconds: integer(&validated["jitter_seconds"]).unwrap_or(0),
         max_runs: integer(&validated["max_runs"]),
         note: validated["note"].as_str().map(str::to_owned),
@@ -383,10 +376,18 @@ mod tests {
             json!({"spec":["The spec field is required."],"action":["The action field is required."],
                 "action.workflow_type":["The action.workflow type field is required."]})
         );
+        // Server #1978: search attributes are kept for the registry check
+        // inside the creation, like a start's.
+        let tagged = definition(&json!({"spec":{"intervals":[{"every":"PT1H"}]},"action":{"workflow_type":"echo"},
+            "search_attributes":{"team":"ops"}})).unwrap();
+        assert_eq!(tagged.search_attributes, Some(json!({"team":"ops"})));
         assert_eq!(
-            refusal(json!({"spec":{"intervals":[{"every":"PT1H"}]},"action":{"workflow_type":"echo"},"search_attributes":{"team":"ops"}}))["reason"],
-            "schedule_search_attributes_unavailable"
+            refusal(json!({"spec":{"intervals":[{"every":"PT1H"}]},"action":{"workflow_type":"echo"},"search_attributes":"ops"}))["errors"],
+            json!({"search_attributes":["The search attributes field must be an array."]})
         );
+        let cleared = changes(&json!({"search_attributes":[]})).unwrap();
+        assert_eq!(cleared.search_attributes, Some(None));
+        assert_eq!(changes(&json!({})).unwrap().search_attributes, None);
         let large = json!({"spec":{"intervals":[{"every":"PT1H"}]},"action":{"workflow_type":"echo"},"memo":{"text":"é".repeat(50000)}});
         assert_eq!(refusal(large)["reason"], "memo_too_large");
     }

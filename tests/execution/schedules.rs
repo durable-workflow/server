@@ -445,7 +445,7 @@ async fn invalid_visibility_literals_refuse_before_the_schedule_query() {
         assert_eq!((page.0, page.1["reason"].clone()),
             (StatusCode::UNPROCESSABLE_ENTITY, json!("invalid_schedule_visibility_query")), "{query}: {}", page.1);
     }
-    // Custom fields deliberately match no schedules. A system field reaches SQL.
+    // A system field reaches SQL.
     let guarded = list(&app, &format!("query={}", encoded("Note = 'safe'"))).await;
     assert_eq!((guarded.0, guarded.1["reason"].clone()),
         (StatusCode::SERVICE_UNAVAILABLE, json!("storage_unavailable")));
@@ -809,6 +809,132 @@ async fn schedule_occurrences_start_runs_with_embedded_mode_ids() {
         "{}", backfill.1);
     let (status, _) = request(&app, "GET", &format!("/api/workflows/{id}"), Value::Null).await;
     assert_eq!(status, StatusCode::OK);
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// Server #1978: a schedule's search attributes are validated as a start's
+/// are, described, filterable in the schedule list, replaced or cleared by an
+/// update, and seeded on every run the schedule starts.
+#[tokio::test]
+async fn schedules_carry_search_attributes_to_the_runs_they_start() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    for (name, kind) in [("Team", "keyword"), ("Priority", "int"), ("Tags", "keyword_list")] {
+        let registered = request(&app, "POST", "/api/search-attributes", json!({"name":name,"type":kind})).await;
+        assert!(registered.0.is_success(), "{}", registered.1);
+    }
+    let body = |schedule: &str, attributes: Value| json!({"schedule_id":schedule,"spec":{"intervals":[{"every":"P1D"}]},
+        "action":{"workflow_type":"echo","task_queue":"test","input":action()["input"]},"overlap_policy":"allow_all","search_attributes":attributes});
+    let created = request(&app, "POST", "/api/schedules",
+        body("tagged", json!({"Team":"ops","Priority":3,"Tags":["nightly","eu"]}))).await;
+    assert_eq!(created, (StatusCode::CREATED, json!({"schedule_id":"tagged","outcome":"created"})));
+    assert_eq!(request(&app, "POST", "/api/schedules", body("plain", Value::Null)).await.0, StatusCode::CREATED);
+
+    // Refused as a start's would be, before anything is stored.
+    for (attributes, message) in [
+        (json!({"Priority":"high"}), "Search attribute [Priority] is registered as int and must be an integer."),
+        (json!({"":"x"}), "Search attribute keys must be non-empty strings."),
+    ] {
+        let refused = request(&app, "POST", "/api/schedules", body("refused", attributes.clone())).await;
+        assert_eq!(refused.0, StatusCode::UNPROCESSABLE_ENTITY, "{attributes}: {}", refused.1);
+        let messages = refused.1["errors"]["search_attributes"].as_array().unwrap_or_else(|| panic!("{}", refused.1));
+        assert!(messages.contains(&json!(message)), "{}", refused.1);
+    }
+    assert_eq!(request(&app, "GET", "/api/schedules/refused", Value::Null).await.0, StatusCode::NOT_FOUND);
+
+    let described = request(&app, "GET", "/api/schedules/tagged", Value::Null).await;
+    assert_eq!(described.1["search_attributes"], json!({"Team":"ops","Priority":3,"Tags":["nightly","eu"]}), "{}", described.1);
+    assert_eq!(request(&app, "GET", "/api/schedules/plain", Value::Null).await.1["search_attributes"], Value::Null);
+    for (query, expected) in [
+        ("Team = 'ops'", vec!["tagged"]),
+        ("Priority = 3 AND TaskQueue = 'test'", vec!["tagged"]),
+        ("Tags = 'eu'", vec!["tagged"]),
+        ("Priority = 4", vec![]),
+        ("Team = 'billing'", vec![]),
+    ] {
+        let page = list(&app, &format!("query={}", encoded(query))).await;
+        assert_eq!((page.0, ids(&page.1)), (StatusCode::OK, expected), "{query}: {}", page.1);
+    }
+    assert_eq!(list(&app, &format!("query={}", encoded("Team = 'ops'"))).await.1["schedules"][0]["search_attributes"]["Team"], "ops");
+
+    // The run a fire starts carries them, and the visibility query finds it.
+    let triggered = request(&app, "POST", "/api/schedules/tagged/trigger", json!({})).await;
+    assert_eq!((triggered.0, &triggered.1["outcome"]), (StatusCode::OK, &json!("triggered")), "{}", triggered.1);
+    let workflow = triggered.1["workflow_id"].as_str().unwrap().to_owned();
+    let run = request(&app, "GET", &format!("/api/workflows/{workflow}"), Value::Null).await;
+    assert_eq!(run.1["search_attributes"], json!({"Priority":3,"Tags":["nightly","eu"],"Team":"ops"}), "{}", run.1);
+    summaries_settled(&database).await;
+    let visible = request(&app, "GET", &format!("/api/workflows?query={}", encoded("Team = \"ops\"")), Value::Null).await;
+    let found: Vec<&str> = visible.1["workflows"].as_array().unwrap().iter().map(|item| item["workflow_id"].as_str().unwrap()).collect();
+    assert_eq!(found, [workflow.as_str()], "{}", visible.1);
+
+    // An update replaces them for later runs, and an empty value clears them.
+    let updated = request(&app, "PUT", "/api/schedules/tagged", json!({"search_attributes":{"Team":"billing"}})).await;
+    assert_eq!(updated, (StatusCode::OK, json!({"schedule_id":"tagged","outcome":"updated"})));
+    assert_eq!(audit(&app, "tagged").await.last().unwrap()["payload"]["changed_fields"], json!(["search_attributes"]));
+    let refused = request(&app, "PUT", "/api/schedules/tagged", json!({"search_attributes":{"Priority":"high"}})).await;
+    assert_eq!(refused.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", refused.1);
+    let triggered = request(&app, "POST", "/api/schedules/tagged/trigger", json!({})).await;
+    assert_eq!(triggered.1["outcome"], "triggered", "{}", triggered.1);
+    let run = request(&app, "GET", &format!("/api/workflows/{}", triggered.1["workflow_id"].as_str().unwrap()), Value::Null).await;
+    assert_eq!(run.1["search_attributes"], json!({"Team":"billing"}), "{}", run.1);
+    assert_eq!(ids(&list(&app, &format!("query={}", encoded("Team = 'billing'"))).await.1), ["tagged"]);
+    let cleared = request(&app, "PUT", "/api/schedules/tagged", json!({"search_attributes":[]})).await;
+    assert_eq!(cleared.0, StatusCode::OK, "{}", cleared.1);
+    assert_eq!(request(&app, "GET", "/api/schedules/tagged", Value::Null).await.1["search_attributes"], Value::Null);
+    assert!(ids(&list(&app, &format!("query={}", encoded("Team = 'billing'"))).await.1).is_empty());
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// Server #1978: a search attribute query pages through more schedules than
+/// one scan reads, with the signed continuation token.
+#[tokio::test]
+async fn schedule_search_attribute_queries_page_past_one_scan() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let registered = request(&app, "POST", "/api/search-attributes", json!({"name":"Shard","type":"int"})).await;
+    assert!(registered.0.is_success(), "{}", registered.1);
+    let mut expected = Vec::new();
+    for index in 0..450 {
+        let schedule = format!("s{index:03}");
+        let created = request(&app, "POST", "/api/schedules", json!({"schedule_id":schedule,
+            "spec":{"intervals":[{"every":"P1D"}]},"action":{"workflow_type":"echo","task_queue":"test"},
+            "search_attributes":{"Shard":index % 7}})).await;
+        assert_eq!(created.0, StatusCode::CREATED, "{}", created.1);
+        if index % 7 == 3 {
+            expected.push(schedule);
+        }
+    }
+    let pages = |filter: String| {
+        let app = app.clone();
+        async move {
+            let mut seen = Vec::new();
+            let mut token: Option<String> = None;
+            loop {
+                let mut query = filter.clone();
+                if let Some(token) = &token {
+                    query.push_str(&format!("&next_page_token={}", encoded(token)));
+                }
+                let page = list(&app, &query).await;
+                assert_eq!(page.0, StatusCode::OK, "{}", page.1);
+                seen.extend(ids(&page.1).into_iter().map(str::to_owned));
+                match page.1["next_page_token"].as_str() {
+                    Some(next) => token = Some(next.to_owned()),
+                    None => return seen,
+                }
+            }
+        }
+    };
+    // Newest first, as the unfiltered list orders them.
+    let order = pages("page_size=200".to_owned()).await;
+    assert_eq!(order.len(), 450);
+    let expected: Vec<String> = order.into_iter().filter(|schedule| expected.contains(schedule)).collect();
+    assert_eq!(pages(format!("page_size=20&query={}", encoded("Shard = 3"))).await, expected);
+    assert_eq!(pages(format!("page_size=200&query={}", encoded("Shard = 3"))).await, expected);
     runtime.close().await;
     database.remove().await;
 }
