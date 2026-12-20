@@ -197,7 +197,11 @@ fn environment_integer(raw: &str) -> Option<i64> {
 }
 
 pub(super) fn now() -> DateTime<Utc> {
-    DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).expect("current UTC time")
+    let now = Utc::now();
+    // Debug builds follow the simulated clock, as `store::now` does.
+    #[cfg(debug_assertions)]
+    let now = now + chrono::Duration::milliseconds(super::simulation::clock_offset_ms());
+    DateTime::from_timestamp_micros(now.timestamp_micros()).expect("current UTC time")
 }
 
 pub(super) fn wire(time: DateTime<Utc>) -> String {

@@ -879,13 +879,6 @@ impl World {
     /// A query: the control-plane call waits for a query task, which the
     /// worker answers.
     async fn query(&mut self, index: u8, name: &str) -> Check {
-        if self.server.advanced_seconds > 0 {
-            // Query-task authority reads the wall clock rather than the
-            // simulated one (src/runtime/query_authority.rs, Server #1989),
-            // so a query after the clock has moved is not explored.
-            self.answers.insert(index, (StatusCode::NO_CONTENT, json!({"outcome": "not_explored_after_clock_move"})));
-            return Ok(());
-        }
         let path = format!("/api/workflows/{WORKFLOW_ID}/query/{name}");
         let body = json!({"input": envelope(Payload::Array(vec![]))});
         let pending = tokio::spawn(self.server.detached("POST", &path, body.clone()));
@@ -926,6 +919,15 @@ impl World {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             if task.is_object() {
+                // The delivered task's `server_time` is the Server's clock,
+                // the simulated one in a debug build (Server #1989).
+                let server_time = task["server_time"].as_str().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+                if server_time.is_none_or(|at| (at.with_timezone(&chrono::Utc) - self.server.now()).num_seconds().abs() > 60) {
+                    return Err(fail(
+                        "query-clock",
+                        format!("query task server_time {} is not the server clock {}", task["server_time"], self.server.now()),
+                    ));
+                }
                 let id = task["query_task_id"].as_str().unwrap_or_default().to_owned();
                 let answer = envelope(Payload::String("answered".into()));
                 let body = json!({"lease_owner": task["lease_owner"], "registration_token": self.token,

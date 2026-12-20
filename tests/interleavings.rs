@@ -140,6 +140,22 @@ fn replay() {
     }
 }
 
+/// Server #1989: a query after the simulated clock moves past a timer is
+/// answered once the worker takes the turn the timer made ready.
+#[test]
+fn a_query_after_the_clock_moves_is_answered() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let scenario = scenarios::SCENARIOS.iter().find(|scenario| scenario.name == "mixed").expect("the mixed scenario");
+    let actions: Vec<model::Action> = "register[s+q+u],start,poll-workflow,turn-step,advance-clock,query:state"
+        .split(',')
+        .map(|step| scenario.parse(step).unwrap_or_else(|| panic!("unknown step {step:?}")))
+        .collect();
+    let (_, result) = explore::block_on(move || explore::replay(scenario, actions, false));
+    if let Err((failure, diagnosis)) = result {
+        panic!("[{}] {}\n{diagnosis}", failure.invariant, failure.message);
+    }
+}
+
 #[test]
 fn every_step_label_parses_back() {
     for scenario in scenarios::SCENARIOS.iter() {
