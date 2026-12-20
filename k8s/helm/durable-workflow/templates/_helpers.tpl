@@ -81,7 +81,7 @@ renders that cannot see the live release.
 */}}
 {{- define "durable-workflow.validateRuntime" -}}
 {{- $runtime := toString (default "" .Values.runtime) -}}
-{{- $notes := "See \"Chart 6.0.0\" in docs/UPGRADING.md in the chart and https://durable-workflow.github.io/docs/2.0/polyglot/server (durable-workflow/server#1721)." -}}
+{{- $notes := "See \"Chart 6.0.0\" in docs/UPGRADING.md in the chart and https://durable-workflow.com/docs/polyglot/server/ (durable-workflow/server#1721)." -}}
 {{- if eq $runtime "php" -}}
 {{- fail (printf "runtime php was removed in chart 6.0.0, which runs only the native 3.x Server. Move a PHP 2.x release to native with chart 5.x first (take over its database with the native image, then set runtime=native), then upgrade to chart 6.0.0 with runtime unset or set to native. %s" $notes) -}}
 {{- else if and $runtime (ne $runtime "native") -}}

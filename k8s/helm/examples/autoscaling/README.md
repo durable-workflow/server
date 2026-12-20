@@ -78,4 +78,4 @@ carry their effective build id; activity tasks carry `build_id=""` because
 they are not routed by build. Do not scale the last compatible cohort to zero
 because the queue total looks idle: pending work pinned to an older build
 needs a compatible worker. See the
-[build-id rollout guidance](https://durable-workflow.github.io/docs/2.0/polyglot/worker-build-id-rollout#pending-workflow-tasks-by-cohort).
+[build-id rollout guidance](https://durable-workflow.com/docs/polyglot/worker-build-id-rollout/#pending-workflow-tasks-by-cohort).

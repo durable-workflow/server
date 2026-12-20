@@ -2,7 +2,7 @@
 
 This chart deploys a self-hosted Durable Workflow Server onto Kubernetes. It
 is the self-serve Helm path for the deployment matrix at
-<https://durable-workflow.github.io/docs/2.0/deployment>.
+<https://durable-workflow.com/docs/deployment/>.
 
 The chart runs the native 3.x Server. Each pod is one process that serves
 the API, checks its database schema at startup and runs timers, repair,
@@ -12,7 +12,7 @@ no worker, scheduler, migration Job or Redis.
 > **Chart 6.0.0 removed the PHP 2.x runtime.** `runtime: php` and 2.x image
 > tags now refuse to render. A release that still runs the PHP Server must
 > move to native with chart 5.x before it upgrades to 6.0.0: follow the
-> [PHP-to-native migration guide](https://durable-workflow.github.io/docs/2.0/polyglot/server)
+> [PHP-to-native migration guide](https://durable-workflow.com/docs/polyglot/server/)
 > and the [takeover runbook](../../../docs/rust-server-upgrade-takeover.md).
 > A release that already runs native upgrades with `runtime` removed from its
 > values or set to `native`. See
@@ -191,7 +191,7 @@ Chart 6.0.0 has no PHP mode. `runtime: php` fails with a pointer to
 does an image tag in the 2.x line. A release that still runs PHP stays on chart
 5.x (with `runtime: php` and its 2.x tag) until it has been taken over by the
 native Server: follow the
-[PHP-to-native migration guide](https://durable-workflow.github.io/docs/2.0/polyglot/server)
+[PHP-to-native migration guide](https://durable-workflow.com/docs/polyglot/server/)
 and the [takeover runbook](../../../docs/rust-server-upgrade-takeover.md), then
 upgrade to 6.0.0. PHP-only values left in a values file (`externalRedis`,
 `worker`, `scheduler`, `bootstrap`, `flux`) render nothing.
@@ -343,7 +343,7 @@ override-with-care in `values.yaml`:
   populated.
 * **Rolling upgrades default to `maxUnavailable: 0`.** Set
   `server.strategy.type: Recreate` for stop-the-world if your release does
-  not satisfy the [rolling-upgrade contract](https://durable-workflow.github.io/docs/2.0/rolling-upgrades).
+  not satisfy the [rolling-upgrade contract](https://durable-workflow.com/docs/rolling-upgrades/).
 
 ## Native schema upgrades
 

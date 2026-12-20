@@ -230,7 +230,7 @@ server:
   replicaCount: ""
 
   # Strategy controls. Default RollingUpdate with maxUnavailable=0 enforces
-  # the rolling-upgrade contract (https://durable-workflow.github.io/docs/2.0/rolling-upgrades).
+  # the rolling-upgrade contract (https://durable-workflow.com/docs/rolling-upgrades/).
   # Set strategy.type=Recreate for stop-the-world deployments.
   strategy:
     type: RollingUpdate
