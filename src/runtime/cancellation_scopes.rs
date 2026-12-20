@@ -2993,6 +2993,38 @@ store_methods! {
         Ok(Some(task))
     }
 
+    /// A stop receipt recorded while the delivering claim was still leased,
+    /// when that claim then ends without delivering: the claim may have asked
+    /// before the receipt arrived, so the delivery it held is woken as a
+    /// late receipt wakes it (`resume_scope_activity_wait`). Only receipts
+    /// recorded since `leased_at`. Returns whether it woke.
+    pub(super) async fn resume_scope_activity_wait_after_claim(tx: &mut Transaction<'_, DB>, run_id: &str,
+        leased_at: Option<DateTime<Utc>>) -> Result<bool>
+    {
+        let Some(leased_at) = leased_at else {
+            return Ok(false);
+        };
+        let receipts = Self::query("SELECT id,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ActivityCancellationAcknowledged' ORDER BY sequence DESC")
+            .bind(run_id).fetch_all(&mut **tx).await?;
+        if receipts.is_empty() {
+            return Ok(false);
+        }
+        let (run, facts) = Self::scope_run(tx, run_id).await?;
+        for receipt in receipts {
+            let payload = DB::document_row(&receipt, "payload")?;
+            let (Some(request_id), Some(execution)) = (payload["request_id"].as_str(), payload["activity_execution_id"].as_str()) else {
+                continue;
+            };
+            if facts.request_id.as_deref() == Some(request_id) || instant(&payload["acknowledged_at"]).is_none_or(|at| at < leased_at) {
+                continue;
+            }
+            if Self::resume_scope_activity_wait(tx, &run, &facts, request_id, execution, &DB::string(&receipt, "id")?).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Server #1946: a scoped stop receipt wakes the delivery it held, as a
     /// run request's held delivery wakes (`resume_activity_cancellation_wait`,
     /// Server #958). A `wait_cancellation_completed` member holds its scope's
