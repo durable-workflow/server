@@ -66,6 +66,22 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.17.1 / Server 3.70.1 (native)
+
+Chart 6.17.1 selects [native Server 3.70.1](../../../../docs/releases/3.70.1.md).
+It uses the same database schema as 3.70.0, so an upgrade from chart 6.17.0
+needs no schema step, and the chart's values are unchanged.
+
+- A stop acknowledgement that arrives while the delivering workflow task is
+  still leased wakes the held cancellation-scope delivery when that task
+  completes or waits for history, instead of leaving the run waiting with no
+  workflow task (#1990, #1992).
+- A `wait_cancellation_completed` activity that finishes before it observes
+  the cancellation releases its scope: its late `complete` or `fail` from the
+  original owner still answers 409 `stale_attempt` and records the stop. A
+  delivery still held past its authority deadline gets one workflow task with
+  `resume_source_kind: cancellation_scope_authority_expired` (#1991, #1993).
+
 ### Chart 6.17.0 / Server 3.70.0 (native)
 
 Chart 6.17.0 selects [native Server 3.70.0](../../../../docs/releases/3.70.0.md).
