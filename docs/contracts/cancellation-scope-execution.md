@@ -103,6 +103,33 @@ needs worker protocol 1.20 and a claim from a worker that registered
   same when that claim then completes or waits for history without
   delivering, because the claim may have asked before it arrived
   (Server #1990).
+- An activity that finishes before it observes the cancellation reports a
+  result instead of an acknowledgement. Its `complete` or `fail` still
+  answers 409 `stale_attempt` and records no outcome. When it comes from the
+  attempt's original owner, with that owner's lease credential, it also
+  records the stop: `ActivityCancellationAcknowledged` with
+  `evidence_source: activity_result` (`activity_worker` for an
+  acknowledgement), `callback_state: stopped` and the same fence fields. It
+  then wakes the held delivery as an acknowledgement would. The stop is
+  recorded once per fence. A repeated result records nothing, and a later
+  `acknowledge-cancellation` returns the existing receipt with
+  `duplicate: true`. A worker that cannot acknowledge, or never saw the
+  cancellation, therefore still releases its scope (Server #1991). Published
+  PHP refused such a result as stale and recorded nothing, so its delivery
+  waited for an acknowledgement that never came.
+- A delivery still held when its `authority_deadline_at` passes can no
+  longer be delivered: `prepare` and `deliver` answer 409
+  `cancellation_scope_authority_expired`. If the run is then waiting with no
+  workflow task open, the maintenance pass leaves one workflow task with
+  `resume_source_kind: cancellation_scope_authority_expired`,
+  `resume_source_id` (the `CancellationScopeDeliveryPrepared` event) and
+  `scope_id`, so the worker sees that answer at its boundary. This covers an
+  activity whose worker never answers, for example because it crashed. A
+  stop that arrives after the deadline leaves the same task if the
+  maintenance pass has not yet done so. Each preparation gets at most one
+  such task, however many passes or late stops follow (Server #1991). The
+  pass checks a run once its scope recovery horizon, the latest authority
+  deadline among its scope requests, has passed.
 - Shielded cleanup inside a delivered scope (a timer, or a prepared local
   activity) proves that delivery with `cancellation_cleanup` `{scope_id,
   request_id, delivery_history_event_id}` and is not a member

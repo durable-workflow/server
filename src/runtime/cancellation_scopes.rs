@@ -26,6 +26,12 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub(super) const ROOT: &str = "root";
+/// The resume source of the task left when a held delivery's authority
+/// expires (Server #1991).
+/// The evidence source of a stop receipt that an attempt's own result
+/// recorded (Server #1991).
+pub(super) const RESULT_EVIDENCE: &str = "activity_result";
+pub(super) const AUTHORITY_EXPIRED_RESUME: &str = "cancellation_scope_authority_expired";
 const SCOPE_SCHEMA: &str = "durable-workflow.cancellation-scope/v1";
 const REQUEST_SCHEMA: &str = "durable-workflow.cancellation-scope-request/v1";
 const PREPARATION_SCHEMA: &str = "durable-workflow.cancellation-scope-preparation/v5";
@@ -3083,6 +3089,77 @@ store_methods! {
         Ok(true)
     }
 
+    /// Server #1991: a scope delivery held past its authority deadline
+    /// cannot be delivered any more, and a stop that arrives later wakes
+    /// nothing (`resume_scope_activity_wait` stops at the deadline). While
+    /// the run waits with no workflow task open, one workflow task is left
+    /// for the first such preparation (`resume_source_kind:
+    /// cancellation_scope_authority_expired`, `resume_source_id`: the
+    /// preparation), so the worker sees `cancellation_scope_authority_expired`
+    /// at its boundary. Each preparation gets at most one such task. Returns
+    /// whether it woke, and the earliest authority deadline of a held
+    /// preparation that has not passed yet.
+    pub(super) async fn resume_expired_scope_delivery(tx: &mut Transaction<'_, DB>, run_id: &str)
+        -> Result<(bool, Option<DateTime<Utc>>)>
+    {
+        let (run, facts) = Self::scope_run(tx, run_id).await?;
+        if facts.status != "waiting"
+            || Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
+                .bind(run_id).fetch_one(&mut **tx).await? > 0
+        {
+            return Ok((false, None));
+        }
+        let events = Self::scope_events(tx, run_id).await?;
+        let Ok(scopes) = scopes(&events, run_id) else {
+            return Ok((false, None));
+        };
+        let at = now();
+        let mut woken = None;
+        let mut later: Option<DateTime<Utc>> = None;
+        for preparation in events.iter().filter(|event| event.kind == "CancellationScopeDeliveryPrepared") {
+            let Some(deadline) = instant(&preparation.payload["authority_deadline_at"]) else {
+                continue;
+            };
+            let scope_id = preparation.payload["scope_id"].as_str().unwrap_or_default();
+            let held = (|| -> Result<bool> {
+                Ok(recorded(&events, &scopes, scope_id)?.is_none()
+                    && context(&events, &scopes, run_id, scope_id)?
+                        .is_some_and(|context| context_request(&context) == preparation.payload["request_id"].as_str()))
+            })();
+            let held = match held {
+                Ok(held) => held,
+                Err(RuntimeError::Refused { .. }) => false,
+                Err(error) => return Err(error),
+            };
+            if !held {
+                continue;
+            }
+            if at < deadline {
+                later = Some(later.map_or(deadline, |later| later.min(deadline)));
+                continue;
+            }
+            if woken.is_none() {
+                woken = Some((preparation.id.clone(), scope_id.to_owned()));
+            }
+        }
+        let Some((preparation, scope_id)) = woken else {
+            return Ok((false, later));
+        };
+        // One task per preparation, whichever path leaves it.
+        for task in Self::query("SELECT payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow'")
+            .bind(run_id).fetch_all(&mut **tx).await?
+        {
+            let payload = DB::optional_document_row(&task, "payload")?.unwrap_or(Value::Null);
+            if payload["resume_source_kind"] == AUTHORITY_EXPIRED_RESUME && payload["resume_source_id"] == preparation.as_str() {
+                return Ok((false, later));
+            }
+        }
+        Self::create_task_dispatched(tx, run_id, &DB::string(&run, "queue")?, "workflow", json!({
+            "resume_source_kind": AUTHORITY_EXPIRED_RESUME, "resume_source_id": preparation, "scope_id": scope_id}), false).await?;
+        tx.summary_changed(run_id);
+        Ok((true, later))
+    }
+
     /// `CancellationScopeRequests::request`: with a parent, the scope
     /// inherits that parent's accepted context; without one, a direct
     /// request from the workflow (Server #1800). A scope keeps its first
@@ -3420,7 +3497,16 @@ fn stop_receipt<'a>(events: &'a [Event], facts: &RunFacts, cancelled: &Event) ->
     {
         return None;
     }
-    let source = if cancelled.payload["local_activity"] == true { "workflow_worker" } else { "activity_worker" };
+    let local = cancelled.payload["local_activity"] == true;
+    // A remote attempt's stop is its worker's acknowledgement or, for a
+    // scope fence, the attempt's own late result (Server #1991).
+    let source = |source: &Value| {
+        if local {
+            source == "workflow_worker"
+        } else {
+            source == "activity_worker" || (cancelled.payload.get("cancellation_scope").is_some() && source == RESULT_EVIDENCE)
+        }
+    };
     events.iter().find(|event| {
         event.kind == "ActivityCancellationAcknowledged"
             && event.sequence > cancelled.sequence
@@ -3434,7 +3520,7 @@ fn stop_receipt<'a>(events: &'a [Event], facts: &RunFacts, cancelled: &Event) ->
             && event.payload["root_request_id"] == root.as_str()
             && event.payload["cleanup_deadline_at"] == deadline.as_str()
             && event.payload["callback_state"] == "stopped"
-            && event.payload["evidence_source"] == source
+            && source(&event.payload["evidence_source"])
     })
 }
 

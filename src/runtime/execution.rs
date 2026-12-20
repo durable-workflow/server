@@ -3290,6 +3290,14 @@ impl Runtime {
     pub(crate) async fn complete_activity_continuing(
         &self, task_id: &str, body: Value, protocol: &str, prefix: Option<(i64, &str)>,
     ) -> Result<Value> {
+        let stop = result_stop_fields(&body);
+        let outcome = self.complete_activity_continuing_once(task_id, body, protocol, prefix).await;
+        self.result_as_stop(task_id, &stop, outcome).await
+    }
+
+    async fn complete_activity_continuing_once(
+        &self, task_id: &str, body: Value, protocol: &str, prefix: Option<(i64, &str)>,
+    ) -> Result<Value> {
         // `ActivityOutcomeRecorder` measures the result it would store.
         let (stored, external) = self.prepare_activity_result(&body).await?;
         if let Some(exceeded) = super::memo_limits::Exceeded::payload(self.structural.payload_bytes, &stored) {
@@ -3310,6 +3318,15 @@ impl Runtime {
         }
     }
     pub(crate) async fn complete_activity_continuation(
+        &self, task_id: &str, body: Value, continuation: super::continuation::Request,
+        worker: Option<super::runtime_credentials::Principal>, protocol: &str,
+    ) -> Result<Value> {
+        let stop = result_stop_fields(&body);
+        let outcome = self.complete_activity_continuation_once(task_id, body, continuation, worker, protocol).await;
+        self.result_as_stop(task_id, &stop, outcome).await
+    }
+
+    async fn complete_activity_continuation_once(
         &self, task_id: &str, body: Value, continuation: super::continuation::Request,
         worker: Option<super::runtime_credentials::Principal>, protocol: &str,
     ) -> Result<Value> {
@@ -3344,6 +3361,15 @@ impl Runtime {
     /// A version-2 continuation (Server #1181). Its receipt is the first
     /// read of the store's write transaction, so there is no read probe.
     pub(crate) async fn complete_activity_continuation_v2(
+        &self, task_id: &str, body: Value, continuation: super::continuation_v2::Request,
+        worker: Option<super::runtime_credentials::Principal>, protocol: &str,
+    ) -> Result<Value> {
+        let stop = result_stop_fields(&body);
+        let outcome = self.complete_activity_continuation_v2_once(task_id, body, continuation, worker, protocol).await;
+        self.result_as_stop(task_id, &stop, outcome).await
+    }
+
+    async fn complete_activity_continuation_v2_once(
         &self, task_id: &str, body: Value, continuation: super::continuation_v2::Request,
         worker: Option<super::runtime_credentials::Principal>, protocol: &str,
     ) -> Result<Value> {
@@ -3445,6 +3471,34 @@ impl Runtime {
     /// (Server #1477). With it off, a supplied list is ignored as
     /// published Native ignored it.
     pub(crate) async fn fail_activity(&self, task_id: &str, body: Value, raw: &[u8]) -> Result<Value> {
+        let stop = result_stop_fields(&body);
+        let outcome = self.fail_activity_once(task_id, body, raw).await;
+        self.result_as_stop(task_id, &stop, outcome).await
+    }
+
+    /// Server #1991: a result refused as stale (409 `stale_attempt`) may be
+    /// the stop of an attempt a scope fence cancelled under
+    /// `wait_cancellation_completed`. The store records that stop once and
+    /// wakes the held delivery; the answer stays the refusal.
+    async fn result_as_stop(&self, task_id: &str, stop: &Value, outcome: Result<Value>) -> Result<Value> {
+        let stale = match &outcome {
+            Err(super::RuntimeError::Protocol { status, response }) => {
+                *status == StatusCode::CONFLICT && response["reason"] == "stale_attempt"
+            }
+            Err(super::RuntimeError::Refused { status, reason }) => *status == StatusCode::CONFLICT && *reason == "stale_attempt",
+            _ => false,
+        };
+        if stale {
+            match &*self.storage {
+                Storage::Sqlite(store) => store.acknowledge_cancellation_by_result(task_id, stop).await?,
+                Storage::Postgres(store) => store.acknowledge_cancellation_by_result(task_id, stop).await?,
+                Storage::MySql(store) => store.acknowledge_cancellation_by_result(task_id, stop).await?,
+            };
+        }
+        outcome
+    }
+
+    async fn fail_activity_once(&self, task_id: &str, body: Value, raw: &[u8]) -> Result<Value> {
         let strict = self.activity_failure_causes_enabled();
         if strict {
             super::failure_causes::refuse_duplicate_members(raw)?;
@@ -3807,6 +3861,18 @@ async fn task_offer_replay_survives_heartbeat_and_fences_reregistration() {
 /// request, and that nested completion proves the same lease owner. Carry the
 /// caller's registration token so the nested lease check sees the credential
 /// the outer activity request presented.
+/// The fields a stale result's stop check reads (Server #1991): the attempt,
+/// its owner and the owner's lease credential, without the result payload.
+fn result_stop_fields(body: &Value) -> Value {
+    let mut fields = serde_json::Map::new();
+    for key in ["activity_attempt_id", "lease_owner", "registration_token"] {
+        if let Some(value) = body.get(key) {
+            fields.insert(key.to_owned(), value.clone());
+        }
+    }
+    Value::Object(fields)
+}
+
 fn carry_lease_credential(body: &Value, commands: &mut Value) {
     if let Some(token) = body.get("registration_token") {
         commands["registration_token"] = token.clone();
