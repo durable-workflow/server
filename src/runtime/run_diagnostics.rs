@@ -477,6 +477,68 @@ where
                 "expires_at":json_time(Some(heartbeat + Duration::seconds(FLEET_TTL_SECONDS)))})).collect::<Vec<_>>()})
     }
 
+    /// Server #1977: whether a live worker on the task's queue can take a
+    /// ready task that delivers an accepted update, and if none can, what
+    /// each lacks, in the order the lease checks it
+    /// (`update_worker_supported`). Nothing is reported for a task whose
+    /// update is no longer accepted, or when no live worker on the queue
+    /// serves the workflow type, which other diagnostics name.
+    async fn update_fleet(&self, run_id: &str, workflow_type: Option<&str>, queue: Option<&str>, update_id: &str, at: DateTime<Utc>) -> Result<UpdateFleet> {
+        let (Some(workflow_type), Some(queue)) = (workflow_type, queue) else {
+            return Ok(UpdateFleet::default());
+        };
+        let Some(update) = Self::query("SELECT update_name,arguments FROM workflow_updates WHERE id=$1 AND workflow_run_id=$2 AND status='accepted'")
+            .bind(update_id).bind(run_id).fetch_optional(&self.pool).await?
+        else {
+            return Ok(UpdateFleet::default());
+        };
+        let name = DB::string(&update, "update_name")?;
+        let protected = super::updates::protected_update_arguments(&DB::string(&update, "arguments")?);
+        let workers = Self::query("SELECT worker_id,status,last_heartbeat_at,supported_workflow_types,capabilities,workflow_command_contracts FROM workflow_worker_registrations WHERE namespace=$1 AND task_queue=$2 AND status='active'")
+            .bind(self.namespace.as_ref()).bind(queue).fetch_all(&self.pool).await?;
+        let mut live = Vec::new();
+        for worker in &workers {
+            let fresh = DB::optional_instant(worker, "last_heartbeat_at")?.is_some_and(|beat| beat > at - Duration::seconds(super::updates::UPDATE_WORKER_TTL_SECONDS));
+            let serves = DB::optional_document_row(worker, "supported_workflow_types")?
+                .and_then(|types| types.as_array().map(|types| types.iter().any(|value| value == workflow_type)))
+                .unwrap_or(false);
+            if fresh && serves {
+                live.push(worker);
+            }
+        }
+        if live.is_empty() {
+            return Ok(UpdateFleet::default());
+        }
+        let (mut capable, mut protects, mut declares) = (false, false, false);
+        for worker in live {
+            let capabilities = DB::optional_document_row(worker, "capabilities")?.unwrap_or(Value::Null);
+            if !capabilities.as_array().is_some_and(|names| names.iter().any(|value| value == "workflow_updates")) {
+                continue;
+            }
+            capable = true;
+            if protected && !super::update_validation::supports_protected_updates(&capabilities) {
+                continue;
+            }
+            protects = true;
+            let contracts = DB::optional_document_row(worker, "workflow_command_contracts")?.unwrap_or(Value::Null);
+            if contracts[workflow_type]["updates"].as_array().is_some_and(|names| names.iter().any(|value| value == name.as_str())) {
+                declares = true;
+                break;
+            }
+        }
+        let fleet = format!("No live worker for workflow type [{workflow_type}] on task queue [{queue}]");
+        let (reason, message) = if declares {
+            return Ok(UpdateFleet { supported: json!(true), ..UpdateFleet::default() });
+        } else if !capable {
+            ("update_capability_missing", format!("{fleet} lists the workflow_updates capability, so none can take update [{name}]."))
+        } else if !protects {
+            ("protected_update_capability_missing", format!("{fleet} that lists workflow_updates accepts protected update arguments, which update [{name}] carries."))
+        } else {
+            ("update_not_declared", format!("{fleet} that lists workflow_updates declares update [{name}] in workflow_command_contracts[{workflow_type}].updates."))
+        };
+        Ok(UpdateFleet { supported: json!(false), reason: json!(reason), message: json!(message) })
+    }
+
     async fn task_rows(&self, run: &DB::Row, summary: &Summary, at: DateTime<Utc>, fleet: &[(String, Option<String>, Vec<String>, DateTime<Utc>)]) -> Result<Vec<Value>> {
         let run_id = DB::string(run, "id")?;
         let rows = Self::query("SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') ORDER BY available_at,created_at,id LIMIT 25")
@@ -503,6 +565,12 @@ where
             let compatibility = trimmed(DB::optional_string(row, "compatibility")?).or(run_compatibility.clone());
             let queue = DB::optional_string(row, "queue")?.or(run_queue.clone());
             let (in_fleet, fleet_reason) = fleet_supports(fleet, compatibility.as_deref(), queue.as_deref());
+            let update = match payload["workflow_update_id"].as_str() {
+                Some(update_id) if state.status == "ready" => {
+                    self.update_fleet(&run_id, DB::optional_string(run, "workflow_type")?.as_deref(), queue.as_deref(), update_id, at).await?
+                }
+                _ => UpdateFleet::default(),
+            };
             let replay_blocked = payload["replay_blocked"] == true;
             let wait_kind = payload_text("workflow_wait_kind");
             let resume = payload_text("resume_source_kind");
@@ -537,6 +605,8 @@ where
                 "summary":summary_text,"compatibility":compatibility,"compatibility_supported":supported,
                 "compatibility_reason":compatibility.as_ref().map(|required| format!("Requires compatibility [{required}]; this worker supports [none].")),
                 "compatibility_supported_in_fleet":in_fleet,"compatibility_fleet_reason":fleet_reason,
+                "update_supported_in_fleet":update.supported,"update_fleet_reason":update.reason,
+                "update_fleet_message":update.message,
                 "dispatch_failed":state.dispatch_failed(),"dispatch_overdue":state.dispatch_overdue(at),
                 "claim_failed":state.claim_failed(),"available_at":json_time(state.available_at),
                 "leased_at":json_time(DB::optional_instant(row,"leased_at")?),
@@ -1095,6 +1165,15 @@ where
     }
 }
 
+/// A pending update task's fleet support (Server #1977): null fields when
+/// the task delivers no accepted update or no live worker serves its type.
+#[derive(Default)]
+struct UpdateFleet {
+    supported: Value,
+    reason: Value,
+    message: Value,
+}
+
 /// `WorkerCompatibilityFleet::detailsForNamespace` support for a marker.
 pub(super) fn fleet_supports(snapshots: &[(String, Option<String>, Vec<String>, DateTime<Utc>)], compatibility: Option<&str>, queue: Option<&str>) -> (bool, Option<String>) {
     let Some(required) = compatibility else {
@@ -1228,7 +1307,9 @@ fn pending_task_view(task: &Value) -> Value {
         "compatibility":task["compatibility"],"compatibility_supported":task["compatibility_supported"],
         "compatibility_reason":task["compatibility_reason"],
         "compatibility_supported_in_fleet":task["compatibility_supported_in_fleet"],
-        "compatibility_fleet_reason":task["compatibility_fleet_reason"],"available_at":task["available_at"],
+        "compatibility_fleet_reason":task["compatibility_fleet_reason"],
+        "update_supported_in_fleet":task["update_supported_in_fleet"],"update_fleet_reason":task["update_fleet_reason"],
+        "update_fleet_message":task["update_fleet_message"],"available_at":task["available_at"],
         "leased_at":task["leased_at"],"lease_owner":task["lease_owner"],"lease_expires_at":task["lease_expires_at"],
         "lease_expired":task["lease_expired"],"attempt_count":task["attempt_count"],"repair_count":task["repair_count"],
         "consecutive_fault_count":task["consecutive_fault_count"],
@@ -1334,6 +1415,10 @@ fn findings(payload: &Value) -> Vec<Value> {
             "message":format!("A workflow task requires compatibility [{compatibility}], but no active worker on its task queue advertises that marker."),
             "task_id":task["task_id"],"task_queue":task["queue"],"compatibility":compatibility,
             "compatibility_fleet_reason":task["compatibility_fleet_reason"]}));
+    }
+    if let Some(task) = tasks.iter().find(|task| task["update_supported_in_fleet"] == false) {
+        findings.push(json!({"severity":"error","code":"no_update_capable_worker","message":task["update_fleet_message"],
+            "task_id":task["task_id"],"task_queue":task["queue"],"update_fleet_reason":task["update_fleet_reason"]}));
     }
     let queues = &payload["activity_task_queues"];
     findings.extend(activity_routing_findings(&activities, |queue| Some(active_pollers(&queues[queue])), false));
