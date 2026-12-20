@@ -125,9 +125,10 @@ async fn invalid_upserts_are_refused_without_history() {
     assert!(poll(&app, "plain-worker", "workflow").await.is_null());
     assert!(poll(&app, "typed-worker", "workflow").await.is_object());
     // A worker registering the capability needs protocol 1.16.
-    let registered = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id":"old-worker",
+    let registered = published_schemas::refusing("a capability without its manifest, on protocol 1.15",
+        request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id":"old-worker",
         "task_queue":"test","runtime":"rust","supported_workflow_types":["echo"],"supported_activity_types":[],
-        "capabilities":["typed_search_attributes"]}), "1.15").await;
+        "capabilities":["typed_search_attributes"]}), "1.15")).await;
     assert_eq!(registered.0, StatusCode::CONFLICT, "{}", registered.1);
     assert_eq!(registered.1["reason"], "workflow_metadata_capability_protocol_mismatch");
     runtime.close().await;

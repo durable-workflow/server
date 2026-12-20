@@ -27,7 +27,8 @@ async fn register_at(app: &Router, version: &str, fields: Value) -> (StatusCode,
 #[tokio::test]
 async fn the_manifest_is_required_from_protocol_1_18() {
     let (_database, app) = app().await;
-    let (status, body) = register_at(&app, "1.19", json!({})).await;
+    let (status, body) = published_schemas::refusing("registration without a capability manifest",
+        register_at(&app, "1.19", json!({}))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["reason"], "validation_failed");
     assert_eq!(body["errors"]["capability_manifest"], json!(["The capability manifest field is required."]), "{body}");
@@ -35,10 +36,12 @@ async fn the_manifest_is_required_from_protocol_1_18() {
     assert_eq!(body["protocol_version"], "1.20");
     assert!(body["server_capabilities"].is_object(), "{body}");
 
-    let (status, body) = register_at(&app, "1.17", json!({})).await;
+    let (status, body) = published_schemas::refusing("registration below protocol 1.18 without a capability manifest",
+        register_at(&app, "1.17", json!({}))).await;
     assert_eq!(status, StatusCode::CREATED, "an older worker needs no manifest: {body}");
 
-    let (status, body) = register_at(&app, "1.19", json!({"capability_manifest": {"local_activities": {}}})).await;
+    let (status, body) = published_schemas::refusing("capability manifest missing entries and fields",
+        register_at(&app, "1.19", json!({"capability_manifest": {"local_activities": {}}}))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(
         body["errors"],
@@ -53,7 +56,8 @@ async fn the_manifest_is_required_from_protocol_1_18() {
     // A scalar entry is not an array and has no fields to require.
     let mut manifest = affinity(false, false, false);
     manifest["worker_sessions"] = json!("no");
-    let (status, body) = register_at(&app, "1.19", json!({"capability_manifest": manifest})).await;
+    let (status, body) = published_schemas::refusing("scalar capability manifest entry",
+        register_at(&app, "1.19", json!({"capability_manifest": manifest}))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["errors"], json!({"capability_manifest.worker_sessions": ["The capability_manifest.worker_sessions field must be an array."]}), "{body}");
 }
@@ -62,8 +66,9 @@ async fn the_manifest_is_required_from_protocol_1_18() {
 async fn registration_fields_follow_php_rules() {
     let (_database, app) = app().await;
     let manifest = affinity(false, false, false);
-    let (status, body) = register_at(&app, "1.19", json!({"capability_manifest": manifest, "runtime": "cobol",
-        "process_metrics": {"cpu_percent": "high"}, "heartbeat_interval_seconds": 0})).await;
+    let (status, body) = published_schemas::refusing("unknown runtime and invalid registration fields",
+        register_at(&app, "1.19", json!({"capability_manifest": manifest, "runtime": "cobol",
+            "process_metrics": {"cpu_percent": "high"}, "heartbeat_interval_seconds": 0}))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(
         body["errors"],
@@ -80,7 +85,8 @@ async fn registration_fields_follow_php_rules() {
     let mut manifest = affinity(false, false, false);
     manifest["local_activities"]["implementation"] = json!("  sdk  ");
     manifest["local_activities"]["extra"] = json!("dropped");
-    let (status, body) = register_at(&app, "1.19", json!({"worker_id": "", "task_queue": " test ", "capability_manifest": manifest})).await;
+    let (status, body) = published_schemas::refusing("empty worker_id and unknown manifest field, which PHP accepts",
+        register_at(&app, "1.19", json!({"worker_id": "", "task_queue": " test ", "capability_manifest": manifest}))).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let worker_id = body["worker_id"].as_str().unwrap();
     assert_eq!(worker_id.len(), 26, "{body}");
@@ -101,8 +107,13 @@ async fn capability_guards_refuse_like_php() {
     let refused = |capabilities: Value, version: &'static str, manifest: Value| {
         let app = app.clone();
         async move {
-            let (status, body) =
-                register_at(&app, version, json!({"capabilities": capabilities, "capability_manifest": manifest})).await;
+            let without_manifest = manifest.is_null();
+            let call = register_at(&app, version, json!({"capabilities": capabilities, "capability_manifest": manifest}));
+            let (status, body) = if without_manifest {
+                published_schemas::refusing("registration below protocol 1.18 with a null capability manifest", call).await
+            } else {
+                call.await
+            };
             assert_eq!(status, StatusCode::CONFLICT, "{body}");
             assert_eq!(body["registered"], false, "{body}");
             assert_eq!(body["protocol_version"], "1.20", "{body}");
@@ -167,21 +178,24 @@ async fn unadvertised_affinity_accepts_older_workers_and_replaces_prior_support(
     unsupported["local_activities"]["minimum_protocol_version"] = json!("1.13");
     unsupported["worker_sessions"] = json!({"supported": 0});
     unsupported["sticky_execution"] = json!({"supported": false});
-    let (status, body) = register_at(&app, "1.13", json!({"capability_manifest": unsupported})).await;
+    let (status, body) = published_schemas::refusing("integer supported flag, which PHP reads as false",
+        register_at(&app, "1.13", json!({"capability_manifest": unsupported}))).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["capability_manifest"]["local_activities"], unsupported["local_activities"]);
     assert_eq!(body["capability_manifest"]["worker_sessions"], affinity(false, false, false)["worker_sessions"]);
     assert_eq!(body["capability_manifest"]["sticky_execution"], affinity(false, false, false)["sticky_execution"]);
 
-    let (status, body) = register_at(&app, "1.18", json!({
-        "capabilities": ["local_activities"], "capability_manifest": unsupported,
-    })).await;
+    let (status, body) = published_schemas::refusing("integer supported flag, which PHP reads as false",
+        register_at(&app, "1.18", json!({
+            "capabilities": ["local_activities"], "capability_manifest": unsupported,
+        }))).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["reason"], "worker_capability_manifest_mismatch");
 
     let mut malformed = unsupported.clone();
     malformed["local_activities"]["minimum_protocol_version"] = json!("invalid");
-    let (status, body) = register_at(&app, "1.18", json!({"capability_manifest": malformed})).await;
+    let (status, body) = published_schemas::refusing("malformed minimum_protocol_version",
+        register_at(&app, "1.18", json!({"capability_manifest": malformed}))).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["reason"], "worker_capability_protocol_floor_mismatch");
 
@@ -199,15 +213,17 @@ async fn unadvertised_affinity_accepts_older_workers_and_replaces_prior_support(
     assert_eq!(body["capabilities"], json!(["local_activities"]));
 
     positive["local_activities"] = json!({"supported": true});
-    let (status, body) = register_at(&app, "1.18", json!({
-        "capabilities": ["local_activities"], "capability_manifest": positive,
-    })).await;
+    let (status, body) = published_schemas::refusing("supported entry without minimum_protocol_version",
+        register_at(&app, "1.18", json!({
+            "capabilities": ["local_activities"], "capability_manifest": positive,
+        }))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(body["errors"]["capability_manifest.local_activities.minimum_protocol_version"].is_array(), "{body}");
 
-    let (status, body) = register_at(&app, "1.18", json!({
-        "capabilities": [], "capability_manifest": unsupported,
-    })).await;
+    let (status, body) = published_schemas::refusing("integer supported flag, which PHP reads as false",
+        register_at(&app, "1.18", json!({
+            "capabilities": [], "capability_manifest": unsupported,
+        }))).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let (status, worker) = request(&app, "GET", "/api/workers/admitted", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{worker}");
@@ -261,7 +277,8 @@ async fn parallel_group_policy_registration_preserves_the_canonical_descriptor()
     }
     for mut invalid in malformed {
         invalid["task_queue"] = json!("different-queue");
-        let (status, rejected) = register_at(&app, "1.20", invalid.clone()).await;
+        let (status, rejected) = published_schemas::refusing("invalid parallel group policy registration vector",
+            register_at(&app, "1.20", invalid.clone())).await;
         assert_eq!(status, StatusCode::CONFLICT, "request={invalid} response={rejected}");
         assert_eq!(rejected["registered"], false, "{rejected}");
     }

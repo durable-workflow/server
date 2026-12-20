@@ -67,8 +67,8 @@ async fn a_local_prefix_commits_under_the_claim_and_retries_from_its_receipt() {
         json!({"checkpoint_id":"local-2","start_sequence":1,"commands":[marker("late")]}), "1.20").await;
     assert_eq!((status, stale["reason"].clone()), (StatusCode::CONFLICT, json!("local_activity_checkpoint_sequence_mismatch")), "{stale}");
     // A local report reconstructs an executed callback; it is not a prefix.
-    let (status, report) = checkpoint(&app, &task,
-        json!({"checkpoint_id":"local-3","start_sequence":3,"commands":[{"type":"record_local_activity"}]}), "1.20").await;
+    let (status, report) = published_schemas::refusing("a bare record_local_activity report in a prefix", checkpoint(&app, &task,
+        json!({"checkpoint_id":"local-3","start_sequence":3,"commands":[{"type":"record_local_activity"}]}), "1.20")).await;
     assert_eq!(status, StatusCode::CONFLICT, "{report}");
 
     // The two receipts are separate: a scope checkpoint with the same id is
@@ -258,17 +258,19 @@ async fn preparation_refuses_what_it_cannot_admit() {
         (json!({}), 2, "local_activity_command_prefix_not_recorded"),
         (json!({"parallel_group_path":[{"parallel_group_id":"g"}]}), 1, "local_activity_group_not_admitted"),
     ] {
-        let (status, answer) = prepare(&app, &task, sequence, "a", descriptor(fields.clone())).await;
+        let (status, answer) = published_schemas::refusing("invalid local activity preparation vector",
+            prepare(&app, &task, sequence, "a", descriptor(fields.clone()))).await;
         assert_eq!((status, answer["reason"].clone(), answer["prepared"].clone()), (StatusCode::CONFLICT, json!(reason), json!(false)), "{fields}: {answer}");
     }
     let (status, policy) = prepare(&app, &task, 1, "a", descriptor(json!({"cancellation_policy":"try_cancel"}))).await;
     assert_eq!((status, policy["reason"].clone()), (StatusCode::CONFLICT, json!("prepared_local_activity_cancellation_policy_not_supported")), "{policy}");
-    let (status, contract) = prepare(&app, &task, 1, "a", descriptor(json!({"retry_policy":{"contract_version":2}}))).await;
+    let (status, contract) = prepare(&app, &task, 1, "a", descriptor(json!({"retry_policy":{"contract_version":2,"mode":"explicit","backoff_seconds":[0]}}))).await;
     assert_eq!((status, contract["required_capability"].clone()), (StatusCode::CONFLICT, json!("activity_retry_delay_override_v1")), "{contract}");
     let (status, missing) = operate(&app, &task, &json!("no-such-attempt"), "control", json!({})).await;
     assert_eq!((status, missing["reason"].clone()), (StatusCode::NOT_FOUND, json!("activity_attempt_not_found")), "{missing}");
-    let (status, older) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/local-activities/prepare", task["task_id"].as_str().unwrap()),
-        json!({}), "1.19").await;
+    let (status, older) = published_schemas::refusing("an empty preparation body on protocol 1.19",
+        request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/local-activities/prepare", task["task_id"].as_str().unwrap()),
+        json!({}), "1.19")).await;
     assert_eq!((status, older["unavailable"].clone()), (StatusCode::CONFLICT, json!(["request_protocol"])), "{older}");
     // Nothing was admitted: the first valid preparation is attempt 1.
     let (status, prepared) = prepare(&app, &task, 1, "a", descriptor(json!({}))).await;

@@ -261,7 +261,8 @@ async fn validators_approve_and_reject_updates_before_acceptance() {
     assert!(task["history_events"].as_array().is_some_and(|events| !events.is_empty()), "{task}");
     assert!(task["history_export"].is_object(), "{task}");
     let id = task["update_validation_task_id"].as_str().unwrap().to_owned();
-    let (status, body) = complete(&app, &id, "reject", json!({"lease_owner":"validator","update_validation_attempt":1})).await;
+    let (status, body) = published_schemas::refusing("rejection without a failure",
+        complete(&app, &id, "reject", json!({"lease_owner":"validator","update_validation_attempt":1}))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["errors"], json!({"failure":["The failure field is required."],"failure.message":["The failure.message field is required."]}));
     let (status, body) = complete(&app, &id, "reject", json!({"lease_owner":"validator","update_validation_attempt":1,
@@ -403,8 +404,9 @@ async fn validation_routes_time_out_and_fence_like_php() {
     let (status, body) = request(&app, "POST", "/api/workflows/changed-run/update/approve_me", update_body(1, Some("i1"))).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!((body["reason"].clone(), body["retryable"].clone()), (json!("update_validator_worker_incompatible"), json!(true)));
-    let (status, body) = request(&app, "POST", "/api/worker/workflow-tasks/poll",
-        json!({"worker_id":"changed","task_queue":"q-changed","timeout_seconds":0,"task_kinds":["workflow","activity"]})).await;
+    let (status, body) = request_refused(&app, "POST", "/api/worker/workflow-tasks/poll",
+        json!({"worker_id":"changed","task_queue":"q-changed","timeout_seconds":0,"task_kinds":["workflow","activity"]}),
+        "unknown task kind").await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["errors"], json!({"task_kinds.1":["The selected task_kinds.1 is invalid."]}));
 

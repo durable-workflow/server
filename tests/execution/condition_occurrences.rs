@@ -362,9 +362,12 @@ async fn optional_occurrences_match_php_and_invalid_types_leave_the_attempt_usab
         let prefix = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
         for invalid in [json!(7), json!(true), json!([]), json!({})] {
             assert_eq!(
-                finish_task(&app, &task, json!([condition(invalid)]))
-                    .await
-                    .0,
+                published_schemas::refusing(
+                    "condition wait occurrence id not a string",
+                    finish_task(&app, &task, json!([condition(invalid)]))
+                )
+                .await
+                .0,
                 StatusCode::UNPROCESSABLE_ENTITY
             );
             assert_eq!(

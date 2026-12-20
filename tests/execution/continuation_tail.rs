@@ -178,7 +178,8 @@ async fn a_malformed_tail_request_is_refused_before_any_write() {
     let history = sequences(&recorded_history(&app, "tail-refused", &task).await);
     for body in refused {
         heartbeat().await;
-        let (status, answer) = complete(&app, &task, body.clone()).await;
+        let (status, answer) = published_schemas::refusing("malformed continuation tail request vector",
+            complete(&app, &task, body.clone())).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {answer}");
         assert_eq!(answer["reason"], "invalid_continuation_tail", "{body}: {answer}");
         assert_eq!(table_counts(&database).await, before, "{body} wrote nothing");

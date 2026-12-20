@@ -28,10 +28,11 @@ async fn completions_follow_php_s_transport_rules() {
     let timer = json!({"type":"start_timer","delay_seconds":3600});
 
     // The rules come before the lease owner is checked.
-    let (message, _) = refused(&app, &task, json!({"lease_owner":"someone-else",
-        "workflow_task_attempt":task["workflow_task_attempt"],"commands":[{"type":5}]})).await;
+    let (message, _) = published_schemas::refusing("command type not a string", refused(&app, &task, json!({"lease_owner":"someone-else",
+        "workflow_task_attempt":task["workflow_task_attempt"],"commands":[{"type":5}]}))).await;
     assert_eq!(message, "The commands.0.type field must be a string.");
-    let (message, errors) = refused(&app, &task, json!({"workflow_task_attempt":"x","commands":[timer]})).await;
+    let (message, errors) = published_schemas::refusing("no lease owner and a non-integer attempt",
+        refused(&app, &task, json!({"workflow_task_attempt":"x","commands":[timer]}))).await;
     assert_eq!(message, "The lease owner field is required. (and 1 more error)");
     assert_eq!(errors["workflow_task_attempt"], json!(["The workflow task attempt field must be an integer."]));
     for (commands, expected) in [
@@ -49,17 +50,20 @@ async fn completions_follow_php_s_transport_rules() {
         (json!([{"type":"start_timer","delay_seconds":"x"},{"type":"complete_workflow","message":[]}]),
             "The commands.0.delay_seconds field must be an integer. (and 1 more error)"),
     ] {
-        let (message, _) = refused(&app, &task, completion(&task, commands)).await;
+        let (message, _) = published_schemas::refusing("invalid completion command vector",
+            refused(&app, &task, completion(&task, commands))).await;
         assert_eq!(message, expected);
     }
-    let (message, errors) = refused(&app, &task, json!({"lease_owner":task["lease_owner"],
-        "workflow_task_attempt":task["workflow_task_attempt"],"commands":[timer],"sticky_cache":{"worker_id":"w"}})).await;
+    let (message, errors) = published_schemas::refusing("sticky cache without its required fields",
+        refused(&app, &task, json!({"lease_owner":task["lease_owner"],
+        "workflow_task_attempt":task["workflow_task_attempt"],"commands":[timer],"sticky_cache":{"worker_id":"w"}}))).await;
     assert_eq!(message, "The sticky cache.workflow id field is required when sticky cache is present. (and 3 more errors)");
     assert_eq!(errors["sticky_cache.ttl_seconds"], json!(["The sticky cache.ttl seconds field is required when sticky cache is present."]));
 
     // Digit strings are integers once the rules pass.
-    let (status, body) = request(&app, "POST", &path(&task), json!({"lease_owner":task["lease_owner"],
-        "workflow_task_attempt":task["workflow_task_attempt"].to_string(),"commands":[{"type":"start_timer","delay_seconds":"7"}]})).await;
+    let (status, body) = request_refused(&app, "POST", &path(&task), json!({"lease_owner":task["lease_owner"],
+        "workflow_task_attempt":task["workflow_task_attempt"].to_string(),"commands":[{"type":"start_timer","delay_seconds":"7"}]}),
+        "digit-string integers, accepted for PHP compatibility").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     runtime.close().await;
     database.remove().await;
@@ -90,7 +94,8 @@ async fn command_names_longer_than_their_columns_are_refused_before_any_write() 
         (json!({"type":"fail_update","update_id":"u","message":"m","exception_class":long(256)}), "exception_class", 255),
         (json!({"type":"record_local_activity","activity_type":"a","outcome":"failed","exception_type":long(256)}), "exception_type", 255),
     ] {
-        let (_, errors) = refused(&app, &task, completion(&task, json!([command]))).await;
+        let (_, errors) = published_schemas::refusing("command name longer than its column",
+            refused(&app, &task, completion(&task, json!([command])))).await;
         assert_eq!(errors[format!("commands.0.{field}")],
             json!([format!("The commands.0.{field} field must not be greater than {most} characters.")]), "{command}");
     }

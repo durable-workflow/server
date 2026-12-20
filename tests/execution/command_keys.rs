@@ -277,7 +277,7 @@ async fn unicode_request_keys_use_the_character_limit_and_keep_retry_identity() 
             assert_conflict(&request(&app, "POST", &path, input(2, Some(&key))).await,
                 &original.1, "arguments");
             let too_long = character.repeat(256);
-            let refused = request(&app, "POST", &path, input(1, Some(&too_long))).await;
+            let refused = request_refused(&app, "POST", &path, input(1, Some(&too_long)), "request id too long").await;
             assert_eq!(refused.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", refused.1);
             assert_eq!(refused.1["reason"], "validation_failed", "{}", refused.1);
             assert_eq!(table_counts(&database).await, before);

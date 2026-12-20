@@ -107,7 +107,7 @@ async fn a_signal_after_the_history_read_declines_and_leaves_ordinary_work() {
     let activity = leased_activity(&app, "signalled", "continuation-signalled").await;
     let (_, history) = continuation_history(&app, &activity, "signalled").await;
     assert_eq!(history["continuation"]["eligible"], true, "{history}");
-    let signal = request(&app, "POST", "/api/workflows/continuation-signalled/signal/note", json!([1])).await;
+    let signal = request(&app, "POST", "/api/workflows/continuation-signalled/signal/note", json!({"input": [1]})).await;
     assert_eq!(signal.0, StatusCode::ACCEPTED, "{}", signal.1);
     // The worker's next history read sees work it has not replayed.
     let (_, stale) = continuation_history(&app, &activity, "signalled").await;
@@ -221,7 +221,8 @@ async fn malformed_continuations_and_foreign_readers_write_nothing() {
         (malformed_v2, "invalid_continuation"),
         (wrong_version, "unsupported_continuation_version"),
     ] {
-        let (status, refused) = continue_activity(&app, &activity, body).await;
+        let (status, refused) = published_schemas::refusing("malformed continuation vector",
+            continue_activity(&app, &activity, body)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
         assert_eq!(refused["reason"], reason, "{refused}");
     }

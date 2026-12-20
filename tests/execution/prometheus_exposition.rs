@@ -290,7 +290,8 @@ async fn request_timing_uses_route_templates_and_separates_worker_polls() {
     assert_eq!(app.clone().oneshot(fallback).await.unwrap().status(), StatusCode::UNAUTHORIZED);
     let unauthenticated_poll = Request::builder().method("POST").uri("/api/worker/workflow-tasks/poll")
         .body(Body::empty()).unwrap();
-    assert_eq!(app.clone().oneshot(unauthenticated_poll).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    let unauthenticated = published_schemas::refusing("unauthenticated poll without a body", app.clone().oneshot(unauthenticated_poll));
+    assert_eq!(unauthenticated.await.unwrap().status(), StatusCode::UNAUTHORIZED);
     register(&app, "timing-worker", json!(["echo"]), json!([])).await;
     start(&app, "private-order-c").await;
     poll(&app, "timing-worker", "workflow").await;
@@ -380,7 +381,12 @@ async fn the_metrics_credential_reads_only_the_scrape_of_its_own_namespace() {
             ("POST", "/api/worker/workflow-tasks/poll", true),
         ] {
             let version = if worker { "1.20" } else { "2" };
-            let (status, _, body) = admission_http(&app, method, path, worker, Some(token), Some(version), Some(namespace), json!({})).await;
+            let call = admission_http(&app, method, path, worker, Some(token), Some(version), Some(namespace), json!({}));
+            let (status, _, body) = if worker {
+                published_schemas::refusing("empty worker request refused to a metrics credential", call).await
+            } else {
+                call.await
+            };
             assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path} as {namespace} metrics: {body}");
         }
     }

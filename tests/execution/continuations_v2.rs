@@ -235,7 +235,8 @@ async fn malformed_v2_requests_are_refused_before_any_write() {
     cases.push((without_poll, "continuation_requires_workflow_poll"));
     let before = table_counts(&database).await;
     for (body, reason) in cases {
-        let (status, refused) = continue_v2(&app, &seeded, body).await;
+        let (status, refused) = published_schemas::refusing("malformed v2 continuation vector",
+            continue_v2(&app, &seeded, body)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reason}: {refused}");
         assert_eq!(refused["reason"], reason, "{refused}");
         assert_eq!(table_counts(&database).await, before, "{reason} wrote nothing");
@@ -333,7 +334,7 @@ async fn proof_declines_keep_the_ordinary_completion_in_order() {
     // A signal committed first waits for the next workflow task; its event
     // moved the history past the worker's cache.
     let signalled = seed(&app, "v2-signalled", "v2-signalled", schedule()).await;
-    let (status, sent) = request(&app, "POST", "/api/workflows/v2-signalled/signal/note", json!([1])).await;
+    let (status, sent) = request(&app, "POST", "/api/workflows/v2-signalled/signal/note", json!({"input": [1]})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{sent}");
     assert_declined(&app, &signalled, v2_body(&signalled, timer(), "v2-signalled"), "history_changed").await;
 
@@ -628,7 +629,8 @@ async fn a_version_one_continuation_is_unchanged() {
     let mut unknown = claimless.clone();
     unknown["continuation"]["version"] = json!(3);
     for (body, reason) in [(claimless, "invalid_continuation"), (unknown, "unsupported_continuation_version")] {
-        let (status, refused) = continue_v2(&app, &seeded, body).await;
+        let (status, refused) = published_schemas::refusing("claimless v2 or unknown continuation version",
+            continue_v2(&app, &seeded, body)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
         assert_eq!(refused["reason"], reason, "{refused}");
     }

@@ -2,7 +2,8 @@
 //! (`RuntimeCredentialController`) and authenticates their tokens for one
 //! tenant namespace (`ConfiguredAuthProvider`).
 use super::*;
-use admission::admission_http;
+use admission::{admission_http, admission_http_with};
+use published_schemas::UNCHECKED_REQUEST_HEADER;
 
 const WORKER_TOKEN: &str = "dwr_fixture_worker_default_0123456789";
 const OPERATOR_TOKEN: &str = "dwr_fixture_operator_team_a_0123456789";
@@ -43,7 +44,9 @@ async fn runtime_credentials_are_managed_like_php() {
         credential(WORKER_TOKEN, json!(["worker"]), "default")).await;
     assert_eq!((status, reused["reason"].clone()), (StatusCode::CONFLICT, json!("runtime_credential_token_conflict")));
     // Validation follows the controller's rules and messages.
-    let (status, invalid) = admin(&app, "PUT", "/api/runtime-credentials/-bad", credential(WORKER_TOKEN, json!(["worker"]), "default")).await;
+    // The id breaks the published pattern on purpose.
+    let (status, _, invalid) = admission_http_with(&app, "PUT", "/api/runtime-credentials/-bad", false, Some("test-token"), Some("2"), None,
+        credential(WORKER_TOKEN, json!(["worker"]), "default"), &[(UNCHECKED_REQUEST_HEADER, "invalid credential id")]).await;
     assert_eq!((status, invalid["errors"]["credential_id"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!(["The credential id format is invalid."])));
     let (status, invalid) = admin(&app, "PUT", "/api/runtime-credentials/short",
         json!({"token":"short","subject":"s","roles":["admin"],"tenant":"bad tenant","claims":["x"]})).await;
@@ -168,7 +171,8 @@ async fn an_unreachable_credential_store_answers_a_retryable_503() {
     // Closing the pool makes every lookup fail as a lost database connection does.
     runtime.close().await;
     for (worker, path, version) in [(false, "/api/cluster/info", "2"), (true, "/api/worker/heartbeat", "1.20")] {
-        let (status, headers, body) = admission_http(&app, if worker { "POST" } else { "GET" }, path, worker, Some(WORKER_TOKEN), Some(version), None, json!({})).await;
+        let request_body = if worker { json!({"worker_id":"worker-a"}) } else { json!({}) };
+        let (status, headers, body) = admission_http(&app, if worker { "POST" } else { "GET" }, path, worker, Some(WORKER_TOKEN), Some(version), None, request_body).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
         assert_eq!((body["reason"].clone(), body["retryable"].clone(), body["retry_after_seconds"].clone()),
             (json!("backend_unavailable"), json!(true), json!(1)), "{path}: {body}");

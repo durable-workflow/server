@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "103"
+  version: "104"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -2931,7 +2931,15 @@ components:
           maximum: 4294967295
           description: Optional query capacity when the runtime advertises query_task_slot_reporting.
         task_slots: { $ref: "#/components/schemas/WorkerTaskSlotReport" }
-        workflow_definition_fingerprints: { type: object, additionalProperties: { type: string } }
+        workflow_definition_fingerprints:
+          description: >
+            Definition fingerprints keyed by supported workflow type. An empty
+            list, which a PHP client encodes for an empty map, is an empty map.
+          oneOf:
+            - type: object
+              additionalProperties: { type: string }
+            - type: array
+              maxItems: 0
         workflow_command_contracts:
           description: >
             Optional command declarations keyed by supported workflow type.

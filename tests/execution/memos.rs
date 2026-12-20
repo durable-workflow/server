@@ -149,12 +149,15 @@ async fn memo_protocol_floor_preserves_original_and_capable_claim_can_upsert() {
     let app = router(runtime.clone());
     let registration = json!({"worker_id":"memo-floor-worker", "task_queue":"test", "runtime":"php",
         "supported_workflow_types":["echo"], "supported_activity_types":[], "capabilities":["memo_upserts"]});
-    let (status, refused) = request_protocol(
-        &app,
-        "POST",
-        "/api/worker/register",
-        registration.clone(),
-        "1.13",
+    let (status, refused) = published_schemas::refusing(
+        "registration below protocol 1.18 without a capability manifest",
+        request_protocol(
+            &app,
+            "POST",
+            "/api/worker/register",
+            registration.clone(),
+            "1.13",
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -163,9 +166,12 @@ async fn memo_protocol_floor_preserves_original_and_capable_claim_can_upsert() {
         "workflow_metadata_capability_protocol_mismatch"
     );
     assert_eq!(
-        request_protocol(&app, "POST", "/api/worker/register", registration, "1.14")
-            .await
-            .0,
+        published_schemas::refusing(
+            "registration below protocol 1.18 without a capability manifest",
+            request_protocol(&app, "POST", "/api/worker/register", registration, "1.14"),
+        )
+        .await
+        .0,
         StatusCode::CREATED
     );
     let original = start(&app, "memo-floor-original").await;

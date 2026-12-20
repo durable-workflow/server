@@ -49,7 +49,8 @@ async fn a_replaced_owners_malformed_completion_is_refused_as_stale() {
 
     // The transport rules still run first: a command without a type is a
     // validation failure, stale claim or not.
-    let (status, body) = complete_as(&app, &replaced, 1, json!([{"result": null}])).await;
+    let (status, body) = published_schemas::refusing("command without a type",
+        complete_as(&app, &replaced, 1, json!([{"result": null}]))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     runtime.close().await;
     database.remove().await;

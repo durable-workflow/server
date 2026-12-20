@@ -96,7 +96,8 @@ async fn requested_pages_continue_at_the_default_size() {
     assert_eq!(sequences(&small["history_events"]), (51..=60).collect::<Vec<_>>());
     assert!(small["next_history_page_token"].is_string(), "{small}");
     for invalid in [json!(0), json!(1001), json!("ten")] {
-        let (status, refused) = continuation(&app, task, &token, json!({"history_page_size": invalid})).await;
+        let (status, refused) = published_schemas::refusing("invalid history page size vector",
+            continuation(&app, task, &token, json!({"history_page_size": invalid}))).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
         assert_eq!(refused["reason"], "invalid_page_size", "{refused}");
     }
@@ -135,7 +136,8 @@ async fn an_accepted_encoding_compresses_pages_of_fifty_or_more_events() {
         (json!(5), "The accept history encoding field must be a string."),
         (json!("x".repeat(65)), "The accept history encoding field must not be greater than 64 characters."),
     ] {
-        let (status, refused) = poll_with(&app, json!({"accept_history_encoding": value})).await;
+        let (status, refused) = published_schemas::refusing("invalid accept history encoding vector",
+            poll_with(&app, json!({"accept_history_encoding": value}))).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
         assert_eq!(refused["errors"]["accept_history_encoding"], json!([message]), "{refused}");
     }

@@ -884,7 +884,7 @@ async fn concurrent_cancel_terminate_vs_completion_storm() {
                     &path,
                     json!({
                         "lease_owner": "close-act-worker",
-                        "lease_token": t["lease_token"],
+                        "activity_attempt_id": t["activity_attempt_id"],
                         "registration_token": tok,
                         "result": envelope(Payload::String("act-ok".into()))
                     }),

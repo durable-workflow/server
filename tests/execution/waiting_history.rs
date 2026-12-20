@@ -133,7 +133,9 @@ async fn invalid_or_stale_waiting_reports_leave_original_attempt_usable() {
         json!({"message":"wait","type":"WorkflowTaskWaitingForHistory","stack_trace":[]}),
     ] {
         assert_eq!(
-            report(&app, &task, waiting(&task, failure)).await.0,
+            published_schemas::refusing("invalid waiting failure vector", report(&app, &task, waiting(&task, failure)))
+                .await
+                .0,
             StatusCode::UNPROCESSABLE_ENTITY
         );
         assert_eq!(

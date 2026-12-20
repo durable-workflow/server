@@ -293,7 +293,8 @@ async fn an_explicit_abandon_needs_a_deadline_and_a_1_20_cooperative_claim() {
     assert_eq!((old.0, old.1["reason"].clone(), old.1["unavailable"].clone()),
         (StatusCode::CONFLICT, json!("activity_cancellation_policy_not_supported"), json!(["request_protocol"])), "{}", old.1);
     let path = format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap());
-    let unbounded = request_protocol(&app, "POST", &path, completion(&task, abandon(Value::Null)), "1.20").await;
+    let unbounded = published_schemas::refusing("abandon without schedule_to_close_timeout",
+        request_protocol(&app, "POST", &path, completion(&task, abandon(Value::Null)), "1.20")).await;
     assert_eq!((unbounded.0, unbounded.1["reason"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!("validation_failed")), "{}", unbounded.1);
     assert_eq!(unbounded.1["errors"]["commands.0.schedule_to_close_timeout"],
         json!(["An abandoned remote activity requires a finite schedule_to_close_timeout."]));

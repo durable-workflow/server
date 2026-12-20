@@ -27,8 +27,9 @@ async fn worker_sessions_lease_renew_expire_and_close_like_php() {
     worker(&app, "other", json!([]), None).await;
 
     // Create: the ID trimmed, requirements de-duplicated, a string lease read.
-    let (status, created) = create(&app, json!({"worker_id":"holder","session_id":" s1 ","requirements":["gpu"," gpu "],
-        "lease_seconds":"60","connection":"c1"})).await;
+    let (status, created) = published_schemas::refusing("a string lease, read as an integer like PHP",
+        create(&app, json!({"worker_id":"holder","session_id":" s1 ","requirements":["gpu"," gpu "],
+        "lease_seconds":"60","connection":"c1"}))).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let session = &created["session"];
     assert_eq!((created["outcome"].clone(), created["status"].clone()), (json!("created"), json!(201)));
@@ -72,7 +73,8 @@ async fn worker_sessions_lease_renew_expire_and_close_like_php() {
     assert_eq!((status, mismatch["reason"].clone()), (StatusCode::CONFLICT, json!("session_owner_mismatch")));
 
     // Close, close again, and a closed ID stays unusable.
-    let (status, closed) = request(&app, "DELETE", "/api/worker/sessions/s1?worker_id=holder", Value::Null).await;
+    let (status, closed) = request_refused(&app, "DELETE", "/api/worker/sessions/s1?worker_id=holder", Value::Null,
+        "worker_id in the query string in place of a body, as PHP reads it").await;
     assert_eq!((status, closed["outcome"].clone()), (StatusCode::OK, json!("closed")), "{closed}");
     let (status, again) = request(&app, "DELETE", "/api/worker/sessions/s1", json!({"worker_id":"holder"})).await;
     assert_eq!((status, again["outcome"].clone(), again["session"]["closed_at"].clone()), (StatusCode::OK, json!("already_closed"), closed["session"]["closed_at"].clone()));
@@ -97,7 +99,8 @@ async fn worker_sessions_refuse_old_protocols_and_bad_requests() {
     worker(&app, "gate", json!([]), None).await;
     let (status, old) = request_protocol(&app, "POST", "/api/worker/sessions", json!({"worker_id":"gate","session_id":"g"}), "1.7").await;
     assert_eq!((status, old["reason"].clone(), old["minimum_protocol_version"].clone()), (StatusCode::CONFLICT, json!("worker_sessions_unavailable"), json!("1.8")), "{old}");
-    let (status, invalid) = request_protocol(&app, "POST", "/api/worker/sessions", json!({}), "1.8").await;
+    let (status, invalid) = published_schemas::refusing("a session request without its required fields",
+        request_protocol(&app, "POST", "/api/worker/sessions", json!({}), "1.8")).await;
     assert_eq!((status, invalid["errors"].as_object().unwrap().len()), (StatusCode::UNPROCESSABLE_ENTITY, 2), "{invalid}");
     let (status, unknown) = create(&app, json!({"worker_id":"nobody","session_id":"g"})).await;
     assert_eq!((status, unknown["reason"].clone()), (StatusCode::PRECONDITION_FAILED, json!("worker_not_registered")));
@@ -208,7 +211,7 @@ async fn session_numbers_are_bounded_on_every_path() {
         for value in [maximum + 1, i64::MAX] {
             let mut body = json!({"worker_id":"bounded","session_id":format!("too-large-{field}")});
             body[field] = json!(value);
-            let (status, refused) = create(&app, body).await;
+            let (status, refused) = published_schemas::refusing("session number above its maximum", create(&app, body)).await;
             assert_eq!((status, refused["errors"][field][0].clone()), (StatusCode::UNPROCESSABLE_ENTITY, message(field, maximum)), "{refused}");
         }
     }
@@ -227,8 +230,8 @@ async fn session_numbers_are_bounded_on_every_path() {
     };
     let before = lease().await;
     for value in [86_401, i64::MAX] {
-        let (status, refused) = request(&app, "POST", "/api/worker/sessions/at-maxima/heartbeat",
-            json!({"worker_id":"bounded","lease_seconds":value})).await;
+        let (status, refused) = request_refused(&app, "POST", "/api/worker/sessions/at-maxima/heartbeat",
+            json!({"worker_id":"bounded","lease_seconds":value}), "lease seconds above the maximum").await;
         assert_eq!((status, refused["errors"]["lease_seconds"][0].clone()), (StatusCode::UNPROCESSABLE_ENTITY,
             message("lease_seconds", 86_400)), "{refused}");
     }
@@ -332,7 +335,7 @@ async fn a_same_id_replacement_reacquires_the_session_and_fences_the_old_process
         }
         assert_eq!(shown().await, before, "a refused request changes nothing");
     }
-    let (status, invalid) = close(Some("not-a-token")).await;
+    let (status, invalid) = published_schemas::refusing("a malformed registration token", close(Some("not-a-token"))).await;
     assert_eq!((status, invalid["errors"]["registration_token"][0].clone()),
         (StatusCode::UNPROCESSABLE_ENTITY, json!("The registration token field format is invalid.")), "{invalid}");
     let (status, closed) = close(Some(&second)).await;

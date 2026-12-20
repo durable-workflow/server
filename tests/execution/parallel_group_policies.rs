@@ -342,7 +342,11 @@ async fn contract_registration_vectors_accept_or_refuse_before_any_write() {
         let Some(declared) = vector.get("registration") else { continue };
         let id = vector["id"].as_str().unwrap();
         let worker = format!("vector-worker-{offset}");
-        let (status, body) = register_declared(&app, &worker, declared).await;
+        let (status, body) = if vector["expected"]["registration"] == "refused" {
+            published_schemas::refusing("refused registration vector", register_declared(&app, &worker, declared)).await
+        } else {
+            register_declared(&app, &worker, declared).await
+        };
         let (described_status, described) = request(&app, "GET", &format!("/api/workers/{worker}"), Value::Null).await;
         match vector["expected"]["registration"].as_str().unwrap() {
             "accepted" => {

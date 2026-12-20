@@ -1661,6 +1661,12 @@ fn assert_poll_replay(first: &Value, repeated: &Value, message: &str) {
     assert_eq!(replay, *first, "{message}");
 }
 
+/// `request`, for a body the published specs refuse on purpose: `why`
+/// says what is invalid. The answer is still checked.
+async fn request_refused(app: &Router, method: &str, path: &str, body: Value, why: &str) -> (StatusCode, Value) {
+    request_protocol_with(app, method, path, body, "1.19", Some(why)).await
+}
+
 async fn request_protocol(
     app: &Router,
     method: &str,
@@ -1668,7 +1674,22 @@ async fn request_protocol(
     body: Value,
     worker_protocol: &str,
 ) -> (StatusCode, Value) {
-    let req = Request::builder()
+    request_protocol_with(app, method, path, body, worker_protocol, None).await
+}
+
+async fn request_protocol_with(
+    app: &Router,
+    method: &str,
+    path: &str,
+    body: Value,
+    worker_protocol: &str,
+    unchecked: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder();
+    if let Some(why) = unchecked {
+        req = req.header(published_schemas::UNCHECKED_REQUEST_HEADER, why);
+    }
+    let req = req
         .method(method)
         .uri(path)
         .header("authorization", "Bearer test-token")
@@ -1686,7 +1707,7 @@ async fn request_protocol(
                 "2"
             },
         )
-        .body(Body::from(body.to_string()))
+        .body(json_body(method, &body))
         .unwrap();
     let response = app.clone().oneshot(req).await.unwrap();
     let status = response.status();
@@ -1703,6 +1724,16 @@ async fn request_protocol(
         worker_envelope_sweep(method, path, status, header.as_deref(), &body);
     }
     (status, body)
+}
+
+/// `body` as a JSON request body. A read or delete without members sends
+/// none, as clients do, since those operations declare no request body.
+fn json_body(method: &str, body: &Value) -> Body {
+    let empty = body.is_null() || body.as_object().is_some_and(serde_json::Map::is_empty);
+    if empty && matches!(method, "GET" | "HEAD" | "DELETE") {
+        return Body::empty();
+    }
+    Body::from(body.to_string())
 }
 
 /// Every worker-plane JSON object answer this suite sees carries the
@@ -2648,7 +2679,7 @@ async fn updates_preserve_original_receipts_and_fence_recovered_tasks_across_poo
         ),
     ] {
         assert_eq!(
-            request(&a, "POST", &test_path, body).await.1["reason"],
+            request_refused(&a, "POST", &test_path, body, "refused update request").await.1["reason"],
             reason
         );
     }
@@ -4229,11 +4260,12 @@ async fn cooperative_root_validation_and_concurrent_requests_preserve_one_origin
     );
     for budget in [json!(0), json!(-1), json!(3601), json!(1.5), json!(false)] {
         assert_eq!(
-            request(
+            request_refused(
                 &app_a,
                 "POST",
                 &path,
-                json!({"cleanup_timeout_seconds":budget})
+                json!({"cleanup_timeout_seconds":budget}),
+                "cleanup timeout out of range",
             )
             .await
             .0,
@@ -4241,7 +4273,7 @@ async fn cooperative_root_validation_and_concurrent_requests_preserve_one_origin
         );
     }
     assert_eq!(
-        request(&app_a, "POST", &path, json!({"reason":"λ".repeat(1001)}))
+        request_refused(&app_a, "POST", &path, json!({"reason":"λ".repeat(1001)}), "reason too long")
             .await
             .0,
         StatusCode::UNPROCESSABLE_ENTITY

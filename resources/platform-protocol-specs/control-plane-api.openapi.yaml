@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.control-plane-api
-  version: "17"
+  version: "18"
   summary: Durable Workflow control-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the standalone Durable Workflow
@@ -99,6 +99,7 @@ paths:
                 $ref: "./cluster-info-envelope.schema.json"
         "401": { $ref: "#/components/responses/ControlPlaneError" }
         "403": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /namespaces:
     get:
       tags: [namespaces]
@@ -106,6 +107,7 @@ paths:
       parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }]
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
     post:
       tags: [namespaces]
       operationId: createNamespace
@@ -123,6 +125,7 @@ paths:
       responses:
         "201": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "422": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /namespaces/{namespace}:
     get:
       tags: [namespaces]
@@ -133,6 +136,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "404": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
     put:
       tags: [namespaces]
       operationId: updateNamespace
@@ -152,6 +156,21 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "422": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+    delete:
+      tags: [namespaces]
+      operationId: deleteNamespace
+      description: >-
+        Deletes the namespace and its records. Answers 207 while committed
+        external payload deletions are still pending, with their counts under
+        external_payload_cleanup.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+        - $ref: "#/components/parameters/NamespacePath"
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        "207": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /namespaces/{namespace}/external-storage:
     put:
       tags: [namespaces]
@@ -163,6 +182,35 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "422": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /namespaces/{namespace}/retention-plan:
+    post:
+      tags: [namespaces]
+      operationId: planNamespaceRetention
+      description: >-
+        Read-only, point-in-time plan of what a retention change would prune in
+        the namespace.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+        - $ref: "#/components/parameters/NamespacePath"
+      requestBody: { $ref: "#/components/requestBodies/JsonObject" }
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /namespaces/{namespace}/retention-plan/apply:
+    post:
+      tags: [namespaces]
+      operationId: applyNamespaceRetention
+      description: >-
+        Applies a retention change from its plan. A stale policy or plan
+        revision is refused with 409.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+        - $ref: "#/components/parameters/NamespacePath"
+      requestBody: { $ref: "#/components/requestBodies/JsonObject" }
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /runtime-credentials:
     get:
       tags: [runtime-credentials]
@@ -171,6 +219,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "403": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /runtime-credentials/{credentialId}:
     get:
       tags: [runtime-credentials]
@@ -181,6 +230,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "404": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
     put:
       tags: [runtime-credentials]
       operationId: putRuntimeCredential
@@ -193,6 +243,7 @@ paths:
         "201": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "409": { $ref: "#/components/responses/ControlPlaneError" }
         "422": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
     delete:
       tags: [runtime-credentials]
       operationId: revokeRuntimeCredential
@@ -202,6 +253,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "404": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /runtime-credentials/{credentialId}/rotate:
     post:
       tags: [runtime-credentials]
@@ -215,6 +267,7 @@ paths:
         "404": { $ref: "#/components/responses/ControlPlaneError" }
         "409": { $ref: "#/components/responses/ControlPlaneError" }
         "422": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /storage/test:
     post:
       tags: [system]
@@ -224,6 +277,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "422": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows:
     get:
       tags: [workflows]
@@ -233,6 +287,7 @@ paths:
         - $ref: "#/components/parameters/PageQuery"
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
     post:
       tags: [workflows]
       operationId: startWorkflow
@@ -250,6 +305,7 @@ paths:
         "201": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "409": { $ref: "#/components/responses/ControlPlaneError" }
         "422": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflow-version-usage:
     get:
       tags: [workflows]
@@ -342,6 +398,7 @@ paths:
                   has_more: { type: boolean }
                   next_cursor: { type: [string, "null"] }
         "422": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/import/embedded-v2:
     post:
       tags: [workflows]
@@ -351,7 +408,8 @@ paths:
       responses:
         "201": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "409": { $ref: "#/components/responses/ControlPlaneError" }
-        "422": { $ref: "#/components/responses/ControlPlaneError" }
+        "422": { $ref: "#/components/responses/ImportRefusal" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/import/history:
     post:
       tags: [workflows]
@@ -368,7 +426,8 @@ paths:
         "201": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "403": { $ref: "#/components/responses/ControlPlaneError" }
         "409": { $ref: "#/components/responses/ControlPlaneError" }
-        "422": { $ref: "#/components/responses/ControlPlaneError" }
+        "422": { $ref: "#/components/responses/ImportRefusal" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}:
     get:
       tags: [workflows]
@@ -389,6 +448,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "404": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/signal/{signalName}:
     post:
       tags: [workflows]
@@ -408,6 +468,7 @@ paths:
         "202": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "404": { $ref: "#/components/responses/ControlPlaneError" }
         "422": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/message-streams:
     get:
       tags: [workflows]
@@ -418,6 +479,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "404": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/message-streams/{streamName}:
     get:
       tags: [workflows]
@@ -430,6 +492,7 @@ paths:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "404": { $ref: "#/components/responses/ControlPlaneError" }
         "422": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/message-streams/{streamName}/messages:
     post:
       tags: [workflows]
@@ -449,6 +512,7 @@ paths:
         "404": { $ref: "#/components/responses/ControlPlaneError" }
         "409": { $ref: "#/components/responses/ControlPlaneError" }
         "422": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/query/{queryName}:
     post:
       tags: [workflows]
@@ -462,6 +526,7 @@ paths:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "404": { $ref: "#/components/responses/ControlPlaneError" }
         "422": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/update/{updateName}:
     post:
       tags: [workflows]
@@ -476,6 +541,7 @@ paths:
         "202": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "404": { $ref: "#/components/responses/ControlPlaneError" }
         "422": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/cancel:
     post:
       tags: [workflows]
@@ -485,7 +551,8 @@ paths:
         - $ref: "#/components/parameters/WorkflowIdPath"
       requestBody: { $ref: "#/components/requestBodies/ReasonObject" }
       responses:
-        "202": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/request-cancellation:
     post:
       tags: [workflows]
@@ -511,6 +578,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/runs/{runId}/request-cancellation:
     post:
       tags: [workflows]
@@ -537,6 +605,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/terminate:
     post:
       tags: [workflows]
@@ -546,7 +615,8 @@ paths:
         - $ref: "#/components/parameters/WorkflowIdPath"
       requestBody: { $ref: "#/components/requestBodies/ReasonObject" }
       responses:
-        "202": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/repair:
     post:
       tags: [workflows]
@@ -554,10 +624,11 @@ paths:
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/WorkflowIdPath"
-      requestBody: { $ref: "#/components/requestBodies/JsonObject" }
+      requestBody: { $ref: "#/components/requestBodies/CommandOptions" }
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "409": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/archive:
     post:
       tags: [workflows]
@@ -567,7 +638,8 @@ paths:
         - $ref: "#/components/parameters/WorkflowIdPath"
       requestBody: { $ref: "#/components/requestBodies/ReasonObject" }
       responses:
-        "202": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/runs:
     get:
       tags: [workflows]
@@ -577,6 +649,7 @@ paths:
         - $ref: "#/components/parameters/WorkflowIdPath"
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/observation:
     get:
       tags: [workflows]
@@ -604,6 +677,7 @@ paths:
           schema: { type: string, maxLength: 4096 }
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/runs/{runId}/observation:
     get:
       tags: [workflows]
@@ -624,6 +698,7 @@ paths:
           schema: { type: string, maxLength: 4096 }
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/debug:
     get:
       tags: [workflows]
@@ -633,6 +708,7 @@ paths:
         - $ref: "#/components/parameters/WorkflowIdPath"
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/runs/{runId}:
     get:
       tags: [workflows]
@@ -648,6 +724,7 @@ paths:
         - $ref: "#/components/parameters/RunIdPath"
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/runs/{runId}/debug:
     get:
       tags: [workflows]
@@ -658,6 +735,7 @@ paths:
         - $ref: "#/components/parameters/RunIdPath"
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/runs/{runId}/history:
     get:
       tags: [workflows]
@@ -669,6 +747,7 @@ paths:
         - $ref: "#/components/parameters/PageTokenQuery"
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/runs/{runId}/activities/{activityId}/result:
     get:
       tags: [workflows]
@@ -724,6 +803,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/JsonObject" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/runs/{runId}/history/export:
     get:
       tags: [workflows]
@@ -776,6 +856,7 @@ paths:
                       integrity: { type: object }
         "409": { $ref: "#/components/responses/ControlPlaneError" }
         "422": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/runs/{runId}/{command}/{name}:
     post:
       tags: [workflows]
@@ -805,6 +886,7 @@ paths:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "202": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "409": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/runs/{runId}/{command}:
     post:
       tags: [workflows]
@@ -816,11 +898,189 @@ paths:
         - name: command
           in: path
           required: true
-          schema: { type: string, enum: [cancel, terminate, repair, archive] }
+          schema: { type: string, enum: [cancel, terminate, repair, archive, redrive] }
+          description: >-
+            redrive starts a new run from a closed run's recorded resume point
+            and answers 202; the other commands answer 200 with their outcome.
       requestBody: { $ref: "#/components/requestBodies/JsonObject" }
       responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "202": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "409": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /workflows/import/waterline-v1:
+    post:
+      tags: [workflows]
+      operationId: importWaterlineV1Projection
+      description: >-
+        Records a read-only projection of a Waterline v1 execution and answers
+        its projection report: 201 when projected, 200 for a dry run or an
+        execution already projected. A projected execution refuses commands
+        with 409 v1_projection_read_only.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+      requestBody: { $ref: "#/components/requestBodies/JsonObject" }
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        "201": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /workflows/{workflowId}/signal-with-start/{signalName}:
+    post:
+      tags: [workflows]
+      operationId: signalWithStartWorkflow
+      description: >-
+        Starts or reuses the instance's run and records one signal on it
+        atomically. Answers 201 when it started a run and 202 when it signalled
+        an existing one.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+        - $ref: "#/components/parameters/WorkflowIdPath"
+        - $ref: "#/components/parameters/SignalNamePath"
+      requestBody: { $ref: "#/components/requestBodies/JsonObject" }
+      responses:
+        "201": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        "202": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /workflows/{workflowId}/updates/{updateId}:
+    get:
+      tags: [workflows]
+      operationId: getWorkflowUpdate
+      description: >-
+        One update of the current run by id: 200 once completed, 202 while it
+        has not completed, and 422 when it failed.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+        - $ref: "#/components/parameters/WorkflowIdPath"
+        - { name: updateId, in: path, required: true, schema: { type: string, minLength: 1 } }
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        "202": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /workflows/{workflowId}/runs/{runId}/updates/{updateId}:
+    get:
+      tags: [workflows]
+      operationId: getWorkflowRunUpdate
+      description: >-
+        One update of the selected run by id: 200 once completed, 202 while it
+        has not completed, and 422 when it failed.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+        - $ref: "#/components/parameters/WorkflowIdPath"
+        - $ref: "#/components/parameters/RunIdPath"
+        - { name: updateId, in: path, required: true, schema: { type: string, minLength: 1 } }
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        "202": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /workflows/{workflowId}/nexus-operations:
+    get:
+      tags: [workflows]
+      operationId: listWorkflowNexusOperations
+      description: >-
+        The service calls the current run made, newest first.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+        - $ref: "#/components/parameters/WorkflowIdPath"
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /workflows/{workflowId}/runs/{runId}/nexus-operations:
+    get:
+      tags: [workflows]
+      operationId: listWorkflowRunNexusOperations
+      description: >-
+        The service calls the selected run made, newest first.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+        - $ref: "#/components/parameters/WorkflowIdPath"
+        - $ref: "#/components/parameters/RunIdPath"
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /workflows/{workflowId}/runs/{runId}/activities:
+    get:
+      tags: [workflows]
+      operationId: listWorkflowRunActivities
+      description: >-
+        The selected run's activity executions and their attempts.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+        - $ref: "#/components/parameters/WorkflowIdPath"
+        - $ref: "#/components/parameters/RunIdPath"
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /workflows/{workflowId}/runs/{runId}/streams:
+    get:
+      tags: [workflows]
+      operationId: listWorkflowRunStreams
+      description: >-
+        The output streams the selected run produces.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+        - $ref: "#/components/parameters/WorkflowIdPath"
+        - $ref: "#/components/parameters/RunIdPath"
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /workflows/{workflowId}/runs/{runId}/streams/{streamName}:
+    get:
+      tags: [workflows]
+      operationId: getWorkflowRunStream
+      description: >-
+        One output stream's status and offsets.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+        - $ref: "#/components/parameters/WorkflowIdPath"
+        - $ref: "#/components/parameters/RunIdPath"
+        - { name: streamName, in: path, required: true, schema: { type: string, minLength: 1 } }
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /workflows/{workflowId}/runs/{runId}/streams/{streamName}/items:
+    get:
+      tags: [workflows]
+      operationId: listWorkflowRunStreamItems
+      description: >-
+        A page of one output stream's items after an offset.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+        - $ref: "#/components/parameters/WorkflowIdPath"
+        - $ref: "#/components/parameters/RunIdPath"
+        - { name: streamName, in: path, required: true, schema: { type: string, minLength: 1 } }
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+    post:
+      tags: [workflows]
+      operationId: appendWorkflowRunStreamItems
+      description: >-
+        Appends items to an open output stream. Answers 429 while the stream's
+        pending items are at their bound.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+        - $ref: "#/components/parameters/WorkflowIdPath"
+        - $ref: "#/components/parameters/RunIdPath"
+        - { name: streamName, in: path, required: true, schema: { type: string, minLength: 1 } }
+      requestBody: { $ref: "#/components/requestBodies/JsonObject" }
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /workflows/{workflowId}/runs/{runId}/streams/{streamName}/close:
+    post:
+      tags: [workflows]
+      operationId: closeWorkflowRunStream
+      description: >-
+        Closes an output stream; later appends are refused.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+        - $ref: "#/components/parameters/WorkflowIdPath"
+        - $ref: "#/components/parameters/RunIdPath"
+        - { name: streamName, in: path, required: true, schema: { type: string, minLength: 1 } }
+      requestBody: { $ref: "#/components/requestBodies/JsonObject" }
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /bridge-adapters/webhook/{adapter}:
     post:
       tags: [workflows]
@@ -836,6 +1096,44 @@ paths:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "202": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "422": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /activities:
+    get:
+      tags: [workflows]
+      operationId: listActivities
+      description: >-
+        A page of standalone activity executions in the namespace.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+    post:
+      tags: [workflows]
+      operationId: startActivity
+      description: >-
+        Starts a standalone activity execution in its own host run. Answers 201
+        for a new execution and 200 when the duplicate policy returns the
+        running one.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+      requestBody: { $ref: "#/components/requestBodies/JsonObject" }
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        "201": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /activities/{activityId}:
+    get:
+      tags: [workflows]
+      operationId: getActivity
+      description: >-
+        One standalone activity execution.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+        - { name: activityId, in: path, required: true, schema: { type: string, minLength: 1 } }
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workers:
     get:
       tags: [workers]
@@ -843,6 +1141,7 @@ paths:
       parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }]
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /workers/{workerId}:
     get:
       tags: [workers]
@@ -855,6 +1154,7 @@ paths:
           schema: { type: string, minLength: 1 }
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
     delete:
       tags: [workers]
       operationId: deleteWorker
@@ -865,7 +1165,8 @@ paths:
           required: true
           schema: { type: string, minLength: 1 }
       responses:
-        "204": { description: Worker deleted. }
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /worker-sessions:
     get:
       tags: [workers]
@@ -880,6 +1181,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "./worker-sessions-runtime.schema.json#/$defs/workerSessionVisibility" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /worker-sessions/{sessionId}:
     get:
       tags: [workers]
@@ -900,6 +1202,7 @@ paths:
             application/json:
               schema: { $ref: "./worker-sessions-runtime.schema.json#/$defs/workerSessionDetail" }
         "404": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /task-queues:
     get:
       tags: [task-queues]
@@ -907,6 +1210,7 @@ paths:
       parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }]
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /task-queues/{taskQueue}:
     get:
       tags: [task-queues]
@@ -916,6 +1220,7 @@ paths:
         - $ref: "#/components/parameters/TaskQueuePath"
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /task-queues/{taskQueue}/staged-workflow-patches:
     parameters:
       - $ref: "#/components/parameters/ControlPlaneVersionHeader"
@@ -927,6 +1232,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "403": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
     post:
       tags: [task-queues]
       operationId: stageWorkflowPatch
@@ -939,6 +1245,7 @@ paths:
           $ref: "#/components/responses/ControlPlaneError"
           description: workflow_turn_enrollment_disabled
         "422": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /task-queues/{taskQueue}/staged-workflow-patches/activate:
     post:
       tags: [task-queues]
@@ -956,6 +1263,7 @@ paths:
           $ref: "#/components/responses/ControlPlaneError"
           description: workflow_turn_enrollment_disabled or staged_workflow_patch_unready
         "422": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /task-queues/{taskQueue}/build-ids:
     get:
       tags: [task-queues]
@@ -965,6 +1273,7 @@ paths:
         - $ref: "#/components/parameters/TaskQueuePath"
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /task-queues/{taskQueue}/build-ids/{intent}:
     post:
       tags: [task-queues]
@@ -979,6 +1288,7 @@ paths:
       requestBody: { $ref: "#/components/requestBodies/JsonObject" }
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /task-queues/{taskQueue}/retirement:
     get:
       tags: [task-queues]
@@ -1001,6 +1311,7 @@ paths:
         - $ref: "#/components/parameters/TaskQueuePath"
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /task-queues/{taskQueue}/retire:
     post:
       tags: [task-queues]
@@ -1035,6 +1346,7 @@ paths:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "409": { $ref: "#/components/responses/ControlPlaneError" }
         "422": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /task-queues/{taskQueue}/activity-dispatch:
     get:
       tags: [task-queues]
@@ -1054,6 +1366,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "422": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /task-queues/{taskQueue}/activity-dispatch/{action}:
     post:
       tags: [task-queues]
@@ -1089,6 +1402,20 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "422": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /task-queues/{taskQueue}/priority-fairness:
+    get:
+      tags: [task-queues]
+      operationId: getTaskQueuePriorityFairness
+      description: >-
+        Ready tasks by priority tier and recent dispatch order for workflow and
+        activity tasks on the queue.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+        - $ref: "#/components/parameters/TaskQueuePath"
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /deployments:
     get:
       tags: [deployments]
@@ -1096,6 +1423,7 @@ paths:
       parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }]
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /deployments/{name}:
     get:
       tags: [deployments]
@@ -1105,6 +1433,7 @@ paths:
         - $ref: "#/components/parameters/DeploymentNamePath"
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /deployments/{name}/retirement:
     get:
       tags: [deployments]
@@ -1128,6 +1457,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "400": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /deployments/{name}/retire:
     post:
       tags: [deployments]
@@ -1162,6 +1492,7 @@ paths:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "409": { $ref: "#/components/responses/ControlPlaneError" }
         "422": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /deployments/{name}/{action}:
     post:
       tags: [deployments]
@@ -1177,6 +1508,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "409": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /schedules:
     get:
       tags: [schedules]
@@ -1214,9 +1546,10 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/ScheduleListEnvelope" }
         "400": { $ref: "#/components/responses/ScheduleListError" }
-        "403": { $ref: "#/components/responses/ScheduleListError" }
+        "403": { $ref: "#/components/responses/ScheduleListAccessError" }
         "409": { $ref: "#/components/responses/ScheduleListError" }
         "422": { $ref: "#/components/responses/ScheduleListError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
     post:
       tags: [schedules]
       operationId: createSchedule
@@ -1224,6 +1557,7 @@ paths:
       requestBody: { $ref: "#/components/requestBodies/JsonObject" }
       responses:
         "201": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /schedules/{scheduleId}:
     get:
       tags: [schedules]
@@ -1233,6 +1567,7 @@ paths:
         - $ref: "#/components/parameters/ScheduleIdPath"
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
     put:
       tags: [schedules]
       operationId: updateSchedule
@@ -1242,6 +1577,7 @@ paths:
       requestBody: { $ref: "#/components/requestBodies/JsonObject" }
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
     delete:
       tags: [schedules]
       operationId: deleteSchedule
@@ -1249,7 +1585,8 @@ paths:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/ScheduleIdPath"
       responses:
-        "204": { description: Schedule deleted. }
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /schedules/{scheduleId}/history:
     get:
       tags: [schedules]
@@ -1260,6 +1597,7 @@ paths:
         - $ref: "#/components/parameters/PageQuery"
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /schedules/{scheduleId}/{action}:
     post:
       tags: [schedules]
@@ -1275,6 +1613,7 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "422": { $ref: "#/components/responses/ControlPlaneError" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /search-attributes:
     get:
       tags: [workflows]
@@ -1282,6 +1621,7 @@ paths:
       parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }]
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
     post:
       tags: [workflows]
       operationId: createSearchAttribute
@@ -1289,6 +1629,7 @@ paths:
       requestBody: { $ref: "#/components/requestBodies/JsonObject" }
       responses:
         "201": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /search-attributes/{name}:
     delete:
       tags: [workflows]
@@ -1300,53 +1641,202 @@ paths:
           required: true
           schema: { type: string, minLength: 1 }
       responses:
-        "204": { description: Search attribute deleted. }
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /service-endpoints:
-    get: { tags: [services], operationId: listServiceEndpoints, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" } } }
-    post: { tags: [services], operationId: createServiceEndpoint, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], requestBody: { $ref: "#/components/requestBodies/JsonObject" }, responses: { "201": { $ref: "#/components/responses/ControlPlaneEnvelope" } } }
+    get: { tags: [services], operationId: listServiceEndpoints, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
+    post: { tags: [services], operationId: createServiceEndpoint, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], requestBody: { $ref: "#/components/requestBodies/JsonObject" }, responses: { "201": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
   /service-endpoints/{endpointName}:
-    get: { tags: [services], operationId: getServiceEndpoint, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, "404": { $ref: "#/components/responses/ControlPlaneError" } } }
-    put: { tags: [services], operationId: updateServiceEndpoint, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }], requestBody: { $ref: "#/components/requestBodies/JsonObject" }, responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" } } }
-    delete: { tags: [services], operationId: deleteServiceEndpoint, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }], responses: { "204": { description: Service endpoint deleted. } } }
+    get: { tags: [services], operationId: getServiceEndpoint, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, "404": { $ref: "#/components/responses/ControlPlaneError" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
+    put: { tags: [services], operationId: updateServiceEndpoint, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }], requestBody: { $ref: "#/components/requestBodies/JsonObject" }, responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
+    delete: { tags: [services], operationId: deleteServiceEndpoint, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
   /service-endpoints/{endpointName}/services:
-    get: { tags: [services], operationId: listServices, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" } } }
-    post: { tags: [services], operationId: createService, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }], requestBody: { $ref: "#/components/requestBodies/JsonObject" }, responses: { "201": { $ref: "#/components/responses/ControlPlaneEnvelope" } } }
+    get: { tags: [services], operationId: listServices, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
+    post: { tags: [services], operationId: createService, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }], requestBody: { $ref: "#/components/requestBodies/JsonObject" }, responses: { "201": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
   /service-endpoints/{endpointName}/services/{serviceName}:
-    get: { tags: [services], operationId: getService, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }, { $ref: "#/components/parameters/ServiceNamePath" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" } } }
-    put: { tags: [services], operationId: updateService, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }, { $ref: "#/components/parameters/ServiceNamePath" }], requestBody: { $ref: "#/components/requestBodies/JsonObject" }, responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" } } }
-    delete: { tags: [services], operationId: deleteService, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }, { $ref: "#/components/parameters/ServiceNamePath" }], responses: { "204": { description: Service deleted. } } }
+    get: { tags: [services], operationId: getService, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }, { $ref: "#/components/parameters/ServiceNamePath" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
+    put: { tags: [services], operationId: updateService, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }, { $ref: "#/components/parameters/ServiceNamePath" }], requestBody: { $ref: "#/components/requestBodies/JsonObject" }, responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
+    delete: { tags: [services], operationId: deleteService, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }, { $ref: "#/components/parameters/ServiceNamePath" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
   /service-endpoints/{endpointName}/services/{serviceName}/operations:
-    get: { tags: [services], operationId: listOperations, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }, { $ref: "#/components/parameters/ServiceNamePath" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" } } }
-    post: { tags: [services], operationId: createOperation, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }, { $ref: "#/components/parameters/ServiceNamePath" }], requestBody: { $ref: "#/components/requestBodies/JsonObject" }, responses: { "201": { $ref: "#/components/responses/ControlPlaneEnvelope" } } }
+    get: { tags: [services], operationId: listOperations, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }, { $ref: "#/components/parameters/ServiceNamePath" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
+    post: { tags: [services], operationId: createOperation, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }, { $ref: "#/components/parameters/ServiceNamePath" }], requestBody: { $ref: "#/components/requestBodies/JsonObject" }, responses: { "201": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
   /service-endpoints/{endpointName}/services/{serviceName}/operations/{operationName}:
-    get: { tags: [services], operationId: getOperation, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }, { $ref: "#/components/parameters/ServiceNamePath" }, { $ref: "#/components/parameters/OperationNamePath" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" } } }
-    put: { tags: [services], operationId: updateOperation, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }, { $ref: "#/components/parameters/ServiceNamePath" }, { $ref: "#/components/parameters/OperationNamePath" }], requestBody: { $ref: "#/components/requestBodies/JsonObject" }, responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" } } }
-    delete: { tags: [services], operationId: deleteOperation, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }, { $ref: "#/components/parameters/ServiceNamePath" }, { $ref: "#/components/parameters/OperationNamePath" }], responses: { "204": { description: Operation deleted. } } }
+    get: { tags: [services], operationId: getOperation, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }, { $ref: "#/components/parameters/ServiceNamePath" }, { $ref: "#/components/parameters/OperationNamePath" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
+    put: { tags: [services], operationId: updateOperation, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }, { $ref: "#/components/parameters/ServiceNamePath" }, { $ref: "#/components/parameters/OperationNamePath" }], requestBody: { $ref: "#/components/requestBodies/JsonObject" }, responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
+    delete: { tags: [services], operationId: deleteOperation, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }, { $ref: "#/components/parameters/ServiceNamePath" }, { $ref: "#/components/parameters/OperationNamePath" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
   /service-endpoints/{endpointName}/services/{serviceName}/operations/{operationName}/execute:
-    post: { tags: [services], operationId: executeServiceOperation, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }, { $ref: "#/components/parameters/ServiceNamePath" }, { $ref: "#/components/parameters/OperationNamePath" }], requestBody: { $ref: "#/components/requestBodies/JsonObject" }, responses: { "202": { $ref: "#/components/responses/ControlPlaneEnvelope" } } }
+    post: { tags: [services], operationId: executeServiceOperation, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }, { $ref: "#/components/parameters/ServiceNamePath" }, { $ref: "#/components/parameters/OperationNamePath" }], requestBody: { $ref: "#/components/requestBodies/JsonObject" }, responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
   /service-endpoints/{endpointName}/services/{serviceName}/operations/{operationName}/service-calls/{serviceCallId}:
-    get: { tags: [services], operationId: getServiceCall, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }, { $ref: "#/components/parameters/ServiceNamePath" }, { $ref: "#/components/parameters/OperationNamePath" }, { $ref: "#/components/parameters/ServiceCallIdPath" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" } } }
+    get: { tags: [services], operationId: getServiceCall, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }, { $ref: "#/components/parameters/ServiceNamePath" }, { $ref: "#/components/parameters/OperationNamePath" }, { $ref: "#/components/parameters/ServiceCallIdPath" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
   /service-endpoints/{endpointName}/services/{serviceName}/operations/{operationName}/service-calls/{serviceCallId}/cancel:
-    post: { tags: [services], operationId: cancelServiceCall, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }, { $ref: "#/components/parameters/ServiceNamePath" }, { $ref: "#/components/parameters/OperationNamePath" }, { $ref: "#/components/parameters/ServiceCallIdPath" }], requestBody: { $ref: "#/components/requestBodies/ReasonObject" }, responses: { "202": { $ref: "#/components/responses/ControlPlaneEnvelope" } } }
+    post: { tags: [services], operationId: cancelServiceCall, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }, { $ref: "#/components/parameters/EndpointNamePath" }, { $ref: "#/components/parameters/ServiceNamePath" }, { $ref: "#/components/parameters/OperationNamePath" }, { $ref: "#/components/parameters/ServiceCallIdPath" }], requestBody: { $ref: "#/components/requestBodies/ReasonObject" }, responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
+  /service-catalog/{catalog}:
+    get:
+      tags: [services]
+      operationId: listServiceCatalog
+      description: >-
+        A filtered page of service endpoints, services, operations or calls.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+        - { name: catalog, in: path, required: true, schema: { type: string, minLength: 1, enum: [endpoints, services, operations, calls] } }
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /service-catalog/{catalog}/{id}:
+    get:
+      tags: [services]
+      operationId: getServiceCatalogEntry
+      description: >-
+        One service endpoint, service, operation or call.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+        - { name: catalog, in: path, required: true, schema: { type: string, minLength: 1, enum: [endpoints, services, operations, calls] } }
+        - { name: id, in: path, required: true, schema: { type: string, minLength: 1 } }
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
   /system/health:
-    get: { tags: [system], operationId: getSystemHealth, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" } } }
+    get: { tags: [system], operationId: getSystemHealth, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
   /system/metrics:
-    get: { tags: [system], operationId: getSystemMetrics, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" } } }
-    post: { tags: [system], operationId: postSystemMetrics, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], requestBody: { $ref: "#/components/requestBodies/JsonObject" }, responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" } } }
+    get: { tags: [system], operationId: getSystemMetrics, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
+    post: { tags: [system], operationId: postSystemMetrics, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], requestBody: { $ref: "#/components/requestBodies/JsonObject" }, responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
   /system/operator-metrics:
-    get: { tags: [system], operationId: getOperatorMetrics, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" } } }
+    get: { tags: [system], operationId: getOperatorMetrics, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
   /system/repair:
-    get: { tags: [system], operationId: getRepairStatus, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], responses: { "200": { content: { application/json: { schema: { $ref: "./repair-actionability-objects.schema.json" } } }, description: Repair status. } } }
+    get: { tags: [system], operationId: getRepairStatus, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], responses: { "200": { content: { application/json: { schema: { $ref: "./repair-actionability-objects.schema.json" } } }, description: Repair status. }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
   /system/repair/pass:
-    post: { tags: [system], operationId: runRepairPass, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], requestBody: { $ref: "#/components/requestBodies/JsonObject" }, responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" } } }
+    post: { tags: [system], operationId: runRepairPass, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], requestBody: { $ref: "#/components/requestBodies/CommandOptions" }, responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, "207": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
   /system/activity-timeouts:
-    get: { tags: [system], operationId: getActivityTimeoutStatus, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" } } }
+    get: { tags: [system], operationId: getActivityTimeoutStatus, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
   /system/activity-timeouts/pass:
-    post: { tags: [system], operationId: enforceActivityTimeouts, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], requestBody: { $ref: "#/components/requestBodies/JsonObject" }, responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" } } }
+    post: { tags: [system], operationId: enforceActivityTimeouts, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], requestBody: { $ref: "#/components/requestBodies/CommandOptions" }, responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, "207": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
   /system/retention:
-    get: { tags: [system], operationId: getRetentionStatus, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" } } }
+    get: { tags: [system], operationId: getRetentionStatus, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
   /system/retention/pass:
-    post: { tags: [system], operationId: enforceRetention, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], requestBody: { $ref: "#/components/requestBodies/JsonObject" }, responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" } } }
+    post: { tags: [system], operationId: enforceRetention, parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }], requestBody: { $ref: "#/components/requestBodies/CommandOptions" }, responses: { "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }, "207": { $ref: "#/components/responses/ControlPlaneEnvelope" }, default: { $ref: "#/components/responses/ControlPlaneError" } } }
+  /system/prometheus-metrics:
+    get:
+      tags: [system]
+      operationId: getPrometheusMetrics
+      description: >-
+        The namespace's Prometheus series and their bounded label disclosure,
+        as JSON. GET /metrics serves the text exposition outside this API.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /system/operator-dashboard:
+    get:
+      tags: [system]
+      operationId: getOperatorDashboard
+      description: >-
+        Operator dashboard counts for the namespace.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /system/operator-dashboard/bounded:
+    get:
+      tags: [system]
+      operationId: getBoundedOperatorDashboard
+      description: >-
+        Operator dashboard counts with bounded queries.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /system/operator-dashboard/bounded/workflow-types:
+    get:
+      tags: [system]
+      operationId: getBoundedOperatorDashboardWorkflowTypes
+      description: >-
+        Bounded operator dashboard counts per workflow type.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /system/external-payload-cleanup:
+    get:
+      tags: [system]
+      operationId: getExternalPayloadCleanupStatus
+      description: >-
+        External payload cleanup backlog and recent pass metrics for the
+        namespace.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /system/external-payload-cleanup/pass:
+    post:
+      tags: [system]
+      operationId: runExternalPayloadCleanupPass
+      description: >-
+        One cleanup pass over expired external payload references. Answers 207
+        when the pass blocked a reference or a committed retention deletion is
+        still pending.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+      requestBody: { $ref: "#/components/requestBodies/JsonObject" }
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        "207": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /system/external-payload-backup-hold:
+    get:
+      tags: [system]
+      operationId: getExternalPayloadBackupHold
+      description: >-
+        The backup hold that pauses external payload deletion while a backup
+        runs.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /system/external-payload-backup-hold/acquire:
+    post:
+      tags: [system]
+      operationId: acquireExternalPayloadBackupHold
+      description: >-
+        Acquires the backup hold for its owner. Answers 409 when another owner
+        holds it.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+      requestBody: { $ref: "#/components/requestBodies/JsonObject" }
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /system/external-payload-backup-hold/renew:
+    post:
+      tags: [system]
+      operationId: renewExternalPayloadBackupHold
+      description: >-
+        Renews the backup hold. Answers 409 backup_hold_not_owned when the
+        caller does not hold it.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+      requestBody: { $ref: "#/components/requestBodies/JsonObject" }
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /system/external-payload-backup-hold/release:
+    post:
+      tags: [system]
+      operationId: releaseExternalPayloadBackupHold
+      description: >-
+        Releases the backup hold. Answers 409 backup_hold_not_owned when the
+        caller does not hold it.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+      requestBody: { $ref: "#/components/requestBodies/JsonObject" }
+      responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
 components:
   securitySchemes:
     durableAuth:
@@ -1459,16 +1949,20 @@ components:
       content:
         application/json:
           schema:
-            type: object
-            additionalProperties: true
-            properties:
-              arguments:
-                type: array
-                items: true
-              idempotency_key:
-                type: [string, "null"]
-              wait:
-                type: [boolean, "null"]
+            oneOf:
+              - $ref: "#/components/schemas/CommandArguments"
+              - $ref: "#/components/schemas/EmptyList"
+    CommandOptions:
+      required: false
+      description: >-
+        A JSON object of options. The empty list a PHP client encodes for an
+        empty map, such as the CLI's repair, reads as an empty object.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: "#/components/schemas/JsonObject"
+              - $ref: "#/components/schemas/EmptyList"
     ReasonObject:
       required: false
       content:
@@ -1519,6 +2013,30 @@ components:
       content:
         application/json:
           schema: { $ref: "#/components/schemas/ScheduleListEnvelope" }
+    ScheduleListAccessError:
+      description: A page token from another namespace, or a role that may not list schedules.
+      headers:
+        X-Durable-Workflow-Control-Plane-Version:
+          schema: { type: string, const: "2" }
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: "#/components/schemas/ScheduleListError"
+              - $ref: "#/components/schemas/RoleRefusal"
+    ImportRefusal:
+      description: >-
+        An ineligible bundle answers its import report, with status and the
+        failed eligibility rules; other refusals are control-plane errors.
+      headers:
+        X-Durable-Workflow-Control-Plane-Version:
+          schema: { type: string, const: "2" }
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - $ref: "#/components/schemas/ImportReport"
+              - $ref: "#/components/schemas/ControlPlaneError"
     ScheduleListError:
       description: Typed schedule filter or cursor refusal with recovery evidence.
       headers:
@@ -1566,18 +2084,85 @@ components:
         Route-specific successful envelope. Additive fields are allowed.
         Guaranteed route-specific fields are pinned by the matching
         operation-level compatibility checks maintained by the owning implementation.
+    CommandArguments:
+      type: object
+      additionalProperties: true
+      description: >-
+        The command's arguments are in input: a list of positional values, an
+        object whose member values are taken in order, or a payload envelope
+        such as {codec: avro, blob}. Absent, null or empty input means no
+        arguments. An update may also name wait_for and wait_timeout_seconds.
+      properties:
+        input:
+          type: [array, object, "null"]
+        request_id:
+          type: [string, "null"]
+          maxLength: 255
+        wait_for:
+          type: [string, "null"]
+          enum: [accepted, completed, null]
+        wait_timeout_seconds:
+          type: [integer, "null"]
+          minimum: 1
+          maximum: 60
+    EmptyList:
+      description: The empty list a PHP client encodes for an empty map, read as an empty object.
+      type: array
+      maxItems: 0
     ControlPlaneError:
       type: object
       additionalProperties: true
-      required: [message]
+      description: >-
+        A refusal names its cause in reason, message or error. A refused
+        command answers its command outcome (command_status rejected, outcome
+        and reason), where message may be absent or null.
+      anyOf:
+        - required: [reason]
+        - required: [message]
+        - required: [error]
       properties:
-        message: { type: string }
+        message: { type: [string, "null"] }
         error: { type: string }
         reason: { type: [string, "null"] }
         remediation: { type: [string, "null"] }
         operation:
-          type: [object, "null"]
+          description: The refused operation, by name or as a descriptor.
+          type: [object, string, "null"]
           additionalProperties: true
+    RoleRefusal:
+      type: object
+      additionalProperties: true
+      description: The authenticated role may not use this route.
+      required: [reason, message, role, allowed_roles]
+      properties:
+        reason: { const: forbidden }
+        message: { type: string, minLength: 1 }
+        role: { type: [string, "null"] }
+        allowed_roles: { type: array, items: { type: string } }
+    ImportReport:
+      type: object
+      additionalProperties: true
+      required: [schema, schema_version, status, eligibility]
+      properties:
+        schema:
+          type: string
+          enum: [durable-workflow.v2.embedded-v2-import.report, durable-workflow.v2.history-v3-import.report]
+        schema_version: { const: 1 }
+        status: { type: string }
+        eligibility:
+          type: object
+          additionalProperties: true
+          properties:
+            eligible: { type: boolean }
+            errors:
+              type: array
+              items:
+                type: object
+                additionalProperties: true
+                required: [rule, message]
+                properties:
+                  rule: { type: string }
+                  message: { type: string }
     ScheduleListEnvelope:
       type: object
       additionalProperties: true

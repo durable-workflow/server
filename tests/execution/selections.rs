@@ -836,7 +836,8 @@ async fn ordered_selected_condition_keeps_the_timeout_boundary_without_claiming_
         let prefix = history().await;
         let mut invalid = commands.clone();
         invalid[2]["condition_wait_input_order"] = json!("unsupported");
-        let (status, result) = finish_task(&app, &task, invalid).await;
+        let (status, result) = published_schemas::refusing("unsupported condition wait input order",
+            finish_task(&app, &task, invalid)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{result}");
         assert_eq!(result["reason"], "invalid_condition_wait_input_order");
         assert_eq!(history().await, prefix);
@@ -1111,11 +1112,12 @@ async fn timer_winner_and_pending_activity_survive_original_task_repair_and_rest
     for invalid in [json!([{"echo":{}}]), json!(false), json!("empty")] {
         activity_worker["workflow_command_contracts"] = invalid;
         assert_eq!(
-            request(
+            request_refused(
                 &app,
                 "POST",
                 "/api/worker/register",
-                activity_worker.clone()
+                activity_worker.clone(),
+                "invalid workflow command contracts vector"
             )
             .await
             .0,

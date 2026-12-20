@@ -193,7 +193,8 @@ async fn refused_appends_and_acknowledgements_change_nothing_but_the_counts() {
         (json!({"message_stream_waits":[{"stream_name":"bad name","after_position":0}]}), "message_stream_waits.0.stream_name"),
         (json!({"message_stream_cursors":[{"stream_name":"orders","through_position":-1}]}), "message_stream_cursors.0.through_position"),
     ] {
-        let (status, body) = complete(&app, &task, receive(0), extra, "1.20").await;
+        let (status, body) = published_schemas::refusing("invalid message stream wait or cursor vector",
+            complete(&app, &task, receive(0), extra, "1.20")).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert!(body["errors"].get(field).is_some(), "{field}: {body}");
     }
@@ -203,11 +204,13 @@ async fn refused_appends_and_acknowledgements_change_nothing_but_the_counts() {
 
     for (body, field) in [(json!({"input":[1]}), "message_id"), (json!({"message_id":"bad id!"}), "message_id"),
         (json!({"message_id":"x".repeat(192)}), "message_id"), (json!({"message_id":"m1","input":"text"}), "input")] {
-        let (status, refused) = append(&app, "streams-refused", "orders", body).await;
+        let path = "/api/workflows/streams-refused/message-streams/orders/messages";
+        let (status, refused) = request_refused(&app, "POST", path, body, "invalid message").await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
         assert!(refused["errors"].get(field).is_some(), "{refused}");
     }
-    let (status, refused) = append(&app, "streams-refused", "bad%20name", json!({"message_id":"m1"})).await;
+    let (status, refused) = request_refused(&app, "POST", "/api/workflows/streams-refused/message-streams/bad%20name/messages",
+        json!({"message_id":"m1"}), "invalid stream name").await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
     let (status, refused) = append(&app, "streams-missing", "orders", json!({"message_id":"m1"})).await;
     assert_eq!((status, &refused["reason"]), (StatusCode::NOT_FOUND, &json!("instance_not_found")), "{refused}");
@@ -216,7 +219,7 @@ async fn refused_appends_and_acknowledgements_change_nothing_but_the_counts() {
     // The last refused append kept a valid id; the refused stream name and
     // the unknown workflow count nowhere.
     assert_eq!((&orders["last_input_outcome"], &orders["last_input_message_id"]), (&json!("malformed"), &json!("m1")), "{orders}");
-    let (status, refused) = request(&app, "POST", &format!("/api/workflows/streams-refused/signal/{STREAM_SIGNAL}"), json!([1])).await;
+    let (status, refused) = request(&app, "POST", &format!("/api/workflows/streams-refused/signal/{STREAM_SIGNAL}"), json!({"input": [1]})).await;
     assert_eq!((status, &refused["reason"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("runtime_reserved_signal")), "{refused}");
     let (status, missing) = request(&app, "GET", "/api/workflows/streams-refused/message-streams/other", Value::Null).await;
     assert_eq!((status, &missing["reason"]), (StatusCode::NOT_FOUND, &json!("message_stream_not_found")), "{missing}");

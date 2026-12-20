@@ -11,10 +11,29 @@ pub(super) async fn admission_http(
     namespace: Option<&str>,
     body: Value,
 ) -> (StatusCode, HeaderMap, Value) {
+    admission_http_with(app, method, uri, worker, token, version, namespace, body, &[]).await
+}
+
+/// `admission_http` with extra request headers.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn admission_http_with(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    worker: bool,
+    token: Option<&str>,
+    version: Option<&str>,
+    namespace: Option<&str>,
+    body: Value,
+    headers: &[(&str, &str)],
+) -> (StatusCode, HeaderMap, Value) {
     let mut request = Request::builder()
         .method(method)
         .uri(uri)
         .header("content-type", "application/json");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
     if let Some(token) = token {
         request = request.header("authorization", format!("Bearer {token}"));
     }
@@ -33,7 +52,7 @@ pub(super) async fn admission_http(
     }
     let response = app
         .clone()
-        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .oneshot(request.body(super::json_body(method, &body)).unwrap())
         .await
         .unwrap();
     let status = response.status();

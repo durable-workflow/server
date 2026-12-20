@@ -130,7 +130,11 @@ impl Replay<'_> {
             _ => {}
         }
         let path = format!("/api/worker/{}-tasks/{task_id}/{route}", self.scenario.kind);
-        let (status, answer) = self.worker(&path, body).await;
+        let (status, answer) = if self.scenario.kind == "workflow" && attempt == 0 {
+            published_schemas::refusing("workflow task attempt 0, below the minimum", self.worker(&path, body)).await
+        } else {
+            self.worker(&path, body).await
+        };
         let recorded = match (self.scenario.kind.as_str(), route) {
             ("workflow", "heartbeat") => answer["renewed"] == true,
             ("activity", "heartbeat") => answer["heartbeat_recorded"] == true,

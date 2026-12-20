@@ -85,16 +85,19 @@ async fn normalizer_refusals_follow_ownership_and_name_php_fields() {
     let task = poll(&app, "local", "workflow").await;
     let report = record(json!({"non_retryable": false, "result": null, "schedule_to_start_timeout": 5,
         "attempts": [{"attempt_number": 2, "outcome": "failed", "extra": 1}]}));
-    let (status, body) = complete(&app, &task, json!([report]), "1.20").await;
+    let (status, body) = published_schemas::refusing("local activity attempt with an unknown field",
+        complete(&app, &task, json!([report]), "1.20")).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["message"], "Workflow task command field [schedule_to_start_timeout] is not valid on a record_local_activity command. schedule_to_start_timeout limits queue wait before an activity attempt starts and only applies to a schedule_activity command. (and 6 more errors)");
     assert_eq!(body["errors"]["commands.0.attempts.0.extra"], json!(["Field [extra] is not supported in a local activity attempt report."]));
     let mut missing = record(json!({}));
     missing.as_object_mut().unwrap().remove("attempts");
-    let (status, body) = complete(&app, &task, json!([missing.clone(), wait()]), "1.19").await;
+    let (status, body) = published_schemas::refusing("local activity record without attempts",
+        complete(&app, &task, json!([missing.clone(), wait()]), "1.19")).await;
     assert_eq!((status, &body["message"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("Local activity attempts must be a non-empty ordered list.")));
     // Protocol 1.18 makes the one terminal attempt itself.
-    let (status, body) = complete(&app, &task, json!([missing, wait()]), "1.18").await;
+    let (status, body) = published_schemas::refusing("local activity record without attempts, accepted from protocol 1.18 workers",
+        complete(&app, &task, json!([missing, wait()]), "1.18")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let events = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     let started = events.as_array().unwrap().iter().find(|event| event["event_type"] == "ActivityStarted").unwrap();
@@ -201,7 +204,8 @@ async fn local_failure_details_are_bounded_and_preserved_in_durable_history() {
         "attempts": [{"attempt_number": 1, "outcome": "failed", "message": "gave up", "non_retryable": true}]}));
     for rejected in [report(&too_large), report(&json!({"codec":"avro", "blob":"invalid"})),
         report(&Value::Null), record(json!({"failure_details": fit}))] {
-        let (status, body) = complete(&app, &task, json!([rejected, wait()]), "1.20").await;
+        let (status, body) = published_schemas::refusing("invalid local failure_details vector",
+            complete(&app, &task, json!([rejected, wait()]), "1.20")).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         let errors = body["errors"].as_object().unwrap();
         assert_eq!(errors.len(), 1, "{errors:?}");
@@ -401,12 +405,14 @@ async fn prepared_local_routes_answer_the_protocol_gate() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     let base = "/api/worker/workflow-tasks/no-such-task/local-activities";
-    let (status, body) = request_protocol(&app, "POST", &format!("{base}/checkpoint-group"), json!({"lease_owner": 7}), "1.19").await;
+    let (status, body) = published_schemas::refusing("malformed checkpoint the protocol gate refuses first",
+        request_protocol(&app, "POST", &format!("{base}/checkpoint-group"), json!({"lease_owner": 7}), "1.19")).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!((body["reason"].clone(), body["unavailable"].clone()),
         (json!("prepared_local_activity_not_supported"), json!(["request_protocol"])), "{body}");
 
     // A version native does not support at all is the protocol gate's 400.
-    let (status, body) = request_protocol(&app, "POST", &format!("{base}/prepare"), json!({}), "2.0").await;
+    let (status, body) = published_schemas::refusing("empty prepare body the protocol gate refuses first",
+        request_protocol(&app, "POST", &format!("{base}/prepare"), json!({}), "2.0")).await;
     assert_eq!((status, &body["reason"]), (StatusCode::BAD_REQUEST, &json!("unsupported_protocol_version")), "{body}");
 }

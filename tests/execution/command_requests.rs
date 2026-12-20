@@ -14,7 +14,7 @@ async fn signals_take_plain_input_and_empty_list_bodies() {
     assert_eq!(status, StatusCode::ACCEPTED, "{signal}");
     let (status, empty) = request(&app, "POST", "/api/workflows/commands/signal/note", json!([])).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{empty}");
-    let (status, refused) = request(&app, "POST", "/api/workflows/commands/signal/note", json!({"input":"x"})).await;
+    let (status, refused) = request_refused(&app, "POST", "/api/workflows/commands/signal/note", json!({"input":"x"}), "input not a list").await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
     assert_eq!(refused["errors"]["input"], json!(["The input field must be an array."]));
     let (status, refused) = request(&app, "POST", "/api/workflows/commands/signal/note", json!({"dry_run":true})).await;
@@ -55,15 +55,15 @@ async fn update_wait_timeout_is_bounded_before_admission() {
     update_worker(&app, "update-worker").await;
     let started = start(&app, "bounded-wait").await;
     open_update_wait(&app, "update-worker").await;
-    let (status, refused) = request(&app, "POST", "/api/workflows/bounded-wait/update/set",
-        json!({"input":[5],"wait_for":"completed","wait_timeout_seconds":61})).await;
+    let (status, refused) = request_refused(&app, "POST", "/api/workflows/bounded-wait/update/set",
+        json!({"input":[5],"wait_for":"completed","wait_timeout_seconds":61}), "wait too long").await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
     assert_eq!(refused["errors"]["wait_timeout_seconds"],
         json!(["The wait timeout seconds field must not be greater than 60."]));
     // The run-targeted alias applies the same rule before admission.
     let run_path = format!("/api/workflows/bounded-wait/runs/{}/update/set", started["run_id"].as_str().unwrap());
-    let (status, refused) = request(&app, "POST", &run_path,
-        json!({"input":[5],"wait_for":"completed","wait_timeout_seconds":61})).await;
+    let (status, refused) = request_refused(&app, "POST", &run_path,
+        json!({"input":[5],"wait_for":"completed","wait_timeout_seconds":61}), "wait too long").await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
     assert_eq!(refused["errors"]["wait_timeout_seconds"],
         json!(["The wait timeout seconds field must not be greater than 60."]));

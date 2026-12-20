@@ -176,10 +176,11 @@ async fn pause_requests_are_validated_before_anything_is_recorded() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
-    let (status, body) = dispatch(&app, "pause", json!({"reason":"r".repeat(1001)})).await;
+    let pause = "/api/task-queues/test/activity-dispatch/pause";
+    let (status, body) = request_refused(&app, "POST", pause, json!({"reason":"r".repeat(1001)}), "reason too long").await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(body["errors"]["reason"].is_array(), "{body}");
-    let (status, body) = dispatch(&app, "pause", json!({"reason":["not","text"]})).await;
+    let (status, body) = request_refused(&app, "POST", pause, json!({"reason":["not","text"]}), "reason not text").await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     let long = format!("/api/task-queues/{}/activity-dispatch/pause", "q".repeat(256));
     let (status, body) = request(&app, "POST", &long, json!({})).await;
