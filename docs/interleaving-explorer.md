@@ -136,14 +136,15 @@ DW_EXPLORER_REPLAY='scope-cancel:register[s],start,poll-workflow,turn-step,turn-
 
 Each bug was reintroduced on a scratch branch of `main` (798aaf0b0) by
 reverting its fix. Each run used the fast tier on SQLite with the default
-seed.
+seed. The search found each bug at the fast budget, and so did random walks
+alone (`DW_EXPLORER_STATES=0`, 40 walks).
 
-| Bug | Fix reverted | Scenario | Found by | Invariant | Shrunk reproduction (then drain) |
-| --- | --- | --- | --- | --- | --- |
-| #1946 | #1950 | `scope-cancel` | breadth-first search, depth 6 (state 23) | `liveness` | `register[s],start,poll-workflow,turn-step,turn-step,poll-activity` |
-| #1947 | #1951 (keeping the #1969 fix) | `signal-handler` | breadth-first search, depth 1 (state 11) | `signal-delivered` | `start` |
-| #1968 | #1976 | `signal-handler`, `activity-signal` | breadth-first search, depth 0 (state 1) | `resume-context` | the first leased task, with no explicit steps |
-| #1969 | #1976, with `DW_EXPLORER_SKIP=resume-context` | `signal-handler` | breadth-first search, depth 1 (state 3) | `signal-delivered` | `register[s+u]` |
+| Bug | Fix reverted | Scenario | Breadth-first search | Random walk | Invariant | Shrunk reproduction (then drain) |
+| --- | --- | --- | --- | --- | --- | --- |
+| #1946 | #1950 | `scope-cancel` | depth 6 (state 23) | seed `0x9f82b982d064548e`, 12 steps | `liveness` | `register[s],start,poll-workflow,turn-step,turn-step,poll-activity` |
+| #1947 | #1951 (keeping the #1969 fix) | `signal-handler` | depth 1 (state 11) | seed `0x6c66b0986467bcf3`, 3 steps | `signal-delivered` | `start` |
+| #1968 | #1976 | `signal-handler`, `activity-signal` | depth 0 (state 1) | seed `0x6c66b0986467bcf3`, 3 steps | `resume-context` | the first leased task, with no explicit steps |
+| #1969 | #1976, with `DW_EXPLORER_SKIP=resume-context` | `signal-handler` | depth 1 (state 3) | seed `0x6c66b0986467bcf3`, 3 steps | `signal-delivered` | `register[s+u]` (search), `register[s+q]` (walk) |
 
 ## Adding a scenario
 
