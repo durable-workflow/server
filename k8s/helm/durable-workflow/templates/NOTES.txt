@@ -47,11 +47,11 @@ What you still own
 * External MySQL/PostgreSQL: {{ .Values.externalDatabase.host }}:{{ .Values.externalDatabase.port }} ({{ .Values.externalDatabase.connection }})
 * TLS termination, ingress, and request logging — left to your platform.
 * Backup/restore, recovery-packet rehearsal, and disaster-recovery runbooks
-  per https://durable-workflow.github.io/docs/2.0/operator-operating-envelope
+  per https://durable-workflow.com/docs/operator-operating-envelope/
 
 The single-region HA failover contract applies to this chart on the rules
 documented at:
-  https://durable-workflow.github.io/docs/2.0/deployment#single-region-high-availability-and-failover
+  https://durable-workflow.com/docs/deployment/#single-region-high-availability-and-failover
 
 Upgrading
 ---------

@@ -8,7 +8,7 @@ cadences; both should be pinned in production.
 | Stream | What it controls | Where it lives |
 | --- | --- | --- |
 | `version` (chart semver) | The shape of the rendered manifests, the values contract, and the per-resource defaults. | `Chart.yaml`, this chart, this guide. |
-| `appVersion` (image semver) | The Durable Workflow server image the chart targets. | `Chart.yaml`, [server release notes](https://github.com/durable-workflow/server/releases), and the engine [compatibility matrix](https://durable-workflow.github.io/docs/2.0/compatibility). |
+| `appVersion` (image semver) | The Durable Workflow server image the chart targets. | `Chart.yaml`, [server release notes](https://github.com/durable-workflow/server/releases), and the engine [compatibility matrix](https://durable-workflow.com/docs/compatibility/). |
 
 ## Semver expectations for the chart
 
@@ -32,7 +32,7 @@ chart MINOR bump and an entry below.
    (e.g. for a `0.1.0 → 0.3.0` upgrade, read `0.2.0` and `0.3.0`).
 2. Back up the workflow database if your
    operator recovery packet requires it (see
-   [Operator Operating Envelope](https://durable-workflow.github.io/docs/2.0/operator-operating-envelope)).
+   [Operator Operating Envelope](https://durable-workflow.com/docs/operator-operating-envelope/)).
 3. Render a diff before applying:
 
    ```bash
@@ -65,6 +65,14 @@ chart MINOR bump and an entry below.
    shape your previous release advertised.
 
 ## Per-version migration notes
+
+### Chart 6.18.1 / Server 3.71.0 (native)
+
+Chart 6.18.1 still selects [native Server 3.71.0](../../../../docs/releases/3.71.0.md),
+so an upgrade from chart 6.18.0 needs no schema step, and the chart's values
+are unchanged. The chart's `home`, README, `values.yaml` comments, install
+notes and this guide link to the unversioned docs at
+`https://durable-workflow.com/docs/` instead of the retired `/docs/2.0/` paths.
 
 ### Chart 6.18.0 / Server 3.71.0 (native)
 
@@ -476,7 +484,7 @@ client-side dry run or a `helm template` render needs `runtime: native`.
   Server`.
 
 Stay on chart 5.x (5.12.0 is the last chart with `runtime: php`) and follow
-the [PHP-to-native migration guide](https://durable-workflow.github.io/docs/2.0/polyglot/server):
+the [PHP-to-native migration guide](https://durable-workflow.com/docs/polyglot/server/):
 take the PHP database over with the backup-first
 [native takeover runbook](../../../../docs/rust-server-upgrade-takeover.md),
 using the steps under "Existing PHP installations that move to native" in

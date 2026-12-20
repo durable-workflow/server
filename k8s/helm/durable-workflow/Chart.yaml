@@ -5,13 +5,13 @@ type: application
 # The chart's own semver version. Bumped on every chart release; treated as
 # independent of the server image version (appVersion). Breaking-change rules
 # for this version live in docs/UPGRADING.md alongside the chart.
-version: 6.18.0
+version: 6.18.1
 # The immutable native Durable Workflow Server this chart release packages.
 # The onboarding default in values.yaml and appVersion are generated from the
 # checked-in source release record (helm_chart.app_version).
 appVersion: "3.71.0"
 kubeVersion: ">=1.27.0-0"
-home: https://durable-workflow.github.io/docs/2.0/deployment
+home: https://durable-workflow.com/docs/deployment/
 sources:
   - https://github.com/durable-workflow/server
 keywords:
@@ -33,7 +33,5 @@ annotations:
   artifacthub.io/category: integration-delivery
   # Free-form changelog for the current chart release shown by Artifact Hub.
   artifacthub.io/changes: |
-    - kind: added
-      description: "Selects Server 3.71.0 (native): schedules accept search attributes, seed them on every run they start, and match them in schedule list queries (#1978, #2007). Run diagnostics name why no live worker can take an accepted update (#1977, #2008)."
-    - kind: fixed
-      description: "Server 3.71.0 answers a message stream append refused by a structural limit with structural_limit_exceeded and the limit, instead of message_stream_not_supported (#1979, #2004). Same schema as 3.70.1; values are unchanged. See docs/UPGRADING.md."
+    - kind: changed
+      description: "Still selects Server 3.71.0 (native). The chart's home, README, values comments, install notes and upgrade guide link to the unversioned docs at durable-workflow.com/docs/ instead of the retired /docs/2.0/ paths. Same schema and values as 6.18.0. See docs/UPGRADING.md."
