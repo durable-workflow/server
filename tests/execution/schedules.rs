@@ -889,6 +889,45 @@ async fn schedules_carry_search_attributes_to_the_runs_they_start() {
     database.remove().await;
 }
 
+/// Server #2006: takeover now carries a PHP schedule's search attributes, so
+/// native reads them from the row as PHP's `ScheduleManager` stored it. Such a
+/// schedule is described with them and seeds every run it starts. One whose
+/// stored attributes the registry refuses (the check takeover applies) fails
+/// its fire as a start refusal and starts nothing.
+#[tokio::test]
+async fn php_stored_schedule_search_attributes_seed_the_runs_native_starts() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    for (name, kind) in [("Team", "keyword"), ("Priority", "int")] {
+        let registered = request(&app, "POST", "/api/search-attributes", json!({"name":name,"type":kind})).await;
+        assert!(registered.0.is_success(), "{}", registered.1);
+    }
+    let action = json!({"workflow_type":"echo","task_queue":"test","input":action()["input"]}).to_string();
+    for (id, schedule, attributes) in [
+        ("01php0schedule00000000000a", "php-tagged", r#"{"Team":"ops","Priority":3,"Region":"eu"}"#),
+        ("01php0schedule00000000000b", "php-refused", r#"{"Priority":"high"}"#),
+    ] {
+        database.execute(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO workflow_schedules(id,schedule_id,namespace,spec,action,status,overlap_policy,search_attributes,created_at,updated_at) VALUES ('{id}','{schedule}','default','{{\"intervals\":[{{\"every\":\"P1D\"}}],\"timezone\":\"UTC\"}}','{action}','active','allow_all','{attributes}','2026-10-26 10:00:00','2026-10-26 10:00:00')"
+        ))).await;
+    }
+    let described = request(&app, "GET", "/api/schedules/php-tagged", Value::Null).await;
+    assert_eq!(described.1["search_attributes"], json!({"Team":"ops","Priority":3,"Region":"eu"}), "{}", described.1);
+    let triggered = request(&app, "POST", "/api/schedules/php-tagged/trigger", json!({})).await;
+    assert_eq!((triggered.0, &triggered.1["outcome"]), (StatusCode::OK, &json!("triggered")), "{}", triggered.1);
+    let run = request(&app, "GET", &format!("/api/workflows/{}", triggered.1["workflow_id"].as_str().unwrap()), Value::Null).await;
+    assert_eq!(run.1["search_attributes"], json!({"Priority":3,"Region":"eu","Team":"ops"}), "{}", run.1);
+
+    let refused = request(&app, "POST", "/api/schedules/php-refused/trigger", json!({})).await;
+    assert_eq!((refused.0, &refused.1["outcome"]), (StatusCode::INTERNAL_SERVER_ERROR, &json!("trigger_failed")), "{}", refused.1);
+    summaries_settled(&database).await;
+    let listed = request(&app, "GET", "/api/workflows", Value::Null).await;
+    assert_eq!(listed.1["workflows"].as_array().map(Vec::len), Some(1), "{}", listed.1);
+    runtime.close().await;
+    database.remove().await;
+}
+
 /// Server #1978: a search attribute query pages through more schedules than
 /// one scan reads, with the signed continuation token.
 #[tokio::test]

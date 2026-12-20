@@ -830,13 +830,20 @@ procedure remains the record for those bytes.
 
 Native runs PHP's schedules: cron expressions and intervals (with offsets),
 time zones, PHP's six overlap policies including buffering, jitter, run limits,
-memo, notes and namespaces (`src/runtime/upgrade/schedule_scan.rs`).
-Takeover still refuses a live schedule that carries search attributes or
-visibility labels, routes to a Laravel queue (`connection` or `queue`), has a
-status other than active or paused, or has a definition native's own schedule
-creation refuses. Examples of the last are an action that names a PHP workflow
-class instead of a workflow type, input that is not a payload envelope, and a
-specification native cannot evaluate. Every inspection reports
+memo, notes, namespaces and search attributes
+(`src/runtime/upgrade/schedule_scan.rs`). A schedule's search attributes are
+checked as native's own schedule creation and update check them: they must be
+an array, and each value must pass the source namespace's registered
+definitions in `search_attribute_definitions` (Server #2006). Native describes
+them on the schedule and seeds every run it starts with them. Takeover still
+refuses a live schedule that carries visibility labels, routes to a Laravel
+queue (`connection` or `queue`), has a status other than active or paused, has
+search attributes native's creation refuses (`schedule_search_attributes_invalid`,
+for example a value of the wrong registered type), or has a definition native's
+own schedule creation refuses. Examples of the last are an action that names a
+PHP workflow class instead of a workflow type, input that is not a payload
+envelope, and a specification native cannot evaluate. Fix or clear refused
+search attributes under PHP before the stop window. Every inspection reports
 `schedule_inspection`: the number of live (not deleted) schedules and, by
 reason, how many native cannot run, without naming them. Such a schedule would
 stop firing or lose fields under native, so its inspection is `unqualified`

@@ -615,6 +615,23 @@ fn attribute_set_refusal<'a>(rows: impl Iterator<Item = &'a Typed>) -> Option<St
     }
 }
 
+/// A start's or a schedule's `search_attributes` checked against the
+/// namespace's registered `definitions`, as `validate_start_search_attributes`
+/// checks them. Takeover applies the same check to PHP's stored schedules
+/// (Server #2006). Returns nothing for an absent, null or empty value.
+pub(super) fn start_search_attributes(
+    definitions: &BTreeMap<String, String>,
+    value: &Value,
+) -> Result<Option<StartSearchAttributes>> {
+    let Some(attributes) = attribute_map(&json!({"attributes": value})).filter(|attributes| !attributes.is_empty()) else {
+        return Ok(None);
+    };
+    let types = validate(definitions, &attributes, &Map::new(), &Limits::from_env()?).map_err(|messages| {
+        failure_messages(vec![("search_attributes".to_owned(), messages)]).expect("messages")
+    })?;
+    Ok(Some(StartSearchAttributes { authored: attributes, types }))
+}
+
 /// The upsert's `attributes`, as PHP decodes them: a JSON list becomes an
 /// array with integer keys, which the validator then refuses.
 fn attribute_map(command: &Value) -> Option<Map<String, Value>> {
@@ -811,9 +828,9 @@ where
         namespace: &str,
         value: &Value,
     ) -> Result<Option<StartSearchAttributes>> {
-        let Some(attributes) = attribute_map(&json!({"attributes": value})).filter(|attributes| !attributes.is_empty()) else {
+        if attribute_map(&json!({"attributes": value})).is_none_or(|attributes| attributes.is_empty()) {
             return Ok(None);
-        };
+        }
         let definitions = Self::query("SELECT name,type FROM search_attribute_definitions WHERE namespace=$1")
             .bind(namespace)
             .fetch_all(&mut **tx)
@@ -821,10 +838,7 @@ where
             .iter()
             .map(|row| Ok((DB::string(row, "name")?, DB::string(row, "type")?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
-        let types = validate(&definitions, &attributes, &Map::new(), &Limits::from_env()?).map_err(|messages| {
-            failure_messages(vec![("search_attributes".to_owned(), messages)]).expect("messages")
-        })?;
-        Ok(Some(StartSearchAttributes { authored: attributes, types }))
+        start_search_attributes(&definitions, value)
     }
 
     /// The bridge's `applyUpsertSearchAttributes` after the Server's

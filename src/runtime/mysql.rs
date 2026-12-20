@@ -4812,8 +4812,9 @@ mod tests {
                 "upgrade_source_external_payloads_unsupported",
             ),
             (
-                // Native runs cron schedules; search attributes are still refused.
-                "INSERT INTO workflow_schedules(id,schedule_id,namespace,spec,action,status,overlap_policy,jitter_seconds,search_attributes) VALUES ('s','nightly','default','{\"cron_expressions\":[\"0 2 * * *\"],\"timezone\":\"UTC\"}','{\"workflow_type\":\"echo\",\"task_queue\":\"default\"}','active','skip',0,'{\"Customer\":\"acme\"}')",
+                // Native runs cron schedules and their search attributes, but
+                // not attributes its schedule creation refuses (Server #2006).
+                "INSERT INTO workflow_schedules(id,schedule_id,namespace,spec,action,status,overlap_policy,jitter_seconds,search_attributes) VALUES ('s','nightly','default','{\"cron_expressions\":[\"0 2 * * *\"],\"timezone\":\"UTC\"}','{\"workflow_type\":\"echo\",\"task_queue\":\"default\",\"input\":{\"codec\":\"avro\",\"blob\":\"AA==\"},\"execution_timeout_seconds\":3600,\"run_timeout_seconds\":600}','active','skip',0,'{\"Customer\":{\"id\":1}}')",
                 "upgrade_source_schedules_unsupported",
             ),
         ] {
