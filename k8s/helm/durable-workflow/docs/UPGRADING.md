@@ -66,6 +66,24 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.17.0 / Server 3.70.0 (native)
+
+Chart 6.17.0 selects [native Server 3.70.0](../../../../docs/releases/3.70.0.md).
+It uses the same database schema as 3.69.0, so an upgrade from chart 6.16.x
+needs no schema step, and the chart's values are unchanged.
+
+- A declared signal now wakes its run when the worker named a query or update
+  without a handler contract, instead of waiting for an unrelated event
+  (#1969, #1976).
+- A workflow task resumed by an activity completion, failure or timeout
+  carries its resume context, and every leased workflow task carries all
+  documented resume fields, `null` when they don't apply (#1968, #1976).
+- External payload routes refuse a disallowed role with the typed
+  `external_payload_unauthorized` error, payload reads send
+  `Cache-Control: immutable, max-age=60, private`, and `server_capabilities`
+  advertises `workflow_task_poll_request_idempotency` (#1965, #1972).
+- `GET /api/cluster/info` lists sdk-typescript (`>=0.1.1,<1.0.0`) (#1953).
+
 ### Chart 6.16.0 / Server 3.69.0 (native)
 
 Chart 6.16.0 selects [native Server 3.69.0](../../../../docs/releases/3.69.0.md).
