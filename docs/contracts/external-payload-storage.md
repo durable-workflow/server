@@ -4,7 +4,7 @@ External payload storage keeps large encoded workflow payloads outside worker
 and history JSON. The namespace runtime owns the backing storage provider,
 credentials, integrity checks, retention, and deletion. Applications use their
 normal runtime URL, namespace, and role credential; they do not configure or
-parse the runtime's bucket, container, filesystem path, or provider URI.
+parse the runtime's filesystem path or provider URI.
 
 ## Discovery and reference shape
 
@@ -84,29 +84,21 @@ and standalone activity inspection do not fetch payload bytes.
 
 ## Self-hosted backing storage
 
-Node-local storage is suitable for a single-node development runtime. A
-multi-node runtime must place external payload bytes on storage reachable from
-every HTTP, queue, scheduler, and maintenance process. The published Server
-image includes an S3-compatible adapter for that purpose.
+The Server stores external payload bytes with the `local` driver, in a
+filesystem directory. It has no object-store driver. A policy that names any
+other driver (`s3`, `gcs`, `azure`, `custom` or an unknown one) is refused with
+`422 development_external_storage_driver_unqualified`, and the Server refuses
+to start when `DW_EXTERNAL_PAYLOAD_S3_BUCKET` is non-empty. The other
+`DW_EXTERNAL_PAYLOAD_S3_*` settings are accepted and ignored.
 
-Set the following environment on every Server process:
+The policy's `config.uri` names the directory as a `file://` URI. Without it,
+the Server uses `storage/app/external-payloads/<namespace>` under its working
+directory. A single-node deployment can use a local volume. In a multi-node
+deployment, every Server process must reach the same objects, so mount one
+shared directory at the same path on every process.
 
-```dotenv
-DW_EXTERNAL_PAYLOAD_S3_ACCESS_KEY_ID=example-access-key
-DW_EXTERNAL_PAYLOAD_S3_SECRET_ACCESS_KEY=example-secret-key
-DW_EXTERNAL_PAYLOAD_S3_REGION=us-east-1
-DW_EXTERNAL_PAYLOAD_S3_BUCKET=durable-workflow-payloads
-DW_EXTERNAL_PAYLOAD_S3_ENDPOINT=https://objects.example.com
-DW_EXTERNAL_PAYLOAD_S3_USE_PATH_STYLE_ENDPOINT=false
-```
-
-`DW_EXTERNAL_PAYLOAD_S3_ENDPOINT` is optional for AWS S3. Access key and secret
-may both be omitted when the Server workload receives credentials from an IAM
-role. Temporary credentials can also set
-`DW_EXTERNAL_PAYLOAD_S3_SESSION_TOKEN`. Custom S3-compatible services commonly
-require their HTTPS endpoint and path-style addressing.
-
-Enable the policy with an administrator credential after the bucket exists:
+Enable the policy with an administrator credential after the directory is
+mounted and writable by the Server's user:
 
 ```bash
 curl -X PUT http://localhost:8080/api/namespaces/default/external-storage \
@@ -114,25 +106,22 @@ curl -X PUT http://localhost:8080/api/namespaces/default/external-storage \
   -H "X-Durable-Workflow-Control-Plane-Version: 2" \
   -H "Content-Type: application/json" \
   --data '{
-    "driver": "s3",
+    "driver": "local",
     "enabled": true,
     "threshold_bytes": 2097152,
-    "config": {"prefix": "namespaces/default/"}
+    "config": {"uri": "file:///var/lib/durable-workflow/payloads/default"}
   }'
 ```
 
-The namespace policy contains no object-store credential. Server resolves the
-fixed `external-payload-s3` disk from process configuration and uses the
-configured bucket when the policy omits one. If a policy names a bucket, it
-must match the configured disk bucket.
-
 Before serving workload traffic, call `POST /api/storage/test` for the
-namespace. `GET /api/cluster/info` reports `driver_unavailable` and a bounded
-`configuration_error` such as `s3_bucket_missing`,
-`s3_credentials_incomplete`, or `s3_bucket_mismatch` without returning
-credentials, endpoints, bucket names, or object references. Production
-operators remain responsible for object-store durability, access policy,
-backup, retention, and recovery validation.
+namespace. It writes, reads, verifies and deletes a small and a large payload
+through the policy. `GET /api/cluster/info` reports the policy's `status`. A
+policy carried over from another runtime that names a driver other than
+`local` reports `driver_unavailable` with the `configuration_error`
+`external_payload_storage_driver_unsupported`, and the storage diagnostic
+answers `storage_driver_unavailable`. Neither returns the storage location.
+Production operators remain responsible for the directory's durability,
+access policy, backup, retention, and recovery validation.
 
 ### Native local-storage policy changes
 

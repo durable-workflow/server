@@ -2,10 +2,11 @@
 
 This procedure applies to the published Compose stack,
 `docker-compose.published.yml`: the native Server with MySQL and its local
-external-payload volume (`server_storage`), or a shared S3-compatible
-external-payload store. To keep one run's history and its external payload
-bytes beyond retention, use a [self-contained verified history
-archive](history-archives.md) instead of a database recovery point.
+external-payload volume (`server_storage`), or a shared directory that a
+namespace's `local` external-payload policy names. To keep one run's history
+and its external payload bytes beyond retention, use a [self-contained
+verified history archive](history-archives.md) instead of a database recovery
+point.
 
 A backup is a recovery point, not a live migration. It holds what was
 committed before the Server stopped. For a planned move, keep the source
@@ -13,9 +14,9 @@ fenced after the backup and move traffic only to the restored replacement.
 
 Keep the exact Server image digest, Compose file, environment and
 `DW_SERVER_KEY` (if you set one) with the backup. Protect that bundle as a
-secret. The external-payload volume or bucket, with every namespace prefix the
-database refers to, is part of the same recovery point. A MySQL dump alone is
-incomplete when any namespace stores external payloads.
+secret. The external-payload volume or shared directory, with every namespace
+directory the database refers to, is part of the same recovery point. A MySQL
+dump alone is incomplete when any namespace stores external payloads.
 
 ## Take a recovery point
 
@@ -56,12 +57,9 @@ objects between the dump and the object copy.
    *all* stderr: exit status and footer alone are insufficient. Record a
    SHA-256 digest of the accepted SQL file.
 
-4. Copy the external payloads. For the local store, archive the
-   `server_storage` volume. For an S3-compatible store, use the provider's
-   object-copy tooling for every key under every configured namespace prefix.
-   Save each key, byte count and SHA-256 of the copied body in a manifest and
-   verify each saved body. Do not use an S3 ETag as a general SHA-256
-   substitute.
+4. Copy the external payloads. Archive the `server_storage` volume and every
+   shared directory a namespace policy names. Save each file's path, byte
+   count and SHA-256 in a manifest and verify each saved file.
 
 5. Start the Server again and confirm `/api/ready`.
 
@@ -75,18 +73,18 @@ environment together. Test each recovery point by restoring it into an
 isolated stack.
 
 An online database snapshot taken while the Server runs is not a qualified
-native recovery point. If you copy S3 objects while a Server runs, hold payload
-reclamation for the copy with the admin
+native recovery point. If you copy payload objects while a Server runs, hold
+payload reclamation for the copy with the admin
 [backup hold endpoints](contracts/external-payload-storage.md#coordinating-online-backups)
 and release the hold afterwards.
 
 ## Restore into an isolated replacement
 
-1. Prepare a **fresh** MySQL volume and a separate external-payload volume,
-   bucket or prefix. Keep customer traffic and SDK workers away. Reuse the
+1. Prepare a **fresh** MySQL volume and a separate external-payload volume
+   or directory. Keep customer traffic and SDK workers away. Reuse the
    backed-up Server image digest, `DW_SERVER_KEY` and authentication settings.
-   Do not point an active source and a replacement at the same mutable object
-   prefix.
+   Do not point an active source and a replacement at the same mutable
+   payload directory.
 2. Start only MySQL in the replacement Compose project. Import the accepted
    SQL file into the empty database with `--binary-mode`. Review import stderr.
 
