@@ -26,6 +26,8 @@ use std::{
 mod yaml_subset;
 #[path = "execution/published_schemas.rs"]
 mod published_schemas;
+/// A whole run of this binary reaches every route an allowance names.
+const AUDIT_SCHEMA_ALLOWANCES: bool = true;
 
 #[path = "execution/schedules.rs"]
 mod schedules;

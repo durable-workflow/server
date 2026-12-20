@@ -1,0 +1,1585 @@
+//! The explored world: one run, one worker and the scenario's external
+//! events; the actions enabled in each state; and the invariants checked
+//! after every step and at quiescence.
+
+use super::*;
+use harness::{Server, envelope, short};
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
+
+pub(crate) const QUEUE: &str = "explored";
+pub(crate) const WORKFLOW_ID: &str = "explored-run";
+pub(crate) const WORKER_ID: &str = "explorer-worker";
+const WAITING: &str = "WorkflowTaskWaitingForHistory";
+
+const TERMINAL_STATUSES: [&str; 6] = ["completed", "failed", "cancelled", "terminated", "timed_out", "continued"];
+const TERMINAL_EVENTS: [&str; 6] =
+    ["WorkflowCompleted", "WorkflowFailed", "WorkflowCancelled", "WorkflowTerminated", "WorkflowTimedOut", "WorkflowContinuedAsNew"];
+
+/// The resume context fields the worker protocol puts on every leased
+/// workflow task, null when they do not apply.
+pub(crate) const RESUME_FIELDS: [&str; 21] = [
+    "workflow_wait_kind",
+    "open_wait_id",
+    "resume_source_kind",
+    "resume_source_id",
+    "workflow_update_id",
+    "workflow_signal_id",
+    "signal_name",
+    "signal_wait_id",
+    "signal_arguments",
+    "workflow_command_id",
+    "activity_execution_id",
+    "activity_attempt_id",
+    "activity_type",
+    "child_call_id",
+    "child_workflow_run_id",
+    "workflow_sequence",
+    "workflow_event_type",
+    "timer_id",
+    "condition_wait_id",
+    "condition_key",
+    "condition_definition_fingerprint",
+];
+
+/// One step the explorer can take.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Action {
+    /// The worker registers with the scenario's declaration of that index.
+    Register(u8),
+    /// The scenario's external event of that index arrives.
+    Send(u8),
+    /// The worker polls for a workflow task.
+    PollWorkflow,
+    /// The worker takes the leased turn's next step: a claim-bound call, or
+    /// the completion that ends the claim.
+    TurnStep,
+    /// The worker loses its leased turn; the clock passes the lease.
+    ExpireLease,
+    PollActivity,
+    Heartbeat,
+    CompleteActivity,
+    FailActivity,
+    AcknowledgeCancellation,
+    /// The clock passes the held activity attempt's nearest deadline.
+    TimeoutActivity,
+    /// The clock reaches the next pending timer or the next scheduled
+    /// task (a retry's backoff).
+    AdvanceClock,
+}
+
+/// An external event; each happens at most once per execution.
+#[derive(Clone, Debug)]
+pub(crate) enum Event {
+    Start,
+    Signal { name: &'static str, value: &'static str },
+    Update { name: &'static str, value: i64 },
+    Query { name: &'static str },
+    Cancel,
+    Terminate,
+}
+
+impl Event {
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::Start => "start".into(),
+            Self::Signal { name, value } => format!("signal:{name}={value}"),
+            Self::Update { name, value } => format!("update:{name}={value}"),
+            Self::Query { name } => format!("query:{name}"),
+            Self::Cancel => "cancel".into(),
+            Self::Terminate => "terminate".into(),
+        }
+    }
+}
+
+/// What a workflow turn does next.
+pub(crate) enum Step {
+    /// `POST /api/worker/workflow-tasks/{id}/{route}` with the claim's fence
+    /// and these fields.
+    Call(&'static str, Value),
+    /// Complete with these commands; none ends the turn waiting for history.
+    Complete(Vec<Value>),
+}
+
+/// A leased workflow task as the script sees it.
+pub(crate) struct Turn {
+    pub(crate) task: Value,
+    pub(crate) history: Vec<Value>,
+    /// The answers to this turn's claim-bound calls, in order.
+    pub(crate) calls: Vec<Value>,
+}
+
+impl Turn {
+    pub(crate) fn of<'a>(&'a self, event_type: &'a str) -> impl Iterator<Item = &'a Value> + 'a {
+        self.history.iter().filter(move |event| event["event_type"] == event_type)
+    }
+    pub(crate) fn has(&self, event_type: &str) -> bool {
+        self.of(event_type).next().is_some()
+    }
+    /// The next authored workflow sequence.
+    pub(crate) fn next_sequence(&self) -> i64 {
+        self.history
+            .iter()
+            .filter(|event| !matches!(event["event_type"].as_str(), Some("StartAccepted" | "WorkflowStarted")))
+            .filter_map(|event| event["payload"]["sequence"].as_i64())
+            .max()
+            .unwrap_or(0)
+            + 1
+    }
+    /// First argument of each signal of this name delivered to workflow code:
+    /// applied in history, or the one this task delivers.
+    pub(crate) fn delivered(&self, name: &str) -> Vec<String> {
+        let applied: BTreeSet<&str> = self.of("SignalApplied").filter_map(|event| event["payload"]["signal_id"].as_str()).collect();
+        let current = self.task["workflow_signal_id"].as_str();
+        self.of("SignalReceived")
+            .filter(|event| event["payload"]["signal_name"] == name)
+            .filter(|event| {
+                let id = event["payload"]["signal_id"].as_str();
+                id.is_some_and(|id| applied.contains(id)) || (id.is_some() && id == current)
+            })
+            .map(|event| match harness::decode(&event["payload"]["arguments"]) {
+                Some(Payload::Array(values)) => match values.first() {
+                    Some(Payload::String(text)) => text.clone(),
+                    other => format!("{other:?}"),
+                },
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+    /// The accepted update this task delivers.
+    pub(crate) fn update(&self) -> Option<(String, i64)> {
+        let id = self.task["workflow_update_id"].as_str()?;
+        let accepted = self.of("UpdateAccepted").find(|event| event["payload"]["update_id"] == id)?;
+        let value = match harness::decode(&accepted["payload"]["arguments"]) {
+            Some(Payload::Array(values)) => match values.first() {
+                Some(Payload::Long(n)) => *n,
+                _ => 0,
+            },
+            _ => 0,
+        };
+        Some((id.to_owned(), value))
+    }
+    /// Accepted updates that are still open, other than the one this task delivers.
+    pub(crate) fn open_updates(&self) -> usize {
+        let closed: BTreeSet<&str> = self
+            .history
+            .iter()
+            .filter(|event| matches!(event["event_type"].as_str(), Some("UpdateCompleted" | "UpdateFailed" | "UpdateRejected")))
+            .filter_map(|event| event["payload"]["update_id"].as_str())
+            .collect();
+        let current = self.task["workflow_update_id"].as_str();
+        self.of("UpdateAccepted")
+            .filter_map(|event| event["payload"]["update_id"].as_str())
+            .filter(|id| !closed.contains(id) && Some(*id) != current)
+            .count()
+    }
+}
+
+/// How the worker may treat a leased activity of one type.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ActivityRules {
+    /// The explorer may fail an attempt (the scenario's retry policy decides
+    /// what follows), at most this many times per execution.
+    pub(crate) failures: u8,
+    /// The explorer may let one attempt time out.
+    pub(crate) timeout: bool,
+    /// The activity heartbeats, sees cancellation and acknowledges it.
+    pub(crate) cancellable: bool,
+}
+
+pub(crate) struct Scenario {
+    pub(crate) name: &'static str,
+    pub(crate) summary: &'static str,
+    pub(crate) workflow_type: &'static str,
+    pub(crate) activity_types: &'static [&'static str],
+    /// Registration choices: a label and the workflow's command contract.
+    pub(crate) declarations: Vec<(String, Value)>,
+    pub(crate) events: Vec<Event>,
+    pub(crate) script: fn(&Turn) -> Step,
+    pub(crate) activity: fn(&str) -> ActivityRules,
+    /// The explorer may let the leased workflow task's lease expire once.
+    pub(crate) lease_expiry: bool,
+    /// Breadth-first state budget per tier: (fast, deep).
+    pub(crate) states: (usize, usize),
+    /// Random-walk budget per tier: (fast, deep).
+    pub(crate) walks: (usize, usize),
+}
+
+impl Scenario {
+    pub(crate) fn label(&self, action: Action) -> String {
+        match action {
+            Action::Register(index) => format!("register[{}]", self.declarations[index as usize].0),
+            Action::Send(index) => self.events[index as usize].label(),
+            Action::PollWorkflow => "poll-workflow".into(),
+            Action::TurnStep => "turn-step".into(),
+            Action::ExpireLease => "expire-lease".into(),
+            Action::PollActivity => "poll-activity".into(),
+            Action::Heartbeat => "heartbeat".into(),
+            Action::CompleteActivity => "complete-activity".into(),
+            Action::FailActivity => "fail-activity".into(),
+            Action::AcknowledgeCancellation => "acknowledge-cancellation".into(),
+            Action::TimeoutActivity => "activity-timeout".into(),
+            Action::AdvanceClock => "advance-clock".into(),
+        }
+    }
+
+    pub(crate) fn parse(&self, label: &str) -> Option<Action> {
+        let mut all: Vec<Action> = (0..self.declarations.len() as u8).map(Action::Register).collect();
+        all.extend((0..self.events.len() as u8).map(Action::Send));
+        all.extend([
+            Action::PollWorkflow,
+            Action::TurnStep,
+            Action::ExpireLease,
+            Action::PollActivity,
+            Action::Heartbeat,
+            Action::CompleteActivity,
+            Action::FailActivity,
+            Action::AcknowledgeCancellation,
+            Action::TimeoutActivity,
+            Action::AdvanceClock,
+        ]);
+        all.into_iter().find(|action| self.label(*action) == label)
+    }
+
+    pub(crate) fn trace(&self, actions: &[Action]) -> String {
+        actions.iter().map(|action| self.label(*action)).collect::<Vec<_>>().join(",")
+    }
+}
+
+/// Whether `DW_EXPLORER_SKIP` (comma-separated invariant names) turns
+/// this invariant off, to look past one known finding for the next.
+pub(crate) fn skipped(invariant: &str) -> bool {
+    std::env::var("DW_EXPLORER_SKIP").is_ok_and(|names| names.split(',').any(|name| name.trim() == invariant))
+}
+
+/// A broken invariant.
+#[derive(Clone, Debug)]
+pub(crate) struct Failure {
+    pub(crate) invariant: &'static str,
+    pub(crate) message: String,
+}
+
+pub(crate) type Check = Result<(), Failure>;
+
+pub(crate) fn fail(invariant: &'static str, message: impl Into<String>) -> Failure {
+    Failure { invariant, message: message.into() }
+}
+
+struct HeldActivity {
+    task: Value,
+    cancel_requested: bool,
+    request_id: Option<String>,
+}
+
+/// A request sent with an idempotency key, and the fields its answer must
+/// repeat when it is sent again.
+struct Receipt {
+    path: String,
+    body: Value,
+    /// The status a repeat answers: the first answer's, except for an
+    /// activity result, whose repeat gets the stale-attempt receipt (409)
+    /// that PHP answers and the worker protocol documents.
+    status: StatusCode,
+    /// Other statuses a repeat may answer: an update's repeat answers 200
+    /// once the update has completed and 422 once it has failed, where the
+    /// first answered 202; its ids stay the same.
+    or: &'static [StatusCode],
+    keys: Vec<(&'static str, Value)>,
+}
+
+pub(crate) struct World {
+    pub(crate) scenario: &'static Scenario,
+    pub(crate) server: Server,
+    token: Option<String>,
+    declaration: Option<u8>,
+    sent: Vec<bool>,
+    /// How many times each event was refused with `retryable: true`; the
+    /// client sends it again, as a caller would, up to twice.
+    refusals: Vec<u8>,
+    /// Outcome of each sent event: the answer's status and body.
+    answers: BTreeMap<u8, (StatusCode, Value)>,
+    run_id: Option<String>,
+    turn: Option<Turn>,
+    activity: Option<HeldActivity>,
+    failures_used: u8,
+    timeouts_used: u8,
+    expiries_used: u8,
+    pub(crate) history: Vec<Value>,
+    pub(crate) status: String,
+    pub(crate) debug: Value,
+    /// The last history sequence a finished turn saw.
+    seen_through: i64,
+    /// Whether any turn has finished.
+    turned: bool,
+    /// Whether the run has a bound command contract: the worker registered
+    /// before the start, or a turn completed.
+    bound: bool,
+    /// Signals a leased task delivered.
+    delivered_signals: BTreeSet<String>,
+    receipts: Vec<Receipt>,
+    pub(crate) trace: Vec<Action>,
+    /// Invariant checks run; off while a branch replays a prefix that an
+    /// earlier execution already checked.
+    pub(crate) checking: bool,
+    polls: u64,
+    /// The first broken invariant, kept when an action cannot return it.
+    pending: Option<Failure>,
+}
+
+impl World {
+    pub(crate) async fn open(scenario: &'static Scenario, check_specs: bool) -> Self {
+        Self {
+            scenario,
+            server: Server::open(check_specs).await,
+            token: None,
+            declaration: None,
+            sent: vec![false; scenario.events.len()],
+            refusals: vec![0; scenario.events.len()],
+            answers: BTreeMap::new(),
+            run_id: None,
+            turn: None,
+            activity: None,
+            failures_used: 0,
+            timeouts_used: 0,
+            expiries_used: 0,
+            history: Vec::new(),
+            status: "none".into(),
+            debug: Value::Null,
+            seen_through: 0,
+            turned: false,
+            bound: false,
+            delivered_signals: BTreeSet::new(),
+            receipts: Vec::new(),
+            trace: Vec::new(),
+            checking: true,
+            polls: 0,
+            pending: None,
+        }
+    }
+
+    pub(crate) async fn close(self) {
+        self.server.close().await;
+    }
+
+    fn started(&self) -> bool {
+        self.run_id.is_some()
+    }
+
+    pub(crate) fn closed(&self) -> bool {
+        TERMINAL_STATUSES.contains(&self.status.as_str())
+    }
+
+    /// Whether the run has closed by now, read from the Server rather
+    /// than the last observation.
+    async fn closed_now(&mut self) -> bool {
+        let (_, debug) = self.server.call("GET", &format!("/api/workflows/{WORKFLOW_ID}/debug"), Value::Null).await;
+        debug["execution"]["status"].as_str().is_some_and(|status| TERMINAL_STATUSES.contains(&status))
+    }
+
+    fn all_sent(&self) -> bool {
+        self.sent.iter().all(|sent| *sent)
+    }
+
+    // ------------------------------------------------------------ enabling
+
+    /// The actions enabled in the current state, in exploration order.
+    /// Uses the last observation, so call [`Self::observe`] first.
+    pub(crate) fn enabled(&self) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if self.token.is_none() {
+            actions.extend((0..self.scenario.declarations.len() as u8).map(Action::Register));
+        }
+        for (index, event) in self.scenario.events.iter().enumerate() {
+            if self.sent[index] {
+                continue;
+            }
+            let ready = match event {
+                Event::Start => true,
+                // A query waits for a worker to answer it: one with no
+                // worker registered only times out.
+                Event::Query { .. } => self.started() && self.token.is_some(),
+                _ => self.started(),
+            };
+            if ready {
+                actions.push(Action::Send(index as u8));
+            }
+        }
+        if self.token.is_some() {
+            if self.turn.is_some() {
+                actions.push(Action::TurnStep);
+            } else if self.task_ready("workflow") {
+                actions.push(Action::PollWorkflow);
+            }
+            match &self.activity {
+                None if self.activity_ready() => actions.push(Action::PollActivity),
+                None => {}
+                Some(held) => {
+                    let rules = (self.scenario.activity)(held.task["activity_type"].as_str().unwrap_or_default());
+                    actions.push(Action::CompleteActivity);
+                    if self.failures_used < rules.failures {
+                        actions.push(Action::FailActivity);
+                    }
+                    if rules.cancellable {
+                        actions.push(Action::Heartbeat);
+                        if held.cancel_requested {
+                            actions.push(Action::AcknowledgeCancellation);
+                        }
+                    }
+                    if rules.timeout && self.timeouts_used == 0 && !self.closed() {
+                        actions.push(Action::TimeoutActivity);
+                    }
+                }
+            }
+        }
+        if !self.closed() && self.next_wake().is_some() {
+            actions.push(Action::AdvanceClock);
+        }
+        if self.turn.is_some() && self.scenario.lease_expiry && self.expiries_used == 0 {
+            actions.push(Action::ExpireLease);
+        }
+        actions
+    }
+
+    /// Whether the last observation shows a ready task of this kind for the run.
+    fn task_ready(&self, kind: &str) -> bool {
+        self.debug["pending_workflow_tasks"]
+            .as_array()
+            .is_some_and(|tasks| tasks.iter().any(|task| task["task_type"] == kind && task["status"] == "ready"))
+    }
+
+    fn activity_ready(&self) -> bool {
+        self.debug["pending_activities"].as_array().is_some_and(|activities| {
+            activities.iter().any(|activity| activity["status"] != "running" || activity["current_attempt"].is_null())
+        })
+    }
+
+    /// The next instant something is due: a pending timer, or a task the
+    /// Server scheduled for later (a retry after its backoff).
+    fn next_wake(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let parse = |at: &str| chrono::DateTime::parse_from_rfc3339(at).ok().map(|at| at.with_timezone(&chrono::Utc));
+        let scheduled =
+            self.debug["execution"]["next_scheduled_event"]["available_at"].as_str().and_then(parse).filter(|at| *at > self.server.now());
+        [self.next_timer(), scheduled].into_iter().flatten().min()
+    }
+
+    /// The earliest pending timer's `fire_at`.
+    fn next_timer(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let closed: BTreeSet<&str> = self
+            .history
+            .iter()
+            .filter(|event| matches!(event["event_type"].as_str(), Some("TimerFired" | "TimerCancelled")))
+            .filter_map(|event| event["payload"]["timer_id"].as_str())
+            .collect();
+        self.history
+            .iter()
+            .filter(|event| event["event_type"] == "TimerScheduled")
+            .filter(|event| event["payload"]["timer_id"].as_str().is_some_and(|id| !closed.contains(id)))
+            .filter_map(|event| event["payload"]["fire_at"].as_str())
+            .filter_map(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .map(|at| at.with_timezone(&chrono::Utc))
+            .min()
+    }
+
+    // ------------------------------------------------------------ fingerprint
+
+    /// The abstract state plus the Server's normalized state, without ids
+    /// or times: two executions with the same fingerprint behave the same
+    /// from here on.
+    pub(crate) fn fingerprint(&self) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.declaration.hash(&mut hasher);
+        self.sent.hash(&mut hasher);
+        for (index, (status, body)) in &self.answers {
+            index.hash(&mut hasher);
+            status.as_u16().hash(&mut hasher);
+            body["outcome"].to_string().hash(&mut hasher);
+        }
+        self.turn.as_ref().map(|turn| (turn.calls.len(), turn.task["resume_source_kind"].to_string())).hash(&mut hasher);
+        self.activity
+            .as_ref()
+            .map(|held| (held.task["activity_type"].to_string(), held.task["attempt_number"].to_string(), held.cancel_requested))
+            .hash(&mut hasher);
+        (self.failures_used, self.timeouts_used, self.expiries_used, self.turned).hash(&mut hasher);
+        self.status.hash(&mut hasher);
+        for event in &self.history {
+            let payload = &event["payload"];
+            (
+                event["event_type"].as_str(),
+                payload["sequence"].as_i64(),
+                payload["signal_name"].as_str(),
+                payload["update_name"].as_str(),
+                payload["activity_type"].as_str(),
+            )
+                .hash(&mut hasher);
+        }
+        let mut tasks: Vec<String> = self.debug["pending_workflow_tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|task| format!("{}/{}/{}", task["status"], task["workflow_resume_source_kind"], task["workflow_wait_kind"]))
+            .collect();
+        tasks.sort();
+        tasks.hash(&mut hasher);
+        let mut activities: Vec<String> = self.debug["pending_activities"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|activity| format!("{}/{}/{}", activity["activity_type"], activity["status"], activity["attempt_count"]))
+            .collect();
+        activities.sort();
+        activities.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    // ------------------------------------------------------------ observation
+
+    /// Reads the run's history, status and diagnostics and checks the
+    /// history invariants against the previous observation.
+    pub(crate) async fn observe(&mut self) -> Check {
+        let Some(run_id) = self.run_id.clone() else {
+            return Ok(());
+        };
+        let mut events = Vec::new();
+        let mut token: Option<String> = None;
+        loop {
+            let mut path = format!("/api/workflows/{WORKFLOW_ID}/runs/{run_id}/history");
+            if let Some(token) = &token {
+                path.push_str(&format!("?page_token={token}"));
+            }
+            let (status, body) = self.server.call("GET", &path, Value::Null).await;
+            if status != StatusCode::OK {
+                return Err(fail("history-readable", format!("GET {path} -> {status}: {}", short(&body, 300))));
+            }
+            events.extend(body["events"].as_array().cloned().unwrap_or_default());
+            match body["next_page_token"].as_str() {
+                Some(next) if !next.is_empty() => token = Some(next.to_owned()),
+                _ => break,
+            }
+        }
+        let (_, debug) = self.server.call("GET", &format!("/api/workflows/{WORKFLOW_ID}/debug"), Value::Null).await;
+        let previous = std::mem::replace(&mut self.history, events);
+        self.status = debug["execution"]["status"].as_str().unwrap_or("unknown").to_owned();
+        self.debug = debug;
+        if let Some(error) = self.server.server_error.clone() {
+            return Err(fail("server-error", error));
+        }
+        if !self.checking {
+            return Ok(());
+        }
+        let sequences: Vec<i64> = self.history.iter().map(|event| event["sequence"].as_i64().unwrap_or(-1)).collect();
+        let contiguous: Vec<i64> = (1..=sequences.len() as i64).collect();
+        if sequences != contiguous {
+            return Err(fail("history-sequence", format!("history sequences are not 1..n: {sequences:?}")));
+        }
+        for (index, before) in previous.iter().enumerate() {
+            let after = self.history.get(index);
+            if after.is_none_or(|after| after["event_type"] != before["event_type"] || after["id"] != before["id"]) {
+                return Err(fail(
+                    "history-append-only",
+                    format!(
+                        "event {} {} was rewritten or removed; now {}",
+                        before["sequence"],
+                        before["event_type"],
+                        after.map(|after| after["event_type"].to_string()).unwrap_or_else(|| "absent".into())
+                    ),
+                ));
+            }
+        }
+        let terminal: Vec<&Value> =
+            self.history.iter().filter(|event| TERMINAL_EVENTS.contains(&event["event_type"].as_str().unwrap_or_default())).collect();
+        if terminal.len() > 1 {
+            return Err(fail(
+                "one-terminal-event",
+                format!("several terminal events: {:?}", terminal.iter().map(|event| &event["event_type"]).collect::<Vec<_>>()),
+            ));
+        }
+        if let Some(last) = terminal.first()
+            && last["sequence"] != self.history.last().unwrap()["sequence"]
+        {
+            // The close resolves accepted updates in its own transaction,
+            // after the terminal event: a failed UpdateCompleted naming the
+            // terminal reason and the cursor past it, as PHP records them
+            // (tests/execution/terminal_updates.rs). An update sent to the
+            // closed run leaves UpdateRejected (tests/execution/rejected_updates.rs).
+            let late: Vec<&Value> = self.history.iter().skip(last["sequence"].as_u64().unwrap_or(0) as usize).collect();
+            let resolution = |event: &&Value| {
+                (event["event_type"] == "UpdateCompleted" && event["payload"]["terminal_reason"].is_string())
+                    || event["event_type"] == "MessageCursorAdvanced"
+                    || event["event_type"] == "UpdateRejected"
+            };
+            if !late.iter().all(resolution) {
+                let names: Vec<&Value> = late.iter().map(|event| &event["event_type"]).collect();
+                return Err(fail("one-terminal-event", format!("events after {}: {names:?}", last["event_type"])));
+            }
+        }
+        if terminal.is_empty() == self.closed() {
+            return Err(fail(
+                "status-matches-history",
+                format!(
+                    "run status {} but terminal events {:?}",
+                    self.status,
+                    terminal.iter().map(|e| &e["event_type"]).collect::<Vec<_>>()
+                ),
+            ));
+        }
+        self.check_waiting().await
+    }
+
+    /// After every step: an open run whose events have all arrived, with no
+    /// task, activity, timer or held work to wake it, is stuck; and an
+    /// accepted signal or update the contract declares must have a task to
+    /// deliver it.
+    async fn check_waiting(&mut self) -> Check {
+        if !self.started() || self.closed() || self.turn.is_some() || self.token.is_none() {
+            return Ok(());
+        }
+        let tasks = self.debug["pending_workflow_tasks"].as_array().map(Vec::len).unwrap_or(0);
+        if tasks > 0 {
+            return Ok(());
+        }
+        let undelivered = self.undelivered_signals();
+        if !undelivered.is_empty() {
+            return Err(fail(
+                "signal-delivered",
+                format!(
+                    "accepted signal(s) {undelivered:?} that the contract declares have no workflow task to deliver them \
+                     (liveness_state {}, {})",
+                    self.debug["execution"]["liveness_state"], self.debug["execution"]["liveness_reason"]
+                ),
+            ));
+        }
+        let open = self.open_updates();
+        if !open.is_empty() {
+            return Err(fail(
+                "update-closes",
+                format!(
+                    "accepted update(s) {open:?} are open with no workflow task to deliver them (liveness_state {})",
+                    self.debug["execution"]["liveness_state"]
+                ),
+            ));
+        }
+        let activities = self.debug["pending_activities"].as_array().map(Vec::len).unwrap_or(0);
+        if self.all_sent() && activities == 0 && self.activity.is_none() && self.next_timer().is_none() {
+            return Err(fail(
+                "liveness",
+                format!(
+                    "the run is {} with nothing able to wake it: no workflow task, activity or timer (liveness_state {}, {})",
+                    self.status, self.debug["execution"]["liveness_state"], self.debug["execution"]["liveness_reason"]
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn declared_signals(&self) -> Vec<String> {
+        let Some(index) = self.declaration else { return Vec::new() };
+        let contract = &self.scenario.declarations[index as usize].1;
+        contract["signals"].as_array().into_iter().flatten().filter_map(|name| name.as_str().map(str::to_owned)).collect()
+    }
+
+    fn undelivered_signals(&self) -> Vec<String> {
+        let declared = self.declared_signals();
+        let applied: BTreeSet<&str> =
+            self.history.iter().filter(|e| e["event_type"] == "SignalApplied").filter_map(|e| e["payload"]["signal_id"].as_str()).collect();
+        self.history
+            .iter()
+            .filter(|e| e["event_type"] == "SignalReceived")
+            .filter(|e| e["payload"]["signal_name"].as_str().is_some_and(|name| declared.iter().any(|d| d == name)))
+            .filter_map(|e| e["payload"]["signal_id"].as_str())
+            .filter(|id| !applied.contains(id) && !self.delivered_signals.contains(*id))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn open_updates(&self) -> Vec<String> {
+        let closed: BTreeSet<&str> = self
+            .history
+            .iter()
+            .filter(|e| matches!(e["event_type"].as_str(), Some("UpdateCompleted" | "UpdateFailed" | "UpdateRejected")))
+            .filter_map(|e| e["payload"]["update_id"].as_str())
+            .collect();
+        self.history
+            .iter()
+            .filter(|e| e["event_type"] == "UpdateAccepted")
+            .filter_map(|e| e["payload"]["update_id"].as_str())
+            .filter(|id| !closed.contains(id))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    // ------------------------------------------------------------ actions
+
+    pub(crate) async fn perform(&mut self, action: Action) -> Check {
+        self.trace.push(action);
+        let result = match action {
+            Action::Register(index) => self.register(index).await,
+            Action::Send(index) => self.send(index).await,
+            Action::PollWorkflow => self.poll_workflow().await.map(|_| ()),
+            Action::TurnStep => self.turn_step().await,
+            Action::ExpireLease => self.expire_lease().await,
+            Action::PollActivity => self.poll_activity().await.map(|_| ()),
+            Action::Heartbeat => self.heartbeat().await,
+            Action::CompleteActivity => self.complete_activity().await,
+            Action::FailActivity => self.fail_activity().await,
+            Action::AcknowledgeCancellation => self.acknowledge().await,
+            Action::TimeoutActivity => self.timeout_activity().await,
+            Action::AdvanceClock => self.advance_clock().await,
+        };
+        result?;
+        if let Some(failure) = self.pending.take() {
+            return Err(failure);
+        }
+        if let Some(error) = self.server.server_error.clone() {
+            return Err(fail("server-error", error));
+        }
+        Ok(())
+    }
+
+    async fn register(&mut self, index: u8) -> Check {
+        let (_, contract) = &self.scenario.declarations[index as usize];
+        let body = json!({
+            "worker_id": WORKER_ID,
+            "task_queue": QUEUE,
+            "runtime": "external",
+            "sdk_version": "interleavings",
+            "supported_workflow_types": [self.scenario.workflow_type],
+            "supported_activity_types": self.scenario.activity_types,
+            "capabilities": ["cooperative_cancellation", "activity_cancellation_acknowledgement",
+                "update_validation_tasks", "workflow_updates", "query_tasks"],
+            "capability_manifest": {
+                "local_activities": {"supported": false},
+                "worker_sessions": {"supported": false},
+                "sticky_execution": {"supported": false},
+            },
+            "workflow_command_contracts": { self.scenario.workflow_type: contract },
+        });
+        let (status, answer) = self.server.call("POST", "/api/worker/register", body).await;
+        if status != StatusCode::CREATED {
+            return Err(fail("worker-registers", format!("register -> {status}: {}", short(&answer, 400))));
+        }
+        self.token = answer["registration_token"].as_str().map(str::to_owned);
+        self.server.heartbeat = Some(json!({"worker_id": WORKER_ID, "registration_token": self.token}));
+        self.declaration = Some(index);
+        if !self.started() {
+            self.bound = true;
+        }
+        Ok(())
+    }
+
+    async fn send(&mut self, index: u8) -> Check {
+        self.sent[index as usize] = true;
+        let event = self.scenario.events[index as usize].clone();
+        let control = format!("/api/workflows/{WORKFLOW_ID}");
+        let (path, body, keys): (String, Value, &[&'static str]) = match &event {
+            Event::Start => {
+                let body = json!({"workflow_id": WORKFLOW_ID, "workflow_type": self.scenario.workflow_type,
+                    "task_queue": QUEUE, "input": envelope(Payload::Array(vec![]))});
+                let (status, answer) = self.server.call("POST", "/api/workflows", body).await;
+                if status != StatusCode::CREATED {
+                    return Err(fail("start-accepted", format!("start -> {status}: {}", short(&answer, 400))));
+                }
+                self.run_id = answer["run_id"].as_str().map(str::to_owned);
+                self.answers.insert(index, (status, answer));
+                return Ok(());
+            }
+            Event::Signal { name, value } => (
+                format!("{control}/signal/{name}"),
+                json!({"input": envelope(Payload::Array(vec![Payload::String((*value).into())])), "request_id": format!("signal-{index}")}),
+                &["command_id", "outcome", "signal_name", "run_id"],
+            ),
+            Event::Update { name, value } => (
+                format!("{control}/update/{name}"),
+                json!({"input": envelope(Payload::Array(vec![Payload::Long(*value)])), "request_id": format!("update-{index}"),
+                    "wait_for": "accepted"}),
+                &["update_id", "command_id", "update_name", "run_id"],
+            ),
+            Event::Query { name } => return self.query(index, name).await,
+            Event::Cancel => (format!("{control}/cancel"), json!({"reason": "explorer cancel"}), &["run_id"]),
+            Event::Terminate => (format!("{control}/terminate"), json!({"reason": "explorer terminate"}), &["run_id"]),
+        };
+        let (status, answer) = self.server.call("POST", &path, body.clone()).await;
+        if self.checking {
+            self.check_admission(&event, status, &answer).await?;
+        }
+        if status == StatusCode::CONFLICT && answer["retryable"] == true {
+            // Refused for now (the run has not bound its contract yet),
+            // recording nothing: the caller sends it again later, and no
+            // repeat of this answer is owed.
+            self.refusals[index as usize] += 1;
+            self.sent[index as usize] = self.refusals[index as usize] > 2;
+            self.answers.insert(index, (status, answer));
+            return Ok(());
+        }
+        let mut keys: Vec<(&'static str, Value)> = keys.iter().map(|key| (*key, answer[*key].clone())).collect();
+        let (status_again, or) = match &event {
+            // Cancel and terminate carry no idempotency key: a repeat
+            // finds the run closed and is refused without a new event
+            // (the Laravel contract; the control-plane spec has no
+            // `request_id` for them).
+            Event::Cancel | Event::Terminate => {
+                keys.push(("outcome", json!("rejected_not_active")));
+                (StatusCode::CONFLICT, &[][..])
+            }
+            Event::Update { .. } if status == StatusCode::ACCEPTED => (status, &[StatusCode::OK, StatusCode::UNPROCESSABLE_ENTITY][..]),
+            _ => (status, &[][..]),
+        };
+        let closes = matches!(event, Event::Cancel | Event::Terminate) && status.is_success();
+        self.answers.insert(index, (status, answer));
+        let receipt = Receipt { path, body, status: status_again, or, keys };
+        if closes && !self.closed_now().await {
+            // A cancel the run has not acted on yet: its repeat is checked
+            // once the run has closed.
+            self.receipts.push(receipt);
+            return Ok(());
+        }
+        self.retry_now(&receipt).await?;
+        self.receipts.push(receipt);
+        Ok(())
+    }
+
+    /// A signal or update the run's bound contract declares is accepted
+    /// while the run is open.
+    async fn check_admission(&mut self, event: &Event, status: StatusCode, answer: &Value) -> Check {
+        let (member, name) = match event {
+            Event::Signal { name, .. } => ("signals", *name),
+            Event::Update { name, .. } => ("updates", *name),
+            _ => return Ok(()),
+        };
+        if status == StatusCode::ACCEPTED || status == StatusCode::OK || !self.bound {
+            return Ok(());
+        }
+        let Some(index) = self.declaration else { return Ok(()) };
+        let declared = self.scenario.declarations[index as usize].1[member]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|declared| declared == name));
+        if !declared {
+            return Ok(());
+        }
+        let (_, described) = self
+            .server
+            .call("GET", &format!("/api/workflows/{WORKFLOW_ID}/runs/{}", self.run_id.clone().unwrap_or_default()), Value::Null)
+            .await;
+        let open = described["status"].as_str().is_some_and(|status| !TERMINAL_STATUSES.contains(&status));
+        if !open {
+            return Ok(());
+        }
+        Err(fail(
+            "admission",
+            format!(
+                "{name} is declared in the run's bound contract and the run is open, yet it was refused {status}: {} {}",
+                answer["reason"], answer["message"]
+            ),
+        ))
+    }
+
+    /// A query: the control-plane call waits for a query task, which the
+    /// worker answers.
+    async fn query(&mut self, index: u8, name: &str) -> Check {
+        if self.server.advanced_seconds > 0 {
+            // Query-task authority reads the wall clock rather than the
+            // simulated one (src/runtime/query_authority.rs), so a query
+            // after the clock has moved is not explored.
+            self.answers.insert(index, (StatusCode::NO_CONTENT, json!({"outcome": "not_explored_after_clock_move"})));
+            return Ok(());
+        }
+        let path = format!("/api/workflows/{WORKFLOW_ID}/query/{name}");
+        let body = json!({"input": envelope(Payload::Array(vec![]))});
+        let pending = tokio::spawn(self.server.detached("POST", &path, body.clone()));
+        // A query waits behind a leased workflow task (its history cutoff
+        // is fixed then; src/runtime/queries.rs): the worker finishes the
+        // turn it holds before it can take the query.
+        for _ in 0..8 {
+            if self.turn.is_none() {
+                break;
+            }
+            self.turn_step().await?;
+        }
+        if self.token.is_some() {
+            // The query is enqueued by the spawned request: poll until its
+            // task appears or the request has answered.
+            let poll = json!({"worker_id": WORKER_ID, "task_queue": QUEUE, "timeout_seconds": 0,
+                "registration_token": self.token});
+            let mut task = Value::Null;
+            for _ in 0..60 {
+                let (_, polled) = self.server.call("POST", "/api/worker/query-tasks/poll", poll.clone()).await;
+                task = polled["task"].clone();
+                if task.is_object() || pending.is_finished() {
+                    break;
+                }
+                if polled["poll_status"] == "workflow_task_pending" {
+                    // A ready workflow task holds the query: the worker
+                    // takes that turn first (`performPoll`).
+                    if self.poll_workflow().await? {
+                        for _ in 0..8 {
+                            if self.turn.is_none() {
+                                break;
+                            }
+                            self.turn_step().await?;
+                        }
+                    }
+                    continue;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            if task.is_object() {
+                let id = task["query_task_id"].as_str().unwrap_or_default().to_owned();
+                let answer = envelope(Payload::String("answered".into()));
+                let body = json!({"lease_owner": task["lease_owner"], "registration_token": self.token,
+                    "query_task_attempt": task["query_task_attempt"], "result_envelope": answer});
+                self.server.call("POST", &format!("/api/worker/query-tasks/{id}/complete"), body).await;
+            }
+        }
+        let abort = pending.abort_handle();
+        let wait = std::env::var("DW_EXPLORER_QUERY_WAIT").ok().and_then(|seconds| seconds.parse().ok()).unwrap_or(5);
+        let (status, answer) = match tokio::time::timeout(std::time::Duration::from_secs(wait), pending).await {
+            Ok(Ok(answer)) => answer,
+            _ => {
+                abort.abort();
+                return Err(fail("query-answers", format!("{path} did not return within {wait}s")));
+            }
+        };
+        self.server.record("POST", &path, &body, status, &answer);
+        if status == StatusCode::OK {
+            let value = harness::decode(&answer["result_envelope"]).or_else(|| harness::decode(&answer["result"]));
+            if value != Some(Payload::String("answered".into())) {
+                return Err(fail("query-answers", format!("query answered {status} with {}", short(&answer, 300))));
+            }
+        }
+        self.answers.insert(index, (status, answer));
+        Ok(())
+    }
+
+    /// Sends an idempotent request again and checks the answer repeats
+    /// the first one and adds no history.
+    async fn retry_now(&mut self, receipt: &Receipt) -> Check {
+        if !self.checking {
+            return Ok(());
+        }
+        let before = self.history_length().await;
+        self.retry(receipt).await?;
+        let after = self.history_length().await;
+        if after != before {
+            return Err(fail("idempotent-retry", format!("repeating POST {} added history: {before} -> {after} events", receipt.path)));
+        }
+        Ok(())
+    }
+
+    async fn retry(&mut self, receipt: &Receipt) -> Check {
+        let (status, answer) = self.server.call("POST", &receipt.path, receipt.body.clone()).await;
+        if status != receipt.status && !receipt.or.contains(&status) {
+            return Err(fail(
+                "idempotent-retry",
+                format!("repeating POST {} answered {status}, expected {}: {}", receipt.path, receipt.status, short(&answer, 300)),
+            ));
+        }
+        for (key, value) in &receipt.keys {
+            if answer[*key] != *value {
+                return Err(fail(
+                    "idempotent-retry",
+                    format!("repeating POST {} answered {key}={}, expected {}", receipt.path, answer[*key], value),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn history_length(&mut self) -> usize {
+        let Some(run_id) = self.run_id.clone() else { return 0 };
+        let (_, body) = self.server.call("GET", &format!("/api/workflows/{WORKFLOW_ID}/runs/{run_id}/history"), Value::Null).await;
+        body["events"].as_array().map(Vec::len).unwrap_or(0)
+    }
+
+    fn fence(&self, task: &Value) -> Value {
+        json!({"lease_owner": task["lease_owner"], "workflow_task_attempt": task["workflow_task_attempt"],
+            "registration_token": self.token})
+    }
+
+    /// Leases a workflow task, if one is ready. Returns whether it did.
+    async fn poll_workflow(&mut self) -> Result<bool, Failure> {
+        self.polls += 1;
+        let body = json!({"worker_id": WORKER_ID, "task_queue": QUEUE, "timeout_seconds": 0,
+            "registration_token": self.token, "poll_request_id": format!("workflow-poll-{}", self.polls)});
+        let (status, answer) = self.server.call("POST", "/api/worker/workflow-tasks/poll", body.clone()).await;
+        if status != StatusCode::OK {
+            return Err(fail("worker-polls", format!("workflow poll -> {status}: {}", short(&answer, 300))));
+        }
+        let task = answer["task"].clone();
+        if !task.is_object() {
+            return Ok(false);
+        }
+        let id = task["task_id"].as_str().unwrap_or_default().to_owned();
+        let receipt = Receipt {
+            path: "/api/worker/workflow-tasks/poll".into(),
+            body,
+            status,
+            or: &[],
+            keys: vec![("poll_status", answer["poll_status"].clone())],
+        };
+        if self.checking {
+            let (_, again) = self.server.call("POST", &receipt.path, receipt.body.clone()).await;
+            if again["task"]["task_id"] != task["task_id"] || again["task"]["workflow_task_attempt"] != task["workflow_task_attempt"] {
+                return Err(fail("idempotent-retry", format!("repeating a workflow poll leased {} after {id}", again["task"]["task_id"])));
+            }
+        }
+        let mut history = task["history_events"].as_array().cloned().unwrap_or_default();
+        let mut token = task["next_history_page_token"].as_str().map(str::to_owned);
+        while let Some(page) = token.take() {
+            let mut body = self.fence(&task);
+            body["next_history_page_token"] = json!(page);
+            let (status, answer) = self.server.call("POST", &format!("/api/worker/workflow-tasks/{id}/history"), body).await;
+            if status != StatusCode::OK {
+                return Err(fail("worker-polls", format!("task history page -> {status}: {}", short(&answer, 300))));
+            }
+            history.extend(answer["history_events"].as_array().cloned().unwrap_or_default());
+            token = answer["next_history_page_token"].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
+        }
+        if let Some(signal) = task["workflow_signal_id"].as_str() {
+            self.delivered_signals.insert(signal.to_owned());
+        }
+        let turn = Turn { task, history, calls: Vec::new() };
+        if self.checking {
+            self.check_resume(&turn)?;
+        }
+        self.turn = Some(turn);
+        Ok(true)
+    }
+
+    /// The task names what woke it.
+    fn check_resume(&self, turn: &Turn) -> Check {
+        if skipped("resume-context") {
+            return Ok(());
+        }
+        let task = &turn.task;
+        let missing: Vec<&str> = RESUME_FIELDS.iter().copied().filter(|field| task.get(*field).is_none()).collect();
+        if !missing.is_empty() {
+            return Err(fail("resume-context", format!("leased workflow task lacks resume fields {missing:?}")));
+        }
+        // Wake sources: what arrived since the last finished turn's
+        // snapshot, and any signal or update not applied yet, however
+        // early it arrived.
+        let applied = |kind: &str, field: &str, id: &Value| {
+            turn.history.iter().any(|event| event["event_type"] == kind && event["payload"][field] == *id)
+        };
+        let wakes: Vec<(&str, &str, &Value)> = turn
+            .history
+            .iter()
+            .filter(|event| {
+                event["sequence"].as_i64().unwrap_or(0) > self.seen_through
+                    || (event["event_type"] == "SignalReceived" && !applied("SignalApplied", "signal_id", &event["payload"]["signal_id"]))
+                    || (event["event_type"] == "UpdateAccepted" && !applied("UpdateApplied", "update_id", &event["payload"]["update_id"]))
+            })
+            .filter_map(|event| {
+                let payload = &event["payload"];
+                let (kind, id) = match event["event_type"].as_str()? {
+                    "ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut" | "ActivityCancelled" => {
+                        ("activity_execution", payload["activity_execution_id"].as_str()?)
+                    }
+                    "TimerFired" => ("timer", payload["timer_id"].as_str()?),
+                    "SignalReceived" => ("workflow_signal", payload["signal_id"].as_str()?),
+                    "UpdateAccepted" => ("workflow_update", payload["update_id"].as_str()?),
+                    "ActivityCancellationAcknowledged" => ("activity_cancellation_acknowledged", ""),
+                    _ => return None,
+                };
+                Some((kind, id, event))
+            })
+            .collect();
+        let kind = task["resume_source_kind"].as_str();
+        // An accepted update's task names the update in
+        // `workflow_update_id` only (tests/execution/workflow_repair.rs).
+        let source = match task["resume_source_kind"].as_str() {
+            Some("workflow_update") => task["workflow_update_id"].as_str(),
+            _ => task["resume_source_id"].as_str(),
+        };
+        let Some(kind) = kind else {
+            // The first task resumes nothing; later ones resume what arrived.
+            if self.turned && !wakes.is_empty() {
+                let named: Vec<String> = wakes.iter().map(|(_, _, e)| format!("{} {}", e["sequence"], e["event_type"])).collect();
+                return Err(fail(
+                    "resume-context",
+                    format!(
+                        "a workflow task leased after {named:?} carries no resume_source_kind (attempt {})",
+                        task["workflow_task_attempt"]
+                    ),
+                ));
+            }
+            return Ok(());
+        };
+        let known = wakes.iter().any(|(wake, _, _)| *wake == kind);
+        if !known {
+            return Ok(());
+        }
+        let Some((_, _, event)) = wakes.iter().find(|(wake, id, _)| *wake == kind && (id.is_empty() || Some(*id) == source)) else {
+            return Err(fail(
+                "resume-context",
+                format!("resume_source_kind {kind} names {source:?}, which no {kind} event since the last turn has"),
+            ));
+        };
+        let payload = &event["payload"];
+        let expect: Vec<(&str, Value)> = match kind {
+            "activity_execution" => vec![
+                ("activity_execution_id", payload["activity_execution_id"].clone()),
+                ("activity_type", payload["activity_type"].clone()),
+                ("workflow_sequence", payload["sequence"].clone()),
+                ("workflow_event_type", event["event_type"].clone()),
+            ],
+            "timer" => vec![("timer_id", payload["timer_id"].clone())],
+            "workflow_signal" => {
+                vec![("workflow_signal_id", payload["signal_id"].clone()), ("signal_name", payload["signal_name"].clone())]
+            }
+            "workflow_update" => vec![("workflow_update_id", payload["update_id"].clone())],
+            _ => Vec::new(),
+        };
+        for (field, value) in expect {
+            if task[field] != value {
+                return Err(fail(
+                    "resume-context",
+                    format!(
+                        "a task resumed by {} {} has {field}={}, history says {value}",
+                        event["sequence"], event["event_type"], task[field]
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn turn_step(&mut self) -> Check {
+        let Some(turn) = self.turn.as_ref() else { return Ok(()) };
+        let step = (self.scenario.script)(turn);
+        let id = turn.task["task_id"].as_str().unwrap_or_default().to_owned();
+        let fence = self.fence(&turn.task);
+        let snapshot = turn.history.last().and_then(|event| event["sequence"].as_i64()).unwrap_or(0);
+        match step {
+            Step::Call(route, fields) => {
+                let mut body = fence;
+                for (key, value) in fields.as_object().into_iter().flatten() {
+                    body[key] = value.clone();
+                }
+                let (status, mut answer) = self.server.call("POST", &format!("/api/worker/workflow-tasks/{id}/{route}"), body).await;
+                answer["http_status"] = json!(status.as_u16());
+                let released = answer["claim_released"] != false;
+                if let Some(turn) = self.turn.as_mut() {
+                    turn.calls.push(answer);
+                }
+                if (status == StatusCode::CONFLICT || status == StatusCode::GONE) && released {
+                    // The claim ended under the worker (closed run or lost
+                    // lease). A refusal that keeps the claim (`claim_released:
+                    // false`) leaves the turn to the script.
+                    self.finish_turn(snapshot);
+                }
+                Ok(())
+            }
+            Step::Complete(commands) => {
+                let (route, body) = if commands.is_empty() {
+                    let mut body = fence;
+                    body["failure"] = json!({"message": "turn ends without a new command", "type": WAITING});
+                    ("fail", body)
+                } else {
+                    let mut body = fence;
+                    body["commands"] = Value::Array(commands);
+                    ("complete", body)
+                };
+                let path = format!("/api/worker/workflow-tasks/{id}/{route}");
+                let (status, answer) = self.server.call("POST", &path, body.clone()).await;
+                self.finish_turn(snapshot);
+                if status == StatusCode::UNPROCESSABLE_ENTITY {
+                    return Err(fail("turn-accepted", format!("{route} -> 422: {}", short(&answer, 400))));
+                }
+                if status == StatusCode::OK && route == "complete" {
+                    self.bound = true;
+                    let receipt = Receipt {
+                        path,
+                        body,
+                        status,
+                        or: &[],
+                        keys: vec![("outcome", answer["outcome"].clone()), ("created_task_ids", answer["created_task_ids"].clone())],
+                    };
+                    self.retry_now(&receipt).await?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn finish_turn(&mut self, snapshot: i64) {
+        self.turn = None;
+        self.turned = true;
+        self.seen_through = self.seen_through.max(snapshot);
+    }
+
+    async fn expire_lease(&mut self) -> Check {
+        let Some(turn) = self.turn.take() else { return Ok(()) };
+        self.expiries_used += 1;
+        let expires = turn.task["lease_expires_at"]
+            .as_str()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .map(|at| at.with_timezone(&chrono::Utc));
+        let seconds = expires.map(|at| (at - self.server.now()).num_seconds() + 2).unwrap_or(120).max(1);
+        self.server.advance(seconds).await;
+        Ok(())
+    }
+
+    async fn advance_clock(&mut self) -> Check {
+        let Some(at) = self.next_wake() else { return Ok(()) };
+        let seconds = ((at - self.server.now()).num_milliseconds() / 1000 + 2).max(1);
+        self.server.advance(seconds).await;
+        Ok(())
+    }
+
+    async fn poll_activity(&mut self) -> Result<bool, Failure> {
+        self.polls += 1;
+        let body = json!({"worker_id": WORKER_ID, "task_queue": QUEUE, "timeout_seconds": 0,
+            "registration_token": self.token, "poll_request_id": format!("activity-poll-{}", self.polls)});
+        let (status, answer) = self.server.call("POST", "/api/worker/activity-tasks/poll", body.clone()).await;
+        if status != StatusCode::OK {
+            return Err(fail("worker-polls", format!("activity poll -> {status}: {}", short(&answer, 300))));
+        }
+        let task = answer["task"].clone();
+        if !task.is_object() {
+            return Ok(false);
+        }
+        if self.checking {
+            let (_, again) = self.server.call("POST", "/api/worker/activity-tasks/poll", body).await;
+            if again["task"]["activity_attempt_id"] != task["activity_attempt_id"] {
+                return Err(fail(
+                    "idempotent-retry",
+                    format!(
+                        "repeating an activity poll leased attempt {} after {}",
+                        again["task"]["activity_attempt_id"], task["activity_attempt_id"]
+                    ),
+                ));
+            }
+        }
+        self.activity = Some(HeldActivity { task, cancel_requested: false, request_id: None });
+        Ok(true)
+    }
+
+    fn activity_fence(&self, task: &Value) -> Value {
+        json!({"lease_owner": task["lease_owner"], "activity_attempt_id": task["activity_attempt_id"],
+            "registration_token": self.token})
+    }
+
+    async fn activity_call(&mut self, route: &str, extra: Value) -> (StatusCode, Value, String) {
+        let held = self.activity.as_ref().expect("a held activity");
+        let id = held.task["task_id"].as_str().unwrap_or_default().to_owned();
+        let mut body = self.activity_fence(&held.task);
+        for (key, value) in extra.as_object().into_iter().flatten() {
+            body[key] = value.clone();
+        }
+        let path = format!("/api/worker/activity-tasks/{id}/{route}");
+        let (status, answer) = self.server.call("POST", &path, body.clone()).await;
+        if self.checking && status == StatusCode::OK && matches!(route, "complete" | "fail") {
+            let receipt = Receipt {
+                path: path.clone(),
+                body,
+                status: StatusCode::CONFLICT,
+                or: &[],
+                keys: vec![("outcome", answer["outcome"].clone()), ("recorded", json!(false)), ("reason", json!("stale_attempt"))],
+            };
+            if let Err(failure) = self.retry_now(&receipt).await {
+                self.pending.get_or_insert(failure);
+            }
+        }
+        (status, answer, path)
+    }
+
+    async fn complete_activity(&mut self) -> Check {
+        let value = envelope(Payload::String("done".into()));
+        self.activity_call("complete", json!({"result": value})).await;
+        self.activity = None;
+        Ok(())
+    }
+
+    async fn fail_activity(&mut self) -> Check {
+        self.failures_used += 1;
+        let failure = json!({"message": "explorer fails this attempt", "type": "ExplorerFailure", "non_retryable": false});
+        self.activity_call("fail", json!({"failure": failure})).await;
+        self.activity = None;
+        Ok(())
+    }
+
+    async fn heartbeat(&mut self) -> Check {
+        let (status, answer, _) = self.activity_call("heartbeat", json!({})).await;
+        if status == StatusCode::OK && answer["cancel_requested"] == true {
+            let request = answer["cancellation_request_id"]
+                .as_str()
+                .or_else(|| answer["cancellation"]["request_id"].as_str())
+                .map(str::to_owned)
+                .or_else(|| self.scope_request_id());
+            if let Some(held) = self.activity.as_mut() {
+                held.cancel_requested = true;
+                held.request_id = request;
+            }
+        }
+        if !status.is_success() {
+            // The attempt is over (closed run, timed out or cancelled).
+            self.activity = None;
+        }
+        Ok(())
+    }
+
+    fn scope_request_id(&self) -> Option<String> {
+        self.history
+            .iter()
+            .rev()
+            .find(|event| matches!(event["event_type"].as_str(), Some("ScopeCancellationRequested" | "CancellationScopeRequested")))
+            .and_then(|event| event["payload"]["request_id"].as_str())
+            .map(str::to_owned)
+    }
+
+    async fn acknowledge(&mut self) -> Check {
+        let request = self.activity.as_ref().and_then(|held| held.request_id.clone()).or_else(|| self.scope_request_id());
+        self.activity_call("acknowledge-cancellation", json!({"request_id": request})).await;
+        self.activity = None;
+        Ok(())
+    }
+
+    async fn timeout_activity(&mut self) -> Check {
+        let Some(held) = self.activity.as_ref() else { return Ok(()) };
+        self.timeouts_used += 1;
+        let deadlines = &held.task["deadlines"];
+        let nearest = ["heartbeat", "start_to_close", "schedule_to_close"]
+            .iter()
+            .filter_map(|key| deadlines[*key].as_str())
+            .filter_map(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .map(|at| at.with_timezone(&chrono::Utc))
+            .min();
+        let seconds = nearest.map(|at| (at - self.server.now()).num_seconds() + 2).unwrap_or(301).max(1);
+        // The worker keeps the attempt; its late calls must be refused.
+        self.server.advance(seconds).await;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ quiescence
+
+    /// Sends the events not sent yet, then drains: the worker takes every
+    /// task it can without moving the clock, then the clock moves to the
+    /// next timer or deadline, until the run closes or nothing changes.
+    /// Checks liveness, delivery and late idempotent retries at the end.
+    pub(crate) async fn drain(&mut self) -> Check {
+        self.checking = true;
+        if self.token.is_none() {
+            self.perform(Action::Register(0)).await?;
+        }
+        for index in 0..self.scenario.events.len() as u8 {
+            if !self.sent[index as usize] {
+                self.perform(Action::Send(index)).await?;
+                self.observe().await?;
+            }
+        }
+        for _round in 0..12 {
+            self.settle().await?;
+            if self.closed() {
+                break;
+            }
+            // Nothing more happens without the clock.
+            let undelivered = self.undelivered_signals();
+            if !undelivered.is_empty() {
+                return Err(fail(
+                    "signal-delivered",
+                    format!(
+                        "the worker drained every task, yet accepted signal(s) {undelivered:?} that the contract declares \
+                         are undelivered (liveness_state {}, {})",
+                        self.debug["execution"]["liveness_state"], self.debug["execution"]["liveness_reason"]
+                    ),
+                ));
+            }
+            let open = self.open_updates();
+            if !open.is_empty() {
+                return Err(fail("update-closes", format!("the worker drained every task, yet update(s) {open:?} are open")));
+            }
+            if !self.advance_to_next_deadline().await {
+                break;
+            }
+            self.observe().await?;
+        }
+        if !self.closed() {
+            return Err(fail(
+                "liveness",
+                format!(
+                    "after every event and every task, the run is still {} (liveness_state {}, {}; pending tasks {})",
+                    self.status,
+                    self.debug["execution"]["liveness_state"],
+                    self.debug["execution"]["liveness_reason"],
+                    short(&self.debug["pending_workflow_tasks"], 400)
+                ),
+            ));
+        }
+        self.check_closed().await
+    }
+
+    /// Takes every task without moving the clock, until nothing is left.
+    async fn settle(&mut self) -> Check {
+        for _ in 0..120 {
+            if self.bound && self.turn.is_none() {
+                // A caller sends again what was refused as retryable.
+                for index in 0..self.scenario.events.len() as u8 {
+                    if !self.sent[index as usize] && self.refusals[index as usize] > 0 {
+                        self.perform(Action::Send(index)).await?;
+                        self.observe().await?;
+                    }
+                }
+            }
+            if self.turn.is_some() {
+                self.perform(Action::TurnStep).await?;
+                self.observe().await?;
+                continue;
+            }
+            self.trace.push(Action::PollWorkflow);
+            if self.poll_workflow().await? {
+                self.observe().await?;
+                continue;
+            }
+            self.trace.pop();
+            if let Some(held) = self.activity.as_ref() {
+                let rules = (self.scenario.activity)(held.task["activity_type"].as_str().unwrap_or_default());
+                let action = if held.cancel_requested {
+                    Action::AcknowledgeCancellation
+                } else if rules.cancellable {
+                    Action::Heartbeat
+                } else {
+                    Action::CompleteActivity
+                };
+                self.perform(action).await?;
+                self.observe().await?;
+                if action == Action::Heartbeat && self.activity.as_ref().is_some_and(|held| !held.cancel_requested) {
+                    // Not cancelled: the attempt finishes its work.
+                    self.perform(Action::CompleteActivity).await?;
+                    self.observe().await?;
+                }
+                continue;
+            }
+            self.trace.push(Action::PollActivity);
+            if self.poll_activity().await? {
+                self.observe().await?;
+                continue;
+            }
+            self.trace.pop();
+            return Ok(());
+        }
+        Err(fail("liveness", "the worker took 120 tasks without the run settling"))
+    }
+
+    /// Moves the clock to the next timer, or past the next activity deadline
+    /// or lease. Returns whether anything was due.
+    async fn advance_to_next_deadline(&mut self) -> bool {
+        if self.next_wake().is_some() {
+            self.trace.push(Action::AdvanceClock);
+            let _ = self.advance_clock().await;
+            return true;
+        }
+        let pending = self.debug["pending_activities"].as_array().cloned().unwrap_or_default();
+        let deadline = pending
+            .iter()
+            .flat_map(|activity| {
+                [
+                    activity["close_deadline_at"].as_str(),
+                    activity["current_attempt"]["lease_expires_at"].as_str(),
+                    activity["schedule_deadline_at"].as_str(),
+                ]
+            })
+            .flatten()
+            .filter_map(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .map(|at| at.with_timezone(&chrono::Utc))
+            .min();
+        if let Some(at) = deadline {
+            let seconds = ((at - self.server.now()).num_seconds() + 2).max(1);
+            self.server.advance(seconds).await;
+            return true;
+        }
+        if !pending.is_empty() {
+            // An activity waiting out its retry backoff: the debug view
+            // names no time for it when the run summary leaves the
+            // combination unprojected (src/runtime/active_summary.rs).
+            self.server.advance(300).await;
+            return true;
+        }
+        let leased =
+            self.debug["pending_workflow_tasks"].as_array().is_some_and(|tasks| tasks.iter().any(|task| task["status"] == "leased"));
+        if leased {
+            self.server.advance(120).await;
+            return true;
+        }
+        false
+    }
+
+    /// A closed run: every signal a completed run received was applied,
+    /// every update it accepted closed, and late retries repeat their
+    /// first answers.
+    async fn check_closed(&mut self) -> Check {
+        if self.status == "completed" {
+            let undelivered = self.undelivered_signals();
+            if !undelivered.is_empty() {
+                return Err(fail("signal-delivered", format!("the run completed without applying signal(s) {undelivered:?}")));
+            }
+            let open = self.open_updates();
+            if !open.is_empty() {
+                return Err(fail("update-closes", format!("the run completed with update(s) {open:?} still open")));
+            }
+        }
+        let expected = self.expected_status();
+        if !expected.contains(&self.status.as_str()) {
+            return Err(fail("expected-outcome", format!("the run closed {}, expected one of {expected:?}", self.status)));
+        }
+        let receipts = std::mem::take(&mut self.receipts);
+        let mut result = Ok(());
+        for index in 0..receipts.len() {
+            if let Err(failure) = self.retry(&receipts[index]).await {
+                result = Err(fail("idempotent-retry", format!("after the run closed: {}", failure.message)));
+                break;
+            }
+        }
+        self.receipts = receipts;
+        result
+    }
+
+    /// The statuses the events allow: the first accepted cancel or
+    /// terminate decides, otherwise the script completes the run.
+    fn expected_status(&self) -> Vec<&'static str> {
+        let mut closing: Vec<(&str, i64)> = Vec::new();
+        for (index, (status, answer)) in &self.answers {
+            let accepted = *status == StatusCode::OK || *status == StatusCode::ACCEPTED;
+            let sequence = answer["command_sequence"].as_i64().unwrap_or(i64::MAX);
+            match self.scenario.events[*index as usize] {
+                Event::Cancel if accepted => closing.push(("cancelled", sequence)),
+                Event::Terminate if accepted => closing.push(("terminated", sequence)),
+                _ => {}
+            }
+        }
+        closing.sort_by_key(|(_, sequence)| *sequence);
+        match closing.first() {
+            Some((status, _)) => vec![if *status == "cancelled" { "cancelled" } else { "terminated" }],
+            None => vec!["completed"],
+        }
+    }
+
+    /// The last exchanges and the run's state, for a failure report.
+    pub(crate) fn diagnosis(&self) -> String {
+        let tail: Vec<String> = self
+            .history
+            .iter()
+            .rev()
+            .take(16)
+            .rev()
+            .map(|event| format!("{} {}", event["sequence"], event["event_type"].as_str().unwrap_or("?")))
+            .collect();
+        let exchanges: Vec<String> =
+            self.server.exchanges.iter().rev().take(10).rev().map(|exchange| format!("    {}", exchange.line)).collect();
+        let verbose = if std::env::var_os("DW_EXPLORER_REPLAY").is_some() {
+            format!("\n  debug execution: {}\n  pending activities: {}", self.debug["execution"], self.debug["pending_activities"])
+        } else {
+            String::new()
+        };
+        format!(
+            "  run status: {} (clock moved {}s, now {})\n  liveness: {} ({})\n  pending workflow tasks: {}\n  history tail: {}\n  last exchanges:\n{}",
+            self.status,
+            self.server.advanced_seconds,
+            self.server.now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            self.debug["execution"]["liveness_state"],
+            self.debug["execution"]["liveness_reason"],
+            short(&self.debug["pending_workflow_tasks"], if std::env::var_os("DW_EXPLORER_REPLAY").is_some() { 4000 } else { 500 }),
+            tail.join(", "),
+            exchanges.join("\n")
+        ) + &verbose
+    }
+}

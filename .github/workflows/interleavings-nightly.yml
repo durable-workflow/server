@@ -1,0 +1,150 @@
+name: Interleaving explorer (deep)
+
+# The interleaving explorer's deep tier (docs/interleaving-explorer.md) on
+# SQLite, PostgreSQL and MySQL. Each night uses a new walk seed: this run's id.
+# The fast tier runs with every Rust test target in shared-server-fixtures.yml.
+
+on:
+  schedule:
+    - cron: "41 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: Walk seed (blank uses this run's id)
+        required: false
+        default: ""
+      scenario:
+        description: One scenario (blank runs every scenario)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: interleavings-deep-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NATIVE_RUST_IMAGE: mirror.gcr.io/library/rust@sha256:ba81bc3eaa4422af576c0262515d96b0111a628a6ccc2c86557cf55c9a4bbee0
+
+jobs:
+  deep:
+    name: deep tier (${{ matrix.database }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - database: sqlite
+            scale: 100
+          # Each execution creates and migrates its own database, so the
+          # networked backends explore a quarter of the SQLite budget.
+          - database: postgres
+            image: ghcr.io/durable-workflow/ci-postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826
+            scale: 25
+          - database: mysql
+            image: ghcr.io/durable-workflow/ci-mysql@sha256:679e7e924f38a3cbb62a3d7df32924b83f7321a602d3f9f967c01b3df18495d6
+            scale: 25
+    env:
+      RESOURCE_SCOPE: dw-interleavings-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.database }}
+      DATABASE: ${{ matrix.database }}
+      DATABASE_IMAGE: ${{ matrix.image }}
+      DW_EXPLORER_TIER: deep
+      DW_EXPLORER_SCALE: ${{ matrix.scale }}
+      DW_EXPLORER_SEED: ${{ inputs.seed || github.run_id }}
+      DW_EXPLORER_SCENARIO: ${{ inputs.scenario }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Pull the pinned images, retrying registry errors
+        run: bash scripts/ci/pull-images.sh "${NATIVE_RUST_IMAGE}" "${DATABASE_IMAGE}"
+      - name: Restore native Cargo dependencies from trusted main
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            cargo-home/registry
+            cargo-home/git
+            rust-target
+          key: native-cargo-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.NATIVE_RUST_IMAGE }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
+      - name: Fetch locked Rust dependencies
+        run: |
+          set -euo pipefail
+          mkdir -p cargo-home
+          docker run --rm --user="$(id -u):$(id -g)" --cpus=2 --memory=2g --memory-swap=2g \
+            -e CARGO_HOME=/cargo -e CARGO_NET_RETRY=10 \
+            -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -w /source \
+            "${NATIVE_RUST_IMAGE}" \
+            cargo fetch --locked
+      - name: Build the interleavings test binary
+        run: |
+          set -euo pipefail
+          mkdir -p cargo-home rust-target evidence
+          docker run --rm --user="$(id -u):$(id -g)" --network=none --cpus=2 --memory=8g --memory-swap=8g \
+            -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS=2 \
+            -e CARGO_PROFILE_TEST_INCREMENTAL=false \
+            -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -v "$PWD/rust-target:/target" -w /source \
+            "${NATIVE_RUST_IMAGE}" \
+            cargo test --locked --offline --test interleavings --no-run --message-format=json > evidence/build.jsonl
+          binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "interleavings" and .executable != null) | .executable' evidence/build.jsonl | tail -n 1)
+          test -n "$binary"
+          echo "EXPLORER_BINARY=${binary#/target/}" >> "$GITHUB_ENV"
+      - name: Start the database
+        if: ${{ matrix.database != 'sqlite' }}
+        run: |
+          set -euo pipefail
+          docker network create "$RESOURCE_SCOPE"
+          if [ "$DATABASE" = postgres ]; then
+            docker run -d --name "$RESOURCE_SCOPE-db" --network "$RESOURCE_SCOPE" --network-alias=explorer-db \
+              --cpus=1 --memory=1g --memory-swap=1g \
+              -e POSTGRES_USER=explorer -e POSTGRES_PASSWORD=explorer-disposable-password -e POSTGRES_DB=explorer \
+              -e PGDATA=/var/lib/postgresql/data --tmpfs=/var/lib/postgresql/data:rw,size=2g \
+              "$DATABASE_IMAGE" -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=200
+            echo "DATABASE_ENV=DW_EXECUTION_POSTGRES_URL=postgres://explorer:explorer-disposable-password@explorer-db:5432/explorer" >> "$GITHUB_ENV"
+            ready() { docker exec "$RESOURCE_SCOPE-db" pg_isready -U explorer -d explorer; }
+          else
+            docker run -d --name "$RESOURCE_SCOPE-db" --network "$RESOURCE_SCOPE" --network-alias=explorer-db \
+              --cpus=1 --memory=2g --memory-swap=2g \
+              -e MYSQL_ROOT_PASSWORD=explorer-disposable-password -e MYSQL_ROOT_HOST=% -e MYSQL_DATABASE=explorer \
+              --tmpfs=/var/lib/mysql:rw,size=2g \
+              "$DATABASE_IMAGE" --skip-log-bin --innodb-buffer-pool-size=256M --performance-schema=OFF \
+              --innodb-flush-log-at-trx-commit=0 --max-connections=300
+            echo "DATABASE_ENV=DW_EXECUTION_MYSQL_URL=mysql://root:explorer-disposable-password@explorer-db:3306/explorer" >> "$GITHUB_ENV"
+            ready() { docker exec "$RESOURCE_SCOPE-db" mysql -uroot -pexplorer-disposable-password -e 'SELECT 1' >/dev/null 2>&1; }
+          fi
+          for attempt in $(seq 1 90); do
+            if ready; then exit 0; fi
+            sleep 2
+          done
+          docker logs "$RESOURCE_SCOPE-db" | tail -n 50
+          exit 1
+      - name: Explore every scenario at the deep budget
+        run: |
+          set -euo pipefail
+          network=none
+          database_env=()
+          if [ "$DATABASE" != sqlite ]; then
+            network="$RESOURCE_SCOPE"
+            database_env=(-e "$DATABASE_ENV")
+          fi
+          docker run --rm --init --user="$(id -u):$(id -g)" --network="$network" --cpus=2 --memory=6g --memory-swap=6g \
+            -e DW_EXPLORER_TIER -e DW_EXPLORER_SCALE -e DW_EXPLORER_SEED -e DW_EXPLORER_SCENARIO "${database_env[@]}" \
+            -v "$PWD:/source:ro" -v "$PWD/rust-target:/target:ro" -w /source \
+            "${NATIVE_RUST_IMAGE}" \
+            "/target/$EXPLORER_BINARY" every_scenario_keeps_its_invariants_in_every_explored_ordering --exact --nocapture --test-threads=1 \
+            2>&1 | tee evidence/interleavings-deep.txt
+      - name: Keep the exploration log
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: interleavings-deep-${{ matrix.database }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Retire the database
+        if: always()
+        run: |
+          docker rm -f "$RESOURCE_SCOPE-db" >/dev/null 2>&1 || true
+          docker network rm "$RESOURCE_SCOPE" >/dev/null 2>&1 || true
