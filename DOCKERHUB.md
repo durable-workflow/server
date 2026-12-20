@@ -2,7 +2,7 @@
 
 Self-hosted durable workflows without a cluster, a gRPC toolchain or FFI-wrapped SDKs. One container records workflow state and history, matches tasks to workers, fires timers and schedules, and resumes execution after restarts. Workers talk to it over plain HTTP, using the first-party Go, PHP, Python, Rust and TypeScript SDKs or any language.
 
-- **Docs:** https://durable-workflow.com/docs/2.0/
+- **Docs:** https://durable-workflow.com/docs/introduction/
 - **Source and releases:** https://github.com/durable-workflow/server
 - **Sample App:** https://github.com/durable-workflow/sample-app
 

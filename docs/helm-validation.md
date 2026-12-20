@@ -99,8 +99,8 @@ Three observations make a narrow self-serve Helm contract possible:
 | Native runtime only. | `runtime` must be empty or `native`; `runtime: php` and image tags in the 2.x line refuse to render, and an upgrade with an empty `runtime` refuses unless the live server Deployment carries the native runtime marker. | A PHP 2.x release must be taken over by the native Server before this chart manages it; see the chart's UPGRADING notes for Chart 6.0.0. |
 | Readiness checked on `/api/ready` (schema and maintenance loop), not `/api/health`. | `server.readinessProbe` defaults to `/api/ready`; example values and the README call out the consequence of changing it. | A load balancer routing on `/api/health` would not drain a node whose database had failed over. |
 | Schema upgrades run only while every Server is stopped. | The `native.schemaUpgrade` pre-upgrade hook renders only during `helm upgrade` when the live Deployment is native, scaled to zero, has no autoscaler and no running pod. | A schema upgrade under a running Server can race its reads and writes. |
-| External persistence is the contract. | The chart `fail`s during render when `externalDatabase.host` is empty; no in-cluster database template exists in the chart. | Bundling the database silently moves it into the chart's lifecycle and breaks the recovery-packet contract from [Operator Operating Envelope](https://durable-workflow.github.io/docs/2.0/operator-operating-envelope). |
-| `RollingUpdate` defaults to `maxUnavailable: 0`. | `server.strategy.rollingUpdate.maxUnavailable` defaults to `0`. | Matches the [rolling-upgrade contract](https://durable-workflow.github.io/docs/2.0/rolling-upgrades); operators who haven't met that contract should set `strategy.type: Recreate` instead. |
+| External persistence is the contract. | The chart `fail`s during render when `externalDatabase.host` is empty; no in-cluster database template exists in the chart. | Bundling the database silently moves it into the chart's lifecycle and breaks the recovery-packet contract from [Operator Operating Envelope](https://durable-workflow.com/docs/operator-operating-envelope). |
+| `RollingUpdate` defaults to `maxUnavailable: 0`. | `server.strategy.rollingUpdate.maxUnavailable` defaults to `0`. | Matches the [rolling-upgrade contract](https://durable-workflow.com/docs/rolling-upgrades); operators who haven't met that contract should set `strategy.type: Recreate` instead. |
 
 ## Configurable knobs (the table-stakes contract)
 
@@ -200,7 +200,7 @@ supported for chart development and air-gapped review.
 
 A deployment claiming the self-serve Helm contract MUST extend its
 recovery packet (per the
-[Operator Operating Envelope](https://durable-workflow.github.io/docs/2.0/operator-operating-envelope))
+[Operator Operating Envelope](https://durable-workflow.com/docs/operator-operating-envelope))
 with two pieces of evidence on top of the single-region packet:
 
 * the **chart version + values revision** that produced the running
@@ -225,13 +225,13 @@ remain outside it and continue to require a support-led design pass:
 - active/active multi-writer database topologies;
 - automatic or hands-free regional failover (active/passive with
   operator-driven failover stays the
-  [next contract over](https://durable-workflow.github.io/docs/2.0/deployment#activepassive-multi-region));
+  [next contract over](https://durable-workflow.com/docs/deployment#activepassive-multi-region));
 - duplicate scheduler/maintenance runners as a steady-state topology;
 - engine-enforced region-pinned task queues;
 - provider-specific managed-Kubernetes validation (EKS, GKE, AKS, OpenShift);
 - broad "five-nines" or "zero-downtime" SLA promises beyond the bounded
   recovery times in the
-  [single-region HA failover contract](https://durable-workflow.github.io/docs/2.0/deployment#single-region-high-availability-and-failover).
+  [single-region HA failover contract](https://durable-workflow.com/docs/deployment#single-region-high-availability-and-failover).
 
 The contract is *self-serve install, upgrade, and rollback of a Durable
 Workflow deployment using published Helm charts*, not an uptime promise

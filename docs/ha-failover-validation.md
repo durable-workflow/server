@@ -323,7 +323,7 @@ A deployment that has not run the rehearsal is not yet self-serve
 under this contract; it remains support-led until the rehearsal
 evidence is recorded in the operator's recovery packet and refreshed
 on the cadence published in the
-[Operator Operating Envelope](https://durable-workflow.github.io/docs/2.0/operator-operating-envelope).
+[Operator Operating Envelope](https://durable-workflow.com/docs/operator-operating-envelope).
 
 ## Boundary Against Unsupported HA Claims
 

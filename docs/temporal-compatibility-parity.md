@@ -100,7 +100,7 @@ release.
 - Bounded-growth policy (caches, metrics, label cardinality):
   `docs/bounded-growth.md`.
 - Surface stability authority: the compatibility contract published at
-  <https://durable-workflow.github.io/docs/2.0/compatibility>, with its
+  <https://durable-workflow.com/docs/compatibility>, with its
   JSON mirror at
   <https://durable-workflow.github.io/compatibility-contract.json>. The
   native Server doesn't re-export it from `GET /api/cluster/info`.

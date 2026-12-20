@@ -21,7 +21,7 @@ Applications connect through first-party Go, PHP, Python, Rust, and
 TypeScript SDKs. Workers run in your application environment and can scale
 independently from Server.
 
-[Documentation](https://durable-workflow.com/docs/2.0/) | [Sample App](https://github.com/durable-workflow/sample-app) | [CLI](https://github.com/durable-workflow/cli) | [Waterline](https://github.com/durable-workflow/waterline)
+[Documentation](https://durable-workflow.com/docs/introduction/) | [Sample App](https://github.com/durable-workflow/sample-app) | [CLI](https://github.com/durable-workflow/cli) | [Operator UI](#operator-ui)
 
 ## Run Server
 
@@ -84,8 +84,9 @@ own, behind HTTPS. See
 [Operator UI (Waterline)](docs/server-reference.md#operator-ui-waterline) for
 sessions, reverse proxies and every setting.
 
-The separate `durableworkflow/waterline` service image is deprecated and gets
-security fixes until 2027-06-30. To move from it, follow
+Waterline is part of the Server, so it needs no separate service. The old
+standalone `durableworkflow/waterline` image gets security fixes until
+2027-06-30. To move from it, follow
 [Moving to the Server's built-in Waterline](https://durable-workflow.com/docs/waterline-migration/).
 
 ## Deploy
