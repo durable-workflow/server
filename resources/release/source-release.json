@@ -1,7 +1,7 @@
 {
   "schema": "durable-workflow.server.source-release/v2",
   "helm_chart": {
-    "version": "6.17.1",
-    "app_version": "3.70.1"
+    "version": "6.18.0",
+    "app_version": "3.71.0"
   }
 }

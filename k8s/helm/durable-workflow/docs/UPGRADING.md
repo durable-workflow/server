@@ -66,6 +66,23 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.18.0 / Server 3.71.0 (native)
+
+Chart 6.18.0 selects [native Server 3.71.0](../../../../docs/releases/3.71.0.md).
+It uses the same database schema as 3.70.1, so an upgrade from chart 6.17.1
+needs no schema step, and the chart's values are unchanged.
+
+- Schedules accept `search_attributes` on create and update, validate them
+  against the namespace registry, seed them on every run they start, and
+  match them in schedule list queries (#1978, #2007).
+- A message stream append refused by the pending-signal or payload-size limit
+  answers `409 structural_limit_exceeded` with `limit_kind`, `current_value`,
+  `configured_limit` and `message`, instead of `message_stream_not_supported`
+  (#1979, #2004).
+- Run diagnostics name why no live worker can take an accepted update, with
+  `update_supported_in_fleet`, `update_fleet_reason` and the
+  `no_update_capable_worker` finding (#1977, #2008).
+
 ### Chart 6.17.1 / Server 3.70.1 (native)
 
 Chart 6.17.1 selects [native Server 3.70.1](../../../../docs/releases/3.70.1.md).
