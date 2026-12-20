@@ -406,11 +406,14 @@ impl<'a> LeaseExtendedReplay<'a> {
     async fn op_close_session(&self, step: &Value, expect: &str, ctx: &str) {
         let w = step["worker"].as_u64().unwrap();
         let sid = step["session"].as_u64().unwrap();
-        let (st, body) = request(
+        // SDKs send the worker in the body; Native, like PHP's request
+        // input, also reads it from the query string.
+        let (st, body) = request_refused(
             &self.app,
             "DELETE",
             &format!("/api/worker/sessions/s-{sid}?worker_id=w-{w}"),
             Value::Null,
+            "a session close naming its worker in the query string",
         )
         .await;
         match expect {
