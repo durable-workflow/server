@@ -84,8 +84,13 @@ allow these, and nothing else:
   workflow task holds it until a worker takes that turn
   (`src/runtime/queries.rs`). The explorer's worker finishes those turns
   before it takes the query. Query-task authority reads the wall clock rather
-  than the simulated one (`src/runtime/query_authority.rs`). For that reason
-  the explorer sends no query once the clock has moved.
+  than the simulated one (`src/runtime/query_authority.rs`, Server #1989).
+  For that reason the explorer sends no query once the clock has moved.
+- **A task per wake.** An activity's outcome records a workflow task even
+  when one is already ready. Only parallel groups coalesce
+  (`src/runtime/selections.rs`). A task that stayed ready while another
+  turn ran may therefore name a wake that turn already consumed. The
+  resume-context check accepts that wake, provided the history records it.
 
 ## Exploration
 
@@ -121,7 +126,11 @@ DW_EXPLORER_REPLAY='scope-cancel:register[s],start,poll-workflow,turn-step,turn-
   `native-tests` job.
 - **Deep tier.** `DW_EXPLORER_TIER=deep` raises every budget. The
   `Interleaving explorer (deep)` workflow runs it nightly, and on dispatch, on
-  SQLite, PostgreSQL and MySQL, with a seed that changes each run.
+  SQLite, PostgreSQL and MySQL, with a seed that changes each run. Each
+  execution on a networked backend creates and migrates its own database.
+  That takes about 0.85 s on PostgreSQL and about 10 s on MySQL, against
+  0.19 s on SQLite. For that reason PostgreSQL explores 25% of the SQLite
+  budget and MySQL 5%.
 
 | Setting | Effect |
 | --- | --- |

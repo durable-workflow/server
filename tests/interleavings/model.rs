@@ -309,6 +309,9 @@ pub(crate) struct World {
     pub(crate) debug: Value,
     /// The last history sequence a finished turn saw.
     seen_through: i64,
+    /// Workflow tasks that were ready while another task was leased: a
+    /// turn may have consumed what they resume.
+    overtaken: BTreeSet<String>,
     /// Whether any turn has finished.
     turned: bool,
     /// Whether the run has a bound command contract: the worker registered
@@ -346,6 +349,7 @@ impl World {
             status: "none".into(),
             debug: Value::Null,
             seen_through: 0,
+            overtaken: BTreeSet::new(),
             turned: false,
             bound: false,
             delivered_signals: BTreeSet::new(),
@@ -877,8 +881,8 @@ impl World {
     async fn query(&mut self, index: u8, name: &str) -> Check {
         if self.server.advanced_seconds > 0 {
             // Query-task authority reads the wall clock rather than the
-            // simulated one (src/runtime/query_authority.rs), so a query
-            // after the clock has moved is not explored.
+            // simulated one (src/runtime/query_authority.rs, Server #1989),
+            // so a query after the clock has moved is not explored.
             self.answers.insert(index, (StatusCode::NO_CONTENT, json!({"outcome": "not_explored_after_clock_move"})));
             return Ok(());
         }
@@ -1008,6 +1012,15 @@ impl World {
             return Ok(false);
         }
         let id = task["task_id"].as_str().unwrap_or_default().to_owned();
+        // The server records a task for each wake, beside a ready one
+        // (src/runtime/selections.rs coalesces only parallel groups), so a
+        // task still ready now may resume what this turn consumes.
+        let (_, debug) = self.server.call("GET", &format!("/api/workflows/{WORKFLOW_ID}/debug"), Value::Null).await;
+        for other in debug["pending_workflow_tasks"].as_array().into_iter().flatten() {
+            if let Some(other) = other["task_id"].as_str().filter(|other| *other != id) {
+                self.overtaken.insert(other.to_owned());
+            }
+        }
         let receipt = Receipt {
             path: "/api/worker/workflow-tasks/poll".into(),
             body,
@@ -1109,6 +1122,9 @@ impl World {
             return Ok(());
         }
         let Some((_, _, event)) = wakes.iter().find(|(wake, id, _)| *wake == kind && (id.is_empty() || Some(*id) == source)) else {
+            if task["task_id"].as_str().is_some_and(|id| self.overtaken.contains(id)) && self.recorded_source(turn, kind, source) {
+                return Ok(());
+            }
             return Err(fail(
                 "resume-context",
                 format!("resume_source_kind {kind} names {source:?}, which no {kind} event since the last turn has"),
@@ -1199,6 +1215,18 @@ impl World {
                 Ok(())
             }
         }
+    }
+
+    /// Whether the turn's history records the wake a task names.
+    fn recorded_source(&self, turn: &Turn, kind: &str, source: Option<&str>) -> bool {
+        let field = match kind {
+            "activity_execution" => "activity_execution_id",
+            "timer" => "timer_id",
+            "workflow_signal" => "signal_id",
+            "workflow_update" => "update_id",
+            _ => return false,
+        };
+        source.is_some() && turn.history.iter().any(|event| event["payload"][field].as_str() == source)
     }
 
     fn finish_turn(&mut self, snapshot: i64) {
