@@ -490,6 +490,333 @@ class ServerClient:
         return last_status, last_body
 
 
+TRANSIENT_HTTP_STATUSES = frozenset({0, 500, 502, 503, 504})
+CLOSED_RUN_REASONS = frozenset(
+    {
+        "workflow_not_active",
+        "run_closed",
+        "run_cancelled",
+        "run_terminated",
+        "run_completed",
+        "run_failed",
+        "rejected_not_active",
+        "workflow_already_closed",
+        "workflow_cancelled",
+        "activity_cancelled",
+        "task_cancelled",
+    }
+)
+ROTATED_REFUSAL_REASONS = frozenset(
+    {
+        "task_not_leased",
+        "lease_owner_mismatch",
+        "stale_attempt",
+        "stale_task",
+        "attempt_closed",
+        "activity_not_running",
+        "workflow_task_attempt_mismatch",
+    }
+)
+CLAIM_CUT_FENCE_REASONS = frozenset(
+    {"update_queued_behind_wake", "signal_queued_behind_selection"}
+)
+
+
+def _classify_receipt_outcome(
+    kind: str,
+    status: int,
+    body: Any,
+    first_id: str | None,
+) -> tuple[str, str | None, bool]:
+    """Classifies a live HTTP keyed-command response for Lean Receipts.step replay."""
+    body_dict = body if isinstance(body, dict) else {}
+    reason = str(body_dict.get("reason") or "")
+    if status in (200, 201, 202):
+        id_field = "update_id" if kind == "update" else "command_id"
+        obs_id = str(body_dict.get(id_field) or "")
+        if first_id is None:
+            return "accepted", (obs_id or "<accepted>"), False
+        if obs_id and obs_id == first_id:
+            return "retained", first_id, False
+        # Distinct ID on a duplicate key is a real protocol violation; emit
+        # "accepted" so Lean Receipts.step flags the mismatch against "retained".
+        return "accepted", first_id, False
+    if status == 409 and reason == "request_id_conflict":
+        return "conflict", first_id, False
+    if status == 409 and reason in CLOSED_RUN_REASONS:
+        return "rejected", first_id, True
+    return f"http_{status}_{reason or 'error'}", first_id, False
+
+
+def _classify_lease_outcome(action: str, status: int, body: Any) -> tuple[str, str]:
+    """Classifies a live HTTP lease action response for Lean Lease.step replay."""
+    body_dict = body if isinstance(body, dict) else {}
+    reason = str(body_dict.get("reason") or "")
+    if action == "heartbeat":
+        ok = status in (200, 201) and body_dict.get("heartbeat_recorded") is not False
+    else:
+        ok = status in (200, 201) and body_dict.get("recorded") is not False
+    # Server activity_heartbeats.rs: a cooperatively cancelled ordinary attempt
+    # reports cancel_requested=true with reason=attempt_closed before run close.
+    if not ok and body_dict.get("cancel_requested") is True and reason == "attempt_closed":
+        reason = "activity_cancelled"
+    return ("accepted" if ok else "refused"), reason
+
+
+@dataclass
+class _LeaseTaskTrace:
+    kind: str
+    abandon: bool
+    events: list[tuple[str, str, int, str, str, bool]] = field(default_factory=list)
+    # Each event tuple: (op, worker_id, attempt_num, outcome, reason, token_rotated)
+
+
+class _LeaseTaskRenderer:
+    """Projects one recorded task's lease observations into Lean Lease.step trace lines."""
+
+    def __init__(self, task_key: str, trace: _LeaseTaskTrace) -> None:
+        self.trace = trace
+        abandon_flag = "1" if trace.abandon else "0"
+        self.lines: list[str] = [f"# lease task {task_key}", f"lease_run\t{trace.kind}\t{abandon_flag}"]
+        self.worker_ids: dict[str, int] = {}
+        self.worker_token: dict[int, int] = {}
+        self.active_tok_by_attempt: dict[int, int] = {}
+        self.next_token = 1
+        self.current_attempt = 0
+        self.task_status = "ready"
+        self.run_closed = False
+
+    def _ensure_worker(self, wid_str: str) -> tuple[int, int]:
+        if wid_str not in self.worker_ids:
+            widx = len(self.worker_ids)
+            self.worker_ids[wid_str] = widx
+            self.lines.append(f"lease_op\tregister\t{widx}\tregistered")
+            self.worker_token[widx] = self.next_token
+            self.next_token += 1
+        widx = self.worker_ids[wid_str]
+        return widx, self.worker_token[widx]
+
+    def _rotate_worker(self, widx: int) -> None:
+        self.lines.append(f"lease_op\tregister\t{widx}\tregistered")
+        self.worker_token[widx] = self.next_token
+        self.next_token += 1
+        if self.task_status == "leased":
+            self.task_status = "ready"
+
+    def _expire_current(self) -> None:
+        self.lines.append("lease_op\tadvance\t61")
+        self.lines.append("lease_op\texpire\taccepted")
+        self.task_status = "ready"
+
+    def _sync_attempt_before_poll(self, target_attempt: int, widx: int) -> None:
+        while self.current_attempt + 1 < target_attempt:
+            if self.task_status == "leased":
+                self._expire_current()
+            self.lines.append(f"lease_op\tpoll\t{widx}\t0\tdelivered")
+            self.current_attempt += 1
+            self._expire_current()
+        if self.task_status == "leased" and target_attempt == self.current_attempt + 1:
+            self._expire_current()
+
+    def _emit_close(self, mode: str) -> None:
+        if self.run_closed:
+            return
+        self.lines.append(f"lease_op\tclose\t{mode}\taccepted")
+        self.run_closed = True
+        if not (self.trace.kind == "activity" and self.trace.abandon and mode == "cooperatively_cancelled"):
+            self.task_status = "closed"
+
+    def _emit_action(
+        self,
+        op: str,
+        wid_str: str,
+        attempt_num: int,
+        outcome: str,
+        reason: str,
+        token_rotated: bool,
+    ) -> None:
+        if outcome == "refused" and reason in CLAIM_CUT_FENCE_REASONS:
+            # Server #1811 / #1875 claim-cut fences return the task to ready
+            # (modeled in History/Model.lean rather than Lease/Model.lean).
+            self.lines.append(f"# claim-cut fence ({reason}) requeued attempt {attempt_num}")
+            return
+        widx, tok = self._ensure_worker(wid_str)
+        claim_tok = self.active_tok_by_attempt.get(attempt_num, tok)
+        rotated_refusal = (
+            reason in ("stale_worker_registration", "lease_credential_mismatch")
+            or (token_rotated and reason in ROTATED_REFUSAL_REASONS)
+        )
+        if outcome == "refused" and rotated_refusal and claim_tok == self.worker_token[widx]:
+            self._rotate_worker(widx)
+        elif outcome == "refused" and reason == "lease_expired":
+            self.lines.append("lease_op\tadvance\t61")
+        elif outcome == "refused" and reason in CLOSED_RUN_REASONS and not self.run_closed:
+            self._emit_close("cancelled")
+        self.lines.append(f"lease_op\t{op}\t{widx}\t{claim_tok}\t{attempt_num}\t{outcome}")
+        if outcome == "accepted":
+            if op == "fail_retry":
+                self.task_status = "ready"
+            elif op == "complete":
+                self.task_status = "closed"
+
+    def render(self) -> list[str]:
+        if not self.trace.events:
+            return []
+        attempts_seen = [ev[2] for ev in self.trace.events if ev[0] == "poll"]
+        if attempts_seen == sorted(attempts_seen):
+            stream = self.trace.events
+        else:
+            ordered = sorted(
+                enumerate(self.trace.events),
+                key=lambda pair: (pair[1][2] if pair[1][0] != "close" else 10**9, pair[0]),
+            )
+            stream = [ev for _, ev in ordered]
+
+        for op, wid_str, attempt_num, outcome, reason, token_rotated in stream:
+            if op == "close":
+                self._emit_close(reason)
+            elif op == "poll":
+                widx, tok = self._ensure_worker(wid_str)
+                self._sync_attempt_before_poll(attempt_num, widx)
+                self.lines.append(f"lease_op\tpoll\t{widx}\t0\t{outcome}")
+                self.current_attempt += 1
+                self.active_tok_by_attempt[attempt_num] = tok
+                self.task_status = "leased"
+            else:
+                self._emit_action(op, wid_str, attempt_num, outcome, reason, token_rotated)
+        return self.lines
+
+
+class SoakTraceRecorder:
+    """Thread-safe recorder emitting Lean trace_check logs for History, Receipts, and Lease."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._history_lines: list[str] = []
+        self._receipt_ops: dict[str, list[tuple[str, ...]]] = {}
+        self._receipt_first_id: dict[tuple[str, str, str], str] = {}
+        self._receipt_closed: set[str] = set()
+        self._lease_tasks: dict[str, _LeaseTaskTrace] = {}
+
+    def record_run_history(
+        self,
+        workflow_id: str,
+        run_id: str,
+        events: list[dict[str, Any]],
+        *,
+        allow_abandoned_post_cancel: bool = False,
+    ) -> None:
+        flag = "1" if allow_abandoned_post_cancel else "0"
+        lines = [f"run\t{workflow_id}/{run_id}\t{flag}"]
+        for ev in events:
+            seq = ev.get("sequence")
+            et = str(ev.get("event_type") or "")
+            payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+            attempt_id = str(payload.get("activity_attempt_id") or "")
+            if attempt_id:
+                lines.append(f"event\t{seq}\t{et}\t{attempt_id}")
+            else:
+                lines.append(f"event\t{seq}\t{et}")
+        with self._lock:
+            self._history_lines.extend(lines)
+
+    def record_receipt(
+        self,
+        workflow_id: str,
+        kind: str,
+        key: str,
+        name: str,
+        arg_int: int,
+        status: int,
+        body: Any,
+    ) -> None:
+        if status in TRANSIENT_HTTP_STATUSES:
+            return
+        with self._lock:
+            first_key = (workflow_id, kind, key)
+            outcome, new_first, closed_before = _classify_receipt_outcome(
+                kind, status, body, self._receipt_first_id.get(first_key)
+            )
+            if new_first is not None:
+                self._receipt_first_id[first_key] = new_first
+            ops = self._receipt_ops.setdefault(workflow_id, [])
+            if closed_before and workflow_id not in self._receipt_closed:
+                ops.append(("close",))
+                self._receipt_closed.add(workflow_id)
+            ops.append(("op", kind, key, name, "-", outcome, str(arg_int)))
+
+    def record_receipt_close(self, workflow_id: str) -> None:
+        with self._lock:
+            if workflow_id in self._receipt_ops and workflow_id not in self._receipt_closed:
+                self._receipt_ops[workflow_id].append(("close",))
+                self._receipt_closed.add(workflow_id)
+
+    def record_lease_poll(
+        self,
+        kind: str,
+        task_key: str,
+        worker_id: str,
+        attempt_num: int,
+        *,
+        abandon: bool = False,
+    ) -> None:
+        with self._lock:
+            trace = self._lease_tasks.get(task_key)
+            if trace is None:
+                trace = _LeaseTaskTrace(kind=kind, abandon=abandon)
+                self._lease_tasks[task_key] = trace
+            trace.events.append(("poll", worker_id, attempt_num, "delivered", "", False))
+
+    def record_lease_action(
+        self,
+        kind: str,
+        task_key: str,
+        action: str,
+        worker_id: str,
+        attempt_num: int,
+        status: int,
+        body: Any,
+        *,
+        token_rotated: bool = False,
+    ) -> None:
+        if status in TRANSIENT_HTTP_STATUSES:
+            return
+        outcome, reason = _classify_lease_outcome(action, status, body)
+        with self._lock:
+            trace = self._lease_tasks.get(task_key)
+            if trace is None:
+                trace = _LeaseTaskTrace(kind=kind, abandon=False)
+                self._lease_tasks[task_key] = trace
+            trace.events.append((action, worker_id, attempt_num, outcome, reason, token_rotated))
+
+    def record_lease_close(self, task_key: str, mode: str = "cooperatively_cancelled") -> None:
+        with self._lock:
+            trace = self._lease_tasks.get(task_key)
+            if trace is not None:
+                trace.events.append(("close", "", 0, "accepted", mode, False))
+
+    @staticmethod
+    def _render_receipt_lines(receipt_ops: dict[str, list[tuple[str, ...]]]) -> list[str]:
+        lines: list[str] = []
+        for wf_id, ops in receipt_ops.items():
+            lines.append(f"receipt_run\t{wf_id}")
+            for entry in ops:
+                if entry[0] == "close":
+                    lines.append("receipt_close")
+                else:
+                    _, kind, key, name, target, outcome, arg_str = entry
+                    lines.append(f"receipt_op\t{kind}\t{key}\t{name}\t{target}\t{outcome}\t{arg_str}")
+        return lines
+
+    def render_lines(self) -> list[str]:
+        with self._lock:
+            lines = list(self._history_lines)
+            lines.extend(self._render_receipt_lines(self._receipt_ops))
+            for task_key, trace in self._lease_tasks.items():
+                lines.extend(_LeaseTaskRenderer(task_key, trace).render())
+            return lines
+
+
 class SoakRunner:
     def __init__(
         self,
@@ -523,7 +850,7 @@ class SoakRunner:
         self.restart_interval = restart_interval
         self.max_server_memory_mb = max_server_memory_mb
         self.record_trace = False
-        self._trace_lines: list[str] = []
+        self.trace_recorder = SoakTraceRecorder()
         self.seed = seed
         self._restart_idx = 0
 
@@ -533,9 +860,14 @@ class SoakRunner:
         self.records: list[RunRecord] = []
         self.worker_tokens_lock = threading.Lock()
         self.worker_tokens: dict[str, str] = {}
+        self.worker_reg_epoch: dict[str, int] = {}
         self.worker_last_hb: dict[str, float] = {}
         self.poll_counter_lock = threading.Lock()
         self.poll_counter = 0
+
+    @property
+    def _trace_lines(self) -> list[str]:
+        return self.trace_recorder.render_lines()
 
     def _next_poll_id(self, prefix: str) -> str:
         with self.poll_counter_lock:
@@ -543,6 +875,8 @@ class SoakRunner:
             return f"{prefix}-{self.poll_counter}"
 
     def _register_worker(self, worker_id: str) -> str | None:
+        with self.worker_tokens_lock:
+            self.worker_reg_epoch[worker_id] = self.worker_reg_epoch.get(worker_id, 0) + 1
         status, body = self.client.call(
             "POST",
             "/api/worker/register",
@@ -615,6 +949,17 @@ class SoakRunner:
                     )
         return None
 
+    def _worker_epoch(self, worker_id: str) -> int:
+        with self.worker_tokens_lock:
+            return self.worker_reg_epoch.get(worker_id, 0)
+
+    def _token_rotated(self, worker_id: str, token: str, start_epoch: int) -> bool:
+        with self.worker_tokens_lock:
+            return (
+                self.worker_tokens.get(worker_id) != token
+                or self.worker_reg_epoch.get(worker_id, 0) != start_epoch
+            )
+
     def _get_token(self, worker_id: str) -> str:
         with self.worker_tokens_lock:
             tok = self.worker_tokens.get(worker_id)
@@ -636,6 +981,7 @@ class SoakRunner:
         token = self._get_token(worker_id)
         if not token:
             return False
+        reg_epoch = self._worker_epoch(worker_id)
         status, body = self.client.call(
             "POST",
             "/api/worker/workflow-tasks/poll",
@@ -661,6 +1007,9 @@ class SoakRunner:
         run_id = task["run_id"]
         wf_type = task["workflow_type"]
         attempt = task["workflow_task_attempt"]
+        wf_task_key = f"wf:{task_id}"
+        if self.record_trace:
+            self.trace_recorder.record_lease_poll("workflow", wf_task_key, worker_id, int(attempt))
         events = task.get("history_events") or self._fetch_history(wf_id, run_id)
 
         commands = self._decide_workflow_commands(wf_type, task, events, worker_id, token)
@@ -673,12 +1022,23 @@ class SoakRunner:
             "workflow_task_attempt": attempt,
             "commands": commands,
         }
-        st_c, _ = self._call_retry_transient(
+        st_c, body_c = self._call_retry_transient(
             "POST",
             f"/api/worker/workflow-tasks/{task_id}/complete",
             complete_payload,
             worker=True,
         )
+        if self.record_trace:
+            self.trace_recorder.record_lease_action(
+                "workflow",
+                wf_task_key,
+                "complete",
+                worker_id,
+                int(attempt),
+                st_c,
+                body_c,
+                token_rotated=self._token_rotated(worker_id, token, reg_epoch),
+            )
         if st_c == 409 and self._get_token(worker_id) != token:
             self._register_worker(worker_id)
             return True
@@ -686,12 +1046,23 @@ class SoakRunner:
         if rng.unit_float() < self.duplicate_rate:
             with self.client.metrics.lock:
                 self.client.metrics.duplicate_probes += 1
-            self.client.call(
+            st_dup, body_dup = self.client.call(
                 "POST",
                 f"/api/worker/workflow-tasks/{task_id}/complete",
                 complete_payload,
                 worker=True,
             )
+            if self.record_trace:
+                self.trace_recorder.record_lease_action(
+                    "workflow",
+                    wf_task_key,
+                    "complete",
+                    worker_id,
+                    int(attempt),
+                    st_dup,
+                    body_dup,
+                    token_rotated=self._token_rotated(worker_id, token, reg_epoch),
+                )
         return True
 
     @staticmethod
@@ -895,7 +1266,15 @@ class SoakRunner:
         return [{"type": "complete_workflow", "result": avro_envelope(None)}]
 
     def _wait_for_cancellation(
-        self, wf_id: str, worker_id: str, token: str, task_id: str, attempt_id: str
+        self,
+        wf_id: str,
+        worker_id: str,
+        token: str,
+        task_id: str,
+        attempt_id: str,
+        act_task_key: str = "",
+        attempt_num: int = 1,
+        reg_epoch: int = 0,
     ) -> bool:
         """Waits until cooperative cancel closes the run; returns False if token rotated."""
         wait_until = time.monotonic() + 12.0
@@ -903,11 +1282,13 @@ class SoakRunner:
         while time.monotonic() < wait_until and not self.stop_workers.is_set():
             st_w, desc_w = self.client.call("GET", f"/api/workflows/{wf_id}")
             if st_w == 200 and isinstance(desc_w, dict) and desc_w.get("status") == "cancelled":
+                if self.record_trace and act_task_key:
+                    self.trace_recorder.record_lease_close(act_task_key, "cooperatively_cancelled")
                 return True
             if time.monotonic() - last_hb >= 2.0:
                 if self._get_token(worker_id) != token:
                     return False
-                self.client.call(
+                st_hb, body_hb = self.client.call(
                     "POST",
                     f"/api/worker/activity-tasks/{task_id}/heartbeat",
                     {
@@ -917,6 +1298,17 @@ class SoakRunner:
                     },
                     worker=True,
                 )
+                if self.record_trace and act_task_key:
+                    self.trace_recorder.record_lease_action(
+                        "activity",
+                        act_task_key,
+                        "heartbeat",
+                        worker_id,
+                        attempt_num,
+                        st_hb,
+                        body_hb,
+                        token_rotated=self._token_rotated(worker_id, token, reg_epoch),
+                    )
                 last_hb = time.monotonic()
             time.sleep(0.08)
         return True
@@ -925,6 +1317,7 @@ class SoakRunner:
         token = self._get_token(worker_id)
         if not token:
             return False
+        reg_epoch = self._worker_epoch(worker_id)
         status, body = self.client.call(
             "POST",
             "/api/worker/activity-tasks/poll",
@@ -949,8 +1342,17 @@ class SoakRunner:
         attempt_id = task["activity_attempt_id"]
         attempt_num = int(task.get("attempt_number") or 1)
         act_type = task["activity_type"]
+        act_task_key = f"act:{task.get('activity_execution_id') or task_id}"
+        if self.record_trace:
+            self.trace_recorder.record_lease_poll(
+                "activity",
+                act_task_key,
+                worker_id,
+                attempt_num,
+                abandon=(act_type == "soak-act-abandon"),
+            )
 
-        self.client.call(
+        st_hb, body_hb = self.client.call(
             "POST",
             f"/api/worker/activity-tasks/{task_id}/heartbeat",
             {
@@ -960,14 +1362,27 @@ class SoakRunner:
             },
             worker=True,
         )
+        if self.record_trace:
+            self.trace_recorder.record_lease_action(
+                "activity",
+                act_task_key,
+                "heartbeat",
+                worker_id,
+                attempt_num,
+                st_hb,
+                body_hb,
+                token_rotated=self._token_rotated(worker_id, token, reg_epoch),
+            )
 
         wf_id = task.get("workflow_id")
         if act_type in ("soak-act-abandon", "soak-act-ordinary") and wf_id:
-            if not self._wait_for_cancellation(str(wf_id), worker_id, token, task_id, attempt_id):
+            if not self._wait_for_cancellation(
+                str(wf_id), worker_id, token, task_id, attempt_id, act_task_key, attempt_num, reg_epoch
+            ):
                 return True
 
         if act_type == "soak-act-work" and attempt_num == 1 and rng.unit_float() < 0.2:
-            st_f, _ = self._call_retry_transient(
+            st_f, body_f = self._call_retry_transient(
                 "POST",
                 f"/api/worker/activity-tasks/{task_id}/fail",
                 {
@@ -982,6 +1397,17 @@ class SoakRunner:
                 },
                 worker=True,
             )
+            if self.record_trace:
+                self.trace_recorder.record_lease_action(
+                    "activity",
+                    act_task_key,
+                    "fail_retry",
+                    worker_id,
+                    attempt_num,
+                    st_f,
+                    body_f,
+                    token_rotated=self._token_rotated(worker_id, token, reg_epoch),
+                )
             if st_f == 409 and self._get_token(worker_id) != token:
                 self._register_worker(worker_id)
             return True
@@ -992,24 +1418,46 @@ class SoakRunner:
             "activity_attempt_id": attempt_id,
             "result": avro_envelope("ok"),
         }
-        st_c, _ = self._call_retry_transient(
+        st_c, body_c = self._call_retry_transient(
             "POST",
             f"/api/worker/activity-tasks/{task_id}/complete",
             complete_body,
             worker=True,
         )
+        if self.record_trace:
+            self.trace_recorder.record_lease_action(
+                "activity",
+                act_task_key,
+                "complete",
+                worker_id,
+                attempt_num,
+                st_c,
+                body_c,
+                token_rotated=self._token_rotated(worker_id, token, reg_epoch),
+            )
         if st_c == 409 and self._get_token(worker_id) != token:
             self._register_worker(worker_id)
             return True
         if rng.unit_float() < self.duplicate_rate:
             with self.client.metrics.lock:
                 self.client.metrics.duplicate_probes += 1
-            self.client.call(
+            st_dup, body_dup = self.client.call(
                 "POST",
                 f"/api/worker/activity-tasks/{task_id}/complete",
                 complete_body,
                 worker=True,
             )
+            if self.record_trace:
+                self.trace_recorder.record_lease_action(
+                    "activity",
+                    act_task_key,
+                    "complete",
+                    worker_id,
+                    attempt_num,
+                    st_dup,
+                    body_dup,
+                    token_rotated=self._token_rotated(worker_id, token, reg_epoch),
+                )
         return True
 
     def _call_retry_transient(
@@ -1034,6 +1482,8 @@ class SoakRunner:
         st1, ans1 = self._call_retry_transient(
             "POST", f"/api/workflows/{workflow_id}/signal/go", good_body
         )
+        if self.record_trace:
+            self.trace_recorder.record_receipt(workflow_id, "signal", key, "go", 1, st1, ans1)
         if st1 not in (200, 201, 202) or not isinstance(ans1, dict):
             return
         cmd1 = ans1.get("command_id")
@@ -1043,6 +1493,8 @@ class SoakRunner:
         st2, ans2 = self._call_retry_transient(
             "POST", f"/api/workflows/{workflow_id}/signal/go", good_body
         )
+        if self.record_trace:
+            self.trace_recorder.record_receipt(workflow_id, "signal", key, "go", 1, st2, ans2)
         if st2 in (200, 201, 202) and isinstance(ans2, dict) and cmd1 and ans2.get("command_id") != cmd1:
             with self.client.metrics.lock:
                 self.client.metrics.receipt_violations.append(
@@ -1055,6 +1507,8 @@ class SoakRunner:
         st3, ans3 = self._call_retry_transient(
             "POST", f"/api/workflows/{workflow_id}/signal/go", bad_body
         )
+        if self.record_trace:
+            self.trace_recorder.record_receipt(workflow_id, "signal", key, "go", 2, st3, ans3)
         if st3 == 409 and isinstance(ans3, dict):
             retained = ans3.get("retained_command_id") or ans3.get("command_id")
             if cmd1 and retained != cmd1:
@@ -1079,6 +1533,8 @@ class SoakRunner:
             st1, ans1 = self._call_retry_transient(
                 "POST", f"/api/workflows/{workflow_id}/update/bump", good_body
             )
+            if self.record_trace:
+                self.trace_recorder.record_receipt(workflow_id, "update", key, "bump", step, st1, ans1)
             if st1 not in (200, 201, 202) or not isinstance(ans1, dict):
                 continue
             uid1 = ans1.get("update_id")
@@ -1087,6 +1543,8 @@ class SoakRunner:
             st2, ans2 = self._call_retry_transient(
                 "POST", f"/api/workflows/{workflow_id}/update/bump", good_body
             )
+            if self.record_trace:
+                self.trace_recorder.record_receipt(workflow_id, "update", key, "bump", step, st2, ans2)
             if st2 in (200, 201, 202) and isinstance(ans2, dict) and uid1 and ans2.get("update_id") != uid1:
                 with self.client.metrics.lock:
                     self.client.metrics.receipt_violations.append(
@@ -1102,6 +1560,8 @@ class SoakRunner:
             st3, ans3 = self._call_retry_transient(
                 "POST", f"/api/workflows/{workflow_id}/update/bump", bad_body
             )
+            if self.record_trace:
+                self.trace_recorder.record_receipt(workflow_id, "update", key, "bump", step + 100, st3, ans3)
             if st3 in (200, 201, 202):
                 with self.client.metrics.lock:
                     self.client.metrics.receipt_violations.append(
@@ -1316,17 +1776,13 @@ class SoakRunner:
     ) -> None:
         if not self.record_trace:
             return
-        flag = "1" if allow_abandoned_post_cancel else "0"
-        self._trace_lines.append(f"run\t{workflow_id}/{run_id}\t{flag}")
-        for ev in events:
-            seq = ev.get("sequence")
-            et = str(ev.get("event_type") or "")
-            payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
-            attempt_id = str(payload.get("activity_attempt_id") or "")
-            if attempt_id:
-                self._trace_lines.append(f"event\t{seq}\t{et}\t{attempt_id}")
-            else:
-                self._trace_lines.append(f"event\t{seq}\t{et}")
+        self.trace_recorder.record_run_history(
+            workflow_id,
+            run_id,
+            events,
+            allow_abandoned_post_cancel=allow_abandoned_post_cancel,
+        )
+        self.trace_recorder.record_receipt_close(workflow_id)
 
     def _audit_child_runs(self, events: list[dict[str, Any]]) -> tuple[int, list[str]]:
         audited = 0
