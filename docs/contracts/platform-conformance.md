@@ -3,7 +3,7 @@
 The standalone `durable-workflow/server` participates in the platform
 conformance suite specified in
 the public
-[Platform Conformance Suite](https://durable-workflow.github.io/docs/2.0/platform-conformance)
+[Platform Conformance Suite](https://durable-workflow.com/docs/platform-conformance)
 and mirrored by `Workflow\V2\Support\PlatformConformanceSuite`. This
 document is the per-repo claim: it lists the conformance targets the
 server claims, the fixture sources it serves, and the release gate that
@@ -486,7 +486,7 @@ category emits a warning and does not block.
 
 ## Cross-references
 
-- Authority spec: <https://durable-workflow.github.io/docs/2.0/platform-conformance>
+- Authority spec: <https://durable-workflow.com/docs/platform-conformance>
 - Authority manifest class: `Workflow\V2\Support\PlatformConformanceSuite`
 - Surface stability authority: `Workflow\V2\Support\SurfaceStabilityContract`,
   published at <https://durable-workflow.com/docs/compatibility/>
@@ -742,11 +742,11 @@ category emits a warning and does not block.
   pass also requires concrete pinned artifact versions, complete published
   artifact sources, explicit source-free evidence, and no local product
   source checkout usage.
-- Public docs page: <https://durable-workflow.github.io/docs/2.0/compatibility>
+- Public docs page: <https://durable-workflow.com/docs/compatibility>
 - Migration runtime scenarios:
   <https://durable-workflow.github.io/platform-conformance/migration-runtime-scenarios.json>
 - Normative protocol spec catalog:
-  <https://durable-workflow.github.io/docs/2.0/platform-protocol-specs>.
+  <https://durable-workflow.com/docs/platform-protocol-specs>.
   The catalog links the server-owned OpenAPI documents for the control-plane
   API and worker protocol and the JSON Schema for `cluster_info`. It also names the object families each server
   surface governs and the schema/version authority for those families.

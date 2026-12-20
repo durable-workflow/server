@@ -2749,7 +2749,7 @@ Delayed tasks (retry backoff) never add replicas, and a throttled queue's
 growing due backlog contributes nothing until its admission reopens, so the
 autoscaler does not add workers that cannot take work. Both series come from
 the same rows, so they are present or absent together. To scale one build-id cohort, add its `build_id` label; follow the
-[build-id rollout guidance](https://durable-workflow.github.io/docs/2.0/polyglot/worker-build-id-rollout#pending-workflow-tasks-by-cohort)
+[build-id rollout guidance](https://durable-workflow.com/docs/polyglot/worker-build-id-rollout#pending-workflow-tasks-by-cohort)
 before scaling a cohort to zero, because pending work pinned to an older
 build needs a compatible worker even when the queue total looks idle.
 
