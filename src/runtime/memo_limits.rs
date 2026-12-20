@@ -249,6 +249,13 @@ impl Exceeded {
 
     /// The command payload's diagnostic fields
     /// (`structuralLimitExceededCommandPayloadAttributes`).
+    /// The limit's fields on a control-plane refusal, as the memo route
+    /// answers them.
+    pub(super) fn answer_fields(&self) -> serde_json::Value {
+        serde_json::json!({"limit_kind":self.kind,"current_value":self.value,
+            "configured_limit":self.configured,"message":self.message})
+    }
+
     pub(super) fn fields(&self) -> serde_json::Value {
         serde_json::json!({"structural_limit_kind":self.kind,"structural_limit_value":self.value,
             "structural_limit_configured":self.configured})
