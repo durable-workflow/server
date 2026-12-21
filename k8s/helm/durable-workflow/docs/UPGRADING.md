@@ -66,6 +66,22 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.19.0 / Server 3.72.0 (native)
+
+Chart 6.19.0 selects [native Server 3.72.0](../../../../docs/releases/3.72.0.md).
+It uses the same database schema as 3.71.0, so an upgrade from chart 6.18.1
+needs no schema step, and the chart's values are unchanged.
+
+- Takeover carries a PHP schedule's search attributes over: Native checks
+  them as its own schedule creation does, describes them on the schedule and
+  seeds every run it starts with them. Attributes that fail the check are
+  refused as `schedule_search_attributes_invalid` (#2006, #2018).
+- `GET /api/cluster/info` publishes `worker_protocol.answer_capabilities`,
+  the object a worker answer's capabilities digest names, and
+  `answer_capabilities_digest` (#2017, #2019).
+- The published history event payload schema moves to protocol catalog 20
+  and lists every event type a Native history can hold (#2020).
+
 ### Chart 6.18.1 / Server 3.71.0 (native)
 
 Chart 6.18.1 still selects [native Server 3.71.0](../../../../docs/releases/3.71.0.md),
