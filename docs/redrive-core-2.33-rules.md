@@ -7,6 +7,12 @@ Server #980. Native redrive and describe's `can_redrive` /
 in `src/runtime/redrive_plan.rs`; `redrive.rs` keeps the eligibility
 order and the successor writer.
 
+Server #2012 later let service runs reuse signal waits, child calls, upserts,
+caught activity failures, local activities and external results, and refused
+partial parallel groups. [Which failed runs can be
+redriven](contracts/redrive-eligibility.md) has the current rules; this page
+records the November change.
+
 ## Already served before this change
 
 Released in 3.10.0 and 3.11.0, unchanged here:

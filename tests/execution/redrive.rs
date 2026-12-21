@@ -423,10 +423,8 @@ pub(super) async fn failed_with(app: &Router, workflow: &str, start: Value, extr
 }
 
 // Server #980 (Core workflow#985): start-time memos and search attributes
-// carry to the redriven successor. A run whose workflow code upserted one
-// refuses as Core refuses a service worker's run
-// (`FailedRunRedriveEligibility`, fixture redrive-service-unqualified-history):
-// the SDKs are not qualified to replay a reused upsert yet.
+// carry to the redriven successor. One that workflow code upserted is
+// refused only where no upsert step in history explains it.
 #[tokio::test]
 async fn redrive_carries_start_time_memo_and_search_attributes() {
     let database = TestDatabase::new().await;
@@ -456,22 +454,26 @@ async fn redrive_carries_start_time_memo_and_search_attributes() {
     let (status, body) = request(&app, "POST", "/api/workflows/rd-visible/terminate", json!({"reason":"checked"})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    // An upsert by workflow code is refused before anything is written.
+    // An upserted value that no history step records is refused before
+    // anything is written.
     let upserted = failed_with(&app, "rd-upserted", json!({}), vec![json!({"type":"upsert_memo",
         "entries":envelope(Payload::Map(std::collections::BTreeMap::from([("note".into(), Payload::String("by code".into()))])))})]).await;
     let source = upserted["run_id"].as_str().unwrap();
     let path = format!("/api/workflows/rd-upserted/runs/{source}");
+    let accepted = request(&app, "GET", &path, Value::Null).await.1;
+    assert_eq!(redrive_report(&accepted), (json!(true), Value::Null), "{accepted}");
+    database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_memos SET upserted_at_sequence=9 WHERE workflow_run_id='{source}' AND upserted_at_sequence>0"))).await;
     let refused = request(&app, "GET", &path, Value::Null).await.1;
-    assert_eq!(redrive_report(&refused), (json!(false), json!("service_redrive_history_not_qualified")), "{refused}");
+    assert_eq!(redrive_report(&refused), (json!(false), json!("unsupported_visibility_metadata")), "{refused}");
     let (status, refused) = request(&app, "POST", &format!("{path}/redrive"), json!({})).await;
-    assert_eq!((status, refused["reason"].clone()), (StatusCode::CONFLICT, json!("service_redrive_history_not_qualified")), "{refused}");
+    assert_eq!((status, refused["reason"].clone()), (StatusCode::CONFLICT, json!("unsupported_visibility_metadata")), "{refused}");
     let (_, described) = request(&app, "GET", "/api/workflows/rd-upserted", Value::Null).await;
     assert_eq!(described["run_id"], json!(source), "{described}");
     runtime.close().await;
     database.remove().await;
 }
 
-fn redrive_report(described: &Value) -> (Value, Value) {
+pub(super) fn redrive_report(described: &Value) -> (Value, Value) {
     (described["actions"]["can_redrive"].clone(), described["actions"]["redrive_blocked_reason"].clone())
 }
 
@@ -602,7 +604,7 @@ async fn redrive_reuses_side_effects_and_version_markers_at_their_recorded_time(
 
 /// A worker that records the definition fingerprint, so its runs are
 /// service (worker-sourced) runs, and that declares a signal and an update.
-async fn fingerprinted_message_worker(app: &Router) {
+pub(super) async fn fingerprinted_message_worker(app: &Router) {
     let registered = request(app, "POST", "/api/worker/register", json!({"worker_id":"worker","task_queue":"test",
         "runtime":"php","supported_workflow_types":["echo"],"supported_activity_types":["a","b"],"capabilities":["workflow_updates"],
         "workflow_definition_fingerprints":{"echo":FINGERPRINT},"workflow_command_contracts":{"echo":{
@@ -611,7 +613,7 @@ async fn fingerprinted_message_worker(app: &Router) {
     assert_eq!(registered.0, StatusCode::CREATED, "{}", registered.1);
 }
 
-async fn start_echo(app: &Router, workflow: &str, extra: Value) -> Value {
+pub(super) async fn start_echo(app: &Router, workflow: &str, extra: Value) -> Value {
     let mut body = json!({"workflow_id":workflow,"workflow_type":"echo","task_queue":"test","input":envelope(Payload::Array(vec![]))});
     for (key, value) in extra.as_object().unwrap() {
         body[key] = value.clone();
@@ -621,7 +623,7 @@ async fn start_echo(app: &Router, workflow: &str, extra: Value) -> Value {
     started
 }
 
-async fn fail_activity(app: &Router, activity: &Value) {
+pub(super) async fn fail_activity(app: &Router, activity: &Value) {
     let failed = request(app, "POST", &format!("/api/worker/activity-tasks/{}/fail", activity["task_id"].as_str().unwrap()),
         json!({"lease_owner":activity["lease_owner"],"activity_attempt_id":activity["activity_attempt_id"],
             "failure":{"class":"App\\Boom","message":"boom"}})).await;
@@ -637,7 +639,7 @@ async fn retried_attempt(app: &Router, database: &TestDatabase) -> Value {
 }
 
 /// Fails the run at `step` after its activity there failed.
-async fn fail_workflow_at(app: &Router, step: i64, activity: &Value) {
+pub(super) async fn fail_workflow_at(app: &Router, step: i64, activity: &Value) {
     let task = poll(app, "worker", "workflow").await;
     let done = finish_task(app, &task, json!([{"type":"fail_workflow","message":"gave up","failed_step_sequence":step,
         "failed_activity_execution_id":activity["activity_execution_id"]}])).await;
@@ -697,30 +699,15 @@ async fn redrive_reuses_retried_activities_like_core() {
 }
 
 // Server #980 (Core `FailedRunRedriveEligibility`, fixture
-// redrive-service-unqualified-history): an applied signal wait or an applied
-// update before the failed step is a valid reused step in Core's plan, and a
-// service worker cannot replay it yet, so describe and redrive both report
-// `service_redrive_history_not_qualified` and nothing is written.
+// redrive-service-unqualified-history): an applied update's handler ran at a
+// point between steps that the plan doesn't keep, so describe and redrive
+// both report `service_redrive_history_not_qualified` and nothing is written.
 #[tokio::test]
-async fn redrive_reports_reused_signals_and_updates_as_not_service_qualified() {
+async fn redrive_reports_reused_updates_as_not_service_qualified() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     fingerprinted_message_worker(&app).await;
-
-    // A signal wait applied at step 1.
-    let started = start_echo(&app, "rd-signal", json!({})).await;
-    let task = poll(&app, "worker", "workflow").await;
-    let opened = finish_task(&app, &task, json!([{"type":"open_signal_wait","signal_name":"finish"}])).await;
-    assert_eq!(opened.0, StatusCode::OK, "{}", opened.1);
-    let (status, body) = request(&app, "POST", "/api/workflows/rd-signal/signal/finish", json!({"input":envelope(Payload::Array(vec![]))})).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let task = poll(&app, "worker", "workflow").await;
-    let scheduled = finish_task(&app, &task, json!([{"type":"schedule_activity","activity_type":"b","arguments":envelope(Payload::Array(vec![]))}])).await;
-    assert_eq!(scheduled.0, StatusCode::OK, "{}", scheduled.1);
-    let activity = poll(&app, "worker", "activity").await;
-    fail_activity(&app, &activity).await;
-    fail_workflow_at(&app, 2, &activity).await;
 
     // An update applied before the failed activity.
     let updated = start_echo(&app, "rd-update", json!({})).await;
@@ -743,7 +730,7 @@ async fn redrive_reports_reused_signals_and_updates_as_not_service_qualified() {
     fail_activity(&app, &activity).await;
     fail_workflow_at(&app, 2, &activity).await;
 
-    for (workflow, source, step) in [("rd-signal", &started, "SignalApplied"), ("rd-update", &updated, "UpdateApplied")] {
+    for (workflow, source, step) in [("rd-update", &updated, "UpdateApplied")] {
         let source_run = source["run_id"].as_str().unwrap();
         let history = run_history(&app, &json!(workflow), &json!(source_run)).await;
         assert!(kinds(&history).iter().any(|kind| kind == step), "{workflow}: {history}");

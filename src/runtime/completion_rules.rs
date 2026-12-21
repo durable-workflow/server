@@ -870,7 +870,7 @@ const READS: &[(&str, &[&str])] = &[
 /// `parallelMetadataValidationRules`' fields, read for the leaf commands.
 /// Native also reads the version 1 failure policy, which must reach its checks
 /// instead of being dropped as an ignored field.
-const PARALLEL_FIELDS: &[&str] = &["parallel_group_id", "parallel_group_kind", "parallel_group_mode",
+pub(super) const PARALLEL_FIELDS: &[&str] = &["parallel_group_id", "parallel_group_kind", "parallel_group_mode",
     "parallel_group_base_sequence", "parallel_group_size", "parallel_group_index", "selection_member_key",
     "selection_member_index", "selection_member_base_sequence", "selection_member_size", "selection_member_kind",
     "parallel_group_path", "parallel_group_policy"];

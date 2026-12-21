@@ -6,10 +6,14 @@
 //! reason names. It keeps the steps the successor records: completed
 //! activities (including ones whose attempts were retried), side effects,
 //! version markers, memo and search-attribute upserts, and fired plain
-//! timers. Reused signal waits, completed child calls and applied updates
-//! are validated as Core validates them and then only reported, because no
-//! service SDK is qualified to replay them yet and every native run is a
-//! service run (`FailedRunRedriveEligibility::reusesServiceUnqualifiedSteps`).
+//! timers. Applied updates are validated as Core validates them and then
+//! only reported: native does not reuse them.
+//!
+//! Server #2012 accepts more than Core does, where every SDK replays the
+//! copied events as recorded: signal waits, completed child calls, handled
+//! activity failures and local activities keep all their events, a result
+//! may be an external payload reference, and the failed step may be an
+//! activity that timed out.
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,7 +52,31 @@ pub(super) struct Reused {
     pub recorded_at: DateTime<Utc>,
     pub history_sequence: i64,
     pub scheduled_payload: Option<Value>,
+    /// Every event of a step that replays only from its whole record: a
+    /// signal wait, a child call, a handled activity failure or a local
+    /// activity. Empty for the other steps, which one event settles.
+    pub lifecycle: Vec<Event>,
 }
+
+impl Reused {
+    fn single(kind: &str, payload: Value, event: &Event) -> Self {
+        Self { kind: kind.to_owned(), payload, recorded_at: event.recorded_at, history_sequence: event.sequence,
+            scheduled_payload: None, lifecycle: Vec::new() }
+    }
+
+    fn whole(kind: &str, event: &Event, lifecycle: Vec<Event>) -> Self {
+        Self { lifecycle, ..Self::single(kind, event.payload.clone(), event) }
+    }
+
+}
+
+/// The copied steps that not every SDK replays, and the reason redrive gives
+/// when the run's workers are of one that doesn't.
+#[expect(clippy::type_complexity, reason = "one predicate per reason")]
+pub(super) const RESTRICTED: [(fn(&Reused) -> bool, &str); 2] = [
+    (|step| step.lifecycle.iter().any(|event| local(&event.payload)), "unsupported_local_activity"),
+    (|step| grouped(&step.payload), "unsupported_parallel_group"),
+];
 
 /// An accepted plan.
 pub(super) struct Plan {
@@ -57,9 +85,11 @@ pub(super) struct Plan {
     pub resume_history_sequence: Option<i64>,
     pub failed_step_kind: String,
     pub reused: Vec<Reused>,
-    /// A reused signal wait, completed child call, applied update, or memo
-    /// or search-attribute upsert: steps no service SDK replays yet.
+    /// An applied update, which native does not reuse.
     pub service_unqualified: bool,
+    /// The external payloads the reused steps name. The source run's
+    /// registration must still hold each.
+    pub references: BTreeSet<String>,
 }
 
 /// Whether an inline payload decodes with the named codec
@@ -73,17 +103,72 @@ const UPDATES: [&str; 4] = ["UpdateAccepted", "UpdateRejected", "UpdateApplied",
 const SIGNALS: [&str; 3] = ["SignalWaitOpened", "SignalReceived", "SignalApplied"];
 const CHILDREN: [&str; 8] = ["ChildWorkflowScheduled", "ChildRunStarted", "ChildRunCompleted", "ChildRunFailed",
     "ChildRunCancelled", "ChildRunTerminated", "ChildCancellationRequested", "ChildCancellationResolved"];
-const ACTIVITIES: [&str; 6] = ["ActivityScheduled", "ActivityStarted", "ActivityRetryScheduled",
-    "ActivityHeartbeatRecorded", "ActivityCompleted", "ActivityFailed"];
+const ACTIVITIES: [&str; 7] = ["ActivityScheduled", "ActivityStarted", "ActivityRetryScheduled",
+    "ActivityHeartbeatRecorded", "ActivityCompleted", "ActivityFailed", "ActivityTimedOut"];
+/// How an activity step ends in failure.
+const FAILURES: [&str; 2] = ["ActivityFailed", "ActivityTimedOut"];
 
 fn stored_reference(value: &str) -> bool {
     value.starts_with(super::external_resolution::STORED_PREFIX)
 }
 
-/// `FailedRunRedrivePlan::isExternalResult`, in native's stored forms too.
-pub(super) fn external(result: &Value) -> bool {
-    ["external_payload", "external_storage"].iter().any(|key| result.get(key).is_some_and(|value| !value.is_null()))
-        || result.as_str().is_some_and(stored_reference)
+/// The reference id of a result native stored as `external_payload`, the
+/// form retention finds in history (`HISTORY_EXTERNAL_PAYLOAD_QUERIES`).
+fn native_reference(result: &Value) -> Option<String> {
+    crate::external_payload::Reference::validate(result.get("external_payload")?).ok().map(|reference| reference.reference_id)
+}
+
+/// Every external payload a value names, at any depth. `None` when it holds
+/// one in a form retention does not find.
+fn references(value: &Value) -> Option<BTreeSet<String>> {
+    let mut found = BTreeSet::new();
+    let mut open = vec![value];
+    while let Some(value) = open.pop() {
+        match value {
+            Value::String(text) if stored_reference(text) => return None,
+            Value::Array(items) => open.extend(items),
+            Value::Object(fields) => {
+                if fields.get("external_storage").is_some_and(|value| !value.is_null()) {
+                    return None;
+                }
+                if fields.get("external_payload").is_some_and(|value| !value.is_null()) {
+                    found.insert(native_reference(value)?);
+                }
+                open.extend(fields.iter().filter(|(key, _)| *key != "external_payload").map(|(_, value)| value));
+            }
+            _ => {}
+        }
+    }
+    Some(found)
+}
+
+fn local(payload: &Value) -> bool {
+    payload["execution_mode"] == "local" || payload["local_activity"] == true
+}
+
+fn grouped(payload: &Value) -> bool {
+    ["parallel_group_id", "parallel_group_path"].iter()
+        .any(|field| !payload[*field].is_null() || !payload["activity"][*field].is_null())
+}
+
+/// An activity outside every group and cancellation scope. The events of one
+/// inside depend on steps the plan reads on their own.
+fn plain_activity(payload: &Value) -> bool {
+    ["cancellation_scope_id", "cancellation_cleanup", "parallel_group_id", "parallel_group_path", "local_preparation"].iter()
+        .all(|field| payload[*field].is_null() && payload["activity"][*field].is_null())
+}
+
+/// A step's events without the task and command they were recorded under,
+/// which belong to the source run.
+fn lifecycle(events: &[&Event]) -> Vec<Event> {
+    events.iter().map(|event| {
+        let mut event = (*event).clone();
+        if let Some(fields) = event.payload.as_object_mut() {
+            fields.remove("task");
+            fields.remove("command");
+        }
+        event
+    }).collect()
 }
 
 /// `holdsExternalPayload`: any external-storage shape, including a key whose
@@ -192,7 +277,10 @@ fn active_start_adoption(run: &SourceRun, event: &Event) -> bool {
 /// `ActivityRetryHistory::valid`: a retried step is one execution whose
 /// attempts start, retry and close in order, each on its own task.
 pub(super) fn valid_retry_history(events: &[&Event]) -> bool {
-    if !events.iter().any(|event| event.kind == "ActivityRetryScheduled") {
+    // A step an earlier redrive copied passed this check on the run that
+    // recorded it. The copies are on no task.
+    if !events.iter().any(|event| event.kind == "ActivityRetryScheduled")
+        || events.iter().all(|event| event.payload.get("reused_from_run_id").is_some()) {
         return true;
     }
     let mut phase = "schedule";
@@ -258,7 +346,17 @@ pub(super) fn valid_retry_history(events: &[&Event]) -> bool {
                 next_task = retry;
                 phase = "retry";
             }
-            "ActivityHeartbeatRecorded" | "ActivityCompleted" | "ActivityFailed" => {
+            // The queue wait or the whole activity ran out of time before
+            // the next attempt started.
+            "ActivityTimedOut" if phase == "retry" => {
+                if payload["activity_attempt_id"].as_str() != attempt
+                    || !matches!(payload["timeout_kind"].as_str(), Some("schedule_to_start" | "schedule_to_close")) {
+                    return false;
+                }
+                phase = "terminal";
+                continue;
+            }
+            "ActivityHeartbeatRecorded" | "ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut" => {
                 if phase != "active" || payload["activity_attempt_id"].as_str() != attempt
                     || payload["attempt_number"].as_i64() != Some(number) || !matches_task(task) {
                     return false;
@@ -286,9 +384,10 @@ pub(super) fn valid_retry_history(events: &[&Event]) -> bool {
     phase == "terminal"
 }
 
-/// `signalSteps`: completed plain signal waits by step sequence. Every
-/// received signal must have been applied to one wait.
-fn signal_steps<'e>(events: &[&'e Event], run: &SourceRun, provenance: &Provenance) -> Result<BTreeMap<i64, &'e Event>, &'static str> {
+/// `signalSteps`: completed plain signal waits by step sequence, each with
+/// its opening, receipt and application. Every received signal must have
+/// been applied to one wait.
+fn signal_steps<'e>(events: &[&'e Event], run: &SourceRun, provenance: &Provenance) -> Result<BTreeMap<i64, [&'e Event; 3]>, &'static str> {
     let mut opened: BTreeMap<i64, &'e Event> = BTreeMap::new();
     let mut applied: BTreeMap<i64, &'e Event> = BTreeMap::new();
     let mut received: BTreeMap<&'e str, &'e Event> = BTreeMap::new();
@@ -352,7 +451,7 @@ fn signal_steps<'e>(events: &[&'e Event], run: &SourceRun, provenance: &Provenan
         if holds_external(&receipt_payload["arguments"]) || holds_external(&applied_payload["value"]) {
             return Err("external_signal_payload_not_supported");
         }
-        steps.insert(*sequence, *application);
+        steps.insert(*sequence, [*wait, *receipt, *application]);
     }
     if applied.len() != opened.len() {
         return Err("incomplete_signal_step");
@@ -442,8 +541,8 @@ fn update_bundles(events: &[&Event], run: &SourceRun, boundary: i64, provenance:
     Ok(reused)
 }
 
-/// `completedChildStep`: a plain child call that completed before the
-/// failure, with exactly its scheduled, started and completed events.
+/// `completedChildStep`: a child call, alone or in a group, that completed
+/// before the failure, with exactly its scheduled, started and completed events.
 fn completed_child_step(events: &[&Event], run: &SourceRun, provenance: &Provenance, decodes: Decodes) -> Result<(), &'static str> {
     let kinds: Vec<&str> = events.iter().map(|event| event.kind.as_str()).collect();
     if kinds.iter().any(|kind| matches!(*kind, "ChildRunFailed" | "ChildRunCancelled" | "ChildRunTerminated")) {
@@ -465,7 +564,7 @@ fn completed_child_step(events: &[&Event], run: &SourceRun, provenance: &Provena
         if ["child_workflow_instance_id", "child_workflow_run_id", "child_workflow_type", "workflow_link_id"].iter()
             .any(|key| nonempty(&payload[*key]).is_none() || payload[*key] != first[*key])
             || payload["child_call_id"] != first["child_call_id"]
-            || ["cancellation_scope_id", "parallel_group_id", "parallel_group_path", "retry_attempt", "retry_of_child_workflow_run_id"]
+            || ["cancellation_scope_id", "retry_attempt", "retry_of_child_workflow_run_id"]
                 .iter().any(|key| !payload[*key].is_null())
             || !provenance.has_reuse(payload)
             || payload["reused_from_run_id"] != first["reused_from_run_id"] {
@@ -480,7 +579,12 @@ fn completed_child_step(events: &[&Event], run: &SourceRun, provenance: &Provena
         return Err("unavailable_child_result");
     };
     if holds_external(output) {
-        return Err("external_child_result_not_supported");
+        // Retention finds the reference in `result`, which repeats `output`.
+        return if completed["result"] == *output && native_reference(output).is_some() {
+            Ok(())
+        } else {
+            Err("external_child_result_not_supported")
+        };
     }
     let codec = nonempty(&completed["payload_codec"]).or(run.payload_codec.filter(|codec| !codec.is_empty())).unwrap_or("avro");
     if !inline_blob(output).is_some_and(|blob| decodes(codec, blob)) {
@@ -500,6 +604,7 @@ pub(super) fn plan(run: &SourceRun, events: &[Event], decodes: Decodes) -> Resul
     let mut markers: BTreeMap<i64, &Event> = BTreeMap::new();
     let mut timers: BTreeMap<i64, Vec<&Event>> = BTreeMap::new();
     let mut signals: Vec<&Event> = Vec::new();
+    let mut cursors: Vec<&Event> = Vec::new();
     let mut updates: Vec<&Event> = Vec::new();
     let mut children: BTreeMap<i64, Vec<&Event>> = BTreeMap::new();
     let mut last_activity: Option<&Event> = None;
@@ -526,8 +631,11 @@ pub(super) fn plan(run: &SourceRun, events: &[Event], decodes: Decodes) -> Resul
                 if markers.contains_key(&sequence) {
                     return Err("duplicate_step_sequence");
                 }
-                if kind == "SideEffectRecorded" && external(&payload["result"]) {
+                if kind == "SideEffectRecorded" && holds_external(&payload["result"]) && native_reference(&payload["result"]).is_none() {
                     return Err("external_side_effect_result_not_supported");
+                }
+                if matches!(kind, "MemoUpserted" | "SearchAttributesUpserted") && references(payload).is_none_or(|found| !found.is_empty()) {
+                    return Err("unsupported_visibility_metadata");
                 }
                 markers.insert(sequence, event);
             }
@@ -537,8 +645,9 @@ pub(super) fn plan(run: &SourceRun, events: &[Event], decodes: Decodes) -> Resul
                 }
                 updates.push(event);
             }
-            // Message stream bookkeeping, not a step.
-            "MessageCursorAdvanced" => {}
+            // Message bookkeeping, not a step. A signal's own advance is
+            // copied with its wait.
+            "MessageCursorAdvanced" => cursors.push(event),
             kind if SIGNALS.contains(&kind) => {
                 if started.is_none() {
                     return Err("invalid_step_sequence");
@@ -561,7 +670,7 @@ pub(super) fn plan(run: &SourceRun, events: &[Event], decodes: Decodes) -> Resul
                 timers.entry(sequence).or_default().push(event);
             }
             kind if ACTIVITIES.contains(&kind) => {
-                if payload["execution_mode"] == "local" || payload["local_activity"] == true {
+                if local(payload) && !plain_activity(payload) {
                     return Err("unsupported_local_activity");
                 }
                 let Some(sequence) = step_sequence(payload).filter(|_| started.is_some()) else {
@@ -617,7 +726,7 @@ pub(super) fn plan(run: &SourceRun, events: &[Event], decodes: Decodes) -> Resul
         return Err("activity_sequence_gap");
     }
     let mut reused = Vec::new();
-    let mut service_unqualified = applied_updates || !signal_steps.is_empty() || !children.is_empty();
+    let mut named = BTreeSet::new();
     for sequence in 1..=expected {
         if let Some(event) = markers.get(&sequence) {
             // The task and command are the source run's recording context,
@@ -627,21 +736,23 @@ pub(super) fn plan(run: &SourceRun, events: &[Event], decodes: Decodes) -> Resul
                 fields.remove("task");
                 fields.remove("command");
             }
-            service_unqualified |= matches!(event.kind.as_str(), "MemoUpserted" | "SearchAttributesUpserted");
-            reused.push(Reused { kind: event.kind.clone(), payload, recorded_at: event.recorded_at,
-                history_sequence: event.sequence, scheduled_payload: None });
+            named.extend(native_reference(&payload["result"]));
+            reused.push(Reused::single(&event.kind, payload, event));
             continue;
         }
-        // A completed signal wait or child call is a reused step in Core's
-        // plan. Its events are not copied here: the decision refuses it.
-        let reported = if signal_steps.contains(&sequence) {
-            signal_events.get(&sequence).map(|event| ("SignalApplied", *event))
-        } else {
-            children.get(&sequence).and_then(|events| events.last()).map(|event| ("ChildRunCompleted", *event))
-        };
-        if let Some((kind, event)) = reported {
-            reused.push(Reused { kind: kind.to_owned(), payload: event.payload.clone(), recorded_at: event.recorded_at,
-                history_sequence: event.sequence, scheduled_payload: None });
+        if let Some([wait, receipt, application]) = signal_events.get(&sequence) {
+            let mut whole = vec![*wait, *receipt, *application];
+            // The Server writes the advance directly before the application.
+            // The Go SDK replays a signal wait only with it.
+            whole.extend(cursors.iter().find(|cursor| cursor.sequence + 1 == application.sequence));
+            whole.sort_by_key(|event| event.sequence);
+            reused.push(Reused::whole("SignalApplied", application, lifecycle(&whole)));
+            continue;
+        }
+        if let Some(events) = children.get(&sequence) {
+            let completed = events.last().expect("a completed child step has events");
+            named.extend(native_reference(&completed.payload["result"]));
+            reused.push(Reused::whole("ChildRunCompleted", completed, lifecycle(events)));
             continue;
         }
         if let Some(events) = timers.get(&sequence) {
@@ -661,17 +772,23 @@ pub(super) fn plan(run: &SourceRun, events: &[Event], decodes: Decodes) -> Resul
                 }
             }
             reused.push(Reused { kind: "TimerFired".to_owned(), payload: fired_payload, recorded_at: fired.recorded_at,
-                history_sequence: fired.sequence, scheduled_payload: Some(scheduled_payload) });
+                history_sequence: fired.sequence, scheduled_payload: Some(scheduled_payload), lifecycle: Vec::new() });
             continue;
         }
         let Some(events) = activities.get(&sequence) else {
             return Err("activity_sequence_gap");
         };
-        if !valid_retry_history(events) {
+        // The Server writes a local activity's attempts itself, in one task.
+        let step_is_local = events.iter().any(|event| local(&event.payload));
+        if step_is_local && !events.iter().all(|event| local(&event.payload)) {
+            return Err("unsupported_local_activity");
+        }
+        if !step_is_local && !valid_retry_history(events) {
             return Err("invalid_activity_retry_history");
         }
         let mut activity_type: Option<&str> = None;
         let mut completion: Option<&Event> = None;
+        let mut failed: Option<&Event> = None;
         let mut failures = 0;
         for event in events {
             let Some(recorded) = nonempty(&event.payload["activity_type"]) else {
@@ -687,14 +804,35 @@ pub(super) fn plan(run: &SourceRun, events: &[Event], decodes: Decodes) -> Resul
                 }
                 completion = Some(event);
             }
-            if event.kind == "ActivityFailed" {
+            if FAILURES.contains(&event.kind.as_str()) {
                 failures += 1;
+                failed = Some(event);
             }
         }
         if sequence == boundary {
             if completion.is_some() || failures != 1 {
                 return Err("invalid_failed_step");
             }
+            // An SDK authors a group's members together. A new run with some
+            // of them copied and this one missing would wait for it forever.
+            if events.iter().any(|event| grouped(&event.payload)) {
+                return Err("unsupported_parallel_group");
+            }
+            continue;
+        }
+        let whole = events.first().is_some_and(|event| event.kind == "ActivityScheduled")
+            && events.iter().all(|event| plain_activity(&event.payload));
+        let terminal = events.last().expect("an activity step has events");
+        // Workflow code caught this failure and went on, so the new run
+        // needs the failure as recorded, not another attempt.
+        if let Some(failed) = failed.filter(|_| completion.is_none() && failures == 1 && whole) {
+            if terminal.kind != failed.kind {
+                return Err("incomplete_activity_prefix");
+            }
+            if events.iter().any(|event| references(&event.payload).is_none_or(|found| !found.is_empty())) {
+                return Err("external_activity_payload_not_supported");
+            }
+            reused.push(Reused::whole(&failed.kind, failed, lifecycle(events)));
             continue;
         }
         let Some(completion) = completion.filter(|_| failures == 0) else {
@@ -704,19 +842,35 @@ pub(super) fn plan(run: &SourceRun, events: &[Event], decodes: Decodes) -> Resul
         let (Some(result), Some(codec)) = (payload.get("result"), payload["payload_codec"].as_str()) else {
             return Err("missing_activity_result");
         };
-        if external(result) {
-            return Err("external_activity_result_not_supported");
+        let reference = native_reference(result);
+        if reference.is_none() {
+            if holds_external(result) {
+                return Err("external_activity_result_not_supported");
+            }
+            let Some(blob) = inline_blob(result) else {
+                return Err("missing_activity_result");
+            };
+            if !decodes(codec, blob) {
+                return Err("unavailable_activity_result");
+            }
         }
-        let Some(blob) = inline_blob(result) else {
-            return Err("missing_activity_result");
-        };
-        if !decodes(codec, blob) {
-            return Err("unavailable_activity_result");
+        if step_is_local {
+            if !whole || terminal.kind != "ActivityCompleted" {
+                return Err("unsupported_local_activity");
+            }
+            // Retention finds the result's reference in the copied events,
+            // and no other.
+            if events.iter().any(|event| references(&event.payload).is_none_or(|found| found.iter().any(|id| Some(id) != reference.as_ref()))) {
+                return Err("external_activity_payload_not_supported");
+            }
+            named.extend(reference);
+            reused.push(Reused::whole("ActivityCompleted", completion, lifecycle(events)));
+            continue;
         }
-        reused.push(Reused { kind: "ActivityCompleted".to_owned(), payload: payload.clone(), recorded_at: completion.recorded_at,
-            history_sequence: completion.sequence, scheduled_payload: None });
+        named.extend(reference);
+        reused.push(Reused::single("ActivityCompleted", payload.clone(), completion));
     }
-    if failed_activity && last_activity.is_none_or(|event| event.kind != "ActivityFailed" || event.payload["sequence"].as_i64() != Some(boundary)) {
+    if failed_activity && last_activity.is_none_or(|event| !FAILURES.contains(&event.kind.as_str()) || event.payload["sequence"].as_i64() != Some(boundary)) {
         return Err("unrecorded_failure_boundary");
     }
     let resume_history_sequence = if failed_activity {
@@ -725,7 +879,8 @@ pub(super) fn plan(run: &SourceRun, events: &[Event], decodes: Decodes) -> Resul
     } else {
         Some(failure.sequence)
     };
-    Ok(Plan { resume: boundary, resume_history_sequence, failed_step_kind: failed_step_kind.to_owned(), reused, service_unqualified })
+    Ok(Plan { resume: boundary, resume_history_sequence, failed_step_kind: failed_step_kind.to_owned(), reused,
+        service_unqualified: applied_updates, references: named })
 }
 
 #[cfg(test)]
@@ -936,9 +1091,7 @@ mod tests {
             assert_eq!(kinds, expected_kinds, "{id}");
             let completed = accepted.reused.iter().filter(|step| step.kind == "ActivityCompleted").count();
             assert_eq!(completed as u64, expected["completed_count"].as_u64().unwrap(), "{id}");
-            // A reused child call is valid in Core's plan, and not yet
-            // replayable by a service worker.
-            assert_eq!(accepted.service_unqualified, kinds.contains(&"ChildRunCompleted"), "{id}");
+            assert!(!accepted.service_unqualified, "{id}");
             for case in scenario["refusals"].as_array().unwrap() {
                 let mut source_history = scenario["source_history"].clone();
                 let index = case["event_index"].as_u64().unwrap() as usize;
@@ -971,11 +1124,9 @@ mod tests {
     }
 
     // Server #980 parity: the steps Core 2.33.0 reused into a successor are
-    // reusable again from it, with Core's provenance rules. Signal waits and
-    // child calls are recognised as completed steps and reported as not yet
-    // replayable by a service worker; markers, activities and timers are reused.
+    // reusable again from it, with Core's provenance rules.
     #[test]
-    fn core_2_33_successor_steps_are_reused_or_reported_like_core() {
+    fn core_2_33_successor_steps_are_reused_again() {
         let corpus = corpus();
         for fixture in corpus["successor_histories"].as_array().unwrap() {
             let id = fixture["id"].as_str().unwrap();
@@ -988,11 +1139,11 @@ mod tests {
             let kinds: Vec<&str> = accepted.reused.iter().map(|step| step.kind.as_str()).collect();
             match id {
                 "redrive-reused-signal-wait-clock" => {
-                    assert!(accepted.service_unqualified, "{id}");
+                    assert!(!accepted.service_unqualified, "{id}");
                     assert_eq!(kinds, ["SignalApplied"], "{id}");
                 }
                 "redrive-reused-child-workflow" => {
-                    assert!(accepted.service_unqualified, "{id}");
+                    assert!(!accepted.service_unqualified, "{id}");
                     assert_eq!(kinds, ["ChildRunCompleted"], "{id}");
                 }
                 "redrive-reused-markers-clock" => assert_eq!(kinds, ["SideEffectRecorded", "VersionMarkerRecorded"], "{id}"),
@@ -1027,6 +1178,64 @@ mod tests {
                 undecodable[3].payload["output"] = json!("not avro");
                 assert_eq!(plan(&run, &undecodable, &avro).err(), Some("unavailable_child_result"));
             }
+        }
+    }
+
+    fn activity_step(kinds: &[&str], sequence: i64, extra: Value) -> Vec<Event> {
+        kinds.iter().map(|kind| {
+            let mut payload = json!({"sequence":sequence,"activity_type":"a","activity_execution_id":format!("e{sequence}")});
+            if *kind == "ActivityCompleted" {
+                payload["result"] = json!({"codec":"avro","blob":"x"});
+                payload["payload_codec"] = json!("avro");
+            }
+            for (key, value) in extra.as_object().unwrap() {
+                payload[key] = value.clone();
+            }
+            event(kind, payload)
+        }).collect()
+    }
+
+    // Server #2012: which records of an activity step a redrive copies whole,
+    // and the reason for each it refuses.
+    #[test]
+    fn plan_copies_whole_activity_records_or_names_what_stops_it() {
+        const RUN: [&str; 3] = ["ActivityScheduled", "ActivityStarted", "ActivityCompleted"];
+        const FAILED: [&str; 3] = ["ActivityScheduled", "ActivityStarted", "ActivityFailed"];
+        const TIMED_OUT: [&str; 3] = ["ActivityScheduled", "ActivityStarted", "ActivityTimedOut"];
+        let planned = |first: Vec<Event>, last: Vec<Event>| {
+            let mut history = vec![event("WorkflowStarted", json!({}))];
+            history.extend(first);
+            history.extend(last);
+            history.push(event("WorkflowFailed", json!({"failed_step_sequence":2,"failed_step_kind":"activity"})));
+            for (sequence, event) in (1..).zip(&mut history) {
+                event.sequence = sequence;
+            }
+            plan_of("failed", &history).map(|(resume, reused)| {
+                assert_eq!(resume, 2);
+                (reused[0].kind.clone(), reused[0].lifecycle.len())
+            })
+        };
+        let failing = || activity_step(&FAILED, 2, json!({}));
+        let local = json!({"execution_mode":"local"});
+        let group = json!({"parallel_group_id":"g","parallel_group_path":[{"parallel_group_id":"g"}]});
+        let stored = json!({"arguments":{"codec":"avro","external_storage":{"uri":"s3://x"}}});
+        for (first, last, expected) in [
+            (activity_step(&RUN, 1, json!({})), failing(), Ok(("ActivityCompleted", 0))),
+            (activity_step(&RUN, 1, json!({})), activity_step(&TIMED_OUT, 2, json!({})), Ok(("ActivityCompleted", 0))),
+            (activity_step(&FAILED, 1, json!({})), failing(), Ok(("ActivityFailed", 3))),
+            (activity_step(&TIMED_OUT, 1, json!({})), failing(), Ok(("ActivityTimedOut", 3))),
+            (activity_step(&RUN, 1, local.clone()), failing(), Ok(("ActivityCompleted", 3))),
+            (activity_step(&RUN, 1, group.clone()), failing(), Ok(("ActivityCompleted", 0))),
+            // A group member's caught failure decides what its group returns.
+            (activity_step(&FAILED, 1, group.clone()), failing(), Err("incomplete_activity_prefix")),
+            (activity_step(&RUN, 1, json!({"execution_mode":"local","cancellation_scope_id":"s"})), failing(), Err("unsupported_local_activity")),
+            (activity_step(&RUN[1..], 1, local.clone()), failing(), Err("unsupported_local_activity")),
+            (activity_step(&FAILED, 1, stored.clone()), failing(), Err("external_activity_payload_not_supported")),
+            (activity_step(&RUN, 1, json!({"execution_mode":"local","arguments":stored["arguments"]})), failing(), Err("external_activity_payload_not_supported")),
+            (activity_step(&RUN[..2], 1, json!({})), failing(), Err("incomplete_activity_prefix")),
+            (activity_step(&RUN, 1, json!({})), activity_step(&FAILED, 2, group), Err("unsupported_parallel_group")),
+        ] {
+            assert_eq!(planned(first.clone(), last), expected.map(|(kind, events): (&str, usize)| (kind.to_owned(), events)), "{first:?}");
         }
     }
 
