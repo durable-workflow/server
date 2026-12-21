@@ -1,7 +1,8 @@
 # SQLx PostgreSQL driver patch
 
 This directory contains the official `sqlx-postgres` 0.9.0 crate with one
-backported driver correction, one native tagging patch and two reply bounds. Its published
+backported driver correction, one native tagging patch, two reply bounds and a
+row copy with one value replaced. Its published
 archive has SHA-256
 `87a2bdd6e83f6b3ea525ca9fee568030508b58355a43d0b2c1674d5f79dcd65e` (the
 `Cargo.lock` checksum it replaces) and VCS commit
@@ -120,3 +121,31 @@ hold every reply and require the statement, and the return to the pool, to
 end within a shortened bound and the connection to be replaced. Remove this
 change only when a reviewed published driver lets a caller bound each read,
 or when the server bounds silent peers another way.
+
+## A row can be copied with one value replaced
+
+Native Server's per-transaction run snapshot keeps a run row it read and
+serves it again inside the same transaction (Server #1683). Three writes the
+transaction makes to that row are fully determined by the values they store:
+the history counter, `status='waiting'` and the sticky owner and expiry.
+Without a way to apply them to the cached row, every later read of the run
+in that transaction went back to the server.
+
+`PgRow::with_value` (`src/row.rs`, exported with `PgRowValue` from
+`src/lib.rs`) returns a copy of a binary-format row, as prepared statements
+return, with one column's value replaced. The value is encoded as the server
+encodes that column type in a binary data row: a big-endian `int2`, `int4`
+or `int8`, range-checked; `text`, `varchar` or `name` bytes; or a
+`timestamp`/`timestamptz` as microseconds since 2000-01-01. NULL clears the
+value. The copy appends the new bytes to a copy of the row's storage and
+keeps the statement metadata. A text-format row, an unknown column, or a
+value the column type cannot hold is an error, and the original row is
+unchanged. Nothing else in the driver calls it.
+
+The run snapshot's debug check reads the row again after every patched hit
+and compares each decoded column with the copy.
+`runtime::postgres::tests::qualification_continuation_v2_transition_state`
+and `qualification_v2_step_statements` patch the counter, status and sticky
+columns and require the copy to decode as the server's own row. Remove this
+change only when a reviewed published driver offers an equivalent, or when
+the server no longer patches cached rows.

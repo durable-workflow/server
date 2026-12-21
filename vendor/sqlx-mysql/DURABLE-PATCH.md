@@ -1,6 +1,6 @@
 # SQLx MySQL driver patches
 
-This directory contains the official `sqlx-mysql` 0.9.0 crate with six scoped
+This directory contains the official `sqlx-mysql` 0.9.0 crate with seven scoped
 patches. Its published archive has
 SHA-256
 `90b8020fe17c5f2c245bfa2505d7ef59c5604839527c740266ad2214acebea27` and VCS
@@ -60,7 +60,7 @@ chunks a proxy receives from the client:
 All upstream source is retained. The source-code changes are in
 `src/connection/mod.rs`, `src/connection/stream.rs`, `src/connection/tls.rs`,
 `src/connection/establish.rs`, `src/connection/executor.rs`,
-`src/options/connect.rs` and `src/lib.rs`.
+`src/options/connect.rs`, `src/row.rs` and `src/lib.rs`.
 The packaged license-reference files are replaced with the full MIT and
 Apache license texts from the same upstream commit. This file records the
 patch; no upstream release is represented as containing it.
@@ -212,3 +212,34 @@ hold every reply and require the statement, and the return to the pool, to
 end within a shortened bound and the connection to be replaced. Remove this
 change only when a reviewed published driver lets a caller bound each read,
 or when the server bounds silent peers another way.
+
+## A row can be copied with one value replaced
+
+Native Server's per-transaction run snapshot keeps a run row it read and
+serves it again inside the same transaction (Server #1683). Three writes the
+transaction makes to that row are fully determined by the values they store:
+the history counter, `status='waiting'` and the sticky owner and expiry.
+Without a way to apply them to the cached row, every later read of the run
+in that transaction went back to the server, about three times per activity
+step.
+
+`MySqlRow::with_value` (`src/row.rs`, exported with `MySqlRowValue` from
+`src/lib.rs`) returns a copy of a binary-format row, as prepared statements
+return, with one column's value replaced. The value is encoded as the server
+encodes that column type in a binary result row: a little-endian integer of
+the column's width, range-checked for its signedness; string bytes without
+their length prefix; or a `DATETIME`/`TIMESTAMP` with its leading length
+byte, in the shortest form the server sends. NULL clears the value. The copy
+appends the new bytes to a copy of the row's storage and keeps the column
+metadata. A text-format row, an unknown column, or a value the column type
+cannot hold is an error, and the original row is unchanged. Nothing else in
+the driver calls it.
+
+The run snapshot's debug check reads the row again after every patched hit
+and compares each decoded column with the copy.
+`runtime::mysql::tests::qualification_continuation_v2_transition_state` and
+`qualification_v2_step_statements` patch the counter, status and sticky
+columns (with sub-second and NULL times) and require the copy to decode as
+the server's own row. Remove this change only when a reviewed published
+driver offers an equivalent, or when the server no longer patches cached
+rows.

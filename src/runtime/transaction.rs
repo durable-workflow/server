@@ -257,9 +257,11 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
         }
     }
 
-    /// The allocator's newest sequence for `run_id` in this transaction.
+    /// The allocator's newest sequence for `run_id` in this transaction,
+    /// which is also the run's stored counter (Server #1683).
     pub(super) fn remember_history_sequence(&mut self, run_id: &str, sequence: i64) {
         self.history_sequences.insert(run_id.to_owned(), sequence);
+        self.snapshot.run_history_advanced(run_id, sequence);
     }
 
     pub(super) fn summary_changed(&mut self, run_id: &str) {

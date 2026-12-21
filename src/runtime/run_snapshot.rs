@@ -15,13 +15,23 @@
 //!   as a read snapshot, never caches.
 //! - **Invalidated by every write.** [`Store::query`](super::store::Store)
 //!   observes every statement template. One that writes a cached table drops
-//!   every entry of every transaction, so a write site cannot be forgotten.
-//!   `run_snapshot_tests` checks that no write to these tables bypasses it.
-//! - **Known writes patch instead.** The history sequence allocator: a run's
-//!   `last_history_sequence` comes from `Transaction::history_sequences`, and
-//!   a cached row whose counter differs is never served whole. And
-//!   [`RUN_WAITING_SQL`], whose status is patched into the entry, so a cached
-//!   row whose status differs is never served whole either.
+//!   every entry that table answers for, in every transaction, so a write
+//!   site cannot be forgotten. Run rows depend on `workflow_runs`,
+//!   registrations on the registration and incarnation tables, and
+//!   activation probes on the activation table. `run_snapshot_tests` checks
+//!   that no write to these tables bypasses it.
+//! - **Known writes patch instead.** The new state of these writes is fully
+//!   determined by what they write, so the entry is patched in place:
+//!   - the history sequence allocator sets `last_history_sequence`, which
+//!     also comes from `Transaction::history_sequences`;
+//!   - [`RUN_WAITING_SQL`] sets `status`;
+//!   - [`RUN_STICKY_SQL`] sets `sticky_worker_id` and `sticky_until`.
+//!
+//!   Where the backend patches rows ([`Backend::PATCHES_ROWS`]: MySQL,
+//!   MariaDB and PostgreSQL), the cached row is replaced by a copy holding
+//!   the written values and is still served whole. On SQLite a cached row
+//!   whose counter or status differs is never served whole, and a sticky
+//!   write drops the run's entry.
 //! - **Savepoints.** A continuation savepoint restores the snapshot with the
 //!   transaction's other caches; a rolled-back poll claim clears it.
 //! - **Checked.** In debug and test builds every hit also performs the real
@@ -43,6 +53,17 @@ pub(super) const RUN_ROW_SQL: &str = "SELECT * FROM workflow_runs WHERE id=$1";
 /// The one status write whose result is patched into the snapshot. It is
 /// executed only by [`Store::mark_run_waiting`].
 pub(super) const RUN_WAITING_SQL: &str = "UPDATE workflow_runs SET status='waiting' WHERE id=$1";
+/// The sticky affinity write, patched into the snapshot. It is executed only
+/// by [`Store::record_run_sticky`].
+pub(super) const RUN_STICKY_SQL: &str = "UPDATE workflow_runs SET sticky_worker_id=$1,sticky_until=$2 WHERE id=$3";
+
+/// A value a known write stores, for [`Backend::patch_column`].
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ColumnValue<'a> {
+    Integer(i64),
+    Text(Option<&'a str>),
+    Time(Option<chrono::DateTime<chrono::Utc>>),
+}
 /// `lease_credentials`' current incarnation token, which the registration
 /// snapshot's `incarnation_token` column answers for an existing registration.
 pub(super) const CURRENT_TOKEN_SQL: &str = "SELECT token FROM dw_worker_registration_incarnations WHERE namespace=$1 AND worker_id=$2 AND status='active' ORDER BY created_at DESC LIMIT 1";
@@ -57,11 +78,21 @@ pub(super) const CACHED_TABLES: [&str; 4] = [
     "dw_sdk_behavior_flag_activations",
 ];
 
-/// How many statements that write a cached table have been prepared by this
-/// process. A transaction's entries are valid only at the count they were
-/// read at. Another transaction's writes only cost extra reads: they cannot
-/// reach this transaction's rows while it holds the transition lock.
-static WRITES: AtomicU64 = AtomicU64::new(0);
+/// The kinds of entry, each invalidated by writes to its own tables.
+const RUNS: usize = 0;
+const REGISTRATIONS: usize = 1;
+const ACTIVATIONS: usize = 2;
+const KINDS: usize = 3;
+
+/// The entry kind each of [`CACHED_TABLES`] answers for: a registration row
+/// carries its active incarnation token.
+const TABLE_KINDS: [usize; 4] = [RUNS, REGISTRATIONS, REGISTRATIONS, ACTIVATIONS];
+
+/// How many statements that write each kind's tables have been prepared by
+/// this process. A transaction's entries are valid only at the count they
+/// were read at. Another transaction's writes only cost extra reads: they
+/// cannot reach this transaction's rows while it holds the transition lock.
+static WRITES: [AtomicU64; KINDS] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
 /// `DW_TRANSITION_RUN_SNAPSHOT`: on unless set to `0` or `false`.
 pub(super) fn configured() -> bool {
@@ -76,12 +107,16 @@ pub(super) fn configured() -> bool {
 
 /// Every statement template [`Store::query`](super::store::Store) prepares.
 pub(super) fn observe<DB: Backend>(sql: &str) {
-    if writes_cached_table::<DB>(sql) {
-        #[cfg(test)]
-        if test_epoch::bump() {
-            return;
+    let kinds = written_kinds::<DB>(sql);
+    for (kind, written) in kinds.into_iter().enumerate() {
+        if !written {
+            continue;
         }
-        WRITES.fetch_add(1, Ordering::SeqCst);
+        #[cfg(test)]
+        if test_epoch::bump(kind) {
+            continue;
+        }
+        WRITES[kind].fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -93,19 +128,26 @@ pub(super) fn observe<DB: Backend>(sql: &str) {
 #[cfg(test)]
 mod test_epoch {
     use std::cell::Cell;
-    thread_local!(static WRITES: Cell<u64> = const { Cell::new(0) });
+    thread_local!(static WRITES: Cell<[u64; super::KINDS]> = const { Cell::new([0; super::KINDS]) });
 
     fn scoped() -> bool {
         tokio::runtime::Handle::try_current()
             .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread)
     }
 
-    pub(super) fn bump() -> bool {
-        scoped() && { WRITES.with(|writes| writes.set(writes.get() + 1)); true }
+    pub(super) fn bump(kind: usize) -> bool {
+        scoped() && {
+            WRITES.with(|writes| {
+                let mut counts = writes.get();
+                counts[kind] += 1;
+                writes.set(counts);
+            });
+            true
+        }
     }
 
-    pub(super) fn get() -> Option<u64> {
-        scoped().then(|| WRITES.with(Cell::get))
+    pub(super) fn get(kind: usize) -> Option<u64> {
+        scoped().then(|| WRITES.with(Cell::get)[kind])
     }
 }
 
@@ -122,45 +164,59 @@ mod test_epoch {
 /// A write to another table that only reads a cached one in a subquery, such
 /// as `INSERT INTO … SELECT … FROM workflow_runs`, does not.
 pub(super) fn writes_cached_table<DB: Backend>(sql: &str) -> bool {
-    if sql == DB::HISTORY_ADVANCE_SQL || sql == DB::HISTORY_BATCH_ADVANCE_SQL || sql == RUN_WAITING_SQL {
-        return false;
+    written_kinds::<DB>(sql).contains(&true)
+}
+
+/// Which entry kinds a statement may change, by the rules of
+/// [`writes_cached_table`] applied to each cached table it names.
+pub(super) fn written_kinds<DB: Backend>(sql: &str) -> [bool; KINDS] {
+    let mut kinds = [false; KINDS];
+    if sql == DB::HISTORY_ADVANCE_SQL || sql == DB::HISTORY_BATCH_ADVANCE_SQL || sql == RUN_WAITING_SQL || sql == RUN_STICKY_SQL {
+        return kinds;
     }
     let words: Vec<String> = sql
         .split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
         .filter(|word| !word.is_empty())
         .map(str::to_ascii_lowercase)
         .collect();
-    let cached = |word: &str| CACHED_TABLES.contains(&word);
-    if !words.iter().any(|word| cached(word)) {
-        return false;
+    let cached = |word: &str| CACHED_TABLES.iter().position(|table| *table == word).map(|table| TABLE_KINDS[table]);
+    if !words.iter().any(|word| cached(word).is_some()) {
+        return kinds;
     }
+    let mut mark = |word: &str| {
+        if let Some(kind) = cached(word) {
+            kinds[kind] = true;
+        }
+    };
     match words.first().map(String::as_str) {
-        Some("select") => return false,
-        Some("update") => {
-            let head = words.iter().take_while(|word| *word != "set");
-            if head.into_iter().any(|word| cached(word)) {
-                return true;
-            }
-        }
-        Some("delete") => {
-            let head = words.iter().take_while(|word| *word != "where");
-            if head.into_iter().any(|word| cached(word)) {
-                return true;
-            }
-        }
+        Some("select") => return kinds,
+        Some("update") => words.iter().take_while(|word| *word != "set").for_each(|word| mark(word)),
+        Some("delete") => words.iter().take_while(|word| *word != "where").for_each(|word| mark(word)),
         Some("insert" | "replace" | "with") => {}
-        _ => return true,
+        _ => {
+            words.iter().for_each(|word| mark(word));
+            return kinds;
+        }
     }
-    words.windows(2).any(|pair| matches!(pair[0].as_str(), "update" | "into") && cached(&pair[1]))
-        || words.windows(3).any(|triple| triple[0] == "delete" && triple[1] == "from" && cached(&triple[2]))
+    for pair in words.windows(2) {
+        if matches!(pair[0].as_str(), "update" | "into") {
+            mark(&pair[1]);
+        }
+    }
+    for triple in words.windows(3) {
+        if triple[0] == "delete" && triple[1] == "from" {
+            mark(&triple[2]);
+        }
+    }
+    kinds
 }
 
-fn writes() -> u64 {
+fn writes(kind: usize) -> u64 {
     #[cfg(test)]
-    if let Some(writes) = test_epoch::get() {
+    if let Some(writes) = test_epoch::get(kind) {
         return writes;
     }
-    WRITES.load(Ordering::SeqCst)
+    WRITES[kind].load(Ordering::SeqCst)
 }
 
 struct RunEntry<R> {
@@ -178,8 +234,8 @@ impl<R> Clone for RunEntry<R> {
 /// One transaction's snapshot.
 pub(super) struct Snapshot<DB: Backend> {
     enabled: bool,
-    /// The write count every entry was read at.
-    seen: u64,
+    /// The write count of each kind that its entries were read at.
+    seen: [u64; KINDS],
     runs: BTreeMap<String, RunEntry<DB::Row>>,
     /// `FENCE_REGISTRATION`'s answer by namespace and worker.
     registrations: BTreeMap<(String, String), Option<Arc<DB::Row>>>,
@@ -203,7 +259,7 @@ impl<DB: Backend> Clone for Snapshot<DB> {
 
 impl<DB: Backend> Snapshot<DB> {
     pub(super) fn new(enabled: bool) -> Self {
-        Self { enabled, seen: writes(), runs: BTreeMap::new(), registrations: BTreeMap::new(), activation_free: BTreeSet::new() }
+        Self { enabled, seen: std::array::from_fn(writes), runs: BTreeMap::new(), registrations: BTreeMap::new(), activation_free: BTreeSet::new() }
     }
 
     pub(super) fn enabled(&self) -> bool {
@@ -211,76 +267,127 @@ impl<DB: Backend> Snapshot<DB> {
     }
 
     pub(super) fn clear(&mut self) {
-        self.runs.clear();
-        self.registrations.clear();
-        self.activation_free.clear();
+        for kind in 0..KINDS {
+            self.clear_kind(kind);
+        }
     }
 
-    /// Drop every entry once any cached table was written since they were
-    /// read. Whether the snapshot may answer at all.
-    fn current(&mut self) -> bool {
+    fn clear_kind(&mut self, kind: usize) {
+        match kind {
+            RUNS => self.runs.clear(),
+            REGISTRATIONS => self.registrations.clear(),
+            _ => self.activation_free.clear(),
+        }
+    }
+
+    /// Drop a kind's entries once any of its tables was written since they
+    /// were read. Whether the snapshot may answer for that kind at all.
+    fn current(&mut self, kind: usize) -> bool {
         if !self.enabled {
             return false;
         }
-        let now = writes();
-        if now != self.seen {
-            self.clear();
-            self.seen = now;
+        let now = writes(kind);
+        if now != self.seen[kind] {
+            self.clear_kind(kind);
+            self.seen[kind] = now;
         }
         true
     }
 
-    /// Whether an answer read when the write count was `before` may be kept.
-    fn admit(&mut self, before: u64) -> bool {
-        if !self.enabled || writes() != before {
+    /// Whether an answer of `kind` read when its write count was `before`
+    /// may be kept.
+    fn admit(&mut self, kind: usize, before: u64) -> bool {
+        if !self.enabled || writes(kind) != before {
             return false;
         }
-        if self.seen != before {
-            self.clear();
-            self.seen = before;
+        if self.seen[kind] != before {
+            self.clear_kind(kind);
+            self.seen[kind] = before;
         }
         true
     }
 
     fn run(&mut self, run_id: &str) -> Option<RunEntry<DB::Row>> {
-        if !self.current() {
+        if !self.current(RUNS) {
             return None;
         }
         self.runs.get(run_id).cloned()
     }
 
     fn seed_run(&mut self, run_id: &str, row: Arc<DB::Row>, before: u64) {
-        if self.admit(before) {
+        if self.admit(RUNS, before) {
             self.runs.insert(run_id.to_owned(), RunEntry { row, status: None });
+        }
+    }
+
+    /// The cached row of `run_id` with `column` holding `value`, where the
+    /// backend patches rows. `false` when it cannot.
+    fn patch_run(&mut self, run_id: &str, column: &str, value: ColumnValue<'_>) -> bool {
+        let Some(entry) = self.runs.get_mut(run_id) else {
+            return true;
+        };
+        if !DB::PATCHES_ROWS {
+            return false;
+        }
+        match DB::patch_column(&entry.row, column, value) {
+            Some(row) => {
+                entry.row = Arc::new(row);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The history allocator advanced `run_id`'s counter to `last`. A row
+    /// that cannot be patched is not served whole while the counters differ.
+    pub(super) fn run_history_advanced(&mut self, run_id: &str, last: i64) {
+        if self.current(RUNS) {
+            self.patch_run(run_id, "last_history_sequence", ColumnValue::Integer(last));
         }
     }
 
     /// [`RUN_WAITING_SQL`] ran for `run_id`.
     fn run_waiting(&mut self, run_id: &str) -> Result<()> {
-        if !self.current() {
+        if !self.current(RUNS) {
             return Ok(());
         }
-        if let Some(entry) = self.runs.get_mut(run_id) {
-            entry.status = (DB::string(&entry.row, "status")? != "waiting").then_some("waiting");
+        if let Some(entry) = self.runs.get(run_id) {
+            let stale = entry.status.is_none() && DB::string(&entry.row, "status")? != "waiting";
+            if stale && !self.patch_run(run_id, "status", ColumnValue::Text(Some("waiting"))) {
+                if let Some(entry) = self.runs.get_mut(run_id) {
+                    entry.status = Some("waiting");
+                }
+            }
         }
         Ok(())
     }
 
+    /// [`RUN_STICKY_SQL`] ran for `run_id`. A row that cannot be patched is
+    /// dropped.
+    fn run_sticky(&mut self, run_id: &str, owner: Option<&str>, until: Option<chrono::DateTime<chrono::Utc>>) {
+        if self.current(RUNS)
+            && !(self.patch_run(run_id, "sticky_worker_id", ColumnValue::Text(owner))
+                && self.patch_run(run_id, "sticky_until", ColumnValue::Time(until)))
+        {
+            self.runs.remove(run_id);
+        }
+    }
+
     fn registration(&mut self, key: &(String, String)) -> Option<Option<Arc<DB::Row>>> {
-        if !self.current() {
+        if !self.current(REGISTRATIONS) {
             return None;
         }
         self.registrations.get(key).cloned()
     }
 
     fn seed_registration(&mut self, key: (String, String), row: Option<Arc<DB::Row>>, before: u64) {
-        if self.admit(before) {
+        if self.admit(REGISTRATIONS, before) {
             self.registrations.insert(key, row);
         }
     }
 
     fn knows_activation_free(&mut self, run_id: &str) -> bool {
-        self.current() && self.activation_free.contains(run_id)
+        self.current(ACTIVATIONS) && self.activation_free.contains(run_id)
     }
 }
 
@@ -333,7 +440,7 @@ store_methods! {
         if let Some(row) = Self::cached_run_row(tx, run_id).await? {
             return Ok(row);
         }
-        let before = writes();
+        let before = writes(RUNS);
         let row = Arc::new(Self::query(RUN_ROW_SQL).bind(run_id).fetch_one(&mut **tx).await?);
         tx.snapshot.seed_run(run_id, row.clone(), before);
         Ok(row)
@@ -344,7 +451,7 @@ store_methods! {
         if let Some(row) = Self::cached_run_row(tx, run_id).await? {
             return Ok(Some(row));
         }
-        let before = writes();
+        let before = writes(RUNS);
         let Some(row) = Self::query(RUN_ROW_SQL).bind(run_id).fetch_optional(&mut **tx).await? else {
             return Ok(None);
         };
@@ -438,6 +545,16 @@ store_methods! {
         tx.snapshot.run_waiting(run_id)
     }
 
+    /// [`RUN_STICKY_SQL`]: the run keeps `owner`'s affinity until `until`,
+    /// or none. Patched into the snapshot.
+    pub(super) async fn record_run_sticky(
+        tx: &mut Transaction<'_, DB>, run_id: &str, owner: Option<&str>, until: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<()> {
+        Self::query(RUN_STICKY_SQL).bind(owner).bind(DB::optional_time(until)).bind(run_id).execute(&mut **tx).await?;
+        tx.snapshot.run_sticky(run_id, owner, until);
+        Ok(())
+    }
+
     /// `FENCE_REGISTRATION`, every registration column and the active
     /// incarnation token, from the snapshot after the first read.
     pub(super) async fn registration_row(
@@ -452,7 +569,7 @@ store_methods! {
             }
             return Ok(row);
         }
-        let before = writes();
+        let before = writes(REGISTRATIONS);
         let row = Self::query(FENCE_REGISTRATION).bind(namespace).bind(worker_id)
             .fetch_optional(&mut **tx).await?.map(Arc::new);
         tx.snapshot.seed_registration(key, row.clone(), before);
@@ -507,9 +624,9 @@ store_methods! {
             Some(remembered) => Some(remembered),
             None => tx.snapshot.run(run_id).and_then(|entry| DB::number(&entry.row, "last_history_sequence").ok()),
         };
-        let before = writes();
+        let before = writes(ACTIVATIONS);
         let found = Self::has_sdk_behavior_activation_through(&mut **tx, run_id, cutoff).await?;
-        if !found && last.is_some_and(|last| cutoff >= last) && tx.snapshot.admit(before) {
+        if !found && last.is_some_and(|last| cutoff >= last) && tx.snapshot.admit(ACTIVATIONS, before) {
             tx.snapshot.activation_free.insert(run_id.to_owned());
         }
         Ok(found)
