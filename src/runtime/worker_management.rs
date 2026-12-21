@@ -111,6 +111,14 @@ const SLOT_OBSERVATIONS_METRIC: &str = "_task_slot_observations";
 // registration-scoped metrics without changing the shared worker table.
 const QUERY_SLOTS_METRIC: &str = "_query_task_slots";
 
+/// The registration's `runtime_detail`, kept the same way (Server #1984).
+const RUNTIME_DETAIL_METRIC: &str = "_runtime_detail";
+
+/// The free text a worker registered beside its runtime name.
+pub(super) fn runtime_detail(metrics: Option<&Value>) -> Option<&str> {
+    metrics?[RUNTIME_DETAIL_METRIC].as_str()
+}
+
 struct QuerySlots {
     capacity: i64,
     available: Option<i64>,
@@ -303,6 +311,7 @@ pub(super) struct Registration {
     slots: [Option<i64>; 3],
     query_slots: Option<QuerySlots>,
     process_metrics: Option<Value>,
+    runtime_detail: Option<String>,
     heartbeat_interval: Option<i64>,
 }
 
@@ -370,6 +379,7 @@ impl Registration {
             slots,
             query_slots,
             process_metrics: process_metrics(body)?.flatten(),
+            runtime_detail: body["runtime_detail"].as_str().map(str::to_owned),
             heartbeat_interval: bounded(body, "heartbeat_interval_seconds", 1, 3600)?,
         })
     }
@@ -531,6 +541,9 @@ where
         if let Some(query_slots) = &registration.query_slots {
             query_slots.store(&mut metrics);
         }
+        if let Some(detail) = &registration.runtime_detail {
+            metrics[RUNTIME_DETAIL_METRIC] = json!(detail);
+        }
         Self::query("UPDATE workflow_worker_registrations SET workflow_definition_fingerprints=$1,max_concurrent_workflow_tasks=$2,max_concurrent_activity_tasks=$3,max_concurrent_worker_sessions=$4,process_metrics=$5 WHERE worker_id=$6 AND namespace=$7")
             .bind(DB::document(fingerprints)).bind(workflow).bind(activity).bind(sessions)
             .bind(DB::optional_document(&metrics))
@@ -655,6 +668,7 @@ where
         let previous_metrics = DB::optional_document_row(&worker, "process_metrics").ok().flatten();
         let mut query_slots = previous_metrics.as_ref().and_then(QuerySlots::stored);
         update_query_slots(&body, query_slots.as_mut())?;
+        let detail = runtime_detail(previous_metrics.as_ref()).map(str::to_owned);
         let mut observations = previous_metrics.as_ref()
             .and_then(|metrics| metrics[SLOT_OBSERVATIONS_METRIC].as_object()).cloned().unwrap_or_default();
         // Each slot count: whether this heartbeat reports it, and its value.
@@ -673,6 +687,9 @@ where
         store_slot_observations(&mut metrics, observations);
         if let Some(query_slots) = query_slots {
             query_slots.store(&mut metrics);
+        }
+        if let Some(detail) = detail {
+            metrics[RUNTIME_DETAIL_METRIC] = json!(detail);
         }
         // Server #1683 (G): one statement under the writer lock, not up to six.
         let mut update = Self::query(HEARTBEAT_SQL)
@@ -730,15 +747,18 @@ where
         ];
         let mut metrics = DB::optional_document_row(row, "process_metrics")?.filter(|value| !value.is_null());
         let query_slots = metrics.as_ref().and_then(QuerySlots::stored);
+        let detail = runtime_detail(metrics.as_ref()).map(str::to_owned);
         if let Some(metrics) = metrics.as_mut().and_then(Value::as_object_mut) {
             metrics.remove(SLOT_OBSERVATIONS_METRIC);
             metrics.remove(QUERY_SLOTS_METRIC);
+            metrics.remove(RUNTIME_DETAIL_METRIC);
         }
         let mut summary = json!({
             "worker_id": DB::string(row, "worker_id")?,
             "namespace": DB::string(row, "namespace")?,
             "task_queue": DB::string(row, "task_queue")?,
             "runtime": DB::string(row, "runtime")?,
+            "runtime_detail": detail,
             "sdk_version": DB::optional_string(row, "sdk_version")?,
             "build_id": DB::optional_string(row, "build_id")?,
             "supported_workflow_types": document("supported_workflow_types")?,

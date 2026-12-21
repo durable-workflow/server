@@ -240,7 +240,10 @@ function typeList(value: Json | undefined): string {
               <tr v-for="worker in workers.data.value?.workers ?? []" :key="worker.worker_id">
                 <th scope="row" class="mono">{{ worker.worker_id }}</th>
                 <td class="mono">{{ worker.task_queue }}</td>
-                <td>{{ worker.runtime }} {{ worker.sdk_version ?? '' }}</td>
+                <td>
+                  {{ worker.runtime }} {{ worker.sdk_version ?? '' }}
+                  <div v-if="worker.runtime_detail" class="muted small">{{ worker.runtime_detail }}</div>
+                </td>
                 <td class="mono">{{ worker.build_id ?? '–' }}</td>
                 <td><StatusBadge :status="worker.status" /></td>
                 <td><TimeText :value="worker.last_heartbeat_at" /></td>

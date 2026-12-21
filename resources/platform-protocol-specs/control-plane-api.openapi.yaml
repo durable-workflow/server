@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.control-plane-api
-  version: "21"
+  version: "22"
   summary: Durable Workflow control-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the standalone Durable Workflow
@@ -1182,6 +1182,12 @@ paths:
     get:
       tags: [workers]
       operationId: listWorkers
+      description: >
+        Each entry of workers names the registered runtime (go, php, python,
+        rust, typescript, java, external or other) and runtime_detail, the free
+        text the worker sent with it, or null. runtime_detail is at most 128
+        characters without control or bidirectional-format characters. A worker
+        wrote it, so treat it as untrusted text and escape it where it's shown.
       parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }]
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
@@ -1190,6 +1196,7 @@ paths:
     get:
       tags: [workers]
       operationId: getWorker
+      description: One worker, with the fields listWorkers returns for it, including runtime and runtime_detail.
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - name: workerId
@@ -1259,6 +1266,7 @@ paths:
     get:
       tags: [task-queues]
       operationId: getTaskQueue
+      description: Each entry of pollers names the worker's runtime and runtime_detail as listWorkers does.
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/TaskQueuePath"

@@ -439,6 +439,17 @@ worker's request protocol must meet that declared version. An entry with
 floor in the stored manifest. The response includes `registration_token` and
 `heartbeat_interval_seconds`.
 
+`runtime` names the SDK the worker is built on: `go`, `php`, `python`, `rust` or
+`typescript`. A worker written without an SDK, for example with bash, curl and
+jq, registers as `other`. Both can add `runtime_detail`, free text of at most
+128 characters, such as `"bash 5.2, curl, jq 1.7"`. `GET /api/workers`,
+`GET /api/task-queues/{taskQueue}` and Waterline show it beside the runtime.
+The Server doesn't interpret it. It refuses control, zero-width and
+bidirectional-format characters with 422, but the rest is whatever the worker
+wrote, so escape it before you show it in a page. `GET /api/cluster/info` lists
+the accepted names as `worker_protocol.worker_runtimes`. A Server without that
+member refuses `other`.
+
 Keep the registration live with a heartbeat every `heartbeat_interval_seconds`
 (10 by default):
 

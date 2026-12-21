@@ -396,6 +396,30 @@
           "pattern": "^sha256:[0-9a-f]{64}$",
           "description": "The digest of answer_capabilities: sha256: and the lowercase hex SHA-256 of its compact JSON. An opted-in worker holding this digest receives it in place of each copy of answer_capabilities."
         },
+        "worker_runtimes": {
+          "type": "object",
+          "description": "What POST /api/worker/register accepts as runtime and runtime_detail. A server that doesn't send this member refuses the neutral runtime.",
+          "required": ["accepted", "neutral", "runtime_detail"],
+          "additionalProperties": true,
+          "properties": {
+            "accepted": {
+              "type": "array",
+              "description": "Every accepted runtime name: the SDK names, java, external and the neutral name.",
+              "items": {"type": "string", "minLength": 1},
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "neutral": {"type": "string", "const": "other", "description": "The runtime a worker without a Durable Workflow SDK registers as."},
+            "runtime_detail": {
+              "type": "object",
+              "required": ["max_characters"],
+              "additionalProperties": true,
+              "properties": {
+                "max_characters": {"type": "integer", "const": 128, "description": "The longest runtime_detail, in characters after trimming."}
+              }
+            }
+          }
+        },
         "negotiation": {
           "type": "object",
           "description": "How the server admits a worker's X-Durable-Workflow-Protocol-Version header by default, and the one negotiated exception for workflow task reports.",

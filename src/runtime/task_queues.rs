@@ -279,7 +279,10 @@ where
             .map(|status| status.trim().to_owned())
             .filter(|status| !status.is_empty())
             .unwrap_or_else(|| "active".into());
-        Ok(json!({"worker_id":text("worker_id")?,"runtime":text("runtime")?,"sdk_version":text("sdk_version")?,
+        // Process metrics that are not JSON leave the detail unknown, not the queue unreadable.
+        let metrics = DB::optional_document_row(row, "process_metrics").ok().flatten();
+        Ok(json!({"worker_id":text("worker_id")?,"runtime":text("runtime")?,
+            "runtime_detail":super::worker_management::runtime_detail(metrics.as_ref()),"sdk_version":text("sdk_version")?,
             "build_id":text("build_id")?,"last_heartbeat_at":json_time(heartbeat),"heartbeat_expires_at":json_time(deadline),
             "status":if stale { "stale".to_owned() } else { stored },"is_stale":stale,
             "supported_workflow_types":registration_types(DB::optional_document_row(row, "supported_workflow_types")?),

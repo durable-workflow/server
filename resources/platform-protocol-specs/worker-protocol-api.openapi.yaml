@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "109"
+  version: "110"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -2384,7 +2384,10 @@ components:
             registered: { type: boolean, const: true }
             namespace: { type: string, minLength: 1 }
             task_queue: { type: string, minLength: 1 }
-            runtime: { type: string, enum: [php, python, rust, typescript, go, java, external] }
+            runtime: { $ref: "#/components/schemas/WorkerRuntime" }
+            runtime_detail:
+              $ref: "#/components/schemas/WorkerRuntimeDetail"
+              description: The stored runtime_detail. Absent when the registration sent none.
             build_id: { type: [string, "null"] }
             capabilities:
               type: array
@@ -2976,6 +2979,28 @@ components:
           maxItems: 6
           items: { type: string, enum: [ConditionWaitOpened, ConditionWaitSatisfied, ConditionWaitTimedOut, TimerScheduled, TimerFired, TimerCancelled] }
         history_routing: { type: string, const: requires_minimum_worker_protocol_version }
+    WorkerRuntime:
+      type: string
+      enum: [go, php, python, rust, typescript, java, external, other]
+      description: >-
+        What the worker runs on. A worker built on a Durable Workflow SDK sends
+        that SDK's name. A worker without one, such as a shell script, sends
+        other (Server #1984), which no SDK-specific behavior applies to.
+        GET /api/cluster/info lists the accepted names as
+        worker_protocol.worker_runtimes. A server that doesn't send that member
+        refuses other with 422.
+    WorkerRuntimeDetail:
+      type: string
+      minLength: 1
+      maxLength: 128
+      description: >-
+        Free text that says more about the runtime, for example "bash 5.2, curl,
+        jq 1.7". It is accepted with every runtime, trimmed, and shown beside
+        the runtime in worker listings and task-queue descriptions. The server
+        never routes on it or interprets it. Text with control, line-separator,
+        zero-width or bidirectional-format characters is refused with 422.
+        Readers must treat it as untrusted text and escape it for the medium
+        they show it in.
     WorkerRegistrationRequest:
       type: object
       additionalProperties: true
@@ -2984,7 +3009,13 @@ components:
         worker_id: { type: [string, "null"], minLength: 1 }
         build_id: { type: [string, "null"] }
         task_queue: { type: string, minLength: 1 }
-        runtime: { type: string, enum: [php, python, rust, typescript, go, java, external] }
+        runtime: { $ref: "#/components/schemas/WorkerRuntime" }
+        runtime_detail:
+          description: Optional. Null and an empty string mean no detail.
+          oneOf:
+            - $ref: "#/components/schemas/WorkerRuntimeDetail"
+            - type: "null"
+            - { type: string, maxLength: 0 }
         supported_workflow_types: { type: array, items: { type: string } }
         supported_activity_types: { type: array, items: { type: string } }
         supported_patch_ids:

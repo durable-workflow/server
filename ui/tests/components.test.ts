@@ -9,6 +9,7 @@ import TrendChart from '@/components/TrendChart.vue';
 import { ApiError } from '@/api/client';
 import { APP_CONTEXT } from '@/lib/context';
 import SignInPage from '@/pages/SignInPage.vue';
+import WorkersPage from '@/pages/WorkersPage.vue';
 import { axeViolations, createTestContext, json, sessionDocument } from './helpers';
 
 function press(element: Element, key: string, init: KeyboardEventInit = {}): void {
@@ -197,6 +198,34 @@ describe('SignInPage', () => {
     await flushPromises();
     expect(wrapper.get('[role="alert"]').text()).toContain("role cannot use Waterline");
     expect(await axeViolations(wrapper.element)).toEqual([]);
+    wrapper.unmount();
+  });
+});
+
+describe('WorkersPage', () => {
+  it('shows a worker without an SDK and its runtime detail as plain text', async () => {
+    const detail = 'bash 5.2 <img src=x onerror=alert(1)>';
+    const listed = { namespace: 'default', task_queue: 'jobs', build_id: null, status: 'active', last_heartbeat_at: null, registered_at: null };
+    const workers = [
+      { ...listed, worker_id: 'shell-1', runtime: 'other', runtime_detail: detail, sdk_version: null },
+      { ...listed, worker_id: 'go-1', runtime: 'go', runtime_detail: null, sdk_version: '1.20.1' },
+    ];
+    const { context } = createTestContext((request) => {
+      const { pathname } = new URL(request.url, 'http://localhost');
+      if (pathname.endsWith('/session')) return json(200, sessionDocument());
+      if (pathname.endsWith('/workers')) return json(200, { workers, stale_after_seconds: 30, next_page_token: null });
+      if (pathname.endsWith('/task-queues')) return json(200, { task_queues: [], next_page_token: null });
+      return json(403, { reason: 'forbidden', message: 'Forbidden' });
+    });
+    await context.session.load();
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/:rest(.*)*', component: { template: '<div />' } }] });
+    const wrapper = mount(WorkersPage, { global: { plugins: [router], provide: { [APP_CONTEXT as symbol]: context } }, attachTo: document.body });
+    await flushPromises();
+    const [shell, go] = wrapper.findAll('table tr').filter((row) => /shell-1|go-1/.test(row.text()));
+    expect(shell!.text()).toContain('other');
+    expect(shell!.text()).toContain(detail);
+    expect(shell!.find('img').exists()).toBe(false);
+    expect(go!.text()).toContain('go 1.20.1');
     wrapper.unmount();
   });
 });
