@@ -504,7 +504,9 @@ async fn promoted_build_refusal_is_observed_only_until_the_fenced_retry() {
     assert!(retry["recorded_at"].is_string() && retry["available_at"].is_string(), "{retry}");
     assert_eq!(waiting["is_terminal"], false);
 
-    let current = poll(&app, "old-worker", "workflow").await;
+    // The retry waits out its fault backoff (Server #2016).
+    assert!(poll(&app, "old-worker", "workflow").await.is_null());
+    let current = poll_with_timeout(&app, "old-worker", "workflow", 3).await;
     assert_eq!(current["task_id"], accepted["next_task_id"]);
     assert_eq!(current["workflow_task_attempt"], first["workflow_task_attempt"].as_i64().unwrap() + 1);
     let (status, stale) = request_protocol(&app, "POST", &failure_path, failure, CONTINUATION_PROTOCOL).await;
@@ -531,6 +533,141 @@ async fn promoted_build_refusal_is_observed_only_until_the_fenced_retry() {
         json!({"run_id":successor,"from_compatibility":null,"to_compatibility":"new-build","resolution":"promoted"}));
     assert_eq!(started["continue_as_new_build_transitions"]["from_predecessor"],
         json!({"run_id":original_run,"from_compatibility":null,"to_compatibility":"new-build","resolution":"promoted"}));
+    runtime.close().await;
+    database.remove().await;
+}
+
+fn instant(value: &Value) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(value.as_str().unwrap_or_else(|| panic!("{value}"))).unwrap().to_utc()
+}
+
+/// Server #2016: a refused promoted continuation backs off like any other
+/// workflow task fault, instead of being claimable at once, and a promotion
+/// wakes the parked retry without waiting out its backoff. The failures add no
+/// history.
+#[tokio::test]
+async fn promoted_build_refusal_backs_off_until_a_promotion_wakes_it() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    register_target_worker(&app, "old-worker", None, "echo").await;
+    let original = start(&app, "paced-continuation").await;
+    let history = || run_history(&app, &original["workflow_id"], &original["run_id"]);
+    let history_before = history().await;
+    let observation_path = format!("/api/workflows/paced-continuation/runs/{}/observation", original["run_id"].as_str().unwrap());
+    let command = json!([{"type":"continue_as_new","target_build":"promoted"}]);
+    let refuse_and_fail = |task: Value| {
+        let app = app.clone();
+        let command = command.clone();
+        async move {
+            let task_path = format!("/api/worker/workflow-tasks/{}", task["task_id"].as_str().unwrap());
+            let (status, refused) = request_protocol(&app, "POST", &format!("{task_path}/complete"),
+                completion(&task, command), CONTINUATION_PROTOCOL).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+            assert_eq!(refused["reason"], "promoted_build_unavailable");
+            let (status, failed) = request_protocol(&app, "POST", &format!("{task_path}/fail"), json!({
+                "lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
+                "failure":{"reason":"promoted_build_unavailable","message":"No promoted build serves this type."},
+            }), CONTINUATION_PROTOCOL).await;
+            assert_eq!(status, StatusCode::OK, "{failed}");
+            assert!(failed["next_task_id"].is_string(), "{failed}");
+            failed
+        }
+    };
+
+    let first = poll(&app, "old-worker", "workflow").await;
+    let failed_at = chrono::Utc::now();
+    let failed = refuse_and_fail(first).await;
+    let (status, observed) = request(&app, "GET", &observation_path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{observed}");
+    let refusal = &observed["continue_as_new_refusal"];
+    assert_eq!(refusal["task_id"], failed["next_task_id"]);
+    assert_eq!(refusal["status"], "ready");
+    // The first fault waits one second plus the run's stable jitter.
+    assert!(instant(&refusal["available_at"]) >= failed_at + chrono::Duration::milliseconds(1_000), "{refusal}");
+    let (status, debug) = request(&app, "GET", "/api/workflows/paced-continuation/debug", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{debug}");
+    assert_eq!(debug["pending_workflow_tasks"][0]["consecutive_fault_count"], 1, "{debug}");
+    assert!(poll(&app, "old-worker", "workflow").await.is_null());
+
+    // A claim after the backoff is refused again and backs off for longer.
+    let second = poll_with_timeout(&app, "old-worker", "workflow", 3).await;
+    assert_eq!(second["task_id"], failed["next_task_id"]);
+    let failed_at = chrono::Utc::now();
+    let failed = refuse_and_fail(second).await;
+    let (_, observed) = request(&app, "GET", &observation_path, Value::Null).await;
+    let refusal = &observed["continue_as_new_refusal"];
+    assert_eq!(refusal["task_id"], failed["next_task_id"]);
+    assert!(instant(&refusal["available_at"]) >= failed_at + chrono::Duration::milliseconds(2_000), "{refusal}");
+    let (_, debug) = request(&app, "GET", "/api/workflows/paced-continuation/debug", Value::Null).await;
+    assert_eq!(debug["pending_workflow_tasks"][0]["consecutive_fault_count"], 2, "{debug}");
+    assert!(poll(&app, "old-worker", "workflow").await.is_null());
+    assert_eq!(history().await, history_before);
+
+    // Draining a build that leaves no promotion selected wakes nothing.
+    let build_ids = "/api/task-queues/test/build-ids";
+    assert_eq!(request(&app, "POST", &format!("{build_ids}/drain"), json!({"build_id":"unrelated"})).await.0, StatusCode::OK);
+    assert!(poll(&app, "old-worker", "workflow").await.is_null());
+
+    // Promoting a build makes the parked retry available at once.
+    register_target_worker(&app, "new-worker", Some("new-build"), "echo").await;
+    let (status, promoted) = request(&app, "POST", &format!("{build_ids}/promote"), json!({"build_id":"new-build"})).await;
+    assert_eq!(status, StatusCode::OK, "{promoted}");
+    let (_, observed) = request(&app, "GET", &observation_path, Value::Null).await;
+    assert!(instant(&observed["continue_as_new_refusal"]["available_at"]) <= chrono::Utc::now(), "{observed}");
+    let third = poll(&app, "old-worker", "workflow").await;
+    assert_eq!(third["task_id"], failed["next_task_id"]);
+    let path = format!("/api/worker/workflow-tasks/{}/complete", third["task_id"].as_str().unwrap());
+    let (status, committed) = request_protocol(&app, "POST", &path, completion(&third, command.clone()), CONTINUATION_PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    let closed = history().await;
+    assert_eq!(&closed.as_array().unwrap()[..history_before.as_array().unwrap().len()], history_before.as_array().unwrap().as_slice());
+    assert_eq!(closed.as_array().unwrap().last().unwrap()["payload"]["build_transition"],
+        json!({"from_compatibility":null,"to_compatibility":"new-build","resolution":"promoted"}));
+    let next = poll(&app, "new-worker", "workflow").await;
+    assert_eq!(next["task_id"], committed["created_task_ids"][0]);
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// Server #2016: a promotion wakes parked promoted continuations across the
+/// namespace, and leaves other delayed workflow task retries to their backoff.
+#[tokio::test]
+async fn promotion_wakes_only_parked_promoted_continuations() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    register_target_worker(&app, "old-worker", None, "echo").await;
+    start(&app, "parked-continuation").await;
+    let parked = poll(&app, "old-worker", "workflow").await;
+    start(&app, "ordinary-fault").await;
+    let faulted = poll(&app, "old-worker", "workflow").await;
+    assert_eq!(parked["workflow_id"], "parked-continuation");
+    assert_eq!(faulted["workflow_id"], "ordinary-fault");
+    let fail = |task: &Value, reason: &str| {
+        let path = format!("/api/worker/workflow-tasks/{}/fail", task["task_id"].as_str().unwrap());
+        let body = json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
+            "failure":{"reason":reason,"message":"Task failed."}});
+        let app = app.clone();
+        async move {
+            let (status, failed) = request_protocol(&app, "POST", &path, body, CONTINUATION_PROTOCOL).await;
+            assert_eq!(status, StatusCode::OK, "{failed}");
+            failed
+        }
+    };
+    let parked_retry = fail(&parked, "promoted_build_unavailable").await;
+    let faulted_retry = fail(&faulted, "worker_crashed").await;
+    assert!(poll(&app, "old-worker", "workflow").await.is_null());
+
+    register_target_worker(&app, "new-worker", Some("new-build"), "echo").await;
+    let (status, promoted) = request(&app, "POST", "/api/task-queues/test/build-ids/promote", json!({"build_id":"new-build"})).await;
+    assert_eq!(status, StatusCode::OK, "{promoted}");
+    let woken = poll(&app, "old-worker", "workflow").await;
+    assert_eq!(woken["task_id"], parked_retry["next_task_id"]);
+    assert!(poll(&app, "old-worker", "workflow").await.is_null());
+    let (_, debug) = request(&app, "GET", "/api/workflows/ordinary-fault/debug", Value::Null).await;
+    assert_eq!(debug["pending_workflow_tasks"][0]["task_id"], faulted_retry["next_task_id"], "{debug}");
+    assert!(instant(&debug["pending_workflow_tasks"][0]["available_at"]) > chrono::Utc::now(), "{debug}");
     runtime.close().await;
     database.remove().await;
 }

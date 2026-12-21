@@ -5493,13 +5493,15 @@ where
                 let next = id();
                 // As PHP in poll mode, a task is dispatched to pollers when it is created.
                 let created = now();
-                let available_at = if promoted_refusal {
-                    created
-                } else {
-                    let faults = super::task_failures::next_fault_count(&payload);
-                    payload[super::task_failures::CONSECUTIVE_FAULTS] = json!(faults);
-                    created + chrono::Duration::milliseconds(super::task_failures::fault_delay_ms(&run_id, faults))
-                };
+                // Server #2016: a promoted-build refusal backs off like any
+                // other fault. Retrying it at once only replays the same
+                // refusal until an operator promotes a build, and a promotion
+                // makes the parked retry available at once
+                // (`wake_promoted_build_refusals`).
+                let faults = super::task_failures::next_fault_count(&payload);
+                payload[super::task_failures::CONSECUTIVE_FAULTS] = json!(faults);
+                let available_at =
+                    created + chrono::Duration::milliseconds(super::task_failures::fault_delay_ms(&run_id, faults));
                 // Copy routing in SQL so JSON/null representations remain
                 // native to each backend. A new lease increments this carried
                 // attempt count rather than restarting it at one.
