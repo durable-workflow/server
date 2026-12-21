@@ -101,6 +101,13 @@ const WRITES: &[Write] = &[
 
 const NAMES: &[Name] = &[
     Name {
+        file: "runtime/backend.rs",
+        literal: "FROM workflow_history_events WHERE workflow_run_id=$22",
+        count: 1,
+        use_: "A `concat!` fragment of the replay census SELECT: the subquery that reads the run's start payload \
+            (Server #1683).",
+    },
+    Name {
         file: "runtime/namespace_cleanup.rs",
         literal: "workflow_history_events",
         count: 1,
