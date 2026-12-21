@@ -44,7 +44,7 @@ pub use database::MySql;
 pub use error::MySqlDatabaseError;
 pub use options::{MySqlConnectOptions, MySqlSslMode};
 pub use query_result::MySqlQueryResult;
-pub use row::MySqlRow;
+pub use row::{MySqlRow, MySqlRowValue};
 pub use statement::MySqlStatement;
 pub use transaction::MySqlTransactionManager;
 pub use type_info::MySqlTypeInfo;

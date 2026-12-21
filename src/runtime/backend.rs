@@ -385,6 +385,16 @@ pub(super) trait Backend: Database {
     /// `statement_timeout` ends every statement there within 30 s. MySQL
     /// drops it, so a healthy server is never cut off mid-delete.
     fn lift_statement_reply_bound(_connection: &mut Self::Connection) {}
+    /// Server #1683: whether [`patch_column`](Self::patch_column) patches
+    /// this backend's rows, so the run snapshot keeps a row across the
+    /// transaction's own known writes instead of reading it again.
+    const PATCHES_ROWS: bool = false;
+    /// A copy of `row` whose `column` holds `value`, decoded as a fresh read
+    /// of the written row decodes it. `None` when this backend cannot patch
+    /// a row, or this row's column cannot hold the value.
+    fn patch_column(_row: &Self::Row, _column: &str, _value: super::run_snapshot::ColumnValue<'_>) -> Option<Self::Row> {
+        None
+    }
     const HISTORY_SEQUENCE_MAX: i64 = i64::MAX;
     const HISTORY_ADVANCE_RETURNS_ROW: bool = true;
     const HISTORY_ADVANCE_SQL: &str = "UPDATE workflow_runs SET last_history_sequence=last_history_sequence+1 WHERE id=$1 AND last_history_sequence>=0 AND last_history_sequence<$2 RETURNING last_history_sequence";
@@ -841,6 +851,20 @@ impl Encode<'_, Postgres> for PostgresDocument {
 }
 
 impl Backend for Postgres {
+    const PATCHES_ROWS: bool = true;
+    fn patch_column(row: &Self::Row, column: &str, value: super::run_snapshot::ColumnValue<'_>) -> Option<Self::Row> {
+        use super::run_snapshot::ColumnValue;
+        use sqlx::postgres::PgRowValue;
+        // `timestamp` and `timestamptz` count microseconds from 2000-01-01.
+        const POSTGRES_EPOCH_MICROS: i64 = 946_684_800_000_000;
+        let value = match value {
+            ColumnValue::Integer(number) => PgRowValue::Integer(number),
+            ColumnValue::Text(Some(text)) => PgRowValue::Text(text),
+            ColumnValue::Time(Some(time)) => PgRowValue::Timestamp(time.timestamp_micros().checked_sub(POSTGRES_EPOCH_MICROS)?),
+            ColumnValue::Text(None) | ColumnValue::Time(None) => PgRowValue::Null,
+        };
+        row.with_value(column, value).ok()
+    }
     const COMMIT_HANDOFF: bool = true;
     const ASYNC_SUMMARY_BEGIN: Option<&'static str> = Some("BEGIN ISOLATION LEVEL READ COMMITTED");
     const HISTORY_SEQUENCE_MAX: i64 = i32::MAX as i64;
@@ -976,6 +1000,27 @@ macro_rules! mysql_task_candidates_sql {
 impl Backend for MySql {
     fn lift_statement_reply_bound(connection: &mut Self::Connection) {
         connection.set_reply_timeout(None);
+    }
+    const PATCHES_ROWS: bool = true;
+    fn patch_column(row: &Self::Row, column: &str, value: super::run_snapshot::ColumnValue<'_>) -> Option<Self::Row> {
+        use super::run_snapshot::ColumnValue;
+        use chrono::{Datelike, Timelike};
+        use sqlx::mysql::MySqlRowValue;
+        let value = match value {
+            ColumnValue::Integer(number) => MySqlRowValue::Integer(number),
+            ColumnValue::Text(Some(text)) => MySqlRowValue::Text(text),
+            // Every session runs at `+00:00`, so a timestamp reads as UTC.
+            ColumnValue::Time(Some(time)) => {
+                let time = time.naive_utc();
+                MySqlRowValue::DateTime {
+                    year: u16::try_from(time.year()).ok()?, month: time.month() as u8, day: time.day() as u8,
+                    hour: time.hour() as u8, minute: time.minute() as u8, second: time.second() as u8,
+                    microsecond: Some(time.nanosecond() / 1000).filter(|micros| *micros < 1_000_000)?,
+                }
+            }
+            ColumnValue::Text(None) | ColumnValue::Time(None) => MySqlRowValue::Null,
+        };
+        row.with_value(column, value).ok()
     }
     const COMMIT_HANDOFF: bool = true;
     const GROUP_COMMIT: bool = true;

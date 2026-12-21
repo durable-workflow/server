@@ -5,9 +5,14 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
 /// Server #1683: the full run reads a v2 step still makes with the run
-/// snapshot on, each after the step's history or a write made the previous
-/// one stale.
-const RUN_ROWS: usize = 4;
+/// snapshot on. Where the backend patches rows, the step reads its run once:
+/// its history, status and sticky writes are patched into the cached row.
+/// Elsewhere it reads the run again after each made the row stale.
+/// With `DW_ASYNC_RUN_SUMMARY` the commit's projection, the last reread,
+/// moves to the projector.
+const fn run_rows<DB: super::backend::Backend>(deferred: bool) -> usize {
+    if DB::PATCHES_ROWS { 1 } else if deferred { 3 } else { 4 }
+}
 /// And its registration reads, incarnation token included.
 const REGISTRATIONS: usize = 1;
 
@@ -325,7 +330,7 @@ store_methods! {
         // With `DW_ASYNC_RUN_SUMMARY` the commit writes an outbox row, and
         // the run row the projection reads moves to the projector.
         let deferred = DB::ASYNC_SUMMARY_BEGIN.is_some() && super::async_run_summary::requested();
-        assert_eq!(counts.count(super::run_snapshot::RUN_ROW_SQL), RUN_ROWS - usize::from(deferred), "{all:#?}");
+        assert_eq!(counts.count(super::run_snapshot::RUN_ROW_SQL), run_rows::<DB>(deferred), "{all:#?}");
         assert_eq!(counts.count(super::async_run_summary::OUTBOX_INSERT), usize::from(deferred), "{all:#?}");
         assert_eq!(counts.count(super::worker_poll_fence::FENCE_REGISTRATION), REGISTRATIONS, "{all:#?}");
         let probes = counts.count_prefix("SELECT 1 FROM dw_sdk_behavior_flag_activations");

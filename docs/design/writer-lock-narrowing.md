@@ -510,15 +510,20 @@ first `FENCE_REGISTRATION` row seeds the registration snapshot.
 
 **Invalidation rules:**
 
-1. `last_history_sequence` is never served from the snapshot. It comes from
-   `history_sequences`, which the allocator already maintains
-   (`store.rs:7193`, `7236`).
-2. **Known writes patch the snapshot in place:** status to `waiting` or
-   closed, the sticky columns, and `process_metrics` on the registration.
-3. **Any other write drops the entry.** Every `UPDATE workflow_runs` and
-   `UPDATE workflow_worker_registrations` goes through one helper that drops
-   or patches the entry, so a forgotten write site cannot serve stale data.
-   A lint test greps for raw updates to these tables outside the helper.
+1. `last_history_sequence` comes from `history_sequences`, which the
+   allocator maintains.
+2. **Known writes patch the snapshot in place:** the history counter, status
+   to `waiting`, and the sticky columns. On MySQL, MariaDB and PostgreSQL the
+   cached row is replaced by a copy holding the written values
+   (`Backend::patch_column`, from the vendored drivers' `with_value`), so it
+   is still served whole. On SQLite the row is read again (counter and
+   status) or dropped (sticky).
+3. **Any other write drops the entries it can change.** `Store::query`
+   observes every statement, so a forgotten write site cannot serve stale
+   data. A write to `workflow_runs` drops run rows, a registration or
+   incarnation write drops registrations, and an activation write drops the
+   activation probes. A lint test finds writes to these tables that bypass
+   it.
 4. **Savepoints:**
    - `ContinuationSavepoint` clones both snapshots and
      `rollback_continuation` restores them (`transaction.rs:226-249`).

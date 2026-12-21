@@ -1099,9 +1099,7 @@ store_methods! {
         let owner = super::text(body, "lease_owner")?;
         let retain = !super::sticky_execution::terminal(run_status);
         let until = super::store::now() + chrono::Duration::seconds(claim["ttl_seconds"].as_i64().unwrap_or(0));
-        Self::query("UPDATE workflow_runs SET sticky_worker_id=$1,sticky_until=$2 WHERE id=$3")
-            .bind(retain.then_some(owner)).bind(DB::optional_time(retain.then_some(until))).bind(run_id)
-            .execute(&mut **tx).await?;
+        Self::record_run_sticky(tx, run_id, retain.then_some(owner), retain.then_some(until)).await?;
         metrics["sticky_cache"] = claim.get("metrics").filter(|value| !value.is_null()).cloned().unwrap_or_else(|| json!([]));
         Self::query("UPDATE workflow_worker_registrations SET process_metrics=$1 WHERE namespace=$2 AND worker_id=$3")
             .bind(DB::document(&metrics)).bind(namespace).bind(owner).execute(&mut **tx).await?;

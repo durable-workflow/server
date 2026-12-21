@@ -37,23 +37,48 @@ store_methods! {
         assert_eq!((status(&row.0), row.1), (original.clone(), original.clone()));
         assert_eq!(counts.total(), 0, "{:?}", counts.entries());
 
-        // A known status write is patched: the status is answered, the row
-        // whose status it no longer holds is read again.
+        // A known status write is patched: the status is answered. Where the
+        // backend patches rows, so is the row, which the debug check compares
+        // with a fresh read; elsewhere the row is read again.
+        let reread = usize::from(!DB::PATCHES_ROWS);
         Self::mark_run_waiting(&mut tx, run_id).await.unwrap();
         let (read, counts) = super::sql_counts::measure(Self::transition_run_status(&mut tx, run_id, false)).await;
         assert_eq!((read.unwrap().as_str(), counts.total()), ("waiting", 0));
         let (row, counts) = super::sql_counts::measure(Self::run_row(&mut tx, run_id)).await;
-        assert_eq!((status(&row.unwrap()).as_str(), counts.count(RUN_ROW_SQL)), ("waiting", 1));
+        assert_eq!((status(&row.unwrap()).as_str(), counts.count(RUN_ROW_SQL)), ("waiting", reread));
 
         // A history write, nested in `append`, is the allocator's: the
-        // counter is answered from it and the stale row is read again.
+        // counter is answered from it, and the row is patched or read again.
         Self::append(&mut tx, run_id, "SideEffectRecorded", json!({"result":null}), None, None).await.unwrap();
         let remembered = *tx.history_sequences.get(run_id).unwrap();
         let (last, counts) = super::sql_counts::measure(Self::run_last_history_sequence(&mut tx, run_id)).await;
         assert_eq!((last.unwrap(), counts.total()), (remembered, 0));
         let (row, counts) = super::sql_counts::measure(Self::run_row(&mut tx, run_id)).await;
         assert_eq!(DB::number(&row.unwrap(), "last_history_sequence").unwrap(), remembered);
-        assert_eq!(counts.count(RUN_ROW_SQL), 1);
+        assert_eq!(counts.count(RUN_ROW_SQL), reread);
+        // A batch allocation too, on a row already patched once.
+        Self::allocate_history_sequences(&mut tx, run_id, 2).await.unwrap();
+        let (row, counts) = super::sql_counts::measure(Self::run_row(&mut tx, run_id)).await;
+        assert_eq!(DB::number(&row.unwrap(), "last_history_sequence").unwrap(), remembered + 2);
+        assert_eq!(counts.count(RUN_ROW_SQL), reread);
+
+        // The sticky write sets the owner and expiry, with sub-second time,
+        // then clears both. A row the backend cannot patch is dropped.
+        let until = chrono::DateTime::from_timestamp_millis(1_798_765_432_109).unwrap();
+        for (owner, until) in [(Some(worker), Some(until)), (None, None)] {
+            Self::record_run_sticky(&mut tx, run_id, owner, until).await.unwrap();
+            let (row, counts) = super::sql_counts::measure(Self::run_row(&mut tx, run_id)).await;
+            let row = row.unwrap();
+            assert_eq!(DB::optional_string(&row, "sticky_worker_id").unwrap().as_deref(), owner);
+            assert_eq!(DB::optional_instant(&row, "sticky_until").unwrap(), until);
+            assert_eq!(counts.count(RUN_ROW_SQL), reread);
+        }
+
+        // A registration write drops registrations, not run rows.
+        Self::query("UPDATE workflow_worker_registrations SET process_metrics=$1 WHERE namespace=$2 AND worker_id=$3")
+            .bind(DB::document(&json!({"memory_bytes":2}))).bind(namespace).bind(worker).execute(&mut *tx).await.unwrap();
+        let (_, counts) = super::sql_counts::measure(Self::run_row(&mut tx, run_id)).await;
+        assert_eq!(counts.count(RUN_ROW_SQL), 0);
 
         // Any other write drops every entry, and the next read sees it.
         Self::query("UPDATE workflow_runs SET business_key=$1 WHERE id=$2").bind("written").bind(run_id).execute(&mut *tx).await.unwrap();
@@ -201,8 +226,25 @@ fn writes_to_cached_tables_are_recognized() {
         "DELETE FROM workflow_tasks WHERE workflow_run_id IN (SELECT id FROM workflow_runs WHERE namespace=$1)",
         "UPDATE workflow_runs_archive SET x=1",
         run_snapshot::RUN_WAITING_SQL,
+        run_snapshot::RUN_STICKY_SQL,
     ] {
         assert!(!writes(sql), "{sql}");
+    }
+    // Each write drops only the entries its tables answer for: run rows,
+    // registrations with their incarnation token, or activation probes.
+    let kinds = |sql: &str| run_snapshot::written_kinds::<Sqlite>(sql);
+    for (sql, expected) in [
+        ("UPDATE workflow_runs SET status='completed' WHERE id=$1", [true, false, false]),
+        ("UPDATE workflow_worker_registrations SET process_metrics=$1 WHERE namespace=$2 AND worker_id=$3", [false, true, false]),
+        ("INSERT INTO dw_worker_registration_incarnations(namespace,worker_id) VALUES ($1,$2)", [false, true, false]),
+        ("INSERT INTO dw_sdk_behavior_flag_activations(workflow_run_id,history_sequence) VALUES ($1,$2)", [false, false, true]),
+        ("UPDATE workflow_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id SET r.status='waiting'", [true, false, false]),
+        ("WITH gone AS (DELETE FROM workflow_runs WHERE id=$1 RETURNING id) INSERT INTO dw_sdk_behavior_flag_activations(workflow_run_id) SELECT id FROM gone", [true, false, true]),
+        ("ALTER TABLE workflow_worker_registrations DROP COLUMN registration_token", [false, true, false]),
+        ("TRUNCATE workflow_runs, dw_worker_registration_incarnations", [true, true, false]),
+        ("SELECT * FROM workflow_runs WHERE id=$1", [false, false, false]),
+    ] {
+        assert_eq!(kinds(sql), expected, "{sql}");
     }
     // Each backend's allocator statements are known writes on that backend.
     assert!(!writes(Sqlite::HISTORY_ADVANCE_SQL) && !writes(Sqlite::HISTORY_BATCH_ADVANCE_SQL));
@@ -305,6 +347,8 @@ fn every_cached_table_write_is_observed() {
         if path != "runtime/run_snapshot.rs" {
             assert!(!source.contains(&format!("\"{}\"", run_snapshot::RUN_WAITING_SQL)), "{path}: use Store::mark_run_waiting");
             assert!(!source.contains("RUN_WAITING_SQL"), "{path}: use Store::mark_run_waiting");
+            assert!(!source.contains(&format!("\"{}\"", run_snapshot::RUN_STICKY_SQL)), "{path}: use Store::record_run_sticky");
+            assert!(!source.contains("RUN_STICKY_SQL"), "{path}: use Store::record_run_sticky");
         }
         if !matches!(path.as_str(), "runtime/run_snapshot.rs" | "runtime/backend.rs" | "runtime/store.rs") {
             assert!(!source.contains("HISTORY_ADVANCE_SQL") && !source.contains("HISTORY_BATCH_ADVANCE_SQL"),
