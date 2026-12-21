@@ -152,7 +152,7 @@ async fn redrive_copies_every_completed_step_without_running_it_again() {
             assert_eq!(of(&history, "ActivityCompleted", sequence)["parallel_group_path"],
                 of(&original, "ActivityCompleted", sequence)["parallel_group_path"], "{history}");
         }
-        assert_eq!(count(&database, format!("SELECT message_cursor_position FROM workflow_runs WHERE id='{}'", run.as_str().unwrap())).await, 1);
+        assert_eq!(count(&database, format!("SELECT COUNT(*) FROM workflow_runs WHERE message_cursor_position=1 AND id='{}'", run.as_str().unwrap())).await, 1);
         assert!(poll(&app, "worker", "activity").await["task_id"].is_null(), "no completed activity runs again");
 
         let task = answer(&app, &run, json!([activity("b")])).await;
