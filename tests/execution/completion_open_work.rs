@@ -137,6 +137,33 @@ async fn a_signal_received_during_the_closing_task_defers_the_completion() {
     assert_eq!(events_of(&history, "WorkflowCompleted").len(), 1, "{history}");
 }
 
+// Server #1683: one census answers a completion's follow-up reads. A signal
+// received while a workflow task is leased still gets the next task at once
+// when that task completes; a completion with nothing received leaves no
+// task behind.
+#[tokio::test]
+async fn a_signal_received_during_a_leased_task_gets_the_next_task() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    assert_eq!(request(&app, "POST", "/api/worker/register", signal_worker("follower")).await.0, StatusCode::CREATED);
+    let started = start(&app, "leased-signal").await;
+    let first = poll(&app, "follower", "workflow").await;
+    signal(&app, "leased-signal", "go").await;
+    let (status, body) = finish_task(&app, &first, json!([{"type":"open_signal_wait","signal_name":"go"}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let delivered = poll(&app, "follower", "workflow").await;
+    assert_eq!(delivered["run_id"], started["run_id"], "{delivered}");
+    assert_eq!(delivered["resume_source_kind"], "workflow_signal", "{delivered}");
+    let (status, body) = finish_task(&app, &delivered, json!([{"type":"open_signal_wait","signal_name":"other"}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(poll(&app, "follower", "workflow").await, Value::Null, "nothing received, no follow-up task");
+    let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+    assert_eq!(events_of(&history, "SignalApplied").len(), 1, "{history}");
+    signal(&app, "leased-signal", "other").await;
+    let resumed = poll(&app, "follower", "workflow").await;
+    assert_eq!(resumed["resume_source_kind"], "workflow_signal", "{resumed}");
+}
+
 // A received signal that cannot advance the run does not hold the close: the
 // open wait cannot take it, and a run started before any worker declared a
 // contract delivers only what its bound declaration handles (Server #1947),

@@ -385,6 +385,9 @@ store_methods! {
             let first = DB::number(&Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1")
                 .bind(run_id).fetch_one(&mut *tx).await.unwrap(),"last_history_sequence").unwrap();
             let count = i64::try_from(events.len()).unwrap();
+            // Server #1683: a run without a wait or scope event skips that read.
+            let waits = events.iter().any(|(kind,_)| super::store::AUTHORED_WAIT_SQL.contains(&format!("'{kind}'")));
+            let scopes = events.iter().any(|(kind,_)| super::store::AUTHORED_SCOPES_SQL.contains(&format!("'{kind}'")));
             for (index,(kind,payload)) in events.into_iter().enumerate() {
                 Self::query("INSERT INTO workflow_history_events(id,workflow_run_id,sequence,event_type,payload,recorded_at) VALUES ($1,$2,$3,$4,$5,$6)")
                     .bind(super::store::id()).bind(run_id).bind(first+i64::try_from(index).unwrap()+1)
@@ -398,7 +401,10 @@ store_methods! {
             assert_eq!(actual.unwrap(),expected);
             assert_eq!(previous.unwrap(),expected);
             assert_eq!(fast.count(super::store::AUTHORED_RUN_SQL),1);
-            assert_eq!(old.total(),fast.total()+3,"four physical/run reads become one, history reads remain");
+            assert_eq!(fast.count(super::store::AUTHORED_WAIT_SQL),usize::from(waits));
+            assert_eq!(fast.count(super::store::AUTHORED_SCOPES_SQL),usize::from(scopes));
+            assert_eq!(old.total(),fast.total()+3+usize::from(!waits)+usize::from(!scopes),
+                "four physical/run reads become one, and history reads remain only for a run with those events");
             tx.rollback().await.unwrap();
         }
         let mut tx = self.begin().await.unwrap();

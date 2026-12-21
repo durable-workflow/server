@@ -2976,7 +2976,7 @@ store_methods! {
         -> Result<Option<String>>
     {
         let mut requested = None;
-        for row in Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND workflow_task_id=$2 AND event_type='ScopeCancellationRequested' ORDER BY sequence")
+        for row in Self::query(super::follow_up_census::SCOPE_REQUESTS_SQL)
             .bind(run_id).bind(task_id).fetch_all(&mut **tx).await?
         {
             let payload = DB::document_row(&row, "payload")?;
@@ -3010,7 +3010,7 @@ store_methods! {
         let Some(leased_at) = leased_at else {
             return Ok(false);
         };
-        let receipts = Self::query("SELECT id,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ActivityCancellationAcknowledged' ORDER BY sequence DESC")
+        let receipts = Self::query(super::follow_up_census::STOP_RECEIPTS_SQL)
             .bind(run_id).fetch_all(&mut **tx).await?;
         if receipts.is_empty() {
             return Ok(false);

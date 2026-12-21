@@ -262,23 +262,26 @@ macro_rules! replay_census_sql {
             "json_typeof(payload->'_server_workflow_turn_enrollment')='boolean' AND payload->>'_server_workflow_turn_enrollment'='true'",
             "json_typeof(payload->'exception'->'causes')='array'",
             "activity_options->>'execution_mode'='local' AND activity_options->>'cancellation_policy' IS NOT NULL",
-            "e.payload->'parallel_group_id' IS NOT NULL OR e.payload->'parallel_group_path'->0 IS NOT NULL")
+            "e.payload->'parallel_group_id' IS NOT NULL OR e.payload->'parallel_group_path'->0 IS NOT NULL",
+            "payload::text")
     };
     (sqlite) => {
         replay_census_sql!(
             "json_type(payload,'$._server_workflow_turn_enrollment')='true'",
             "json_type(payload,'$.exception.causes')='array'",
             "json_extract(activity_options,'$.execution_mode')='local' AND json_extract(activity_options,'$.cancellation_policy') IS NOT NULL",
-            "json_type(e.payload,'$.parallel_group_id') IS NOT NULL OR json_type(e.payload,'$.parallel_group_path[0]') IS NOT NULL")
+            "json_type(e.payload,'$.parallel_group_id') IS NOT NULL OR json_type(e.payload,'$.parallel_group_path[0]') IS NOT NULL",
+            "payload")
     };
     (mysql) => {
         replay_census_sql!(
             "JSON_TYPE(JSON_EXTRACT(payload,'$._server_workflow_turn_enrollment'))='BOOLEAN' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$._server_workflow_turn_enrollment'))='true'",
             "JSON_TYPE(JSON_EXTRACT(payload,'$.exception.causes'))='ARRAY'",
             "JSON_UNQUOTE(JSON_EXTRACT(activity_options,'$.execution_mode'))='local' AND JSON_EXTRACT(activity_options,'$.cancellation_policy') IS NOT NULL",
-            "JSON_EXTRACT(e.payload,'$.parallel_group_id') IS NOT NULL OR JSON_EXTRACT(e.payload,'$.parallel_group_path[0]') IS NOT NULL")
+            "JSON_EXTRACT(e.payload,'$.parallel_group_id') IS NOT NULL OR JSON_EXTRACT(e.payload,'$.parallel_group_path[0]') IS NOT NULL",
+            "CAST(payload AS CHAR)")
     };
-    ($tracking:literal, $cause:literal, $local_policy:literal, $group_metadata:literal) => {
+    ($tracking:literal, $cause:literal, $local_policy:literal, $group_metadata:literal, $started_text:literal) => {
         concat!(
             "SELECT CASE WHEN EXISTS (SELECT 1 FROM dw_workflow_turns WHERE workflow_run_id=$1 ",
             "UNION ALL SELECT 1 FROM workflow_tasks WHERE workflow_run_id=$2 AND task_type='workflow' AND ", $tracking,
@@ -310,7 +313,11 @@ macro_rules! replay_census_sql {
             "CASE WHEN EXISTS (SELECT 1 FROM dw_workflow_turns WHERE workflow_run_id=$20 AND open_guard=1",
             ") THEN 1 ELSE 0 END AS open_turn, ",
             "CASE WHEN EXISTS (SELECT 1 FROM activity_executions WHERE workflow_run_id=$21 AND ", $local_policy,
-            ") THEN 1 ELSE 0 END AS local_policies"
+            ") THEN 1 ELSE 0 END AS local_policies, ",
+            // Not a probe: the run's start payload, which the claim's
+            // definition routing reads next (`STARTED_PAYLOAD_SQL`), as text.
+            "(SELECT ", $started_text, " FROM workflow_history_events WHERE workflow_run_id=$22 ",
+            "AND event_type='WorkflowStarted' ORDER BY sequence LIMIT 1) AS started_payload"
         )
     };
 }

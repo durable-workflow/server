@@ -97,6 +97,7 @@ mod external_config;
 mod external_registry;
 mod external_storage_binding;
 mod external_resolution;
+mod follow_up_census;
 mod external_signals;
 mod signal_payloads;
 mod signal_with_start;

@@ -13,8 +13,14 @@ use ulid::Ulid;
 
 // Each subquery keeps its original ordered lookup. The run and three
 // physical authored counters share one statement; history-based scope,
-// wait and redrive authority is still read by authored_sequence.
-pub(super) const AUTHORED_RUN_SQL: &str = "SELECT r.cancellation_delivery_sequence,r.run_number,(SELECT sequence FROM activity_executions WHERE workflow_run_id=$1 ORDER BY sequence DESC LIMIT 1) AS authored_activity_sequence,(SELECT sequence FROM workflow_run_timers WHERE workflow_run_id=$2 ORDER BY sequence DESC LIMIT 1) AS authored_timer_sequence,(SELECT sequence FROM workflow_child_calls WHERE parent_workflow_run_id=$3 ORDER BY sequence DESC LIMIT 1) AS authored_child_sequence FROM workflow_runs r WHERE r.id=$4";
+// wait and redrive authority is still read by authored_sequence. Server
+// #1683: the statement also says whether the history holds any event the
+// wait and scope reads select, so a run without one skips those reads.
+pub(super) const AUTHORED_RUN_SQL: &str = "SELECT r.cancellation_delivery_sequence,r.run_number,(SELECT sequence FROM activity_executions WHERE workflow_run_id=$1 ORDER BY sequence DESC LIMIT 1) AS authored_activity_sequence,(SELECT sequence FROM workflow_run_timers WHERE workflow_run_id=$2 ORDER BY sequence DESC LIMIT 1) AS authored_timer_sequence,(SELECT sequence FROM workflow_child_calls WHERE parent_workflow_run_id=$3 ORDER BY sequence DESC LIMIT 1) AS authored_child_sequence,CASE WHEN EXISTS (SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$4 AND event_type IN ('SignalWaitOpened','ConditionWaitOpened','VersionMarkerRecorded','MemoUpserted','SideEffectRecorded','SearchAttributesUpserted','ExternalSignalRequested','ScopeCancellationRequested')) THEN 1 ELSE 0 END AS authored_waits,CASE WHEN EXISTS (SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$5 AND event_type IN ('CancellationScopeOpened','CancellationScopeDelivered','ServiceOperationScheduled','ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled')) THEN 1 ELSE 0 END AS authored_scopes FROM workflow_runs r WHERE r.id=$6";
+/// The latest logical history event that consumed an authored sequence.
+pub(super) const AUTHORED_WAIT_SQL: &str = "SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('SignalWaitOpened','ConditionWaitOpened','VersionMarkerRecorded','MemoUpserted','SideEffectRecorded','SearchAttributesUpserted','ExternalSignalRequested','ScopeCancellationRequested') ORDER BY sequence DESC LIMIT 1";
+/// Scope openings, delivered scope boundaries and service call events.
+pub(super) const AUTHORED_SCOPES_SQL: &str = "SELECT event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('CancellationScopeOpened','CancellationScopeDelivered','ServiceOperationScheduled','ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled')";
 
 pub(super) struct PreparedControlArguments {
     pub(super) arguments: String,
@@ -193,9 +199,6 @@ impl SignalOrder {
     }
 }
 
-/// `nextEligibleSignal`: a run's received signals in PHP's order: command
-/// sequence (unsequenced last), receipt time, then id.
-const RECEIVED_SIGNALS: &str = "SELECT id,signal_name,signal_wait_id,command_sequence,workflow_command_id,received_at,created_at FROM workflow_signal_records WHERE workflow_run_id=$1 AND status='received' AND closed_at IS NULL ORDER BY CASE WHEN command_sequence IS NULL THEN 1 ELSE 0 END,command_sequence,received_at,id LIMIT 100";
 
 pub(super) const POLL_RECEIPT_CLEANUP_SQL: &str = "DELETE FROM dw_poll_receipts WHERE (namespace,worker_id,kind,request_id) IN (SELECT namespace,worker_id,kind,request_id FROM (SELECT p.namespace,p.worker_id,p.kind,p.request_id FROM dw_poll_receipts p JOIN workflow_tasks t ON t.id=p.task_id WHERE p.expires_at<=$1 AND (t.status!='leased' OR t.lease_expires_at<=$2) ORDER BY p.expires_at LIMIT $3) AS expired)";
 pub(super) const WORKER_REGISTRATION_SQL: &str = "INSERT INTO workflow_worker_registrations(namespace,worker_id,task_queue,runtime,sdk_version,build_id,supported_workflow_types,supported_activity_types,capabilities,capability_manifest,last_heartbeat_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(worker_id,namespace) DO UPDATE SET task_queue=excluded.task_queue,runtime=excluded.runtime,sdk_version=excluded.sdk_version,build_id=excluded.build_id,supported_workflow_types=excluded.supported_workflow_types,supported_activity_types=excluded.supported_activity_types,capabilities=excluded.capabilities,capability_manifest=excluded.capability_manifest,last_heartbeat_at=excluded.last_heartbeat_at,updated_at=excluded.updated_at";
@@ -2365,15 +2368,18 @@ where
         // are different counters in PHP. Signals must never shift a replayed
         // activity/timer/wait's authored position.
         let run = Self::query(AUTHORED_RUN_SQL)
-            .bind(run_id).bind(run_id).bind(run_id).bind(run_id)
+            .bind(run_id).bind(run_id).bind(run_id).bind(run_id).bind(run_id).bind(run_id)
             .fetch_one(&mut **tx).await?;
         // Each counter is its column's own nullable integer, not a COALESCE
         // that MariaDB would type as DECIMAL; no row counts as zero.
         let activities = DB::optional_number(&run, "authored_activity_sequence")?.unwrap_or(0);
         let timers = DB::optional_number(&run, "authored_timer_sequence")?.unwrap_or(0);
         let children = DB::optional_number(&run, "authored_child_sequence")?.unwrap_or(0);
-        let wait = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('SignalWaitOpened','ConditionWaitOpened','VersionMarkerRecorded','MemoUpserted','SideEffectRecorded','SearchAttributesUpserted','ExternalSignalRequested','ScopeCancellationRequested') ORDER BY sequence DESC LIMIT 1")
-            .bind(run_id).fetch_optional(&mut **tx).await?;
+        let wait = if DB::number(&run, "authored_waits")? != 0 {
+            Self::query(AUTHORED_WAIT_SQL).bind(run_id).fetch_optional(&mut **tx).await?
+        } else {
+            None
+        };
         let wait_sequence = wait
             .map(|row| DB::document_row(&row, "payload"))
             .transpose()?
@@ -2384,9 +2390,12 @@ where
         // request does.
         let mut scoped = 0;
         // A service call's events name its authored sequence (Server #1746).
-        for row in Self::query("SELECT event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('CancellationScopeOpened','CancellationScopeDelivered','ServiceOperationScheduled','ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled')")
-            .bind(run_id).fetch_all(&mut **tx).await?
-        {
+        let scopes = if DB::number(&run, "authored_scopes")? != 0 {
+            Self::query(AUTHORED_SCOPES_SQL).bind(run_id).fetch_all(&mut **tx).await?
+        } else {
+            Vec::new()
+        };
+        for row in scopes {
             let payload = DB::document_row(&row, "payload")?;
             if let Some(sequence) = payload["sequence"].as_i64() {
                 let span = payload["sequence_span"].as_i64().filter(|span| *span > 1 && DB::string(&row, "event_type").is_ok_and(|kind| kind == "CancellationScopeDelivered"));
@@ -2607,7 +2616,7 @@ where
         attempted: Option<&str>,
         held: HeldWaits,
     ) -> Result<Option<DB::Row>> {
-        let signals = Self::query(RECEIVED_SIGNALS).bind(run_id).fetch_all(&mut **tx).await?;
+        let signals = Self::query(super::follow_up_census::RECEIVED_SIGNALS_SQL).bind(run_id).fetch_all(&mut **tx).await?;
         if signals.is_empty() {
             return Ok(None);
         }
@@ -2646,7 +2655,7 @@ where
         held: HeldWaits,
     ) -> Result<()> {
         if Self::open_run_status(&Self::read_run_status(tx, run_id).await?) {
-            Self::next_message_task(tx, run_id, queue, None, held).await?;
+            Self::next_message_task(tx, run_id, queue, None, held, None).await?;
         }
         Ok(())
     }
@@ -2667,9 +2676,14 @@ where
         queue: &str,
         attempted: Option<&str>,
         held: HeldWaits,
+        census: Option<super::follow_up_census::MessageCensus>,
     ) -> Result<Option<String>> {
-        let open = Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
-            .bind(run_id).fetch_one(&mut **tx).await?;
+        // Server #1683: a completion's follow-up census already counted the
+        // open tasks and found whether an update or a signal is waiting.
+        let open = match census {
+            Some(census) => census.open_workflow_tasks,
+            None => Self::scalar(super::follow_up_census::OPEN_WORKFLOW_TASKS_SQL).bind(run_id).fetch_one(&mut **tx).await?,
+        };
         // Server #1688: the one open task may be the turn a completed update
         // queued for its open condition (#1446), not yet claimed. A signal
         // takes that turn as its own task below.
@@ -2681,12 +2695,18 @@ where
         if open != 0 && evaluation.is_none() {
             return Ok(None);
         }
+        // With neither an accepted update nor a received signal there is no
+        // message, as the reads below would find.
+        if census.is_some_and(|census| !census.accepted_updates && !census.received_signals) {
+            return Ok(None);
+        }
         // `nextReadyUpdate`: the earliest accepted update, unless an earlier
         // signal is still unapplied. That signal then goes first.
-        let update = Self::query("SELECT id,workflow_command_id,command_sequence FROM workflow_updates WHERE workflow_run_id=$1 AND status='accepted' ORDER BY CASE WHEN command_sequence IS NULL THEN 1 ELSE 0 END,command_sequence,accepted_at,created_at,id LIMIT 1")
-            .bind(run_id)
-            .fetch_optional(&mut **tx)
-            .await?;
+        let update = if census.is_none_or(|census| census.accepted_updates) {
+            Self::query(super::follow_up_census::NEXT_UPDATE_SQL).bind(run_id).fetch_optional(&mut **tx).await?
+        } else {
+            None
+        };
         if let Some(update) = update
             && Self::blocking_signal(
                 tx,
@@ -4064,8 +4084,10 @@ where
         if !open && kind != "activity" {
             return Ok(None);
         }
-        // Server #1683: the census already answered the local policy probe.
+        // Server #1683: the census already answered the local policy probe,
+        // and read the start payload that definition routing needs.
         let mut local_policies_censused = false;
+        let mut censused_started = None;
         if kind == "workflow" {
             use super::workflow_turns;
 
@@ -4097,7 +4119,9 @@ where
                     capabilities.as_ref().unwrap_or(&Value::Null), protocol_version),
             ].into_iter().filter(|needed| *needed).count();
             let census = if needed >= 2 {
-                Some(Self::replay_census(connection, &run_id, last_sequence).await?)
+                let (census, started) = Self::replay_census(connection, &run_id, last_sequence).await?;
+                censused_started = Some(started);
+                Some(census)
             } else {
                 None
             };
@@ -4225,7 +4249,7 @@ where
             let required = DB::optional_string(task, "compatibility")?
                 .map(|build| build.trim().to_owned())
                 .filter(|build| !build.is_empty());
-            let context = Self::definition_context(connection, run, Some(queue), required, None).await?;
+            let context = Self::definition_context(connection, run, Some(queue), required, censused_started.as_ref()).await?;
             let (allowed, decision) = self.definition_allows(connection, run, worker, &context).await?;
             if !allowed {
                 return Ok(None);
@@ -6374,21 +6398,29 @@ where
             if let Some(successor) = Self::resume_undelivered_cancellation(&mut tx, &run_id, &task, &queue).await? {
                 created.push(successor);
             }
-            if let Some(successor) = Box::pin(Self::scope_request_resume(&mut tx, &run_id, task_id, &queue)).await? {
-                created.push(successor);
-            }
-            if Self::resume_scope_activity_wait_after_claim(&mut tx, &run_id, DB::optional_instant(&task, "leased_at")?).await?
-                && let Some(next) = Self::query("SELECT id FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='ready' ORDER BY created_at DESC,id DESC LIMIT 1")
-                    .bind(&run_id).fetch_optional(&mut *tx).await?
-            {
-                created.push(DB::string(&next, "id")?);
+            // Server #1683: one census decides which follow-up reads below
+            // can find anything. Without a scope request or a stop receipt,
+            // neither step below writes, and the message step takes the
+            // census's answers.
+            let leased_at = DB::optional_instant(&task, "leased_at")?;
+            let messages = Self::follow_up_census(&mut tx, &run_id, task_id).await?.messages(leased_at.is_some());
+            if messages.is_none() {
+                if let Some(successor) = Box::pin(Self::scope_request_resume(&mut tx, &run_id, task_id, &queue)).await? {
+                    created.push(successor);
+                }
+                if Self::resume_scope_activity_wait_after_claim(&mut tx, &run_id, leased_at).await?
+                    && let Some(next) = Self::query("SELECT id FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='ready' ORDER BY created_at DESC,id DESC LIMIT 1")
+                        .bind(&run_id).fetch_optional(&mut *tx).await?
+                {
+                    created.push(DB::string(&next, "id")?);
+                }
             }
             // PHP reports the run's next message task with the tasks the
             // commands created. A signal a scope's fence kept on its wait
             // gets its task here (Server #1882).
             let attempted = task_payload["workflow_signal_id"].as_str().or_else(|| task_payload["resume_source_id"].as_str())
                 .filter(|signal| !signal.is_empty());
-            if let Some(next) = Self::next_message_task(&mut tx, &run_id, &queue, attempted, HeldWaits::Scoped).await? {
+            if let Some(next) = Self::next_message_task(&mut tx, &run_id, &queue, attempted, HeldWaits::Scoped, messages).await? {
                 created.push(next);
             }
             let start_turn = start_turn.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);

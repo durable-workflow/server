@@ -45,9 +45,13 @@ store_methods! {
     /// Every eligibility probe for `run_id` in one statement. `last_sequence`
     /// is the run's `last_history_sequence`, the cutoff of the cause chain
     /// and activation probes; the others read through any sequence.
+    ///
+    /// The statement also returns the run's start payload (`Value::Null`
+    /// without one), as [`started_payload`](Self::started_payload) reads it,
+    /// so the claim's definition routing reads nothing more.
     pub(super) async fn replay_census(
         connection: &mut DB::Connection, run_id: &str, last_sequence: i64,
-    ) -> Result<ReplayCensus> {
+    ) -> Result<(ReplayCensus, serde_json::Value)> {
         let max = DB::HISTORY_SEQUENCE_MAX;
         let row = Self::query(DB::REPLAY_CENSUS_SQL)
             .bind(run_id).bind(run_id)
@@ -57,6 +61,7 @@ store_methods! {
             .bind(run_id).bind(last_sequence)
             .bind(run_id).bind(last_sequence)
             .bind(run_id).bind(max)
+            .bind(run_id)
             .bind(run_id)
             .bind(run_id)
             .fetch_one(&mut *connection).await?;
@@ -72,11 +77,19 @@ store_methods! {
             open_turn: flag("open_turn")?,
             local_policies: flag("local_policies")?,
         };
+        let started = match DB::optional_string(&row, "started_payload")? {
+            Some(text) => serde_json::from_str(&text)?,
+            None => serde_json::Value::Null,
+        };
         if cfg!(debug_assertions) {
             let probes = Self::replay_probes(connection, run_id, last_sequence).await?;
             assert_eq!(census, probes, "Server #1683 replay census disagrees with the eligibility probes for run {run_id}");
+            let read = sqlx::query(sqlx::AssertSqlSafe(DB::statement(super::run_describe::STARTED_PAYLOAD_SQL)))
+                .bind(run_id).fetch_optional(&mut *connection).await?
+                .map(|row| DB::document_row(&row, "payload")).transpose()?.unwrap_or(serde_json::Value::Null);
+            assert_eq!(started, read, "Server #1683 replay census disagrees with the start payload for run {run_id}");
         }
-        Ok(census)
+        Ok((census, started))
     }
 
     /// The probes the census replaces, each read on its own as before.
@@ -171,7 +184,7 @@ mod tests {
     #[test]
     fn mysql_census_positions_are_ordered_and_unique() {
         let statement = MySql::statement(MySql::REPLAY_CENSUS_SQL);
-        assert_eq!(statement.matches('?').count(), 21);
+        assert_eq!(statement.matches('?').count(), 22);
         assert!(!statement.contains("$1"), "{statement}");
         assert!(statement.contains("'$._server_workflow_turn_enrollment'"), "{statement}");
         assert!(statement.contains("'$.parallel_group_path[0]'"), "{statement}");
