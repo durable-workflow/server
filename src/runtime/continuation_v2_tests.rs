@@ -228,7 +228,9 @@ store_methods! {
     }
 
     pub(super) async fn qualify_v2_statement_counts(&self) {
-        let (_, short) = self.measured_v2_step("v2-counts-short", 0).await;
+        // Both histories hold a side effect, so both read the latest
+        // authored wait event (Server #1683 skips it for a run with none).
+        let (_, short) = self.measured_v2_step("v2-counts-short", 1).await;
         let (_, long) = self.measured_v2_step("v2-counts-long", 300).await;
         // Shared maintenance outside the v2 path: every transition's commit
         // projects the run summary from its history in 16-event pages (from
@@ -255,6 +257,16 @@ store_methods! {
             assert_eq!(counts.count(DB::QUERY_CACHE_PUT_PAIR), 1,
                 "the carried workflow claim stores its answer once: {:#?}", entries(counts));
             assert_eq!(counts.count("INSERT INTO dw_task_completions(task_id,receipt) VALUES ($1,$2)"), 2);
+            // Server #1683: the claim's census returns the start payload, one
+            // census answers the completion's follow-up reads, and the
+            // authored-sequence statement skips the scope read of a run
+            // with no scope event.
+            assert_eq!(counts.count(super::run_describe::STARTED_PAYLOAD_SQL), 0, "{:#?}", entries(counts));
+            assert_eq!(counts.count(super::follow_up_census::FOLLOW_UP_CENSUS_SQL), 1, "{:#?}", entries(counts));
+            for read in [super::follow_up_census::SCOPE_REQUESTS_SQL, super::follow_up_census::STOP_RECEIPTS_SQL,
+                super::follow_up_census::NEXT_UPDATE_SQL, super::follow_up_census::RECEIVED_SIGNALS_SQL, super::store::AUTHORED_SCOPES_SQL] {
+                assert_eq!(counts.count(read), 0, "{read}: {:#?}", entries(counts));
+            }
             assert_eq!(counts.count_prefix("UPDATE dw_task_completions SET receipt="), 0);
             // Server #1683: MySQL and MariaDB keep the savepoints of kept work
             // instead of releasing each one.
