@@ -706,6 +706,17 @@ where
         Ok(selected_key(&rollouts).map(str::to_owned))
     }
 
+    /// Server #2016: an accepted routing change that leaves the queue with a
+    /// selected build wakes the namespace's parked promoted-continuation
+    /// retries. Draining the newest promotion can select an older one, so
+    /// every accepted action counts.
+    async fn wake_after_routing_change(&self, tx: &mut Transaction<'_, DB>, accepted: bool, selected: Option<&str>) -> Result<bool> {
+        if !accepted || selected.is_none() {
+            return Ok(false);
+        }
+        Ok(Self::wake_promoted_build_refusals(tx, self.namespace.as_ref()).await? > 0)
+    }
+
     /// `lifecycleRejectionPayload`, with blockages in PHP's order.
     fn rejection(deployment: Option<Value>, mut blockages: Vec<Blockage>, scope: Option<Value>) -> Value {
         blockages.sort_by_key(Blockage::rank);
@@ -728,7 +739,11 @@ where
         let mut tx = self.begin().await?;
         let result = self.lifecycle(&mut tx, action, &task_queue, build.as_deref()).await?;
         let selected = Self::selected(&mut tx, self.namespace.as_ref(), &task_queue).await?;
+        let woken = self.wake_after_routing_change(&mut tx, result.is_ok(), selected.as_deref()).await?;
         tx.commit().await?;
+        if woken {
+            self.wake.notify_waiters();
+        }
         Ok(match result {
             Ok(deployment) => (StatusCode::OK, deployment.view(selected.as_deref(), iso)),
             Err((deployment, blockages)) => (StatusCode::CONFLICT,
@@ -808,7 +823,11 @@ where
         if let Action::Promote = action {
             let result = self.lifecycle(&mut tx, action, task_queue, build.as_deref()).await?;
             let selected = Self::selected(&mut tx, namespace, task_queue).await?;
+            let woken = self.wake_after_routing_change(&mut tx, result.is_ok(), selected.as_deref()).await?;
             tx.commit().await?;
+            if woken {
+                self.wake.notify_waiters();
+            }
             return Ok(match result {
                 Ok(deployment) => {
                     let view = deployment.view(selected.as_deref(), zulu);
@@ -834,7 +853,11 @@ where
         }).await?;
         Self::stamp_workers(&mut tx, namespace, task_queue, build.as_deref(), if draining { DRAINING } else { ACTIVE }, !draining).await?;
         let selected = Self::selected(&mut tx, namespace, task_queue).await?;
+        let woken = self.wake_after_routing_change(&mut tx, true, selected.as_deref()).await?;
         tx.commit().await?;
+        if woken {
+            self.wake.notify_waiters();
+        }
         let mut response = scope;
         response["drain_intent"] = json!(rollout.drain_intent);
         response["drained_at"] = zulu(rollout.drained_at);

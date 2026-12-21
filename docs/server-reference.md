@@ -1664,6 +1664,13 @@ progress begins with a fresh count. Run describe exposes the selected pending
 retry in `workflow_task_retry`. That view and run diagnostics show its
 `consecutive_fault_count` and `available_at`. Replay holds
 and waiting-for-history acknowledgements use their own paths.
+
+A continue-as-new refused as `promoted_build_unavailable` and reported with
+that failure reason backs off on the same schedule. An accepted build-id or
+deployment action that leaves its task queue with a selected build (promote,
+resume, drain or rollback) makes every such waiting retry in the namespace
+available at once, so a promotion doesn't wait out the backoff. A retry that
+is refused again backs off for longer.
 - `POST /api/worker/register` — Register a worker
 - `DELETE /api/worker/registrations/{workerId}` — Legacy worker self-deregistration
 - `POST /api/worker/registrations/{workerId}/deregister` — Fenced worker self-deregistration when advertised by the server. See [the retry and authority contract](worker-deregistration-contract.md).

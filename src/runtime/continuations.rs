@@ -187,6 +187,43 @@ where
         Err(refuse_target("unsupported_target_build", false))
     }
 
+    /// Server #2016: a refused promoted continuation waits out its fault
+    /// backoff rather than spinning. A build-routing change that leaves a
+    /// promoted build selected (a promotion, drain, resume or rollback) makes
+    /// every parked retry in the namespace available at once, in the same
+    /// transaction.
+    /// The continuation can target another queue than its task's, so the
+    /// whole namespace is woken; a retry that is still refused backs off
+    /// again. Returns how many retries were woken.
+    pub(super) async fn wake_promoted_build_refusals(tx: &mut Transaction<'_, DB>, namespace: &str) -> Result<usize> {
+        let at = now();
+        let parked = Self::query(
+            "SELECT id,workflow_run_id,attempt_count,payload FROM workflow_tasks \
+             WHERE status='ready' AND available_at>$1 AND namespace=$2 AND task_type='workflow' \
+             AND lease_owner IS NULL AND repair_available_at IS NULL",
+        )
+            .bind(DB::bind_time(at)).bind(namespace).fetch_all(&mut **tx).await?;
+        let mut woken = 0;
+        for task in &parked {
+            let Some(payload) = DB::optional_document_row(task, "payload")? else {
+                continue;
+            };
+            let refusal = &payload[REFUSAL_FIELD];
+            if refusal["reason"] != PROMOTED_BUILD_UNAVAILABLE
+                || refusal["workflow_task_attempt"].as_i64() != Some(DB::number(task, "attempt_count")?)
+                || payload["replay_blocked"] == true
+            {
+                continue;
+            }
+            Self::query("UPDATE workflow_tasks SET available_at=$1,updated_at=$2 WHERE id=$3 AND status='ready'")
+                .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(DB::string(task, "id")?)
+                .execute(&mut **tx).await?;
+            tx.summary_changed(&DB::string(task, "workflow_run_id")?);
+            woken += 1;
+        }
+        Ok(woken)
+    }
+
     /// The most recent workflow task is authoritative even when its claim
     /// cleared the marker. Older failed rows can still carry the same refusal.
     pub(super) async fn observed_continuation_refusal(&self, run: &str) -> Result<Value> {
