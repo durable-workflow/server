@@ -1622,6 +1622,7 @@ async fn cluster(
         "control_plane": {"version": "2", "request_contract": request_contract},
         "worker_protocol": {"version": super::WORKER_PROTOCOL_VERSION, "server_capabilities": worker_capabilities,
             "answer_capabilities": answer_capabilities, "answer_capabilities_digest": answer_capabilities_digest,
+            "worker_runtimes": super::worker_admission::worker_runtimes(),
             "negotiation": super::cluster_info::worker_protocol_negotiation()},
         "auth_composition_contract": auth_composition,
         "principal_attribution_contract": principal_attribution,

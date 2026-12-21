@@ -27,7 +27,7 @@ fn on(runtime: Runtime) -> Runtime {
 }
 
 fn strict_registration(capabilities: Value, workflows: Value) -> Value {
-    json!({"worker_id":"strict","task_queue":"test","runtime":"python",
+    json!({"worker_id":"strict","task_queue":"test","runtime":"other","runtime_detail":"bash, curl and jq",
         "supported_workflow_types":workflows,"supported_activity_types":["act"],"capabilities":capabilities})
 }
 

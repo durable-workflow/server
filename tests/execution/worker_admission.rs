@@ -288,3 +288,82 @@ async fn parallel_group_policy_registration_preserves_the_canonical_descriptor()
     assert_eq!(described["capability_manifest"][name], canonical, "{described}");
     assert_eq!(described["capability_manifest"]["worker_sessions"], affinity(false, false, false)["worker_sessions"]);
 }
+
+// Server #1984: a worker written without an SDK registers as `other`, with
+// optional free text about what it runs on.
+#[tokio::test]
+async fn a_worker_without_an_sdk_registers_as_other() {
+    let (_database, app) = app().await;
+    let (status, info) = request(&app, "GET", "/api/cluster/info", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{info}");
+    let runtimes = &info["worker_protocol"]["worker_runtimes"];
+    assert_eq!(runtimes["neutral"], "other", "{runtimes}");
+    assert_eq!(runtimes["runtime_detail"]["max_characters"], 128, "{runtimes}");
+    // Every advertised runtime registers. Only SDK names carry version ranges.
+    for runtime in runtimes["accepted"].as_array().unwrap() {
+        let (status, body) = register_at(&app, "1.20", json!({"worker_id": format!("runs-{}", runtime.as_str().unwrap()),
+            "runtime": runtime, "capability_manifest": affinity(false, false, false)})).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(&body["runtime"], runtime, "{body}");
+        assert!(body.get("runtime_detail").is_none(), "{body}");
+    }
+    assert!(info["supported_sdk_versions"].get("other").is_none(), "{info}");
+    assert!(info["client_compatibility"]["clients"].get("other").is_none(), "{info}");
+
+    // The detail is trimmed, stored as sent otherwise, and shown as is.
+    let detail = "bash 5.2, <b>curl</b> & jq λ";
+    let register = |detail: Value| register_at(&app, "1.20", json!({"runtime": "other", "runtime_detail": detail,
+        "sdk_version": "0.0.1", "supported_activity_types": ["act"], "process_metrics": {"process_id": 7},
+        "capability_manifest": affinity(false, false, false)}));
+    let (status, body) = register(json!(format!("  {detail} "))).await;
+    assert_eq!((status, &body["runtime_detail"]), (StatusCode::CREATED, &json!(detail)), "{body}");
+    let shown = async || {
+        let (status, worker) = request(&app, "GET", "/api/workers/admitted", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{worker}");
+        assert_eq!(worker["runtime"], "other", "{worker}");
+        let metrics = worker["process_metrics"].as_object().unwrap();
+        assert!(!metrics.keys().any(|key| key.contains("runtime")), "{worker}");
+        let (_, listed) = request(&app, "GET", "/api/workers?task_queue=test", Value::Null).await;
+        let entry = listed["workers"].as_array().unwrap().iter().find(|entry| entry["worker_id"] == "admitted").unwrap();
+        assert_eq!(entry["runtime_detail"], worker["runtime_detail"], "{listed}");
+        let (status, queue) = request(&app, "GET", "/api/task-queues/test", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{queue}");
+        let pollers = queue["pollers"].as_array().unwrap();
+        let poller = pollers.iter().find(|poller| poller["worker_id"] == "admitted").unwrap();
+        assert_eq!((&poller["runtime"], &poller["runtime_detail"]), (&json!("other"), &worker["runtime_detail"]), "{queue}");
+        assert!(pollers.iter().any(|poller| poller["worker_id"] == "runs-rust" && poller["runtime_detail"].is_null()), "{queue}");
+        worker["runtime_detail"].clone()
+    };
+    assert_eq!(shown().await, detail);
+
+    // Heartbeats keep it, with and without process metrics.
+    for heartbeat in [json!({"worker_id": "admitted"}), json!({"worker_id": "admitted", "process_metrics": {"memory_bytes": 9}})] {
+        let (status, body) = request(&app, "POST", "/api/worker/heartbeat", heartbeat).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(shown().await, detail);
+    }
+    // A worker cannot set it through its process metrics.
+    let (status, body) = request(&app, "POST", "/api/worker/heartbeat",
+        json!({"worker_id": "admitted", "process_metrics": {"_runtime_detail": "forged", "memory_bytes": 9}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(shown().await, detail);
+
+    // The bound counts characters, and a new registration replaces the detail.
+    let longest = "λ".repeat(128);
+    assert_eq!(register(json!(longest)).await.0, StatusCode::CREATED);
+    assert_eq!(shown().await, longest);
+    for refused in [json!("λ".repeat(129)), json!("a\u{1b}[31mb"), json!("a\nb"), json!("a\u{202e}b"), json!(7)] {
+        let (status, body) = published_schemas::refusing("a runtime detail that is too long, not text or not displayable",
+            register(refused.clone())).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}: {body}");
+        assert!(body["errors"]["runtime_detail"].is_array(), "{refused}: {body}");
+        assert_eq!(shown().await, longest, "a refused registration changes nothing");
+    }
+    for cleared in [json!(""), Value::Null] {
+        assert_eq!(register(json!("set")).await.0, StatusCode::CREATED);
+        let (status, body) = register(cleared).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(body.get("runtime_detail").is_none(), "{body}");
+        assert_eq!(shown().await, Value::Null);
+    }
+}

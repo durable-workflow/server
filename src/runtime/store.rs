@@ -3244,11 +3244,13 @@ where
         {
             error.log_background_failure("worker_registration_expiry_failed");
         }
-        Ok(
-            json!({"worker_id": worker_id, "registration_token":token, "registered": true, "namespace": self.namespace.as_ref(), "task_queue": queue,
+        let mut receipt = json!({"worker_id": worker_id, "registration_token":token, "registered": true, "namespace": self.namespace.as_ref(), "task_queue": queue,
             "runtime": body["runtime"], "build_id": body["build_id"], "heartbeat_interval_seconds": config.worker_heartbeat_interval_seconds,
-            "status": status, "capabilities": body["capabilities"], "capability_manifest": body["capability_manifest"]}),
-        )
+            "status": status, "capabilities": body["capabilities"], "capability_manifest": body["capability_manifest"]});
+        if let Some(detail) = body["runtime_detail"].as_str() {
+            receipt["runtime_detail"] = json!(detail);
+        }
+        Ok(receipt)
     }
 
     /// The worker-plane unfenced deregistration.

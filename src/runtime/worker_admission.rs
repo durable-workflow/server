@@ -25,7 +25,33 @@ pub(super) const PARALLEL_GROUP_POLICIES: &str = "parallel_group_policies";
 /// The version 1 policy names, in canonical order.
 pub(super) const GROUP_POLICIES: &[&str] = &["propagate", "cancel_remaining", "settle"];
 
-const RUNTIMES: &[&str] = &["php", "python", "rust", "typescript", "go", "java", "external"];
+/// The first-party SDK names, then `java` and `external`, which registration
+/// has always accepted, then the neutral name.
+const RUNTIMES: &[&str] = &["go", "php", "python", "rust", "typescript", "java", "external", NEUTRAL_RUNTIME];
+/// What a worker without a Durable Workflow SDK registers as (Server #1984).
+/// Nothing keys behavior to it: SDK version ranges and the like stay with the
+/// SDK names.
+const NEUTRAL_RUNTIME: &str = "other";
+/// The longest `runtime_detail`, in characters.
+const RUNTIME_DETAIL_CHARS: i64 = 128;
+
+/// Workers author `runtime_detail` freely and operators read it in terminals
+/// and browsers, so text that could restyle or reorder what surrounds it is
+/// refused: control characters, line separators, and the invisible and
+/// bidirectional format characters.
+fn displayable(text: &str) -> bool {
+    !text.chars().any(|character| {
+        character.is_control()
+            || matches!(character, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+    })
+}
+
+/// `worker_protocol.worker_runtimes` in cluster info: what a registration's
+/// `runtime` and `runtime_detail` may hold.
+pub(super) fn worker_runtimes() -> Value {
+    json!({"accepted": RUNTIMES, "neutral": NEUTRAL_RUNTIME, "runtime_detail": {"max_characters": RUNTIME_DETAIL_CHARS}})
+}
 const MANIFEST_REQUIRED: &[Rule] = &[Required, Array, RequiredArrayKeys(AFFINITY)];
 const MANIFEST_NULLABLE: &[Rule] = &[Nullable, Array, RequiredArrayKeys(AFFINITY)];
 
@@ -36,6 +62,7 @@ fn rules(manifest: &'static [Rule]) -> Vec<(&'static str, &'static [Rule])> {
         ("worker_id", &[Nullable, String, Max(255)]),
         ("task_queue", &[Required, String, Max(255)]),
         ("runtime", &[Required, String, In(RUNTIMES)]),
+        ("runtime_detail", &[Nullable, String, Max(RUNTIME_DETAIL_CHARS), Pattern(displayable)]),
         ("sdk_version", &[Nullable, String, Max(64)]),
         ("build_id", &[Nullable, String, Max(255)]),
         ("supported_workflow_types", &[Nullable, Array]),
@@ -327,6 +354,16 @@ mod tests {
         assert!(!at_least(Some("1.9"), "1.18"));
         assert!(at_least(Some("2.0"), "1.20"));
         assert!(!at_least(None, "1.0"));
+    }
+
+    #[test]
+    fn runtime_detail_refuses_text_that_changes_how_its_surroundings_read() {
+        for text in ["bash 5.2, curl 8.5 & jq 1.7", "Elixir λ", "<script>alert(1)</script>", "日本語 🐚"] {
+            assert!(displayable(text), "{text:?}");
+        }
+        for text in ["a\nb", "a\tb", "\u{1b}[31mred", "a\u{85}b", "a\u{9b}31m", "a\u{202e}b", "a\u{2066}b", "a\u{200b}b", "a\u{2028}b", "a\u{e0041}b"] {
+            assert!(!displayable(text), "{text:?}");
+        }
     }
 
     #[test]

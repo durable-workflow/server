@@ -432,6 +432,8 @@ export interface Worker {
   namespace: string;
   task_queue: string;
   runtime: string;
+  /** Free text the worker registered. Untrusted: render it only as text. */
+  runtime_detail?: string | null;
   sdk_version: string | null;
   build_id: string | null;
   status: string;
