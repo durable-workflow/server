@@ -66,6 +66,19 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.20.0 / Server 3.73.0 (native)
+
+Chart 6.20.0 selects [native Server 3.73.0](../../../../docs/releases/3.73.0.md).
+It uses the same database schema as 3.72.0, so an upgrade from chart 6.19.0
+needs no schema step, and the chart's values are unchanged.
+
+- A continue-as-new refused as `promoted_build_unavailable` takes the
+  workflow-task fault backoff instead of being retried at once. An accepted
+  promote, resume, drain or rollback that leaves its task queue with a
+  selected build wakes those retries in the same transaction (#2016, #2022).
+- Each workflow step sends fewer statements on the writer path (#1683,
+  #2025).
+
 ### Chart 6.19.0 / Server 3.72.0 (native)
 
 Chart 6.19.0 selects [native Server 3.72.0](../../../../docs/releases/3.72.0.md).
