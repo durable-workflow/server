@@ -5,11 +5,11 @@ type: application
 # The chart's own semver version. Bumped on every chart release; treated as
 # independent of the server image version (appVersion). Breaking-change rules
 # for this version live in docs/UPGRADING.md alongside the chart.
-version: 6.18.1
+version: 6.19.0
 # The immutable native Durable Workflow Server this chart release packages.
 # The onboarding default in values.yaml and appVersion are generated from the
 # checked-in source release record (helm_chart.app_version).
-appVersion: "3.71.0"
+appVersion: "3.72.0"
 kubeVersion: ">=1.27.0-0"
 home: https://durable-workflow.com/docs/deployment/
 sources:
@@ -28,10 +28,12 @@ annotations:
   # exact commit that most recently changed the packaged chart.
   org.opencontainers.image.source: https://github.com/durable-workflow/server
   dev.durable-workflow.source-revision: "unreleased"
-  dev.durable-workflow.image-reference: "docker.io/durableworkflow/server:3.71.0"
+  dev.durable-workflow.image-reference: "docker.io/durableworkflow/server:3.72.0"
   artifacthub.io/license: MIT
   artifacthub.io/category: integration-delivery
   # Free-form changelog for the current chart release shown by Artifact Hub.
   artifacthub.io/changes: |
-    - kind: changed
-      description: "Still selects Server 3.71.0 (native). The chart's home, README, values comments, install notes and upgrade guide link to the unversioned docs at durable-workflow.com/docs/ instead of the retired /docs/2.0/ paths. Same schema and values as 6.18.0. See docs/UPGRADING.md."
+    - kind: fixed
+      description: "Selects Server 3.72.0 (native): takeover carries a PHP schedule's search attributes over and seeds the runs Native starts with them, instead of refusing the schedule (#2006, #2018)."
+    - kind: added
+      description: "Server 3.72.0 publishes worker_protocol.answer_capabilities and answer_capabilities_digest in cluster info, the object a worker answer's capabilities digest names (#2017, #2019), and checks every history it returns against the catalog 20 history event payload schema (#2020). Same schema as 3.71.0; values are unchanged. See docs/UPGRADING.md."
