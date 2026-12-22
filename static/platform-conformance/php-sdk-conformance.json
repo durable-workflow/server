@@ -136,7 +136,6 @@
       "search-attributes": {
         "command": "scripts/conformance/php-sdk-published-artifacts.sh --scope search-attributes --result-dir <result-dir>",
         "result_file": "sdk-php-search-attributes-shard.json",
-        "aggregate_handoff": "scripts/conformance/search-attributes-published-artifacts.sh",
         "standalone_connectivity_package": "durable-workflow/sdk",
         "workflow_standalone_client_or_worker_loaded": false,
         "required_environment": [
