@@ -3773,6 +3773,38 @@ mod history_cache {
         tx.rollback().await.unwrap();
     }
 
+    #[test]
+    fn mysql_converts_the_scope_statements() {
+        use super::super::backend::Backend;
+        assert_eq!(sqlx::MySql::statement(super::SCOPE_MARKERS_SQL).matches('?').count(), 1);
+        assert_eq!(sqlx::MySql::statement(super::STOP_EVENTS_SQL).matches('?').count(), 2);
+    }
+
+    // Server #2091: a history of several pages is read whole, and a snapshot
+    // keeps no user data of the recorded steps.
+    #[tokio::test]
+    async fn a_long_history_is_read_in_pages() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("long-history.sqlite");
+        let runtime = super::super::Runtime::open(path.to_str().unwrap(), "test-token".into()).await.unwrap();
+        let store = runtime.sqlite_store();
+        let mut tx = store.begin().await.unwrap();
+        sqlx::query("WITH RECURSIVE step(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM step WHERE n<12000) \
+            INSERT INTO workflow_history_events(id,workflow_run_id,sequence,event_type,payload) \
+            SELECT 'event-'||n,'run-a',n,'ActivityCompleted','{\"sequence\":'||n||',\"result\":\"large\"}' FROM step")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let events = Store::scope_events(&mut tx, "run-a").await.unwrap();
+        assert!(events.iter().map(|event| event.sequence).eq(1..=12000));
+        assert_eq!(*events[11999].payload, serde_json::json!({"sequence": 12000}));
+        append(&mut tx, "run-a", 12001).await;
+        let start = read();
+        assert_eq!(Store::scope_events(&mut tx, "run-a").await.unwrap().len(), 12001);
+        assert_eq!(read() - start, 1);
+        tx.rollback().await.unwrap();
+    }
+
     async fn call(app: &axum::Router, path: &str, body: serde_json::Value) -> (axum::http::StatusCode, serde_json::Value) {
         use tower::ServiceExt;
         let worker = path.starts_with("/api/worker/");
