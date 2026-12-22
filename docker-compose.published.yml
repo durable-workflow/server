@@ -43,7 +43,7 @@ services:
       # DW_AUTH_TOKEN is set. Native requires this shared token and accepts it
       # for every role (it refuses DW_AUTH_BACKWARD_COMPATIBLE=false), so use a
       # strong random value outside local testing. The role tokens add
-      # narrower worker, operator and admin tokens.
+      # narrower worker, operator, admin and read-only viewer tokens.
       DW_AUTH_DRIVER: ${DW_AUTH_DRIVER:-token}
       DW_AUTH_TOKEN: ${DW_AUTH_TOKEN:?Set DW_AUTH_TOKEN, for example export DW_AUTH_TOKEN=dev-token for local testing}
       DW_RUNTIME_CREDENTIALS_ENABLED: ${DW_RUNTIME_CREDENTIALS_ENABLED:-false}
@@ -51,8 +51,16 @@ services:
       DW_OPERATOR_TOKEN: ${DW_OPERATOR_TOKEN:-}
       DW_ADMIN_TOKEN: ${DW_ADMIN_TOKEN:-}
       DW_VIEWER_TOKEN: ${DW_VIEWER_TOKEN:-}
+      # The operator UI, off by default. Empty settings keep the Server's
+      # defaults. Its session cookie is Secure, so serve it over HTTPS; set
+      # DW_WATERLINE_COOKIE_SECURE=false only for plain HTTP in development.
       DW_WATERLINE_ENABLED: ${DW_WATERLINE_ENABLED:-false}
       DW_WATERLINE_PATH: ${DW_WATERLINE_PATH:-/waterline}
+      DW_WATERLINE_COOKIE_SECURE: ${DW_WATERLINE_COOKIE_SECURE:-}
+      DW_WATERLINE_SESSION_TTL_SECONDS: ${DW_WATERLINE_SESSION_TTL_SECONDS:-}
+      DW_WATERLINE_SESSION_IDLE_SECONDS: ${DW_WATERLINE_SESSION_IDLE_SECONDS:-}
+      DW_WATERLINE_ENV_NAME: ${DW_WATERLINE_ENV_NAME:-}
+      DW_WATERLINE_ENV_COLOR: ${DW_WATERLINE_ENV_COLOR:-}
       DW_HTTP_ACCESS_LOG: ${DW_HTTP_ACCESS_LOG:-false}
       DW_ORDERED_CONDITION_WAIT_AUTHORING: ${DW_ORDERED_CONDITION_WAIT_AUTHORING:-0}
     volumes:

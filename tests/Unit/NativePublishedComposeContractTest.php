@@ -84,6 +84,10 @@ class NativePublishedComposeContractTest extends TestCase
         }
         $this->assertSame('${DW_WATERLINE_ENABLED:-false}', $environment['DW_WATERLINE_ENABLED']);
         $this->assertSame('${DW_WATERLINE_PATH:-/waterline}', $environment['DW_WATERLINE_PATH']);
+        // The Server reads an empty value as its default.
+        foreach (['COOKIE_SECURE', 'SESSION_TTL_SECONDS', 'SESSION_IDLE_SECONDS', 'ENV_NAME', 'ENV_COLOR'] as $setting) {
+            $this->assertSame('${DW_WATERLINE_'.$setting.':-}', $environment['DW_WATERLINE_'.$setting] ?? null);
+        }
         foreach (array_keys($environment) as $name) {
             $this->assertDoesNotMatchRegularExpression('/^(REDIS_|QUEUE_|CACHE_|APP_)/', $name);
         }

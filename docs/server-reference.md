@@ -118,6 +118,17 @@ curl -X POST http://localhost:8080/api/worker/register \
   -d '{"worker_id":"compose-worker","task_queue":"compose","runtime":"python"}'
 ```
 
+To open the [operator UI](#operator-ui-waterline) on the same machine, turn it
+on and start the stack again. Then go to `http://localhost:8080/waterline/` and
+sign in with `DW_AUTH_TOKEN`:
+
+```bash
+export DW_WATERLINE_ENABLED=true
+export DW_WATERLINE_COOKIE_SECURE=false # plain HTTP, development only
+
+docker compose -f docker-compose.published.yml up -d --wait
+```
+
 #### Single-Node Production Compose
 
 This recipe is for a small self-hosted deployment on one Docker host. It keeps
