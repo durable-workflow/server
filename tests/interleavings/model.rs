@@ -822,8 +822,9 @@ impl World {
             "supported_workflow_types": [self.scenario.workflow_type],
             "supported_activity_types": self.scenario.activity_types,
             "capabilities": ["cooperative_cancellation", "activity_cancellation_acknowledgement",
-                "update_validation_tasks", "workflow_updates", "query_tasks"],
+                "update_validation_tasks", "workflow_updates", "query_tasks", "parallel_group_policies"],
             "capability_manifest": {
+                "parallel_group_policies": {"supported": true, "version": 1, "policies": ["cancel_remaining"]},
                 "local_activities": {"supported": false},
                 "worker_sessions": {"supported": false},
                 "sticky_execution": {"supported": false},

@@ -248,7 +248,8 @@ where
     /// Server #1800: a scope delivery asks an open child to cancel under
     /// the scope's request, as the workflow that started it. A child that
     /// already holds a request under another root is refused before
-    /// anything is written; one under the same root keeps its request.
+    /// anything is written; one under the same root, or from a failed group
+    /// of the same parent, keeps its request.
     pub(super) async fn request_scoped_child_cancellation(
         tx: &mut Transaction<'_, DB>,
         boundary: &ChildBoundary,
@@ -256,6 +257,12 @@ where
         caller: &Value,
     ) -> Result<()> {
         let existing = Self::current_cancellation_context(tx, &boundary.child_run).await?;
+        // Server #2077: a failed `cancel_remaining` group of this parent has
+        // already asked the child to cancel. The child keeps that request.
+        let own_run = &caller["workflow"]["parent_run_id"];
+        if existing.as_ref().is_some_and(|existing| existing["source"] == "parallel_group" && existing["root_workflow_run_id"] == *own_run) {
+            return Ok(());
+        }
         if existing.is_some_and(|existing| existing["root_request_id"] != parent["root_request_id"]) {
             return Err(refuse(StatusCode::CONFLICT, "cancellation_scope_child_request_refused"));
         }

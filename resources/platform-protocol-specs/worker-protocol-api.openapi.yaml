@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "114"
+  version: "115"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -297,6 +297,14 @@ x-durable-workflow-cancellation-scope-execution:
     ready: on_receipt
     lifetime: original_finite_schedule_to_close_timeout
     invalid_member: { status: 409, reason: cancellation_scope_activity_abandon_not_supported }
+  members_cancelled_by_the_run:
+    issue: https://github.com/durable-workflow/server/issues/2077
+    by: [failed_cancel_remaining_group, resolved_selection]
+    events: [ActivityCancelled, TimerCancelled]
+    recognized_by: neither_cancellation_scope_nor_workflow_command_id
+    receipt: { fenced: false, history_event_id: null }
+    history: none
+    ready: at_once_also_when_recorded_after_the_preparation
   scoped_activity_stop:
     issue: https://github.com/durable-workflow/server/issues/1991
     policy: wait_cancellation_completed
@@ -328,6 +336,7 @@ x-durable-workflow-cancellation-scope-execution:
     child_request_context_v2: not_sent_children_may_be_replayed_by_sdks_that_read_only_v1
     ready: { try_cancel: on_receipt, abandon: on_receipt, wait_cancellation_completed: on_resolution, already_terminal: on_resolution }
     not_ready: { status: 409, delivered: false, reason: cancellation_scope_child_completion_not_established }
+    child_requested_by_a_failed_group_of_this_run: { request_outcome: accepted, request: the_groups_request_is_kept }
     competing_child_root: { status: 409, reason: cancellation_scope_child_request_refused, recorded: false }
   competing_roots: { event: CancellationScopeRequestConflicted, reason: cancellation_root_conflict, recorded: once_per_parent_and_incoming_root }
 x-durable-workflow-cooperative-cancellation-contract:

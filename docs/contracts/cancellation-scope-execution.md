@@ -241,6 +241,13 @@ then `deliver` at the same boundary.
 - **Timers** are fenced with `TimerCancelled`
   (`scoped-timer-cancellation/v1`). A timer that has already fired is
   reported with `fenced: false`.
+- **Members the run already cancelled.** A failed `cancel_remaining` group
+  and a resolved selection cancel activities and timers themselves. Such an
+  `ActivityCancelled` or `TimerCancelled` has no `cancellation_scope` block
+  and no `workflow_command_id`. It is the member's outcome: delivery writes
+  nothing for it, reports it with `fenced: false` and `history_event_id:
+  null`, and counts it as ready. This also holds if it was recorded after
+  the preparation.
 - **Children.** The parent records `ChildCancellationRequested` once per
   child, with no `workflow_command_id` and a `cancellation_scope` block of
   schema `durable-workflow.scoped-child-cancellation/v1` that names the
@@ -252,7 +259,10 @@ then `deliver` at the same boundary.
   - `already_terminal`: the child had closed.
   - `abandoned`: the `abandon` policy. The child keeps running.
 
-  A child that holds a request under another root is refused with
+  A child that a failed `cancel_remaining` group of this run has already
+  asked to cancel keeps that request, with its own root and deadline. The
+  receipt is `accepted` and names that request. A child that holds any other
+  request under another root is refused with
   `cancellation_scope_child_request_refused`, and nothing is written. Once
   the child has closed, the parent records `ChildCancellationResolved` with
   `child_status`, `child_terminal_history_event_id` and

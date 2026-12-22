@@ -354,3 +354,86 @@ async fn a_scoped_child_can_race_a_timer_and_the_scope_delivers_at_the_handle() 
     runtime.close().await;
     database.remove().await;
 }
+
+/// A selection's loser that the workflow cancelled keeps that outcome when
+/// its scope is cancelled later, and the delivery goes through (Server #2077).
+#[tokio::test]
+async fn a_scope_is_cancelled_after_its_selection_cancelled_the_loser() {
+    for loser in ["timer", "activity"] {
+        let database = TestDatabase::new().await;
+        let runtime = database.open().await.unwrap();
+        let app = router(runtime.clone());
+        let (status, body) = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id": PARENT, "task_queue": "test",
+            "runtime": "php", "supported_workflow_types": ["echo"], "supported_activity_types": ["act"],
+            "capabilities": ["cooperative_cancellation"]}), "1.20").await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let call = async |task: &Value, route: &str, mut body: Value| {
+            body["lease_owner"] = task["lease_owner"].clone();
+            body["workflow_task_attempt"] = task["workflow_task_attempt"].clone();
+            request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/{route}", task["task_id"].as_str().unwrap()), body, "1.20").await
+        };
+        let claim = async |kind: &str| {
+            let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/{kind}-tasks/poll"),
+                json!({"worker_id": PARENT, "task_queue": "test", "timeout_seconds": 0}), "1.20").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["task"].clone()
+        };
+        let started = start(&app, "scope-after-selection").await;
+        let first = claim("workflow").await;
+        let (status, opened) = call(&first, "cancellation-scopes/open", json!({"sequence": 1, "parent_scope_id": "root"})).await;
+        assert_eq!(status, StatusCode::OK, "{opened}");
+        let scope = opened["scope_id"].clone();
+        let activity = json!({"type": "schedule_activity", "activity_type": "act", "arguments": envelope(Payload::Array(vec![]))});
+        let delay = if loser == "timer" { 3600 } else { 1 };
+        let pair = selection_pair(2, "mixed", [(activity, "work", "activity"), (timer_command(delay), "delay", "timer")]);
+        let mut commands = pair.as_array().unwrap().clone();
+        for member in &mut commands {
+            member["cancellation_scope_id"] = scope.clone();
+        }
+        let (status, body) = call(&first, "complete", json!({"commands": commands})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if loser == "timer" {
+            let work = claim("activity").await;
+            let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/activity-tasks/{}/complete", work["task_id"].as_str().unwrap()),
+                json!({"lease_owner": work["lease_owner"], "activity_attempt_id": work["activity_attempt_id"],
+                    "result": envelope(Payload::Long(1))}), "1.20").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        } else {
+            wait_for(&app, &started, "TimerFired").await;
+        }
+        let history = wait_for(&app, &started, "SelectionResolved").await;
+        let (scheduled, identity, cancelled) = if loser == "timer" {
+            ("TimerScheduled", "timer_id", "TimerCancelled")
+        } else {
+            ("ActivityScheduled", "activity_execution_id", "ActivityCancelled")
+        };
+        let member = &events_of(&history, scheduled)[0]["payload"];
+        let cancel = json!({"type": "cancel_selection_operation", "selection_group_id": member["parallel_group_id"],
+            "member_key": member["selection_member_key"], "member_index": member["selection_member_index"],
+            "member_base_sequence": member["selection_member_base_sequence"], "member_size": 1,
+            "operation_kind": loser, "operation_identity": member[identity]});
+        let resolved = claim("workflow").await;
+        let (status, body) = call(&resolved, "complete", json!({"commands": [cancel,
+            {"type": "start_timer", "delay_seconds": 600, "cancellation_scope_id": scope},
+            {"type": "request_scope_cancellation", "scope_id": scope, "reason": "stop"}]})).await;
+        assert_eq!(status, StatusCode::OK, "{loser}: {body}");
+        let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+        let request = events_of(&history, "ScopeCancellationRequested")[0]["payload"]["request_id"].clone();
+        let resume = claim("workflow").await;
+        let at = json!({"scope_id": scope, "request_id": request, "sequence": 4, "call_kind": "timer"});
+        let (status, prepared) = call(&resume, "cancellation-scopes/prepare", at.clone()).await;
+        assert_eq!((status, &prepared["prepared"]), (StatusCode::OK, &json!(true)), "{loser}: {prepared}");
+        let (status, delivered) = call(&resume, "cancellation-scopes/deliver", at).await;
+        assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{loser}: {delivered}");
+        let field = if loser == "timer" { "timer_cancellations" } else { "activity_cancellations" };
+        let receipt = delivered[field].as_array().unwrap().iter()
+            .find(|receipt| receipt["sequence"] == if loser == "timer" { 3 } else { 2 }).unwrap_or_else(|| panic!("{loser}: {delivered}"));
+        assert_eq!((&receipt["fenced"], &receipt["history_event_id"]), (&json!(false), &Value::Null), "{loser}: {delivered}");
+        let after = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+        let own = |history: &Value| events_of(history, cancelled).into_iter()
+            .filter(|event| event["payload"]["sequence"] == receipt["sequence"]).collect::<Vec<_>>();
+        assert_eq!((own(&after).len(), own(&after)), (1, own(&history)), "{loser}");
+        runtime.close().await;
+        database.remove().await;
+    }
+}

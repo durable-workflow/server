@@ -1475,6 +1475,14 @@ fn timer_terminal<'a>(events: &'a [Event], timer_id: &str, sequence: i64) -> Res
     Ok(terminal)
 }
 
+/// Server #2077: the run cancelled this activity or timer itself, because its
+/// `cancel_remaining` group failed or its selection had another winner. That
+/// is the member's own outcome, as a completion is, and not a scope's fence.
+/// A run's and a scope's cancellation name their request instead.
+fn settled_by_the_run(event: &Event) -> bool {
+    matches!(event.kind.as_str(), "ActivityCancelled" | "TimerCancelled") && event.payload.get("cancellation_scope").is_none() && event.command_id.is_none()
+}
+
 /// `assertReceipt`: a scoped timer cancellation recorded for this reference.
 fn timer_receipt(events: &[Event], run: &RunFacts, reference: &Reference, terminal: &Event) -> Result<()> {
     let snapshot = &terminal.payload["cancellation_scope"];
@@ -1530,7 +1538,8 @@ fn receipts(events: &[Event], reference: &Reference, delivery: &Event) -> Result
         let timer_id = member["timer_id"].as_str().unwrap_or_default();
         let terminal = timer_terminal(&prefix, timer_id, member["sequence"].as_i64().unwrap_or_default())?
             .ok_or_else(|| no("cancellation_scope_timer_fence_not_established"))?;
-        let cancelled = terminal.kind == "TimerCancelled";
+        let waited = reference.wait_members.iter().any(|wait| wait["timer_id"] == timer_id);
+        let cancelled = terminal.kind == "TimerCancelled" && (waited || !settled_by_the_run(terminal));
         result.timers.push(json!({"fenced": cancelled, "history_event_id": if cancelled { json!(terminal.id) } else { Value::Null },
             "timer_id": timer_id, "sequence": member["sequence"]}));
     }
@@ -1542,9 +1551,9 @@ fn receipts(events: &[Event], reference: &Reference, delivery: &Event) -> Result
         let execution = &member["activity_execution_id"];
         let scheduled = prefix.iter().find(|event| event.kind == "ActivityScheduled" && &event.payload["activity_execution_id"] == execution);
         let abandoned = scheduled.is_some_and(|scheduled| scheduled.payload["activity"]["cancellation_policy"] == "abandon");
-        // An abandoned member is never fenced; a group's cancellation of it
-        // is its own outcome, not this delivery's receipt.
-        let cancelled = prefix.iter().find(|event| !abandoned && event.kind == "ActivityCancelled"
+        // An abandoned member is never fenced; a group's cancellation of a
+        // member is its own outcome, not this delivery's receipt.
+        let cancelled = prefix.iter().find(|event| !abandoned && event.kind == "ActivityCancelled" && !settled_by_the_run(event)
             && &event.payload["activity_execution_id"] == execution);
         let mut receipt = match cancelled {
             Some(cancelled) => fenced_activity(cancelled, &reference.context),
@@ -2491,7 +2500,7 @@ store_methods! {
                 continue;
             }
             let cancelled = events.iter().find(|event| event.kind == "ActivityCancelled" && event.payload["activity_execution_id"] == execution);
-            if cancelled.is_none() && activity_resolved(events, facts, execution) {
+            if cancelled.is_some_and(settled_by_the_run) || cancelled.is_none() && activity_resolved(events, facts, execution) {
                 continue;
             }
             let Some(cancelled) = cancelled.filter(|cancelled| cancelled.payload["cancellation_scope"]["cancellation"] == *context) else {
@@ -2521,7 +2530,7 @@ store_methods! {
             let timer_id = member["timer_id"].as_str().unwrap_or_default();
             let sequence = member["sequence"].as_i64().unwrap_or_default();
             let terminal = timer_terminal(events, timer_id, sequence)?.ok_or_else(|| no("cancellation_scope_timer_fence_not_established"))?;
-            if terminal.kind == "TimerFired" {
+            if terminal.kind == "TimerFired" || settled_by_the_run(terminal) {
                 continue;
             }
             // A wait's timeout cancelled with its wait's outcome (the
@@ -2603,7 +2612,7 @@ store_methods! {
         };
         let receipt = |fenced: bool, event: Option<&str>| json!({"fenced": fenced, "history_event_id": event, "timer_id": timer_id, "sequence": sequence});
         let event_id = match &terminal {
-            Some(terminal) if terminal.kind == "TimerFired" => return Ok(receipt(false, None)),
+            Some(terminal) if terminal.kind == "TimerFired" || settled_by_the_run(terminal) => return Ok(receipt(false, None)),
             Some(terminal) => {
                 timer_receipt(&events, &facts, &preparation, terminal)?;
                 terminal.id.clone()
@@ -2817,6 +2826,9 @@ store_methods! {
             if !activity_resolved(&events, &facts, execution_id) {
                 return Err(no("cancellation_scope_activity_terminal_history_not_recorded"));
             }
+            return Ok(unfenced);
+        }
+        if events.iter().any(|event| settled_by_the_run(event) && event.payload["activity_execution_id"] == execution_id) {
             return Ok(unfenced);
         }
         let preparation = preparation.ok_or_else(|| no("cancellation_scope_delivery_not_prepared"))?;
