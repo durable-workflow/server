@@ -134,6 +134,9 @@ impl Event {
     }
 }
 
+/// The key of a condition that any signal or update ends.
+pub(crate) const ANY_INPUT: &str = "any-input";
+
 /// What a workflow turn does next.
 pub(crate) enum Step {
     /// `POST /api/worker/workflow-tasks/{id}/{route}` with the claim's fence
@@ -760,7 +763,35 @@ impl World {
                 ),
             ));
         }
+        self.check_time_limit()?;
         self.check_waiting().await
+    }
+
+    /// A time limit comes after an input that arrived before it, and before
+    /// one that arrived after it (Server #2109). Only for a wait that any
+    /// input ends. An update stops counting once a cancellation is requested,
+    /// because the run then holds its updates.
+    fn check_time_limit(&self) -> Check {
+        let at = |value: &Value| value.as_str().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+        let of = |kind: &'static str| self.history.iter().filter(move |event| event["event_type"] == kind);
+        for wait in of("ConditionWaitOpened").filter(|event| event["payload"]["condition_key"] == ANY_INPUT) {
+            let of_wait = |event: &&Value| event["payload"]["condition_wait_id"] == wait["payload"]["condition_wait_id"];
+            let Some(limit) = of("TimerScheduled").find(of_wait).and_then(|event| at(&event["payload"]["fire_at"])) else { continue };
+            let fired = of("TimerFired").find(of_wait).and_then(|event| event["sequence"].as_i64());
+            let cancelled = of("CooperativeCancellationRequested").next().is_some();
+            for input in of("SignalReceived").chain(of("UpdateAccepted").filter(|_| !cancelled)) {
+                let (Some(arrived), Some(sequence)) = (at(&input["timestamp"]), input["sequence"].as_i64()) else {
+                    return Err(fail("time-limit-order", format!("an input without a time: {}", short(input, 300))));
+                };
+                if arrived < limit && fired.is_some() {
+                    return Err(fail("time-limit-order", format!("{} {sequence} arrived at {arrived}, before the limit at {limit}, but the limit ended the wait", input["event_type"])));
+                }
+                if arrived > limit && fired.is_some_and(|fired| fired > sequence) {
+                    return Err(fail("time-limit-order", format!("{} {sequence} arrived at {arrived}, after the limit at {limit}, but before TimerFired", input["event_type"])));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// After every step: an open run whose events have all arrived, with no
