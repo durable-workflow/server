@@ -769,6 +769,23 @@ where
         Ok(response)
     }
 
+    /// Server #2109: a blocked run's time limit passed while an input that
+    /// arrived in time still waits. The blocked task gets one more turn, as
+    /// the timer's own task used to give the run.
+    pub(super) async fn offer_blocked_task(tx: &mut Transaction<'_, DB>, run_id: &str, task: &DB::Row) -> Result<()> {
+        let run = Self::query("SELECT id,namespace FROM workflow_runs WHERE id=$1").bind(run_id).fetch_one(&mut **tx).await?;
+        let kept = Self::retire_other_blocked_tasks(tx, &run, task).await?;
+        let task = kept.as_ref().unwrap_or(task);
+        let mut payload = DB::document_row(task, "payload")?;
+        payload.as_object_mut().ok_or_else(|| refuse(StatusCode::CONFLICT, "invalid_workflow_task_payload"))?
+            .retain(|key, _| !key.starts_with("replay_blocked"));
+        let at = now();
+        Self::query("UPDATE workflow_tasks SET status='ready',payload=$1,leased_at=NULL,lease_owner=NULL,lease_expires_at=NULL,repair_available_at=NULL,last_error=NULL,updated_at=$2,ready_origin_at=$3 WHERE id=$4")
+            .bind(DB::document(&payload)).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(DB::string(task, "id")?).execute(&mut **tx).await?;
+        tx.summary_changed(run_id);
+        Ok(())
+    }
+
     /// Leaves one blocked task to repair, because a run has one open task that
     /// runs the workflow. A timer that fired, a signal or an update that came
     /// while the run was blocked can have left more. The others stay failed and

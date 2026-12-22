@@ -554,10 +554,48 @@ impl Waits {
             .map(|(_, wait)| wait)
     }
 
+    /// The open waits that an input could end in place of a timer: the
+    /// timer's own wait and the ones in its selection. An ordered condition
+    /// decides over its inputs by itself.
+    pub(super) fn takers(&self, signal: Option<&str>, condition: Option<&str>, selection: Option<&str>) -> Takers<'_> {
+        let selected = |opening: Option<&Opening>| selection.is_some() && opening
+            .and_then(|opening| super::selections::selection(&opening.payload))
+            .and_then(|entry| entry["parallel_group_id"].as_str()) == selection;
+        Takers {
+            condition: self.conditions.iter().any(|wait| {
+                let opening = self.condition_opening(&wait.id);
+                wait.advanceable() && (condition == Some(wait.id.as_str()) || selected(opening))
+                    && !opening.is_some_and(|opening| super::wait_timeouts::uses_condition_input_order(&opening.payload))
+            }),
+            signals: self.signals.iter().filter(|wait| {
+                matches!(wait.status, SignalStatus::Open | SignalStatus::Received)
+                    && (signal == Some(wait.id.as_str()) || selected(self.signal_opening(&wait.name, &wait.id)))
+            }).collect(),
+        }
+    }
+
     /// Whether the run holds any open signal or condition wait.
     pub(super) fn any_current(&self) -> bool {
         self.signals.iter().any(|wait| matches!(wait.status, SignalStatus::Open | SignalStatus::Received))
             || self.conditions.iter().any(ConditionWait::is_open)
+    }
+}
+
+/// Which inputs can still end a timer's wait ([`Waits::takers`]).
+pub(super) struct Takers<'a> {
+    /// A condition takes every signal and update.
+    pub(super) condition: bool,
+    signals: Vec<&'a SignalWait>,
+}
+
+impl Takers<'_> {
+    /// A signal wait takes the signal that holds it, or one that arrived
+    /// before the wait opened.
+    pub(super) fn signal(&self, name: &str, wait_id: Option<&str>) -> bool {
+        self.condition || self.signals.iter().any(|wait| {
+            wait_id == Some(wait.id.as_str())
+                || wait.name == name && wait_id.is_some_and(|id| id.starts_with("signal-command:"))
+        })
     }
 }
 

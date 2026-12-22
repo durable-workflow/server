@@ -535,6 +535,9 @@ async fn receipt_before_fire_stays_received_when_application_is_later() {
         StatusCode::OK
     );
     receive(&app, &run).await;
+    // Servers before 3.75.1 fired the timer although the signal came first
+    // (Server #2109), and runs with such a history go on.
+    database.execute("UPDATE workflow_signal_records SET received_at=(SELECT MAX(fire_at) FROM workflow_run_timers)").await;
     let input_task = poll(&app, "receipt-before-fire", "workflow").await;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {

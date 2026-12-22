@@ -186,7 +186,7 @@ fn update_task(payload: &Value) -> bool {
 }
 /// A signal record's place in `PendingMessageTask::signalFollows`: its
 /// command sequence (unsequenced last), receipt and creation times, id.
-struct SignalOrder {
+pub(super) struct SignalOrder {
     sequence: Option<i64>,
     received_at: Option<DateTime<Utc>>,
     created_at: Option<DateTime<Utc>>,
@@ -194,7 +194,7 @@ struct SignalOrder {
 }
 
 impl SignalOrder {
-    fn read<DB: Backend>(row: &DB::Row) -> Result<Self> {
+    pub(super) fn read<DB: Backend>(row: &DB::Row) -> Result<Self> {
         Ok(Self {
             sequence: DB::optional_number(row, "command_sequence")?,
             received_at: DB::optional_instant(row, "received_at")?,
@@ -203,7 +203,7 @@ impl SignalOrder {
         })
     }
 
-    fn follows(&self, attempted: &Self) -> bool {
+    pub(super) fn follows(&self, attempted: &Self) -> bool {
         if self.sequence != attempted.sequence {
             return match (self.sequence, attempted.sequence) {
                 (None, _) => true,
@@ -298,6 +298,8 @@ pub(super) struct Store<DB: Backend> {
     /// Server #2063: the maintenance loop's walk over runs that may have
     /// lost a wake-up, shared by the store's namespaces.
     pub(super) lost_wakes: Arc<std::sync::Mutex<super::lost_wakes::Sweep>>,
+    /// Server #2109: due timers this process found waiting for an input.
+    pub(super) waiting_timers: Arc<std::sync::Mutex<super::due_timeouts::Waiting>>,
     pub(super) namespace: Arc<str>,
     pub(super) memo_codec: Arc<Semaphore>,
     pub(super) memo_size_limit: Option<usize>,
@@ -683,6 +685,7 @@ where
             history_wakes: Arc::default(),
             summary_folds: Arc::default(),
             lost_wakes: Arc::default(),
+            waiting_timers: Arc::default(),
             run_summaries: Arc::new(super::async_run_summary::RunSummaries::new(
                 DB::ASYNC_SUMMARY_BEGIN.is_some() && super::async_run_summary::requested(),
             )),
@@ -752,6 +755,7 @@ where
             run_summaries: self.run_summaries.clone(),
             summary_folds: self.summary_folds.clone(),
             lost_wakes: self.lost_wakes.clone(),
+            waiting_timers: self.waiting_timers.clone(),
             namespace: namespace.into(),
             memo_codec: self.memo_codec.clone(),
             memo_size_limit: self.memo_size_limit,
@@ -965,6 +969,7 @@ where
                     Some(queued), Some(self.history_wakes.clone()))
                     .deferring_summaries(self.deferred_summaries())
                     .folding_summaries(self.summary_folds.clone())
+                    .leasing_workflow_tasks_for(self.workflow_task_lease_seconds)
             })
     }
 
@@ -1006,7 +1011,8 @@ where
         Ok(Transaction::new(inner, self.history_budget, self.workflow_turn_mode.enrollment(self.worker_stale_after_seconds),
             Some(queued), Some(self.history_wakes.clone()))
             .deferring_summaries(self.deferred_summaries())
-                    .folding_summaries(self.summary_folds.clone()))
+                    .folding_summaries(self.summary_folds.clone())
+                    .leasing_workflow_tasks_for(self.workflow_task_lease_seconds))
     }
 
     /// [`begin_read`](Self::begin_read) on a connection the caller holds.
@@ -2226,6 +2232,8 @@ where
         arguments: &str,
         queue: &str,
     ) -> Result<()> {
+        let accepted_at = now();
+        Self::settle_timers_before(tx, write.run_id, accepted_at).await?;
         // `signalWaitIdForAcceptedCommand`: behind an earlier pending signal
         // of the same name the signal is buffered; otherwise it reserves the
         // latest wait of its name still open, one no received signal holds
@@ -2239,7 +2247,6 @@ where
         {
             wait_id = wait.id.clone();
         }
-        let accepted_at = now();
         Self::query("INSERT INTO workflow_commands(id,workflow_instance_id,workflow_run_id,resolved_workflow_run_id,command_type,source,status,outcome,workflow_type,payload_codec,payload,command_sequence,message_sequence,accepted_at,context,request_id) VALUES ($1,$2,$3,$4,'signal',$5,'accepted','signal_received',$6,'avro',$7,$8,$9,$10,$11,$12)")
             .bind(write.command_id).bind(write.workflow_id).bind(write.run_id).bind(write.run_id).bind(source).bind(write.workflow_type)
             .bind(command).bind(write.command_sequence).bind(write.message_sequence).bind(DB::bind_time(accepted_at))
@@ -2650,6 +2657,12 @@ where
         Ok(Self::next_eligible_signal(tx, run_id, applied, HeldWaits::Excluded).await?.is_some())
     }
 
+    pub(super) async fn signal_order(tx: &mut Transaction<'_, DB>, run_id: &str, signal: &str) -> Result<Option<SignalOrder>> {
+        Self::query("SELECT id,command_sequence,received_at,created_at FROM workflow_signal_records WHERE id=$1 AND workflow_run_id=$2")
+            .bind(signal).bind(run_id).fetch_optional(&mut **tx).await?
+            .map(|row| SignalOrder::read::<DB>(&row)).transpose()
+    }
+
     /// `PendingMessageTask::nextEligibleSignal`: the first received signal,
     /// in Core's order, that can advance the run. With the signal a task
     /// just attempted, only one that follows it (`signalFollows`); none
@@ -2665,9 +2678,7 @@ where
             return Ok(None);
         }
         let attempted = match attempted {
-            Some(signal) => Self::query("SELECT id,command_sequence,received_at,created_at FROM workflow_signal_records WHERE id=$1 AND workflow_run_id=$2")
-                .bind(signal).bind(run_id).fetch_optional(&mut **tx).await?
-                .map(|row| SignalOrder::read::<DB>(&row)).transpose()?,
+            Some(signal) => Self::signal_order(tx, run_id, signal).await?,
             None => None,
         };
         let (waits, declared) = Self::signal_delivery(tx, run_id).await?;
@@ -2738,6 +2749,27 @@ where
         };
         if open != 0 && evaluation.is_none() {
             return Ok(None);
+        }
+        // Server #2109: a due timer whose wait nothing decides any more
+        // fires before a later message gets its task.
+        let mut held = held;
+        let at = now();
+        if match census {
+            Some(census) => census.overdue_timers,
+            None => Self::has_overdue_timer(tx, run_id, at).await?,
+        } {
+            use super::due_timeouts::Settled;
+            // The queued evaluation decides the wait, on its own.
+            if evaluation.is_some() {
+                return Ok(None);
+            }
+            match Self::settle_due_timers(tx, run_id, at, attempted).await? {
+                Settled::Clear => {}
+                Settled::Fired => return Self::ready_turn(tx, run_id).await,
+                Settled::Evaluation => return Ok(None),
+                // The wait this signal holds has no other way to it.
+                Settled::Input => held = HeldWaits::Included,
+            }
         }
         // With neither an accepted update nor a received signal there is no
         // message, as the reads below would find.
@@ -6922,7 +6954,7 @@ where
             // anchored chain never takes a legacy fresh budget. Refusals
             // write nothing.
             let anchor = if direct {
-                super::wait_timeouts::OccurrenceAnchor::Legacy { open: false }
+                super::wait_timeouts::OccurrenceAnchor::Legacy { open: false, overdue: None }
             } else {
                 Self::occurrence_anchor(tx, &run_id, command, task).await?
             };
@@ -6930,7 +6962,7 @@ where
             // opened. Keep that unresolved wait and its original deadline.
             // Keys and fingerprints can name distinct concurrent waits.
             if matches!(anchor, super::wait_timeouts::OccurrenceAnchor::StillOpen
-                | super::wait_timeouts::OccurrenceAnchor::Legacy { open: true })
+                | super::wait_timeouts::OccurrenceAnchor::Legacy { open: true, .. })
             {
                 return Ok(());
             }
@@ -7010,7 +7042,7 @@ where
             )
             .await?;
             if (!direct || pending_wait_id.is_none())
-                && let Some(timeout_task) = Self::schedule_wait_timeout(tx, &run, &payload, task_id, deadline).await?
+                && let Some(timeout_task) = Self::schedule_wait_timeout(tx, &run, &payload, task_id, deadline, anchor.overdue()).await?
             {
                 created.push(timeout_task);
             }
@@ -7389,35 +7421,44 @@ where
         // The read probe avoids acquiring the transition lock when idle.
         // Maintenance visits every namespace; each timer's persisted run
         // supplies its namespace, independently of the store that woke it.
-        const DUE: &str = "SELECT t.*,r.queue,r.namespace AS run_namespace FROM workflow_run_timers t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE r.status IN ('running','waiting') AND t.status='pending' AND t.fire_at<=$1 ORDER BY t.fire_at,t.id LIMIT 50";
-        if Self::query(DUE)
-            .bind(DB::bind_time(now()))
-            .fetch_optional(&self.pool)
-            .await?
-            .is_none()
+        // Timers known to wait for an input that arrived in time (Server
+        // #2109) come on top of the batch, so they never crowd others out.
+        const DUE: &str = "SELECT t.id FROM workflow_run_timers t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE r.status IN ('running','waiting') AND t.status='pending' AND t.fire_at<=$1 ORDER BY t.fire_at,t.id LIMIT $2";
+        const TIMER: &str = "SELECT t.*,r.queue,r.namespace AS run_namespace FROM workflow_run_timers t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE t.id=$1 AND r.status IN ('running','waiting') AND t.status='pending'";
+        const BATCH: usize = 50;
+        let limit = BATCH + self.waiting_timers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
+        let mut due = Vec::new();
+        for row in Self::query(DUE).bind(DB::bind_time(now())).bind(i64::try_from(limit).unwrap_or(i64::MAX)).fetch_all(&self.pool).await? {
+            due.push(DB::string(&row, "id")?);
+        }
         {
+            let at = std::time::Instant::now();
+            let mut waiting = self.waiting_timers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if due.len() < limit {
+                waiting.retain(&due);
+            }
+            due.retain(|timer| !waiting.skips(timer, at));
+            due.truncate(BATCH);
+        }
+        if due.is_empty() {
             return Ok(());
         }
         let mut tx = self.begin().await?;
-        // Re-read under the same durable transition lock as worker completion.
-        // Another node may already have fired any candidate from the probe.
-        let due = Self::query(DUE)
-            .bind(DB::bind_time(now()))
-            .fetch_all(&mut *tx)
-            .await?;
-        for timer in due {
-            let fire_at = DB::instant(&timer, "fire_at")?;
-            let fired_at = now();
-            if fire_at > fired_at {
+        let mut left = Vec::new();
+        for timer_id in due {
+            // Read under the same durable transition lock as worker
+            // completion. Another node, a completion or another timer of
+            // this batch may already have settled a timer from the probe.
+            let Some(timer) = Self::query(TIMER).bind(&timer_id).fetch_optional(&mut *tx).await? else { continue };
+            if DB::instant(&timer, "fire_at")? > now() {
                 continue;
             }
             // Debug builds: a test may hold this timer pending (`timer_holds`).
             #[cfg(debug_assertions)]
-            if super::timer_holds::held(&DB::string(&timer, "id")?) {
+            if super::timer_holds::held(&timer_id) {
                 continue;
             }
-            let run_id = DB::string(&timer, "workflow_run_id")?;
-            match Self::active_run(&mut tx, &run_id).await {
+            match Self::active_run(&mut tx, &DB::string(&timer, "workflow_run_id")?).await {
                 Ok(_) => {}
                 Err(super::RuntimeError::Refused {
                     reason: "cancellation_deadline_expired",
@@ -7425,114 +7466,132 @@ where
                 }) => continue,
                 Err(error) => return Err(error),
             }
-            let timer_id = DB::string(&timer, "id")?;
-            let task = Self::query(DB::TIMER_TASK_SQL)
-                .bind(&run_id)
-                .bind(&timer_id)
-                .bind(DB::string(&timer, "run_namespace")?)
-                .fetch_one(&mut *tx)
-                .await?;
-            let task_id = DB::string(&task, "id")?;
-            let task_payload = DB::document_row(&task, "payload")?;
-            let (member, operation_id) = if let Some(signal) = task_payload["signal_wait_id"].as_str() {
-                ("signal", signal)
-            } else if let Some(condition) = task_payload["condition_wait_id"].as_str() {
-                ("condition", condition)
-            } else {
-                ("timer", timer_id.as_str())
-            };
-            let metadata = super::selections::metadata(&task_payload, member)?;
-            let mut payload = json!({"timer_id":timer_id,"sequence":DB::number(&timer,"sequence")?,"delay_seconds":DB::number(&timer,"delay_seconds")?,"fire_at":super::cancellation_scopes::iso(fire_at),"fired_at":fired_at});
-            if task_payload.get("signal_wait_id").is_some() {
-                payload["timer_kind"] = json!("signal_timeout");
-                payload["signal_wait_id"] = task_payload["signal_wait_id"].clone();
-                payload["signal_name"] = task_payload["signal_name"].clone();
-            }
-            if task_payload.get("condition_wait_id").is_some() {
-                payload["timer_kind"] = json!("condition_timeout");
-            }
-            payload.as_object_mut().unwrap().extend(
-                super::wait_timeouts::wait_fields(&task_payload)
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            );
-            let resume = if matches!(
-                payload["timer_kind"].as_str(),
-                Some("signal_timeout" | "condition_timeout")
-            ) {
-                super::wait_timeouts::resolution(&payload)
-            } else {
-                // `WorkflowTaskPayload::forTimerResolution` for a plain timer.
-                json!({"workflow_wait_kind":"timer","open_wait_id":format!("timer:{timer_id}"),
-                    "resume_source_kind":"timer","resume_source_id":timer_id,"timer_id":timer_id,
-                    "workflow_sequence":payload["sequence"],"workflow_event_type":"TimerFired"})
-            };
-            super::selections::merge(&mut payload, &metadata);
-            // `RunTimerTask`: the timer task is leased to itself while its
-            // timer fires, so `TimerFired` carries the leased task.
-            Self::query("UPDATE workflow_tasks SET status='leased',leased_at=$1,lease_owner=$2,lease_expires_at=$3,attempt_count=attempt_count+1 WHERE id=$4")
-                .bind(DB::bind_time(fired_at))
-                .bind(&task_id)
-                .bind(DB::bind_time(fired_at + chrono::Duration::seconds(self.workflow_task_lease_seconds)))
-                .bind(&task_id)
-                .execute(&mut *tx)
-                .await?;
-            let evaluates_receipt_prefix = super::wait_timeouts::uses_condition_input_order(&payload);
-            Self::append(
-                &mut tx,
-                &run_id,
-                "TimerFired",
-                payload,
-                Some(&task_id),
-                None,
-            )
-            .await?;
-            // The timer supplies the ordered-input boundary. A marked
-            // condition's outcome is decided separately from its timer fire.
-            if !evaluates_receipt_prefix {
-                Self::resolve_selection(
-                    &mut tx,
-                    &run_id,
-                    &metadata,
-                    member,
-                    operation_id,
-                    "TimerFired",
-                )
-                .await?;
-            }
-            Self::query("UPDATE workflow_run_timers SET status='fired',fired_at=$1 WHERE id=$2")
-                .bind(DB::bind_time(fired_at))
-                .bind(&timer_id)
-                .execute(&mut *tx)
-                .await?;
-            Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL WHERE id=$1")
-                .bind(&task_id)
-                .execute(&mut *tx)
-                .await?;
-            if evaluates_receipt_prefix {
-                Self::selection_resume_now(
-                    &mut tx,
-                    &run_id,
-                    &DB::string(&timer, "queue")?,
-                    resume,
-                    &metadata,
-                )
-                .await?;
-            } else {
-                Self::selection_resume(
-                    &mut tx,
-                    &run_id,
-                    &DB::string(&timer, "queue")?,
-                    resume,
-                    &metadata,
-                    true,
-                )
-                .await?;
+            if !Self::settle_due_timer(&mut tx, &timer).await? {
+                left.push(timer_id);
             }
         }
         tx.commit().await?;
+        {
+            let at = std::time::Instant::now();
+            let mut waiting = self.waiting_timers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for timer in &left {
+                waiting.wait(timer, at);
+            }
+        }
         self.wake.notify_waiters();
+        Ok(())
+    }
+
+    /// Fires one due timer of an open run and wakes its workflow.
+    pub(super) async fn fire_timer(tx: &mut Transaction<'_, DB>, timer: &DB::Row, fired_at: DateTime<Utc>) -> Result<()> {
+        let fire_at = DB::instant(timer, "fire_at")?;
+        let run_id = DB::string(timer, "workflow_run_id")?;
+        let lease_seconds = tx.workflow_task_lease_seconds;
+        let timer_id = DB::string(timer, "id")?;
+        let task = Self::query(DB::TIMER_TASK_SQL)
+            .bind(&run_id)
+            .bind(&timer_id)
+            .bind(DB::string(timer, "run_namespace")?)
+            .fetch_one(&mut **tx)
+            .await?;
+        let task_id = DB::string(&task, "id")?;
+        let task_payload = DB::document_row(&task, "payload")?;
+        let (member, operation_id) = if let Some(signal) = task_payload["signal_wait_id"].as_str() {
+            ("signal", signal)
+        } else if let Some(condition) = task_payload["condition_wait_id"].as_str() {
+            ("condition", condition)
+        } else {
+            ("timer", timer_id.as_str())
+        };
+        let metadata = super::selections::metadata(&task_payload, member)?;
+        let mut payload = json!({"timer_id":timer_id,"sequence":DB::number(timer,"sequence")?,"delay_seconds":DB::number(timer,"delay_seconds")?,"fire_at":super::cancellation_scopes::iso(fire_at),"fired_at":fired_at});
+        if task_payload.get("signal_wait_id").is_some() {
+            payload["timer_kind"] = json!("signal_timeout");
+            payload["signal_wait_id"] = task_payload["signal_wait_id"].clone();
+            payload["signal_name"] = task_payload["signal_name"].clone();
+        }
+        if task_payload.get("condition_wait_id").is_some() {
+            payload["timer_kind"] = json!("condition_timeout");
+        }
+        payload.as_object_mut().unwrap().extend(
+            super::wait_timeouts::wait_fields(&task_payload)
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        let resume = if matches!(
+            payload["timer_kind"].as_str(),
+            Some("signal_timeout" | "condition_timeout")
+        ) {
+            super::wait_timeouts::resolution(&payload)
+        } else {
+            // `WorkflowTaskPayload::forTimerResolution` for a plain timer.
+            json!({"workflow_wait_kind":"timer","open_wait_id":format!("timer:{timer_id}"),
+                "resume_source_kind":"timer","resume_source_id":timer_id,"timer_id":timer_id,
+                "workflow_sequence":payload["sequence"],"workflow_event_type":"TimerFired"})
+        };
+        super::selections::merge(&mut payload, &metadata);
+        // `RunTimerTask`: the timer task is leased to itself while its
+        // timer fires, so `TimerFired` carries the leased task.
+        Self::query("UPDATE workflow_tasks SET status='leased',leased_at=$1,lease_owner=$2,lease_expires_at=$3,attempt_count=attempt_count+1 WHERE id=$4")
+            .bind(DB::bind_time(fired_at))
+            .bind(&task_id)
+            .bind(DB::bind_time(fired_at + chrono::Duration::seconds(lease_seconds)))
+            .bind(&task_id)
+            .execute(&mut **tx)
+            .await?;
+        let evaluates_receipt_prefix = super::wait_timeouts::uses_condition_input_order(&payload);
+        Self::append(
+            tx,
+            &run_id,
+            "TimerFired",
+            payload,
+            Some(&task_id),
+            None,
+        )
+        .await?;
+        // The timer supplies the ordered-input boundary. A marked
+        // condition's outcome is decided separately from its timer fire.
+        if !evaluates_receipt_prefix {
+            Self::resolve_selection(
+                tx,
+                &run_id,
+                &metadata,
+                member,
+                operation_id,
+                "TimerFired",
+            )
+            .await?;
+        }
+        Self::query("UPDATE workflow_run_timers SET status='fired',fired_at=$1 WHERE id=$2")
+            .bind(DB::bind_time(fired_at))
+            .bind(&timer_id)
+            .execute(&mut **tx)
+            .await?;
+        Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL WHERE id=$1")
+            .bind(&task_id)
+            .execute(&mut **tx)
+            .await?;
+        if evaluates_receipt_prefix {
+            Self::selection_resume_now(
+                tx,
+                &run_id,
+                &DB::string(timer, "queue")?,
+                resume,
+                &metadata,
+            )
+            .await?;
+        } else {
+            Self::selection_resume(
+                tx,
+                &run_id,
+                &DB::string(timer, "queue")?,
+                resume,
+                &metadata,
+                true,
+            )
+            .await?;
+        }
         Ok(())
     }
     /// Whether the namespace holds the task: PHP's ownership guard looks it

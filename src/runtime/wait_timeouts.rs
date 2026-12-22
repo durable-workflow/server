@@ -115,13 +115,25 @@ pub(super) fn occurrence_deadline(command: &Value) -> Result<Option<i64>> {
 pub(super) enum OccurrenceAnchor {
     /// No policy, on a chain that never had one: per-open behavior. `open`
     /// says whether the occurrence is still open (#1015 keeps that wait).
-    Legacy { open: bool },
+    /// `overdue`: this task ended the occurrence's wait after its time limit
+    /// had passed, because an input that arrived in time was still to be
+    /// evaluated (Server #2109). A reopen then keeps that time limit.
+    Legacy { open: bool, overdue: Option<DateTime<Utc>> },
     /// An opted-in repeat of the chain's still-open wait: keep it.
     StillOpen,
     /// The chain's first open: A = its commit + T.
     First,
     /// A same-chain reopen: reuse the first wait's durable fire_at.
     Reopen(DateTime<Utc>),
+}
+
+impl OccurrenceAnchor {
+    pub(super) fn overdue(self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Legacy { overdue, .. } => overdue,
+            _ => None,
+        }
+    }
 }
 
 pub(super) fn wait_fields(wait: &Value) -> Value {
@@ -579,7 +591,7 @@ where
                     return Ok(OccurrenceAnchor::StillOpen);
                 }
             }
-            return Ok(OccurrenceAnchor::Legacy { open: false });
+            return Ok(OccurrenceAnchor::Legacy { open: false, overdue: None });
         };
         let waits = Self::waits(tx, run_id).await?;
         let mut chain: Vec<_> = waits.conditions.iter().filter(|wait| wait.occurrence() == Some(occurrence)).collect();
@@ -628,7 +640,14 @@ where
                     return Err(super::condition_resolution_clock::mismatch());
                 }
             }
-            return Ok(OccurrenceAnchor::Legacy { open: open.is_some() });
+            let overdue = match chain.last().filter(|_| open.is_none()).and_then(|wait| wait.timer_id()) {
+                Some(timer) => Self::query("SELECT t.fire_at FROM workflow_run_timers t JOIN workflow_history_events e ON e.workflow_run_id=t.workflow_run_id AND e.event_type='TimerCancelled' AND e.workflow_task_id=$1 WHERE t.id=$2 AND t.workflow_run_id=$3 AND t.status='cancelled' AND t.fire_at<=$4 LIMIT 1")
+                    .bind(DB::string(task, "id")?).bind(timer).bind(run_id).bind(DB::bind_time(now()))
+                    .fetch_optional(&mut **tx).await?
+                    .map(|row| DB::instant(&row, "fire_at")).transpose()?,
+                None => None,
+            };
+            return Ok(OccurrenceAnchor::Legacy { open: open.is_some(), overdue });
         };
         let Some(first) = chain.first() else {
             // The first open sets A from its own commit, so the remaining
@@ -673,12 +692,14 @@ where
     /// `anchor` is an occurrence deadline (Server #269): the timer then fires
     /// at exactly that instant, already due if it has passed, and is never
     /// fired inline; `delay_seconds` keeps the authored remaining budget.
+    /// `overdue` is the time limit a legacy reopen keeps (Server #2109).
     pub(super) async fn schedule_wait_timeout(
         tx: &mut Transaction<'_, DB>,
         run: &DB::Row,
         wait: &Value,
         task_id: &str,
         anchor: Option<DateTime<Utc>>,
+        overdue: Option<DateTime<Utc>>,
     ) -> Result<Option<String>> {
         let direct = wait.get("signal_name").is_some();
         let Some((seconds, computed)) = timeout_for(
@@ -692,8 +713,8 @@ where
         else {
             return Ok(None);
         };
-        let fire_at = anchor.unwrap_or(computed);
-        let inline = anchor.is_none() && seconds == 0;
+        let fire_at = anchor.or(overdue).unwrap_or(computed);
+        let inline = anchor.is_none() && overdue.is_none() && seconds == 0;
         let run_id = DB::string(run, "id")?;
         let timer_id = id();
         let sequence = wait["sequence"]
