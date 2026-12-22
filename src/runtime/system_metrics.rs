@@ -76,6 +76,9 @@ store_methods! {
     }
 
     pub(crate) async fn system_metrics(&self) -> Result<Value> {
+        // A summary that is still queued isn't drift
+        // (`DW_ASYNC_RUN_SUMMARY`, Server #1683).
+        self.run_summaries_settled().await;
         let failures = self.workflow_task_failures().await?;
         let drift = self.projection_drift().await?;
         let admission = json!({
