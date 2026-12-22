@@ -649,5 +649,4 @@ async fn a_local_prefix_is_accepted_before_a_cancellation_is_delivered() {
     assert_eq!((status, receipt["checkpointed"].clone(), receipt["next_sequence"].clone()), (StatusCode::OK, json!(true), json!(3)), "{receipt}");
     let recorded = history_types(&run_history(&app, &run["workflow_id"], &run["run_id"]).await);
     assert!(recorded.ends_with(&["SideEffectRecorded".to_owned(), "VersionMarkerRecorded".to_owned()]), "{recorded:?}");
-    database.remove().await;
 }

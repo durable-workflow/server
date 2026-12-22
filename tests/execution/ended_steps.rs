@@ -430,7 +430,8 @@ fn kinds(history: &Value) -> String {
 /// Runs a step's rows under every way to cancel and every moment.
 async fn table(step: &'static str, policies: &[&'static str], ends: &[End], moments: &[When]) {
     let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
     for (worker, queue, workflows) in [("test-worker", "test", json!(["echo"])), ("kids-worker", "kids", json!(["child"])), ("none-worker", "none", json!([]))] {
         let (status, body) = post(&app, "/api/worker/register", json!({"worker_id": worker, "task_queue": queue, "runtime": "php",
             "supported_workflow_types": workflows, "supported_activity_types": ["act"], "capabilities": ["cooperative_cancellation", PREPARED, "prepared_local_activity_cancellation_policies"]})).await;
@@ -490,6 +491,7 @@ async fn table(step: &'static str, policies: &[&'static str], ends: &[End], mome
             }
         }
     }
+    runtime.close().await;
     database.remove().await;
     assert!(failures.is_empty(), "{} of {cases} cases failed:\n  {}", failures.len(), failures.join("\n  "));
 }
@@ -591,7 +593,8 @@ async fn clean_up(app: &Router, queue: &str) -> String {
 #[tokio::test]
 async fn a_run_that_continued_as_new_is_cancelled_with_its_cleanup() {
     let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
     workers(&app).await;
     let first = start(&app, "chain").await;
     for _ in 0..3 {
@@ -604,6 +607,7 @@ async fn a_run_that_continued_as_new_is_cancelled_with_its_cleanup() {
     assert_eq!(clean_up(&app, "test").await, body["run_id"]);
     let history = run_history(&app, &json!("chain"), &body["run_id"]).await;
     assert!(has(&history, "ActivityCompleted") && has(&history, "WorkflowCancelled"), "{}", kinds(&history));
+    runtime.close().await;
     database.remove().await;
 }
 
@@ -613,7 +617,8 @@ async fn a_run_that_continued_as_new_is_cancelled_with_its_cleanup() {
 #[tokio::test]
 async fn a_request_the_workflow_has_not_seen_moves_to_the_continued_run() {
     let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
     workers(&app).await;
     let run = start(&app, "race").await;
     let task = next(&app, "test", "workflow").await.unwrap();
@@ -686,6 +691,7 @@ async fn a_request_the_workflow_has_not_seen_moves_to_the_continued_run() {
     assert_ne!(body["run_id"], run["run_id"]);
     let task = next(&app, "test", "workflow").await.unwrap();
     assert_eq!((&task["run_id"], task["cancellation_request"].is_object()), (&body["run_id"], true), "{task}");
+    runtime.close().await;
     database.remove().await;
 }
 
@@ -694,7 +700,8 @@ async fn a_request_the_workflow_has_not_seen_moves_to_the_continued_run() {
 #[tokio::test]
 async fn a_loop_without_any_wait_ends_at_the_cleanup_deadline() {
     let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
     workers(&app).await;
     start(&app, "loop").await;
     let mut task = next(&app, "test", "workflow").await.unwrap();
@@ -731,6 +738,7 @@ async fn a_loop_without_any_wait_ends_at_the_cleanup_deadline() {
     let closed = &history.as_array().unwrap().last().unwrap();
     assert_eq!((&closed["event_type"], &closed["payload"]["cancellation_cleanup"]["outcome"]), (&json!("WorkflowCancelled"), &json!("deadline_expired")),
         "after {runs} runs, last claimed {last}: {}", kinds(&history));
+    runtime.close().await;
     database.remove().await;
 }
 
@@ -749,7 +757,8 @@ async fn move_child(app: &Router, how: char) -> std::result::Result<String, Stri
 #[tokio::test]
 async fn a_cancellation_reaches_the_current_run_of_a_child_that_moved() {
     let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
     workers(&app).await;
     let mut failures = Vec::new();
     let long = "c".repeat(120);
@@ -768,6 +777,7 @@ async fn a_cancellation_reaches_the_current_run_of_a_child_that_moved() {
             }
         }
     }
+    runtime.close().await;
     database.remove().await;
     assert!(failures.is_empty(), "{} failed:\n  {}", failures.len(), failures.join("\n  "));
 }
@@ -845,7 +855,8 @@ async fn moved(app: &Router, workflow: &str, before: &str, after: &str, policy: 
 #[tokio::test]
 async fn a_cancelled_child_that_fails_is_not_retried() {
     let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
     workers(&app).await;
     let parent = start(&app, "no-retry").await;
     let task = next(&app, "test", "workflow").await.unwrap();
@@ -872,48 +883,45 @@ async fn a_cancelled_child_that_fails_is_not_retried() {
     let started = history.as_array().unwrap().iter().filter(|event| event["event_type"] == "ChildRunStarted").count();
     assert_eq!((started, has(&history, "WorkflowCancelled")), (1, true), "{}", kinds(&history));
     assert!(claim(&app, "kids", "workflow").await.is_null());
+    runtime.close().await;
     database.remove().await;
 }
 
 // Server #2091: a history of more than 10,000 events is refused when a scope or
 // a cancellation reads it. The completion that crosses the limit still closes
-// the run or continues it as new, also when the run is cancelled meanwhile.
+// the run or continues it as new, and the next run takes a request along.
 #[tokio::test]
 async fn a_completion_that_crosses_the_event_limit_closes_or_continues_the_run() {
     let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
     workers(&app).await;
-    let side_effects = |then: Value| {
-        let mut commands = vec![json!({"type": "record_side_effect", "result": envelope(Payload::Long(1))}); 3_400];
-        commands.push(then);
-        json!(commands)
-    };
-    // Three times 3,400 side effects.
     for (close, asked, expected) in [("complete_workflow", false, "completed"), ("continue_as_new", true, "completed")] {
         beat(&app).await;
-        let workflow = format!("long-{close}-{asked}");
-        start(&app, &workflow).await;
-        for _ in 0..2 {
-            finish(&app, &next(&app, "test", "workflow").await.unwrap(), side_effects(json!({"type": "start_timer", "delay_seconds": 0}))).await.unwrap();
-        }
+        let workflow = format!("long-{close}");
+        let run = start(&app, &workflow).await["run_id"].as_str().unwrap().parse::<ulid::Ulid>().unwrap();
         let task = next(&app, "test", "workflow").await.unwrap();
+        // 9,950 earlier events, written at once.
+        for batch in 0..10 {
+            let values = (1..=995).map(|offset| format!("('{close:.8}-{batch}-{offset}','{run}',(SELECT last_history_sequence FROM workflow_runs WHERE id='{run}')+{offset},'SideEffectRecorded','{{}}')"))
+                .collect::<Vec<_>>().join(",");
+            database.execute(sqlx::AssertSqlSafe(format!("INSERT INTO workflow_history_events(id,workflow_run_id,sequence,event_type,payload) VALUES {values}"))).await;
+            database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_runs SET last_history_sequence=last_history_sequence+995 WHERE id='{run}'"))).await;
+        }
         if asked {
             assert_eq!(request_cancellation(&app, &workflow).await.0, StatusCode::ACCEPTED);
         }
-        let mut command = json!({"type": close});
-        if close == "complete_workflow" {
-            command["result"] = envelope(Payload::Long(1));
-        }
-        let (status, body) = call(&app, &task, "complete", json!({"commands": side_effects(command)})).await;
+        let mut commands = vec![json!({"type": "record_side_effect", "result": envelope(Payload::Long(1))}); 60];
+        commands.push(if close == "complete_workflow" { json!({"type": close, "result": envelope(Payload::Long(1))}) } else { json!({"type": close}) });
+        let (status, body) = call(&app, &task, "complete", json!({"commands": commands})).await;
         assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!(expected)), "{close} {asked}: {body}");
-        if close == "continue_as_new" {
+        if asked {
             let task = next(&app, "test", "workflow").await.unwrap();
-            assert_eq!((&task["workflow_id"], task["cancellation_request"].is_object()), (&json!(workflow), asked), "{task}");
+            assert_eq!((&task["workflow_id"], task["cancellation_request"].is_object()), (&json!(workflow), true), "{task}");
             finish(&app, &task, waiting()).await.unwrap();
-            if asked {
-                clean_up(&app, "test").await;
-            }
+            clean_up(&app, "test").await;
         }
     }
+    runtime.close().await;
     database.remove().await;
 }

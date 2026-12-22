@@ -1020,6 +1020,5 @@ async fn a_scope_is_cancelled_after_its_activity_timed_out() {
         assert!(events_of(&history, "ActivityCancelled").is_empty(), "{case}: {history}");
         let (status, again) = task_call(&app, &resume, "cancellation-scopes/deliver", at).await;
         assert_eq!((status, &again["activity_cancellations"]), (StatusCode::OK, &delivered["activity_cancellations"]), "{case}: {again}");
-        database.remove().await;
     }
 }
