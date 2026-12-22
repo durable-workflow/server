@@ -271,7 +271,8 @@ async fn a_cancelled_scope_keeps_its_request_and_records_a_competing_root() {
     let second = claim(&app, "scope-worker", "test").await;
     let (status, body) = complete(&app, &second, json!([cancel(&inner)])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["created_task_ids"], json!([]), "{body}");
+    // The workflow goes on after a repeated request (Server #2100).
+    assert_eq!(body["created_task_ids"].as_array().map(Vec::len), Some(1), "{body}");
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     let steps = events_of(&history, "ScopeCancellationRequested");
     assert_eq!((steps[0]["payload"]["sequence"].clone(), steps[1]["payload"]["sequence"].clone()), (json!(5), json!(6)));
@@ -1143,4 +1144,34 @@ async fn a_cancellation_delivered_in_a_scope_starts_the_cleanup() {
         assert_eq!((&node["cleanup"]["outcome"], &node["delivery"]["history_event_id"]),
             (&json!(outcome), &cleanup["delivery_history_event_id"]), "{debug}");
     }
+}
+
+// Server #2100: a workflow cancels a scope a second time and then opens
+// another one. No checkpoint takes the request, so the worker completes its
+// task with it and opens the scope in the next one.
+#[tokio::test]
+async fn a_repeated_scope_request_leaves_the_workflow_its_next_turn() {
+    let database = TestDatabase::new().await;
+    let app = scoped_app(&database).await;
+    register_scope_workers(&app).await;
+    let run = start(&app, "scope-twice").await;
+    let first = claim(&app, "scope-worker", "test").await;
+    let scope = open_scope(&app, &first, 1, "root").await;
+    let (status, body) = complete(&app, &first, json!([timer(&scope), cancel(&scope)])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let second = claim(&app, "scope-worker", "test").await;
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let request_id = events_of(&history, "CancellationScopeRequested")[0]["payload"]["request_id"].clone();
+    let at = boundary(&scope, &request_id, 2, "timer");
+    for route in ["cancellation-scopes/prepare", "cancellation-scopes/deliver"] {
+        let (status, body) = task_call(&app, &second, route, at.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, body) = complete(&app, &second, json!([cancel(&scope)])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["created_task_ids"].as_array().map(Vec::len), Some(1), "{body}");
+    let third = claim(&app, "scope-worker", "test").await;
+    open_scope(&app, &third, 5, "root").await;
+    let (status, body) = complete(&app, &third, json!([{"type": "complete_workflow", "result": envelope(Payload::Long(1))}])).await;
+    assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("completed")), "{body}");
 }

@@ -200,8 +200,9 @@ The command takes the next authored sequence. The completion appends:
    `request_id`, `request_history_event_id`, `reason`,
    `cleanup_timeout_seconds` and the completing `task` snapshot.
 
-An accepted request raises the run's scope recovery horizon. If the run stays
-open with no ready or leased workflow task, the completion creates one with
+An accepted request raises the run's scope recovery horizon. After an accepted
+or an `existing` request, if the run stays open with no ready or leased workflow
+task, the completion creates one with
 `resume_source_kind: "cancellation_scope_request"`, `resume_source_id` (the
 request event), `workflow_command_id` (the request id) and `scope_id`, and
 lists it in `created_task_ids`. A batch that also closes the run or continues
