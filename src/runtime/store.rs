@@ -2233,7 +2233,8 @@ where
         queue: &str,
     ) -> Result<()> {
         let accepted_at = now();
-        Self::settle_timers_before(tx, write.run_id, accepted_at).await?;
+        // Rarely used and large: not a part of the caller's stack frame.
+        Box::pin(Self::settle_timers_before(tx, write.run_id, accepted_at)).await?;
         // `signalWaitIdForAcceptedCommand`: behind an earlier pending signal
         // of the same name the signal is buffered; otherwise it reserves the
         // latest wait of its name still open, one no received signal holds
@@ -2763,7 +2764,7 @@ where
             if evaluation.is_some() {
                 return Ok(None);
             }
-            match Self::settle_due_timers(tx, run_id, at, attempted).await? {
+            match Box::pin(Self::settle_due_timers(tx, run_id, at, attempted)).await? {
                 Settled::Clear => {}
                 Settled::Fired => return Self::ready_turn(tx, run_id).await,
                 Settled::Evaluation => return Ok(None),
@@ -6545,7 +6546,7 @@ where
             // gets its task here (Server #1882).
             let attempted = task_payload["workflow_signal_id"].as_str().or_else(|| task_payload["resume_source_id"].as_str())
                 .filter(|signal| !signal.is_empty());
-            if let Some(next) = Self::next_message_task(&mut tx, &run_id, &queue, attempted, HeldWaits::Scoped, messages).await? {
+            if let Some(next) = Box::pin(Self::next_message_task(&mut tx, &run_id, &queue, attempted, HeldWaits::Scoped, messages)).await? {
                 created.push(next);
             }
             let start_turn = start_turn.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -7466,7 +7467,7 @@ where
                 }) => continue,
                 Err(error) => return Err(error),
             }
-            if !Self::settle_due_timer(&mut tx, &timer).await? {
+            if !Box::pin(Self::settle_due_timer(&mut tx, &timer)).await? {
                 left.push(timer_id);
             }
         }

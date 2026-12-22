@@ -929,7 +929,7 @@ where
                 return Ok(UpdateAdmitted::Rejected { update_id, outcome });
             }
             let accepted_at = now();
-            Self::settle_timers_before(tx, &run_id, accepted_at).await?;
+            Box::pin(Self::settle_timers_before(tx, &run_id, accepted_at)).await?;
             // Published PHP admits an update whenever its run is active. It is
             // queued behind an earlier signal that is not applied yet
             // (`UpdateCommandGate::blockingSignal`).

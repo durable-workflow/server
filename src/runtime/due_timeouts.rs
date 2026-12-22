@@ -217,7 +217,7 @@ store_methods! {
     pub(super) async fn settle_timers_before(tx: &mut Transaction<'_, DB>, run_id: &str, at: DateTime<Utc>) -> Result<()> {
         for timer in Self::due_timers(tx, run_id, at).await? {
             if Self::still_pending(tx, &timer).await? {
-                Self::settle_due_timer(tx, &timer).await?;
+                Box::pin(Self::settle_due_timer(tx, &timer)).await?;
             }
         }
         Ok(())
