@@ -1,4 +1,5 @@
 use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::time::Duration;
 
 // Server #2084: a cancellation reaches the workflow whatever way an earlier
@@ -76,8 +77,12 @@ async fn call(app: &Router, task: &Value, route: &str, extra: Value) -> (StatusC
 }
 
 async fn poll(app: &Router, queue: &str, kind: &str) -> Value {
-    let (status, body) = post(app, &format!("/api/worker/{kind}-tasks/poll"),
-        json!({"worker_id": format!("{queue}-worker"), "task_queue": queue, "timeout_seconds": 0})).await;
+    let mut body = json!({"worker_id": format!("{queue}-worker"), "task_queue": queue, "timeout_seconds": 0});
+    if kind == "workflow" {
+        // Checking a long page against the published schema outlasts the lease.
+        body["history_page_size"] = json!(200);
+    }
+    let (status, body) = post(app, &format!("/api/worker/{kind}-tasks/poll"), body).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body
 }
@@ -131,7 +136,7 @@ struct Case<'a> {
 impl Case<'_> {
     /// The history after those steps.
     async fn history(&self) -> Value {
-        let mut history = whole_history(self.app, &self.run["workflow_id"], &self.run["run_id"]).await;
+        let mut history = history_around(self.app, &self.run["workflow_id"], &self.run["run_id"], self.base).await;
         history.as_array_mut().unwrap().retain(|event| event["event_type"] != "SideEffectRecorded");
         history
     }
@@ -552,6 +557,11 @@ fn has(history: &Value, kind: &str) -> bool {
 
 /// Every page of a run's history.
 async fn whole_history(app: &Router, workflow: &Value, run: &Value) -> Value {
+    history_around(app, workflow, run, 0).await
+}
+
+/// The history without the pages that `fill_history` wrote.
+async fn history_around(app: &Router, workflow: &Value, run: &Value, mut filled: i64) -> Value {
     let base = format!("/api/workflows/{}/runs/{}/history", workflow.as_str().unwrap(), run.as_str().unwrap());
     let (mut events, mut path) = (Vec::new(), base.clone());
     loop {
@@ -559,7 +569,11 @@ async fn whole_history(app: &Router, workflow: &Value, run: &Value) -> Value {
         assert_eq!(status, StatusCode::OK, "{page}");
         events.extend(page["events"].as_array().unwrap().iter().cloned());
         let Some(token) = page["next_page_token"].as_str().filter(|token| !token.is_empty()) else { return Value::Array(events) };
-        path = format!("{base}?next_page_token={token}");
+        path = match filled {
+            0 => format!("{base}?next_page_token={token}"),
+            _ => format!("{base}?next_page_token={}", STANDARD.encode(filled.to_string())),
+        };
+        filled = 0;
     }
 }
 
