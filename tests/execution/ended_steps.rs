@@ -124,11 +124,16 @@ struct Case<'a> {
     when: When,
     workflow: String,
     run: Value,
+    /// The steps the history already holds.
+    base: i64,
 }
 
 impl Case<'_> {
+    /// The history after those steps.
     async fn history(&self) -> Value {
-        run_history(self.app, &self.run["workflow_id"], &self.run["run_id"]).await
+        let mut history = whole_history(self.app, &self.run["workflow_id"], &self.run["run_id"]).await;
+        history.as_array_mut().unwrap().retain(|event| event["event_type"] != "SideEffectRecorded");
+        history
     }
 
     fn command(&self) -> Value {
@@ -281,11 +286,11 @@ impl Case<'_> {
         let scope = if self.cancel == Cancel::Run {
             None
         } else {
-            let (status, body) = call(app, &task, "cancellation-scopes/open", json!({"sequence": 1, "parent_scope_id": "root"})).await;
+            let (status, body) = call(app, &task, "cancellation-scopes/open", json!({"sequence": self.base + 1, "parent_scope_id": "root"})).await;
             ensure!(status == StatusCode::OK, "open: {body}");
             Some(body["scope_id"].clone())
         };
-        let step = if scope.is_some() { 2 } else { 1 };
+        let step = self.base + if scope.is_some() { 2 } else { 1 };
         let scoped = |mut command: Value| {
             if let Some(scope) = &scope {
                 command["cancellation_scope_id"] = scope.clone();
@@ -429,6 +434,11 @@ fn kinds(history: &Value) -> String {
 
 /// Runs a step's rows under every way to cancel and every moment.
 async fn table(step: &'static str, policies: &[&'static str], ends: &[End], moments: &[When]) {
+    long_table(step, policies, ends, moments, 0).await;
+}
+
+/// The same after `base` earlier steps.
+async fn long_table(step: &'static str, policies: &[&'static str], ends: &[End], moments: &[When], base: i64) {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -462,8 +472,11 @@ async fn table(step: &'static str, policies: &[&'static str], ends: &[End], mome
                     beat(&app).await;
                     let workflow = format!("{step}-{cases}");
                     let run = start(&app, &workflow).await;
+                    if base > 0 {
+                        fill_history(&database, &run["run_id"], base).await;
+                    }
                     let began = std::time::Instant::now();
-                    let case = Case { app: &app, step, policy, end, cancel, when, workflow, run };
+                    let case = Case { app: &app, step, policy, end, cancel, when, workflow, run, base };
                     let result = case.check().await;
                     eprintln!("{step} {policy} {end:?} {cancel:?} {when:?}: {:.1}s {}", began.elapsed().as_secs_f32(), result.as_ref().err().map_or("ok", String::as_str));
                     if let Err(error) = result {
@@ -924,4 +937,63 @@ async fn a_completion_that_crosses_the_event_limit_closes_or_continues_the_run()
     }
     runtime.close().await;
     database.remove().await;
+}
+
+/// Gives a run without commands `events` recorded side effects.
+async fn fill_history(database: &TestDatabase, run_id: &Value, events: i64) {
+    let run_id = run_id.as_str().unwrap();
+    for first in (1..=events).step_by(500) {
+        let last = events.min(first + 499);
+        let rows: Vec<_> = (first..=last)
+            .map(|step| format!("('{step:07}{}','{run_id}',(SELECT last_history_sequence+{step} FROM workflow_runs WHERE id='{run_id}'),\
+                'SideEffectRecorded','{{\"sequence\":{step}}}','2026-12-22 12:00:00','2026-12-22 12:00:00','2026-12-22 12:00:00')", &run_id[7..]))
+            .collect();
+        database.execute(sqlx::AssertSqlSafe(format!("INSERT INTO workflow_history_events(id,workflow_run_id,sequence,event_type,payload,recorded_at,created_at,updated_at) VALUES {}",
+            rows.join(",")))).await;
+    }
+    database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_runs SET last_history_sequence=last_history_sequence+{events} WHERE id='{run_id}'"))).await;
+}
+
+// Server #2091: a run whose task starts above 10,000 events takes its next
+// step, waits, and then completes or continues as new.
+#[tokio::test]
+async fn a_run_above_the_event_limit_goes_on_and_closes() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    workers(&app).await;
+    for close in ["complete_workflow", "continue_as_new"] {
+        let run = start(&app, &format!("above-{close}")).await;
+        fill_history(&database, &run["run_id"], 10_100).await;
+        for step in 0..2 {
+            let task = next(&app, "test", "workflow").await.unwrap();
+            let (status, body) = call(&app, &task, "complete", json!({"commands": [{"type": "start_timer", "delay_seconds": 0}]})).await;
+            assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("waiting")), "{close} step {step}: {body}");
+        }
+        let mut command = json!({"type": close});
+        if close == "complete_workflow" {
+            command["result"] = envelope(Payload::Long(1));
+        }
+        let task = next(&app, "test", "workflow").await.unwrap();
+        let (status, body) = call(&app, &task, "complete", json!({"commands": [command]})).await;
+        assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("completed")), "{close}: {body}");
+        if close == "continue_as_new" {
+            finish(&app, &next(&app, "test", "workflow").await.unwrap(), waiting()).await.unwrap();
+        }
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+// Server #2091: above 10,000 events a cancellation is requested, delivered and
+// followed by its cleanup like in a short history.
+#[tokio::test]
+async fn a_cancellation_arrives_in_a_history_above_the_event_limit() {
+    let moments = [When::Before, When::Requested];
+    long_table("activity", &["try_cancel"], &[End::Completed], &moments, 10_100).await;
+    long_table("child", &["wait_cancellation_completed"], &[End::Completed], &[When::Before, When::Held], 10_100).await;
+    long_table("timer", &["none"], &[End::Completed], &moments, 10_100).await;
+    long_table("signal", &["none"], &[End::Completed], &moments, 10_100).await;
+    long_table("condition", &["none"], &[End::Completed], &moments, 10_100).await;
+    long_table("local", &["try_cancel"], &[End::Completed], &moments, 10_100).await;
 }
