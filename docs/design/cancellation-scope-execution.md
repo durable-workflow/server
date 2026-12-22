@@ -288,8 +288,11 @@ accepted too. The ancestor's later preparation treats it as above.
   task. The new run starts with no scopes. Open scoped activities, timers and
   children follow the existing continue-as-new rules, and children follow
   their parent-close policies.
-- **Opening after run cancellation** is still refused
-  (`cancellation_scope_run_not_active`), as today.
+- **Opening after run cancellation.** A scope opens while the run's
+  cancellation is requested, until it is delivered or its cleanup time ends
+  (Server #2056). An unshielded scope whose parents hold the request takes it
+  at once. After the delivery, opening is refused
+  (`cancellation_scope_run_not_active`).
 
 ## Update handlers and queries
 

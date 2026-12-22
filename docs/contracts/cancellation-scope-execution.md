@@ -51,7 +51,13 @@ needs worker protocol 1.20 and a claim from a worker that registered
 - `POST /api/worker/workflow-tasks/{task}/cancellation-scopes/open` records
   `CancellationScopeOpened` at the next authored sequence, with
   `parent_scope_id` (default `root`) and `shield_parent`. Replay returns the
-  same scope.
+  same scope. A scope also opens while the run's cancellation is requested and
+  not yet delivered (Server #2056). Unless it is shielded, or a parent does
+  not hold the request, it takes the request at once: `CancellationScopeRequested`
+  follows its `CancellationScopeOpened`, and the first wait inside the scope is
+  where the workflow sees the cancellation. After the delivery, or once the
+  cleanup time is over, opening is refused with
+  `cancellation_scope_run_not_active`.
 - `schedule_activity`, `start_timer`, `start_child_workflow`,
   `open_signal_wait` and `open_condition_wait` join a scope through
   `cancellation_scope_id`. The scope must be opened before the

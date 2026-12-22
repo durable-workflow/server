@@ -1899,7 +1899,7 @@ store_methods! {
         };
         Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), &owner, &body).await?;
         let run_id = DB::string(&run, "id")?;
-        match Self::open_scope(&mut tx, task_id, &run_id, &owner, attempt, sequence, &parent, shield).await {
+        match self.open_scope(&mut tx, task_id, &run_id, &owner, attempt, sequence, &parent, shield).await {
             Ok(mut response) => {
                 tx.commit().await?;
                 response["lease_owner"] = json!(owner);
@@ -1917,13 +1917,13 @@ store_methods! {
 
     /// `PortableCancellationScopeOpening::open` and `CancellationScopeHistory::open`.
     #[allow(clippy::too_many_arguments)]
-    async fn open_scope(tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str, owner: &str, attempt: i64,
+    async fn open_scope(&self, tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str, owner: &str, attempt: i64,
         sequence: i64, parent: &str, shield: bool) -> Result<Value>
     {
         let claim = Self::scope_claim(tx, task_id, run_id, owner, attempt).await?;
         let events = Self::scope_events(tx, run_id).await?;
         let duplicate = events.iter().any(|event| event.kind == "CancellationScopeOpened" && event.payload["sequence"] == sequence);
-        let (_, facts) = Self::scope_run(tx, run_id).await?;
+        let (run, facts) = Self::scope_run(tx, run_id).await?;
         if facts.terminal() {
             return Err(no("cancellation_scope_run_not_active"));
         }
@@ -1939,7 +1939,13 @@ store_methods! {
             }
             return Ok(opened(&scope.event_id, &scope.id, &scope.parent, scope.shield, scope.sequence));
         }
-        if facts.request_id.is_some()
+        // Server #2056: a scope can be the workflow's next step when the run's
+        // cancellation is requested, so it opens until the cancellation is
+        // delivered. Cleanup after the delivery opens none.
+        let requested = facts.request_id.is_some();
+        let undeliverable = DB::optional_number(&run, "cancellation_delivery_sequence")?.is_some()
+            || run_context(&events, &facts).and_then(|context| instant(&context["cleanup_deadline_at"])).is_none_or(|deadline| now() >= deadline);
+        if requested && undeliverable
             || [facts.execution_deadline, facts.run_deadline].into_iter().flatten().any(|deadline| now() >= deadline)
         {
             return Err(no("cancellation_scope_run_not_active"));
@@ -1968,6 +1974,11 @@ store_methods! {
             "parent_scope_id": parent, "shield_parent": shield, "task": Self::task_snapshot(&claim)?});
         let event_id = Self::append_returning(tx, run_id, "CancellationScopeOpened", payload, Some(task_id), None).await?;
         Self::scope_progress(tx, run_id).await?;
+        // The run's request reached every unshielded scope open at the time.
+        // This one takes it now, through a parent that holds it.
+        if requested && !shield && (parent == ROOT || accepted(&events, parent)?.is_some()) {
+            Box::pin(self.request_scope(tx, run_id, &scope_id, Some(parent), None)).await?;
+        }
         Ok(opened(&event_id, &scope_id, parent, shield, sequence))
     }
 

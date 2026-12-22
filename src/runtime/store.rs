@@ -6252,10 +6252,12 @@ where
             }
             Some(turn.ok_or_else(unavailable)?)
         };
-        // The commands cooperative cleanup may write once the run holds a
-        // cancellation request. A local activity ran inside this claim, so
-        // its report is fenced like the rest of the batch: the claim's lease,
-        // and `active_run`'s refusal once the cleanup deadline has passed
+        // The commands a worker may write once the run holds a cancellation
+        // request: cleanup, and the steps that can precede the wait at which
+        // the workflow sees the cancellation (Server #2056). A local activity
+        // ran inside this claim, so its report is fenced like the rest of the
+        // batch: the claim's lease, and `active_run`'s refusal once the
+        // cleanup deadline has passed
         // (Server #1821). Local activities cannot join a cancellation scope,
         // so a scope's cleanup records them at the root, as the engine does.
         if Self::cancellation_request(&run)?.is_some()
@@ -6264,7 +6266,8 @@ where
                     command["type"].as_str(),
                     Some(
                         "schedule_activity" | "start_timer" | "record_local_activity" | "record_side_effect"
-                            | "complete_workflow" | "fail_workflow"
+                            | "record_version_marker" | "upsert_memo" | "upsert_search_attributes"
+                            | "signal_external_workflow" | "complete_workflow" | "fail_workflow"
                     )
                 )
             })
