@@ -8,7 +8,7 @@ const PROTOCOL: &str = "1.20";
 async fn worker(app: &Router) {
     let registered = request_protocol(app, "POST", "/api/worker/register",
         json!({"worker_id":"cleanup-worker","task_queue":"test","runtime":"python","supported_workflow_types":["echo"],
-            "supported_activity_types":["clean"],"capabilities":["cooperative_cancellation","typed_search_attributes","memo_upserts"],
+            "supported_activity_types":["clean"],"capabilities":["cooperative_cancellation","typed_search_attributes","memo_upserts","local_activities"],
             "workflow_command_contracts":{"echo":{"signals":["go"],"signal_contracts":[{"name":"go","parameters":[]}]}}}), PROTOCOL).await;
     assert_eq!(registered.0, StatusCode::CREATED, "{}", registered.1);
 }
@@ -167,6 +167,196 @@ async fn a_scope_opened_after_the_request_takes_it_and_delivers_inside() {
     completes(&app, &task, json!([clean()])).await;
     finish_clean(&app).await;
     let task = claim(&app, &run).await;
+    closes_cancelled(&app, &task).await;
+    runtime.close().await;
+    database.remove().await;
+}
+
+fn condition() -> Value {
+    json!({"type":"open_condition_wait","condition_key":"approved","condition_definition_fingerprint":format!("sha256:{}", "a".repeat(64))})
+}
+
+fn in_group(mut command: Value, index: i64, select: bool) -> Value {
+    let name = if select { "select-calls:1:2" } else { "parallel-calls:1:2" };
+    let kind = if command["type"] == "start_timer" { "timer" } else { "activity" };
+    let mut entry = json!({"parallel_group_id":name,"parallel_group_kind":"mixed","parallel_group_base_sequence":1,
+        "parallel_group_size":2,"parallel_group_index":index});
+    if select {
+        for (field, value) in [("parallel_group_mode", json!("select")), ("selection_member_key", json!(kind)),
+            ("selection_member_index", json!(index)), ("selection_member_base_sequence", json!(1 + index)),
+            ("selection_member_size", json!(1)), ("selection_member_kind", json!(kind))] {
+            entry[field] = value;
+        }
+    }
+    for (field, value) in entry.as_object().unwrap() {
+        command[field] = value.clone();
+    }
+    command["parallel_group_path"] = json!([entry]);
+    command
+}
+
+/// What a task can end in that no worker may write once the run holds a
+/// cancellation request, with the reason of its refusal.
+fn refused_endings() -> Vec<(&'static str, Value, &'static str)> {
+    let timer = json!({"type":"start_timer","delay_seconds":3600});
+    let command = "cancellation_cleanup_command_not_available";
+    let group = "development_selection_cancellation_unqualified";
+    vec![
+        ("condition", json!([condition()]), command),
+        ("signal", json!([{"type":"open_signal_wait","signal_name":"go"}]), command),
+        ("child", json!([{"type":"start_child_workflow","workflow_type":"echo","arguments":envelope(Payload::Array(vec![]))}]), command),
+        ("continue", json!([{"type":"continue_as_new","arguments":envelope(Payload::Array(vec![]))}]), command),
+        ("group", json!([in_group(clean(), 0, false), in_group(timer.clone(), 1, false)]), group),
+        ("selection", json!([in_group(clean(), 0, true), in_group(timer, 1, true)]), group),
+    ]
+}
+
+/// The refused completion's answer: the claim is over, with the step's reason.
+/// Released SDKs recognize a lost claim by these fields. The attempt is the
+/// ended claim's, not the next delivery's: PHP drops the task without
+/// reporting a failure only for its own attempt and a ready task. Rust also
+/// needs its run and `recorded: false`.
+fn claim_is_over(ended: &Value, answer: &(StatusCode, Value), reason: &str) {
+    assert_eq!((&answer.1["task_id"], &answer.1["workflow_task_attempt"], &answer.1["run_id"]),
+        (&ended["task_id"], &ended["workflow_task_attempt"], &ended["run_id"]), "{}", answer.1);
+    assert_eq!((answer.0, &answer.1["reason"], &answer.1["refused_reason"], &answer.1["recorded"], &answer.1["task_status"]),
+        (StatusCode::CONFLICT, &json!("task_not_leased"), &json!(reason), &json!(false), &json!("ready")), "{}", answer.1);
+}
+
+// Server #2078: the cancellation is requested while a worker runs a task that
+// ends in a step the request rules out. Nothing of the completion is
+// recorded, the claim is over, and the next delivery carries the request.
+// The first worker's later calls change nothing for the second one.
+#[tokio::test]
+async fn a_task_that_ends_in_a_refused_step_is_delivered_again_with_the_cancellation() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    worker(&app).await;
+    let second = request_protocol(&app, "POST", "/api/worker/register",
+        json!({"worker_id":"second-worker","task_queue":"test","runtime":"go","supported_workflow_types":["echo"],
+            "supported_activity_types":["clean"],"capabilities":["cooperative_cancellation"]}), PROTOCOL).await;
+    assert_eq!(second.0, StatusCode::CREATED, "{}", second.1);
+    let before = [
+        clean(),
+        json!({"type":"record_side_effect","result":envelope(Payload::Long(1))}),
+        json!({"type":"record_version_marker","change_id":"rate","version":1,"min_supported":-1,"max_supported":1}),
+        json!({"type":"record_local_activity","activity_type":"local","arguments":envelope(Payload::Array(vec![])),
+            "result":envelope(Payload::Long(1)),"outcome":"completed",
+            "attempts":[{"attempt_id":"local-1","attempt_number":1,"outcome":"completed","duration_ms":5}]}),
+    ];
+    for (name, ending, reason) in refused_endings() {
+        for with_steps in [false, true] {
+            // A group's own commands start at its base sequence.
+            if with_steps && matches!(name, "group" | "selection") {
+                continue;
+            }
+            let workflow = format!("during-{name}-{with_steps}");
+            let run = start(&app, &workflow).await["run_id"].clone();
+            let stale = claim(&app, &run).await;
+            let request_id = cancel(&app, &workflow).await;
+            let recorded = run_history(&app, &json!(workflow), &run).await;
+            let mut commands = if with_steps { before.to_vec() } else { vec![] };
+            commands.extend(ending.as_array().unwrap().iter().cloned());
+            claim_is_over(&stale, &call(&app, &stale, "complete", json!({"commands":commands})).await, reason);
+            assert_eq!(run_history(&app, &json!(workflow), &run).await, recorded, "{workflow}: nothing is recorded");
+            assert_eq!(cooperative_poll(&app, "activity").await, Value::Null, "{workflow}: no activity is scheduled");
+
+            let (status, polled) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll",
+                json!({"worker_id":"second-worker","task_queue":"test","timeout_seconds":0}), PROTOCOL).await;
+            let task = polled["task"].clone();
+            assert_eq!((status, &task["task_id"], &task["workflow_task_attempt"], &task["cancellation_request"]["request_id"]),
+                (StatusCode::OK, &stale["task_id"], &json!(2), &request_id), "{workflow}: {polled}");
+            // The first worker still handles its 409. Nothing it sends
+            // reaches the second worker's claim.
+            for (route, extra) in [
+                ("complete", json!({"commands":commands})),
+                ("complete", json!({"commands":[clean()]})),
+                ("fail", json!({"failure":{"type":"InvalidArgument","message":"workflow task completion failed"}})),
+                ("fail", json!({"failure":{"type":"NonDeterministicReplayError","message":"replay failed","reason":"condition_wait_key_mismatch","sequence":1}})),
+                ("heartbeat", json!({})),
+                ("deliver-cancellation", json!({"request_id":request_id,"sequence":1,"call_kind":"timer"})),
+            ] {
+                let late = call(&app, &stale, route, extra).await;
+                assert_eq!((late.0, late.1["recorded"] == true), (StatusCode::CONFLICT, false), "{workflow}, late {route}: {}", late.1);
+            }
+            assert_eq!(run_history(&app, &json!(workflow), &run).await, recorded, "{workflow}: late calls record nothing");
+            delivers(&app, &task, &request_id, 1).await;
+            completes(&app, &task, json!([clean()])).await;
+            finish_clean(&app).await;
+            assert_eq!(cooperative_poll(&app, "activity").await, Value::Null, "{workflow}: the cleanup runs once");
+            closes_cancelled(&app, &claim(&app, &run).await).await;
+            let history = run_history(&app, &json!(workflow), &run).await;
+            assert_eq!(payloads(&history, "ActivityScheduled").len(), 1, "{workflow}: {history}");
+            assert_eq!(payloads(&history, "CooperativeCancellationDelivered").len(), 1, "{workflow}: {history}");
+            for kind in ["SideEffectRecorded", "VersionMarkerRecorded"] {
+                assert!(payloads(&history, kind).is_empty(), "{workflow}, {kind}: {history}");
+            }
+        }
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+// Server #2078: only the claim that didn't carry the request ends. A worker
+// that knows the request and sends the refused step anyway keeps its claim,
+// so it can't make the Server deliver the task in a loop.
+#[tokio::test]
+async fn a_worker_that_repeats_a_refused_step_ends_its_claim_once() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    worker(&app).await;
+    for (name, ending, reason) in refused_endings() {
+        let workflow = format!("repeats-{name}");
+        let run = start(&app, &workflow).await["run_id"].clone();
+        let task = claim(&app, &run).await;
+        cancel(&app, &workflow).await;
+        claim_is_over(&task, &call(&app, &task, "complete", json!({"commands":ending})).await, reason);
+        let task = claim(&app, &run).await;
+        for _ in 0..20 {
+            let refused = call(&app, &task, "complete", json!({"commands":ending})).await;
+            assert_eq!((refused.0, &refused.1["reason"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!(reason)), "{workflow}: {}", refused.1);
+            assert_eq!(cooperative_poll(&app, "workflow").await, Value::Null, "{workflow}: the task stays leased");
+        }
+        let (status, debug) = request(&app, "GET", &format!("/api/workflows/{workflow}/debug"), Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{debug}");
+        // The claim still works for a worker that takes the request.
+        closes_cancelled(&app, &task).await;
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+// Server #2078: the same inside a scope. The run's request reaches the open
+// scope at once, so the next delivery is taken inside it.
+#[tokio::test]
+async fn a_task_that_ends_in_a_wait_inside_a_scope_is_delivered_again_with_the_cancellation() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    worker(&app).await;
+    let run = start(&app, "during-scope").await["run_id"].clone();
+    let task = claim(&app, &run).await;
+    let scope = opens(&app, &task, 1, "root", false).await;
+    let request_id = cancel(&app, "during-scope").await;
+    let mut wait = condition();
+    wait["cancellation_scope_id"] = json!(scope);
+    claim_is_over(&task, &call(&app, &task, "complete", json!({"commands":[wait]})).await, "cancellation_cleanup_command_not_available");
+    let task = claim(&app, &run).await;
+    assert_eq!(task["cancellation_request"]["request_id"], request_id, "{task}");
+    let history = run_history(&app, &json!("during-scope"), &run).await;
+    let requests = payloads(&history, "CancellationScopeRequested");
+    assert_eq!((requests.len(), &requests[0]["scope_id"]), (1, &json!(scope)), "{history}");
+    let boundary = json!({"scope_id":scope,"request_id":requests[0]["request_id"],"sequence":2,"call_kind":"timer"});
+    for (route, field) in [("prepare", "prepared"), ("deliver", "delivered")] {
+        let (status, answer) = call(&app, &task, &format!("cancellation-scopes/{route}"), boundary.clone()).await;
+        assert_eq!((status, &answer[field]), (StatusCode::OK, &json!(true)), "{answer}");
+    }
+    completes(&app, &task, json!([clean()])).await;
+    finish_clean(&app).await;
+    let task = claim(&app, &run).await;
+    delivers(&app, &task, &request_id, 4).await;
     closes_cancelled(&app, &task).await;
     runtime.close().await;
     database.remove().await;

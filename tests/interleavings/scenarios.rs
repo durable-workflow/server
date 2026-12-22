@@ -147,6 +147,20 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             walks: (3, 200),
         },
         Scenario {
+            name: "cancel-in-turn",
+            summary: "a run is cancelled between the claim and the completion of a turn that ends in a wait",
+            workflow_type: "explore.waits",
+            activity_types: &["cleanup"],
+            declarations: vec![("s".into(), json!({"signals": ["stop"]}))],
+            events: vec![Event::Start, Event::Signal { name: "stop", value: "now" }, Event::RequestCancellation],
+            script: cancelled_wait,
+            activity: |_| ActivityRules::default(),
+            lease_expiry: false,
+            replay_blocks: 0,
+            states: (60, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
             name: "mixed",
             summary: "two signals, an update, a query, an activity with retry and a timer at once",
             workflow_type: "explore.mixed",
@@ -469,6 +483,41 @@ fn cancelled_timer(turn: &Turn) -> Step {
         vec![]
     } else {
         vec![json!({"type": "start_timer", "delay_seconds": 600})]
+    })
+}
+
+/// A turn that ends in a signal wait, then one that ends in a condition wait.
+/// Neither step may follow a cancellation request, so a request that arrives
+/// during such a turn has to bring the task back with it (Server #2078). The
+/// request is delivered at the open wait and one cleanup activity follows.
+fn cancelled_wait(turn: &Turn) -> Step {
+    let request = &turn.task["cancellation_request"];
+    let delivered = turn.has("CooperativeCancellationDelivered") || turn.calls.iter().any(|call| call["delivered"] == true);
+    if delivered {
+        return Step::Complete(if outcome(turn, "cleanup").is_some() {
+            vec![complete_workflow("cleaned up")]
+        } else if turn.has("ActivityScheduled") {
+            vec![]
+        } else {
+            vec![schedule("cleanup", json!({"start_to_close_timeout": 300}))]
+        });
+    }
+    // A timer that has fired resolves the wait before any request can.
+    let timed_out = turn.has("TimerFired") || turn.has("ConditionWaitTimedOut");
+    let signalled = !turn.delivered("stop").is_empty();
+    if let Some(request_id) = request["request_id"].as_str().filter(|_| turn.calls.is_empty() && !timed_out) {
+        let (sequence, kind) = if signalled { (2, "condition") } else { (1, "signal") };
+        return Step::Call("deliver-cancellation", json!({"request_id": request_id, "sequence": sequence, "call_kind": kind}));
+    }
+    Step::Complete(if timed_out {
+        vec![complete_workflow("timed out")]
+    } else if signalled && !turn.has("ConditionWaitOpened") {
+        vec![json!({"type": "open_condition_wait", "condition_key": "never", "timeout_seconds": 600,
+            "condition_definition_fingerprint": format!("sha256:{}", "a".repeat(64))})]
+    } else if !signalled && !turn.has("SignalWaitOpened") {
+        vec![json!({"type": "open_signal_wait", "signal_name": "stop"})]
+    } else {
+        vec![]
     })
 }
 

@@ -667,11 +667,14 @@ impl World {
             // terminal reason and the cursor past it, as PHP records them
             // (tests/execution/terminal_updates.rs). An update sent to the
             // closed run leaves UpdateRejected (tests/execution/rejected_updates.rs).
+            // A signal the workflow never read is rejected in the same way
+            // (tests/execution/signal_rejection.rs).
             let late: Vec<&Value> = self.history.iter().skip(last["sequence"].as_u64().unwrap_or(0) as usize).collect();
             let resolution = |event: &&Value| {
                 (event["event_type"] == "UpdateCompleted" && event["payload"]["terminal_reason"].is_string())
                     || event["event_type"] == "MessageCursorAdvanced"
                     || event["event_type"] == "UpdateRejected"
+                    || (event["event_type"] == "SignalRejected" && event["payload"]["rejection_reason"] == "run_closed_before_signal_applied")
             };
             if !late.iter().all(resolution) {
                 let names: Vec<&Value> = late.iter().map(|event| &event["event_type"]).collect();

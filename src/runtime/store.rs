@@ -4814,6 +4814,9 @@ where
             let allow_condition_clock = kind == "workflow" && super::condition_resolution_clock::enabled(
                 &task_payload[super::cooperative::CLAIM_KEY]["capabilities"],
             );
+            if kind == "workflow" && cancellation.is_some() {
+                task_payload[super::cooperative::CLAIM_KEY]["carried_cancellation"] = json!(true);
+            }
             let condition_clock_wait = if allow_condition_clock {
                 let wait = Self::condition_clock_wait_for_claim(tx, &run_id, &task_payload).await?;
                 let claim = &mut task_payload[super::cooperative::CLAIM_KEY];
@@ -5754,6 +5757,21 @@ where
                 refused(super::updates::QUEUED_BEHIND_WAKE)?;
                 return Ok(Some(response));
             }
+            // The cancellation was requested while the worker ran this task,
+            // and a command of it can't follow the request. The worker has
+            // nothing left to do with the task, so it is delivered again at
+            // once, with the request. A claim that carried the request keeps
+            // its lease: its cleanup would write the same command again.
+            if !deferred
+                && Self::cancellation_request(run)?.is_some()
+                && DB::document_row(task, "payload")?[super::cooperative::CLAIM_KEY]["carried_cancellation"].is_null()
+                && let Some(reason) = commands.iter().find_map(|command| {
+                    if refused_in_cleanup(command) { Some("cancellation_cleanup_command_not_available") }
+                    else { command.get("parallel_group_path").map(|_| "development_selection_cancellation_unqualified") }
+                })
+            {
+                return Self::release_behind_request(tx, &run_id, task, attempt, reason).await.map(Some);
+            }
             // Server #1875: likewise a signal applied to a selection that
             // another member won after the history its task was delivered.
             if let Some(resolved) = Self::signal_behind_selection(tx, &run_id, task).await? {
@@ -6290,16 +6308,7 @@ where
         // (Server #1821). Local activities cannot join a cancellation scope,
         // so a scope's cleanup records them at the root, as the engine does.
         if Self::cancellation_request(&run)?.is_some()
-            && commands.iter().any(|command| {
-                !matches!(
-                    command["type"].as_str(),
-                    Some(
-                        "schedule_activity" | "start_timer" | "record_local_activity" | "record_side_effect"
-                            | "record_version_marker" | "upsert_memo" | "upsert_search_attributes"
-                            | "signal_external_workflow" | "complete_workflow" | "fail_workflow"
-                    )
-                )
-            })
+            && commands.iter().any(refused_in_cleanup)
         {
             return Err(refuse(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -9099,6 +9108,19 @@ fn completion_receipt_matches(stored: &Value, body: &Value) -> bool {
 }
 
 /// PHP's `TERMINAL_TYPES`: the commands that close the run.
+/// A command no worker may write once the run holds a cancellation request
+/// (Server #2056).
+fn refused_in_cleanup(command: &Value) -> bool {
+    !matches!(
+        command["type"].as_str(),
+        Some(
+            "schedule_activity" | "start_timer" | "record_local_activity" | "record_side_effect"
+                | "record_version_marker" | "upsert_memo" | "upsert_search_attributes"
+                | "signal_external_workflow" | "complete_workflow" | "fail_workflow"
+        )
+    )
+}
+
 fn is_terminal(command: &Value) -> bool {
     matches!(
         command["type"].as_str(),

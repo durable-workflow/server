@@ -762,6 +762,10 @@ accepted both before the cancellation is delivered and during cleanup, because
 a workflow can take such a step before the wait at which it sees the
 cancellation. Any other command is refused with
 `422 cancellation_cleanup_command_not_available`, and nothing is recorded.
+If the cancellation was requested while the worker ran the task, the refusal
+also ends that claim: the answer is `409 task_not_leased` with the reason in
+`refused_reason`, and the task is offered again at once with the cancellation.
+The worker drops the task and reports no failure for it.
 An update's completion is answered with `409 update_queued_behind_wake`
 instead: the update goes back to the queue, and the workflow gets a turn to see
 the cancellation first. From that turn on, open updates are not delivered to

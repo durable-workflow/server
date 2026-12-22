@@ -1821,6 +1821,21 @@ where
         Ok(Some(response))
     }
 
+    /// Returns a task whose commands can't follow the cancellation that was
+    /// requested while the worker ran it.
+    pub(super) async fn release_behind_request(
+        tx: &mut Transaction<'_, DB>, run_id: &str, task: &DB::Row, attempt: &Value, reason: &'static str,
+    ) -> Result<Value> {
+        let mut response = Self::release_behind_resolution(tx, run_id, task, attempt, 0, reason,
+            "The run's cancellation was requested while this task ran. The task is delivered again with the cancellation.").await?;
+        // Every released SDK takes this reason for a claim it no longer holds
+        // and goes on. The refused step's reason stays beside it.
+        response["reason"] = json!("task_not_leased");
+        response["refused_reason"] = json!(reason);
+        response.as_object_mut().map(|fields| fields.shift_remove("resolved_sequence"));
+        Ok(response)
+    }
+
     /// Server #1875: returns a signal task whose completion came after a
     /// selection resolved to polling, unchanged, as an update behind a wake
     /// is returned. Its signal stays received, and the task is delivered
