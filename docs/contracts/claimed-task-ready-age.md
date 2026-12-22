@@ -62,7 +62,7 @@ this proposal adds no pause semantics.
 | `activity_failures::fail_activity` and `activity_deadlines::time_out_activity` | Exact new retry availability, committed with the retry task/history. |
 | `children::start_child_retry` | Its post-create availability override also sets the new workflow task origin. |
 | `store::register` workflow lease release | Canonical release sample, respecting later availability; never old creation or previous lease start. |
-| `worker_management::release_replaced_activity_leases` | Canonical activity lease-release sample under the same replacement transaction. |
+| `activity_registrations::return_unadmitted_activity_deliveries` | A delivery that was never admitted keeps its origin. A started attempt keeps its lease across a registration, so nothing becomes ready. |
 | `worker_incarnations::repair_abandoned_task` | Canonical fenced repair-ready sample. A closed/historical branch that merely expires a lease invents no ready transition. |
 | `store::deregister` and direct expired workflow reclaim | Retain the canonical expiry before claim overwrites it; the new lease samples that new episode. |
 | `repair_pass::recover_task_row`, already ready | Preserve origin while updating dispatch/repair bookkeeping. |

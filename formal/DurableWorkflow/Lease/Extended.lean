@@ -17,6 +17,11 @@ Closes the omissions documented in `docs/formal-verification.md` for
 * **Worker sessions:** models single-owner session creation, reuse, heartbeat,
   per-worker concurrent-session limits, permanent closure (`closed` is never
   reacquired), lease/TTL expiry, and orphaning on holder deregistration.
+* **Replaced registrations:** registering again leaves an admitted activity
+  attempt with its lease, and the token that claimed it can still report it.
+  Deregistering ends only the attempts the ending registration claimed; one
+  left over from an earlier registration keeps its lease
+  (`activity_registrations.rs`, Server #2033).
 * **Background sweeps:** an explicit `sweep` step expires overdue leases,
   enforces expired cancellation cleanup deadlines, and marks expired sessions.
 -/
@@ -62,6 +67,8 @@ structure Lease where
   owner : WorkerId
   attempt : Nat
   expires : Nat
+  /-- The token of the registration that claimed the task. -/
+  token : Nat
   deriving DecidableEq, Repr
 
 inductive TaskStatus where
@@ -84,6 +91,13 @@ structure Task where
 
 def Task.runAllows (t : Task) (stage : CancelStage) : Bool :=
   !stage.isClosed || (stage.allowsAbandon && t.kind == .activity && t.abandon)
+
+/-- Whether `t` is an admitted activity attempt that `token`'s registration
+claimed. -/
+def Task.claimedBy (t : Task) (token : Nat) : Bool :=
+  match t.status with
+  | .leased l => t.kind == .activity && l.token == token
+  | _ => false
 
 inductive SessionStatus where
   | active (owner : WorkerId) (leaseExpires : Nat) (ttlExpires : Nat)
@@ -148,8 +162,18 @@ def authorize (s : State) (c : Claim) (t : Task) (l : Lease) : Option String :=
   else if s.clock ≥ l.expires then some "lease_expired"
   else if l.owner ≠ c.owner then some "owner_mismatch"
   else if l.attempt ≠ c.attempt then some "attempt_mismatch"
-  else if (s.workers c.owner).map (·.token) ≠ some c.token then some "credential_mismatch"
+  else if (s.workers c.owner).map (·.token) ≠ some c.token && !t.claimedBy c.token then some "credential_mismatch"
   else none
+
+/-- Ending or replacing `w`'s registration takes back what `w` holds, except
+an admitted activity attempt that `ending` (the registration being ended, if
+any) did not claim. -/
+def takeBack (w : WorkerId) (ending : Option Nat) (t : Task) : Task :=
+  match t.status with
+  | .offered l => if l.owner = w then { t with status := .ready } else t
+  | .leased l =>
+    if l.owner = w ∧ (t.kind ≠ .activity ∨ some l.token = ending) then { t with status := .ready } else t
+  | _ => t
 
 def closeTaskFor (stage : CancelStage) (t : Task) : Task :=
   if t.runAllows stage then t else { t with status := .closed }
@@ -198,30 +222,24 @@ inductive Outcome where
 def step (s : State) : Op → State × Outcome
   | .registerWorker w maxSessions =>
     let tok := s.nextToken
-    let tasks := fun k => (s.tasks k).map fun t =>
-      match t.status.lease? with
-      | some l => if l.owner = w then { t with status := .ready } else t
-      | none => t
+    let tasks := fun k => (s.tasks k).map (takeBack w none)
     ({ s with
         nextToken := tok + 1,
         workers := update s.workers w ⟨tok, maxSessions⟩,
         tasks }, .registered tok)
   | .deregisterWorker w =>
-    let tasks := fun k => (s.tasks k).map fun t =>
-      match t.status.lease? with
-      | some l => if l.owner = w then { t with status := .ready } else t
-      | none => t
+    let tasks := fun k => (s.tasks k).map (takeBack w ((s.workers w).map (·.token)))
     let sessions := s.sessions.map fun (sid, st) => (sid, orphanSessionFor w st)
     ({ s with workers := removeWorker s.workers w, tasks, sessions }, .accepted)
   | .offerTask w k provisional =>
     match s.workers w, s.tasks k with
     | none, _ => (s, .refused "worker_not_registered")
     | _, none => (s, .refused "task_not_found")
-    | some _, some t =>
+    | some worker, some t =>
       if !t.runAllows s.stage then (s, .refused "run_closed")
       else match t.status with
       | .ready =>
-        let l : Lease := ⟨w, t.attempt + 1, s.clock + s.ttl⟩
+        let l : Lease := ⟨w, t.attempt + 1, s.clock + s.ttl, worker.token⟩
         let useOffer := provisional && t.kind == .activity && !s.stage.isClosed
         let st := if useOffer then TaskStatus.offered l else .leased l
         ({ s with tasks := update s.tasks k { t with attempt := t.attempt + 1, status := st } },
@@ -238,7 +256,7 @@ def step (s : State) : Op → State × Outcome
         | some r => (s, .refused r)
         | none =>
           ({ s with tasks := (update s.tasks c.task
-              { t with status := .leased ⟨l.owner, l.attempt, s.clock + s.ttl⟩ }) }, .accepted)
+              { t with status := .leased ⟨l.owner, l.attempt, s.clock + s.ttl, l.token⟩ }) }, .accepted)
       | _ => (s, .refused "not_offered")
   | .releaseOffer c =>
     match s.tasks c.task with

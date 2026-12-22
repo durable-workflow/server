@@ -312,6 +312,8 @@ mod repair_status;
 mod repair_pass;
 #[path = "execution/activity_lease_expiry.rs"]
 mod activity_lease_expiry;
+#[path = "execution/worker_replacement.rs"]
+mod worker_replacement;
 #[path = "execution/structural_limits.rs"]
 mod structural_limits;
 #[path = "execution/concurrent_waits.rs"]

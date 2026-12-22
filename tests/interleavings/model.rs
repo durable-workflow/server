@@ -42,6 +42,17 @@ pub(crate) const RESUME_FIELDS: [&str; 21] = [
     "condition_definition_fingerprint",
 ];
 
+/// Who has the held activity after its worker's ID registers again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum Holder {
+    /// The same process, back from an outage: it reports with its new token.
+    Returned,
+    /// An earlier process that is still running: it keeps its first token.
+    Overlapping,
+    /// Nobody: the process died.
+    Dead,
+}
+
 /// One step the explorer can take.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Action {
@@ -63,6 +74,8 @@ pub(crate) enum Action {
     AcknowledgeCancellation,
     /// The clock passes the held activity attempt's nearest deadline.
     TimeoutActivity,
+    /// The worker's ID registers again while the worker holds an activity.
+    Reregister(Holder),
     /// The clock reaches the next pending timer or the next scheduled
     /// task (a retry's backoff).
     AdvanceClock,
@@ -183,6 +196,8 @@ pub(crate) struct ActivityRules {
     pub(crate) failures: u8,
     /// The explorer may let one attempt time out.
     pub(crate) timeout: bool,
+    /// The worker's ID may register once more while it holds the activity.
+    pub(crate) restart: bool,
     /// The activity heartbeats, sees cancellation and acknowledges it.
     pub(crate) cancellable: bool,
 }
@@ -219,6 +234,9 @@ impl Scenario {
             Action::FailActivity => "fail-activity".into(),
             Action::AcknowledgeCancellation => "acknowledge-cancellation".into(),
             Action::TimeoutActivity => "activity-timeout".into(),
+            Action::Reregister(Holder::Returned) => "register-again".into(),
+            Action::Reregister(Holder::Overlapping) => "overlapping-worker".into(),
+            Action::Reregister(Holder::Dead) => "restart-worker".into(),
             Action::AdvanceClock => "advance-clock".into(),
         }
     }
@@ -236,6 +254,9 @@ impl Scenario {
             Action::FailActivity,
             Action::AcknowledgeCancellation,
             Action::TimeoutActivity,
+            Action::Reregister(Holder::Returned),
+            Action::Reregister(Holder::Overlapping),
+            Action::Reregister(Holder::Dead),
             Action::AdvanceClock,
         ]);
         all.into_iter().find(|action| self.label(*action) == label)
@@ -269,6 +290,8 @@ struct HeldActivity {
     task: Value,
     cancel_requested: bool,
     request_id: Option<String>,
+    /// The registration token this attempt is reported with.
+    token: Option<String>,
 }
 
 /// A request sent with an idempotency key, and the fields its answer must
@@ -304,6 +327,7 @@ pub(crate) struct World {
     failures_used: u8,
     timeouts_used: u8,
     expiries_used: u8,
+    restarts_used: u8,
     pub(crate) history: Vec<Value>,
     pub(crate) status: String,
     pub(crate) debug: Value,
@@ -345,6 +369,7 @@ impl World {
             failures_used: 0,
             timeouts_used: 0,
             expiries_used: 0,
+            restarts_used: 0,
             history: Vec::new(),
             status: "none".into(),
             debug: Value::Null,
@@ -432,6 +457,9 @@ impl World {
                     if rules.timeout && self.timeouts_used == 0 && !self.closed() {
                         actions.push(Action::TimeoutActivity);
                     }
+                    if rules.restart && self.restarts_used == 0 {
+                        actions.extend([Holder::Returned, Holder::Overlapping, Holder::Dead].map(Action::Reregister));
+                    }
                 }
             }
         }
@@ -501,9 +529,9 @@ impl World {
         self.turn.as_ref().map(|turn| (turn.calls.len(), turn.task["resume_source_kind"].to_string())).hash(&mut hasher);
         self.activity
             .as_ref()
-            .map(|held| (held.task["activity_type"].to_string(), held.task["attempt_number"].to_string(), held.cancel_requested))
+            .map(|held| (held.task["activity_type"].to_string(), held.task["attempt_number"].to_string(), held.cancel_requested, held.token == self.token))
             .hash(&mut hasher);
-        (self.failures_used, self.timeouts_used, self.expiries_used, self.turned).hash(&mut hasher);
+        (self.failures_used, self.timeouts_used, self.expiries_used, self.restarts_used, self.turned).hash(&mut hasher);
         self.status.hash(&mut hasher);
         for event in &self.history {
             let payload = &event["payload"];
@@ -727,6 +755,7 @@ impl World {
             Action::FailActivity => self.fail_activity().await,
             Action::AcknowledgeCancellation => self.acknowledge().await,
             Action::TimeoutActivity => self.timeout_activity().await,
+            Action::Reregister(holder) => self.reregister(holder).await,
             Action::AdvanceClock => self.advance_clock().await,
         };
         result?;
@@ -1289,19 +1318,26 @@ impl World {
                 ));
             }
         }
-        self.activity = Some(HeldActivity { task, cancel_requested: false, request_id: None });
+        let allowed = task["retry_policy"]["max_attempts"].as_i64().unwrap_or(1);
+        if self.checking && task["attempt_number"].as_i64().is_none_or(|attempt| attempt > allowed) {
+            return Err(fail(
+                "attempts-within-policy",
+                format!("attempt {} of {} was delivered, but its retry policy allows {allowed}", task["attempt_number"], task["activity_type"]),
+            ));
+        }
+        self.activity = Some(HeldActivity { task, cancel_requested: false, request_id: None, token: self.token.clone() });
         Ok(true)
     }
 
-    fn activity_fence(&self, task: &Value) -> Value {
-        json!({"lease_owner": task["lease_owner"], "activity_attempt_id": task["activity_attempt_id"],
-            "registration_token": self.token})
+    fn activity_fence(held: &HeldActivity) -> Value {
+        json!({"lease_owner": held.task["lease_owner"], "activity_attempt_id": held.task["activity_attempt_id"],
+            "registration_token": held.token})
     }
 
     async fn activity_call(&mut self, route: &str, extra: Value) -> (StatusCode, Value, String) {
         let held = self.activity.as_ref().expect("a held activity");
         let id = held.task["task_id"].as_str().unwrap_or_default().to_owned();
-        let mut body = self.activity_fence(&held.task);
+        let mut body = Self::activity_fence(held);
         for (key, value) in extra.as_object().into_iter().flatten() {
             body[key] = value.clone();
         }
@@ -1387,6 +1423,53 @@ impl World {
         // The worker keeps the attempt; its late calls must be refused.
         self.server.advance(seconds).await;
         Ok(())
+    }
+
+    /// Registers the worker's ID again while it holds an activity. The
+    /// attempt goes on for both tokens as it did before, and registering
+    /// records nothing.
+    async fn reregister(&mut self, holder: Holder) -> Check {
+        let Some(mut held) = self.activity.take() else { return Ok(()) };
+        self.restarts_used += 1;
+        self.turn = None;
+        let starting = held.token.clone();
+        let before = self.attempt_continues(&held).await;
+        self.register(self.declaration.unwrap_or_default()).await?;
+        if self.checking {
+            let events = self.history.len();
+            self.observe_quietly().await?;
+            for token in [starting.clone(), self.token.clone()] {
+                held.token = token;
+                let after = self.attempt_continues(&held).await;
+                if after != before || self.history.len() != events {
+                    return Err(fail(
+                        "attempt-survives-registration",
+                        format!("registering again: can_continue {before:?} -> {after:?}, history {events} -> {}", self.history.len()),
+                    ));
+                }
+            }
+        }
+        held.token = if holder == Holder::Overlapping { starting } else { self.token.clone() };
+        if holder != Holder::Dead {
+            self.activity = Some(held);
+        }
+        Ok(())
+    }
+
+    /// Whether the Server lets the held attempt's token renew its lease.
+    async fn attempt_continues(&mut self, held: &HeldActivity) -> (StatusCode, Value) {
+        let id = held.task["task_id"].as_str().unwrap_or_default();
+        let (status, answer) =
+            self.server.call("POST", &format!("/api/worker/activity-tasks/{id}/renew-lease"), Self::activity_fence(held)).await;
+        (status, answer["can_continue"].clone())
+    }
+
+    /// Reads the history without checking the invariants of a finished step.
+    async fn observe_quietly(&mut self) -> Check {
+        let checking = std::mem::replace(&mut self.checking, false);
+        let read = self.observe().await;
+        self.checking = checking;
+        read
     }
 
     // ------------------------------------------------------------ quiescence

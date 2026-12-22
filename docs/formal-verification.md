@@ -95,8 +95,9 @@ Proven (`Safety.lean`):
 
 - **Only the current holder acts** (`only_holder_acts`). An admit,
   release, heartbeat, complete or fail that is not refused was made by the
-  lease's current owner, with that owner's current registration token and
-  the current attempt, before the lease expired. A visible owner name or
+  lease's current owner, with the current attempt, before the lease expired.
+  It carried that owner's current registration token or, for an admitted
+  activity attempt, the token that claimed it. A visible owner name or
   attempt is never enough. These are the facts that GHSA-jf6c and GHSA-mp5g
   showed missing.
 - **Settling and renewing need admission** (`settles_need_admission`). A
@@ -105,11 +106,22 @@ Proven (`Safety.lean`):
   requests from any reachable state, no attempt of any task is settled
   twice.
 - **Stale requests never settle or renew.**
-  - `rotated_token_refused`: after a worker registers again, a request
-    with an earlier token is refused, whatever it names.
+  - `rotated_token_refused`: a request whose token isn't its worker's current
+    one is refused, unless it names the live activity attempt that token
+    claimed (`Claimed`): that task, owner and attempt, admitted, with its lease
+    and run still open. `rotated_token_refused_unless_activity` spells out
+    that it never acts on a workflow task or an unadmitted delivery.
   - `stale_attempt_refused`: so is a request naming an attempt other than
     the live lease's.
   - `expired_lease_refused`: so is any request against an expired lease.
+- **A live activity attempt survives a registration**
+  (`claimed_attempt_survives_registration`, Server #2033). After its worker
+  registers again, the attempt can still be completed with the token that
+  claimed it, and with the new one. The process may be running it.
+- **The retry policy bounds the attempts**
+  (`spent_attempt_never_redelivered`). Once the only attempt an activity may
+  make has started, nothing delivers the activity again: not a lost lease,
+  and not its worker registering again.
 - **Refusals change nothing** (`refusal_changes_nothing`).
 - **A strict Avro JSON worker never receives binary**
   (`strict_worker_never_gets_binary`). It is delivered only tasks whose
@@ -133,19 +145,20 @@ Proven (`Safety.lean`):
   - `provisional_delivery_requires_open_unstarted`,
     `provisional_actions_require_open_run`: provisional activity delivery
     requires an open run and an unstarted (`pending`) activity execution —
-    polling an abandoned activity after cooperative cancellation or a leased
-    activity returned by worker re-registration delivers an admitted lease
-    directly — and `admit`/`release` are refused once the run leaves `open`.
+    polling an abandoned activity after cooperative cancellation delivers an
+    admitted lease directly — and `admit`/`release` are refused once the run leaves `open`.
 
 The vectors (`formal/vectors/lease-v1.json`, printed by
-`lake exe vectors lease`) are 24 scenarios, each driving one workflow task
+`lake exe vectors lease`) are 37 scenarios, each driving one workflow task
 or one activity task through named workers. They include:
 - another worker settling;
 - a visible owner name paired with another worker's token;
 - a wrong attempt;
-- re-registration (including skipping provisional delivery after an admitted
-  lease is returned by `release_replaced_activity_leases`);
-- expiry and repair;
+- re-registration: a started activity completed, failed and heartbeated with
+  the old token, the new one and both in turn; the same after its lease ended,
+  with and without a retry policy; an uninvolved token; repeated
+  registrations; and a delivery that was never admitted;
+- expiry and repair, with and without a retry policy;
 - a failed attempt;
 - admission and release;
 - a directly cancelled, cooperatively cancelled or terminated run, with and
@@ -344,8 +357,8 @@ The generator refuses to print a vector the model disagrees with.
 
   The lease vectors compare outcome classes, not the Server's reason codes.
   The vectors have twice caught the model drifting from the Server:
-  re-registration returns every task the replaced process held, workflow
-  tasks included, and a direct `/cancel` grants no abandon authority (only
+  re-registration takes back the workflow tasks the replaced process held,
+  and a direct `/cancel` grants no abandon authority (only
   a delivered cooperative cancellation does). The model now matches both.
 - **How faithful the receipt model is.** It abstracts the instance to its
   current run and whether that run is open. It does not model:

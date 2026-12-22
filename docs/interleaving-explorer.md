@@ -23,8 +23,8 @@ A scenario (`tests/interleavings/scenarios.rs`) names:
 - one or more command-contract declarations for the worker's registration;
 - external events: start, signal, update, query, cancel and terminate;
 - a script that decides each workflow turn from the task's history;
-- each activity's rules: failures, timeout and whether it heartbeats for
-  cancellation.
+- each activity's rules: failures, timeout, whether the worker may register
+  again while it holds the activity, and whether it heartbeats for cancellation.
 
 The explorer interleaves these steps:
 
@@ -36,6 +36,9 @@ The explorer interleaves these steps:
 | `expire-lease` | moves the clock past the held lease |
 | `poll-activity`, `complete-activity`, `fail-activity` | the activity worker's steps |
 | `heartbeat`, `acknowledge-cancellation`, `activity-timeout` | |
+| `register-again` | the worker holding the activity registers its ID again, as after an outage, and reports the activity with its new token |
+| `overlapping-worker` | another process registers the ID, and the one holding the activity goes on with its first token |
+| `restart-worker` | the worker holding the activity dies and its ID registers again: nobody reports the activity |
 | `advance-clock` | moves the clock to the next timer or scheduled retry |
 
 After its explicit steps, every execution drains. It sends the events not yet
@@ -58,6 +61,8 @@ until the run closes or nothing changes.
 | `query-answers`, `query-clock` | a query returns what the worker answered, and the query task's `server_time` is the Server's simulated clock (Server #1989) |
 | `idempotent-retry` | repeating a request with the same identity returns the same outcome and adds no history. An accepted signal or update returns the same command. A refused signal's repeat is refused the same way with a new command, because only an accepted command reserves its key (Server #934) |
 | `turn-accepted` | the Server accepts a turn the script built from the task's own history |
+| `attempts-within-policy` | no activity attempt is delivered beyond what its retry policy allows (Server #2033) |
+| `attempt-survives-registration` | registering again adds no history, and the old and new tokens can both renew the held attempt exactly when it could be renewed before (Server #2033) |
 | `published-spec` | every request and response validates against the published specs |
 | `server-error` | there is no 5xx response and no failed maintenance tick |
 

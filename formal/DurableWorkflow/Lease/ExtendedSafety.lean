@@ -222,7 +222,7 @@ theorem extended_task_completion_fenced {s : State} {c : Claim}
       s.clock < l.expires ∧
       l.owner = c.owner ∧
       l.attempt = c.attempt ∧
-      (s.workers c.owner).map (·.token) = some c.token := by
+      ((s.workers c.owner).map (·.token) = some c.token ∨ (t.kind = .activity ∧ l.token = c.token)) := by
   simp only [step] at hok
   cases ht : s.tasks c.task with
   | none => simp [ht] at hok
@@ -241,7 +241,18 @@ theorem extended_task_completion_fenced {s : State} {c : Claim}
         split at ha; · cases ha
         split at ha; · cases ha
         split at ha; · cases ha
-        refine ⟨t, l, rfl, hst, ?_, ?_, ?_, ?_, ?_⟩ <;> simp_all <;> omega
+        rename_i hrun hexp howner hattempt hcred
+        refine ⟨t, l, rfl, hst, by simpa using hrun, by omega, by simpa using howner, by simpa using hattempt, ?_⟩
+        by_cases hcur : (s.workers c.owner).map (·.token) = some c.token
+        · exact .inl hcur
+        · exact .inr (by simpa [hcur, Task.claimedBy, hst] using hcred)
+
+/-- Deregistering never ends an admitted activity attempt that another
+registration claimed, and registering again never ends one at all. -/
+theorem leftover_attempt_kept {w : WorkerId} {ending : Option Nat} {t : Task} {l : Lease}
+    (hkind : t.kind = .activity) (hst : t.status = .leased l) (hother : some l.token ≠ ending) :
+    takeBack w ending t = t := by
+  simp [takeBack, hst, hkind, hother]
 
 theorem sweep_never_settles (s : State) :
     (step s .sweep).1.settled = s.settled := rfl

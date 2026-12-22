@@ -474,6 +474,40 @@ A heartbeat doesn't end the worker's own held polls. Registering the same
 `stale_worker_registration`. So does a heartbeat that reports a different
 process in `process_metrics`.
 
+**Registering a `worker_id` again** replaces the earlier registration. The
+Server can't tell whether the process behind it has died, is the same process
+coming back after an outage, or is still running beside the new one. So:
+
+- Its workflow tasks return to the queue at once.
+- An activity that was delivered but not admitted returns to the queue at
+  once, without using an attempt.
+- An activity attempt that had started keeps its lease. Until the lease ends
+  it can be completed, failed, heartbeated and renewed with the
+  `registration_token` that claimed it, or with the worker's current one. It
+  isn't delivered again meanwhile.
+- If that lease ends without a result, because the process did die, the
+  activity's `retry_policy` decides, as for any expired lease: the next
+  attempt is scheduled after its backoff, or the activity fails. Without a
+  retry policy an activity has one attempt, so it fails.
+
+The wait is the activity lease, 300 seconds unless `DW_ACTIVITY_TASK_TIMEOUT`
+says otherwise, counted from the last heartbeat or renewal. A
+`heartbeat_timeout` on the activity ends the attempt sooner.
+
+An attempt an earlier registration started takes none of the new one's slots:
+it doesn't count against its worker session's activity limit, and it doesn't
+hold back a workflow task carried by an activity completion. It no longer
+renews the worker session, which the new registration takes over. Its earlier
+token opens nothing else: no poll, no workflow task, no other attempt.
+
+Deregistering ends the attempts that registration started, under their retry
+policy, and leaves an earlier registration's to their leases.
+`DELETE /api/workers/{workerId}` ends every attempt under the ID.
+
+Still give every process its own `worker_id`, for example the host or pod name
+plus a value that is new at each start. Two processes that poll under one ID
+take each other's work.
+
 When a worker re-registers the same active `worker_id`, any advertised
 workflow type must keep the same `workflow_definition_fingerprints` value. A
 changed fingerprint is rejected with `workflow_definition_changed`; restart
@@ -1774,19 +1808,21 @@ compatibility opt-down that requires the token only from declaring workers;
 non-declaring workers retain the cross-worker authorization exposure while it
 is selected.
 
-Registering again rotates the token and releases the replaced registration's
-leases. Registration itself needs only a worker credential for the namespace,
-so a caller holding one can replace a registration with the same worker ID.
-That interrupts the replaced worker's in-flight work, which returns to its
-queue, but it cannot complete that work with the replaced worker's token. Give
+Registering again rotates the token and takes back the replaced registration's
+leases, except on activity attempts that had started. Those keep their lease,
+and accept the token that claimed them as well as the new one. Registration
+itself needs only a worker credential for the namespace, so a caller holding
+one can replace a registration with the same worker ID. That returns the
+replaced worker's workflow tasks to their queue, and lets the caller act as
+that worker from then on, including on its running activities. Give
 each deployment its own namespace or runtime credential where workers must not
 be able to interrupt one another. Registration, fenced deregistration and every lease request are
 serialized transitions: the token is read in the same transaction that
 changes the lease, under the store-wide transition lock (`BEGIN IMMEDIATE` on
 SQLite, a PostgreSQL transaction advisory lock, and a `FOR UPDATE` read of the
 schema row on MySQL and MariaDB). A request therefore commits either before a
-rotation, with the token that was current, or after it, when its old token no
-longer matches and its leases were already released.
+rotation, with the token that was current, or after it, when its old token
+matches nothing but the activity attempts it claimed.
 
 The native server deletes a registration that has had no heartbeat for
 `DW_WORKER_REGISTRATION_RETENTION_SECONDS` (default 86400, 24 hours; never

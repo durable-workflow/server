@@ -7,22 +7,26 @@ Server runs every lease request under its transition lock (`Store::begin`),
 so a step function over a state is the whole concurrency story.
 
 * A worker registers and receives a registration token. Registering again
-  rotates the token and returns every task the replaced process held to
-  ready, provisional deliveries included, as the Server's registration does
-  (workflow tasks, then `release_replaced_activity_leases`).
+  rotates the token and takes back what the replaced process held: workflow
+  tasks and provisional deliveries become ready. An admitted activity attempt
+  keeps its lease, because the process running it may be alive
+  (`activity_registrations.rs`). When that lease ends, the activity's retry
+  policy decides whether it becomes ready for another attempt or closes.
 * A poll leases a ready task, or an expired workflow-task lease, to the
   polling worker under a new attempt. An activity poll that asks for
   admission reserves the task provisionally until `admit`.
 * `admit` and `release` act on a provisional delivery. `heartbeat` renews a
   lease. `complete` and `fail` settle the attempt.
-* Every request names the task, the lease owner, the owner's registration
-  token and the attempt. Only the current holder, with the current token and
-  the current attempt, before the lease expires, may act (`authorized`).
+* Every request names the task, the lease owner, a registration token and the
+  attempt. Only the current holder, with the current attempt, before the
+  lease expires, may act (`authorize`). The token is the owner's current one
+  or, for an admitted activity attempt, the one that claimed it.
 * A strict Avro JSON worker is never given a binary payload: a task whose
   payload Avro JSON cannot carry is not delivered to it.
 
 Time is a natural number of seconds. `advance` moves the clock, and
-`expire` is the Server's repair loop returning an expired lease's task.
+`expire` is the Server's repair loop settling an expired lease's task, which
+also follows the activity's retry policy.
 
 The tasks belong to one workflow run. `closeRun` cancels it or closes it
 (completed, failed or terminated). Closing a run cancels its open tasks and
@@ -61,6 +65,8 @@ structure Lease where
   owner : WorkerId
   attempt : Nat
   expires : Nat
+  /-- The token of the registration that claimed the task. -/
+  token : Nat
   deriving DecidableEq, Repr
 
 inductive Status where
@@ -81,9 +87,11 @@ structure Task where
   /-- An activity whose cancellation policy is abandon. -/
   abandon : Bool := false
   /-- Whether an activity execution has left `pending` for `running` (`started_at`
-  recorded). `release_replaced_activity_leases` leaves this set, while retryable
-  failures and expired-lease repair return the execution to `pending`. -/
+  recorded). A retry returns the execution to `pending`. -/
   started : Bool := false
+  /-- Whether the activity's retry policy allows an attempt after a lost or
+  failed one. Without a policy it doesn't. -/
+  retryable : Bool := true
   deriving DecidableEq, Repr
 
 structure Worker where
@@ -122,7 +130,8 @@ inductive Op where
   | release (claim : Claim)
   | heartbeat (claim : Claim)
   | complete (claim : Claim)
-  /-- A failed attempt; with `retry` the task is ready for another attempt. -/
+  /-- A failed attempt; with `retry` the task is ready for another attempt if
+  it may retry. -/
   | fail (claim : Claim) (retry : Bool)
   | advance (seconds : Nat)
   | expire (task : TaskId)
@@ -176,22 +185,47 @@ def Task.runAllows (t : Task) (r : RunState) : Bool :=
 def closeTask (r : RunState) (t : Task) : Task :=
   if t.runAllows r then t else { t with status := .closed }
 
+/-- Whether `t` is an admitted activity attempt that `token`'s registration
+claimed. That registration may report the attempt after its worker registered
+again. -/
+def Task.claimedBy (t : Task) (token : Nat) : Bool :=
+  match t.status with
+  | .leased l => t.kind == .activity && l.token == token
+  | _ => false
+
 /-- The fence every lease request passes: the task's run still allows its
 lease, the named owner holds the lease under the named attempt, presents its
-current registration token, and the lease has not expired. -/
+current registration token or the one that claimed this activity attempt, and
+the lease has not expired. -/
 def authorize (s : State) (c : Claim) (t : Task) (l : Lease) : Option Refusal :=
   if !t.runAllows s.run then some .runClosed
   else if s.clock ≥ l.expires then some .leaseExpired
   else if l.owner ≠ c.owner then some .ownerMismatch
   else if l.attempt ≠ c.attempt then some .attemptMismatch
-  else if (s.workers c.owner).map (·.token) ≠ some c.token then some .credentialMismatch
+  else if (s.workers c.owner).map (·.token) ≠ some c.token && !t.claimedBy c.token then some .credentialMismatch
   else none
 
-/-- A registration returns the tasks the replaced process held. -/
+/-- Whether the task may run again after an attempt that was lost or failed:
+a workflow task always, an activity if its retry policy allows it. -/
+def Task.mayRetry (t : Task) : Bool :=
+  t.kind == .workflow || t.retryable
+
+/-- What losing its lease makes of a task. A provisional delivery ran nothing,
+so it is ready again. An admitted attempt is spent: the task is ready for
+another one only if it may retry. -/
+def loseLease (t : Task) : Task :=
+  match t.status with
+  | .provisional _ => { t with status := .ready }
+  | .leased _ => if t.mayRetry then { t with status := .ready, started := false } else { t with status := .closed }
+  | _ => t
+
+/-- A registration takes back the workflow tasks and provisional deliveries
+the replaced process held. An admitted activity attempt keeps its lease. -/
 def releaseReplaced (w : WorkerId) (t : Task) : Task :=
-  match t.status.lease? with
-  | some l => if l.owner = w then { t with status := .ready } else t
-  | none => t
+  match t.status with
+  | .provisional l => if l.owner = w then loseLease t else t
+  | .leased l => if t.kind = .workflow ∧ l.owner = w then loseLease t else t
+  | _ => t
 
 def encodingFor (worker : Worker) : Encoding :=
   if worker.strictAvroJson then .avroJson else .binary
@@ -224,7 +258,7 @@ def step (s : State) : Op → State × Outcome
       else if !claimable s t then (s, .refused .taskNotReady)
       else if worker.strictAvroJson && !t.avroJsonPayload then (s, .refused .payloadNotAvroJson)
       else
-        let l : Lease := ⟨w, t.attempt + 1, s.clock + s.ttl⟩
+        let l : Lease := ⟨w, t.attempt + 1, s.clock + s.ttl, worker.token⟩
         let provisional := admission && t.kind == .activity && s.run == .open && !t.started
         let status := if provisional then Status.provisional l else .leased l
         let started := if provisional then t.started else true
@@ -240,7 +274,7 @@ def step (s : State) : Op → State × Outcome
         match authorize s c t l with
         | some r => (s, .refused r)
         | none => ({ s with tasks := (update s.tasks c.task
-                      { t with status := .leased ⟨l.owner, l.attempt, s.clock + s.ttl⟩, started := true }) }, .accepted)
+                      { t with status := .leased ⟨l.owner, l.attempt, s.clock + s.ttl, l.token⟩, started := true }) }, .accepted)
       | _ => (s, .refused .notProvisional)
   | .release c =>
     match s.tasks c.task with
@@ -262,7 +296,7 @@ def step (s : State) : Op → State × Outcome
         match authorize s c t l with
         | some r => (s, .refused r)
         | none => ({ s with tasks := (update s.tasks c.task
-                      { t with status := .leased ⟨l.owner, l.attempt, s.clock + s.ttl⟩ }) }, .accepted)
+                      { t with status := .leased ⟨l.owner, l.attempt, s.clock + s.ttl, l.token⟩ }) }, .accepted)
       | _ => (s, .refused .notLeased)
   | .complete c =>
     match s.tasks c.task with
@@ -282,7 +316,7 @@ def step (s : State) : Op → State × Outcome
       | .leased l =>
         match authorize s c t l with
         | some r => (s, .refused r)
-        | none => settle s c t (if retry then .ready else .closed) (if retry then false else t.started)
+        | none => settle s c t (if retry && t.mayRetry then .ready else .closed) (if retry && t.mayRetry then false else t.started)
       | _ => (s, .refused .notLeased)
   | .advance n => ({ s with clock := s.clock + n }, .accepted)
   | .expire k =>
@@ -291,7 +325,7 @@ def step (s : State) : Op → State × Outcome
     | some t =>
       match t.status.lease? with
       | some l =>
-        if s.clock ≥ l.expires then ({ s with tasks := (update s.tasks k { t with status := .ready, started := false }) }, .accepted)
+        if s.clock ≥ l.expires then ({ s with tasks := (update s.tasks k (loseLease t)) }, .accepted)
         else (s, .refused .notExpired)
       | none => (s, .refused .notLeased)
   | .closeRun to =>

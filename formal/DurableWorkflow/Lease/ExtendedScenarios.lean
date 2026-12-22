@@ -85,6 +85,28 @@ def scenarios : List Scenario := [
     offerTask 0 0 true,
     admitOffer ⟨0, 0, 1, 2⟩,
     completeTask ⟨0, 0, 1, 2⟩
+  ]⟩,
+  -- The replaced process still holds the attempt: deregistering the new
+  -- registration leaves it alone, and the claiming token completes it.
+  ⟨"deregistration-keeps-a-leftover-attempt", .activity, false, [
+    registerWorker 0 1,
+    offerTask 0 0 false,
+    registerWorker 0 1,
+    offerTask 0 0 false,
+    deregisterWorker 0,
+    registerWorker 1 1,
+    offerTask 1 0 false,
+    completeTask ⟨0, 0, 2, 1⟩,
+    completeTask ⟨0, 0, 1, 1⟩
+  ]⟩,
+  ⟨"deregistration-ends-its-own-attempt", .activity, false, [
+    registerWorker 0 1,
+    offerTask 0 0 false,
+    deregisterWorker 0,
+    completeTask ⟨0, 0, 1, 1⟩,
+    registerWorker 1 1,
+    offerTask 1 0 false,
+    completeTask ⟨0, 1, 2, 2⟩
   ]⟩
 ]
 

@@ -259,6 +259,18 @@ class MultiReplicaAndUpdateAuditTests(unittest.TestCase):
         rec.record_lease_close("act:a2", "cooperatively_cancelled")
         rec.record_lease_action("activity", "act:a2", "complete", "w-0", 1, 200, {"recorded": True})
 
+        # Server #2033: an activity attempt outlives its worker's registration. Its result
+        # counts while the lease runs, and is refused once the lease has ended.
+        rec.record_lease_poll("activity", "act:a3", "w-0", 1, abandon=False)
+        rec.record_lease_action(
+            "activity", "act:a3", "complete", "w-0", 1, 200, {"recorded": True}, token_rotated=True
+        )
+        rec.record_lease_poll("activity", "act:a4", "w-0", 1, abandon=False)
+        rec.record_lease_action(
+            "activity", "act:a4", "complete", "w-0", 1, 409, {"reason": "stale_attempt"}, token_rotated=True
+        )
+        rec.record_lease_poll("activity", "act:a4", "w-1", 2, abandon=False)
+        rec.record_lease_action("activity", "act:a4", "complete", "w-1", 2, 200, {"recorded": True})
         rec.record_lease_poll("workflow", "wf:t1", "w-0", 1, abandon=False)
         rec.record_lease_action(
             "workflow",

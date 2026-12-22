@@ -505,7 +505,7 @@ pub(super) trait Backend: Database {
     /// transactions over one poll request ID run one at a time.
     /// A worker session's running activity attempts held by its owner,
     /// other than one task (`activeActivityCount`).
-    const SESSION_RUNNING_ATTEMPTS: &str = "SELECT COUNT(*) FROM activity_attempts p JOIN activity_executions e ON e.id=p.activity_execution_id JOIN workflow_tasks t ON t.id=p.workflow_task_id WHERE t.namespace=$1 AND p.status='running' AND p.lease_expires_at>$2 AND p.lease_owner=$3 AND e.activity_options->'worker_session'->>'session_id'=$4 AND p.workflow_task_id<>$5";
+    const SESSION_RUNNING_ATTEMPTS: &str = "SELECT t.payload FROM activity_attempts p JOIN activity_executions e ON e.id=p.activity_execution_id JOIN workflow_tasks t ON t.id=p.workflow_task_id WHERE t.namespace=$1 AND p.status='running' AND p.lease_expires_at>$2 AND p.lease_owner=$3 AND e.activity_options->'worker_session'->>'session_id'=$4 AND p.workflow_task_id<>$5";
     const QUERY_CACHE_LOCK: &str = "INSERT INTO dw_query_cache(\"key\",value,expiration) VALUES ($1,$2,$3) ON CONFLICT (\"key\") DO UPDATE SET expiration=dw_query_cache.expiration";
     /// `WorkflowTaskKindSelector`: create the queue's cursor at
     /// `update_validation` if it is missing, and lock it.
@@ -683,7 +683,7 @@ SELECT id,ordinal FROM ordinals WHERE position IS NOT ordinal ORDER BY ordinal L
     /// seeks only legacy poll keys; native writes those keys in lowercase,
     /// so the rows selected are the same.
     const WORKFLOW_POLL_LEGACY_ACTIVE: &str = "SELECT expiration FROM dw_query_cache WHERE \"key\">='dw-native-workflow-poll:' AND \"key\"<'dw-native-workflow-poll;' AND expiration>$1 ORDER BY expiration DESC LIMIT 1";
-    const SESSION_RUNNING_ATTEMPTS: &str = "SELECT COUNT(*) FROM activity_attempts p JOIN activity_executions e ON e.id=p.activity_execution_id JOIN workflow_tasks t ON t.id=p.workflow_task_id WHERE t.namespace=$1 AND p.status='running' AND p.lease_expires_at>$2 AND p.lease_owner=$3 AND json_extract(e.activity_options,'$.worker_session.session_id')=$4 AND p.workflow_task_id<>$5";
+    const SESSION_RUNNING_ATTEMPTS: &str = "SELECT t.payload FROM activity_attempts p JOIN activity_executions e ON e.id=p.activity_execution_id JOIN workflow_tasks t ON t.id=p.workflow_task_id WHERE t.namespace=$1 AND p.status='running' AND p.lease_expires_at>$2 AND p.lease_owner=$3 AND json_extract(e.activity_options,'$.worker_session.session_id')=$4 AND p.workflow_task_id<>$5";
     const POLL_WAKE_TASKS_SQL: &str = r#"
 WITH utc_tasks AS (
     SELECT t.id,t.namespace,t.queue,t.workflow_run_id,t.task_type,t.status,t.available_at,
@@ -1164,7 +1164,7 @@ impl Backend for MySql {
     const WORKFLOW_POLL_EXPIRED: &str = "SELECT `key` FROM dw_query_cache WHERE (`key` LIKE 'dw-native-workflow-poll:%' OR `key` LIKE 'dw-native-workflow-poll-v2:%') AND expiration<=$1 ORDER BY expiration,`key` LIMIT $2";
     const WORKFLOW_POLL_LEGACY_ACTIVE: &str = "SELECT expiration FROM dw_query_cache WHERE `key` LIKE 'dw-native-workflow-poll:%' AND expiration>$1 ORDER BY expiration DESC LIMIT 1";
     const QUERY_CACHE_LOCK: &str = "INSERT INTO dw_query_cache(`key`,value,expiration) VALUES ($1,$2,$3) ON DUPLICATE KEY UPDATE expiration=expiration";
-    const SESSION_RUNNING_ATTEMPTS: &str = "SELECT COUNT(*) FROM activity_attempts p JOIN activity_executions e ON e.id=p.activity_execution_id JOIN workflow_tasks t ON t.id=p.workflow_task_id WHERE t.namespace=? AND p.status='running' AND p.lease_expires_at>? AND p.lease_owner=? AND JSON_UNQUOTE(JSON_EXTRACT(e.activity_options,'$.worker_session.session_id'))=? AND p.workflow_task_id<>?";
+    const SESSION_RUNNING_ATTEMPTS: &str = "SELECT t.payload FROM activity_attempts p JOIN activity_executions e ON e.id=p.activity_execution_id JOIN workflow_tasks t ON t.id=p.workflow_task_id WHERE t.namespace=? AND p.status='running' AND p.lease_expires_at>? AND p.lease_owner=? AND JSON_UNQUOTE(JSON_EXTRACT(e.activity_options,'$.worker_session.session_id'))=? AND p.workflow_task_id<>?";
     const TASK_KIND_CURSOR_LOCK: &str = "INSERT INTO workflow_task_poll_cursors(namespace,task_queue,next_task_kind,created_at,updated_at) VALUES ($1,$2,'update_validation',$3,$4) ON DUPLICATE KEY UPDATE next_task_kind=next_task_kind";
     const TIMER_TASK_SQL: &str = "SELECT id,payload FROM workflow_tasks WHERE workflow_run_id=? AND task_type='timer' AND status='ready' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.timer_id'))=? AND BINARY namespace=BINARY ?";
     const TIMER_SCHEDULE_SQL: &str = "SELECT payload FROM workflow_history_events WHERE workflow_run_id=? AND event_type='TimerScheduled' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.timer_id'))=? ORDER BY sequence DESC LIMIT 1";

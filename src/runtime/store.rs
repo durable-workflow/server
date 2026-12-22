@@ -1,4 +1,5 @@
 //! One durable execution state machine for typed database adapters.
+use super::activity_registrations::Reporter;
 use super::signal_payloads::{PreparedSignal, ResolvedSignalPayload};
 use super::transaction::{ClaimTarget, RunTags, Transaction};
 use super::wait_history::HeldWaits;
@@ -3198,8 +3199,8 @@ where
             // and lease release commit together; failure restores the old attempt.
             Self::query("UPDATE workflow_tasks SET status='ready',leased_at=NULL,lease_owner=NULL,lease_expires_at=NULL,ready_origin_at=$1 WHERE namespace=$2 AND lease_owner=$3 AND task_type='workflow' AND status='leased'")
                 .bind(DB::bind_time(now())).bind(self.namespace.as_ref()).bind(worker_id).execute(&mut *tx).await?;
-            Self::release_replaced_activity_leases(&mut tx, self.namespace.as_ref(), worker_id)
-                .await?;
+            // A started activity keeps its lease (Server #2033).
+            Self::return_unadmitted_activity_deliveries(&mut tx, self.namespace.as_ref(), worker_id).await?;
             // The new registration's token must not settle a validation the
             // replaced process holds: its leased update validations return to
             // pending and a later poll opens a new attempt.
@@ -4365,11 +4366,9 @@ where
         }
         let worker = match registration {
             Some(row) => row,
-            None => Self::query(
-                "SELECT * FROM workflow_worker_registrations WHERE worker_id=$1 AND namespace=$2",
-            )
-            .bind(worker_id)
+            None => Self::query(super::worker_poll_fence::FENCE_REGISTRATION)
             .bind(self.namespace.as_ref())
+            .bind(worker_id)
             .fetch_optional(&mut **tx)
             .await?
             .map(Arc::new)
@@ -4715,6 +4714,12 @@ where
             if kind == "workflow" && (update_task(&task_payload) || task_payload["resume_source_kind"] == "workflow_signal") {
                 task_payload[super::cooperative::CLAIM_KEY][super::updates::CLAIM_HISTORY_CUT] =
                     json!(DB::number(&run, "last_history_sequence")?);
+            }
+            // Server #2033: the registration this attempt belongs to. Its token
+            // still reports the attempt after the worker registers again.
+            if kind == "activity" && let Some(token) = DB::optional_string(&worker, "incarnation_token")? {
+                task_payload[super::cooperative::CLAIM_KEY][super::activity_registrations::STARTED_BY] =
+                    json!(super::worker_sessions::incarnation_digest(&token));
             }
             if kind == "activity" && let Some(grant) = &tx.trace_grant {
                 task_payload[super::cooperative::CLAIM_KEY][super::observability_context::ACTIVITY_GRANT] = json!(grant);
@@ -7156,7 +7161,12 @@ where
             });
         }
         Self::closed_run_outcome(tx, task, &body, "completed").await?;
-        Self::fence_credentialed(tx, task, &body).await?;
+        // A replaced registration's result counts, but its carried poll is a
+        // poll, which only the current registration may make.
+        let workflow_poll = match Self::fence_activity(tx, task, &body).await? {
+            Reporter::Current => workflow_poll,
+            Reporter::Replaced => None,
+        };
         let run_id = DB::string(task, "workflow_run_id")?;
         let activity_id = DB::string(&attempt, "activity_execution_id")?;
         let activity =

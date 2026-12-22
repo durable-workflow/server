@@ -498,18 +498,26 @@ where
     /// `ActivityTaskLeaseRecovery::recoverForStoppedWorker`: a deregistered
     /// worker's activity leases are settled at once, through each activity's
     /// retry policy, inside the deregistration's transaction.
+    ///
+    /// With `registration_token`, only that registration stops. An attempt an
+    /// earlier registration of the worker ID started may still be running in
+    /// its own process, so it keeps its lease (Server #2033).
     pub(super) async fn revoke_worker_activity_leases(
         tx: &mut Transaction<'_, DB>,
         namespace: &str,
         worker_id: &str,
         registration_token: Option<&str>,
     ) -> Result<()> {
-        let tasks = Self::query("SELECT id FROM workflow_tasks WHERE namespace=$1 AND task_type='activity' AND status='leased' AND lease_owner=$2 ORDER BY id")
+        let tasks = Self::query("SELECT id,payload FROM workflow_tasks WHERE namespace=$1 AND task_type='activity' AND status='leased' AND lease_owner=$2 ORDER BY id")
             .bind(namespace)
             .bind(worker_id)
             .fetch_all(&mut **tx)
             .await?;
         for task in tasks {
+            let payload = DB::optional_document_row(&task, "payload")?.unwrap_or(Value::Null);
+            if registration_token.is_some_and(|token| super::activity_registrations::started_by_another(&payload, token)) {
+                continue;
+            }
             let task_id = DB::string(&task, "id")?;
             Self::settle_lost_lease(tx, &task_id, LeaseLoss::Revoked { namespace, owner: worker_id, registration_token }).await?;
         }

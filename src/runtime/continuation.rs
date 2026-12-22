@@ -326,7 +326,7 @@ store_methods! {
         }
         // The lease owner and attempt are public; the run's history is read
         // only by the registration that holds the lease.
-        Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), owner, &body).await?;
+        Self::verify_activity_credential(&mut tx, self.namespace.as_ref(), task_id, owner, &body).await?;
         let run_id = DB::string(&task, "workflow_run_id")?;
         let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1").bind(&run_id).fetch_one(&mut *tx).await?;
         let activity = Self::query("SELECT parallel_group_path FROM activity_executions WHERE id=$1")

@@ -149,12 +149,17 @@ async fn carried_activity_vectors_and_lost_completion_ack_preserve_the_original_
                     assert_eq!(expired.0, StatusCode::CONFLICT, "{}", expired.1);
                     assert_eq!(expired.1["reason"], vectors["recovery"]["expiry"]);
                 }
-                // A worker re-registration revokes its original activity
-                // authority. The old receipt cannot renew it for the new one.
+                // Registering again keeps a live activity lease, so its
+                // receipt still answers, and never revives an expired one.
                 assert_eq!(request(&app, "POST", "/api/worker/register", registration(&owner, &queue)).await.0, StatusCode::CREATED);
                 let replaced = request(&app, "POST", "/api/worker/activity-tasks/poll", carried).await;
-                assert_eq!(replaced.0, StatusCode::CONFLICT, "{}", replaced.1);
-                assert_eq!(replaced.1["reason"], "poll_cached_task_expired");
+                if id == "leased" {
+                    assert_eq!(replaced.0, StatusCode::CONFLICT, "{}", replaced.1);
+                    assert_eq!(replaced.1["reason"], "poll_cached_task_expired");
+                } else {
+                    assert_eq!(replaced.0, StatusCode::OK, "{}", replaced.1);
+                    assert_poll_replay(&first.1, &replaced.1, "the lease is still its owner's after a registration");
+                }
             }
             unexpected => panic!("unknown vector result: {unexpected}"),
         }

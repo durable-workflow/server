@@ -47,6 +47,7 @@ mod activity_heartbeats;
 mod activity_lease_renewal;
 mod activity_metadata;
 mod activity_metadata_read;
+mod activity_registrations;
 mod activity_results;
 mod activity_summary;
 mod all_groups;

@@ -666,13 +666,15 @@ store_methods! {
     }
 
     /// `activeActivityCount`: the owner's running, unexpired attempts of
-    /// activities bound to this session, other than one task.
+    /// activities bound to this session, other than one task. An attempt a
+    /// replaced registration left behind takes none of the session's slots.
     async fn running_session_activities(&self, tx: &mut Transaction<'_, DB>, session: &Session, except_task: &str) -> Result<i64> {
         let Some(owner) = session.lease_owner.as_deref() else {
             return Ok(0);
         };
-        Ok(Self::scalar(DB::SESSION_RUNNING_ATTEMPTS).bind(self.namespace.as_ref()).bind(DB::bind_time(now())).bind(owner)
-            .bind(session.session_id.as_str()).bind(except_task).fetch_one(&mut **tx).await?)
+        let running = Self::query(DB::SESSION_RUNNING_ATTEMPTS).bind(self.namespace.as_ref()).bind(DB::bind_time(now())).bind(owner)
+            .bind(session.session_id.as_str()).bind(except_task).fetch_all(&mut **tx).await?;
+        self.current_attempts(tx, owner, &running).await
     }
 
     /// `guardWorkerSessionCommandsAvailable`, then
@@ -792,7 +794,17 @@ store_methods! {
         tx: &mut Transaction<'_, DB>,
         session: &CommandSession,
         lease_owner: &str,
+        task: &DB::Row,
     ) -> Result<std::result::Result<Value, (StatusCode, Value, Value)>> {
+        // An attempt that outlived its registration keeps its own lease but
+        // no longer speaks for the session, which the current registration
+        // reacquires (Server #2033).
+        if self.replaced_attempt(tx, task).await? {
+            return Ok(Ok(match self.locked_session(tx, &session.session_id).await? {
+                Some(row) => self.snapshot(tx, &row).await?,
+                None => Value::Null,
+            }));
+        }
         let Some(mut row) = self.locked_session(tx, &session.session_id).await? else {
             return Ok(Err((StatusCode::NOT_FOUND, Value::Null,
                 json!({"admitted":false,"reason":"session_not_found","error":"Worker session was not found."}))));
