@@ -570,8 +570,14 @@ where
             .bind(&child_run).fetch_one(&mut **tx).await?;
         let original = DB::document_row(&started, "payload")?;
         let links = Self::query("SELECT * FROM workflow_links WHERE child_workflow_run_id=$1 AND link_type='child_workflow' LIMIT 2").bind(&child_run).fetch_all(&mut **tx).await?;
-        if links.is_empty() && original["parent_workflow_run_id"].is_null() {
-            return Ok(());
+        if links.is_empty() {
+            // An imported child can close before its parent is imported. The
+            // parent's import then takes the result (Server #2037).
+            let parent = Self::query("SELECT id FROM workflow_runs WHERE id=$1")
+                .bind(original["parent_workflow_run_id"].as_str()).fetch_optional(&mut **tx).await?;
+            if parent.is_none() {
+                return Ok(());
+            }
         }
         if links.is_empty() {
             return Err(refuse(StatusCode::CONFLICT, "child_call_mismatch"));
@@ -643,6 +649,10 @@ where
             || original["workflow_run_id"] != child_run
         {
             return Err(refuse(StatusCode::CONFLICT, "child_call_mismatch"));
+        }
+        // A run that an older Server imported has no call rows yet.
+        if super::workflow_import::imported::<DB>(&parent)? {
+            Self::write_imported_child_calls(tx, &parent_run).await?;
         }
         let calls = Self::query("SELECT * FROM workflow_child_calls WHERE parent_workflow_run_id=$1 AND sequence=$2 LIMIT 2").bind(&parent_run).bind(sequence).fetch_all(&mut **tx).await?;
         let call = calls

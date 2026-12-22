@@ -1142,11 +1142,18 @@ pub(crate) struct Target {
     retry_of: Vec<String>,
     /// The `started_at` the write stores, if any.
     started: Option<DateTime<Utc>>,
+    /// The child runs an open embedded run still waits for.
+    open_children: Vec<super::workflow_import_children::OpenChild>,
 }
 
 impl Target {
-    fn of(bundle: &Php, summary: &Summary) -> Self {
+    fn of(bundle: &Php, summary: &Summary, revision: Revision) -> Self {
         Self {
+            open_children: if revision == Revision::Legacy && !summary.terminal() {
+                super::workflow_import_children::open_children(bundle)
+            } else {
+                Vec::new()
+            },
             run_id: summary.run_id.clone().unwrap_or_default(),
             instance_id: summary.instance_id.clone().unwrap_or_default(),
             run_number: summary.run_number,
@@ -1563,7 +1570,7 @@ impl Runtime {
         }
         // Workflow's preflight of the target rules; the write repeats them
         // inside its transaction.
-        match self.import_target_preflight(&Target::of(&root, &prepared.summary)).await {
+        match self.import_target_preflight(&Target::of(&root, &prepared.summary, revision)).await {
             Ok(None) => {}
             Ok(Some(refusal)) => {
                 return Ok(answer("rejected", Some(prepared.eligibility.with_error(refusal.rule, &refusal.message)), &empty, None));
@@ -1676,7 +1683,7 @@ store_methods! {
         let mut tx = self.begin().await.map_err(storage_reason)?;
         // Write transitions are serialized, so this judgement holds for the
         // rest of the transaction; a refusal drops it with nothing written.
-        let target = Target::of(&plan.bundle, &plan.summary);
+        let target = Target::of(&plan.bundle, &plan.summary, plan.revision);
         if plan.revision == Revision::WorkflowTurns
             && Self::query("SELECT name FROM workflow_namespaces WHERE name=$1")
                 .bind(self.namespace.as_ref()).fetch_optional(&mut *tx).await.map_err(storage_reason)?.is_none()
@@ -1706,7 +1713,14 @@ store_methods! {
         if let Some(refusal) = refusal {
             return Err(ImportFailure::Refused(refusal));
         }
+        if let Some(refusal) = Self::open_child_refusal(&mut tx, &target.open_children, self.namespace.as_ref()).await.map_err(storage_reason)? {
+            return Err(ImportFailure::Refused(refusal));
+        }
         let rows = Self::import_rows(&mut tx, plan, self.namespace.as_ref()).await?;
+        if plan.revision == Revision::Legacy && !target.terminal {
+            Self::write_imported_child_calls(&mut tx, &target.run_id).await.map_err(storage_reason)?;
+            Self::catch_up_with_children(&mut tx, &target.open_children).await.map_err(storage_reason)?;
+        }
         if let Some(projection) = &plan.projection {
             Self::restore_workflow_turns(&mut tx, &target.run_id, projection).await.map_err(storage_reason)?;
         }
@@ -1736,7 +1750,10 @@ store_methods! {
     /// The target rules outside a transaction, for a dry run's answer.
     pub(crate) async fn import_target_preflight(&self, target: &Target) -> std::result::Result<Option<TargetRefusal>, String> {
         let mut connection = self.pool.acquire().await.map_err(storage_reason)?;
-        Ok(Self::import_target_refusal(&mut connection, target, self.namespace.as_ref()).await?.0)
+        if let Some(refusal) = Self::import_target_refusal(&mut connection, target, self.namespace.as_ref()).await?.0 {
+            return Ok(Some(refusal));
+        }
+        Self::open_child_refusal(&mut connection, &target.open_children, self.namespace.as_ref()).await.map_err(storage_reason)
     }
 
     /// Workflow's target rules (durable-workflow/workflow#1355, and #1359 as

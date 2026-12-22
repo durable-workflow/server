@@ -623,7 +623,7 @@ where
     /// reference for the continued run's `WorkflowStarted`, all null for a
     /// run without a parent.
     #[allow(clippy::too_many_arguments)]
-    async fn continue_child_links(
+    pub(super) async fn continue_child_links(
         tx: &mut Transaction<'_, DB>,
         old: &str,
         next: &str,

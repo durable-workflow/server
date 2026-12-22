@@ -525,6 +525,8 @@ mod route_coverage;
 #[path = "execution/worker_sessions.rs"]
 mod worker_sessions;
 
+#[path = "execution/workflow_import_children.rs"]
+mod workflow_import_children;
 #[path = "execution/workflow_import_fences.rs"]
 mod workflow_import_fences;
 #[path = "execution/workflow_import_live_run.rs"]

@@ -21,7 +21,7 @@ const EVENT_TYPES: &[&str] = &[
     "TimerCancelled",
     "SignalWaitOpened", "SignalReceived", "SignalApplied", "UpdateAccepted", "UpdateApplied", "UpdateCompleted",
     "MessageCursorAdvanced", "SideEffectRecorded", "VersionMarkerRecorded", "MemoUpserted", "SearchAttributesUpserted",
-    "CooperativeCancellationRequested",
+    "CooperativeCancellationRequested", "ChildWorkflowScheduled", "ChildRunStarted", "ChildRunCompleted", "ChildRunFailed",
 ];
 
 /// What to do with a run this Server doesn't accept.
@@ -31,8 +31,9 @@ const REMEDY: &str = "Let the run finish in the source application, then import 
 /// doing rather than which event says so.
 fn named(kind: &str) -> Option<(&'static str, &'static str)> {
     Some(match kind {
-        "ChildWorkflowScheduled" | "ChildWorkflowAwaited" | "ChildRunStarted" | "ChildRunCompleted" | "ChildRunFailed"
-        | "ChildRunCancelled" | "ChildRunTerminated" => ("open_run.child_workflow", "The open run has child workflows"),
+        "ChildRunCancelled" | "ChildRunTerminated" => {
+            ("open_run.child_workflow", "The open run has a child workflow that was cancelled or terminated")
+        }
         "ConditionWaitOpened" | "ConditionWaitSatisfied" | "ConditionWaitTimedOut" | "ConditionWaitCancelled" => {
             ("open_run.condition_wait", "The open run waits, or has waited, on a condition")
         }
@@ -72,18 +73,27 @@ pub(super) fn check(bundle: &Php, compatibility: Option<&str>, errors: &mut Vec<
         } else if let Some(path) = field("parallel_group_path").filter(|path| !list(Some(path)).is_empty()) {
             if list(Some(path)).len() > 1 {
                 refuse(errors, "open_run.nested_group", "The open run has a group inside another group");
-            } else if !kind.starts_with("Activity") && !kind.starts_with("Timer") {
-                refuse(errors, "open_run.group_member", "The open run has a group with members other than activities and timers");
+            } else if !["Activity", "Timer", "Child"].iter().any(|member| kind.starts_with(member)) {
+                refuse(errors, "open_run.group_member", "The open run has a group with members other than activities, timers and child workflows");
             }
         }
         match kind {
             "WorkflowStarted" => {
-                if text(field("parent_workflow_run_id")).is_some() {
-                    refuse(errors, "open_run.child_of_parent", "The open run is a child workflow");
+                if let Some(parent) = text(field("parent_workflow_run_id")) {
+                    if text(field("continued_from_run_id")).or_else(|| text(field("retry_of_child_workflow_run_id"))).is_some() {
+                        refuse(errors, "open_run.child_continued", "The open run is a child workflow that continued as new or was retried");
+                    } else {
+                        let workflow = text(field("parent_workflow_instance_id")).unwrap_or_default();
+                        warnings.push(finding("open_run.child_of_parent",
+                            &format!("The open run is a child of workflow [{workflow}]. Import the parent's run [{parent}] too, after this one. Until then the parent doesn't get this run's result.")));
+                    }
                 }
                 if ["execution_timeout_seconds", "run_timeout_seconds"].iter().any(|name| int(field(name)).is_some()) {
                     refuse(errors, "open_run.workflow_timeout", "The open run has an execution or run timeout");
                 }
+            }
+            "ChildRunStarted" if int(field("child_run_number")).is_some_and(|number| number > 1) => {
+                refuse(errors, "open_run.child_continued", "The open run has a child workflow that continued as new or was retried");
             }
             // Proven only for a signal that arrived before its timeout.
             "TimerCancelled" if text(field("timer_kind")) != Some("signal_timeout") => {
@@ -121,9 +131,9 @@ pub(super) fn check(bundle: &Php, compatibility: Option<&str>, errors: &mut Vec<
     if compatibility.is_some() {
         refuse(errors, "open_run.compatibility", "The open run is pinned to a worker compatibility marker");
     }
-    // Something must be able to wake the run: a ready task, or a signal wait
-    // that nothing has resolved. A run that waits on something refused above
-    // already has its reason.
+    // Something must be able to wake the run: a ready task, a signal wait
+    // that nothing has resolved, or an open child. A run that waits on
+    // something refused above already has its reason.
     let open_signal_wait = events.iter().any(|event| {
         let wait = text(event.at(&["payload", "signal_wait_id"]));
         text(event.get("type")) == Some("SignalWaitOpened") && !events.iter().any(|other| {
@@ -132,7 +142,8 @@ pub(super) fn check(bundle: &Php, compatibility: Option<&str>, errors: &mut Vec<
         })
     });
     let explained = errors.iter().any(|error| error["rule"].as_str().is_some_and(|rule| rule.starts_with("open_run.")));
-    if !explained && !open_signal_wait && !tasks.iter().any(|task| text(task.get("status")) == Some("ready")) {
-        refuse(errors, "open_run.nothing_pending", "The open run has no ready task and waits for no signal");
+    if !explained && !open_signal_wait && super::workflow_import_children::open_children(bundle).is_empty()
+        && !tasks.iter().any(|task| text(task.get("status")) == Some("ready")) {
+        refuse(errors, "open_run.nothing_pending", "The open run has no ready task and waits for no signal or child workflow");
     }
 }

@@ -6,7 +6,7 @@
 use super::workflow_import_fences::{import, refused, with_integrity};
 use super::*;
 
-const ROUTE: &str = "/api/workflows/import/embedded-v2";
+pub(super) const ROUTE: &str = "/api/workflows/import/embedded-v2";
 
 macro_rules! exports {
     ($($name:literal),+ $(,)?) => {
@@ -20,16 +20,16 @@ macro_rules! exports {
     };
 }
 exports!("activity", "activity-backoff", "activity-done", "activity-failed", "activity-retry", "activity-timeouts",
-    "cancel-requested", "child", "child-closed", "child-of-parent", "compatibility", "compensating", "condition",
+    "cancel-requested", "compatibility", "compensating", "condition",
     "condition-timeout", "continued", "local-activity", "long-history", "markers", "nested-parallel",
-    "parallel-activities", "parallel-children", "parallel-half", "parallel-mixed", "select", "signal",
+    "parallel-activities", "parallel-half", "parallel-mixed", "select", "signal",
     "signal-consumed", "signal-early", "signal-received", "signal-timed-out", "signal-timeout", "signal-timeout-fired",
     "signals-two", "timed-signal-applied", "timer", "timer-fired", "updatable", "update-applied", "update-pending",
     "update-submitted", "validated-update", "workflow-task");
 
 /// The export with every time moved by one offset: the export happened 46
 /// seconds ago, so its 45 second timers are due.
-fn moved_to_now(text: &str) -> Value {
+pub(super) fn moved_to_now(text: &str) -> Value {
     let exported: Value = serde_json::from_str(text).unwrap();
     let at = chrono::DateTime::parse_from_rfc3339(exported["exported_at"].as_str().unwrap()).unwrap();
     let offset = chrono::Utc::now() - chrono::Duration::seconds(46) - at.to_utc();
@@ -61,7 +61,7 @@ async fn worker(app: &Router, document: &Value, capabilities: Value, contract: O
     reply["registration_token"].clone()
 }
 
-async fn next(app: &Router, kind: &str, token: &Value) -> Value {
+pub(super) async fn next(app: &Router, kind: &str, token: &Value) -> Value {
     let mut body = json!({"worker_id":"worker","task_queue":"orders","timeout_seconds":0});
     if kind == "activity" {
         body["poll_request_id"] = json!(ulid::Ulid::new().to_string());
@@ -102,7 +102,7 @@ pub(super) async fn finish_after_updates(app: &Router, name: &str, token: &Value
 }
 
 /// Takes one activity through delivery, admission and completion.
-async fn run_activity(app: &Router, name: &str, task: &Value, token: &Value) {
+pub(super) async fn run_activity(app: &Router, name: &str, task: &Value, token: &Value) {
     let task_id = task["task_id"].as_str().unwrap();
     if task["admission_required"] == true {
         let (status, grant) = request_protocol(app, "POST", &format!("/api/worker/activity-tasks/{task_id}/admit"),
@@ -144,11 +144,11 @@ async fn finish(app: &Router, name: &str, document: &Value, token: &Value, turns
     assert_eq!((status, &run["status"]), (StatusCode::OK, &json!("completed")), "{name}: {run}");
 }
 
-fn complete() -> Value {
+pub(super) fn complete() -> Value {
     json!([{"type":"complete_workflow","result":envelope(Payload::String("finished".into()))}])
 }
 
-fn pay() -> Value {
+pub(super) fn pay() -> Value {
     json!([{"type":"schedule_activity","activity_type":"orders.capture-payment",
         "arguments":envelope(Payload::Array(vec![Payload::String("ada".into())]))}])
 }
@@ -157,7 +157,7 @@ fn wait() -> Value {
     json!([{"type":"open_signal_wait","signal_name":"approve"}])
 }
 
-async fn accept(app: &Router, name: &str, document: &Value) -> Value {
+pub(super) async fn accept(app: &Router, name: &str, document: &Value) -> Value {
     let (status, dry) = namespaces::scoped(app, "default", "POST", ROUTE, json!({"bundle":document,"dry_run":true})).await;
     assert_eq!((status, &dry["eligibility"]["errors"]), (StatusCode::OK, &json!([])), "{name}: {dry}");
     let (status, report) = import(app, "default", document).await;
@@ -166,7 +166,7 @@ async fn accept(app: &Router, name: &str, document: &Value) -> Value {
     report
 }
 
-async fn approve(app: &Router, name: &str) {
+pub(super) async fn approve(app: &Router, name: &str) {
     let (status, reply) = request(app, "POST", &format!("/api/workflows/{name}/signal/approve"),
         json!({"input":envelope(Payload::Array(vec![Payload::String("ada".into())]))})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{name}: {reply}");
@@ -378,10 +378,6 @@ async fn every_other_open_state_is_refused_by_the_dry_run_and_the_import() {
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     for (name, rule, names) in [
-        ("child", "open_run.child_workflow", "child workflows"),
-        ("child-closed", "open_run.child_workflow", "child workflows"),
-        ("parallel-children", "open_run.child_workflow", "child workflows"),
-        ("child-of-parent", "open_run.child_of_parent", "is a child workflow"),
         ("condition", "open_run.condition_wait", "on a condition"),
         ("condition-timeout", "open_run.condition_wait", "on a condition"),
         ("validated-update", "open_run.condition_wait", "on a condition"),
@@ -428,12 +424,14 @@ async fn every_other_open_state_is_refused_by_the_dry_run_and_the_import() {
     database.remove().await;
 }
 
-async fn refuses(app: &Router, document: &Value, rule: &str, text: &str) {
+pub(super) async fn refuses(app: &Router, document: &Value, rule: &str, text: &str) {
     for dry_run in [true, false] {
         let (status, report) = namespaces::scoped(app, "default", "POST", ROUTE, json!({"bundle":document,"dry_run":dry_run})).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rule} dry_run={dry_run}: {report}");
         refused(&report, rule, text);
-        refused(&report, rule, "Let the run finish in the source application, then import it.");
+        if rule != "open_run.child_not_imported" {
+            refused(&report, rule, "Let the run finish in the source application, then import it.");
+        }
     }
 }
 

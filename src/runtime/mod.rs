@@ -211,6 +211,7 @@ mod query_route;
 mod run_describe;
 mod waterline_import;
 mod workflow_import;
+mod workflow_import_children;
 mod workflow_import_shapes;
 mod workflow_streams;
 mod workflow_deadline_limits;
