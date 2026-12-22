@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "111"
+  version: "112"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -341,6 +341,14 @@ x-durable-workflow-cooperative-cancellation-contract:
   delivery_operation: POST /worker/workflow-tasks/{taskId}/deliver-cancellation
   canonical_history_event: CooperativeCancellationDelivered
   delivery_identity: [request_id, sequence, call_kind, sequence_span, operation_sequence, operation_sequence_span]
+  commands_while_cancellation_is_requested:
+    description: >
+      The commands a workflow task completion may carry once the run holds a
+      cooperative cancellation request, before and after its delivery. A
+      workflow can take one of these steps before the wait at which it sees the
+      cancellation. Any other command is refused with
+      cancellation_cleanup_command_not_available.
+    accepted: [schedule_activity, start_timer, record_local_activity, record_side_effect, record_version_marker, upsert_memo, upsert_search_attributes, signal_external_workflow, complete_workflow, fail_workflow]
   next_sequence_after_parallel_delivery:
     description: >
       The sequence of the first command after a delivery at a parallel group.
@@ -893,6 +901,9 @@ paths:
       description: >-
         Unfrozen candidate admission. Commit a canonical scope before entering its body under the original issued workflow claim.
         An identical retry reuses its history and scope identities without releasing or renewing the claim.
+        A scope also opens while the run's cancellation is requested and not yet delivered. Unless it is shielded or a parent
+        does not hold the request, it takes the request at once, and CancellationScopeRequested follows CancellationScopeOpened.
+        After the delivery, opening is refused with cancellation_scope_run_not_active.
         This requires the optional installed CancellationScopeTaskBridge and does not advertise scope execution or delivery support.
       parameters:
         - $ref: "#/components/parameters/WorkerProtocolVersionHeader"

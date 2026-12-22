@@ -754,10 +754,17 @@ receives a `cancellation-context/v1`; Native does not send v2. See the
 [cancellation scope execution contract](contracts/cancellation-scope-execution.md).
 
 While a run holds a cooperative cancellation request, a workflow task
-completion may carry only cleanup commands: `schedule_activity`,
+completion may carry only these commands: `schedule_activity`,
 `start_timer`, `record_local_activity`, `record_side_effect`,
-`complete_workflow` and `fail_workflow`. Any other command is refused with
+`record_version_marker`, `upsert_memo`, `upsert_search_attributes`,
+`signal_external_workflow`, `complete_workflow` and `fail_workflow`. They are
+accepted both before the cancellation is delivered and during cleanup, because
+a workflow can take such a step before the wait at which it sees the
+cancellation. Any other command is refused with
 `422 cancellation_cleanup_command_not_available`, and nothing is recorded.
+A workflow can also open a cancellation scope until the cancellation is
+delivered. The scope takes the run's request at once unless it is shielded,
+so the workflow sees the cancellation at the first wait inside the scope.
 Once the request's cleanup deadline has passed, every completion is refused.
 A local activity cannot join a scope, so a scope's shielded cleanup records it
 outside the scope, at the run's next authored sequence.
