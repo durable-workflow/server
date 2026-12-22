@@ -1640,13 +1640,13 @@ where
         let mut unsupported_child = false;
         // The run's own calls, read together: one query each would hold the
         // transition lock for long in a run with thousands of children.
-        let (mut checked, mut after) = (HashSet::new(), String::new());
+        let (mut checked, mut after) = (HashSet::new(), 0);
         let mut more = links.keys().any(|(parent, _)| parent == run_id);
         while more && !unsupported_child {
             let calls = Self::query("SELECT * FROM workflow_child_calls WHERE parent_workflow_run_id=$1 AND id>$2 ORDER BY id LIMIT 2000")
-                .bind(run_id).bind(&after).fetch_all(&mut *tx).await?;
+                .bind(run_id).bind(after).fetch_all(&mut *tx).await?;
             for call in &calls {
-                after = DB::string(call, "id")?;
+                after = DB::number(call, "id")?;
                 let sequence = DB::number(call, "sequence")?;
                 // A second call at a sequence leaves neither to rely on.
                 unsupported_child |= checked.contains(&sequence);
