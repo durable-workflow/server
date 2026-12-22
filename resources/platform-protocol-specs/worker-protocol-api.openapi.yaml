@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "115"
+  version: "116"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -31,6 +31,7 @@ x-durable-workflow-workflow-task-turns:
   versioned_posts:
     - /worker/workflow-tasks/poll
     - /worker/workflow-tasks/{taskId}/history
+    - /worker/workflow-tasks/{taskId}/heartbeat
     - /worker/workflow-tasks/{taskId}/complete
     - /worker/workflow-tasks/{taskId}/fail
     - /worker/workflow-tasks/{taskId}/cancellation-scopes/checkpoint
@@ -891,7 +892,10 @@ paths:
             schema: { $ref: "#/components/schemas/WorkflowTaskHeartbeatRequest" }
       responses:
         "200":
-          description: Lease renewal with optional durable cancellation observation.
+          description: >-
+            Lease renewal with optional durable cancellation observation. The
+            answer is the same for request version 1.20 and for 1.24, which a
+            worker that negotiated workflow_task_turns may send.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/WorkflowTaskHeartbeatResponse" }

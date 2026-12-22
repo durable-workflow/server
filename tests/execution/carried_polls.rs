@@ -1349,3 +1349,90 @@ async fn embedded_workflow_history_uses_normal_compression_and_survives_cold_rep
     drop(app);
     database.remove().await;
 }
+
+// Server #2096: a worker that negotiated turns may send 1.24 on a heartbeat.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_heartbeat_takes_the_protocol_of_a_negotiated_turn_claim() {
+    let database = TestDatabase::new().await;
+    let stored = database.open().await.unwrap();
+    let ordinary = router(stored.clone());
+    let runtime = stored.with_workflow_turn_negotiation();
+    let app = router(runtime.clone());
+    start(&app, "turn-heartbeat").await;
+    let (status, registered) = request_protocol(&app, "POST", "/api/worker/register", json!({
+        "worker_id":"turn-aware","runtime":"go","task_queue":"test","supported_workflow_types":["echo"],"supported_activity_types":[],
+        "capability_manifest":{
+            "local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
+            "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},
+            "sticky_execution":{"supported":false,"minimum_protocol_version":"1.18"},
+            "workflow_task_turns":{"supported":true,"minimum_protocol_version":"1.24"}
+        }
+    }), "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "{registered}");
+    let (status, answer) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll",
+        json!({"worker_id":"turn-aware","task_queue":"test","timeout_seconds":0}), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let task = &answer["task"];
+    assert!(task["workflow_task_turn"].is_object(), "{answer}");
+
+    let path = format!("/api/worker/workflow-tasks/{}/heartbeat", task["task_id"].as_str().unwrap());
+    let fence = json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"]});
+    let lease = |answer: &Value| chrono::DateTime::parse_from_rfc3339(answer["lease_expires_at"].as_str().unwrap()).unwrap();
+    let (status, mut base) = request_protocol(&app, "POST", &path, fence.clone(), "1.20").await;
+    assert_eq!((status, &base["renewed"]), (StatusCode::OK, &json!(true)), "{base}");
+    let (status, mut turns) = request_protocol(&app, "POST", &path, fence.clone(), "1.24").await;
+    assert_eq!((status, &turns["renewed"]), (StatusCode::OK, &json!(true)), "{turns}");
+    assert!(lease(&turns) >= lease(&base), "{base} {turns}");
+    for answer in [&mut base, &mut turns] {
+        answer.as_object_mut().unwrap().remove("lease_expires_at");
+    }
+    assert_eq!(turns, base);
+
+    // A stale attempt is refused in the same way for both versions.
+    let mut stale = fence.clone();
+    stale["workflow_task_attempt"] = json!(task["workflow_task_attempt"].as_i64().unwrap() + 1);
+    let base = request_protocol(&app, "POST", &path, stale.clone(), "1.20").await;
+    assert_eq!(base.0, StatusCode::CONFLICT, "{}", base.1);
+    assert_eq!(request_protocol(&app, "POST", &path, stale, "1.24").await, base);
+
+    // No other version above 1.20 is accepted, and 1.24 only with turns.
+    for (app, version) in [(&app, "1.21"), (&app, "1.23"), (&app, "1.25"), (&ordinary, "1.24")] {
+        let (status, refused) = request_protocol(app, "POST", &path, fence.clone(), version).await;
+        assert_eq!((status, &refused["reason"]), (StatusCode::BAD_REQUEST, &json!("unsupported_protocol_version")), "{version}: {refused}");
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+// The published list of routes that take 1.24 is the one the Server uses.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn the_published_task_routes_take_the_turn_protocol() {
+    const SPEC: &str = include_str!("../../resources/platform-protocol-specs/worker-protocol-api.openapi.yaml");
+    let published: Vec<&str> = SPEC.split_once("  versioned_posts:\n").unwrap().1
+        .lines().map_while(|line| line.strip_prefix("    - ")).collect();
+    let routes: Vec<&str> = SPEC.lines()
+        .filter_map(|line| line.strip_prefix("  /worker/")?.strip_suffix(':'))
+        .filter(|route| route.starts_with("workflow-tasks/") || route.starts_with("activity-tasks/"))
+        .collect();
+    assert!(routes.len() > 25, "{routes:?}");
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_turn_negotiation();
+    let app = router(runtime.clone());
+    let mut accepted = Vec::new();
+    for route in &routes {
+        let path = format!("/api/worker/{route}").replace("{taskId}", "probe-x").replace("{attemptId}", "probe-y");
+        assert!(!path.contains('{'), "{path}");
+        let (_, body) = request_protocol_with(&app, "POST", &path, json!({}), "1.24", Some("protocol version probe")).await;
+        if body["reason"] != "unsupported_protocol_version" {
+            accepted.push(format!("/worker/{route}"));
+        }
+    }
+    accepted.sort_unstable();
+    let mut published: Vec<String> = published.into_iter().map(str::to_owned).collect();
+    published.sort_unstable();
+    assert_eq!(accepted, published);
+    runtime.close().await;
+    database.remove().await;
+}

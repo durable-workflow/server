@@ -768,7 +768,9 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
         };
     let turn_request = flag_reader_route || request.method() == Method::POST && runtime.workflow_turn_negotiation()
         && (continuation_request || activity_completion
-            || matches!(task_operation, Some("history" | "cancellation-scopes/checkpoint"))
+            // A heartbeat carries no turns, but Go workers send 1.24 on it
+            // since v1.10.0 (Server #2096).
+            || matches!(task_operation, Some("history" | "heartbeat" | "cancellation-scopes/checkpoint"))
             || path == "/api/worker/workflow-tasks/poll");
     let maximum_worker_minor = if continuation_request {
         super::continuations::TARGET_BUILD_PROTOCOL_MINOR
