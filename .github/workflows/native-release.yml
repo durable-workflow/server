@@ -313,7 +313,8 @@ jobs:
     # documented scenario through several legal orderings against the pushed
     # linux/amd64 candidate and fails on a run left waiting with nothing to
     # wake it, a lost signal or update, broken history or an undocumented
-    # result. The job is unprivileged: it pulls the public digest, holds no
+    # result. `--strict` ignores the client's list of known failures, so every
+    # ordering must pass on a candidate. The job is unprivileged: it pulls the public digest, holds no
     # secrets and writes nothing. Publishing waits for it.
     name: Raw protocol gate on linux/amd64
     needs: [plan, build-amd64]
@@ -334,7 +335,7 @@ jobs:
       - name: Run every raw protocol scenario against the pushed linux/amd64 digest
         env:
           RAW_PROTOCOL_IMAGE: ${{ env.GHCR_IMAGE }}@${{ needs.build-amd64.outputs.digest }}
-        run: python3 -I raw-protocol-client/conformance/raw-protocol/run.py --report raw-protocol/report.json
+        run: python3 -I raw-protocol-client/conformance/raw-protocol/run.py --strict --report raw-protocol/report.json
 
       - name: Keep the raw protocol report
         if: always()
